@@ -2299,6 +2299,9 @@ async fn a_bad_answer_to_the_own_key_query_never_leads_to_publication() {
         "section-not-an-object",
         "device-keys-missing",
         "own-device-missing",
+        "own-device-empty-object",
+        "own-device-bad-signature",
+        "own-device-other-key",
     ];
     let bad_answers = |tap: &Tap, me: String, variant: &'static str| {
         tap.rewrite(move |path, response| {
@@ -2315,7 +2318,48 @@ async fn a_bad_answer_to_the_own_key_query_never_leads_to_publication() {
                 "device-keys-missing" => {
                     response.as_object_mut().unwrap().remove("device_keys");
                 }
-                _ => response["device_keys"][&me] = json!({}),
+                "own-device-missing" => response["device_keys"][&me] = json!({}),
+                // An object under the device's name that is not device keys at all.
+                "own-device-empty-object" => {
+                    for device in response["device_keys"][&me]
+                        .as_object_mut()
+                        .unwrap()
+                        .values_mut()
+                    {
+                        *device = json!({});
+                    }
+                }
+                // The device's keys with a signature that does not verify.
+                "own-device-bad-signature" => {
+                    for device in response["device_keys"][&me]
+                        .as_object_mut()
+                        .unwrap()
+                        .values_mut()
+                    {
+                        for signature in device["signatures"][&me]
+                            .as_object_mut()
+                            .unwrap()
+                            .values_mut()
+                        {
+                            let mut bytes = signature.as_str().unwrap().as_bytes().to_vec();
+                            let i = bytes.len() / 2;
+                            bytes[i] = if bytes[i] == b'A' { b'B' } else { b'A' };
+                            *signature = json!(String::from_utf8(bytes).unwrap());
+                        }
+                    }
+                }
+                // The device's record with a different public key in it.
+                _ => {
+                    for device in response["device_keys"][&me]
+                        .as_object_mut()
+                        .unwrap()
+                        .values_mut()
+                    {
+                        for key in device["keys"].as_object_mut().unwrap().values_mut() {
+                            *key = json!("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA");
+                        }
+                    }
+                }
             }
         });
     };
