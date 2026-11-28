@@ -111,8 +111,15 @@ stay in the library's encrypted local store. The relay may require the account p
 for that one upload; the agent uses it once and does not keep it. On every start the
 agent establishes from the relay's answer, not from the presence of local keys, that the
 identity is published and has signed its device. A first setup that was cut off is
-finished with the same identity; the agent never replaces an identity on its own, and
-stops if the relay shows a different one for its account.
+finished with the same identity. The local store is the authority for the agent's own
+identity: its public fingerprints are recorded when the identity is created, before
+anything is uploaded. An identity is created only in a store that never had one, and only
+if the relay holds none for the account. If the relay shows a different identity for the
+agent's own account, that answer is not passed to the library (which would otherwise
+discard the private keys that no longer match), nothing is uploaded, and the agent stops.
+If a store that had an identity has lost its keys, the agent stops and does not create
+another. The same boundary applies to key queries the library starts on its own, and an
+answer containing accounts that were not asked about is refused.
 
 The **pin** of a peer is what the owner received out of band, four public values:
 
@@ -185,7 +192,9 @@ Rules:
   library's signature checks are applied to the device keys and to the identity's
   signature over them as the relay just sent them, and what the library holds afterwards
   must be exactly that answer. A library that keeps its earlier copy after rejecting an
-  update does not thereby show that the current answer was acceptable.
+  update does not thereby show that the current answer was acceptable, and equal key
+  material is not proof of a valid signature: the self-signing key is compared as a whole
+  signed object, signatures included, with the one the library verified.
 
 ### 4.1 Session binding
 

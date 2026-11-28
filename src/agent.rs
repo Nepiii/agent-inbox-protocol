@@ -147,6 +147,19 @@ struct State {
     counter: u64,
     pairings: BTreeMap<String, Pairing>,
     invites: BTreeMap<String, IssuedInvite>,
+    /// Public fingerprints of this agent's own cross-signing identity, recorded once, at
+    /// the moment the identity is created and before anything is uploaded. `None` only
+    /// for a store that never had an identity.
+    #[serde(default)]
+    identity: Option<OwnIdentity>,
+}
+
+/// Unpadded base64 Ed25519 public keys.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct OwnIdentity {
+    master_key: String,
+    self_signing_key: String,
 }
 
 pub struct Agent<T: Transport> {
@@ -211,7 +224,7 @@ impl<T: Transport> Agent<T> {
             }
             Err(e) => return Err(state_err(e)),
         };
-        let agent = Self {
+        let mut agent = Self {
             transport,
             machine,
             user_id,
@@ -224,41 +237,174 @@ impl<T: Transport> Agent<T> {
         };
         // The state file exists from the first moment the key store does.
         agent.save()?;
+        // Before any relay answer can reach the library: what identity does this store hold?
+        agent.check_local_identity().await?;
         agent.process_outgoing().await?;
         agent.publish_identity(setup_password).await?;
         Ok(agent)
+    }
+
+    /// Separates a new store from one that was set up before. A store with a recorded
+    /// identity must still hold exactly those keys; if they are missing or different the
+    /// agent stops, and never creates a replacement. Local keys without a record (setup
+    /// stopped between the library saving them and this agent recording them) are
+    /// recorded now: the local store is the authority for the agent's own identity.
+    async fn check_local_identity(&mut self) -> Result<(), AgentError> {
+        let complete = self.machine.cross_signing_status().await.is_complete();
+        let local = self
+            .machine
+            .get_identity(&self.user_id, None)
+            .await
+            .map_err(crypto_err)?
+            .and_then(|i| i.own())
+            .and_then(|own| {
+                Some(OwnIdentity {
+                    master_key: own.master_key().get_first_key()?.to_base64(),
+                    self_signing_key: own.self_signing_key().get_first_key()?.to_base64(),
+                })
+            });
+        match (&self.state.identity, complete, local) {
+            (None, false, _) => Ok(()),
+            (None, true, Some(local)) => {
+                self.state.identity = Some(local);
+                self.save()
+            }
+            (Some(recorded), true, Some(local)) if *recorded == local => Ok(()),
+            _ => Err(AgentError::State(
+                "this agent's identity keys are missing from its key store or differ from its record".into(),
+            )),
+        }
+    }
+
+    /// How a keys/query answer relates to this agent's own identity. Decided on the raw
+    /// answer, before the library sees it: the library replaces its record of the own
+    /// identity, and discards private keys that no longer match, when an answer shows a
+    /// different one.
+    fn own_identity_in(&self, answer: &Value) -> OwnAnswer {
+        let first_key = |section: &str| {
+            answer
+                .get(section)
+                .and_then(|s| s.get(self.user_id.as_str()))
+                .and_then(|k| k.get("keys"))
+                .and_then(Value::as_object)
+                .and_then(|keys| keys.values().next())
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        };
+        match (
+            first_key("master_keys"),
+            first_key("self_signing_keys"),
+            &self.state.identity,
+        ) {
+            (None, None, _) => OwnAnswer::Absent,
+            (Some(master), Some(self_signing), Some(recorded))
+                if master == recorded.master_key && self_signing == recorded.self_signing_key =>
+            {
+                OwnAnswer::Matches
+            }
+            _ => OwnAnswer::Differs,
+        }
+    }
+
+    /// Hands a keys/query answer to the library only if it is confined to the accounts
+    /// that were asked about and does not show a different identity for this agent.
+    async fn accept_key_answer(
+        &self,
+        id: &TransactionId,
+        asked: &[&UserId],
+        answer: &Value,
+    ) -> Result<(), AgentError> {
+        for section in [
+            "device_keys",
+            "master_keys",
+            "self_signing_keys",
+            "user_signing_keys",
+        ] {
+            let unsolicited = answer
+                .get(section)
+                .and_then(Value::as_object)
+                .is_some_and(|users| users.keys().any(|u| !asked.iter().any(|a| a.as_str() == u)));
+            if unsolicited {
+                return Err(AgentError::Protocol(
+                    "the relay sent keys for an account that was not asked about",
+                ));
+            }
+        }
+        if self.own_identity_in(answer) == OwnAnswer::Differs {
+            return Err(AgentError::State(
+                "the relay shows a different identity for this account than this agent's store"
+                    .into(),
+            ));
+        }
+        let response: get_keys::v3::Response = typed(answer)?;
+        self.machine
+            .mark_request_as_sent(id, &response)
+            .await
+            .map_err(crypto_err)
     }
 
     /// Makes sure this account's cross-signing identity exists, is on the relay, and has
     /// signed this device. Whether that is so is established from the relay's answer on
     /// every start, not inferred from the local keys: the library saves a new identity
     /// before anything is uploaded, so an interrupted first setup leaves complete local
-    /// keys and nothing published. In that case the same identity is uploaded again; it
-    /// is never rotated here. The relay may ask for the account password for the upload
-    /// (user-interactive auth); it is used for that request and not kept.
-    async fn publish_identity(&self, setup_password: Option<&str>) -> Result<(), AgentError> {
-        let has_local_identity = self.machine.cross_signing_status().await.is_complete();
-        if has_local_identity {
-            match self.own_publication().await? {
-                Publication::Complete => return Ok(()),
-                Publication::Missing | Publication::DeviceUnsigned => {}
-                Publication::Different => {
-                    return Err(AgentError::State(
-                        "the relay holds a different identity for this account than this agent's store".into(),
-                    ));
-                }
+    /// keys and nothing published. In that case the same identity is uploaded again. An
+    /// identity is created only in a store that never had one and only if the relay holds
+    /// none for the account; it is never replaced here. The relay may ask for the account
+    /// password for the upload (user-interactive auth); it is used once and not kept.
+    async fn publish_identity(&mut self, setup_password: Option<&str>) -> Result<(), AgentError> {
+        let established = self.state.identity.is_some();
+        match self.own_publication().await? {
+            Publication::Complete if established => return Ok(()),
+            Publication::Missing | Publication::DeviceUnsigned if established => {}
+            Publication::Missing if !established => {}
+            _ => {
+                return Err(AgentError::State(
+                    "the relay holds an identity for this account that is not the one in this agent's store".into(),
+                ));
             }
         }
-        // New identity, or the existing one again (`reset` is never set).
+        // A store that never had an identity creates one; otherwise the existing one is
+        // emitted again (`reset` is never set, and `check_local_identity` has confirmed
+        // that an established store still holds its keys).
         let bootstrap = self
             .machine
             .bootstrap_cross_signing(false)
             .await
             .map_err(crypto_err)?;
+        let keys = &bootstrap.upload_signing_keys_req;
+        let fingerprint = |key: &Option<matrix_sdk_crypto::types::CrossSigningKey>| {
+            key.as_ref()
+                .and_then(|k| k.get_first_key_and_id())
+                .map(|(_, k)| k.to_base64())
+        };
+        let (Some(master_key), Some(self_signing_key)) = (
+            fingerprint(&keys.master_key),
+            fingerprint(&keys.self_signing_key),
+        ) else {
+            return Err(AgentError::Crypto(
+                "the library produced an incomplete identity".into(),
+            ));
+        };
+        let emitted = OwnIdentity {
+            master_key,
+            self_signing_key,
+        };
+        match &self.state.identity {
+            None => {
+                // Recorded before anything is uploaded.
+                self.state.identity = Some(emitted);
+                self.save()?;
+            }
+            Some(recorded) if *recorded == emitted => {}
+            Some(_) => {
+                return Err(AgentError::State(
+                    "the library emitted a different identity than the recorded one".into(),
+                ))
+            }
+        }
         if let Some(request) = &bootstrap.upload_keys_req {
             self.send_outgoing(request).await?;
         }
-        let keys = &bootstrap.upload_signing_keys_req;
         let mut body = json!({
             "master_key": keys.master_key,
             "self_signing_key": keys.self_signing_key,
@@ -320,8 +466,10 @@ impl<T: Transport> Agent<T> {
         Ok(())
     }
 
-    /// What the relay currently publishes for this agent's own account, judged with the
-    /// library's signature checks on that answer.
+    /// What the relay currently publishes for this agent's own account. The raw answer is
+    /// compared with the recorded identity first; it reaches the library only if it shows
+    /// that same identity, and the device signature is then judged with the library's
+    /// checks on that answer.
     async fn own_publication(&self) -> Result<Publication, AgentError> {
         let user = self.user_id.clone();
         self.machine
@@ -334,36 +482,31 @@ impl<T: Transport> Agent<T> {
             .transport
             .call(Method::Post, &format!("{CS}/keys/query"), Some(body))
             .await?;
-        let response: get_keys::v3::Response = typed(&v)?;
-        self.machine
-            .mark_request_as_sent(&id, &response)
-            .await
-            .map_err(crypto_err)?;
-        self.process_outgoing().await?;
+        match self.own_identity_in(&v) {
+            OwnAnswer::Absent => return Ok(Publication::Missing),
+            OwnAnswer::Differs => return Ok(Publication::Different),
+            OwnAnswer::Matches => {}
+        }
+        self.accept_key_answer(&id, &[user.as_ref()], &v).await?;
 
-        let Some(local) = self
+        let answer = KeyAnswer::parse(&v, &user, self.machine.device_id().as_str());
+        let (Some(_), Some(self_signing)) = (&answer.master, &answer.self_signing) else {
+            return Ok(Publication::Different);
+        };
+        let own_device_key = self.machine.identity_keys().ed25519;
+        let local_verified = self
             .machine
             .get_identity(&user, None)
             .await
             .map_err(crypto_err)?
             .and_then(|i| i.own())
-        else {
-            return Ok(Publication::Missing);
-        };
-        let answer = KeyAnswer::parse(&v, &user, self.machine.device_id().as_str());
-        let (Some(master), Some(self_signing)) = (&answer.master, &answer.self_signing) else {
-            return Ok(Publication::Missing);
-        };
-        if master != local.master_key() || self_signing != local.self_signing_key() {
-            return Ok(Publication::Different);
-        }
-        let own_device_key = self.machine.identity_keys().ed25519;
+            .is_some_and(|own| own.is_verified());
         match &answer.device {
             Some(device)
                 if device.ed25519_key() == Some(own_device_key)
                     && device.check_self_signature().is_ok()
                     && self_signing.verify_device_keys(device).is_ok()
-                    && local.is_verified() =>
+                    && local_verified =>
             {
                 Ok(Publication::Complete)
             }
@@ -441,11 +584,7 @@ impl<T: Transport> Agent<T> {
             return Err(fail(BindFailure::RejectedKeyAnswer));
         }
 
-        let response: get_keys::v3::Response = typed(&v)?;
-        self.machine
-            .mark_request_as_sent(&id, &response)
-            .await
-            .map_err(crypto_err)?;
+        self.accept_key_answer(&id, &[user], &v).await?;
         self.process_outgoing().await?;
 
         // The library must now hold exactly this answer, not an older copy it kept
@@ -462,8 +601,31 @@ impl<T: Transport> Agent<T> {
             .get_device(user, pin.device_id.as_str().into(), None)
             .await
             .map_err(crypto_err)?;
-        let current = held_identity
-            .is_some_and(|i| i.master_key() == master && i.self_signing_key() == self_signing)
+        // Key equality in the library ignores signatures, and the master key's signature
+        // over the self-signing key is the one link of the chain this agent cannot check
+        // through a public library call. So the self-signing key object is compared
+        // whole, signatures included: the library stores such an object only after
+        // verifying that signature, and keeps the old one when it rejects a new one. If
+        // the current answer is byte-for-byte what the library holds, the library has
+        // verified exactly this signed object.
+        let whole = |key: &SelfSigningPubkey| serde_json::to_value(key.as_ref()).ok();
+        let signed_by_master = self_signing
+            .as_ref()
+            .signatures
+            .get(user)
+            .is_some_and(|by_user| {
+                master
+                    .as_ref()
+                    .get_first_key_and_id()
+                    .is_some_and(|(master_id, _)| by_user.contains_key(master_id))
+            });
+        let current = signed_by_master
+            && held_identity.is_some_and(|i| {
+                i.master_key() == master
+                    && i.self_signing_key() == self_signing
+                    && whole(i.self_signing_key()).is_some()
+                    && whole(i.self_signing_key()) == whole(self_signing)
+            })
             && held_device.is_some_and(|d| d.as_device_keys() == device);
         if !current {
             return Err(fail(BindFailure::RejectedKeyAnswer));
@@ -1022,11 +1184,10 @@ impl<T: Transport> Agent<T> {
                     .transport
                     .call(Method::Post, &format!("{CS}/keys/query"), Some(body))
                     .await?;
-                let response: get_keys::v3::Response = typed(&v)?;
-                self.machine
-                    .mark_request_as_sent(id, &response)
-                    .await
-                    .map_err(crypto_err)
+                // Queries the library starts on its own get the same boundary: only the
+                // accounts asked about, and never a different identity for this agent.
+                let asked: Vec<&UserId> = r.device_keys.keys().map(|u| u.as_ref()).collect();
+                self.accept_key_answer(id, &asked, &v).await
             }
             AnyOutgoingRequest::KeysClaim(r) => {
                 let body = json!({ "one_time_keys": r.one_time_keys, "timeout": 10_000 });
@@ -1406,6 +1567,17 @@ fn automatic_request_allowed(request: &AnyOutgoingRequest) -> bool {
         // Not part of 0.1; `send_outgoing` reports these as an error.
         AnyOutgoingRequest::SignatureUpload(_) | AnyOutgoingRequest::RoomMessage(_) => true,
     }
+}
+
+/// Whether a keys/query answer shows this agent's recorded identity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OwnAnswer {
+    /// No cross-signing keys for this account in the answer.
+    Absent,
+    /// Exactly the recorded master and self-signing keys.
+    Matches,
+    /// Anything else, including an identity where this store has none recorded.
+    Differs,
 }
 
 /// What the relay publishes for this agent's own account.
