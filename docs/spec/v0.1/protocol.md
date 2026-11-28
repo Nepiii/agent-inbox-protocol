@@ -121,7 +121,10 @@ discard the private keys that no longer match), nothing is uploaded, and the age
 user-signing): account, usage and a key map with exactly one key, compared with the
 library's own equality against the identity the library holds locally. An answer in
 which some of the three are missing, or that does not parse, is an error and never
-counts as "no identity published".
+counts as "no identity published". That conclusion is drawn only from a well-formed,
+successful answer to the agent's own query: a JSON object, no failure reported, every key
+section an object, nothing about other accounts, and the agent's own device in it.
+Anything else is unknown rather than absent, and nothing is published.
 If a store that had an identity has lost its keys, the agent stops and does not create
 another. The same boundary applies to key queries the library starts on its own, and an
 answer containing accounts that were not asked about is refused.
