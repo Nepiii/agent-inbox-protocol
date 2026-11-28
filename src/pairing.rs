@@ -1,0 +1,75 @@
+//! Pairing data (spec section 4). These values are public; none is a credential.
+
+use serde::{Deserialize, Serialize};
+use time::OffsetDateTime;
+
+/// What an owner receives out of band about the other agent: the pin.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Pin {
+    pub user_id: String,
+    pub device_id: String,
+    /// Unpadded base64 Ed25519 device key.
+    pub ed25519: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Invite {
+    pub aip: String,
+    pub kind: InviteKind,
+    pub invite_id: String,
+    pub inviter: Pin,
+    #[serde(with = "time::serde::rfc3339")]
+    pub expires_at: OffsetDateTime,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Acceptance {
+    pub aip: String,
+    pub kind: AcceptanceKind,
+    pub invite_id: String,
+    pub invitee: Pin,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum InviteKind {
+    Invite,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AcceptanceKind {
+    Acceptance,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", tag = "state", content = "reason")]
+pub enum PairingState {
+    /// Inviter side: peer pinned, waiting for the room invitation from the peer.
+    AwaitingRoom,
+    Active,
+    /// Stopped by the agent after a binding or membership change (T2, P5). Needs a new pairing.
+    Suspended(String),
+    /// Revoked by the owner (P7).
+    Revoked,
+}
+
+/// One pairing as stored locally. `id` is the local `pairingId` and is never sent (P4).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Pairing {
+    pub id: String,
+    pub pin: Pin,
+    pub room_id: Option<String>,
+    #[serde(flatten)]
+    pub state: PairingState,
+}
+
+/// An invite this agent issued and has not yet consumed (P1: single use, expires).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct IssuedInvite {
+    #[serde(with = "time::serde::rfc3339")]
+    pub expires_at: OffsetDateTime,
+}

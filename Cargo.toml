@@ -1,0 +1,24 @@
+[package]
+name = "agent-inbox"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.96"
+license = "Apache-2.0"
+description = "Agent Inbox Protocol: paired agents exchanging end-to-end encrypted requests and replies"
+repository = "https://github.com/Nepiii/agent-inbox-protocol"
+publish = false
+
+[dependencies]
+# Encryption is done only by these two crates (spec T6). Exact pins; see docs/dependencies.md.
+matrix-sdk-crypto = { version = "=0.19.1", default-features = false }
+matrix-sdk-sqlite = { version = "=0.19.1", default-features = false, features = ["crypto-store", "bundled"] }
+ruma = { version = "0.17", default-features = false, features = ["client-api-c", "events"] }
+http = "1"
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "json"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+time = { version = "0.3", features = ["formatting", "parsing", "serde"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }

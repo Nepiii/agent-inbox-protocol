@@ -1,0 +1,676 @@
+//! The local agent: pairing (spec section 4), the session binding (4.1) and the
+//! encrypted exchange (sections 3 and 5).
+//!
+//! Trust decisions are the library's. This module asks `matrix-sdk-crypto` which device
+//! is behind a decrypted event and whether that device is verified, and compares public
+//! key fingerprints with the owner's out-of-band pin. It never handles private keys,
+//! signatures or ciphertext internals.
+
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+use matrix_sdk_crypto::{
+    types::{
+        events::room::encrypted::EncryptedEvent,
+        requests::{AnyOutgoingRequest, ToDeviceRequest},
+    },
+    CollectStrategy, DecryptionSettings, EncryptionSettings, EncryptionSyncChanges, LocalTrust, MegolmError,
+    OlmMachine, OlmMachineBuilder, TrustRequirement,
+};
+use matrix_sdk_sqlite::SqliteCryptoStore;
+use ruma::{
+    api::{
+        client::{
+            keys::{claim_keys, get_keys, upload_keys},
+            sync::sync_events::DeviceLists,
+            to_device::send_event_to_device,
+        },
+        IncomingResponse, IncomingResponseExt,
+    },
+    events::AnyToDeviceEvent,
+    serde::Raw,
+    DeviceId, OneTimeKeyAlgorithm, OwnedDeviceId, OwnedRoomId, OwnedUserId, RoomId, TransactionId, UInt, UserId,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use time::OffsetDateTime;
+
+use crate::{
+    envelope::{self, Envelope, EnvelopeDrop, Parsed, AIP_VERSION, EVENT_TYPE},
+    pairing::{Acceptance, AcceptanceKind, Invite, InviteKind, IssuedInvite, Pairing, PairingState, Pin},
+    transport::{Method, Transport, TransportError},
+};
+
+const CS: &str = "/_matrix/client/v3";
+
+/// Decryption never filters on cross-signing (not used in 0.1, spec Q4); the binding is
+/// checked explicitly in [`Agent::accept_event`] against the locally verified pinned device.
+const DECRYPTION: DecryptionSettings =
+    DecryptionSettings { sender_device_trust_requirement: TrustRequirement::Untrusted };
+
+#[derive(Debug, thiserror::Error)]
+pub enum AgentError {
+    #[error(transparent)]
+    Transport(#[from] TransportError),
+    #[error("encryption library: {0}")]
+    Crypto(String),
+    #[error("local state: {0}")]
+    State(String),
+    #[error("invite is unknown or already used")]
+    UnknownInvite,
+    #[error("invite has expired")]
+    InviteExpired,
+    #[error("invite or acceptance is not valid: {0}")]
+    InvalidPairingInput(&'static str),
+    #[error("session binding failed: {0}")]
+    BindingFailed(BindFailure),
+    #[error("pairing is not active")]
+    PairingNotActive,
+    #[error("relay response not understood: {0}")]
+    Protocol(&'static str),
+}
+
+/// Why the peer's device could not be bound to the pin (4.1 B1, T2, P5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum BindFailure {
+    #[error("the relay returned no verifiable device for the pinned user")]
+    NoVerifiableDevice,
+    #[error("the pinned user has more than one device")]
+    ExtraDevice,
+    #[error("device ID differs from the pin")]
+    DeviceIdMismatch,
+    #[error("Ed25519 key differs from the pin")]
+    KeyMismatch,
+    #[error("the pin names this agent itself")]
+    OwnIdentity,
+}
+
+/// Why an incoming event was discarded. Carries no content.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DropReason {
+    UnpairedSender,
+    NotEncrypted,
+    Undecryptable,
+    UnverifiedSender,
+    RoomMismatch,
+    WrongEventType,
+    PairingNotActive,
+    Envelope(EnvelopeDrop),
+}
+
+/// An authenticated envelope from an active pairing.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Received {
+    pub pairing_id: String,
+    /// Always `Request`, `Reply` or `Received`.
+    pub parsed: Parsed,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct State {
+    since: Option<String>,
+    counter: u64,
+    pairings: BTreeMap<String, Pairing>,
+    invites: BTreeMap<String, IssuedInvite>,
+}
+
+pub struct Agent<T: Transport> {
+    transport: T,
+    machine: OlmMachine,
+    user_id: OwnedUserId,
+    dir: PathBuf,
+    state: State,
+    dropped: Vec<DropReason>,
+}
+
+impl<T: Transport> Agent<T> {
+    /// Opens (or creates) the agent's local state in `dir`. Device keys live in the
+    /// library's SQLite store, encrypted with `passphrase`.
+    pub async fn open(
+        transport: T,
+        user_id: &str,
+        device_id: &str,
+        dir: &Path,
+        passphrase: &str,
+    ) -> Result<Self, AgentError> {
+        let user_id = UserId::parse(user_id).map_err(|_| AgentError::State("invalid user ID".into()))?;
+        let device_id: OwnedDeviceId = device_id.into();
+        std::fs::create_dir_all(dir).map_err(state_err)?;
+        let store = SqliteCryptoStore::open(dir.join("crypto"), Some(passphrase)).await.map_err(crypto_err)?;
+        let machine =
+            OlmMachineBuilder::new(&user_id, &device_id).with_crypto_store(store).build().await.map_err(crypto_err)?;
+        let state = match std::fs::read(dir.join("state.json")) {
+            Ok(bytes) => serde_json::from_slice(&bytes).map_err(state_err)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => State::default(),
+            Err(e) => return Err(state_err(e)),
+        };
+        let agent = Self { transport, machine, user_id, dir: dir.to_owned(), state, dropped: Vec::new() };
+        agent.process_outgoing().await?;
+        Ok(agent)
+    }
+
+    /// This agent's own pin, to be given to a peer out of band.
+    pub fn pin(&self) -> Pin {
+        Pin {
+            user_id: self.user_id.to_string(),
+            device_id: self.machine.device_id().to_string(),
+            ed25519: self.machine.identity_keys().ed25519.to_base64(),
+        }
+    }
+
+    pub fn pairing_state(&self, pairing_id: &str) -> Option<&PairingState> {
+        self.state.pairings.get(pairing_id).map(|p| &p.state)
+    }
+
+    /// Events discarded so far, oldest first.
+    pub fn dropped(&self) -> &[DropReason] {
+        &self.dropped
+    }
+
+    // ---- pairing (section 4) ----------------------------------------------------
+
+    /// Step 1. The invite is single use and expires (P1).
+    pub fn create_invite(&mut self, valid_for: Duration) -> Result<Invite, AgentError> {
+        let invite = Invite {
+            aip: AIP_VERSION.into(),
+            kind: InviteKind::Invite,
+            invite_id: TransactionId::new().to_string(),
+            inviter: self.pin(),
+            expires_at: OffsetDateTime::now_utc() + valid_for,
+        };
+        self.state.invites.insert(invite.invite_id.clone(), IssuedInvite { expires_at: invite.expires_at });
+        self.save()?;
+        Ok(invite)
+    }
+
+    /// Step 2, on the invitee. Binds the inviter's device to the pin in the invite,
+    /// creates the pairing room and returns the acceptance to hand back out of band.
+    pub async fn accept_invite(&mut self, invite: &Invite) -> Result<(String, Acceptance), AgentError> {
+        if invite.aip != AIP_VERSION {
+            return Err(AgentError::InvalidPairingInput("unsupported version"));
+        }
+        if OffsetDateTime::now_utc() >= invite.expires_at {
+            return Err(AgentError::InviteExpired);
+        }
+        self.bind(&invite.inviter).await?;
+        // M1: no name, topic, alias or avatar. Encryption is on from the first event.
+        let created = self
+            .transport
+            .call(
+                Method::Post,
+                &format!("{CS}/createRoom"),
+                Some(json!({
+                    "preset": "private_chat",
+                    "invite": [invite.inviter.user_id],
+                    "initial_state": [{
+                        "type": "m.room.encryption",
+                        "state_key": "",
+                        "content": { "algorithm": "m.megolm.v1.aes-sha2" }
+                    }]
+                })),
+            )
+            .await?;
+        let room_id =
+            created.get("room_id").and_then(Value::as_str).ok_or(AgentError::Protocol("createRoom"))?.to_owned();
+        let id = self.add_pairing(invite.inviter.clone(), Some(room_id), PairingState::Active)?;
+        let acceptance = Acceptance {
+            aip: AIP_VERSION.into(),
+            kind: AcceptanceKind::Acceptance,
+            invite_id: invite.invite_id.clone(),
+            invitee: self.pin(),
+        };
+        Ok((id, acceptance))
+    }
+
+    /// Step 3, on the inviter. Consumes the invite, binds the invitee's device to the
+    /// pin in the acceptance and waits for that user's room invitation (joined on sync).
+    pub async fn confirm(&mut self, acceptance: &Acceptance) -> Result<String, AgentError> {
+        if acceptance.aip != AIP_VERSION {
+            return Err(AgentError::InvalidPairingInput("unsupported version"));
+        }
+        let issued = self.state.invites.remove(&acceptance.invite_id).ok_or(AgentError::UnknownInvite)?;
+        self.save()?;
+        if OffsetDateTime::now_utc() >= issued.expires_at {
+            return Err(AgentError::InviteExpired);
+        }
+        self.bind(&acceptance.invitee).await?;
+        self.add_pairing(acceptance.invitee.clone(), None, PairingState::AwaitingRoom)
+    }
+
+    /// P7: effective at once, with no cooperation from the peer or the relay.
+    pub async fn revoke(&mut self, pairing_id: &str) -> Result<(), AgentError> {
+        let pairing = self.state.pairings.get_mut(pairing_id).ok_or(AgentError::PairingNotActive)?;
+        pairing.state = PairingState::Revoked;
+        let room = pairing.room_id.clone();
+        self.save()?;
+        if let Some(room) = room.and_then(|r| RoomId::parse(r).ok()) {
+            self.machine.discard_room_key(&room).await.map_err(crypto_err)?;
+        }
+        Ok(())
+    }
+
+    fn add_pairing(&mut self, pin: Pin, room_id: Option<String>, state: PairingState) -> Result<String, AgentError> {
+        if self.state.pairings.values().any(|p| p.pin.user_id == pin.user_id && p.state != PairingState::Revoked) {
+            return Err(AgentError::InvalidPairingInput("already paired with this user"));
+        }
+        self.state.counter += 1;
+        let id = format!("pairing-{:04}", self.state.counter);
+        self.state.pairings.insert(id.clone(), Pairing { id: id.clone(), pin, room_id, state });
+        self.save()?;
+        Ok(id)
+    }
+
+    fn suspend(&mut self, pairing_id: &str, reason: &str) -> Result<(), AgentError> {
+        if let Some(p) = self.state.pairings.get_mut(pairing_id) {
+            if matches!(p.state, PairingState::Active | PairingState::AwaitingRoom) {
+                p.state = PairingState::Suspended(reason.to_owned());
+            }
+        }
+        self.save()
+    }
+
+    // ---- session binding (4.1) --------------------------------------------------
+
+    /// B1. The library accepts a device from the relay only if its signed device-keys
+    /// object names that user and device and is signed by the Ed25519 key it contains.
+    /// Here that key is compared with the out-of-band pin; only then is the device marked
+    /// verified, which is what binds its Curve25519 key. Any second device fails (T2).
+    async fn bind(&self, pin: &Pin) -> Result<(), AgentError> {
+        let user = UserId::parse(&pin.user_id).map_err(|_| AgentError::InvalidPairingInput("user ID"))?;
+        if user == self.user_id {
+            return Err(AgentError::BindingFailed(BindFailure::OwnIdentity));
+        }
+        self.machine.update_tracked_users([user.as_ref()]).await.map_err(crypto_err)?;
+        self.process_outgoing().await?;
+        let devices = self.machine.get_user_devices(&user, Some(Duration::from_secs(10))).await.map_err(crypto_err)?;
+        let mut devices = devices.devices();
+        let device = devices.next().ok_or(AgentError::BindingFailed(BindFailure::NoVerifiableDevice))?;
+        if devices.next().is_some() {
+            return Err(AgentError::BindingFailed(BindFailure::ExtraDevice));
+        }
+        if device.device_id().as_str() != pin.device_id {
+            return Err(AgentError::BindingFailed(BindFailure::DeviceIdMismatch));
+        }
+        if device.ed25519_key().map(|k| k.to_base64()).as_deref() != Some(pin.ed25519.as_str())
+            || device.curve25519_key().is_none()
+        {
+            return Err(AgentError::BindingFailed(BindFailure::KeyMismatch));
+        }
+        if !device.is_locally_trusted() {
+            device.set_local_trust(LocalTrust::Verified).await.map_err(crypto_err)?;
+        }
+        Ok(())
+    }
+
+    // ---- sending ----------------------------------------------------------------
+
+    /// Encrypts `envelope` for the pinned device of an active pairing and sends it.
+    pub async fn send(&mut self, pairing_id: &str, envelope: &Envelope) -> Result<(), AgentError> {
+        let pairing = self.state.pairings.get(pairing_id).ok_or(AgentError::PairingNotActive)?;
+        let (PairingState::Active, Some(room)) = (&pairing.state, &pairing.room_id) else {
+            return Err(AgentError::PairingNotActive);
+        };
+        let room = RoomId::parse(room).map_err(|_| AgentError::State("room ID".into()))?;
+        let pin = pairing.pin.clone();
+        let user = UserId::parse(&pin.user_id).map_err(|_| AgentError::State("user ID".into()))?;
+
+        // T2, P5: re-check the binding before every send; stop on any change.
+        if let Err(e) = self.bind(&pin).await {
+            if let AgentError::BindingFailed(why) = &e {
+                self.suspend(pairing_id, &why.to_string())?;
+            }
+            return Err(e);
+        }
+
+        if let Some((txn, request)) =
+            self.machine.get_missing_sessions([user.as_ref()].into_iter()).await.map_err(crypto_err)?
+        {
+            let body = json!({ "one_time_keys": request.one_time_keys, "timeout": 10_000 });
+            let v = self.transport.call(Method::Post, &format!("{CS}/keys/claim"), Some(body)).await?;
+            let response: claim_keys::v3::Response = typed(&v)?;
+            self.machine.mark_request_as_sent(&txn, &response).await.map_err(crypto_err)?;
+        }
+
+        // B7: the room key goes to locally verified devices only, i.e. the pinned one.
+        let settings =
+            EncryptionSettings { sharing_strategy: CollectStrategy::OnlyTrustedDevices, ..Default::default() };
+        let key_requests =
+            self.machine.share_room_key(&room, [user.as_ref()].into_iter(), settings).await.map_err(crypto_err)?;
+        for request in key_requests {
+            self.send_to_device(&request).await?;
+        }
+
+        let content = Raw::new(envelope.content()).map_err(crypto_err)?.cast_unchecked();
+        let encrypted = self.machine.encrypt_room_event_raw(&room, EVENT_TYPE, &content).await.map_err(crypto_err)?;
+        let body: Value = encrypted.content.deserialize_as_unchecked().map_err(crypto_err)?;
+        let path = format!("{CS}/rooms/{}/send/m.room.encrypted/{}", enc(room.as_str()), enc(TransactionId::new().as_str()));
+        self.transport.call(Method::Put, &path, Some(body)).await?;
+        Ok(())
+    }
+
+    async fn send_to_device(&self, request: &ToDeviceRequest) -> Result<(), AgentError> {
+        let path = format!(
+            "{CS}/sendToDevice/{}/{}",
+            enc(&request.event_type.to_string()),
+            enc(request.txn_id.as_str())
+        );
+        let v = self.transport.call(Method::Put, &path, Some(json!({ "messages": request.messages }))).await?;
+        let response: send_event_to_device::v3::Response = typed(&v)?;
+        self.machine.mark_request_as_sent(&request.txn_id, &response).await.map_err(crypto_err)
+    }
+
+    /// Sends what the library asks for: key uploads, key queries, to-device messages.
+    async fn process_outgoing(&self) -> Result<(), AgentError> {
+        for request in self.machine.outgoing_requests().await.map_err(crypto_err)? {
+            let id = request.request_id();
+            match request.request() {
+                AnyOutgoingRequest::KeysUpload(r) => {
+                    let mut body = serde_json::Map::new();
+                    if let Some(keys) = &r.device_keys {
+                        body.insert("device_keys".into(), serde_json::to_value(keys).map_err(crypto_err)?);
+                    }
+                    if !r.one_time_keys.is_empty() {
+                        body.insert("one_time_keys".into(), serde_json::to_value(&r.one_time_keys).map_err(crypto_err)?);
+                    }
+                    if !r.fallback_keys.is_empty() {
+                        body.insert("fallback_keys".into(), serde_json::to_value(&r.fallback_keys).map_err(crypto_err)?);
+                    }
+                    let v = self.transport.call(Method::Post, &format!("{CS}/keys/upload"), Some(body.into())).await?;
+                    let response: upload_keys::v3::Response = typed(&v)?;
+                    self.machine.mark_request_as_sent(id, &response).await.map_err(crypto_err)?;
+                }
+                AnyOutgoingRequest::KeysQuery(r) => {
+                    let body = json!({ "device_keys": r.device_keys, "timeout": 10_000 });
+                    let v = self.transport.call(Method::Post, &format!("{CS}/keys/query"), Some(body)).await?;
+                    let response: get_keys::v3::Response = typed(&v)?;
+                    self.machine.mark_request_as_sent(id, &response).await.map_err(crypto_err)?;
+                }
+                AnyOutgoingRequest::KeysClaim(r) => {
+                    let body = json!({ "one_time_keys": r.one_time_keys, "timeout": 10_000 });
+                    let v = self.transport.call(Method::Post, &format!("{CS}/keys/claim"), Some(body)).await?;
+                    let response: claim_keys::v3::Response = typed(&v)?;
+                    self.machine.mark_request_as_sent(id, &response).await.map_err(crypto_err)?;
+                }
+                AnyOutgoingRequest::ToDeviceRequest(r) => self.send_to_device(r).await?,
+                // Cross-signing uploads and in-room verification are not part of 0.1.
+                AnyOutgoingRequest::SignatureUpload(_) | AnyOutgoingRequest::RoomMessage(_) => {
+                    return Err(AgentError::Protocol("unexpected request from the encryption library"));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    // ---- receiving --------------------------------------------------------------
+
+    /// One `/sync` round: feeds key material to the library, joins the room of a
+    /// pairing that is waiting for it, and returns the authenticated envelopes.
+    pub async fn sync_once(&mut self, timeout_ms: u32) -> Result<Vec<Received>, AgentError> {
+        let mut path = format!("{CS}/sync?timeout={timeout_ms}");
+        if let Some(since) = &self.state.since {
+            path.push_str(&format!("&since={}", enc(since)));
+        }
+        let v = self.transport.call(Method::Get, &path, None).await?;
+        let next_batch = v.get("next_batch").and_then(Value::as_str).ok_or(AgentError::Protocol("sync"))?.to_owned();
+
+        let to_device_events: Vec<Raw<AnyToDeviceEvent>> = field(&v, &["to_device", "events"])?;
+        let device_lists: DeviceLists = field(&v, &["device_lists"])?;
+        let one_time_keys_counts: BTreeMap<OneTimeKeyAlgorithm, UInt> = field(&v, &["device_one_time_keys_count"])?;
+        let fallback: Option<Vec<OneTimeKeyAlgorithm>> = match v.get("device_unused_fallback_key_types") {
+            Some(x) if !x.is_null() => Some(serde_json::from_value(x.clone()).map_err(|_| AgentError::Protocol("sync"))?),
+            _ => None,
+        };
+        self.machine
+            .receive_sync_changes(
+                EncryptionSyncChanges {
+                    to_device_events,
+                    changed_devices: &device_lists,
+                    one_time_keys_counts: &one_time_keys_counts,
+                    unused_fallback_keys: fallback.as_deref(),
+                    next_batch_token: Some(next_batch.clone()),
+                },
+                &DECRYPTION,
+            )
+            .await
+            .map_err(crypto_err)?;
+        self.process_outgoing().await?;
+
+        // T2, P5: a changed device list for a paired user must still match the pin.
+        let changed: Vec<(String, Pin)> = self
+            .state
+            .pairings
+            .values()
+            .filter(|p| matches!(p.state, PairingState::Active | PairingState::AwaitingRoom))
+            .filter(|p| device_lists.changed.iter().any(|u| u.as_str() == p.pin.user_id))
+            .map(|p| (p.id.clone(), p.pin.clone()))
+            .collect();
+        for (id, pin) in changed {
+            match self.bind(&pin).await {
+                Ok(()) => {}
+                Err(AgentError::BindingFailed(why)) => self.suspend(&id, &why.to_string())?,
+                Err(e) => return Err(e),
+            }
+        }
+
+        self.join_awaited_rooms(&v).await?;
+
+        let mut received = Vec::new();
+        let joined = v.pointer("/rooms/join").and_then(Value::as_object).cloned().unwrap_or_default();
+        for (room_id, room) in &joined {
+            // Rooms that belong to no pairing are ignored entirely (P6).
+            let Some(pairing_id) =
+                self.state.pairings.values().find(|p| p.room_id.as_deref() == Some(room_id)).map(|p| p.id.clone())
+            else {
+                continue;
+            };
+            let events = |key: &str| room.pointer(key).and_then(Value::as_array).cloned().unwrap_or_default();
+            let timeline = events("/timeline/events");
+            for event in events("/state/events").iter().chain(&timeline) {
+                self.check_membership(&pairing_id, event)?;
+            }
+            for event in &timeline {
+                if let Some(parsed) = self.accept_event(&pairing_id, room_id, event).await? {
+                    match parsed {
+                        Parsed::Unsupported { request_id } => {
+                            let reply = Envelope::unsupported(TransactionId::new().as_str(), &request_id);
+                            self.send(&pairing_id, &reply).await?;
+                        }
+                        Parsed::Drop(why) => self.dropped.push(DropReason::Envelope(why)),
+                        parsed => received.push(Received { pairing_id: pairing_id.clone(), parsed }),
+                    }
+                }
+            }
+        }
+
+        self.state.since = Some(next_batch);
+        self.save()?;
+        Ok(received)
+    }
+
+    /// Joins a room only when a pairing is waiting for it and the invitation comes from
+    /// that pairing's pinned user. The relay controls invitations, so joining proves
+    /// nothing: events in the room are still accepted only under B3 and B4.
+    async fn join_awaited_rooms(&mut self, sync: &Value) -> Result<(), AgentError> {
+        let Some(invites) = sync.pointer("/rooms/invite").and_then(Value::as_object) else { return Ok(()) };
+        for (room_id, invite) in invites {
+            let inviter = invite
+                .pointer("/invite_state/events")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .find(|e| {
+                    e["type"] == "m.room.member"
+                        && e["state_key"] == self.user_id.as_str()
+                        && e["content"]["membership"] == "invite"
+                })
+                .and_then(|e| e["sender"].as_str());
+            let Some(pairing) = self
+                .state
+                .pairings
+                .values_mut()
+                .find(|p| p.state == PairingState::AwaitingRoom && Some(p.pin.user_id.as_str()) == inviter)
+            else {
+                continue;
+            };
+            if RoomId::parse(room_id).is_err() {
+                continue;
+            }
+            self.transport.call(Method::Post, &format!("{CS}/rooms/{}/join", enc(room_id)), Some(json!({}))).await?;
+            pairing.room_id = Some(room_id.clone());
+            pairing.state = PairingState::Active;
+            self.save()?;
+        }
+        Ok(())
+    }
+
+    /// T2: exactly two members. Anyone else joining or being invited stops the pairing.
+    fn check_membership(&mut self, pairing_id: &str, event: &Value) -> Result<(), AgentError> {
+        if event["type"] != "m.room.member" {
+            return Ok(());
+        }
+        let Some(pairing) = self.state.pairings.get(pairing_id) else { return Ok(()) };
+        let member = event["state_key"].as_str().unwrap_or_default();
+        let present = matches!(event["content"]["membership"].as_str(), Some("join" | "invite" | "knock"));
+        if present && member != self.user_id.as_str() && member != pairing.pin.user_id {
+            self.suspend(pairing_id, "a third member appeared in the pairing room")?;
+        }
+        Ok(())
+    }
+
+    /// B2 to B6 for one timeline event. `Ok(None)` means the event was discarded, or was
+    /// not a message at all; nothing after this function sees a discarded event.
+    async fn accept_event(
+        &mut self,
+        pairing_id: &str,
+        room_id: &str,
+        event: &Value,
+    ) -> Result<Option<Parsed>, AgentError> {
+        let event_type = event["type"].as_str().unwrap_or_default();
+        let sender = event["sender"].as_str().unwrap_or_default();
+        if sender == self.user_id.as_str() {
+            return Ok(None);
+        }
+        if event_type == EVENT_TYPE {
+            return self.drop_event(DropReason::NotEncrypted);
+        }
+        if event_type != "m.room.encrypted" {
+            return Ok(None);
+        }
+        let Some(pairing) = self.state.pairings.get(pairing_id) else { return Ok(None) };
+        if pairing.state != PairingState::Active {
+            return self.drop_event(DropReason::PairingNotActive);
+        }
+        let pin = pairing.pin.clone();
+        // B4: the sender is the pinned user ID.
+        if sender != pin.user_id {
+            return self.drop_event(DropReason::UnpairedSender);
+        }
+        let (Ok(room), Ok(user)) = (RoomId::parse(room_id), UserId::parse(&pin.user_id)) else {
+            return self.drop_event(DropReason::RoomMismatch);
+        };
+        let Ok(raw) = serde_json::from_value::<Raw<EncryptedEvent>>(event.clone()) else {
+            return self.drop_event(DropReason::Undecryptable);
+        };
+
+        // B3, B4: the library finds the Megolm session by this room and the session ID,
+        // and rejects a payload whose room differs. `sender_key` and `device_id` in the
+        // cleartext are not used to pick the session (B5).
+        let decrypted = match self.machine.decrypt_room_event(&raw, &room, &DECRYPTION).await {
+            Ok(d) => d,
+            Err(MegolmError::Store(e)) => return Err(crypto_err(e)),
+            Err(_) => return self.drop_event(DropReason::Undecryptable),
+        };
+
+        // B2: the library's verdict on who sent it, then the pin once more.
+        let info = &decrypted.encryption_info;
+        let device_id: &DeviceId = pin.device_id.as_str().into();
+        let device = self.machine.get_device(&user, device_id, None).await.map_err(crypto_err)?;
+        let bound = device.as_ref().is_some_and(|d| {
+            d.is_locally_trusted()
+                && d.ed25519_key().map(|k| k.to_base64()).as_deref() == Some(pin.ed25519.as_str())
+                && session_curve25519(info).is_some()
+                && d.curve25519_key().map(|k| k.to_base64()) == session_curve25519(info)
+        });
+        let verified = matches!(info.verification_state, matrix_sdk_crypto::types::VerificationState::Verified)
+            && info.sender == user
+            && info.sender_device.as_deref() == Some(device_id);
+        if !(bound && verified) {
+            return self.drop_event(DropReason::UnverifiedSender);
+        }
+
+        let plain: Value = decrypted.event.deserialize_as_unchecked().map_err(crypto_err)?;
+        if plain["room_id"] != room_id {
+            return self.drop_event(DropReason::RoomMismatch);
+        }
+        if plain["type"] != EVENT_TYPE {
+            return self.drop_event(DropReason::WrongEventType);
+        }
+        Ok(Some(envelope::parse(&plain["content"])))
+    }
+
+    fn drop_event(&mut self, why: DropReason) -> Result<Option<Parsed>, AgentError> {
+        self.dropped.push(why);
+        Ok(None)
+    }
+
+    fn save(&self) -> Result<(), AgentError> {
+        let tmp = self.dir.join("state.json.tmp");
+        std::fs::write(&tmp, serde_json::to_vec_pretty(&self.state).map_err(state_err)?).map_err(state_err)?;
+        std::fs::rename(tmp, self.dir.join("state.json")).map_err(state_err)
+    }
+}
+
+fn session_curve25519(info: &matrix_sdk_crypto::types::EncryptionInfo) -> Option<String> {
+    match &info.algorithm_info {
+        matrix_sdk_crypto::types::AlgorithmInfo::MegolmV1AesSha2 { curve25519_key, .. } => Some(curve25519_key.clone()),
+        _ => None,
+    }
+}
+
+fn typed<R: IncomingResponse>(body: &Value) -> Result<R, AgentError> {
+    let bytes = serde_json::to_vec(body).map_err(|_| AgentError::Protocol("response body"))?;
+    let response = http::Response::builder()
+        .status(200)
+        .header(http::header::CONTENT_TYPE, "application/json")
+        .body(bytes.as_slice())
+        .map_err(|_| AgentError::Protocol("response body"))?;
+    R::try_from_http_response(response).map_err(|_| AgentError::Protocol("typed response"))
+}
+
+fn field<D: serde::de::DeserializeOwned + Default>(v: &Value, path: &[&str]) -> Result<D, AgentError> {
+    let mut cur = v;
+    for key in path {
+        match cur.get(key) {
+            Some(next) if !next.is_null() => cur = next,
+            _ => return Ok(D::default()),
+        }
+    }
+    serde_json::from_value(cur.clone()).map_err(|_| AgentError::Protocol("sync"))
+}
+
+/// Percent-encodes one path or query component.
+fn enc(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+fn crypto_err(e: impl std::fmt::Display) -> AgentError {
+    AgentError::Crypto(e.to_string())
+}
+
+fn state_err(e: impl std::fmt::Display) -> AgentError {
+    AgentError::State(e.to_string())
+}
+
+#[allow(dead_code)]
+fn _assert_room_id_type(_: OwnedRoomId) {}
