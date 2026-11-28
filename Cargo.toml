@@ -8,6 +8,14 @@ description = "Agent Inbox Protocol: paired agents exchanging end-to-end encrypt
 repository = "https://github.com/Nepiii/agent-inbox-protocol"
 publish = false
 
+[features]
+# Exposes `Agent::send_unguarded` to the transport tests. Never enabled in a normal build.
+test-support = []
+
+[[test]]
+name = "exchange"
+required-features = ["test-support"]
+
 [dependencies]
 # Encryption is done only by the matrix-sdk crates (spec T6). Exact pins; evidence and
 # limits are in docs/decisions/001-transport.md.
@@ -26,4 +34,4 @@ thiserror = "2"
 time = { version = "0.3", features = ["formatting", "parsing", "serde"] }
 
 [dev-dependencies]
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "test-util"] }

@@ -6,5 +6,10 @@ cd "$(git rev-parse --show-toplevel)"
 scripts/dev-toolchain.sh
 scripts/test-relay.sh
 scripts/cargo.sh fmt --check
-scripts/cargo.sh clippy --locked --all-targets -- -D warnings
-scripts/cargo.sh test --locked
+# The normal build: no test-only API. Its doc tests include two that must NOT compile
+# (a reply sent outside the release gate; a reply permit made outside the gate).
+scripts/cargo.sh clippy --locked -- -D warnings
+scripts/cargo.sh test --locked --doc
+# Everything else, with the transport tests' general send enabled.
+scripts/cargo.sh clippy --locked --all-targets --features test-support -- -D warnings
+scripts/cargo.sh test --locked --features test-support --lib --tests

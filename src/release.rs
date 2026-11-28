@@ -46,28 +46,68 @@ pub trait AlertSurface {
 
 // ---- the transport, as this layer sees it ----------------------------------------------
 
-#[derive(Debug, thiserror::Error)]
-#[error("the reply could not be handed to the transport: {0}")]
-pub struct OutboxError(pub String);
+/// A reply that has passed the gate, on its way into encryption. It can only be created
+/// inside this module, by the gate, so holding one is the only way to call
+/// [`Outbox::commit_reply`]: no other code can ask a transport to send a reply.
+pub struct Approved<'a> {
+    pairing_id: &'a str,
+    request_id: &'a str,
+    task_json: &'a str,
+    not_after: OffsetDateTime,
+}
 
-/// The encrypted channel to paired agents. The release gate is the only caller of
-/// `send_reply`: a reply reaches the transport from inside the gate or not at all.
+impl Approved<'_> {
+    pub fn pairing_id(&self) -> &str {
+        self.pairing_id
+    }
+    pub fn request_id(&self) -> &str {
+        self.request_id
+    }
+    /// The reply `task` as the exact bytes that were digested for approval (RFC 8785
+    /// canonical JSON). The transport encrypts these bytes; it does not re-serialise them.
+    pub fn task_json(&self) -> &str {
+        self.task_json
+    }
+    /// The request's `expiresAt`. The transport must not commit at or after this time,
+    /// judged on its own clock at the moment of encryption (G2).
+    pub fn not_after(&self) -> OffsetDateTime {
+        self.not_after
+    }
+}
+
+/// Why a transport did not commit. In every case nothing was encrypted.
+#[derive(Debug, PartialEq, Eq)]
+pub enum NotCommitted {
+    /// The deadline had passed at the moment of encryption.
+    Expired,
+    /// The pairing is revoked or its session binding no longer holds.
+    PairingGone,
+    /// Something else failed before encryption (for example the relay is unreachable).
+    Unavailable(String),
+}
+
+/// The encrypted channel to paired agents.
+///
+/// **Commit** means: encrypted for exactly that pairing and stored by the transport as
+/// ciphertext. It is the point of no return (G10). Delivery to the relay happens after
+/// it, may fail and be retried, and involves only that ciphertext; the release layer is
+/// not told about it and keeps nothing once a reply is committed.
 pub trait Outbox {
     /// G1: the pairing is active (not revoked, not halted).
     fn pairing_active(&self, pairing_id: &str) -> bool;
-    /// Encrypts and sends exactly this reply `task` to that pairing. The transport
-    /// re-checks its own session binding before it encrypts and fails if it does not hold.
-    fn send_reply(
+    /// Commits exactly this reply. The transport re-checks its session binding and the
+    /// deadline immediately before encrypting.
+    fn commit_reply(
         &mut self,
-        pairing_id: &str,
-        task: &Value,
-    ) -> impl Future<Output = Result<(), OutboxError>>;
-    /// Sends the uniform refusal for a request (D1).
-    fn send_refusal(
+        reply: Approved<'_>,
+    ) -> impl Future<Output = Result<(), NotCommitted>>;
+    /// Commits the uniform refusal for a request (D1), under the same deadline rule.
+    fn commit_refusal(
         &mut self,
         pairing_id: &str,
         request_id: &str,
-    ) -> impl Future<Output = Result<(), OutboxError>>;
+        not_after: OffsetDateTime,
+    ) -> impl Future<Output = Result<(), NotCommitted>>;
 }
 
 // ---- records ---------------------------------------------------------------------------
@@ -82,8 +122,8 @@ pub enum ReleaseError {
     StaleReview,
     #[error("a reply for this pairing and request is already held")]
     AlreadyHeld,
-    #[error(transparent)]
-    Outbox(#[from] OutboxError),
+    #[error("the transport could not take the reply now: {0}")]
+    Unavailable(String),
 }
 
 /// A2: SHA-256 over the reply `task` in RFC 8785 canonical form, as lower-case hex.
@@ -174,6 +214,15 @@ pub struct World<'a, R: Rules, F: FactScopes> {
 struct Held {
     item: ReleaseItem,
     revision: u64,
+    /// The snapshot as canonical JSON text. These bytes are what the digest covers and
+    /// what is handed to the transport. Made when the revision is made.
+    frozen: String,
+}
+
+fn freeze(snapshot: &Value) -> Result<String, ReleaseError> {
+    let bytes = serde_json_canonicalizer::to_vec(snapshot)
+        .map_err(|e| ReleaseError::Canonical(e.to_string()))?;
+    String::from_utf8(bytes).map_err(|e| ReleaseError::Canonical(e.to_string()))
 }
 
 /// The owner's local desk: replies waiting for a decision, and the decisions. Every
@@ -203,6 +252,10 @@ fn verdict<R: Rules, F: FactScopes>(
     // G2.
     if world.time >= item.expires_at {
         return Verdict::Discard;
+    }
+    // The frozen bytes are the snapshot. If they are not, nothing here can be trusted.
+    if freeze(&item.snapshot).ok().as_deref() != Some(held.frozen.as_str()) {
+        return Verdict::Refuse;
     }
     // G3: the snapshot answers this request and stays inside its project.
     let reply = &item.snapshot["metadata"][REPLY_EXT];
@@ -320,8 +373,16 @@ impl Desk {
         if self.held.contains_key(&key) {
             return Err(ReleaseError::AlreadyHeld);
         }
+        let frozen = freeze(&item.snapshot)?;
         let revision = self.next_revision();
-        self.held.insert(key.clone(), Held { item, revision });
+        self.held.insert(
+            key.clone(),
+            Held {
+                item,
+                revision,
+                frozen,
+            },
+        );
         let released = self.release(&key, world, outbox).await?;
         if released == Released::Held {
             alerts.notify(alert().to_string().as_bytes());
@@ -432,16 +493,19 @@ impl Desk {
             return Err(ReleaseError::NotHeld);
         };
         part["text"] = json!(text);
+        held.frozen = freeze(&held.item.snapshot)?;
         held.revision = revision;
         self.records.remove(key);
         Ok(revision)
     }
 
-    /// The gate and the hand-over, as one step (G10, G11). While this runs the desk is
+    /// The gate and the commit, as one step (G10, G11). While this runs the desk is
     /// borrowed mutably, the rules and facts immutably and the outbox mutably, so no
     /// approval, decline, edit, rule change, fact change or other send can come between
-    /// the checks and the hand-over of the snapshot. The snapshot handed over is the one
-    /// stored in the item; it is not copied out, edited or returned.
+    /// the checks and the commit. What is committed is the frozen text stored with the
+    /// item; nothing that passed the gate is copied out or returned. Once the transport
+    /// has committed, the item and its record are destroyed: from then on only the
+    /// transport's ciphertext exists.
     pub async fn release<R: Rules, F: FactScopes, O: Outbox>(
         &mut self,
         key: &ItemKey,
@@ -454,53 +518,67 @@ impl Desk {
             self.forget(key);
             return Ok(Released::Discarded);
         }
-        match verdict(held, self.records.get(key), world) {
-            Verdict::Hold => Ok(Released::Held),
+        let not_after = held.item.expires_at;
+        let committed = match verdict(held, self.records.get(key), world) {
+            Verdict::Hold => return Ok(Released::Held),
             Verdict::Discard => {
+                self.forget(key);
+                return Ok(Released::Discarded);
+            }
+            Verdict::Refuse => {
+                // The reply is destroyed whatever becomes of the refusal.
+                self.forget(key);
+                return match outbox
+                    .commit_refusal(&key.pairing_id, &key.request_id, not_after)
+                    .await
+                {
+                    Ok(()) => Ok(Released::Refused),
+                    Err(NotCommitted::Expired | NotCommitted::PairingGone) => {
+                        Ok(Released::Discarded)
+                    }
+                    Err(NotCommitted::Unavailable(why)) => Err(ReleaseError::Unavailable(why)),
+                };
+            }
+            Verdict::Send => {
+                let reply = Approved {
+                    pairing_id: &key.pairing_id,
+                    request_id: &key.request_id,
+                    task_json: &held.frozen,
+                    not_after,
+                };
+                outbox.commit_reply(reply).await
+            }
+        };
+        match committed {
+            Ok(()) => {
+                self.forget(key);
+                Ok(Released::Sent)
+            }
+            // The deadline passed, or the binding failed, at the moment of encryption.
+            Err(NotCommitted::Expired | NotCommitted::PairingGone) => {
                 self.forget(key);
                 Ok(Released::Discarded)
             }
-            Verdict::Refuse => {
-                self.forget(key);
-                outbox
-                    .send_refusal(&key.pairing_id, &key.request_id)
-                    .await?;
-                Ok(Released::Refused)
-            }
-            Verdict::Send => match outbox
-                .send_reply(&key.pairing_id, &held.item.snapshot)
-                .await
-            {
-                Ok(()) => {
-                    self.forget(key);
-                    Ok(Released::Sent)
-                }
-                // The transport refused at its own binding check: the pairing is gone.
-                Err(_) if !outbox.pairing_active(&key.pairing_id) => {
-                    self.forget(key);
-                    Ok(Released::Discarded)
-                }
-                // Otherwise the reply was not sent and stays held; the caller may retry.
-                Err(e) => Err(e.into()),
-            },
+            // Nothing was encrypted; the reply stays held and can be tried again.
+            Err(NotCommitted::Unavailable(why)) => Err(ReleaseError::Unavailable(why)),
         }
     }
 
-    /// G12: puts every held reply through the gate again. To be called after any change
-    /// of a rule, a fact or a pairing, and when [`Desk::next_expiry`] is reached. Replies
-    /// that are still waiting for the owner stay; everything else is resolved.
+    /// G12: puts every held reply through the gate again, each on its own: a failure for
+    /// one does not stop the others from being sent, refused or discarded. Replies that
+    /// are still waiting for the owner stay held.
     pub async fn reevaluate<R: Rules, F: FactScopes, O: Outbox>(
         &mut self,
         world: &World<'_, R, F>,
         outbox: &mut O,
-    ) -> Result<Vec<(ItemKey, Released)>, ReleaseError> {
+    ) -> Vec<(ItemKey, Result<Released, ReleaseError>)> {
         let keys: Vec<ItemKey> = self.held.keys().cloned().collect();
         let mut results = Vec::new();
         for key in keys {
-            let released = self.release(&key, world, outbox).await?;
+            let released = self.release(&key, world, outbox).await;
             results.push((key, released));
         }
-        Ok(results)
+        results
     }
 
     fn forget(&mut self, key: &ItemKey) {
@@ -543,6 +621,12 @@ mod tests {
     }
 
     fn held() -> Held {
+        let mut held = unfrozen();
+        held.frozen = freeze(&held.item.snapshot).unwrap();
+        held
+    }
+
+    fn unfrozen() -> Held {
         let snapshot = json!({
             "id": "task-1",
             "status": { "state": "TASK_STATE_COMPLETED" },
@@ -557,6 +641,7 @@ mod tests {
         });
         Held {
             revision: 1,
+            frozen: String::new(),
             item: ReleaseItem {
                 pairing_id: "pairing-0001".into(),
                 request_id: "req-1".into(),

@@ -152,6 +152,39 @@ struct State {
     /// for a store that never had an identity.
     #[serde(default)]
     identity: Option<OwnIdentity>,
+    /// Encrypted events that are committed but not yet accepted by the relay. Ciphertext
+    /// only: the plaintext of a queued event no longer exists outside the peer's keys.
+    #[serde(default)]
+    outgoing: Vec<Outgoing>,
+}
+
+/// One encrypted room event waiting for the relay. The transaction ID makes a retry
+/// idempotent on the relay.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Outgoing {
+    room_id: String,
+    txn_id: String,
+    content: Value,
+}
+
+/// Why nothing was committed. In every case no ciphertext exists and nothing was queued.
+enum NotQueued {
+    /// The deadline passed before encryption.
+    Expired,
+    Agent(AgentError),
+}
+
+impl From<AgentError> for NotQueued {
+    fn from(e: AgentError) -> Self {
+        Self::Agent(e)
+    }
+}
+
+impl From<TransportError> for NotQueued {
+    fn from(e: TransportError) -> Self {
+        Self::Agent(e.into())
+    }
 }
 
 /// Unpadded base64 Ed25519 public keys.
@@ -1052,8 +1085,77 @@ impl<T: Transport> Agent<T> {
 
     // ---- sending ----------------------------------------------------------------
 
-    /// Encrypts `envelope` for the pinned device of an active pairing and sends it.
-    pub async fn send(&mut self, pairing_id: &str, envelope: &Envelope) -> Result<(), AgentError> {
+    /// Sends a request to a paired agent (spec section 6).
+    pub async fn send_request(
+        &mut self,
+        pairing_id: &str,
+        message: Value,
+    ) -> Result<(), AgentError> {
+        self.send(pairing_id, &Envelope::request(message)).await
+    }
+
+    /// Sends any envelope, with no release gate in front. For tests of the transport
+    /// only: it is not compiled into a normal build, where a reply can leave only through
+    /// the release gate ([`crate::release::Outbox`]).
+    #[cfg(feature = "test-support")]
+    pub async fn send_unguarded(
+        &mut self,
+        pairing_id: &str,
+        envelope: &Envelope,
+    ) -> Result<(), AgentError> {
+        self.send(pairing_id, envelope).await
+    }
+
+    /// Events committed (encrypted and stored) but not yet accepted by the relay.
+    pub fn pending_outgoing(&self) -> usize {
+        self.state.outgoing.len()
+    }
+
+    /// Commits an envelope and tries to deliver it. An error after the commit means the
+    /// event is queued and will be delivered by a later [`Agent::flush_outgoing`] or sync.
+    async fn send(&mut self, pairing_id: &str, envelope: &Envelope) -> Result<(), AgentError> {
+        let content = serde_json::to_string(envelope.content()).map_err(crypto_err)?;
+        match self.commit(pairing_id, &content, None).await {
+            Ok(()) => self.flush_outgoing().await,
+            Err(NotQueued::Agent(e)) => Err(e),
+            Err(NotQueued::Expired) => Err(AgentError::Protocol("deadline passed")),
+        }
+    }
+
+    /// Delivers queued ciphertext to the relay, oldest first, and stops at the first
+    /// failure. Nothing here involves plaintext or a decision: these events were
+    /// committed earlier.
+    pub async fn flush_outgoing(&mut self) -> Result<(), AgentError> {
+        self.ensure_running()?;
+        while let Some(next) = self.state.outgoing.first().cloned() {
+            let path = format!(
+                "{CS}/rooms/{}/send/m.room.encrypted/{}",
+                enc(&next.room_id),
+                enc(&next.txn_id)
+            );
+            self.transport
+                .call(Method::Put, &path, Some(next.content))
+                .await?;
+            self.state.outgoing.remove(0);
+            self.save()?;
+        }
+        Ok(())
+    }
+
+    /// Everything up to and including the commit point of one event: the binding is
+    /// re-checked against the relay, the room key is shared with exactly the pinned
+    /// device, the deadline (if any) is checked on this agent's own clock at this moment,
+    /// the content is encrypted exactly as given, and the ciphertext is written to the
+    /// agent's state. `content_json` is used byte for byte as the event content.
+    ///
+    /// `Err` means nothing was encrypted and nothing queued. `Ok` means committed: from
+    /// here on only ciphertext exists for this event, and delivery is a separate matter.
+    async fn commit(
+        &mut self,
+        pairing_id: &str,
+        content_json: &str,
+        not_after: Option<OffsetDateTime>,
+    ) -> Result<(), NotQueued> {
         self.ensure_running()?;
         let pairing = self
             .state
@@ -1061,7 +1163,7 @@ impl<T: Transport> Agent<T> {
             .get(pairing_id)
             .ok_or(AgentError::PairingNotActive)?;
         let (PairingState::Active, Some(room)) = (&pairing.state, &pairing.room_id) else {
-            return Err(AgentError::PairingNotActive);
+            return Err(AgentError::PairingNotActive.into());
         };
         let room = RoomId::parse(room).map_err(|_| AgentError::State("room ID".into()))?;
         let pin = pairing.pin.clone();
@@ -1069,7 +1171,7 @@ impl<T: Transport> Agent<T> {
 
         // T2, P5: re-check the binding before every send; halt on any change.
         if let Err(e) = self.bind(&pin, false).await {
-            return self.halt(pairing_id, e);
+            return self.halt(pairing_id, e).map_err(NotQueued::from);
         }
 
         if let Some((txn, request)) = self
@@ -1112,18 +1214,27 @@ impl<T: Transport> Agent<T> {
                 .discard_room_key(&room)
                 .await
                 .map_err(crypto_err)?;
-            return self.halt(
-                pairing_id,
-                AgentError::BindingFailed(BindFailure::RecipientMismatch),
-            );
+            return self
+                .halt(
+                    pairing_id,
+                    AgentError::BindingFailed(BindFailure::RecipientMismatch),
+                )
+                .map_err(NotQueued::from);
         }
         for request in key_requests {
             self.send_to_device(&request).await?;
         }
 
-        let content = Raw::new(envelope.content())
-            .map_err(crypto_err)?
-            .cast_unchecked();
+        // The deadline is checked here, after the relay round-trips above and immediately
+        // before encryption, on this agent's clock.
+        if not_after.is_some_and(|deadline| OffsetDateTime::now_utc() >= deadline) {
+            return Err(NotQueued::Expired);
+        }
+        // The given bytes become the event content as they are; they are not parsed and
+        // serialised again on the way into the encryption library.
+        let raw = serde_json::value::RawValue::from_string(content_json.to_owned())
+            .map_err(crypto_err)?;
+        let content = Raw::<Value>::from_json(raw).cast_unchecked();
         let encrypted = self
             .machine
             .encrypt_room_event_raw(&room, EVENT_TYPE, &content)
@@ -1152,10 +1263,12 @@ impl<T: Transport> Agent<T> {
                 .discard_room_key(&room)
                 .await
                 .map_err(crypto_err)?;
-            return self.halt(
-                pairing_id,
-                AgentError::BindingFailed(BindFailure::RecipientMismatch),
-            );
+            return self
+                .halt(
+                    pairing_id,
+                    AgentError::BindingFailed(BindFailure::RecipientMismatch),
+                )
+                .map_err(NotQueued::from);
         }
         if batch == KeyBatch::ExactlyPinned {
             if let Some(p) = self.state.pairings.get_mut(pairing_id) {
@@ -1163,12 +1276,13 @@ impl<T: Transport> Agent<T> {
             }
             self.save()?;
         }
-        let path = format!(
-            "{CS}/rooms/{}/send/m.room.encrypted/{}",
-            enc(room.as_str()),
-            enc(TransactionId::new().as_str())
-        );
-        self.transport.call(Method::Put, &path, Some(body)).await?;
+        // Commit point: the ciphertext is in the agent's state on stable storage.
+        self.state.outgoing.push(Outgoing {
+            room_id: room.to_string(),
+            txn_id: TransactionId::new().to_string(),
+            content: body,
+        });
+        self.save()?;
         Ok(())
     }
 
@@ -1288,6 +1402,8 @@ impl<T: Transport> Agent<T> {
     /// pairing that is waiting for it, and returns the authenticated envelopes.
     pub async fn sync_once(&mut self, timeout_ms: u32) -> Result<Vec<Received>, AgentError> {
         self.ensure_running()?;
+        // Committed ciphertext that the relay has not taken yet goes first.
+        self.flush_outgoing().await?;
         let mut path = format!("{CS}/sync?timeout={timeout_ms}");
         if let Some(since) = &self.state.since {
             path.push_str(&format!("&since={}", enc(since)));
@@ -1739,33 +1855,66 @@ impl KeyAnswer {
     }
 }
 
-/// The agent as the release layer's way out (spec 8.5). `send` re-checks the session
-/// binding against the relay before it encrypts and halts the pairing if it does not
-/// hold, so G1 is enforced again at the moment of encryption.
+/// The agent as the release layer's way out (spec 8.5). A reply can be committed only
+/// with a permit that the release gate alone can create. Committing re-checks the session
+/// binding against the relay, then the deadline on this agent's clock, then encrypts the
+/// permit's bytes as they are and stores the ciphertext; delivery follows and is retried
+/// from that ciphertext if it fails.
 impl<T: Transport> crate::release::Outbox for Agent<T> {
     fn pairing_active(&self, pairing_id: &str) -> bool {
         self.pairing_state(pairing_id) == Some(&PairingState::Active)
     }
 
-    async fn send_reply(
+    async fn commit_reply(
         &mut self,
-        pairing_id: &str,
-        task: &Value,
-    ) -> Result<(), crate::release::OutboxError> {
-        self.send(pairing_id, &Envelope::reply(task.clone()))
+        reply: crate::release::Approved<'_>,
+    ) -> Result<(), crate::release::NotCommitted> {
+        // Only the outer object is built here; the task is the permit's bytes, untouched.
+        let content = format!(
+            r#"{{"aip":"{AIP_VERSION}","body":{{"task":{}}},"kind":"reply"}}"#,
+            reply.task_json()
+        );
+        let pairing_id = reply.pairing_id().to_owned();
+        self.commit_for_release(&pairing_id, &content, reply.not_after())
             .await
-            .map_err(|e| crate::release::OutboxError(e.to_string()))
     }
 
-    async fn send_refusal(
+    async fn commit_refusal(
         &mut self,
         pairing_id: &str,
         request_id: &str,
-    ) -> Result<(), crate::release::OutboxError> {
+        not_after: OffsetDateTime,
+    ) -> Result<(), crate::release::NotCommitted> {
         let refusal = Envelope::refusal(TransactionId::new().as_str(), request_id);
-        self.send(pairing_id, &refusal)
+        let content = serde_json::to_string(refusal.content())
+            .map_err(|e| crate::release::NotCommitted::Unavailable(e.to_string()))?;
+        self.commit_for_release(pairing_id, &content, not_after)
             .await
-            .map_err(|e| crate::release::OutboxError(e.to_string()))
+    }
+}
+
+impl<T: Transport> Agent<T> {
+    async fn commit_for_release(
+        &mut self,
+        pairing_id: &str,
+        content_json: &str,
+        not_after: OffsetDateTime,
+    ) -> Result<(), crate::release::NotCommitted> {
+        use crate::release::NotCommitted;
+        match self.commit(pairing_id, content_json, Some(not_after)).await {
+            Ok(()) => {
+                // Committed. Delivery is best effort now and retried later from ciphertext.
+                let _ = self.flush_outgoing().await;
+                Ok(())
+            }
+            Err(NotQueued::Expired) => Err(NotCommitted::Expired),
+            Err(NotQueued::Agent(_))
+                if self.pairing_state(pairing_id) != Some(&PairingState::Active) =>
+            {
+                Err(NotCommitted::PairingGone)
+            }
+            Err(NotQueued::Agent(e)) => Err(NotCommitted::Unavailable(e.to_string())),
+        }
     }
 }
 

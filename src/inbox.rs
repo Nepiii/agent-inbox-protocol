@@ -819,6 +819,16 @@ impl<F: FactSource, R: Rules> Responder<'_, F, R> {
     }
 }
 
+/// The `expiresAt` a request states, if it states one that can be read.
+pub fn expiry_of(message: &Value) -> Option<OffsetDateTime> {
+    let stated = message
+        .get("metadata")?
+        .get(REQUEST_EXT)?
+        .get("expiresAt")?
+        .as_str()?;
+    OffsetDateTime::parse(stated, &Rfc3339).ok()
+}
+
 /// The fields of a request this module acts on (section 6).
 struct Request {
     id: String,

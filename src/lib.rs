@@ -6,10 +6,44 @@
 //! composed reply), and [`release`] holds replies for the owner, binds approval to the exact
 //! reply and decides at the release gate (8.4 to 8.6). Both are independent of the transport.
 
+//!
+//! # A reply leaves only through the release gate
+//!
+//! In a normal build the agent offers `send_request` and nothing that sends an arbitrary
+//! envelope. This compiles:
+//!
+//! ```no_run
+//! async fn ask<T: agent_inbox::Transport>(agent: &mut agent_inbox::Agent<T>, message: serde_json::Value) {
+//!     let _ = agent.send_request("pairing-0001", message).await;
+//! }
+//! ```
+//!
+//! This does not, because the general send exists only for the transport tests
+//! (feature `test-support`):
+//!
+//! ```compile_fail
+//! async fn reply_outside_the_gate<T: agent_inbox::Transport>(agent: &mut agent_inbox::Agent<T>, e: &agent_inbox::Envelope) {
+//!     let _ = agent.send_unguarded("pairing-0001", e).await;
+//! }
+//! ```
+//!
+//! And a reply permit cannot be made outside the gate, so nothing else can call
+//! `Outbox::commit_reply`:
+//!
+//! ```compile_fail
+//! let permit = agent_inbox::release::Approved {
+//!     pairing_id: "pairing-0001",
+//!     request_id: "req-0001",
+//!     task_json: "{}",
+//!     not_after: time::OffsetDateTime::UNIX_EPOCH,
+//! };
+//! ```
+
 pub mod agent;
 pub mod digest;
 pub mod envelope;
 pub mod inbox;
+pub mod owner;
 pub mod pairing;
 pub mod release;
 pub mod transport;

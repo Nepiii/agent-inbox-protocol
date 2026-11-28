@@ -448,7 +448,7 @@ pub async fn deliver(
     to: &mut Party,
     envelope: &agent_inbox::Envelope,
 ) -> Vec<agent_inbox::Received> {
-    from.agent.send(pairing, envelope).await.unwrap();
+    from.agent.send_unguarded(pairing, envelope).await.unwrap();
     to.agent.sync_once(500).await.unwrap()
 }
 

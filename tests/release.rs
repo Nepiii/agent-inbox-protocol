@@ -14,8 +14,8 @@ use agent_inbox::{
         RuleTable, ValidFact,
     },
     release::{
-        alert, reply_digest, AlertSurface, ApprovalRecord, Desk, ItemKey, Outbox, OutboxError,
-        OwnerDecision, ReleaseError, Released, World,
+        alert, reply_digest, AlertSurface, ApprovalRecord, Approved, Desk, ItemKey, NotCommitted,
+        Outbox, OwnerDecision, ReleaseError, Released, World,
     },
 };
 use serde_json::{json, Value};
@@ -73,8 +73,24 @@ enum Out {
 #[derive(Default)]
 struct Recorder {
     out: Vec<Out>,
+    /// The exact bytes of each committed reply, as the transport would encrypt them.
+    committed_bytes: Vec<String>,
     revoked: Vec<String>,
     fail: bool,
+    /// Fails for this request only.
+    fail_for: Option<String>,
+    /// The transport's own clock at the moment of commit, if the test sets one.
+    clock_at_commit: Option<OffsetDateTime>,
+}
+
+impl Recorder {
+    fn refuse_commit(&self, request_id: &str, not_after: OffsetDateTime) -> Option<NotCommitted> {
+        if self.clock_at_commit.is_some_and(|now| now >= not_after) {
+            return Some(NotCommitted::Expired);
+        }
+        (self.fail || self.fail_for.as_deref() == Some(request_id))
+            .then(|| NotCommitted::Unavailable("connection lost".into()))
+    }
 }
 
 impl Outbox for Recorder {
@@ -82,22 +98,27 @@ impl Outbox for Recorder {
         !self.revoked.iter().any(|p| p == pairing_id)
     }
 
-    async fn send_reply(&mut self, pairing_id: &str, task: &Value) -> Result<(), OutboxError> {
-        if self.fail {
-            return Err(OutboxError("connection lost".into()));
+    async fn commit_reply(&mut self, reply: Approved<'_>) -> Result<(), NotCommitted> {
+        if let Some(why) = self.refuse_commit(reply.request_id(), reply.not_after()) {
+            return Err(why);
         }
+        self.committed_bytes.push(reply.task_json().to_owned());
         self.out.push(Out::Reply {
-            pairing: pairing_id.into(),
-            task: task.clone(),
+            pairing: reply.pairing_id().into(),
+            task: serde_json::from_str(reply.task_json()).unwrap(),
         });
         Ok(())
     }
 
-    async fn send_refusal(
+    async fn commit_refusal(
         &mut self,
         pairing_id: &str,
         request_id: &str,
-    ) -> Result<(), OutboxError> {
+        not_after: OffsetDateTime,
+    ) -> Result<(), NotCommitted> {
+        if let Some(why) = self.refuse_commit(request_id, not_after) {
+            return Err(why);
+        }
         self.out.push(Out::Refusal {
             pairing: pairing_id.into(),
             request: request_id.into(),
@@ -222,7 +243,7 @@ impl Owner {
         self.outbox.fail = true;
         assert!(matches!(
             self.approve(key, review.revision).await,
-            Err(ReleaseError::Outbox(_))
+            Err(ReleaseError::Unavailable(_))
         ));
         self.outbox.fail = false;
         assert!(
@@ -253,7 +274,9 @@ impl Owner {
         self.desk
             .reevaluate(&world, &mut self.outbox)
             .await
-            .unwrap()
+            .into_iter()
+            .map(|(key, result)| (key, result.unwrap()))
+            .collect()
     }
 
     fn rule(&mut self, request_type: &str, decision: Decision, require_reviewed: bool) {
@@ -714,11 +737,16 @@ async fn a_failed_handover_keeps_the_reply_unless_the_pairing_is_gone() {
         fn pairing_active(&self, _: &str) -> bool {
             self.0
         }
-        async fn send_reply(&mut self, _: &str, _: &Value) -> Result<(), OutboxError> {
+        async fn commit_reply(&mut self, _: Approved<'_>) -> Result<(), NotCommitted> {
             self.0 = false;
-            Err(OutboxError("session binding failed".into()))
+            Err(NotCommitted::PairingGone)
         }
-        async fn send_refusal(&mut self, _: &str, _: &str) -> Result<(), OutboxError> {
+        async fn commit_refusal(
+            &mut self,
+            _: &str,
+            _: &str,
+            _: OffsetDateTime,
+        ) -> Result<(), NotCommitted> {
             panic!("a refusal was sent on a pairing that is gone")
         }
     }
@@ -1072,4 +1100,143 @@ async fn alerts_carry_no_content() {
     // The check is able to find such content: the held reply itself contains it.
     let held = review.snapshot.to_string();
     assert!(held.contains(BILLING_TEXT) && held.contains(PROJECT) && held.contains("req-b1"));
+}
+
+// ---- commit, deadline at hand-over, frozen bytes (G2, G10, G11) --------------------------
+
+/// What reaches the transport is the frozen, canonical text whose digest the owner
+/// approved, byte for byte.
+#[tokio::test]
+async fn the_committed_bytes_are_the_approved_bytes() {
+    let mut owner = Owner::new("bytes");
+    assert_eq!(
+        owner
+            .receive("req-b1", "billing.question", BILLING_QUESTION)
+            .await,
+        Released::Held
+    );
+    let review = owner.desk.review(&key("req-b1")).unwrap();
+    owner.outbox.fail = true;
+    assert!(owner
+        .approve(&key("req-b1"), review.revision)
+        .await
+        .is_err());
+    owner.outbox.fail = false;
+    let record = owner.desk.record(&key("req-b1")).cloned().unwrap();
+    assert_eq!(owner.reevaluate().await, [(key("req-b1"), Released::Sent)]);
+
+    let bytes = &owner.outbox.committed_bytes[0];
+    use sha2::{Digest, Sha256};
+    let digest: String = Sha256::digest(bytes.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    assert_eq!(
+        digest, record.reply_sha256,
+        "the bytes handed over are not the bytes that were approved"
+    );
+    assert_eq!(
+        serde_json::from_str::<Value>(bytes).unwrap(),
+        review.snapshot
+    );
+}
+
+/// The deadline is enforced by the transport at the moment of commit, on its own clock.
+/// A reply that passed the gate in time but reaches encryption late (a slow check against
+/// the relay) is not committed, and it is destroyed: nothing is sent.
+#[tokio::test]
+async fn a_reply_that_reaches_encryption_after_its_deadline_is_not_committed() {
+    let expires = at("2030-02-13T10:00:00Z");
+    let mut owner = Owner::new("late");
+    assert_eq!(
+        owner
+            .receive("req-b1", "billing.question", BILLING_QUESTION)
+            .await,
+        Released::Held
+    );
+    let review = owner.desk.review(&key("req-b1")).unwrap();
+    // The gate's own reading is one second before the deadline; the transport's, taken
+    // after its checks against the relay, is the deadline.
+    owner.time = expires - Duration::seconds(1);
+    owner.outbox.clock_at_commit = Some(expires);
+    assert_eq!(
+        owner
+            .approve(&key("req-b1"), review.revision)
+            .await
+            .unwrap(),
+        Released::Discarded
+    );
+    assert!(
+        owner.outbox.out.is_empty(),
+        "a reply was committed at its deadline"
+    );
+    assert_eq!(owner.desk.held().count(), 0);
+
+    // Control: with the transport's clock still before the deadline it is committed.
+    let mut owner = Owner::new("in-time");
+    assert_eq!(
+        owner
+            .receive("req-b1", "billing.question", BILLING_QUESTION)
+            .await,
+        Released::Held
+    );
+    let review = owner.desk.review(&key("req-b1")).unwrap();
+    owner.time = expires - Duration::seconds(1);
+    owner.outbox.clock_at_commit = Some(expires - Duration::seconds(1));
+    assert_eq!(
+        owner
+            .approve(&key("req-b1"), review.revision)
+            .await
+            .unwrap(),
+        Released::Sent
+    );
+}
+
+/// Settling treats each held reply on its own. One that the transport cannot take now
+/// stays held and reports its error; the others are still refused, discarded or sent.
+#[tokio::test]
+async fn a_failure_for_one_reply_does_not_stop_the_others() {
+    let mut owner = Owner::new("independent");
+    for id in ["req-1", "req-2", "req-3"] {
+        assert_eq!(
+            owner
+                .receive(id, "billing.question", BILLING_QUESTION)
+                .await,
+            Released::Held
+        );
+    }
+    for id in ["req-1", "req-2", "req-3"] {
+        owner.approve_but_do_not_send(&key(id)).await;
+    }
+    // The first cannot be taken; the second and third can.
+    owner.outbox.fail_for = Some("req-1".into());
+    let world = World {
+        time: owner.time,
+        rules: &owner.rules,
+        facts: &owner.facts,
+    };
+    let results = owner.desk.reevaluate(&world, &mut owner.outbox).await;
+    let summary: Vec<(&str, Result<Released, bool>)> = results
+        .iter()
+        .map(|(k, r)| {
+            (
+                k.request_id.as_str(),
+                r.as_ref().map(|x| *x).map_err(|_| true),
+            )
+        })
+        .collect();
+    assert_eq!(
+        summary,
+        [
+            ("req-1", Err(true)),
+            ("req-2", Ok(Released::Sent)),
+            ("req-3", Ok(Released::Sent))
+        ]
+    );
+    assert_eq!(owner.replies().len(), 2);
+    assert_eq!(
+        owner.desk.held().collect::<Vec<_>>(),
+        [&key("req-1")],
+        "the reply that failed was lost or the others kept"
+    );
 }

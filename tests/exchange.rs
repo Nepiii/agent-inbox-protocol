@@ -378,7 +378,10 @@ async fn visible_extra_device_halts_pairing() {
     let _evil = RawDevice::new(login_second_device(&alice.account, "EVILDEVICE").await).await;
     // Bob learns of the change either from sync or from the re-check before sending.
     bob.agent.sync_once(500).await.unwrap();
-    let sent = bob.agent.send(&pb, &Envelope::reply(reply())).await;
+    let sent = bob
+        .agent
+        .send_unguarded(&pb, &Envelope::reply(reply()))
+        .await;
     assert!(
         matches!(
             sent,
@@ -392,7 +395,9 @@ async fn visible_extra_device_halts_pairing() {
         bob.agent.pairing_state(&pb)
     );
     assert!(matches!(
-        bob.agent.send(&pb, &Envelope::reply(reply())).await,
+        bob.agent
+            .send_unguarded(&pb, &Envelope::reply(reply()))
+            .await,
         Err(AgentError::PairingNotActive)
     ));
     assert!(
@@ -405,7 +410,7 @@ async fn visible_extra_device_halts_pairing() {
     // Even the genuine device is no longer accepted until the owners pair again.
     alice
         .agent
-        .send(&pa, &Envelope::request(request()))
+        .send_unguarded(&pa, &Envelope::request(request()))
         .await
         .unwrap();
     assert!(bob.agent.sync_once(500).await.unwrap().is_empty());
@@ -426,7 +431,10 @@ async fn identity_reset_halts_pairing() {
     attacker.reset_identity().await;
 
     bob.agent.sync_once(500).await.unwrap();
-    let sent = bob.agent.send(&pb, &Envelope::reply(reply())).await;
+    let sent = bob
+        .agent
+        .send_unguarded(&pb, &Envelope::reply(reply()))
+        .await;
     assert!(
         sent.is_err(),
         "sent to an account whose identity was replaced"
@@ -438,7 +446,7 @@ async fn identity_reset_halts_pairing() {
     }
     alice
         .agent
-        .send(&pa, &Envelope::request(request()))
+        .send_unguarded(&pa, &Envelope::request(request()))
         .await
         .ok();
     assert!(bob.agent.sync_once(500).await.unwrap().is_empty());
@@ -702,13 +710,15 @@ async fn third_member_halts_pairing() {
         bob.agent.pairing_state(&pb)
     );
     assert!(matches!(
-        bob.agent.send(&pb, &Envelope::reply(reply())).await,
+        bob.agent
+            .send_unguarded(&pb, &Envelope::reply(reply()))
+            .await,
         Err(AgentError::PairingNotActive)
     ));
 
     alice
         .agent
-        .send(&pa, &Envelope::request(request()))
+        .send_unguarded(&pa, &Envelope::request(request()))
         .await
         .ok();
     assert!(bob.agent.sync_once(500).await.unwrap().is_empty());
@@ -788,7 +798,9 @@ async fn revoked_pairing_neither_sends_nor_accepts() {
     let (pa, pb) = pair(&mut alice, &mut bob).await;
     bob.agent.revoke(&pb).await.unwrap();
     assert!(matches!(
-        bob.agent.send(&pb, &Envelope::reply(reply())).await,
+        bob.agent
+            .send_unguarded(&pb, &Envelope::reply(reply()))
+            .await,
         Err(AgentError::PairingNotActive)
     ));
     let got = deliver(&mut alice, &pa, &mut bob, &Envelope::request(request())).await;
@@ -1130,12 +1142,12 @@ async fn reordered_delivery_admits_only_ascending_indices() {
 
     alice
         .agent
-        .send(&pa, &Envelope::request(request_with_id("req-second")))
+        .send_unguarded(&pa, &Envelope::request(request_with_id("req-second")))
         .await
         .unwrap();
     alice
         .agent
-        .send(&pa, &Envelope::request(request_with_id("req-third")))
+        .send_unguarded(&pa, &Envelope::request(request_with_id("req-third")))
         .await
         .unwrap();
     let target = room.clone();
@@ -1519,7 +1531,7 @@ async fn failed_state_write_halts_the_agent() {
     std::fs::create_dir(&obstacle).unwrap();
     alice
         .agent
-        .send(&pa, &Envelope::request(request()))
+        .send_unguarded(&pa, &Envelope::request(request()))
         .await
         .unwrap();
     assert!(
@@ -1531,7 +1543,9 @@ async fn failed_state_write_halts_the_agent() {
         Err(AgentError::Halted)
     ));
     assert!(matches!(
-        bob.agent.send(&pb, &Envelope::reply(reply())).await,
+        bob.agent
+            .send_unguarded(&pb, &Envelope::reply(reply()))
+            .await,
         Err(AgentError::Halted)
     ));
 
@@ -1580,7 +1594,7 @@ async fn incomplete_key_answer_halts_pairing() {
         });
         let sent = bob_ref
             .agent
-            .send(&pairing, &Envelope::reply(reply()))
+            .send_unguarded(&pairing, &Envelope::reply(reply()))
             .await;
         assert_eq!(
             binding_failure(sent),
@@ -1762,7 +1776,10 @@ async fn rejected_current_key_answer_halts_pairing() {
             .iter()
             .filter(|c| c.path.contains("/sendToDevice/"))
             .count();
-        let sent = bob.agent.send(&pb, &Envelope::reply(reply())).await;
+        let sent = bob
+            .agent
+            .send_unguarded(&pb, &Envelope::reply(reply()))
+            .await;
         let why = binding_failure(sent);
         assert!(
             matches!(
@@ -2096,28 +2113,15 @@ async fn an_existing_identity_is_never_replaced() {
     assert_eq!(master.values().next().unwrap(), &json!(pin.master_key));
 }
 
-// ---- request, local decision and reply over the relay (issue #5) ----------------------
+// ---- request, local decision and reply over the relay (issues #5 and #6) ---------------
 
-/// End to end with synthetic records: Alice's question travels encrypted to Bob; Bob's
-/// rules, facts and markers decide locally. An authorised project question comes back
-/// as a reply whose statement carries provenance in that project. A denied activity
-/// query comes back as the uniform refusal, and Bob's fact source was not touched for it.
-///
-/// The release gate and approval (spec 8.4, 8.5) are not built yet, so this test sends an
-/// `auto` reply itself; nothing in the library does.
-#[tokio::test(flavor = "multi_thread")]
-async fn question_is_answered_from_scoped_facts_or_refused_uniformly() {
-    use agent_inbox::inbox::{
-        load_facts, Decision, Handled, MarkerStore, MemoryFacts, ReadLog, Responder, Rule,
-        RuleTable,
-    };
-
-    let mut alice = party("answer", "alice").await;
-    let mut bob = party("answer", "bob").await;
-    let (pa, pb) = pair(&mut alice, &mut bob).await;
-
-    // Bob's local data: the spec's example fact, an activity fact, and the example rules
-    // (fact.lookup auto, billing needs approval, activity refused) for this pairing.
+/// Bob's owner runtime with the example rules for one pairing and synthetic facts.
+fn owner_for(
+    pairing: &str,
+    dir: &std::path::Path,
+    read: agent_inbox::inbox::ReadLog,
+) -> agent_inbox::owner::Owner<RelayAlerts> {
+    use agent_inbox::inbox::{load_facts, MarkerStore, MemoryFacts, Rule, RuleTable};
     let (facts, rejected) = load_facts(&json!([
         example("fact"),
         {
@@ -2125,68 +2129,104 @@ async fn question_is_answered_from_scoped_facts_or_refused_uniformly() {
             "statement": "The owner worked on the seed order on Tuesday evening.",
             "provenance": { "source": "note:example-002", "recordedAt": "2030-02-11T20:00:00Z" },
             "synonyms": ["seed order"], "reviewed": true
+        },
+        {
+            "id": "fact-billing", "project": "example-garden-app", "answers": ["billing.question"],
+            "statement": "Invoice 7 for the seed order is 120 euros.",
+            "provenance": { "source": "note:example-003", "recordedAt": "2030-02-11T12:00:00Z" },
+            "synonyms": ["invoice"], "reviewed": true
         }
     ]));
     assert!(rejected.is_empty());
-    let read: ReadLog = Default::default();
-    let source = MemoryFacts::new(facts).observed(read.clone());
     let mut rules: Vec<Rule> = serde_json::from_value(example("rules")).unwrap();
     for rule in &mut rules {
-        rule.peer = pb.clone();
+        rule.peer = pairing.to_owned();
     }
-    let table = RuleTable::new(rules).unwrap();
-    let mut markers = MarkerStore::create(&bob.dir.join("markers.json")).unwrap();
     let now = time::OffsetDateTime::parse(
         "2030-02-12T10:01:00Z",
         &time::format_description::well_known::Rfc3339,
     )
     .unwrap();
+    let mut n = 0;
+    agent_inbox::owner::Owner::new(
+        RuleTable::new(rules).unwrap(),
+        MemoryFacts::new(facts).observed(read),
+        MarkerStore::create(&dir.join("markers.json")).unwrap(),
+        RelayAlerts::default(),
+        move || now,
+        move || {
+            n += 1;
+            format!("task-{n:04}")
+        },
+    )
+}
 
-    let mut activity = request();
-    activity["messageId"] = json!("req-0002");
-    activity["parts"] = json!([{ "text": "What did the owner work on for the seed order?" }]);
-    activity["metadata"]["urn:agent-inbox:v0:request"]["type"] = json!("activity.query");
+#[derive(Default)]
+struct RelayAlerts(Vec<Vec<u8>>);
 
-    let mut replies = Vec::new();
-    for message in [request(), activity] {
-        let got = deliver(&mut alice, &pa, &mut bob, &Envelope::request(message)).await;
-        assert_eq!(got.len(), 1, "dropped: {:?}", bob.agent.dropped());
-        let Parsed::Request {
-            request_id,
-            message,
-        } = &got[0].parsed
-        else {
-            panic!("{got:?}")
-        };
-        let task_id = format!("task-{request_id}");
-        let mut responder = Responder {
-            facts: &source,
-            rules: &table,
-            markers: &mut markers,
-        };
-        let reply = match responder
-            .handle(&got[0].pairing_id, message, now, &task_id)
-            .unwrap()
-        {
-            Handled::Refuse => Envelope::refusal(&task_id, request_id),
-            Handled::Release(item) => {
-                assert_eq!(item.decision(), Decision::Auto);
-                Envelope::reply(item.snapshot().clone())
-            }
-            Handled::NoResponse => panic!("first delivery treated as a repeat"),
-        };
-        let reads_so_far = read.lock().unwrap().clone();
-        let got = deliver(&mut bob, &pb, &mut alice, &reply).await;
-        assert_eq!(got.len(), 1, "dropped: {:?}", alice.agent.dropped());
-        let Parsed::Reply { in_reply_to, task } = got[0].parsed.clone() else {
-            panic!("{got:?}")
-        };
-        replies.push((in_reply_to, task, reads_so_far));
+impl agent_inbox::release::AlertSurface for RelayAlerts {
+    fn notify(&mut self, alert: &[u8]) {
+        self.0.push(alert.to_vec());
     }
+}
+
+fn typed_request(id: &str, request_type: &str, question: &str) -> Value {
+    let mut message = request();
+    message["messageId"] = json!(id);
+    message["parts"] = json!([{ "text": question }]);
+    message["metadata"]["urn:agent-inbox:v0:request"]["type"] = json!(request_type);
+    message
+}
+
+/// Delivers one request to Bob and gives it to his owner runtime, with Bob's agent as
+/// the only way out. Returns what the runtime made of it.
+async fn ask(
+    alice: &mut Party,
+    pa: &str,
+    bob: &mut Party,
+    owner: &mut agent_inbox::owner::Owner<RelayAlerts>,
+    message: Value,
+) -> agent_inbox::owner::Answer {
+    let got = deliver(alice, pa, bob, &Envelope::request(message)).await;
+    assert_eq!(got.len(), 1, "dropped: {:?}", bob.agent.dropped());
+    let Parsed::Request { message, .. } = &got[0].parsed else {
+        panic!("{got:?}")
+    };
+    owner
+        .on_request(&got[0].pairing_id, message, &mut bob.agent)
+        .await
+        .unwrap()
+}
+
+async fn one_reply(alice: &mut Party) -> (String, Value) {
+    let got = alice.agent.sync_once(500).await.unwrap();
+    assert_eq!(got.len(), 1, "dropped: {:?}", alice.agent.dropped());
+    let Parsed::Reply { in_reply_to, task } = got[0].parsed.clone() else {
+        panic!("{got:?}")
+    };
+    (in_reply_to, task)
+}
+
+/// End to end with synthetic records, through the real application path: Alice's
+/// question travels encrypted to Bob; Bob's owner runtime decides (rules, facts,
+/// markers), and whatever goes back leaves through the release gate into Bob's agent.
+/// Nothing in this test sends a reply itself. An authorised project question comes back
+/// as a reply whose statement carries provenance in that project. A denied activity
+/// query comes back as the uniform refusal, and no fact was read for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn question_is_answered_from_scoped_facts_or_refused_uniformly() {
+    use agent_inbox::{owner::Answer, release::Released};
+    let mut alice = party("answer", "alice").await;
+    let mut bob = party("answer", "bob").await;
+    let (pa, pb) = pair(&mut alice, &mut bob).await;
+    let read: agent_inbox::inbox::ReadLog = Default::default();
+    let mut owner = owner_for(&pb, &bob.dir, read.clone());
 
     // The authorised question: a sourced reply, every statement with provenance in the project.
+    let answer = ask(&mut alice, &pa, &mut bob, &mut owner, request()).await;
+    assert_eq!(answer, Answer::Composed(Released::Sent));
     let ext = "urn:agent-inbox:v0:reply";
-    let (in_reply_to, task, reads) = &replies[0];
+    let (in_reply_to, task) = one_reply(&mut alice).await;
     assert_eq!(in_reply_to, "req-0001");
     assert_eq!(task["metadata"][ext]["outcome"], "answer");
     assert_eq!(
@@ -2196,24 +2236,183 @@ async fn question_is_answered_from_scoped_facts_or_refused_uniformly() {
     let provenance = task["artifacts"][0]["metadata"][ext]["provenance"]
         .as_array()
         .unwrap();
-    assert_eq!(provenance.len(), 1);
     assert_eq!(
-        provenance[0],
-        json!({ "source": "note:example-001", "project": "example-garden-app", "recordedAt": "2030-02-10T09:00:00Z" })
+        provenance,
+        &[
+            json!({ "source": "note:example-001", "project": "example-garden-app", "recordedAt": "2030-02-10T09:00:00Z" })
+        ]
     );
-    assert_eq!(reads, &["fact-0001"]);
+    assert_eq!(*read.lock().unwrap(), ["fact-0001"]);
 
     // The denied activity query: exactly the uniform refusal, and no further fact was read.
-    let (in_reply_to, task, reads) = &replies[1];
-    assert_eq!(in_reply_to, "req-0002");
-    assert_eq!(
-        task,
-        &Envelope::refusal("task-req-0002", "req-0002").content()["body"]["task"]
+    let activity = typed_request(
+        "req-0002",
+        "activity.query",
+        "What did the owner work on for the seed order?",
     );
     assert_eq!(
-        reads,
-        &["fact-0001"],
+        ask(&mut alice, &pa, &mut bob, &mut owner, activity).await,
+        Answer::Refused
+    );
+    let (in_reply_to, task) = one_reply(&mut alice).await;
+    assert_eq!(in_reply_to, "req-0002");
+    let mut expected = Envelope::refusal("any", "req-0002").content()["body"]["task"].clone();
+    expected["id"] = task["id"].clone();
+    assert_eq!(task, expected, "the refusal is not the uniform one");
+    assert_eq!(
+        *read.lock().unwrap(),
+        ["fact-0001"],
         "the activity fact was read for a denied query"
+    );
+    assert!(owner.alerts().0.is_empty());
+}
+
+/// A billing question is held: nothing goes back and the only alert is the generic one.
+/// When Bob's owner approves the revision shown, the gate commits exactly that reply into
+/// Bob's agent and Alice receives it. A second held reply is approved after the pairing
+/// was revoked: nothing is sent for it, not even a refusal.
+#[tokio::test(flavor = "multi_thread")]
+async fn held_reply_is_released_exactly_as_approved_and_not_after_revocation() {
+    use agent_inbox::{
+        owner::Answer,
+        release::{reply_digest, ItemKey, Released},
+    };
+    let mut alice = party("approve", "alice").await;
+    let mut bob = party("approve", "bob").await;
+    let (pa, pb) = pair(&mut alice, &mut bob).await;
+    let mut owner = owner_for(&pb, &bob.dir, Default::default());
+    let question = "What is the invoice amount for the seed order?";
+
+    for id in ["req-b1", "req-b2"] {
+        let answer = ask(
+            &mut alice,
+            &pa,
+            &mut bob,
+            &mut owner,
+            typed_request(id, "billing.question", question),
+        )
+        .await;
+        assert_eq!(answer, Answer::Composed(Released::Held));
+    }
+    assert!(
+        alice.agent.sync_once(300).await.unwrap().is_empty(),
+        "something was sent for a held reply"
+    );
+    assert_eq!(owner.alerts().0.len(), 2);
+    for alert in &owner.alerts().0 {
+        assert_eq!(
+            serde_json::from_slice::<Value>(alert).unwrap(),
+            example("alert")
+        );
+    }
+
+    let first = ItemKey::new(&pb, "req-b1");
+    let shown = owner.review(&first).unwrap();
+    assert_eq!(
+        owner
+            .approve(&first, shown.revision, &mut bob.agent)
+            .await
+            .unwrap(),
+        Released::Sent
+    );
+    let (in_reply_to, task) = one_reply(&mut alice).await;
+    assert_eq!(in_reply_to, "req-b1");
+    assert_eq!(
+        task, shown.snapshot,
+        "Alice received something other than the reply the owner was shown"
+    );
+    assert_eq!(
+        reply_digest(&task).unwrap(),
+        reply_digest(&shown.snapshot).unwrap()
+    );
+
+    // The pairing is revoked; the runtime is told, and the held reply is destroyed with
+    // nothing sent. Approving it afterwards finds nothing to approve.
+    let second = ItemKey::new(&pb, "req-b2");
+    let shown = owner.review(&second).unwrap();
+    bob.agent.revoke(&pb).await.unwrap();
+    assert_eq!(owner.pairing_changed(&mut bob.agent).await.len(), 1);
+    assert_eq!(owner.held().count(), 0);
+    assert!(owner
+        .approve(&second, shown.revision, &mut bob.agent)
+        .await
+        .is_err());
+    assert!(
+        alice.agent.sync_once(300).await.unwrap().is_empty(),
+        "something was sent after revocation"
+    );
+}
+
+/// Commitment is not delivery. The relay connection fails after the reply was encrypted:
+/// the gate is done (the reply and its approval are gone from the desk), the agent holds
+/// one encrypted event, and that ciphertext is delivered later with no decision made
+/// again. Alice receives the approved reply exactly once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reply_committed_but_not_delivered_waits_as_ciphertext() {
+    use agent_inbox::{
+        owner::Answer,
+        release::{ItemKey, Released},
+    };
+    let mut alice = party("late", "alice").await;
+    let mut bob = party("late", "bob").await;
+    let (pa, pb) = pair(&mut alice, &mut bob).await;
+    let mut owner = owner_for(&pb, &bob.dir, Default::default());
+    let message = typed_request(
+        "req-b1",
+        "billing.question",
+        "What is the invoice amount for the seed order?",
+    );
+    assert_eq!(
+        ask(&mut alice, &pa, &mut bob, &mut owner, message).await,
+        Answer::Composed(Released::Held)
+    );
+    let held = ItemKey::new(&pb, "req-b1");
+    let shown = owner.review(&held).unwrap();
+
+    // The room event cannot be delivered; everything before encryption still works.
+    bob.tap.interrupt(Some("/send/m.room.encrypted/"));
+    assert_eq!(
+        owner
+            .approve(&held, shown.revision, &mut bob.agent)
+            .await
+            .unwrap(),
+        Released::Sent
+    );
+    assert_eq!(
+        owner.held().count(),
+        0,
+        "plaintext was kept after the commit"
+    );
+    assert_eq!(bob.agent.pending_outgoing(), 1);
+    assert!(alice.agent.sync_once(300).await.unwrap().is_empty());
+    // What waits is ciphertext: the agent's state file has no reply text in it.
+    let state = std::fs::read_to_string(bob.dir.join("state.json")).unwrap();
+    assert!(state.contains("\"outgoing\"") && state.contains("m.megolm.v1.aes-sha2"));
+    assert!(
+        !state.contains("Invoice 7") && !state.contains("120 euros"),
+        "reply text is stored in clear"
+    );
+
+    // The owner changes their mind too late: the rule is withdrawn, but nothing is held.
+    assert!(owner
+        .remove_rule(
+            &pb,
+            "billing.question",
+            "example-garden-app",
+            &mut bob.agent
+        )
+        .await
+        .is_empty());
+
+    // The connection is back; the next sync delivers the ciphertext.
+    bob.tap.interrupt(None);
+    bob.agent.sync_once(0).await.unwrap();
+    assert_eq!(bob.agent.pending_outgoing(), 0);
+    let (in_reply_to, task) = one_reply(&mut alice).await;
+    assert_eq!((in_reply_to.as_str(), &task), ("req-b1", &shown.snapshot));
+    assert!(
+        alice.agent.sync_once(300).await.unwrap().is_empty(),
+        "the reply was delivered twice"
     );
 }
 
@@ -2588,141 +2787,4 @@ async fn a_bad_answer_to_the_own_key_query_never_leads_to_publication() {
         assert_eq!(agent.pin().await.unwrap(), pin, "{variant}");
         assert_eq!(uploads(&tap), uploads_before, "{variant}");
     }
-}
-
-// ---- held reply, approval and release over the relay (issue #6) -----------------------
-
-/// With the agent itself as the release gate's outbox. A billing question travels
-/// encrypted to Bob and its answer is held: nothing goes back and the only alert is the
-/// generic one. When Bob's owner approves the revision shown, the gate hands exactly that
-/// reply to the agent, and Alice receives it. A second held reply is approved while the
-/// pairing has been revoked: the gate sends nothing for it, not even a refusal.
-#[tokio::test(flavor = "multi_thread")]
-async fn held_reply_is_released_exactly_as_approved_and_not_after_revocation() {
-    use agent_inbox::inbox::{
-        load_facts, Handled, MarkerStore, MemoryFacts, Responder, Rule, RuleTable,
-    };
-    use agent_inbox::release::{reply_digest, AlertSurface, Desk, ItemKey, Released, World};
-
-    struct Alerts(Vec<Vec<u8>>);
-    impl AlertSurface for Alerts {
-        fn notify(&mut self, alert: &[u8]) {
-            self.0.push(alert.to_vec());
-        }
-    }
-
-    let mut alice = party("approve", "alice").await;
-    let mut bob = party("approve", "bob").await;
-    let (pa, pb) = pair(&mut alice, &mut bob).await;
-
-    let (facts, rejected) = load_facts(&json!([{
-        "id": "fact-billing", "project": "example-garden-app", "answers": ["billing.question"],
-        "statement": "Invoice 7 for the seed order is 120 euros.",
-        "provenance": { "source": "note:example-003", "recordedAt": "2030-02-11T12:00:00Z" },
-        "synonyms": ["invoice"], "reviewed": true
-    }]));
-    assert!(rejected.is_empty());
-    let source = MemoryFacts::new(facts);
-    let mut rules: Vec<Rule> = serde_json::from_value(example("rules")).unwrap();
-    for rule in &mut rules {
-        rule.peer = pb.clone();
-    }
-    let table = RuleTable::new(rules).unwrap();
-    let mut markers = MarkerStore::create(&bob.dir.join("markers.json")).unwrap();
-    let mut desk = Desk::default();
-    let mut alerts = Alerts(Vec::new());
-    let now = time::OffsetDateTime::parse(
-        "2030-02-12T10:01:00Z",
-        &time::format_description::well_known::Rfc3339,
-    )
-    .unwrap();
-    let world = World {
-        time: now,
-        rules: &table,
-        facts: &source,
-    };
-    let billing = |id: &str| {
-        let mut message = request();
-        message["messageId"] = json!(id);
-        message["parts"] = json!([{ "text": "What is the invoice amount for the seed order?" }]);
-        message["metadata"]["urn:agent-inbox:v0:request"]["type"] = json!("billing.question");
-        message
-    };
-
-    for id in ["req-b1", "req-b2"] {
-        let got = deliver(&mut alice, &pa, &mut bob, &Envelope::request(billing(id))).await;
-        assert_eq!(got.len(), 1, "dropped: {:?}", bob.agent.dropped());
-        let Parsed::Request { message, .. } = &got[0].parsed else {
-            panic!("{got:?}")
-        };
-        let mut responder = Responder {
-            facts: &source,
-            rules: &table,
-            markers: &mut markers,
-        };
-        let Handled::Release(item) = responder
-            .handle(&pb, message, now, &format!("task-{id}"))
-            .unwrap()
-        else {
-            panic!("the billing question was not composed")
-        };
-        assert_eq!(
-            desk.submit(item, &world, &mut bob.agent, &mut alerts)
-                .await
-                .unwrap(),
-            Released::Held
-        );
-    }
-    // Held: Bob sent nothing back, and the alerts are the generic one.
-    assert!(
-        alice.agent.sync_once(300).await.unwrap().is_empty(),
-        "something was sent for a held reply"
-    );
-    assert_eq!(alerts.0.len(), 2);
-    for alert in &alerts.0 {
-        assert_eq!(
-            serde_json::from_slice::<serde_json::Value>(alert).unwrap(),
-            example("alert")
-        );
-    }
-
-    // The owner approves the revision shown; the gate hands that reply to the agent.
-    let first = ItemKey::new(&pb, "req-b1");
-    let shown = desk.review(&first).unwrap();
-    assert_eq!(
-        desk.approve(&first, shown.revision, &world, &mut bob.agent)
-            .await
-            .unwrap(),
-        Released::Sent
-    );
-    let got = alice.agent.sync_once(500).await.unwrap();
-    assert_eq!(got.len(), 1, "dropped: {:?}", alice.agent.dropped());
-    let Parsed::Reply { in_reply_to, task } = &got[0].parsed else {
-        panic!("{got:?}")
-    };
-    assert_eq!(in_reply_to, "req-b1");
-    assert_eq!(
-        task, &shown.snapshot,
-        "Alice received something other than the reply the owner was shown"
-    );
-    assert_eq!(
-        reply_digest(task).unwrap(),
-        reply_digest(&shown.snapshot).unwrap()
-    );
-
-    // The pairing is revoked; approving the second reply now sends nothing at all.
-    let second = ItemKey::new(&pb, "req-b2");
-    let shown = desk.review(&second).unwrap();
-    bob.agent.revoke(&pb).await.unwrap();
-    assert_eq!(
-        desk.approve(&second, shown.revision, &world, &mut bob.agent)
-            .await
-            .unwrap(),
-        Released::Discarded
-    );
-    assert_eq!(desk.held().count(), 0);
-    assert!(
-        alice.agent.sync_once(300).await.unwrap().is_empty(),
-        "something was sent after revocation"
-    );
 }
