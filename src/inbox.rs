@@ -179,6 +179,56 @@ impl MemoryFacts {
     }
 }
 
+/// What the release gate may know about a fact: its scope and review state, never its
+/// statement or provenance (spec 8.5).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FactScope {
+    pub project: String,
+    pub answers: Vec<String>,
+    pub reviewed: bool,
+}
+
+/// Scope metadata of facts by ID, for the release gate. `None` means the fact no longer
+/// exists.
+pub trait FactScopes {
+    fn scope(&self, fact_id: &str) -> Option<FactScope>;
+}
+
+impl MemoryFacts {
+    fn all(&self) -> impl Iterator<Item = &ValidFact> {
+        self.by_scope.values().flatten()
+    }
+
+    /// The owner replaces a fact (or adds one). Only a validated fact can be stored.
+    pub fn put(&mut self, fact: ValidFact) {
+        self.remove(&fact.id);
+        for request_type in &fact.answers {
+            self.by_scope
+                .entry((fact.project.clone(), request_type.clone()))
+                .or_default()
+                .push(fact.clone());
+        }
+    }
+
+    /// The owner deletes a fact.
+    pub fn remove(&mut self, fact_id: &str) {
+        for facts in self.by_scope.values_mut() {
+            facts.retain(|f| f.id != fact_id);
+        }
+        self.by_scope.retain(|_, facts| !facts.is_empty());
+    }
+}
+
+impl FactScopes for MemoryFacts {
+    fn scope(&self, fact_id: &str) -> Option<FactScope> {
+        self.all().find(|f| f.id == fact_id).map(|f| FactScope {
+            project: f.project.clone(),
+            answers: f.answers.clone(),
+            reviewed: f.reviewed,
+        })
+    }
+}
+
 impl FactSource for MemoryFacts {
     fn facts(&self, project: &str, request_type: &str) -> Result<Vec<ValidFact>, SourceError> {
         let Some(in_scope) = self
@@ -257,6 +307,22 @@ impl RuleTable {
             }
         }
         Ok(Self(rules))
+    }
+}
+
+impl RuleTable {
+    /// The owner sets the rule for one (peer, request type, project), replacing any
+    /// existing one.
+    pub fn set(&mut self, rule: Rule) {
+        self.remove(&rule.peer, &rule.request_type, &rule.project);
+        self.0.push(rule);
+    }
+
+    /// The owner removes a rule; without one the answer is refusal.
+    pub fn remove(&mut self, peer: &str, request_type: &str, project: &str) {
+        self.0.retain(|r| {
+            !(r.peer == peer && r.request_type == request_type && r.project == project)
+        });
     }
 }
 
