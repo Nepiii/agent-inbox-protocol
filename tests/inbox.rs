@@ -1262,3 +1262,64 @@ fn conflicting_rules_are_refused() {
     });
     assert!(RuleTable::new(all).is_ok());
 }
+
+// ---- provenance time is sent in UTC (section 7) ------------------------------------------
+
+/// A fact recorded with a local clock offset is disclosed with the same instant in UTC.
+/// The owner's offset does not appear in the reply.
+#[test]
+fn provenance_time_is_sent_in_utc() {
+    let mut record = fact(
+        "fact-offset",
+        PROJECT,
+        &["fact.lookup"],
+        "The fence is painted green.",
+        &["fence"],
+        true,
+    );
+    record["provenance"]["recordedAt"] = json!("2030-02-10T10:30:00+01:00");
+    let mut negative = fact(
+        "fact-west",
+        PROJECT,
+        &["fact.lookup"],
+        "The fence gate is two metres wide.",
+        &["gate"],
+        true,
+    );
+    negative["provenance"]["recordedAt"] = json!("2030-02-09T23:30:00-09:30");
+    let (facts, rejected) = load_facts(&json!([record, negative]));
+    assert!(rejected.is_empty(), "{rejected:?}");
+
+    let source = MemoryFacts::new(facts);
+    let table = RuleTable::new(rules()).unwrap();
+    let dir = scratch("utc");
+    let mut markers = MarkerStore::create(&dir.join("markers.json")).unwrap();
+    let mut responder = Responder {
+        facts: &source,
+        rules: &table,
+        markers: &mut markers,
+    };
+    let message = request(
+        "req-1",
+        "fact.lookup",
+        PROJECT,
+        "What colour is the fence, and how wide is the gate?",
+    );
+    let item = released(responder.handle(PEER, &message, now(), "t").unwrap());
+    assert_eq!(item.fact_ids, ["fact-offset", "fact-west"]);
+
+    let provenance = item.snapshot["artifacts"][0]["metadata"]["urn:agent-inbox:v0:reply"]
+        ["provenance"]
+        .as_array()
+        .unwrap();
+    let times: Vec<&str> = provenance
+        .iter()
+        .map(|p| p["recordedAt"].as_str().unwrap())
+        .collect();
+    assert_eq!(times, ["2030-02-10T09:30:00Z", "2030-02-10T09:00:00Z"]);
+    let sent = item.snapshot.to_string();
+    assert!(
+        !sent.contains("+01:00") && !sent.contains("-09:30"),
+        "a clock offset was disclosed: {sent}"
+    );
+}

@@ -13,7 +13,7 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use time::{format_description::well_known::Rfc3339, Duration, OffsetDateTime};
+use time::{format_description::well_known::Rfc3339, Duration, OffsetDateTime, UtcOffset};
 
 use crate::envelope::{usable_id, REPLY_EXT, REQUEST_EXT};
 
@@ -575,9 +575,16 @@ impl<F: FactSource, R: Rules> Responder<'_, F, R> {
         if !used.is_empty() {
             // A fact whose provenance cannot be written out is not used: no reply is
             // ever composed with a blank in place of a source or a time.
+            // The time is sent in UTC (section 7), whatever offset the record was
+            // written with: the owner's clock offset is not something a reply discloses.
             let mut provenance = Vec::new();
             for fact in &used {
-                let Ok(recorded_at) = fact.provenance.recorded_at.format(&Rfc3339) else {
+                let Ok(recorded_at) = fact
+                    .provenance
+                    .recorded_at
+                    .to_offset(UtcOffset::UTC)
+                    .format(&Rfc3339)
+                else {
                     return Ok(Handled::Refuse);
                 };
                 provenance.push(json!({
