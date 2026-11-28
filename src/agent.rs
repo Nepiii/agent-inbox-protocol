@@ -18,6 +18,7 @@ use matrix_sdk_crypto::{
     types::{
         events::room::encrypted::{EncryptedEvent, RoomEventEncryptionScheme},
         requests::{AnyOutgoingRequest, OutgoingRequest, ToDeviceRequest},
+        DeviceKeys, MasterPubkey, SelfSigningPubkey,
     },
     CollectStrategy, DecryptionSettings, EncryptionSettings, EncryptionSyncChanges, MegolmError,
     OlmMachine, OlmMachineBuilder, TrustRequirement,
@@ -109,6 +110,10 @@ pub enum BindFailure {
     OwnIdentity,
     #[error("the relay's key answer does not contain the expected identity and device")]
     IncompleteKeyQuery,
+    #[error(
+        "the relay's current key answer is not valid or was not accepted by the encryption library"
+    )]
+    RejectedKeyAnswer,
     #[error("the room key would not go to exactly the pinned device")]
     RecipientMismatch,
 }
@@ -224,13 +229,27 @@ impl<T: Transport> Agent<T> {
         Ok(agent)
     }
 
-    /// Creates this account's cross-signing identity once and signs this device with it.
-    /// The private keys stay in the library's store. The relay may ask for the account
-    /// password for this one upload (user-interactive auth); it is used here and not kept.
+    /// Makes sure this account's cross-signing identity exists, is on the relay, and has
+    /// signed this device. Whether that is so is established from the relay's answer on
+    /// every start, not inferred from the local keys: the library saves a new identity
+    /// before anything is uploaded, so an interrupted first setup leaves complete local
+    /// keys and nothing published. In that case the same identity is uploaded again; it
+    /// is never rotated here. The relay may ask for the account password for the upload
+    /// (user-interactive auth); it is used for that request and not kept.
     async fn publish_identity(&self, setup_password: Option<&str>) -> Result<(), AgentError> {
-        if self.machine.cross_signing_status().await.is_complete() {
-            return Ok(());
+        let has_local_identity = self.machine.cross_signing_status().await.is_complete();
+        if has_local_identity {
+            match self.own_publication().await? {
+                Publication::Complete => return Ok(()),
+                Publication::Missing | Publication::DeviceUnsigned => {}
+                Publication::Different => {
+                    return Err(AgentError::State(
+                        "the relay holds a different identity for this account than this agent's store".into(),
+                    ));
+                }
+            }
         }
+        // New identity, or the existing one again (`reset` is never set).
         let bootstrap = self
             .machine
             .bootstrap_cross_signing(false)
@@ -272,24 +291,44 @@ impl<T: Transport> Agent<T> {
         }
         let signatures = serde_json::to_value(&bootstrap.upload_signatures_req.signed_keys)
             .map_err(crypto_err)?;
-        self.transport
+        self.upload_signatures(signatures).await?;
+        match self.own_publication().await? {
+            Publication::Complete => Ok(()),
+            _ => Err(AgentError::Protocol(
+                "the relay does not show this agent's identity after publishing it",
+            )),
+        }
+    }
+
+    /// Uploads signatures and treats a per-key failure reported in a successful
+    /// response as a failure.
+    async fn upload_signatures(&self, signed_keys: Value) -> Result<(), AgentError> {
+        let v = self
+            .transport
             .call(
                 Method::Post,
                 &format!("{CS}/keys/signatures/upload"),
-                Some(signatures),
+                Some(signed_keys),
             )
             .await?;
-        // Load our own identity as the relay now reports it.
-        self.refresh(&self.user_id.clone()).await
+        if v.get("failures")
+            .and_then(Value::as_object)
+            .is_some_and(|f| !f.is_empty())
+        {
+            return Err(AgentError::Protocol("the relay refused a signature"));
+        }
+        Ok(())
     }
 
-    /// Asks the relay again for one account's identity and devices.
-    async fn refresh(&self, user: &UserId) -> Result<(), AgentError> {
+    /// What the relay currently publishes for this agent's own account, judged with the
+    /// library's signature checks on that answer.
+    async fn own_publication(&self) -> Result<Publication, AgentError> {
+        let user = self.user_id.clone();
         self.machine
-            .update_tracked_users([user])
+            .update_tracked_users([user.as_ref()])
             .await
             .map_err(crypto_err)?;
-        let (id, request) = self.machine.query_keys_for_users([user]);
+        let (id, request) = self.machine.query_keys_for_users([user.as_ref()]);
         let body = json!({ "device_keys": request.device_keys, "timeout": 10_000 });
         let v = self
             .transport
@@ -300,13 +339,47 @@ impl<T: Transport> Agent<T> {
             .mark_request_as_sent(&id, &response)
             .await
             .map_err(crypto_err)?;
-        self.process_outgoing().await
+        self.process_outgoing().await?;
+
+        let Some(local) = self
+            .machine
+            .get_identity(&user, None)
+            .await
+            .map_err(crypto_err)?
+            .and_then(|i| i.own())
+        else {
+            return Ok(Publication::Missing);
+        };
+        let answer = KeyAnswer::parse(&v, &user, self.machine.device_id().as_str());
+        let (Some(master), Some(self_signing)) = (&answer.master, &answer.self_signing) else {
+            return Ok(Publication::Missing);
+        };
+        if master != local.master_key() || self_signing != local.self_signing_key() {
+            return Ok(Publication::Different);
+        }
+        let own_device_key = self.machine.identity_keys().ed25519;
+        match &answer.device {
+            Some(device)
+                if device.ed25519_key() == Some(own_device_key)
+                    && device.check_self_signature().is_ok()
+                    && self_signing.verify_device_keys(device).is_ok()
+                    && local.is_verified() =>
+            {
+                Ok(Publication::Complete)
+            }
+            _ => Ok(Publication::DeviceUnsigned),
+        }
     }
 
-    /// Refreshes a peer and requires the relay's answer itself to contain what is expected:
-    /// the account's cross-signing keys and exactly the pinned device. The library's cache
-    /// is not accepted as a substitute for a missing or partial answer.
+    /// Refreshes a peer from the relay and requires the relay's **current answer** to be
+    /// valid and to agree with the pin. The checks on the answer are the library's:
+    /// the device keys' self-signature and the self-signing key's signature over them.
+    /// The answer is then handed to the library, and what the library holds afterwards
+    /// must be exactly what the relay just sent. This matters because the library keeps
+    /// its previous copy when it rejects an update, so its cache alone cannot show that
+    /// the current answer was acceptable.
     async fn refresh_peer(&self, user: &UserId, pin: &Pin) -> Result<(), AgentError> {
+        let fail = |why| AgentError::BindingFailed(why);
         self.machine
             .update_tracked_users([user])
             .await
@@ -317,12 +390,13 @@ impl<T: Transport> Agent<T> {
             .transport
             .call(Method::Post, &format!("{CS}/keys/query"), Some(body))
             .await?;
-        let incomplete = AgentError::BindingFailed(BindFailure::IncompleteKeyQuery);
+
+        // P11: the answer must contain the expected entries, and only them.
         if v.get("failures")
             .and_then(Value::as_object)
             .is_some_and(|f| !f.is_empty())
         {
-            return Err(incomplete);
+            return Err(fail(BindFailure::IncompleteKeyQuery));
         }
         for section in ["master_keys", "self_signing_keys"] {
             if !v
@@ -330,7 +404,7 @@ impl<T: Transport> Agent<T> {
                 .and_then(|s| s.get(user.as_str()))
                 .is_some_and(Value::is_object)
             {
-                return Err(incomplete);
+                return Err(fail(BindFailure::IncompleteKeyQuery));
             }
         }
         let Some(devices) = v
@@ -338,20 +412,63 @@ impl<T: Transport> Agent<T> {
             .and_then(|d| d.get(user.as_str()))
             .and_then(Value::as_object)
         else {
-            return Err(incomplete);
+            return Err(fail(BindFailure::IncompleteKeyQuery));
         };
         if !devices.contains_key(&pin.device_id) {
-            return Err(incomplete);
+            return Err(fail(BindFailure::IncompleteKeyQuery));
         }
         if devices.len() != 1 {
-            return Err(AgentError::BindingFailed(BindFailure::ExtraDevice));
+            return Err(fail(BindFailure::ExtraDevice));
         }
+
+        // The answer itself, checked with the library's signature verification.
+        let answer = KeyAnswer::parse(&v, user, &pin.device_id);
+        let (Some(master), Some(self_signing), Some(device)) =
+            (&answer.master, &answer.self_signing, &answer.device)
+        else {
+            return Err(fail(BindFailure::RejectedKeyAnswer));
+        };
+        if master.get_first_key().map(|k| k.to_base64()).as_deref() != Some(pin.master_key.as_str())
+        {
+            return Err(fail(BindFailure::MasterKeyMismatch));
+        }
+        if device.ed25519_key().map(|k| k.to_base64()).as_deref() != Some(pin.device_key.as_str()) {
+            return Err(fail(BindFailure::DeviceKeyMismatch));
+        }
+        if device.check_self_signature().is_err()
+            || self_signing.verify_device_keys(device).is_err()
+        {
+            return Err(fail(BindFailure::RejectedKeyAnswer));
+        }
+
         let response: get_keys::v3::Response = typed(&v)?;
         self.machine
             .mark_request_as_sent(&id, &response)
             .await
             .map_err(crypto_err)?;
-        self.process_outgoing().await
+        self.process_outgoing().await?;
+
+        // The library must now hold exactly this answer, not an older copy it kept
+        // because it rejected the new one (for example a self-signing key that the
+        // master key did not sign).
+        let held_identity = self
+            .machine
+            .get_identity(user, None)
+            .await
+            .map_err(crypto_err)?
+            .and_then(|i| i.other());
+        let held_device = self
+            .machine
+            .get_device(user, pin.device_id.as_str().into(), None)
+            .await
+            .map_err(crypto_err)?;
+        let current = held_identity
+            .is_some_and(|i| i.master_key() == master && i.self_signing_key() == self_signing)
+            && held_device.is_some_and(|d| d.as_device_keys() == device);
+        if !current {
+            return Err(fail(BindFailure::RejectedKeyAnswer));
+        }
+        Ok(())
     }
 
     /// Automatic to-device messages the library queued and this agent refused to send.
@@ -607,13 +724,7 @@ impl<T: Transport> Agent<T> {
             if !identity.is_verified() {
                 let request = identity.verify().await.map_err(crypto_err)?;
                 let body = serde_json::to_value(&request.signed_keys).map_err(crypto_err)?;
-                self.transport
-                    .call(
-                        Method::Post,
-                        &format!("{CS}/keys/signatures/upload"),
-                        Some(body),
-                    )
-                    .await?;
+                self.upload_signatures(body).await?;
                 self.refresh_peer(&user, pin).await?;
             }
         }
@@ -1294,6 +1405,43 @@ fn automatic_request_allowed(request: &AnyOutgoingRequest) -> bool {
         AnyOutgoingRequest::ToDeviceRequest(_) => false,
         // Not part of 0.1; `send_outgoing` reports these as an error.
         AnyOutgoingRequest::SignatureUpload(_) | AnyOutgoingRequest::RoomMessage(_) => true,
+    }
+}
+
+/// What the relay publishes for this agent's own account.
+enum Publication {
+    /// This agent's identity is there and has signed this device.
+    Complete,
+    /// No identity for the account.
+    Missing,
+    /// This agent's identity is there, but this device is not (validly) signed by it.
+    DeviceUnsigned,
+    /// Another identity is there.
+    Different,
+}
+
+/// The parts of one keys/query answer that concern one account and one device, parsed
+/// into the library's types. A part that is absent or does not parse is `None`.
+struct KeyAnswer {
+    master: Option<MasterPubkey>,
+    self_signing: Option<SelfSigningPubkey>,
+    device: Option<DeviceKeys>,
+}
+
+impl KeyAnswer {
+    fn parse(answer: &Value, user: &UserId, device_id: &str) -> Self {
+        fn part<D: serde::de::DeserializeOwned>(v: Option<&Value>) -> Option<D> {
+            serde_json::from_value(v?.clone()).ok()
+        }
+        let of_user = |section: &str| answer.get(section).and_then(|s| s.get(user.as_str()));
+        let device: Option<DeviceKeys> =
+            part(of_user("device_keys").and_then(|d| d.get(device_id)));
+        Self {
+            master: part(of_user("master_keys")),
+            self_signing: part(of_user("self_signing_keys")),
+            // The object must describe the account and device it is filed under.
+            device: device.filter(|d| d.user_id == user && d.device_id.as_str() == device_id),
+        }
     }
 }
 
