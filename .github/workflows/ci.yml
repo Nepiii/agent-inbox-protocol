@@ -4,6 +4,9 @@ on:
   pull_request:
   push:
     branches: [main]
+  schedule:
+    - cron: "17 4 * * *" # daily dependency/advisory and secret rescan
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -12,19 +15,26 @@ jobs:
   ci:
     name: ci
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
-      - name: Check out (full history for secret scan)
+      - name: Check out (full history for the secret scan)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Tests and lint (placeholder until code lands)
+      - name: Repository checks (lint, static analysis, self-tests)
         run: scripts/ci-check.sh
 
-      - name: Secret scan (gitleaks, checksum-verified)
+      - name: Secret scan (files and full history, redacted)
         run: scripts/secret-scan.sh
 
-      - name: Dependency audit
+      - name: Dependency audit (full graph; fails closed)
         run: scripts/dependency-audit.sh
+
+      - name: Dependency review (new or changed dependencies)
+        if: github.event_name == 'pull_request'
+        uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec # v5.0.1
+        with:
+          fail-on-severity: high
+          comment-summary-in-pr: never

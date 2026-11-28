@@ -1,4 +1,19 @@
 # Default owner for everything; refine as maintainers are added.
-*                    @Nepiii
-/.github/            @Nepiii
-/SECURITY.md         @Nepiii
+*                      @Nepiii
+/.github/              @Nepiii
+/scripts/              @Nepiii
+/SECURITY.md           @Nepiii
+
+# Dependency manifests and lockfiles
+package.json           @Nepiii
+package-lock.json      @Nepiii
+pnpm-lock.yaml         @Nepiii
+yarn.lock              @Nepiii
+pyproject.toml         @Nepiii
+requirements*.txt      @Nepiii
+poetry.lock            @Nepiii
+uv.lock                @Nepiii
+Cargo.toml             @Nepiii
+Cargo.lock             @Nepiii
+go.mod                 @Nepiii
+go.sum                 @Nepiii
