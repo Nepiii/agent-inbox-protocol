@@ -12,7 +12,10 @@ requests, logs, screenshots) is public from the moment you push it.
   reviewer on the exact head commit, never by the author.
 - Claims about privacy, security or compatibility need evidence: the test or
   review on the exact revision.
-- Run `scripts/ci-check.sh` locally before opening a pull request.
+- Run `scripts/ci-check.sh` and `scripts/secret-scan.sh` locally before pushing.
+  The local secret scan covers what can be pushed: tracked files, untracked files
+  that git does not ignore, and the full history. It does not read git-ignored
+  directories; CI additionally scans its whole working directory.
 
 By contributing you agree your work is licensed under the Apache License 2.0
 (see [LICENSE](LICENSE)).

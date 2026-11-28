@@ -23,6 +23,9 @@ grep -q 'pull_request_target' .github/workflows/*.yml && { echo "lint: pull_requ
 # Spec examples agree with the written contract (docs only; no implementation yet).
 python3 -I "$here/spec-examples-check.py" || fail=1
 
+# Secret scan tests: pushable files, history, ignored paths, redaction.
+"$here/secret-scan-test.sh" || fail=1
+
 # Dependency gate tests: clean, valid and every required failure path
 # (advisory match, bad locks, unsupported manifests, sources, licences, feed).
 python3 -I "$here/dependency_audit_test.py" || fail=1
