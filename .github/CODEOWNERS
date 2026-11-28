@@ -17,3 +17,5 @@ Cargo.toml             @Nepiii
 Cargo.lock             @Nepiii
 go.mod                 @Nepiii
 go.sum                 @Nepiii
+requirements*.in       @Nepiii
+rust-toolchain*        @Nepiii

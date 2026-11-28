@@ -48,3 +48,41 @@ install_shellcheck() {
   fetch_verified "https://github.com/koalaman/shellcheck/releases/download/v${ver}/shellcheck-v${ver}.linux.${ARCH}.tar.xz" "$sha" "$TOOLS_DIR/sc.txz"
   tar -xJf "$TOOLS_DIR/sc.txz" -C "$TOOLS_DIR" --strip-components=1 "shellcheck-v${ver}/shellcheck"
 }
+
+install_osv_scanner() {
+  local ver=2.7.1 sha a
+  case "$ARCH" in
+    x86_64)  a=amd64; sha=fb7dab19a8bd9bbe5c3189f09d4b7ee1820c9553a23bac202648a56efd2f6ee8 ;;
+    aarch64) a=arm64; sha=983d22fbad9724514e3fcc6acc83b5fa64c5ffa6b0d9f510028f22c1b223ff81 ;;
+  esac
+  fetch_verified "https://github.com/google/osv-scanner/releases/download/v${ver}/osv-scanner_linux_${a}" "$sha" "$TOOLS_DIR/osv-scanner"
+  chmod +x "$TOOLS_DIR/osv-scanner"
+}
+
+# Pinned Rust toolchain (cargo + rustc only), unpacked into TOOLS_DIR. It is used
+# for `cargo metadata --locked`; nothing is compiled and no rustup state is touched.
+install_rust() {
+  local ver=1.100.1 date=2026-11-27 cargo_sha rustc_sha triple="${ARCH}-unknown-linux-gnu"
+  case "$ARCH" in
+    x86_64)
+      cargo_sha=f0a81f7ea2e3238e85fadb3b9f5bc03111ed368697a04dd350567f6ed836d638
+      rustc_sha=e8e8f0a79da23a7526aea34f2da59e96ea8f51e4ef5e5a3831f71f41e63a495e ;;
+    aarch64)
+      cargo_sha=c1996df187de68a3b637a211424ad17988c78eed483199067333081f38989ee9
+      rustc_sha=1c195c642704e29d908f784e4df6b3fd90bc792f8ac8a1b222b1dfa36c8f9e40 ;;
+  esac
+  fetch_verified "https://static.rust-lang.org/dist/${date}/cargo-${ver}-${triple}.tar.xz" "$cargo_sha" "$TOOLS_DIR/cargo.txz"
+  fetch_verified "https://static.rust-lang.org/dist/${date}/rustc-${ver}-${triple}.tar.xz" "$rustc_sha" "$TOOLS_DIR/rustc.txz"
+  mkdir -p "$TOOLS_DIR/rust"
+  tar -xJf "$TOOLS_DIR/cargo.txz" -C "$TOOLS_DIR/rust" --strip-components=2 --wildcards '*/cargo/bin/cargo'
+  tar -xJf "$TOOLS_DIR/rustc.txz" -C "$TOOLS_DIR/rust" --strip-components=2 --wildcards '*/rustc/bin/rustc' '*/rustc/lib/lib*'
+  rm -f "$TOOLS_DIR/cargo.txz" "$TOOLS_DIR/rustc.txz"
+  ln -sf "$TOOLS_DIR/rust/bin/cargo" "$TOOLS_DIR/cargo"
+  ln -sf "$TOOLS_DIR/rust/bin/rustc" "$TOOLS_DIR/rustc"
+}
+
+# Pinned pip, run straight from its wheel (never installed into any environment).
+install_pip() {
+  fetch_verified "https://files.pythonhosted.org/packages/07/25/ee8c38ae72d66b844ce8eb9711ba905dba21ca1a8a0c960057c41cd23337/pip-26.3-py3-none-any.whl" \
+    f3b60b20ffaadd4415ed7957212a38ac63fa4c5fa375bd0f4a797777940fad13 "$TOOLS_DIR/pip.whl"
+}
