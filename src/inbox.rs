@@ -79,42 +79,32 @@ impl Fact {
 /// indexed, returned by a [`FactSource`] or used in a reply: there is no way to build
 /// one from a fact that is missing its provenance, its project or a clean `answers` list.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ValidFact(Fact);
+pub struct ValidFact {
+    fact: Fact,
+    /// Which stored version of the fact this is; see [`MemoryFacts`]. Zero until a store
+    /// has taken the fact. Local only; never sent.
+    generation: u64,
+}
 
 impl ValidFact {
     pub fn new(fact: Fact) -> Result<Self, &'static str> {
         fact.validate()?;
-        Ok(Self(fact))
+        Ok(Self {
+            fact,
+            generation: 0,
+        })
     }
-}
 
-impl ValidFact {
-    /// The identity of what this fact says and where it came from: a digest over its ID,
-    /// statement and provenance. It changes when the owner replaces the fact, and does
-    /// not change when only its scope (`project`, `answers`) or `reviewed` flag changes.
-    /// Local only; never sent.
-    pub fn content_id(&self) -> String {
-        let recorded_at = self
-            .0
-            .provenance
-            .recorded_at
-            .unix_timestamp_nanos()
-            .to_string();
-        let content = json!({
-            "id": self.0.id,
-            "statement": self.0.statement,
-            "source": self.0.provenance.source,
-            "recordedAt": recorded_at,
-        });
-        // A JSON object of four strings always has a canonical form.
-        crate::digest::canonical_sha256(&content).unwrap_or_default()
+    /// The generation the store gave this fact when it was stored or last replaced.
+    pub fn generation(&self) -> u64 {
+        self.generation
     }
 }
 
 impl std::ops::Deref for ValidFact {
     type Target = Fact;
     fn deref(&self) -> &Fact {
-        &self.0
+        &self.fact
     }
 }
 
@@ -170,11 +160,42 @@ pub trait FactSource {
 /// every fact it takes out of storage, which is how the tests show what was never read.
 pub type ReadLog = std::sync::Arc<std::sync::Mutex<Vec<String>>>;
 
-/// Facts held in memory, indexed by (project, request type), so a lookup touches the
-/// matching facts only.
+/// What the release gate may know about a fact: its scope, its review state and which
+/// stored version it is. Never its statement or provenance (spec 8.5).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FactScope {
+    pub project: String,
+    pub answers: Vec<String>,
+    pub reviewed: bool,
+    /// Changes whenever the fact is replaced or stored again, also with identical
+    /// content. Does not change when only scope or the review flag is edited.
+    pub generation: u64,
+}
+
+/// Scope metadata of facts by ID, for the release gate. `None` means the fact no longer
+/// exists. An implementation answers from metadata alone and does not read the fact.
+pub trait FactScopes {
+    fn scope(&self, fact_id: &str) -> Option<FactScope>;
+}
+
+/// Facts held in memory. Content and metadata are kept apart:
+///
+/// - `content` holds the facts; it is read only by [`FactSource::facts`], through an
+///   index by (project, request type), so a lookup touches the matching facts only.
+/// - `meta` holds scope, review flag and generation per fact ID; the release gate reads
+///   only this.
+///
+/// Every stored fact has a generation from a counter that only increases. Storing or
+/// replacing a fact gives it a new generation, even if nothing in it changed and even if
+/// it restores earlier content. Editing only its scope or review flag keeps the
+/// generation. A reply composed from one generation is therefore never released against
+/// another.
 #[derive(Default)]
 pub struct MemoryFacts {
-    by_scope: BTreeMap<(String, String), Vec<ValidFact>>,
+    content: BTreeMap<String, ValidFact>,
+    by_scope: BTreeMap<(String, String), Vec<String>>,
+    meta: BTreeMap<String, FactScope>,
+    last_generation: u64,
     read_log: Option<ReadLog>,
 }
 
@@ -186,90 +207,127 @@ impl MemoryFacts {
     }
 
     pub fn new(facts: Vec<ValidFact>) -> Self {
-        let mut by_scope: BTreeMap<(String, String), Vec<ValidFact>> = BTreeMap::new();
+        let mut store = Self::default();
         for fact in facts {
-            for request_type in &fact.answers {
-                by_scope
-                    .entry((fact.project.clone(), request_type.clone()))
-                    .or_default()
-                    .push(fact.clone());
-            }
+            store.put(fact);
         }
-        Self {
-            by_scope,
-            read_log: None,
-        }
-    }
-}
-
-/// What the release gate may know about a fact: its scope and review state, never its
-/// statement or provenance (spec 8.5).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct FactScope {
-    pub project: String,
-    pub answers: Vec<String>,
-    pub reviewed: bool,
-    /// [`ValidFact::content_id`] of the fact as it is now.
-    pub content_id: String,
-}
-
-/// Scope metadata of facts by ID, for the release gate. `None` means the fact no longer
-/// exists.
-pub trait FactScopes {
-    fn scope(&self, fact_id: &str) -> Option<FactScope>;
-}
-
-impl MemoryFacts {
-    fn all(&self) -> impl Iterator<Item = &ValidFact> {
-        self.by_scope.values().flatten()
+        store
     }
 
-    /// The owner replaces a fact (or adds one). Only a validated fact can be stored.
-    pub fn put(&mut self, fact: ValidFact) {
-        self.remove(&fact.id);
-        for request_type in &fact.answers {
+    fn index(&mut self, id: &str, project: &str, answers: &[String]) {
+        for request_type in answers {
             self.by_scope
-                .entry((fact.project.clone(), request_type.clone()))
+                .entry((project.to_owned(), request_type.clone()))
                 .or_default()
-                .push(fact.clone());
+                .push(id.to_owned());
         }
+    }
+
+    fn unindex(&mut self, id: &str) {
+        for ids in self.by_scope.values_mut() {
+            ids.retain(|i| i != id);
+        }
+        self.by_scope.retain(|_, ids| !ids.is_empty());
+    }
+
+    /// The owner stores a fact, replacing any fact with the same ID. It gets a new
+    /// generation in every case.
+    pub fn put(&mut self, mut fact: ValidFact) {
+        self.last_generation += 1;
+        fact.generation = self.last_generation;
+        let id = fact.id.clone();
+        self.unindex(&id);
+        self.index(&id, &fact.project.clone(), &fact.answers.clone());
+        self.meta.insert(
+            id.clone(),
+            FactScope {
+                project: fact.project.clone(),
+                answers: fact.answers.clone(),
+                reviewed: fact.reviewed,
+                generation: fact.generation,
+            },
+        );
+        self.content.insert(id, fact);
     }
 
     /// The owner deletes a fact.
     pub fn remove(&mut self, fact_id: &str) {
-        for facts in self.by_scope.values_mut() {
-            facts.retain(|f| f.id != fact_id);
+        self.unindex(fact_id);
+        self.meta.remove(fact_id);
+        self.content.remove(fact_id);
+    }
+
+    /// The owner changes where a fact may be used, without touching what it says. The
+    /// generation stays. Fails, changing nothing, if the fact is unknown or the new scope
+    /// is not valid (F4).
+    pub fn set_scope(
+        &mut self,
+        fact_id: &str,
+        project: &str,
+        answers: &[&str],
+    ) -> Result<(), &'static str> {
+        let current = self.content.get(fact_id).ok_or("no such fact")?;
+        let mut edited = current.fact.clone();
+        edited.project = project.to_owned();
+        edited.answers = answers.iter().map(|a| (*a).to_owned()).collect();
+        edited.validate()?;
+        let generation = current.generation;
+        self.unindex(fact_id);
+        self.index(fact_id, &edited.project.clone(), &edited.answers.clone());
+        if let Some(meta) = self.meta.get_mut(fact_id) {
+            meta.project = edited.project.clone();
+            meta.answers = edited.answers.clone();
         }
-        self.by_scope.retain(|_, facts| !facts.is_empty());
+        self.content.insert(
+            fact_id.to_owned(),
+            ValidFact {
+                fact: edited,
+                generation,
+            },
+        );
+        Ok(())
+    }
+
+    /// The owner marks a fact as reviewed or not. The generation stays.
+    pub fn set_reviewed(&mut self, fact_id: &str, reviewed: bool) -> Result<(), &'static str> {
+        let fact = self.content.get_mut(fact_id).ok_or("no such fact")?;
+        fact.fact.reviewed = reviewed;
+        if let Some(meta) = self.meta.get_mut(fact_id) {
+            meta.reviewed = reviewed;
+        }
+        Ok(())
     }
 }
 
 impl FactScopes for MemoryFacts {
     fn scope(&self, fact_id: &str) -> Option<FactScope> {
-        self.all().find(|f| f.id == fact_id).map(|f| FactScope {
-            project: f.project.clone(),
-            answers: f.answers.clone(),
-            reviewed: f.reviewed,
-            content_id: f.content_id(),
-        })
+        self.meta.get(fact_id).cloned()
     }
 }
 
 impl FactSource for MemoryFacts {
     fn facts(&self, project: &str, request_type: &str) -> Result<Vec<ValidFact>, SourceError> {
-        let Some(in_scope) = self
+        let Some(ids) = self
             .by_scope
             .get(&(project.to_owned(), request_type.to_owned()))
         else {
             return Ok(Vec::new());
         };
-        if let Some(log) = &self.read_log {
-            let mut log = log
-                .lock()
-                .map_err(|_| SourceError("read log unavailable".into()))?;
-            log.extend(in_scope.iter().map(|f| f.id.clone()));
+        let mut in_scope = Vec::with_capacity(ids.len());
+        for id in ids {
+            // The one place fact content is read.
+            let fact = self
+                .content
+                .get(id)
+                .ok_or_else(|| SourceError("the fact index is inconsistent".into()))?;
+            if let Some(log) = &self.read_log {
+                log.lock()
+                    .map_err(|_| SourceError("read log unavailable".into()))?
+                    .push(id.clone());
+            }
+            in_scope.push(fact.clone());
         }
-        Ok(in_scope.clone())
+        Ok(in_scope)
     }
 }
 
@@ -550,12 +608,12 @@ pub enum Outcome {
     NoFacts,
 }
 
-/// One fact behind one statement of a composed reply: which fact, and which content of
-/// it (see [`ValidFact::content_id`]). Local only.
+/// One fact behind one statement of a composed reply: which fact, and which stored
+/// generation of it. Local only.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FactUse {
     pub(crate) fact_id: String,
-    pub(crate) content_id: String,
+    pub(crate) generation: u64,
 }
 
 /// A composed reply before release (8.5). It can only be made by [`Responder::handle`],
@@ -751,7 +809,7 @@ impl<F: FactSource, R: Rules> Responder<'_, F, R> {
                 .iter()
                 .map(|f| FactUse {
                     fact_id: f.id.clone(),
-                    content_id: f.content_id(),
+                    generation: f.generation(),
                 })
                 .collect(),
             outcome,

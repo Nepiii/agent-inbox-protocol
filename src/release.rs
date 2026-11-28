@@ -8,8 +8,9 @@
 //!   reused. The owner is shown one revision and approves that revision; approving any
 //!   other is refused, and an edit makes a new revision and deletes the earlier decision.
 //! - **Facts are identified, not only named.** A release item records, per statement,
-//!   which fact and which content of it was used. The gate compares that with the fact as
-//!   it is now, so a replaced fact cannot release a statement composed from the old one.
+//!   which fact and which stored generation of it was used. The gate compares that with
+//!   the fact's current generation, so a replaced fact cannot release a statement composed
+//!   from the old one, even if the replacement says the same.
 //! - **The gate hands over itself.** There is no result "you may send this". The gate
 //!   checks current state and, in the same call and under the same borrows, gives the
 //!   frozen snapshot to the outbox. Nothing that passed the gate is ever returned.
@@ -247,13 +248,13 @@ fn verdict<R: Rules, F: FactScopes>(
         return Verdict::Refuse;
     }
     // G3a, eligibility and identity: every fact behind a statement still exists, is the
-    // same content it was when the statement was composed, and is still in scope.
-    // Metadata and identity only; no statement is read.
+    // same stored generation it was when the statement was composed, and is still in
+    // scope. Metadata only; no statement is read.
     let mut all_reviewed = true;
     for used in &item.uses {
         match world.facts.scope(&used.fact_id) {
             Some(now)
-                if now.content_id == used.content_id
+                if now.generation == used.generation
                     && now.project == item.project
                     && now.answers.contains(&item.request_type) =>
             {
@@ -536,7 +537,7 @@ mod tests {
                 project: "example-garden-app".into(),
                 answers: vec!["fact.lookup".into()],
                 reviewed: true,
-                content_id: "content-1".into(),
+                generation: 7,
             })
         }
     }
@@ -564,7 +565,7 @@ mod tests {
                 expires_at: OffsetDateTime::UNIX_EPOCH + time::Duration::days(30_000),
                 uses: vec![FactUse {
                     fact_id: "fact-1".into(),
-                    content_id: "content-1".into(),
+                    generation: 7,
                 }],
                 outcome: Outcome::Answer,
                 snapshot,
@@ -615,7 +616,7 @@ mod tests {
         let mut extra_fact = held();
         extra_fact.item.uses.push(FactUse {
             fact_id: "fact-1".into(),
-            content_id: "content-1".into(),
+            generation: 7,
         });
         assert!(refuses(&extra_fact), "more facts recorded than statements");
 
@@ -647,10 +648,10 @@ mod tests {
         assert!(refuses(&unknown_fact));
 
         let mut replaced_fact = held();
-        replaced_fact.item.uses[0].content_id = "content-of-an-earlier-version".into();
+        replaced_fact.item.uses[0].generation = 6;
         assert!(
             refuses(&replaced_fact),
-            "a statement composed from content the fact no longer has"
+            "a statement composed from an earlier generation of the fact"
         );
     }
 }

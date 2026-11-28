@@ -766,11 +766,8 @@ async fn a_tightened_rule_holds_a_reply_composed_as_automatic() {
             "needs-approval" => owner.rule("fact.lookup", Decision::NeedsApproval, false),
             _ => {
                 owner.rule("fact.lookup", Decision::Auto, true);
-                // Only the review flag changes: the same fact, so not a replacement.
-                let mut unreviewed: agent_inbox::inbox::Fact =
-                    serde_json::from_value(example("fact")).unwrap();
-                unreviewed.reviewed = false;
-                owner.facts.put(ValidFact::new(unreviewed).unwrap());
+                // Only the review flag changes: the same stored fact, so not a replacement.
+                owner.facts.set_reviewed("fact-0001", false).unwrap();
             }
         }
         assert_eq!(
@@ -830,20 +827,29 @@ async fn a_declined_reply_is_refused() {
 
 // ---- the facts behind a held reply (G3a) -------------------------------------------------
 
-/// A held, approved reply is refused if a fact behind it is no longer the fact it was
-/// composed from or is no longer eligible: its source replaced (same ID, same scope, new
-/// statement), the request's type removed, the fact moved to another project, or deleted.
-/// A change of scope that keeps it eligible, or of the review flag, is not a replacement.
+/// A held, approved reply is refused if a fact behind it is no longer the stored fact it
+/// was composed from, or is no longer eligible. Replacing a fact always counts, whatever
+/// the new content: a correction, the very same content stored again, or a correction
+/// followed by the original text. So does deleting it, removing the request's type from
+/// it, or moving it to another project. Editing only its scope in a way that keeps it
+/// eligible, or its review flag, does not.
+///
+/// The gate decides this from metadata: while it runs, no fact content is read.
 #[tokio::test]
 async fn a_reply_whose_fact_was_replaced_or_lost_eligibility_is_refused_despite_approval() {
-    for change in [
-        "replaced",
-        "type-removed",
-        "moved-project",
-        "deleted",
-        "scope-widened",
-    ] {
+    let cases = [
+        ("corrected", Released::Refused),
+        ("same-content-stored-again", Released::Refused),
+        ("corrected-then-restored", Released::Refused),
+        ("deleted", Released::Refused),
+        ("type-removed", Released::Refused),
+        ("moved-project", Released::Refused),
+        ("scope-widened-and-unreviewed", Released::Sent),
+    ];
+    for (change, expected) in cases {
         let mut owner = Owner::new(&format!("fact-{change}"));
+        let read: agent_inbox::inbox::ReadLog = Default::default();
+        owner.facts = std::mem::take(&mut owner.facts).observed(read.clone());
         assert_eq!(
             owner
                 .receive("req-b1", "billing.question", BILLING_QUESTION)
@@ -851,54 +857,76 @@ async fn a_reply_whose_fact_was_replaced_or_lost_eligibility_is_refused_despite_
             Released::Held
         );
         let approved = owner.approve_but_do_not_send(&key("req-b1")).await;
-        match change {
-            // The owner corrects the fact: same ID, same project and type.
-            "replaced" => {
-                let corrected = "Invoice 7 for the seed order is 150 euros.";
-                owner.facts.put(billing_fact(
-                    &["billing.question"],
-                    PROJECT,
-                    corrected,
-                    true,
-                ));
-            }
-            "type-removed" => owner.facts.put(billing_fact(
-                &["activity.query"],
+        let original = || billing_fact(&["billing.question"], PROJECT, BILLING_TEXT, true);
+        let corrected = || {
+            billing_fact(
+                &["billing.question"],
                 PROJECT,
-                BILLING_TEXT,
+                "Invoice 7 for the seed order is 150 euros.",
                 true,
-            )),
-            "moved-project" => {
-                owner.facts.put(billing_fact(
-                    &["billing.question"],
-                    "example-other-project",
-                    BILLING_TEXT,
-                    true,
-                ));
+            )
+        };
+        match change {
+            "corrected" => owner.facts.put(corrected()),
+            "same-content-stored-again" => owner.facts.put(original()),
+            "corrected-then-restored" => {
+                owner.facts.put(corrected());
+                owner.facts.put(original());
             }
             "deleted" => owner.facts.remove("fact-billing"),
-            _ => owner.facts.put(billing_fact(
-                &["billing.question", "fact.lookup"],
-                PROJECT,
-                BILLING_TEXT,
-                false,
-            )),
+            "type-removed" => owner
+                .facts
+                .set_scope("fact-billing", PROJECT, &["activity.query"])
+                .unwrap(),
+            "moved-project" => {
+                owner
+                    .facts
+                    .set_scope(
+                        "fact-billing",
+                        "example-other-project",
+                        &["billing.question"],
+                    )
+                    .unwrap();
+            }
+            _ => {
+                owner
+                    .facts
+                    .set_scope(
+                        "fact-billing",
+                        PROJECT,
+                        &["billing.question", "fact.lookup"],
+                    )
+                    .unwrap();
+                owner.facts.set_reviewed("fact-billing", false).unwrap();
+            }
         }
-        let expected = if change == "scope-widened" {
-            Released::Sent
-        } else {
-            Released::Refused
-        };
+        let reads_before = read.lock().unwrap().len();
         assert_eq!(
             owner.reevaluate().await,
             [(key("req-b1"), expected)],
             "{change}"
+        );
+        assert_eq!(
+            read.lock().unwrap().len(),
+            reads_before,
+            "{change}: the gate read fact content"
         );
         match expected {
             Released::Sent => assert_eq!(owner.replies(), [&approved], "{change}"),
             _ => assert_eq!(owner.outbox.out, [refusal("req-b1")], "{change}"),
         }
     }
+    // Control for "no content read": composing a reply does show up in the same log.
+    let mut owner = Owner::new("fact-read-control");
+    let read: agent_inbox::inbox::ReadLog = Default::default();
+    owner.facts = std::mem::take(&mut owner.facts).observed(read.clone());
+    assert_eq!(
+        owner
+            .receive("req-b1", "billing.question", BILLING_QUESTION)
+            .await,
+        Released::Held
+    );
+    assert_eq!(*read.lock().unwrap(), ["fact-billing"]);
 }
 
 /// "No facts" under `needs-approval` is held and released like an answer.
@@ -928,8 +956,8 @@ async fn no_facts_is_held_and_released_on_approval() {
     assert!(sent.get("artifacts").is_none());
 }
 
-/// Local fact identifiers stay local: neither the fact ID nor its content identity is in
-/// anything handed to the transport.
+/// Local fact identifiers stay local: the fact ID is in nothing handed to the transport,
+/// and a reply has no field that could carry a generation.
 #[tokio::test]
 async fn fact_identity_is_not_sent() {
     let mut owner = Owner::new("identity");
@@ -947,17 +975,21 @@ async fn fact_identity_is_not_sent() {
             .unwrap(),
         Released::Sent
     );
-    let content_id = billing_fact(&["billing.question"], PROJECT, BILLING_TEXT, true).content_id();
-    assert_eq!(content_id.len(), 64);
     let sent = format!("{:?}", owner.outbox.out);
     assert!(
-        !sent.contains(&content_id),
-        "a fact's content identity was sent"
+        !sent.contains("fact-billing") && !sent.contains("generation"),
+        "local fact identity was sent: {sent}"
     );
-    assert!(
-        !sent.contains("fact-billing"),
-        "a local fact ID was sent: {sent}"
+    // The whole reply, key by key: nothing but the spec's fields.
+    let task = owner.replies()[0];
+    let keys = |v: &Value| v.as_object().unwrap().keys().cloned().collect::<Vec<_>>();
+    assert_eq!(keys(task), ["artifacts", "id", "metadata", "status"]);
+    assert_eq!(
+        keys(&task["artifacts"][0]),
+        ["artifactId", "metadata", "parts"]
     );
+    let provenance = &task["artifacts"][0]["metadata"]["urn:agent-inbox:v0:reply"]["provenance"][0];
+    assert_eq!(keys(provenance), ["project", "recordedAt", "source"]);
 }
 
 // ---- alerts (8.6) ------------------------------------------------------------------------
