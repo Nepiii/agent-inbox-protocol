@@ -15,8 +15,9 @@ to answer, and with what. The contract fixes five things:
 1. **Transport.** Matrix end-to-end encryption (Olm and Megolm) carries every message. The
    relay is a Matrix homeserver and sees only ciphertext and the metadata in section 9.
    This spec defines no cryptography.
-2. **Identity.** A peer is the Matrix device whose key the owner verified at pairing.
-   Nothing inside a message can assert identity.
+2. **Identity.** A peer is the account whose cross-signing identity the owner verified
+   at pairing, speaking through the one device pinned with it. Nothing inside a message
+   can assert identity.
 3. **Order of checks.** Peer, request type and project are checked against local rules
    **before** any private source is touched.
 4. **Release.** A rule gives one of three decisions: `auto`, `needs-approval`, `refuse`.
@@ -54,43 +55,82 @@ Matrix references are to
 - T3. An agent MUST encrypt only to the pinned device of the peer and MUST accept
   incoming events only under the session binding in section 4.1. The relay controls
   membership and device lists, so neither is trusted.
-- T4. An agent MUST reject replays as required by the Megolm section of the Matrix spec
-  (ratchet index tracking), and additionally applies R6 in section 6.
+- T4. **Replayed room events.** The Matrix spec gives this duty to the client ("clients
+  must guard against replay attacks by keeping track of the ratchet indices of Megolm
+  sessions"), and the library may not do it. The agent keeps a **high-water mark**: for
+  each local pairing and each Megolm session accepted for it under 4.1, the highest
+  message index admitted so far.
+  1. The mark is consulted only after the event passed B1 to B4 and its decrypted payload
+     is this protocol's event for that pairing room. The index is read through the
+     library from the ciphertext that just authenticated.
+  2. An index that is not strictly higher than the mark is dropped. This includes a
+     genuine message that arrives after a later one: the relay's ordering is not trusted,
+     so a lower index is never admitted, seen before or not.
+  3. Otherwise the agent advances the mark **durably** (written and synced to stable
+     storage, replacing the old value atomically) and only then hands the envelope on.
+     Compare and advance are one step; two deliveries of one index cannot both pass.
+  4. Admission is therefore at most once. If the agent stops between the durable advance
+     and the hand-over, that message is lost and is not admitted again.
+  5. A mark is kept for as long as its session key remains usable by the agent. Marks
+     are stored with the pairing they belong to; they are never cleared while the
+     pairing exists.
+  6. If the marks of a pairing are missing, unreadable or cannot be written, the agent
+     accepts nothing for that pairing and halts it. A new pairing uses a new room, so
+     the old sessions are not accepted for it (B4). A store restored from an older copy
+     cannot be detected by the agent; that is a compromise of the owner's machine
+     (threat model R-5).
+
+  T4 is transport admission. R6 in section 6 is separate: it is the request-level
+  replay marker and applies to what T4 admitted.
 - T5. An agent MUST NOT upload room keys to
   [server-side key backup](https://spec.matrix.org/v1.19/client-server-api/#server-side-key-backups),
   and MUST NOT answer key requests or share keys with any device other than the pinned one.
 - T6. The implementation MUST use an existing, maintained Matrix end-to-end encryption
   library and MUST NOT implement Olm, Megolm or any primitive itself. The library is
   chosen in #4 (decision Q2).
-- T7. The library MUST expose, in a way the agent can rely on, (a) verification of a
-  device's signed keys against a given Ed25519 key, (b) the verified device behind each
-  decrypted event, and (c) control over exactly which devices receive room keys. If the
-  chosen library cannot do all three, the implementation stops and the Product Lead is
-  told; the agent does not substitute its own checks on raw key material.
+- T7. The library MUST provide, in a way the agent can rely on: (a) verification of an
+  account's cross-signing identity and of the device signatures under it; (b) for each
+  decrypted event, its own verdict that the sending device is signed by a verified
+  identity, together with which device that is and whether the session key was received
+  directly or imported; and (c) control over which devices receive room keys, with the
+  chosen recipients visible to the agent before anything is sent. If the chosen library
+  cannot do all three, the implementation stops and the Product Lead is told. The agent
+  compares identifiers and public-key fingerprints with the pin; it performs no
+  signature or key check of its own.
 
 ## 4. Identity and pairing
 
-An agent identity is one Matrix account with exactly one device. The **pin** of a peer is
-what the owner received out of band: user ID, device ID and the Ed25519 device key. The
-peer's Curve25519 identity key is not exchanged out of band; it is authenticated from the
-pin as described in 4.1.
+An agent identity is one Matrix account with exactly one device and a
+[cross-signing](https://spec.matrix.org/v1.19/client-server-api/#cross-signing) identity. When an agent is set up it creates that
+identity once, signs its device with it, and publishes the public parts; the private keys
+stay in the library's encrypted local store. The relay may require the account password
+for that one upload; the agent uses it once and does not keep it.
 
-Pairing uses the out-of-band verification the Matrix spec describes under
-[device verification](https://spec.matrix.org/v1.19/client-server-api/#device-verification):
-the owners exchange device fingerprints over a channel they already trust. No new
-mechanism is introduced.
+The **pin** of a peer is what the owner received out of band, four public values:
+
+| Field | Meaning |
+|---|---|
+| `userId` | The peer's Matrix account. |
+| `masterKey` | Ed25519 public key of the account's cross-signing master key. |
+| `deviceId` | The one device that may speak for the account. |
+| `deviceKey` | Ed25519 public key of that device. |
+
+Pairing is the out-of-band verification the Matrix spec describes under
+[device verification](https://spec.matrix.org/v1.19/client-server-api/#device-verification) and
+[cross-signing](https://spec.matrix.org/v1.19/client-server-api/#cross-signing): the owners exchange public-key fingerprints over a
+channel they already trust. No new mechanism is introduced, and what the owner does is
+unchanged: pass one invite and one acceptance.
 
 1. **Invite.** Alice's agent creates an [invite](examples/invite.json): `inviteId`, her
-   user ID, device ID, Ed25519 fingerprint and an expiry. Alice gives it to Bob out of band.
-2. **Acceptance.** Bob's agent pins Alice's identity from the invite and produces an
-   [acceptance](examples/acceptance.json): the same `inviteId` and Bob's user ID, device ID
-   and fingerprint. Bob gives it to Alice out of band. Bob's agent creates the pairing
-   room and invites Alice's user ID.
-3. **Confirmation.** Alice's agent pins Bob's identity from the acceptance, joins the
+   pin and an expiry. Alice gives it to Bob out of band.
+2. **Acceptance.** Bob's agent binds Alice from the invite (4.1 B1), creates the pairing
+   room, invites Alice's user ID, and produces an [acceptance](examples/acceptance.json):
+   the same `inviteId` and Bob's pin. Bob gives it to Alice out of band.
+3. **Confirmation.** Alice's agent binds Bob from the acceptance (4.1 B1), joins the
    room, and the pairing becomes active.
 
-A pairing becomes active for an agent only when 4.1 B1 has succeeded for the peer's
-device. On any failure pairing fails and the owner is told.
+A pairing becomes active for an agent only when 4.1 B1 has succeeded for the peer. On
+any failure pairing fails and the owner is told.
 
 Rules:
 
@@ -98,47 +138,75 @@ Rules:
   credential: knowing an invite does not pair anyone, because step 3 needs the acceptance
   that the owner supplies.
 - P2. The out-of-band channel MUST protect integrity. It need not be confidential.
-- P3. Owners MAY replace steps 1 to 3's fingerprint comparison with Matrix
+- P3. Owners MAY replace the exchange of fingerprints with Matrix
   [SAS verification](https://spec.matrix.org/v1.19/client-server-api/#short-authentication-string-sas-verification)
   performed by the library; the result is the same pin, and 4.1 applies unchanged.
 - P4. Each pairing has a local `pairingId`. Rules and approval records refer to it. It is
   never sent.
-- P5. A changed key, a second device or a new account is a new identity. The agent MUST
-  refuse it and tell the owner; continuing requires a new pairing.
+- P5. **Halt on observed change, fail closed on missing information.** When the agent
+  observes a replaced identity (new master key), a changed device key, or any
+  additional device on the peer's account, including one signed by the pinned identity,
+  it halts the pairing: nothing more is sent to or accepted from that peer until the
+  owners pair again. The same happens when expected identity or device information is
+  missing or does not match. The agent tells its owner and never re-verifies by itself.
+  A hostile relay can conceal a new device, a room member or an identity reset from the
+  agent. The guarantee is therefore not that every change on the relay is detected, but
+  that whatever is hidden gains nothing: no key is sent to it (B7) and nothing from it
+  is accepted (B2 to B4).
 - P6. Events that fail the session binding in 4.1, including any from an unpaired sender,
   are dropped without any reply.
 - P7. Either owner can revoke a pairing locally. Revocation takes effect at once and
   needs no cooperation from the peer or the relay: from that moment nothing is accepted
   from or released to that peer, including replies already held or approved (8.5).
+- P8. Losing the local store loses the device and identity keys. There is no key backup
+  (T5); the agent gets a new identity and every pairing is made again.
 
 ### 4.1 Session binding
 
-These checks are performed by the library (T7) and follow the Matrix rules for
+The trust decisions below are the library's (T7). They follow the Matrix rules for
 [validation of incoming decrypted events](https://spec.matrix.org/v1.19/client-server-api/#validation-of-incoming-decrypted-events),
 [verification of the sending user](https://spec.matrix.org/v1.19/client-server-api/#verification-of-the-sending-user-for-incoming-events)
-(explicit verification of the device's Ed25519 key) and
-[Megolm](https://spec.matrix.org/v1.19/client-server-api/#mmegolmv1aes-sha2).
+(by cross-signing) and [Megolm](https://spec.matrix.org/v1.19/client-server-api/#mmegolmv1aes-sha2). The agent adds only
+comparisons with the pin and fails closed on anything missing, changed or mismatched.
 
-- B1. **Device keys.** The peer's signed device-keys object MUST name the pinned user ID
-  and device ID, contain the pinned Ed25519 key, and carry a valid signature by that key.
-  Only then is the Curve25519 key in that object bound to the pairing.
-- B2. **Olm.** An Olm session is accepted for a pairing only if it was established with
-  the Curve25519 key bound in B1 and the decrypted payload passes the Matrix validation
-  checks, including that its Ed25519 key equals the pin.
-- B3. **Megolm.** A Megolm session is accepted for a pairing only if its room key arrived
-  over an Olm session accepted under B2 and names the pairing room.
-- B4. **Events.** An event is accepted only if all hold: its `sender` is the pinned user
-  ID; its `room_id`, and the `room_id` inside the decrypted payload, are the pairing
-  room; and it decrypts under a Megolm session accepted under B3 for that pairing.
+- B1. **Identity and device.** All of these MUST hold for the peer's account: the
+  library holds a cross-signing identity for it whose master key equals the pinned
+  `masterKey`; that identity is verified by this agent; the account has exactly one
+  device; its ID and Ed25519 key equal the pinned `deviceId` and `deviceKey`; and the
+  library reports the device as signed by that identity. The agent verifies the identity
+  (signs it with its own user-signing key) only during pairing, and only after the master
+  key matched the owner-supplied pin.
+- B2. **Verdict.** An event is accepted only if the library's verdict for it is
+  *verified*: the Megolm session is linked to a device that is cross-signed by a verified
+  identity. A verdict that merely says the device is cross-signed is not enough, because
+  it also holds for an identity nobody verified.
+- B3. **Direct provenance.** The session's room key MUST have arrived directly over Olm
+  from the pinned device. A key that was imported, forwarded, or restored from a backup
+  is refused, whatever its verdict.
+- B4. **Events.** In addition: the event's `sender` is the pinned user ID; the device
+  the library names as sender is the pinned device and B1 holds at that moment; and the
+  event's `room_id`, and the `room_id` inside the decrypted payload, are the pairing room.
 - B5. The cleartext `sender_key` and `device_id` of a Megolm event MUST NOT be used to
   identify the sender or to look up a session.
 - B6. An event that fails B1 to B5 is discarded before anything in sections 5 to 8 runs:
-  no rule lookup, no reply. A key that stops verifying is a changed identity (P5).
-- B7. When sending, the agent shares the Megolm room key only with the device bound in B1.
+  no rule lookup, no reply.
+- B7. **Recipients.** Before sending, the agent re-checks B1 against the relay's current
+  answer and halts on any difference (P5). It asks the library to share the room key
+  with verified devices only, and then inspects what the library actually prepared:
+  - If a room key has to be shared, the recipients MUST be exactly the pinned device of
+    the pinned account: not more, not fewer, not none. Anything else sends nothing and
+    halts the pairing.
+  - If the library prepares no key message, that is acceptable only when the message
+    will be encrypted under a Megolm session whose key this agent has itself already
+    sent to that same bound device. An empty recipient list is otherwise not evidence
+    of anything: the agent sends nothing and halts. In particular, before the first
+    key has been shared, "no eligible recipient" is a failure.
 
-The Matrix spec now prefers cross-signing over pinning device keys directly. With one
-device per agent and no key sharing, cross-signing adds no property here; this is
-revisited when multi-device is in scope (Q4).
+  This applies to both agents.
+
+A second device is refused even when the pinned identity signed it. Cross-signing would
+allow it; 0.1 does not (decision Q4), so that a stolen identity key cannot add a
+listener unnoticed.
 
 ## 5. Message envelope
 
@@ -398,9 +466,17 @@ What the relay necessarily sees for each message ([example](examples/relay-view.
 | Room membership and state; device public keys; account data the agent uploads | Stored by the homeserver in cleartext. |
 | IP addresses of both agents | Network layer. |
 
+In addition, once per agent and once per pairing, not per message:
+
+| Visible to the relay at setup and pairing | Why |
+|---|---|
+| Each account's public cross-signing keys and the signature on its device (agent setup) | Cross-signing, as used by this Matrix binding. Another transport binding would not have this. |
+| Each agent's signature over its peer's master key (pairing) | The library publishes the verification. It tells the relay that A verified B. The relay already sees that A and B share a room; this adds that the relationship was confirmed by the owners. For the pilot the relay is local and run by the pilot itself (Q3); this must be reconsidered before any hosted relay. |
+
 The exact cleartext fields depend on the library chosen in #4. The relay capture test in
 #4 lists the fields the pinned library version emits and fails on any field outside
-that list.
+that list. It also captures the cross-signing and verification-signature uploads, so
+that this table is checked against what was actually sent.
 
 To keep this minimal an agent MUST:
 
@@ -436,7 +512,7 @@ the invite carries what a card would.
 | # | Question | Status |
 |---|---|---|
 | Q1 | Event type namespace | Decided (Product Lead, PR #10): keep `io.github.nepiii.agent_inbox.v0` for the pilot, unstable. A permanent name is chosen with the owner before any release. |
-| Q2 | Encryption library | Decided in #4, which must bring audit, maintenance and licence evidence for the pinned version, and show T7. Candidate, unverified here: `matrix-sdk-crypto` (on `vodozemac`). |
+| Q2 | Encryption library | `matrix-sdk-crypto` and `matrix-sdk-sqlite` 0.19.1, conditionally, per [decision 001](../../decisions/001-transport.md). #4 must demonstrate T7 and the store on that version. |
 | Q3 | Who runs the relay for the pilot | Decided (Product Lead, PR #10): a local homeserver run by the pilot with synthetic accounts. A hosted relay is a new metadata recipient and an owner decision. |
-| Q4 | Multi-device and cross-signing | Open; later version. |
+| Q4 | Multi-device and cross-signing | Decided (Product Lead, on review-security's independent recommendation, 2026-11-28): cross-signing is used from 0.1, because the pinned library gives its per-event verdict only for cross-signed identities ([decision 001](../../decisions/001-transport.md), section 5). One device per agent stays; multi-device is a later version. |
 | Q5 | Length padding of payloads | Open; needs an established scheme, not a new one. |

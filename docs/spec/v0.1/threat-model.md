@@ -16,7 +16,8 @@ and pass on a named revision.
 
 ## 2. Assumptions
 
-- Each owner's machine and local agent are trusted by that owner.
+- Each owner's machine and local agent are trusted by that owner. Whoever holds an
+  agent's store and its passphrase holds its device and identity keys and can act as it.
 - The out-of-band channel used at pairing preserves integrity (P2).
 - The Matrix encryption library is correct. Olm and Megolm give confidentiality and
   authenticity of content against the relay; this spec inherits their properties and
@@ -37,13 +38,14 @@ they may reveal is listed under residual risks (R-1 to R-3).
 | That two accounts share a room, and their user IDs | Question or reply text |
 | Time, count and ciphertext length of every message | Any field naming the project, request type, request ID or outcome (length may still hint at the outcome, R-2) |
 | Sender of each event, event ID, Megolm session ID, and the sending device if the library emits the deprecated fields | Provenance, facts, rules, approval records |
+| Public cross-signing keys, and each agent's signature over its peer's master key (so: that A verified B) | Which owner stands behind an account, beyond what the account name says |
 | Device public keys, room state, IP addresses | Private keys |
 | Invites to the pairing room | The out-of-band invite and acceptance |
 
 | Can do | Limited by |
 |---|---|
-| Drop, delay, reorder or replay events | Replays rejected (T4, R6); expiry (R3). Dropping is denial of service and is not prevented. |
-| Add a device or member, or present different keys | Keys are accepted only if signed by the out-of-band pinned key; room keys go only to that device; the agent stops on any change (4.1, T2, P5). |
+| Drop, delay, reorder or replay events | A replayed or reordered room event is never admitted twice or out of order: the agent keeps a durable high-water mark per pairing and Megolm session (T4). A genuine event delivered after a later one is lost, which is denial of service. Repeated requests are caught again by R6; expiry by R3. Dropping is not prevented. |
+| Add a device or member, present different keys, or replace an account's identity, openly or concealed from the agent | What the agent observes halts the pairing (P5). What the relay conceals gains nothing: the library accepts only a device signed by the identity whose master key the owner pinned, and a room key is sent only to exactly the pinned device (4.1 B2 to B4, B7). Concealment itself is not detected. |
 | Tamper with ciphertext or cleartext fields, or move an event to another room | Megolm authentication; sender, room and session must match the pairing; `sender_key` and `device_id` are never trusted (4.1 B4, B5). |
 | Infer activity from traffic volume and timing | Not prevented (R-1, R-2). |
 
@@ -92,7 +94,9 @@ Matrix push is not used, because a push gateway learns room and event IDs (8.6).
 | R-3 | Response time can hint at the decision and, for an allowed project, at coverage (a refusal is fast, an approval is slow). Steps 1 to 3 do not consult projects or facts, so the time of a refusal does not depend on whether they exist. | Accepted for 0.1; D3 forbids explicit status. |
 | R-4 | Megolm does not give post-compromise security within a session. A stolen device key exposes that session's traffic. | Inherited from Matrix. Mitigated by revoke and re-pair (P5, P7); session rotation follows the library defaults. |
 | R-9 | A receiver clock that is wrong by more than `SKEW`, or that moves backwards, accepts or refuses requests at the wrong time and can weaken the recovery barrier (R8). | Accepted for 0.1; live markers still prevent a second retrieval, and an untrusted clock after store loss suspends the pairing. |
-| R-5 | A compromised owner machine exposes everything on it. | Out of scope. |
+| R-5 | A compromised owner machine, or a stolen store with its passphrase, exposes everything on it and lets the thief act as that agent. Cross-signing does not help here: the identity keys are in the same store. | Out of scope. The peer's only remedy is to revoke (P7). |
+| R-10 | With the account password, or as the relay, an attacker can replace an account's identity or add a device, and the relay can hide that from the peer. | Not prevented and not always detected. If observed, the pairing halts (P5); if hidden, the addition receives no key and nothing from it is accepted. |
+| R-11 | At-most-once admission (T4): a message is lost if the agent stops between advancing the mark and handing the envelope on, or if the relay delivers it after a later one. | Accepted. Loss is visible to the requester as a missing reply before `expiresAt`. |
 | R-6 | An owner approves a reply they did not read carefully. | Out of scope; A1 ensures the exact reply is what is shown. |
 | R-7 | A provenance `source` label is itself revealing. | Owner guidance in section 7 of the protocol. |
 | R-8 | The relay denies service. | Not prevented. |
@@ -104,11 +108,16 @@ is shown with a spy on the rule table; "no retrieval" with a spy on the fact sou
 
 | Claim | Test | Ticket |
 |---|---|---|
-| Relay sees only ciphertext and section 9 metadata | Capture everything the relay stores and logs during a request and reply. No plaintext, project or type appears, and the cleartext fields are exactly the list recorded for the pinned library version. | #4 |
-| Session binding (4.1) | Each of these is dropped before rule lookup, with no response: device keys not signed by the pinned Ed25519 key; a different Curve25519 key behind a correctly named device; an Olm or Megolm session that cannot be verified; a valid event from the peer replayed into, or claiming, a different room; an unpaired sender; modified ciphertext. | #4 |
-| Deprecated fields carry no trust (B5) | Changing or removing the cleartext `sender_key` or `device_id` never changes which pairing or session an event is attributed to: an event from the pinned peer is attributed to the same pairing or discarded, and an event from another device carrying the pinned peer's values is dropped. | #4 |
-| Recipient selection | The room key is shared with the pinned device only, also after the relay adds a device or a member. The agent then stops sending and alerts. | #4 |
-| Library capability (T7) | The evidence for the chosen library shows the three capabilities on the pinned version. | #4 |
+| Relay sees only ciphertext and section 9 metadata | Capture everything the relay stores and logs during setup, pairing, a request and a reply. No plaintext, project or type appears; the cleartext fields of message events are exactly the list recorded for the pinned library version; the cross-signing and peer-verification uploads are captured and match section 9. | #4 |
+| Pairing binds to the pin (B1) | A pin with a wrong master key, device key or device ID pairs nobody: no identity is verified, no room is created, no key is sent. The same when the relay answers with another account's identity and keys, and for an account with no cross-signing identity. | #4 |
+| Session binding (B2 to B4, B6) | Each of these is dropped before rule lookup, with no response: an event from a second device of the peer's account that the relay hides (not signed by the pinned identity); a valid event moved into another pairing's room, with and without its sender relabelled; an unpaired sender; modified ciphertext; an unencrypted event. | #4 |
+| Direct provenance (B3) | A session whose key was imported or forwarded is refused. | #4 |
+| Halt on change (P5, T2) | A visible second device, a replaced identity and a third room member each halt the pairing: nothing more is sent or accepted, and no key reaches the new device. | #4 |
+| Deprecated fields carry no trust (B5) | Changing or removing the cleartext `sender_key` or `device_id` never changes which pairing or session an event is attributed to: an event from the pinned peer is attributed to the same pairing or discarded, and another pairing's values do not move it there. | #4 |
+| Recipient selection (B7) | Every to-device message of both agents goes to exactly the pinned device of the pinned account. The decision is tested on its own: a second device, a wildcard, another account, and an empty batch before the first key was shared are all refused; an empty batch is allowed only for a session whose key this agent already sent to the bound device. | #4 |
+| Transport replay (T4) | (a) A genuine room event replayed under a new event ID, and unchanged, is discarded. (b) The same after the agent process is restarted, with the mark read back from disk. (c) Reordered genuine delivery: after index n+1 was admitted, the genuine event with index n is dropped. (d) A later, higher index is still admitted. (e) The mark is on stable storage before the envelope is handed on. (f) Replay state that is missing or unreadable for a pairing: nothing is accepted and the pairing halts. | #4 |
+| Local key store | The store does not open without its passphrase; after a restart the agent has the same pin and its pairing still works. | #4 |
+| Library capability (T7) | The tests above run on the pinned library version with synthetic accounts against a local relay. | #4 |
 | Checks precede retrieval | Denied type, denied project and unknown project: the fact source and the project store record zero calls of any kind. | #5 |
 | Scope holds | Allowed request: the source is called with that project only; a fact from another project never appears. | #5 |
 | Uniform refusal | Denied type, denied project, unknown project, invalid metadata, expired request, limit reached, owner decline and a refusal at the gate (G3, G4) produce identical replies apart from `id` and `inReplyTo`. | #5, #6 |

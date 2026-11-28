@@ -5,6 +5,7 @@
   "invitee": {
     "userId": "@bob-agent:relay.example",
     "deviceId": "BOBDEVICE",
-    "ed25519": "SYNTHETIC-ED25519-FINGERPRINT-BOB"
+    "masterKey": "SYNTHETIC-MASTER-KEY-BOB",
+    "deviceKey": "SYNTHETIC-DEVICE-KEY-BOB"
   }
 }

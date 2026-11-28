@@ -5,7 +5,8 @@
   "inviter": {
     "userId": "@alice-agent:relay.example",
     "deviceId": "ALICEDEVICE",
-    "ed25519": "SYNTHETIC-ED25519-FINGERPRINT-ALICE"
+    "masterKey": "SYNTHETIC-MASTER-KEY-ALICE",
+    "deviceKey": "SYNTHETIC-DEVICE-KEY-ALICE"
   },
   "expiresAt": "2030-02-01T12:00:00Z"
 }
