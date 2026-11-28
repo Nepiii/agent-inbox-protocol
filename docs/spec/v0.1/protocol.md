@@ -51,22 +51,29 @@ Matrix references are to
   Megolm session keys are shared over Olm, as the Matrix spec requires.
 - T2. One room per pairing, with exactly two members. An agent MUST stop sending and
   alert its owner if the membership or the device list of the room changes.
-- T3. An agent MUST encrypt only to the pinned device of the peer (section 4) and MUST
-  discard any event that does not decrypt under a session established with that device.
-  The relay controls membership and device lists, so neither is trusted.
+- T3. An agent MUST encrypt only to the pinned device of the peer and MUST accept
+  incoming events only under the session binding in section 4.1. The relay controls
+  membership and device lists, so neither is trusted.
 - T4. An agent MUST reject replays as required by the Megolm section of the Matrix spec
-  (ratchet index tracking), and additionally applies R3 in section 6.
+  (ratchet index tracking), and additionally applies R6 in section 6.
 - T5. An agent MUST NOT upload room keys to
   [server-side key backup](https://spec.matrix.org/v1.19/client-server-api/#server-side-key-backups),
   and MUST NOT answer key requests or share keys with any device other than the pinned one.
 - T6. The implementation MUST use an existing, maintained Matrix end-to-end encryption
   library and MUST NOT implement Olm, Megolm or any primitive itself. The library is
-  chosen in #4 and needs the Product Lead's approval (open question Q2).
+  chosen in #4 (decision Q2).
+- T7. The library MUST expose, in a way the agent can rely on, (a) verification of a
+  device's signed keys against a given Ed25519 key, (b) the verified device behind each
+  decrypted event, and (c) control over exactly which devices receive room keys. If the
+  chosen library cannot do all three, the implementation stops and the Product Lead is
+  told; the agent does not substitute its own checks on raw key material.
 
 ## 4. Identity and pairing
 
-An agent identity is one Matrix account with exactly one device. The **pinned identity**
-of a peer is the tuple (user ID, device ID, Ed25519 device key, Curve25519 identity key).
+An agent identity is one Matrix account with exactly one device. The **pin** of a peer is
+what the owner received out of band: user ID, device ID and the Ed25519 device key. The
+peer's Curve25519 identity key is not exchanged out of band; it is authenticated from the
+pin as described in 4.1.
 
 Pairing uses the out-of-band verification the Matrix spec describes under
 [device verification](https://spec.matrix.org/v1.19/client-server-api/#device-verification):
@@ -82,8 +89,8 @@ mechanism is introduced.
 3. **Confirmation.** Alice's agent pins Bob's identity from the acceptance, joins the
    room, and the pairing becomes active.
 
-Each agent checks that the keys the relay reports for the other device equal the pinned
-ones before it sends anything. On a mismatch pairing fails and the owner is told.
+A pairing becomes active for an agent only when 4.1 B1 has succeeded for the peer's
+device. On any failure pairing fails and the owner is told.
 
 Rules:
 
@@ -93,14 +100,41 @@ Rules:
 - P2. The out-of-band channel MUST protect integrity. It need not be confidential.
 - P3. Owners MAY replace steps 1 to 3's fingerprint comparison with Matrix
   [SAS verification](https://spec.matrix.org/v1.19/client-server-api/#short-authentication-string-sas-verification)
-  performed by the library; the result is the same pinned identity.
+  performed by the library; the result is the same pin, and 4.1 applies unchanged.
 - P4. Each pairing has a local `pairingId`. Rules and approval records refer to it. It is
   never sent.
 - P5. A changed key, a second device or a new account is a new identity. The agent MUST
   refuse it and tell the owner; continuing requires a new pairing.
-- P6. Events from an unpaired or unverified sender are dropped without any reply.
+- P6. Events that fail the session binding in 4.1, including any from an unpaired sender,
+  are dropped without any reply.
 - P7. Either owner can revoke a pairing locally. Revocation takes effect at once and
-  needs no cooperation from the peer or the relay.
+  needs no cooperation from the peer or the relay: from that moment nothing is accepted
+  from or released to that peer, including replies already held or approved (8.5).
+
+### 4.1 Session binding
+
+These checks are performed by the library (T7) and follow the Matrix rules for
+[validation of incoming decrypted events](https://spec.matrix.org/v1.19/client-server-api/#validation-of-incoming-decrypted-events),
+[verification of the sending user](https://spec.matrix.org/v1.19/client-server-api/#verification-of-the-sending-user-for-incoming-events)
+(explicit verification of the device's Ed25519 key) and
+[Megolm](https://spec.matrix.org/v1.19/client-server-api/#mmegolmv1aes-sha2).
+
+- B1. **Device keys.** The peer's signed device-keys object MUST name the pinned user ID
+  and device ID, contain the pinned Ed25519 key, and carry a valid signature by that key.
+  Only then is the Curve25519 key in that object bound to the pairing.
+- B2. **Olm.** An Olm session is accepted for a pairing only if it was established with
+  the Curve25519 key bound in B1 and the decrypted payload passes the Matrix validation
+  checks, including that its Ed25519 key equals the pin.
+- B3. **Megolm.** A Megolm session is accepted for a pairing only if its room key arrived
+  over an Olm session accepted under B2 and names the pairing room.
+- B4. **Events.** An event is accepted only if all hold: its `sender` is the pinned user
+  ID; its `room_id`, and the `room_id` inside the decrypted payload, are the pairing
+  room; and it decrypts under a Megolm session accepted under B3 for that pairing.
+- B5. The cleartext `sender_key` and `device_id` of a Megolm event MUST NOT be used to
+  identify the sender or to look up a session.
+- B6. An event that fails B1 to B5 is discarded before anything in sections 5 to 8 runs:
+  no rule lookup, no reply. A key that stops verifying is a changed identity (P5).
+- B7. When sending, the agent shares the Megolm room key only with the device bound in B1.
 
 The Matrix spec now prefers cross-signing over pinning device keys directly. With one
 device per agent and no key sharing, cross-signing adds no property here; this is
@@ -109,7 +143,8 @@ revisited when multi-device is in scope (Q4).
 ## 5. Message envelope
 
 The decrypted Megolm payload is a Matrix event of type
-`io.github.nepiii.agent_inbox.v0.message` (name provisional, Q1). Its `content` is:
+`io.github.nepiii.agent_inbox.v0.message`. The name is **unstable**: a placeholder for the
+pilot and not a compatibility commitment (decision Q1). Its `content` is:
 
 | Field | Type | Meaning |
 |---|---|---|
@@ -117,11 +152,11 @@ The decrypted Megolm payload is a Matrix event of type
 | `kind` | string | `request`, `reply` or `received`. |
 | `body` | object | For `request`: `{ "message": <A2A Message> }`. For `reply`: `{ "task": <A2A Task> }`. For `received`: `{ "inReplyTo": <messageId> }`. |
 
-- E1. The sender of a message is the pinned identity of the session that decrypted it.
+- E1. The sender of a message is the pairing whose session binding (4.1) the event passed.
   No field in the payload is read to determine the sender, and none exists for that purpose.
 - E2. A receiver MUST fail closed: an unknown `aip` major or minor version, an unknown
-  `kind`, a missing extension, or a body that does not validate gets the refusal in
-  section 8 and no other processing.
+  `kind`, a missing extension, or a body that does not validate is never processed
+  further. Whether it gets a response, and which, is fixed by 8.2 step 2.
 - E3. Nothing in this envelope may appear outside the ciphertext. In particular an agent
   MUST NOT set `m.relates_to` (Matrix requires it in
   [cleartext](https://spec.matrix.org/v1.19/client-server-api/#forming-relationships-between-events)),
@@ -152,9 +187,24 @@ Request types in 0.1:
 
 - R1. An unknown type is refused. New types need a new contract version.
 - R2. `contextId` is not used for scope. The only scope input is `project`.
-- R3. The receiver keeps every request ID it has seen from a pairing until that
-  request's `expiresAt`, and drops a repeat without processing it. Expired requests are
-  refused.
+- R3. **Validity.** With the receiver's clock `now`, skew allowance `SKEW` = 5 minutes
+  and `MAX_VALIDITY` = 7 days, a request is valid only if `createdAt` <= `now` + `SKEW`,
+  `now` < `expiresAt`, and `expiresAt` - `createdAt` <= `MAX_VALIDITY`. `expiresAt` is the
+  single cutoff: after it the request is not processed and no reply to it is released
+  (8.5), and the requester stops accepting a reply at `expiresAt` + `SKEW`.
+- R5. **Request ID.** `messageId` MUST be a string of 1 to 64 characters from
+  `A-Z a-z 0-9 - _`. Anything else is not a usable ID.
+- R6. **Replay marker.** Before step 3 of 8.2 the receiver durably records a marker
+  (pairing, request ID, `expiresAt`). A request whose marker exists is a repeat and is
+  dropped without processing or response. A marker is removed only after
+  `expiresAt` + `SKEW`; a request with that ID is by then invalid under R3, so removal
+  never re-opens it.
+- R7. **Bounded state.** A receiver holds at most `MAX_LIVE` markers per pairing
+  (default 256). When the limit is reached, further requests are refused; a live marker
+  is never evicted to make room. R3 and R5 bound the size and lifetime of each marker.
+- R8. **Restart and loss.** Markers survive restart. If the marker store is lost or
+  cannot be read, the receiver records the recovery time and refuses every request whose
+  `createdAt` is not later than it, since a marker for that request may have existed.
 - R4. The question text is untrusted input. It MUST NOT influence the rule decision or
   the retrieval scope, which depend only on the pinned sender, `type` and `project`.
 
@@ -192,14 +242,31 @@ The receiver MUST perform these steps in this order and stop at the first failur
 
 | Step | Action | Touches private sources |
 |---|---|---|
-| 1 | Decrypt; take the sender from the pinned session (E1). Unpaired: drop (P6). | no |
-| 2 | Validate envelope, version, extension, expiry and request ID (E2, R3). | no |
-| 3 | Look up the rule for (sender, `type`, `project`). `refuse` or no rule: send the refusal. | no |
+| 1 | Decrypt and apply the session binding (4.1). Failure: drop, no response. | no |
+| 2 | Validate, in this order: `kind`; a usable request ID (R5); `aip` version and extension; every required metadata field and its format; validity (R3, R8); repeat (R6); limit (R7). Then record the marker (R6). | no |
+| 3 | Look up the rule for (pairing, `type`, `project`) in the rule table. `refuse` or no rule: send the refusal. | no |
 | 4 | Retrieve, restricted to facts whose `project` equals the request's `project`. | yes, that project only |
 | 5 | Compose the reply. Every statement used carries provenance in the same project (F1). | no |
-| 6 | Release: `auto` sends. `needs-approval` holds for the owner (8.4). | no |
+| 6 | Release through the gate in 8.5: `auto` goes straight to the gate, `needs-approval` is held for the owner first (8.4). | no |
 
-Steps 1 to 3 MUST NOT read, count or test the existence of any fact, in any project.
+Steps 1 to 3 consult only the pairing list, the replay markers and the rule table. They
+MUST NOT read, count or test the existence of any fact **or any project**, in any store:
+a project that does not exist and a project with no rule for this peer take the same
+path through the same code.
+
+Responses to a failure in step 2:
+
+| Condition | Response |
+|---|---|
+| `kind` is unknown, or is `reply` or `received` and invalid | None. A reply is never answered. |
+| No usable request ID | None. There is nothing trustworthy to correlate a response with. |
+| Repeat of a recorded request ID (R6) | None. |
+| Usable ID, but `aip` version or extension not supported | `unsupported`, once. |
+| Usable ID and supported version, but a required field is missing or malformed, the request is not valid (R3, R8), or the limit is reached (R7) | The uniform refusal, once. |
+
+A receiver sends at most one final response per recorded request ID. A request refused
+in step 2 leaves no marker; a repeat of it is validated again and can only be refused
+again, never retrieved.
 
 ### 8.3 Reply
 
@@ -216,9 +283,10 @@ A reply is an A2A `Task` ([example](examples/reply.json),
 
 - D1. **Uniform refusal.** Every policy refusal is byte-for-byte the same apart from
   `id` and `inReplyTo`: an unknown project, a project that exists but is not allowed, a
-  type that is not allowed, an expired request, and an owner who declined at approval all
-  look alike. A peer without a rule therefore cannot learn whether a project or a fact
-  exists.
+  type that is not allowed, an invalid or expired request, a held reply that expired or
+  was blocked at the gate, and an owner who declined all look alike. No field of a
+  refusal lets a peer learn whether a project or a fact exists. Timing and length are
+  not covered by this rule (threat model R-2, R-3).
 - D2. `no-facts` is itself a disclosure. It is produced only after step 3 passed, and it
   is released under the same decision as an answer: under `needs-approval` the owner
   approves it first.
@@ -238,20 +306,46 @@ A reply is an A2A `Task` ([example](examples/reply.json),
   ([example](examples/approval-record.json)) with the request ID, `pairingId`, type,
   project, decision and `replySha256`: SHA-256 over the reply `task` object serialised
   with JCS ([RFC 8785](https://www.rfc-editor.org/rfc/rfc8785)).
-- A3. Immediately before sending, the agent recomputes the digest of what it is about to
-  send. A missing record, a different digest, or a record for another request ID or
-  pairing blocks the send. Any edit therefore needs a new approval.
+- A3. Any edit to the reply after approval needs a new approval; the gate in 8.5
+  enforces this.
+- A5. The owner may decline. The held reply is destroyed and the uniform refusal is sent
+  through the gate.
 - A4. The record never leaves the machine. Approval is evidence only to the owner's own
   agent; a peer cannot verify it and nothing on the wire claims it.
 
-### 8.5 Alerts
+### 8.5 Release gate
+
+Every reply with outcome `answer` or `no-facts`, automatic or approved, passes this gate
+immediately before it is sent. The gate works on one immutable serialised copy of the
+reply `task` (the **snapshot**). All of the following MUST hold at that moment:
+
+- G1. The pairing is active (not revoked, P7) and the peer's session binding still holds
+  (4.1). Otherwise nothing is sent, not even a refusal, and the held reply is destroyed.
+- G2. `now` < the request's `expiresAt` (R3).
+- G3. The **current** rule for (pairing, `type`, `project`) is looked up again. If it is
+  now `refuse` or absent, the reply is blocked. If it is now `needs-approval`, G4 applies
+  even if the reply was composed under `auto`.
+- G4. Under `needs-approval`: an approval record exists whose decision is `approved` and
+  whose request ID, `pairingId`, type and project equal those of the request, and whose
+  `replySha256` equals the digest of the snapshot.
+- G5. The snapshot's `inReplyTo` is the request ID, and every provenance entry is in the
+  request's project (F1).
+- G6. The bytes handed to the library for encryption are the snapshot that was checked,
+  and they are encrypted for the pairing that G1 checked. The reply is not re-serialised,
+  re-composed or re-read from an editable store between the check and the send.
+
+If G2 to G5 fail, the held reply is destroyed and the uniform refusal is sent, provided
+G1 holds and the request has not expired; after expiry nothing is sent. The refusal
+itself passes G1.
+
+### 8.6 Alerts
 
 When a reply is held, the agent MAY notify the owner through an alert surface. The alert
 MUST be [generic](examples/alert.json): no reply or question text, no peer, no project, no
 request type, no identifier that the surface could link to a pairing. The agent MUST NOT
 register a Matrix pusher; a
 [push gateway](https://spec.matrix.org/v1.19/push-gateway-api/) receives at least the room
-and event IDs, which identify the pairing.
+and event IDs, which identify the pairing. No alert is sent for refusals.
 
 ## 9. Relay metadata
 
@@ -260,10 +354,14 @@ What the relay necessarily sees for each message ([example](examples/relay-view.
 | Visible to the relay | Why |
 |---|---|
 | Sender user ID, room ID, event ID, server timestamp | Matrix routing. |
-| Event type `m.room.encrypted`, algorithm, Megolm session ID, and the sender's device ID and Curve25519 key (deprecated fields Matrix still says to send) | Required by [`m.room.encrypted`](https://spec.matrix.org/v1.19/client-server-api/#mroomencrypted). |
+| Event type `m.room.encrypted`, algorithm, Megolm session ID. Also the sender's device ID and Curve25519 key if the library sends the deprecated `device_id` and `sender_key` fields (Matrix: SHOULD still be sent) | Required by [`m.room.encrypted`](https://spec.matrix.org/v1.19/client-server-api/#mroomencrypted). |
 | Ciphertext length; time and frequency of messages | Unavoidable without padding or cover traffic. |
 | Room membership and state; device public keys; account data the agent uploads | Stored by the homeserver in cleartext. |
 | IP addresses of both agents | Network layer. |
+
+The exact cleartext fields depend on the library chosen in #4. The relay capture test in
+#4 lists the fields the pinned library version emits and fails on any field outside
+that list.
 
 To keep this minimal an agent MUST:
 
@@ -288,18 +386,18 @@ any version they do not implement (E2); there is no downgrade negotiation.
 | 1. A2A data model inside an encrypted envelope | Sections 3, 5, 6, 8.3. |
 | 2. Do not build on ACP | Nothing from ACP is required. |
 | 3. Mandatory recipient-enforced rules | Section 8. |
-| 4. Fail closed; metadata carries no authority | E1, E2, R4, A4, D5. `from` and the approval label from the 001 sketch are removed. |
-| Gaps 1 to 7 | 1: section 3. 2: 8.1, 8.2. 3: section 7. 4: 8.4. 5: Matrix store and forward. 6: T4, R3. 7: section 4. |
+| 4. Fail closed; metadata carries no authority | 4.1, E1, E2, R4, A4, D5. `from` and the approval label from the 001 sketch are removed. |
+| Gaps 1 to 7 | 1: section 3. 2: 8.1, 8.2. 3: section 7. 4: 8.4, 8.5. 5: Matrix store and forward. 6: T4, R3, R6 to R8. 7: section 4. |
 
 A2A Agent Cards and card signing are not used in 0.1: identity is the pinned key, and
 the invite carries what a card would.
 
-## 12. Open questions
+## 12. Decisions and open questions
 
-| # | Question | Who decides |
+| # | Question | Status |
 |---|---|---|
-| Q1 | Event type namespace. `io.github.nepiii.agent_inbox.v0` is a placeholder. | Product Lead |
-| Q2 | Encryption library. Candidate: `matrix-sdk-crypto` (on `vodozemac`). Its audit and maintenance status must be checked at decision time; not verified here. | Product Lead, in #4 |
-| Q3 | Who runs the relay for the pilot (local homeserver, or a hosted one). Changes who sees section 9's metadata. | Product Lead / owner |
-| Q4 | Multi-device and cross-signing. | Later version |
-| Q5 | Length padding of payloads. Not specified; needs an established scheme, not a new one. | Later version |
+| Q1 | Event type namespace | Decided (Product Lead, PR #10): keep `io.github.nepiii.agent_inbox.v0` for the pilot, unstable. A permanent name is chosen with the owner before any release. |
+| Q2 | Encryption library | Decided in #4, which must bring audit, maintenance and licence evidence for the pinned version, and show T7. Candidate, unverified here: `matrix-sdk-crypto` (on `vodozemac`). |
+| Q3 | Who runs the relay for the pilot | Decided (Product Lead, PR #10): a local homeserver run by the pilot with synthetic accounts. A hosted relay is a new metadata recipient and an owner decision. |
+| Q4 | Multi-device and cross-signing | Open; later version. |
+| Q5 | Length padding of payloads | Open; needs an established scheme, not a new one. |

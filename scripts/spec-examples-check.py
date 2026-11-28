@@ -5,8 +5,10 @@ Proves only that the examples are consistent with the written contract. It prove
 nothing about an implementation (none exists yet).
 """
 import hashlib
+from datetime import datetime, timedelta
 import json
 import pathlib
+import re
 import sys
 
 root = pathlib.Path(__file__).resolve().parent.parent / "docs" / "spec"
@@ -38,6 +40,11 @@ for v in versions:
     check("urn:agent-inbox:v0:request" in req["extensions"], "request: extension not declared")
     check(set(ext) == {"type", "project", "createdAt", "expiresAt"}, "request: unexpected fields")
     check("from" not in json.dumps(ex["request"]), "request: carries a self-asserted sender")
+
+    check(re.fullmatch(r"[A-Za-z0-9_-]{1,64}", req["messageId"]), "request: unusable request ID")
+    created, expires = (datetime.fromisoformat(ext[k].replace("Z", "+00:00"))
+                        for k in ("createdAt", "expiresAt"))
+    check(timedelta(0) < expires - created <= timedelta(days=7), "request: validity out of bounds")
 
     task = ex["reply"]["content"]["body"]["task"]
     art = task["artifacts"][0]
