@@ -58,6 +58,20 @@ With no manifests at all the gate says so explicitly and passes.
   suffix, `LicenseRef-*` or broken syntax. A Python wheel without SPDX metadata
   needs a reviewed exact-version entry in `python_licence_overrides`.
 
+## Licence allow-list
+
+| SPDX identifier | Why it is allowed |
+|-----------------|-------------------|
+| Apache-2.0, MIT, BSD-2-Clause, BSD-3-Clause, ISC | Baseline permissive licences |
+| Unicode-3.0 | Unicode data tables in the ICU crates (reached through `url` and `idna`), `unicode-ident` and `unicode-normalization` |
+| Zlib | `const_panic`, `konst`, `typewit`, `foldhash` |
+| BSL-1.0 | Boost Software License 1.0, used by `xxhash-rust` |
+| CDLA-Permissive-2.0 | Root certificate data in `webpki-root-certs`. A permissive data licence; it is not OSI-approved because it covers data, not software |
+
+All four additions are current SPDX identifiers for permissive terms without
+copyleft conditions. MPL-2.0 is recognised but not allowed. Adding a licence is a
+reviewed change to `scripts/dependency-policy.json`, this table and the tests.
+
 ## Exceptions
 
 There are none: no ignored advisories and no scanner configuration.
