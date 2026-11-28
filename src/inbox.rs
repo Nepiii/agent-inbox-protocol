@@ -105,14 +105,25 @@ pub trait FactSource {
     fn facts(&self, project: &str, request_type: &str) -> Result<Vec<Fact>, SourceError>;
 }
 
+/// IDs of facts in the order a source read them. A source that is given one records
+/// every fact it takes out of storage, which is how the tests show what was never read.
+pub type ReadLog = std::sync::Arc<std::sync::Mutex<Vec<String>>>;
+
 /// Facts held in memory, indexed by (project, request type), so a lookup touches the
 /// matching facts only.
 #[derive(Default)]
 pub struct MemoryFacts {
     by_scope: BTreeMap<(String, String), Vec<Fact>>,
+    read_log: Option<ReadLog>,
 }
 
 impl MemoryFacts {
+    /// Records every fact read from this source in `log`.
+    pub fn observed(mut self, log: ReadLog) -> Self {
+        self.read_log = Some(log);
+        self
+    }
+
     pub fn new(facts: Vec<Fact>) -> Self {
         let mut by_scope: BTreeMap<(String, String), Vec<Fact>> = BTreeMap::new();
         for fact in facts {
@@ -120,13 +131,20 @@ impl MemoryFacts {
                 by_scope.entry((fact.project.clone(), request_type.clone())).or_default().push(fact.clone());
             }
         }
-        Self { by_scope }
+        Self { by_scope, read_log: None }
     }
 }
 
 impl FactSource for MemoryFacts {
     fn facts(&self, project: &str, request_type: &str) -> Result<Vec<Fact>, SourceError> {
-        Ok(self.by_scope.get(&(project.to_owned(), request_type.to_owned())).cloned().unwrap_or_default())
+        let Some(in_scope) = self.by_scope.get(&(project.to_owned(), request_type.to_owned())) else {
+            return Ok(Vec::new());
+        };
+        if let Some(log) = &self.read_log {
+            let mut log = log.lock().map_err(|_| SourceError("read log unavailable".into()))?;
+            log.extend(in_scope.iter().map(|f| f.id.clone()));
+        }
+        Ok(in_scope.clone())
     }
 }
 
