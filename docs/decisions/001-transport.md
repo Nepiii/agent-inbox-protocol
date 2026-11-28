@@ -51,7 +51,7 @@ From the spec ([protocol v0.1](../spec/v0.1/protocol.md)) and issue #4:
 | Content secrecy over time | Megolm's own specification lists "lack of backward secrecy" (post-compromise security) and "partial forward secrecy" as [limitations](https://spec.matrix.org/v1.19/olm-megolm/megolm/#limitations): a compromised session key decrypts later messages of that session. Mitigation is session rotation. | MLS is designed for forward secrecy and post-compromise security (RFC 9420). XMTP states the latter conditionally: protection returns "after a suitable key update removes the attacker's access", once "an honest member contributes fresh key material" ([security](https://xmtp.org/protocol/security/#post-compromise-security)). Whether and how often such updates happen in a two-member group was not examined. | Forward secrecy per connection from the handshake. Nothing persists between connections. |
 | What the relay sees (N5) | Sender user ID, room, membership, timestamps, sizes, device keys, IPs (spec section 9). The sender of every message is in cleartext. | "The backend operator can observe topic identifiers, request timing, request size, and client connection metadata" ([trust boundary](https://xmtp.org/protocol/security/#trust-boundary)). MLS framing hides the sender and content of group messages, but per the [same page](https://xmtp.org/protocol/security/#user-anonymity) the backend sees Welcome recipients ("how many groups a user was invited to"), validates identity updates and key packages (so it holds the public identity log), and can "analyze query patterns per IP address"; "query patterns can reveal relationships". No per-message sender in cleartext, unlike Matrix. | No relay, so no relay metadata. Each peer learns the other's IP address and online times. Any rendezvous or NAT-traversal server that is needed sees connection metadata. |
 | Store and forward (N2) | Yes. The homeserver keeps room events, and pending to-device messages "until they are successfully delivered" ([send-to-device](https://spec.matrix.org/v1.19/client-server-api/#send-to-device-messaging)). Retention is server configuration. | Yes. The backend "provides ordered storage and delivery" ([overview](https://xmtp.org/protocol/overview/)); durable state is in PostgreSQL and retention is configured per envelope kind ([deployment](https://xmtp.org/deploy/overview/), [operations](https://xmtp.org/specs/ops-backend-operations/#1-retention)). | Not by itself. An authenticated session exists only while both ends are connected, so there is no durability for an absent recipient. It can be added with a mailbox or relay service and a protocol for encrypting to an absent peer; established ones exist, and adopting one amounts to choosing a relay-based option like the other two. Not evaluated further. |
-| Identity and verification (N3) | A device has an Ed25519 key that signs its other keys; out-of-band [device verification](https://spec.matrix.org/v1.19/client-server-api/#device-verification) is specified. Fits "pin one device". Matrix now prefers cross-signing, which the spec does not use (Q4). | An inbox ID with linked identities (Ethereum accounts, smart-contract wallets, passkeys) and up to 10 installations, each with its own keys; an identity can authorise a new installation ([identity](https://xmtp.org/protocol/identity/), [inboxes](https://xmtp.org/sdk/inboxes/)). Pinning the inbox ID is natural; pinning a single installation and stopping on a new one would be our own rule on top. The agent would also hold a wallet or passkey key. Not examined: how a group admits a new installation. | Pin the peer's static public key. Simple and exact. A key change is a new peer. |
+| Identity and verification (N3) | A device has an Ed25519 key that signs its other keys; out-of-band [device verification](https://spec.matrix.org/v1.19/client-server-api/#device-verification) is specified. Matrix now prefers [cross-signing](https://spec.matrix.org/v1.19/client-server-api/#cross-signing): an account identity signs its devices. The spec pins that identity and one device (section 5). | An inbox ID with linked identities (Ethereum accounts, smart-contract wallets, passkeys) and up to 10 installations, each with its own keys; an identity can authorise a new installation ([identity](https://xmtp.org/protocol/identity/), [inboxes](https://xmtp.org/sdk/inboxes/)). Pinning the inbox ID is natural; pinning a single installation and stopping on a new one would be our own rule on top. The agent would also hold a wallet or passkey key. Not examined: how a group admits a new installation. | Pin the peer's static public key. Simple and exact. A key change is a new peer. |
 | SDK availability and maturity (N4, N6) | Stable releases on crates.io: [`matrix-sdk-crypto` 0.19.1](https://github.com/matrix-org/matrix-rust-sdk/releases/tag/matrix-sdk-0.19.1) (2026-09-18) and `matrix-sdk-sqlite` 0.19.1, the latter with an encrypted SQLite key store. The functions T7 needs exist in that source; this shows feasibility only (section 5). | Self-hosted variant: GitHub releases of [xmtp/libxmtp](https://github.com/xmtp/libxmtp/releases) tag the backend `backend-8.0.0-rc1` (2026-10-07) to `rc4` (2026-10-20) and `rc5` (2026-11-16), all marked pre-release. npm dist-tags for `@xmtp/node-sdk`: `latest` 6.1.1, `prerelease` 8.0.0-rc5. The [migration guide](https://xmtp.org/get-started/migrate-to-self-hosted/) says the new SDKs "use a backend that you operate" which "does not join or copy the previous XMTP network", so 6.1.1 and 8.0.0 are different networks. For Rust: the workspace manifest at tag `backend-8.0.0-rc5` (commit `690af7ce11`) sets `publish = false`, so the v8 crates (`xmtp_mls`, `xmtp_id`, ...) are not on crates.io and a build would pin a git revision. (A crate named `xmtp` 0.9.3 on crates.io is a third-party client from another repository; not evaluated.) T7 equivalents not examined. | Libraries exist for the channel. Not evaluated. |
 | Local relay for the pilot (N5) | Expected, not yet shown. A homeserver configured for the client API with end-to-end encryption endpoints should suffice. Candidate: Synapse 1.165.0, subject to section 4 item 5. Whether our traffic works against it, or against any other server, is untested until #4; no interoperability claim is made. | Documented: one backend binary plus PostgreSQL 17 or later ([deployment](https://xmtp.org/deploy/overview/)). Pre-release. Not tried here. | Not applicable. NAT traversal between two home networks usually needs a rendezvous or relay server anyway. |
 | Public security reviews found | [Least Authority, final report of 30 March 2022](https://leastauthority.com/static/publications/LeastAuthority-Matrix_vodozemac_Final_Audit_Report.pdf), covers `vodozemac` as of then, not the version pinned today. **No public audit applicable to `matrix-sdk-crypto` was found** in the sources searched (Matrix blog, Least Authority publications, the crate's documentation); others may exist. | [NCC Group public report of 9 December 2024](https://www.nccgroup.com/research/public-report-xmtp-mls-implementation-review/), a review of XMTP's MLS implementation on selected 2024 commits of `libxmtp`. It does not cover the current v8 SDK or the self-hosted backend, for which no review was found. More recent than the vodozemac report. | Not evaluated. |
@@ -72,8 +72,8 @@ These are accepted for the pilot and must not be described as strengths.
 3. **No applicable public audit found for the library that makes our trust decisions.**
    The one report found covers the 2022 primitives. The docs must not say or imply that
    the stack is audited.
-4. **Deviation from current Matrix guidance.** We pin device keys directly instead of
-   cross-signing (spec Q4).
+4. **Replay protection for room events is ours to keep.** The SDK does not provide it
+   (section 5, finding 3); the agent tracks message indices as the Matrix spec requires.
 5. **The test relay's licence is not approved.** Synapse is offered under AGPL-3.0-or-later
    or a commercial licence. Running it as a separate test process is a technical
    boundary, not a licence approval, and it is outside the dependency policy proposed in
@@ -81,13 +81,60 @@ These are accepted for the pilot and must not be described as strengths.
    owner, or on an approved alternative relay. Its hash-pinned requirements file exists
    only on the #4 branch; no reproducible install is claimed here.
 
-## 5. Evidence still owed
+## 5. T7 on the pinned SDK: what was found
 
-| Item | Status |
+Found on 2026-11-28 with `matrix-sdk-crypto` 0.19.1 and synthetic accounts on a local
+relay, while building #4. The tests are on the #4 branch and are not merged; until that
+pull request is reviewed, treat this section as the author's report.
+
+**Finding 1: the per-event verdict covers cross-signing only.** The spec first pinned a
+device key and marked that device as verified locally. With that, the SDK decrypts and
+links the session to the device, but its verdict for the event is
+`Unverified(UnsignedDevice)`, even though the device is marked verified. `Verified` is
+reported only when the sending device is signed by a cross-signing identity that we
+verified. Accepting events under device pinning would therefore have meant composing
+our own verdict from three library calls (`is_owner_of_session`, `is_locally_trusted`,
+the mismatched-sender check), on a path upstream describes as legacy.
+
+**Decision taken** (Product Lead, with review-security's independent recommendation):
+use cross-signing in 0.1. The spec now pins the account's master key together with the
+account, room and device (protocol section 4).
+
+| | Cross-signing adds | It costs |
+|---|---|---|
+| Trust | The SDK's own verdict `Verified` at decryption, and identity continuity: a replaced identity is reported by the library. | Provisioning: each agent creates an identity once; a reset or a lost store means pairing again. |
+| Maintenance | The path upstream maintains, instead of one it is retiring. | Three more private keys in local custody, in the same store as the device keys. |
+| Relay | Nothing. | The relay stores the public cross-signing keys and each agent's signature over its peer's master key, and may demand the account password for the identity upload. On the test relay the first upload needed no password; a reset did. |
+
+**Finding 2: `Verified` plus "cross-signed" is not the whole rule.** The SDK's
+`CrossSigned` decryption requirement also admits a device signed by an identity nobody
+verified. The agent therefore requires the verdict `Verified`, the pinned master key,
+the pinned device and a session received directly (not imported), and it checks the
+recipients the SDK actually chose for a room key before sending, instead of relying on
+the sharing strategy alone.
+
+**Finding 3: the SDK does not reject replayed room events.** A genuine Megolm event
+re-delivered under a new event ID decrypted again. The Matrix specification assigns
+replay protection to the client. The agent therefore keeps, for each local pairing and
+authenticated Megolm session, the highest message index it has admitted, and admits only
+a strictly higher one, advancing the mark durably before the envelope is handed on (spec
+T4). The index is read by the library from the authenticated ciphertext. Consequences,
+all accepted for the pilot: admission is at most once, so a message is lost if the agent
+stops between the advance and the hand-over; a genuine message that the relay delivers
+after a later one is dropped; one mark is retained per usable session; and missing or
+unreadable marks halt the pairing.
+
+**What neither trust model protects against:** a compromised endpoint or stolen keys
+(the identity keys sit in the same store as the device keys); the relay's view of
+metadata (section 3, and now the verification signatures); and denial of service by the
+relay or by anyone who can reset an account.
+
+| Evidence | Status |
 |---|---|
-| T7 on the pinned SDK (N4) | **Not yet demonstrated.** Read in the source of `matrix-sdk-crypto` 0.19.1: `Device::ed25519_key`, `set_local_trust`, `is_locally_trusted`; `EncryptionInfo { sender, sender_device, verification_state }` from `decrypt_room_event`; `CollectStrategy::OnlyTrustedDevices` for `share_room_key`. This shows feasibility only. The #4 pull request must show, on synthetic accounts against a local relay: the correct authenticated peer and room are accepted; a wrong pin, an unverifiable session and an extra device are refused; and the room key is actually sent to the pinned device only. If it cannot, this decision falls. |
-| Encrypted SQLite store (N6) | Not yet demonstrated. #4 must show the store opened with an actual configured key, unreadable without it, and a pairing that still works after restart. |
-| Relay under test (N5) | Not yet demonstrated; depends on section 4 item 5. |
+| T7 with cross-signing (N4) | Run in pull request #17 at `4a6d770` on Tuwunel 1.9.4 and independently rerun by the reviewer; **not accepted as demonstrating full T7**; a revised head is pending after review findings. What ran: correct peer and room accepted; wrong master key, wrong device key, substituted keys, hidden second device, visible second device, identity reset, third room member, moved, tampered, unencrypted, replayed and reordered events refused; room keys sent to exactly the pinned device; missing or damaged replay state not loaded. The decision that refuses a wrong or empty recipient set is covered by unit tests only. |
+| Encrypted SQLite store (N6) | Run in #17 at `4a6d770` on Tuwunel 1.9.4 and passed on the reviewer's rerun: the store opens only with its passphrase; same identity and working pairing after restart. This does not validate the durability of all replay state; revised head pending. |
+| Relay under test (N5) | **Tuwunel 1.9.4** (Apache-2.0, pinned release binary with pinned SHA-256, bound to 127.0.0.1) is the server all evidence in #17 was produced on. What the capture test measured there: for one pairing, request and reply, none of the synthetic envelope plaintext markers appears in the recorded traffic or in the relay files that were searched, while a deliberately unencrypted canary message is found in both. It does not establish in general that the relay stores and returns only ciphertext. **Synapse 1.165.0 only:** findings 1 and 3 above were first observed there, before the switch, and so was the remark that the first identity upload needed no password; the password behaviour has not been checked on Tuwunel. Finding 1 concerns a trust model that was then dropped, so it was not re-run. Synapse's licence is not approved (section 4 item 5) and no Synapse file is in the repository. Nothing is claimed for any other server, and no test compares two servers. |
+| Dependency licences (N7) | **Open.** With the policy on `main` after #15 (Unicode-3.0, Zlib, BSL-1.0 and CDLA-Permissive-2.0 allowed), the draft lockfile on the #4 branch is still refused for 7 crates under MPL-2.0 that the Matrix SDK itself depends on (`as_variant`, `eyeball`, `eyeball-im`, `readlock`, `readlock-tokio`, `imbl`, `imbl-sized-chunks`). Whether MPL-2.0 is admitted for unmodified dependencies is a licence-policy decision for the owner. The lockfile is a draft and is not accepted by this record; #4 cannot merge before the decision, and those crates are never patched or vendored. |
 | XMTP hands-on | Not done. Everything in the XMTP column is from its documentation and repository, not from running it. |
 
 ## 6. When to reopen
