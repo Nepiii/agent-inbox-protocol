@@ -1,0 +1,20 @@
+[
+  {
+    "peer": "pairing-0001",
+    "requestType": "fact.lookup",
+    "project": "example-garden-app",
+    "decision": "auto"
+  },
+  {
+    "peer": "pairing-0001",
+    "requestType": "billing.question",
+    "project": "example-garden-app",
+    "decision": "needs-approval"
+  },
+  {
+    "peer": "pairing-0001",
+    "requestType": "activity.query",
+    "project": "example-garden-app",
+    "decision": "refuse"
+  }
+]

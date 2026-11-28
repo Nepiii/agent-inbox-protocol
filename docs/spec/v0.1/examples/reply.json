@@ -1,0 +1,43 @@
+{
+  "type": "io.github.nepiii.agent_inbox.v0.message",
+  "room_id": "!pairing0001:relay.example",
+  "content": {
+    "aip": "0.1",
+    "kind": "reply",
+    "body": {
+      "task": {
+        "id": "task-0001",
+        "status": {
+          "state": "TASK_STATE_COMPLETED"
+        },
+        "artifacts": [
+          {
+            "artifactId": "art-0001",
+            "parts": [
+              {
+                "text": "Seed order is due on 2030-03-01."
+              }
+            ],
+            "metadata": {
+              "urn:agent-inbox:v0:reply": {
+                "provenance": [
+                  {
+                    "source": "note:example-001",
+                    "project": "example-garden-app",
+                    "recordedAt": "2030-02-10T09:00:00Z"
+                  }
+                ]
+              }
+            }
+          }
+        ],
+        "metadata": {
+          "urn:agent-inbox:v0:reply": {
+            "inReplyTo": "req-0001",
+            "outcome": "answer"
+          }
+        }
+      }
+    }
+  }
+}

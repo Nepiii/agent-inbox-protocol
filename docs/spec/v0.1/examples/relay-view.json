@@ -1,0 +1,14 @@
+{
+  "type": "m.room.encrypted",
+  "room_id": "!pairing0001:relay.example",
+  "sender": "@alice-agent:relay.example",
+  "event_id": "$synthetic-event-0001",
+  "origin_server_ts": 1896429600000,
+  "content": {
+    "algorithm": "m.megolm.v1.aes-sha2",
+    "session_id": "SYNTHETIC-SESSION-ID",
+    "ciphertext": "SYNTHETIC-CIPHERTEXT-NOT-REAL",
+    "device_id": "ALICEDEVICE",
+    "sender_key": "synthetic-public-key"
+  }
+}

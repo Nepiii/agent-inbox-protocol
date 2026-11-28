@@ -1,0 +1,22 @@
+{
+  "type": "io.github.nepiii.agent_inbox.v0.message",
+  "room_id": "!pairing0001:relay.example",
+  "content": {
+    "aip": "0.1",
+    "kind": "reply",
+    "body": {
+      "task": {
+        "id": "task-0002",
+        "status": {
+          "state": "TASK_STATE_REJECTED"
+        },
+        "metadata": {
+          "urn:agent-inbox:v0:reply": {
+            "inReplyTo": "req-0002",
+            "outcome": "refused"
+          }
+        }
+      }
+    }
+  }
+}

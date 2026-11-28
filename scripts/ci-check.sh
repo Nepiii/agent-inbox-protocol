@@ -20,6 +20,9 @@ grep -q 'pull_request_target' .github/workflows/*.yml && { echo "lint: pull_requ
 # Static analysis (actionlint + shellcheck).
 "$here/static-checks.sh" || fail=1
 
+# Spec examples agree with the written contract (docs only; no implementation yet).
+python3 -I "$here/spec-examples-check.py" || fail=1
+
 # Self-test: the dependency audit must fail once a manifest is added.
 tmp="$(mktemp -d)"
 git init -q "$tmp"

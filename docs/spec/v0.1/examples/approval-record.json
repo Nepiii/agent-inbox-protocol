@@ -1,0 +1,9 @@
+{
+  "requestId": "req-0001",
+  "peer": "pairing-0001",
+  "requestType": "fact.lookup",
+  "project": "example-garden-app",
+  "decision": "approved",
+  "replySha256": "55f50fdae6e9477592a1c3f5794bd64b825c8b4201345e34a34218003a4c42db",
+  "decidedAt": "2030-02-12T10:05:00Z"
+}

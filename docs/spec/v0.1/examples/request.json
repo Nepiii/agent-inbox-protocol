@@ -1,0 +1,30 @@
+{
+  "type": "io.github.nepiii.agent_inbox.v0.message",
+  "room_id": "!pairing0001:relay.example",
+  "content": {
+    "aip": "0.1",
+    "kind": "request",
+    "body": {
+      "message": {
+        "messageId": "req-0001",
+        "role": "ROLE_USER",
+        "parts": [
+          {
+            "text": "What deadline did we agree for the seed order?"
+          }
+        ],
+        "extensions": [
+          "urn:agent-inbox:v0:request"
+        ],
+        "metadata": {
+          "urn:agent-inbox:v0:request": {
+            "type": "fact.lookup",
+            "project": "example-garden-app",
+            "createdAt": "2030-02-12T10:00:00Z",
+            "expiresAt": "2030-02-13T10:00:00Z"
+          }
+        }
+      }
+    }
+  }
+}
