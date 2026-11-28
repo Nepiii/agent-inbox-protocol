@@ -194,14 +194,18 @@ Request types in 0.1:
   (8.5), and the requester stops accepting a reply at `expiresAt` + `SKEW`.
 - R5. **Request ID.** `messageId` MUST be a string of 1 to 64 characters from
   `A-Z a-z 0-9 - _`. Anything else is not a usable ID.
-- R6. **Replay marker.** Before step 3 of 8.2 the receiver claims the request by an
-  atomic, durable insert-if-absent of a marker (pairing, request ID, `expiresAt`). Only
-  the delivery whose insert succeeded continues; any other delivery of that ID,
-  concurrent or later, finds the marker and is dropped without processing or response.
-  A marker is removed only after `expiresAt` + `SKEW`.
+- R6. **Replay marker.** Before step 3 of 8.2 the receiver claims the request with a
+  durable marker (pairing, request ID, `expiresAt`). The claim is one atomic transaction
+  that does these in order: look up the marker, and if it exists, drop the request as a
+  repeat without processing or response; otherwise check the limit (R7), and if it is
+  reached, refuse; otherwise insert the marker. Only the delivery whose insert succeeded
+  continues, so concurrent deliveries of one ID cause one retrieval, and a repeat of a
+  recorded request is always dropped, also when the limit is reached. A marker is
+  removed only after `expiresAt` + `SKEW`.
 - R7. **Bounded state.** A receiver holds at most `MAX_LIVE` markers per pairing
-  (default 256). When the limit is reached, further requests are refused; a live marker
-  is never evicted to make room. R3 and R5 bound the size and lifetime of each marker.
+  (default 256). When the limit is reached, requests that are not repeats are refused; a
+  live marker is never evicted to make room. R3 and R5 bound the size and lifetime of
+  each marker.
 - R8. **Restart and loss.** Markers survive restart. If the marker store of a pairing is
   lost or cannot be read, the receiver durably records a **recovery barrier** equal to
   the recovery time plus `SKEW`, before it accepts anything, and from then on refuses
@@ -257,7 +261,7 @@ The receiver MUST perform these steps in this order and stop at the first failur
 | Step | Action | Touches private sources |
 |---|---|---|
 | 1 | Decrypt and apply the session binding (4.1). Failure: drop, no response. | no |
-| 2 | Validate, in this order: `kind`; a usable request ID (R5); `aip` version and extension; every required metadata field and its format; validity (R3, R8); limit (R7). Then claim the request atomically (R6); if the marker already exists, drop. | no |
+| 2 | Validate, in this order: `kind`; a usable request ID (R5); `aip` version and extension; every required metadata field and its format; validity (R3, R8). Then claim the request in one transaction (R6): repeat, drop; limit reached (R7), refuse; otherwise record the marker. | no |
 | 3 | Look up the rule for (pairing, `type`, `project`) in the rule table. `refuse` or no rule: send the refusal. | no |
 | 4 | Retrieve, restricted to facts whose `project` equals the request's `project`. | yes, that project only |
 | 5 | Compose the reply. Every statement used carries provenance in the same project (F1). | no |
@@ -298,10 +302,11 @@ A reply is an A2A `Task` ([example](examples/reply.json),
 
 - D1. **Uniform refusal.** Every policy refusal is byte-for-byte the same apart from
   `id` and `inReplyTo`: an unknown project, a project that exists but is not allowed, a
-  type that is not allowed, an invalid or expired request, a held reply that expired or
-  was blocked at the gate, and an owner who declined all look alike. No field of a
-  refusal lets a peer learn whether a project or a fact exists. Timing and length are
-  not covered by this rule (threat model R-2, R-3).
+  type that is not allowed, an invalid or expired request, a held reply that was
+  refused at the gate (8.5), and an owner who declined all look alike. No field of a
+  refusal lets a peer learn whether a project or a fact exists. A held reply that
+  expires, or whose pairing is revoked, gets no response at all (G1, G2). Timing and
+  length are not covered by this rule (threat model R-2, R-3).
 - D2. `no-facts` is itself a disclosure. It is produced only after step 3 passed, and it
   is released under the same decision as an answer: under `needs-approval` the owner
   approves it first.
