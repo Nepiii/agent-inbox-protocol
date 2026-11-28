@@ -594,7 +594,7 @@ impl<T: Transport> Agent<T> {
                 && session_curve25519(info).is_some()
                 && d.curve25519_key().map(|k| k.to_base64()) == session_curve25519(info)
         });
-        let verified = matches!(info.verification_state, matrix_sdk_crypto::types::VerificationState::Verified)
+        let verified = matches!(info.verification_state, matrix_sdk_common::deserialized_responses::VerificationState::Verified)
             && info.sender == user
             && info.sender_device.as_deref() == Some(device_id);
         if !(bound && verified) {
@@ -623,9 +623,9 @@ impl<T: Transport> Agent<T> {
     }
 }
 
-fn session_curve25519(info: &matrix_sdk_crypto::types::EncryptionInfo) -> Option<String> {
+fn session_curve25519(info: &matrix_sdk_common::deserialized_responses::EncryptionInfo) -> Option<String> {
     match &info.algorithm_info {
-        matrix_sdk_crypto::types::AlgorithmInfo::MegolmV1AesSha2 { curve25519_key, .. } => Some(curve25519_key.clone()),
+        matrix_sdk_common::deserialized_responses::AlgorithmInfo::MegolmV1AesSha2 { curve25519_key, .. } => Some(curve25519_key.clone()),
         _ => None,
     }
 }

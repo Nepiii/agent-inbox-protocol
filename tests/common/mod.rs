@@ -1,0 +1,273 @@
+//! Test harness: a local Synapse as the relay, a transport wrapper that records and can
+//! alter relay traffic (a hostile relay), and a hand-driven device used as an attacker.
+//! Everything here is synthetic: accounts, passwords and content are made up per run.
+#![allow(dead_code)]
+
+use std::{
+    net::TcpListener,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    sync::{Arc, Mutex, OnceLock},
+    time::Duration,
+};
+
+use agent_inbox::{
+    transport::{Method, Transport, TransportError},
+    Agent, HttpTransport, PairingState,
+};
+use serde_json::{json, Value};
+
+pub struct Relay {
+    pub base: String,
+    pub dir: PathBuf,
+}
+
+static RELAY: OnceLock<Relay> = OnceLock::new();
+
+fn repo() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+}
+
+pub fn scratch(name: &str) -> PathBuf {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// Starts one Synapse per test binary, bound to 127.0.0.1 on a free port, client API only.
+pub fn relay() -> &'static Relay {
+    RELAY.get_or_init(|| {
+        let python = repo().join(".relay/venv/bin/python");
+        assert!(python.exists(), "test relay missing: run scripts/test-relay.sh first");
+        let dir = scratch("relay");
+        let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let d = dir.display();
+        std::fs::write(
+            dir.join("homeserver.yaml"),
+            format!(
+                r#"server_name: "relay.test"
+pid_file: "{d}/homeserver.pid"
+listeners:
+  - port: {port}
+    tls: false
+    type: http
+    bind_addresses: ["127.0.0.1"]
+    resources:
+      - names: [client]
+        compress: false
+database:
+  name: sqlite3
+  args:
+    database: "{d}/homeserver.db"
+log_config: "{d}/log.yaml"
+media_store_path: "{d}/media"
+signing_key_path: "{d}/signing.key"
+report_stats: false
+enable_registration: true
+enable_registration_without_verification: true
+trusted_key_servers: []
+federation_domain_whitelist: []
+rc_message: {{ per_second: 1000, burst_count: 1000 }}
+rc_registration: {{ per_second: 1000, burst_count: 1000 }}
+rc_joins:
+  local: {{ per_second: 1000, burst_count: 1000 }}
+rc_invites:
+  per_room: {{ per_second: 1000, burst_count: 1000 }}
+  per_user: {{ per_second: 1000, burst_count: 1000 }}
+  per_issuer: {{ per_second: 1000, burst_count: 1000 }}
+rc_login:
+  address: {{ per_second: 1000, burst_count: 1000 }}
+  account: {{ per_second: 1000, burst_count: 1000 }}
+"#
+            ),
+        )
+        .unwrap();
+        // DEBUG, so that the "relay never sees plaintext" test also covers verbose logs.
+        std::fs::write(
+            dir.join("log.yaml"),
+            format!(
+                "version: 1\nformatters:\n  f: {{ format: '%(asctime)s %(name)s %(levelname)s %(message)s' }}\n\
+                 handlers:\n  file: {{ class: logging.FileHandler, formatter: f, filename: '{d}/homeserver.log' }}\n\
+                 root: {{ level: DEBUG, handlers: [file] }}\ndisable_existing_loggers: false\n"
+            ),
+        )
+        .unwrap();
+        let synapse = |extra: &[&str]| {
+            let mut c = Command::new(&python);
+            c.args(["-m", "synapse.app.homeserver", "-c"]).arg(dir.join("homeserver.yaml")).args(extra);
+            c.current_dir(&dir).stdout(Stdio::null()).stderr(Stdio::null());
+            c
+        };
+        assert!(synapse(&["--generate-keys"]).status().unwrap().success(), "synapse --generate-keys failed");
+        // The wrapper stops Synapse when the test process goes away.
+        let cmd = format!(
+            "'{}' -m synapse.app.homeserver -c '{d}/homeserver.yaml' >/dev/null 2>&1 & pid=$!; \
+             while kill -0 $PPID 2>/dev/null; do sleep 1; done; kill $pid",
+            python.display()
+        );
+        Command::new("sh").arg("-c").arg(cmd).current_dir(&dir).stdin(Stdio::null()).spawn().unwrap();
+        let base = format!("http://127.0.0.1:{port}");
+        let ready = (0..120).any(|_| {
+            std::thread::sleep(Duration::from_millis(250));
+            Command::new("curl")
+                .args(["-fsS", "-o", "/dev/null", &format!("{base}/_matrix/client/versions")])
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success())
+        });
+        assert!(ready, "relay did not start; see {d}/homeserver.log");
+        Relay { base, dir }
+    })
+}
+
+/// A synthetic account on the relay.
+#[derive(Clone)]
+pub struct Account {
+    pub user_id: String,
+    pub device_id: String,
+    pub token: String,
+    pub password: String,
+}
+
+async fn post(base: &str, path: &str, body: Value) -> Value {
+    HttpTransport::new(base, "").call(Method::Post, path, Some(body)).await.unwrap()
+}
+
+pub async fn register(name: &str, device_id: &str) -> Account {
+    let relay = relay();
+    let password = format!("synthetic-{name}-{}", std::process::id());
+    let v = post(
+        &relay.base,
+        "/_matrix/client/v3/register",
+        json!({ "username": name, "password": password, "device_id": device_id, "auth": { "type": "m.login.dummy" } }),
+    )
+    .await;
+    Account {
+        user_id: v["user_id"].as_str().unwrap().into(),
+        device_id: device_id.into(),
+        token: v["access_token"].as_str().unwrap().into(),
+        password,
+    }
+}
+
+/// Logs the same user in on a second device.
+pub async fn login_second_device(account: &Account, device_id: &str) -> Account {
+    let v = post(
+        &relay().base,
+        "/_matrix/client/v3/login",
+        json!({
+            "type": "m.login.password",
+            "identifier": { "type": "m.id.user", "user": account.user_id },
+            "password": account.password,
+            "device_id": device_id
+        }),
+    )
+    .await;
+    Account { device_id: device_id.into(), token: v["access_token"].as_str().unwrap().into(), ..account.clone() }
+}
+
+/// One relay call as the agent made it and as the relay answered (before any rewrite).
+#[derive(Clone, Debug)]
+pub struct Call {
+    pub method: Method,
+    pub path: String,
+    pub request: Option<Value>,
+    pub response: Value,
+}
+
+type Rewrite = Box<dyn FnMut(&str, &mut Value) + Send>;
+
+/// Wraps the real transport. Records every call; an installed rewrite alters what the
+/// agent receives, which is how the tests play a hostile relay.
+#[derive(Clone)]
+pub struct Tap {
+    inner: Arc<HttpTransport>,
+    pub calls: Arc<Mutex<Vec<Call>>>,
+    rewrite: Arc<Mutex<Option<Rewrite>>>,
+}
+
+impl Tap {
+    pub fn new(account: &Account) -> Self {
+        Self {
+            inner: Arc::new(HttpTransport::new(relay().base.clone(), account.token.clone())),
+            calls: Arc::default(),
+            rewrite: Arc::default(),
+        }
+    }
+
+    /// `f(path, response)` runs on every later response.
+    pub fn rewrite(&self, f: impl FnMut(&str, &mut Value) + Send + 'static) {
+        *self.rewrite.lock().unwrap() = Some(Box::new(f));
+    }
+
+    pub fn clear_rewrite(&self) {
+        *self.rewrite.lock().unwrap() = None;
+    }
+
+    pub fn calls(&self) -> Vec<Call> {
+        self.calls.lock().unwrap().clone()
+    }
+
+    pub async fn raw(&self, method: Method, path: &str, body: Option<Value>) -> Result<Value, TransportError> {
+        self.inner.call(method, path, body).await
+    }
+}
+
+impl Transport for Tap {
+    async fn call(&self, method: Method, path: &str, body: Option<Value>) -> Result<Value, TransportError> {
+        let mut response = self.inner.call(method, path, body.clone()).await?;
+        self.calls.lock().unwrap().push(Call { method, path: path.into(), request: body, response: response.clone() });
+        if let Some(f) = self.rewrite.lock().unwrap().as_mut() {
+            f(path, &mut response);
+        }
+        Ok(response)
+    }
+}
+
+pub struct Party {
+    pub account: Account,
+    pub tap: Tap,
+    pub agent: Agent<Tap>,
+    pub dir: PathBuf,
+}
+
+pub async fn party(test: &str, name: &str) -> Party {
+    let device = format!("{}DEVICE", name.to_uppercase());
+    let account = register(&format!("{test}-{name}"), &device).await;
+    let dir = scratch(&format!("{test}-{name}"));
+    let tap = Tap::new(&account);
+    let agent = open(&account, &tap, &dir).await;
+    Party { account, tap, agent, dir }
+}
+
+pub async fn open(account: &Account, tap: &Tap, dir: &Path) -> Agent<Tap> {
+    // The store passphrase is made up per run; a real agent gets it from the owner's secret store.
+    let passphrase = format!("synthetic-store-{}", std::process::id());
+    Agent::open(tap.clone(), &account.user_id, &account.device_id, dir, &passphrase).await.unwrap()
+}
+
+/// Full pairing: invite, acceptance, confirmation, and the inviter joining the room.
+pub async fn pair(inviter: &mut Party, invitee: &mut Party) -> (String, String) {
+    let invite = inviter.agent.create_invite(Duration::from_secs(600)).unwrap();
+    let (invitee_pairing, acceptance) = invitee.agent.accept_invite(&invite).await.unwrap();
+    let inviter_pairing = inviter.agent.confirm(&acceptance).await.unwrap();
+    for _ in 0..20 {
+        inviter.agent.sync_once(200).await.unwrap();
+        if inviter.agent.pairing_state(&inviter_pairing) == Some(&PairingState::Active) {
+            invitee.agent.sync_once(0).await.unwrap();
+            return (inviter_pairing, invitee_pairing);
+        }
+    }
+    panic!("inviter never joined the pairing room");
+}
+
+pub fn example(name: &str) -> Value {
+    let path = repo().join(format!("docs/spec/v0.1/examples/{name}.json"));
+    serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+}
+
+/// Timeline events of one joined room in a sync response.
+pub fn timeline<'a>(sync: &'a mut Value, room_id: &str) -> Option<&'a mut Vec<Value>> {
+    sync.get_mut("rooms")?.get_mut("join")?.get_mut(room_id)?.get_mut("timeline")?.get_mut("events")?.as_array_mut()
+}
