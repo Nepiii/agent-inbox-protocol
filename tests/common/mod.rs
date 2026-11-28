@@ -29,7 +29,8 @@ fn repo() -> PathBuf {
 }
 
 pub fn scratch(name: &str) -> PathBuf {
-    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("{name}-{}", std::process::id()));
+    let dir =
+        PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir
@@ -44,9 +45,16 @@ pub fn relay() -> &'static Relay {
 pub fn start_relay(name: &str) -> Relay {
     {
         let python = repo().join(".relay/venv/bin/python");
-        assert!(python.exists(), "test relay missing: run scripts/test-relay.sh first");
+        assert!(
+            python.exists(),
+            "test relay missing: run scripts/test-relay.sh first"
+        );
         let dir = scratch(name);
-        let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let port = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
         let d = dir.display();
         std::fs::write(
             dir.join("homeserver.yaml"),
@@ -100,23 +108,44 @@ rc_login:
         .unwrap();
         let synapse = |extra: &[&str]| {
             let mut c = Command::new(&python);
-            c.args(["-m", "synapse.app.homeserver", "-c"]).arg(dir.join("homeserver.yaml")).args(extra);
-            c.current_dir(&dir).stdout(Stdio::null()).stderr(Stdio::null());
+            c.args(["-m", "synapse.app.homeserver", "-c"])
+                .arg(dir.join("homeserver.yaml"))
+                .args(extra);
+            c.current_dir(&dir)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
             c
         };
-        assert!(synapse(&["--generate-keys"]).status().unwrap().success(), "synapse --generate-keys failed");
+        assert!(
+            synapse(&["--generate-keys"]).status().unwrap().success(),
+            "synapse --generate-keys failed"
+        );
         // The wrapper stops Synapse when the test process goes away.
         let cmd = format!(
             "'{}' -m synapse.app.homeserver -c '{d}/homeserver.yaml' >/dev/null 2>&1 & pid=$!; \
              while kill -0 $PPID 2>/dev/null; do sleep 1; done; kill $pid",
             python.display()
         );
-        Command::new("sh").arg("-c").arg(cmd).current_dir(&dir).stdin(Stdio::null()).spawn().unwrap();
+        // Not waited on by design: the relay must outlive this function, and the wrapper
+        // ends it once the test process is gone.
+        #[allow(clippy::zombie_processes)]
+        Command::new("sh")
+            .arg("-c")
+            .arg(cmd)
+            .current_dir(&dir)
+            .stdin(Stdio::null())
+            .spawn()
+            .unwrap();
         let base = format!("http://127.0.0.1:{port}");
         let ready = (0..120).any(|_| {
             std::thread::sleep(Duration::from_millis(250));
             Command::new("curl")
-                .args(["-fsS", "-o", "/dev/null", &format!("{base}/_matrix/client/versions")])
+                .args([
+                    "-fsS",
+                    "-o",
+                    "/dev/null",
+                    &format!("{base}/_matrix/client/versions"),
+                ])
                 .stderr(Stdio::null())
                 .status()
                 .is_ok_and(|s| s.success())
@@ -137,7 +166,10 @@ pub struct Account {
 }
 
 async fn post(base: &str, path: &str, body: Value) -> Value {
-    HttpTransport::new(base, "").call(Method::Post, path, Some(body)).await.unwrap()
+    HttpTransport::new(base, "")
+        .call(Method::Post, path, Some(body))
+        .await
+        .unwrap()
 }
 
 pub async fn register(relay: &Relay, name: &str, device_id: &str) -> Account {
@@ -170,7 +202,11 @@ pub async fn login_second_device(account: &Account, device_id: &str) -> Account 
         }),
     )
     .await;
-    Account { device_id: device_id.into(), token: v["access_token"].as_str().unwrap().into(), ..account.clone() }
+    Account {
+        device_id: device_id.into(),
+        token: v["access_token"].as_str().unwrap().into(),
+        ..account.clone()
+    }
 }
 
 /// One relay call as the agent made it and as the relay answered (before any rewrite).
@@ -196,7 +232,10 @@ pub struct Tap {
 impl Tap {
     pub fn new(account: &Account) -> Self {
         Self {
-            inner: Arc::new(HttpTransport::new(account.base.clone(), account.token.clone())),
+            inner: Arc::new(HttpTransport::new(
+                account.base.clone(),
+                account.token.clone(),
+            )),
             calls: Arc::default(),
             rewrite: Arc::default(),
         }
@@ -215,15 +254,30 @@ impl Tap {
         self.calls.lock().unwrap().clone()
     }
 
-    pub async fn raw(&self, method: Method, path: &str, body: Option<Value>) -> Result<Value, TransportError> {
+    pub async fn raw(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<Value>,
+    ) -> Result<Value, TransportError> {
         self.inner.call(method, path, body).await
     }
 }
 
 impl Transport for Tap {
-    async fn call(&self, method: Method, path: &str, body: Option<Value>) -> Result<Value, TransportError> {
+    async fn call(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<Value>,
+    ) -> Result<Value, TransportError> {
         let mut response = self.inner.call(method, path, body.clone()).await?;
-        self.calls.lock().unwrap().push(Call { method, path: path.into(), request: body, response: response.clone() });
+        self.calls.lock().unwrap().push(Call {
+            method,
+            path: path.into(),
+            request: body,
+            response: response.clone(),
+        });
         if let Some(f) = self.rewrite.lock().unwrap().as_mut() {
             f(path, &mut response);
         }
@@ -248,7 +302,12 @@ pub async fn party_on(relay: &Relay, test: &str, name: &str) -> Party {
     let dir = scratch(&format!("{test}-{name}"));
     let tap = Tap::new(&account);
     let agent = open(&account, &tap, &dir).await;
-    Party { account, tap, agent, dir }
+    Party {
+        account,
+        tap,
+        agent,
+        dir,
+    }
 }
 
 /// The store passphrase is made up per run; a real agent gets it from the owner's secret store.
@@ -257,14 +316,25 @@ pub fn passphrase() -> String {
 }
 
 pub async fn open(account: &Account, tap: &Tap, dir: &Path) -> Agent<Tap> {
-    Agent::open(tap.clone(), &account.user_id, &account.device_id, dir, &passphrase(), Some(&account.password))
-        .await
-        .unwrap()
+    Agent::open(
+        tap.clone(),
+        &account.user_id,
+        &account.device_id,
+        dir,
+        &passphrase(),
+        Some(&account.password),
+    )
+    .await
+    .unwrap()
 }
 
 /// Full pairing: invite, acceptance, confirmation, and the inviter joining the room.
 pub async fn pair(inviter: &mut Party, invitee: &mut Party) -> (String, String) {
-    let invite = inviter.agent.create_invite(Duration::from_secs(600)).await.unwrap();
+    let invite = inviter
+        .agent
+        .create_invite(Duration::from_secs(600))
+        .await
+        .unwrap();
     let (invitee_pairing, acceptance) = invitee.agent.accept_invite(&invite).await.unwrap();
     let inviter_pairing = inviter.agent.confirm(&acceptance).await.unwrap();
     for _ in 0..20 {
@@ -284,11 +354,21 @@ pub fn example(name: &str) -> Value {
 
 /// Timeline events of one joined room in a sync response.
 pub fn timeline<'a>(sync: &'a mut Value, room_id: &str) -> Option<&'a mut Vec<Value>> {
-    sync.get_mut("rooms")?.get_mut("join")?.get_mut(room_id)?.get_mut("timeline")?.get_mut("events")?.as_array_mut()
+    sync.get_mut("rooms")?
+        .get_mut("join")?
+        .get_mut(room_id)?
+        .get_mut("timeline")?
+        .get_mut("events")?
+        .as_array_mut()
 }
 
 /// Sends one request and returns what the receiver's next sync yields.
-pub async fn deliver(from: &mut Party, pairing: &str, to: &mut Party, envelope: &agent_inbox::Envelope) -> Vec<agent_inbox::Received> {
+pub async fn deliver(
+    from: &mut Party,
+    pairing: &str,
+    to: &mut Party,
+    envelope: &agent_inbox::Envelope,
+) -> Vec<agent_inbox::Received> {
     from.agent.send(pairing, envelope).await.unwrap();
     to.agent.sync_once(500).await.unwrap()
 }
@@ -307,7 +387,11 @@ impl RawDevice {
         let user = UserId::parse(&account.user_id).unwrap();
         let device: OwnedDeviceId = account.device_id.as_str().into();
         let machine = matrix_sdk_crypto::OlmMachine::new(&user, &device).await;
-        let this = Self { tap: Tap::new(&account), account, machine };
+        let this = Self {
+            tap: Tap::new(&account),
+            account,
+            machine,
+        };
         this.drive().await;
         this
     }
@@ -315,15 +399,30 @@ impl RawDevice {
     async fn typed<R: ruma::api::IncomingResponse>(v: &Value) -> R {
         use ruma::api::IncomingResponseExt;
         let bytes = serde_json::to_vec(v).unwrap();
-        let r = http::Response::builder().status(200).header("content-type", "application/json").body(bytes.as_slice()).unwrap();
+        let r = http::Response::builder()
+            .status(200)
+            .header("content-type", "application/json")
+            .body(bytes.as_slice())
+            .unwrap();
         R::try_from_http_response(r).ok().unwrap()
     }
 
     async fn to_device(&self, r: &matrix_sdk_crypto::types::requests::ToDeviceRequest) {
-        let path = format!("/_matrix/client/v3/sendToDevice/{}/{}", r.event_type, r.txn_id);
-        let v = self.tap.call(Method::Put, &path, Some(json!({ "messages": r.messages }))).await.unwrap();
-        let resp: ruma::api::client::to_device::send_event_to_device::v3::Response = Self::typed(&v).await;
-        self.machine.mark_request_as_sent(&r.txn_id, &resp).await.unwrap();
+        let path = format!(
+            "/_matrix/client/v3/sendToDevice/{}/{}",
+            r.event_type, r.txn_id
+        );
+        let v = self
+            .tap
+            .call(Method::Put, &path, Some(json!({ "messages": r.messages })))
+            .await
+            .unwrap();
+        let resp: ruma::api::client::to_device::send_event_to_device::v3::Response =
+            Self::typed(&v).await;
+        self.machine
+            .mark_request_as_sent(&r.txn_id, &resp)
+            .await
+            .unwrap();
     }
 
     pub async fn drive(&self) {
@@ -334,17 +433,37 @@ impl RawDevice {
             match request.request() {
                 Any::KeysUpload(r) => {
                     let body = json!({ "device_keys": r.device_keys, "one_time_keys": r.one_time_keys, "fallback_keys": r.fallback_keys });
-                    let v = self.tap.call(Method::Post, "/_matrix/client/v3/keys/upload", Some(body)).await.unwrap();
+                    let v = self
+                        .tap
+                        .call(Method::Post, "/_matrix/client/v3/keys/upload", Some(body))
+                        .await
+                        .unwrap();
                     let resp: upload_keys::v3::Response = Self::typed(&v).await;
                     self.machine.mark_request_as_sent(id, &resp).await.unwrap();
                 }
                 Any::KeysQuery(r) => {
-                    let v = self.tap.call(Method::Post, "/_matrix/client/v3/keys/query", Some(json!({ "device_keys": r.device_keys }))).await.unwrap();
+                    let v = self
+                        .tap
+                        .call(
+                            Method::Post,
+                            "/_matrix/client/v3/keys/query",
+                            Some(json!({ "device_keys": r.device_keys })),
+                        )
+                        .await
+                        .unwrap();
                     let resp: get_keys::v3::Response = Self::typed(&v).await;
                     self.machine.mark_request_as_sent(id, &resp).await.unwrap();
                 }
                 Any::KeysClaim(r) => {
-                    let v = self.tap.call(Method::Post, "/_matrix/client/v3/keys/claim", Some(json!({ "one_time_keys": r.one_time_keys }))).await.unwrap();
+                    let v = self
+                        .tap
+                        .call(
+                            Method::Post,
+                            "/_matrix/client/v3/keys/claim",
+                            Some(json!({ "one_time_keys": r.one_time_keys })),
+                        )
+                        .await
+                        .unwrap();
                     let resp: claim_keys::v3::Response = Self::typed(&v).await;
                     self.machine.mark_request_as_sent(id, &resp).await.unwrap();
                 }
@@ -356,25 +475,135 @@ impl RawDevice {
 
     /// Encrypts `content` for every device of `recipient` (no trust check at all) and
     /// posts it to `room_id` as this device.
-    pub async fn send_encrypted(&self, room_id: &str, recipient: &str, event_type: &str, content: &Value) {
+    pub async fn send_encrypted(
+        &self,
+        room_id: &str,
+        recipient: &str,
+        event_type: &str,
+        content: &Value,
+    ) {
         use ruma::{api::client::keys::claim_keys, serde::Raw, RoomId, TransactionId, UserId};
         let room = RoomId::parse(room_id).unwrap();
         let user = UserId::parse(recipient).unwrap();
-        self.machine.update_tracked_users([user.as_ref()]).await.unwrap();
+        self.machine
+            .update_tracked_users([user.as_ref()])
+            .await
+            .unwrap();
         self.drive().await;
-        if let Some((txn, r)) = self.machine.get_missing_sessions([user.as_ref()].into_iter()).await.unwrap() {
-            let v = self.tap.call(Method::Post, "/_matrix/client/v3/keys/claim", Some(json!({ "one_time_keys": r.one_time_keys }))).await.unwrap();
+        if let Some((txn, r)) = self
+            .machine
+            .get_missing_sessions([user.as_ref()].into_iter())
+            .await
+            .unwrap()
+        {
+            let v = self
+                .tap
+                .call(
+                    Method::Post,
+                    "/_matrix/client/v3/keys/claim",
+                    Some(json!({ "one_time_keys": r.one_time_keys })),
+                )
+                .await
+                .unwrap();
             let resp: claim_keys::v3::Response = Self::typed(&v).await;
-            self.machine.mark_request_as_sent(&txn, &resp).await.unwrap();
+            self.machine
+                .mark_request_as_sent(&txn, &resp)
+                .await
+                .unwrap();
         }
         let settings = matrix_sdk_crypto::EncryptionSettings::default();
-        for r in self.machine.share_room_key(&room, [user.as_ref()].into_iter(), settings).await.unwrap() {
+        for r in self
+            .machine
+            .share_room_key(&room, [user.as_ref()].into_iter(), settings)
+            .await
+            .unwrap()
+        {
             self.to_device(&r).await;
         }
         let raw = Raw::new(content).unwrap().cast_unchecked();
-        let encrypted = self.machine.encrypt_room_event_raw(&room, event_type, &raw).await.unwrap();
+        let encrypted = self
+            .machine
+            .encrypt_room_event_raw(&room, event_type, &raw)
+            .await
+            .unwrap();
         let body: Value = encrypted.content.deserialize_as_unchecked().unwrap();
-        let path = format!("/_matrix/client/v3/rooms/{room_id}/send/m.room.encrypted/{}", TransactionId::new());
+        let path = format!(
+            "/_matrix/client/v3/rooms/{room_id}/send/m.room.encrypted/{}",
+            TransactionId::new()
+        );
         self.tap.call(Method::Put, &path, Some(body)).await.unwrap();
     }
+}
+
+impl RawDevice {
+    /// Replaces the account's cross-signing identity with a new one made on this device.
+    pub async fn reset_identity(&self) {
+        let b = self.machine.bootstrap_cross_signing(true).await.unwrap();
+        let k = &b.upload_signing_keys_req;
+        let mut body = json!({ "master_key": k.master_key, "self_signing_key": k.self_signing_key, "user_signing_key": k.user_signing_key });
+        let path = "/_matrix/client/v3/keys/device_signing/upload";
+        if let Err(TransportError::Status {
+            status: 401,
+            body: challenge,
+        }) = self.tap.call(Method::Post, path, Some(body.clone())).await
+        {
+            body["auth"] = json!({
+                "type": "m.login.password",
+                "identifier": { "type": "m.id.user", "user": self.account.user_id },
+                "password": self.account.password,
+                "session": challenge["session"],
+            });
+            self.tap.call(Method::Post, path, Some(body)).await.unwrap();
+        }
+    }
+}
+
+/// Every timeline event the relay returned for `room_id` in the recorded sync calls.
+pub fn seen_events(calls: &[Call], room_id: &str) -> Vec<Value> {
+    calls
+        .iter()
+        .filter(|c| c.path.contains("/sync"))
+        .flat_map(|c| {
+            c.response
+                .pointer(&format!(
+                    "/rooms/join/{}/timeline/events",
+                    room_id.replace('~', "~0").replace('/', "~1")
+                ))
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default()
+        })
+        .collect()
+}
+
+/// (user, device) pairs to which this party sent any to-device message.
+pub fn to_device_recipients(calls: &[Call]) -> std::collections::BTreeSet<(String, String)> {
+    calls
+        .iter()
+        .filter(|c| c.path.contains("/sendToDevice/"))
+        .flat_map(|c| {
+            c.request
+                .as_ref()
+                .and_then(|r| r["messages"].as_object())
+                .cloned()
+                .unwrap_or_default()
+        })
+        .flat_map(|(user, devices)| {
+            devices
+                .as_object()
+                .cloned()
+                .unwrap_or_default()
+                .into_iter()
+                .map(move |(d, _)| (user.clone(), d))
+        })
+        .collect()
+}
+
+/// Puts `event` into the timeline of `room_id` in a sync response, creating the room entry if needed.
+pub fn inject(sync: &mut Value, room_id: &str, event: Value) {
+    let events = &mut sync["rooms"]["join"][room_id]["timeline"]["events"];
+    if !events.is_array() {
+        *events = json!([]);
+    }
+    events.as_array_mut().unwrap().push(event);
 }

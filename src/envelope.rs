@@ -23,7 +23,9 @@ impl Envelope {
     }
 
     pub fn received(in_reply_to: &str) -> Self {
-        Self(json!({ "aip": AIP_VERSION, "kind": "received", "body": { "inReplyTo": in_reply_to } }))
+        Self(
+            json!({ "aip": AIP_VERSION, "kind": "received", "body": { "inReplyTo": in_reply_to } }),
+        )
     }
 
     /// The reply for a version or extension this agent does not implement (E2).
@@ -59,11 +61,21 @@ fn rejected_task(task_id: &str, in_reply_to: &str, outcome: &str) -> Value {
 pub enum Parsed {
     /// A request with a usable ID, a supported version and the request extension.
     /// Its metadata, validity and replay state are not yet checked (sections 6 and 8).
-    Request { request_id: String, message: Value },
-    Reply { in_reply_to: String, task: Value },
-    Received { in_reply_to: String },
+    Request {
+        request_id: String,
+        message: Value,
+    },
+    Reply {
+        in_reply_to: String,
+        task: Value,
+    },
+    Received {
+        in_reply_to: String,
+    },
     /// Usable request ID, but version or extension not supported: answer `unsupported`.
-    Unsupported { request_id: String },
+    Unsupported {
+        request_id: String,
+    },
     /// No response is ever sent for these (8.2 response table).
     Drop(EnvelopeDrop),
 }
@@ -77,7 +89,10 @@ pub enum EnvelopeDrop {
 
 /// R5: 1 to 64 characters from `A-Z a-z 0-9 - _`.
 pub fn usable_id(id: &str) -> bool {
-    (1..=64).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    (1..=64).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
 /// Applies, in the order of 8.2 step 2: kind, usable request ID, version and extension.
@@ -87,7 +102,10 @@ pub fn parse(content: &Value) -> Parsed {
     match content.get("kind").and_then(Value::as_str) {
         Some("request") => {
             let message = body.and_then(|b| b.get("message"));
-            let Some(id) = message.and_then(|m| m.get("messageId")).and_then(Value::as_str).filter(|id| usable_id(id))
+            let Some(id) = message
+                .and_then(|m| m.get("messageId"))
+                .and_then(Value::as_str)
+                .filter(|id| usable_id(id))
             else {
                 return Parsed::Drop(EnvelopeDrop::NoUsableRequestId);
             };
@@ -96,11 +114,19 @@ pub fn parse(content: &Value) -> Parsed {
                 .get("extensions")
                 .and_then(Value::as_array)
                 .is_some_and(|x| x.iter().any(|e| e.as_str() == Some(REQUEST_EXT)));
-            let has_ext = message.get("metadata").and_then(|m| m.get(REQUEST_EXT)).is_some_and(Value::is_object);
+            let has_ext = message
+                .get("metadata")
+                .and_then(|m| m.get(REQUEST_EXT))
+                .is_some_and(Value::is_object);
             if supported && declares_ext && has_ext {
-                Parsed::Request { request_id: id.to_owned(), message: message.clone() }
+                Parsed::Request {
+                    request_id: id.to_owned(),
+                    message: message.clone(),
+                }
             } else {
-                Parsed::Unsupported { request_id: id.to_owned() }
+                Parsed::Unsupported {
+                    request_id: id.to_owned(),
+                }
             }
         }
         Some("reply") if supported => {
@@ -112,13 +138,22 @@ pub fn parse(content: &Value) -> Parsed {
                 .and_then(Value::as_str)
                 .filter(|id| usable_id(id));
             match (id, task) {
-                (Some(id), Some(task)) => Parsed::Reply { in_reply_to: id.to_owned(), task: task.clone() },
+                (Some(id), Some(task)) => Parsed::Reply {
+                    in_reply_to: id.to_owned(),
+                    task: task.clone(),
+                },
                 _ => Parsed::Drop(EnvelopeDrop::InvalidReply),
             }
         }
         Some("received") if supported => {
-            match body.and_then(|b| b.get("inReplyTo")).and_then(Value::as_str).filter(|id| usable_id(id)) {
-                Some(id) => Parsed::Received { in_reply_to: id.to_owned() },
+            match body
+                .and_then(|b| b.get("inReplyTo"))
+                .and_then(Value::as_str)
+                .filter(|id| usable_id(id))
+            {
+                Some(id) => Parsed::Received {
+                    in_reply_to: id.to_owned(),
+                },
                 None => Parsed::Drop(EnvelopeDrop::InvalidReply),
             }
         }
@@ -133,7 +168,10 @@ mod tests {
     use super::*;
 
     fn example(name: &str) -> Value {
-        let path = format!("{}/docs/spec/v0.1/examples/{name}.json", env!("CARGO_MANIFEST_DIR"));
+        let path = format!(
+            "{}/docs/spec/v0.1/examples/{name}.json",
+            env!("CARGO_MANIFEST_DIR")
+        );
         let v: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
         assert_eq!(v["type"], EVENT_TYPE);
         v["content"].clone()
@@ -141,9 +179,15 @@ mod tests {
 
     #[test]
     fn spec_examples_parse() {
-        assert!(matches!(parse(&example("request")), Parsed::Request { request_id, .. } if request_id == "req-0001"));
-        assert!(matches!(parse(&example("reply")), Parsed::Reply { in_reply_to, .. } if in_reply_to == "req-0001"));
-        assert!(matches!(parse(&example("refusal")), Parsed::Reply { in_reply_to, .. } if in_reply_to == "req-0002"));
+        assert!(
+            matches!(parse(&example("request")), Parsed::Request { request_id, .. } if request_id == "req-0001")
+        );
+        assert!(
+            matches!(parse(&example("reply")), Parsed::Reply { in_reply_to, .. } if in_reply_to == "req-0001")
+        );
+        assert!(
+            matches!(parse(&example("refusal")), Parsed::Reply { in_reply_to, .. } if in_reply_to == "req-0002")
+        );
     }
 
     #[test]
@@ -158,12 +202,22 @@ mod tests {
         c["kind"] = json!("subscribe");
         assert_eq!(parse(&c), Parsed::Drop(EnvelopeDrop::UnknownKind));
         assert_eq!(parse(&json!({})), Parsed::Drop(EnvelopeDrop::UnknownKind));
-        assert_eq!(parse(&json!("text")), Parsed::Drop(EnvelopeDrop::UnknownKind));
+        assert_eq!(
+            parse(&json!("text")),
+            Parsed::Drop(EnvelopeDrop::UnknownKind)
+        );
     }
 
     #[test]
     fn request_without_usable_id_is_dropped_even_if_version_is_unknown() {
-        for bad in [json!(null), json!(7), json!(""), json!("a b"), json!("x".repeat(65)), json!("id/../x")] {
+        for bad in [
+            json!(null),
+            json!(7),
+            json!(""),
+            json!("a b"),
+            json!("x".repeat(65)),
+            json!("id/../x"),
+        ] {
             let mut c = example("request");
             c["body"]["message"]["messageId"] = bad;
             assert_eq!(parse(&c), Parsed::Drop(EnvelopeDrop::NoUsableRequestId));
@@ -174,17 +228,38 @@ mod tests {
 
     #[test]
     fn unsupported_version_or_missing_extension_with_usable_id() {
-        for version in [json!("0.2"), json!("1.0"), json!("0.1 "), json!(0.1), json!(null)] {
+        for version in [
+            json!("0.2"),
+            json!("1.0"),
+            json!("0.1 "),
+            json!(0.1),
+            json!(null),
+        ] {
             let mut c = example("request");
             c["aip"] = version;
-            assert_eq!(parse(&c), Parsed::Unsupported { request_id: "req-0001".into() });
+            assert_eq!(
+                parse(&c),
+                Parsed::Unsupported {
+                    request_id: "req-0001".into()
+                }
+            );
         }
         let mut c = example("request");
         c["body"]["message"]["extensions"] = json!([]);
-        assert_eq!(parse(&c), Parsed::Unsupported { request_id: "req-0001".into() });
+        assert_eq!(
+            parse(&c),
+            Parsed::Unsupported {
+                request_id: "req-0001".into()
+            }
+        );
         let mut c = example("request");
         c["body"]["message"]["metadata"] = json!({});
-        assert_eq!(parse(&c), Parsed::Unsupported { request_id: "req-0001".into() });
+        assert_eq!(
+            parse(&c),
+            Parsed::Unsupported {
+                request_id: "req-0001".into()
+            }
+        );
     }
 
     #[test]
@@ -195,6 +270,9 @@ mod tests {
         let mut c = example("reply");
         c["body"]["task"]["metadata"] = json!({});
         assert_eq!(parse(&c), Parsed::Drop(EnvelopeDrop::InvalidReply));
-        assert_eq!(parse(&json!({"aip": "0.1", "kind": "received", "body": {}})), Parsed::Drop(EnvelopeDrop::InvalidReply));
+        assert_eq!(
+            parse(&json!({"aip": "0.1", "kind": "received", "body": {}})),
+            Parsed::Drop(EnvelopeDrop::InvalidReply)
+        );
     }
 }

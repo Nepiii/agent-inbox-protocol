@@ -46,12 +46,21 @@ pub struct HttpTransport {
 impl HttpTransport {
     /// `base` is the homeserver URL without a trailing slash.
     pub fn new(base: impl Into<String>, access_token: impl Into<String>) -> Self {
-        Self { base: base.into(), access_token: access_token.into(), client: reqwest::Client::new() }
+        Self {
+            base: base.into(),
+            access_token: access_token.into(),
+            client: reqwest::Client::new(),
+        }
     }
 }
 
 impl Transport for HttpTransport {
-    async fn call(&self, method: Method, path: &str, body: Option<Value>) -> Result<Value, TransportError> {
+    async fn call(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<Value>,
+    ) -> Result<Value, TransportError> {
         let url = format!("{}{}", self.base, path);
         let mut req = match method {
             Method::Get => self.client.get(url),
@@ -64,7 +73,10 @@ impl Transport for HttpTransport {
         if let Some(body) = body {
             req = req.json(&body);
         }
-        let resp = req.send().await.map_err(|e| TransportError::Unreachable(e.without_url().to_string()))?;
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| TransportError::Unreachable(e.without_url().to_string()))?;
         let status = resp.status().as_u16();
         let body: Value = resp.json().await.map_err(|_| TransportError::NotJson)?;
         if (200..300).contains(&status) {
