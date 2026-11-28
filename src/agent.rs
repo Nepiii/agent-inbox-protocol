@@ -511,14 +511,23 @@ impl<T: Transport> Agent<T> {
         // because its keys were uploaded before this point). Anything else is unknown,
         // not absent, and stops here.
         key_answer_is_well_formed(&v, &[user.as_ref()])?;
-        let describes_this_device = v
-            .get("device_keys")
-            .and_then(|d| d.get(user.as_str()))
-            .and_then(|devices| devices.get(self.machine.device_id().as_str()))
-            .is_some_and(Value::is_object);
+        // The record for this device must be this agent's own signed device keys: the
+        // account and device it is filed under, the public keys this agent holds, and a
+        // valid self-signature (checked by the library). An empty or foreign object is
+        // not an answer about this device. A cross-signature is not required here: before
+        // an identity exists there cannot be one. This shows that the answer is a real
+        // one about this device; it does not show that the relay is not withholding an
+        // identity it holds.
+        let local_keys = self.machine.identity_keys();
+        let own_device = KeyAnswer::parse(&v, &user, self.machine.device_id().as_str()).device;
+        let describes_this_device = own_device.as_ref().is_some_and(|device| {
+            device.ed25519_key() == Some(local_keys.ed25519)
+                && device.curve25519_key() == Some(local_keys.curve25519)
+                && device.check_self_signature().is_ok()
+        });
         if !describes_this_device {
             return Err(AgentError::Protocol(
-                "the relay's answer about this agent's own account does not include this device",
+                "the relay's answer about this agent's own account does not contain this device's signed keys",
             ));
         }
         match self.own_identity_in(&v).await? {
