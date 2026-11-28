@@ -67,3 +67,13 @@ synthetic advisory database), missing, invalid and stale locks, unsupported
 manifests, unpinned Python input, unexpected sources, denied and unknown
 licences, and scanner or feed failures. It needs network access to crates.io,
 PyPI and the OSV database bucket.
+
+## Known limits
+
+- Python locks with environment markers are refused, so one lock covers one
+  Python version and platform family (Python 3.12, wheels selectable on Linux CI).
+- Licences of crates are read from `cargo metadata --locked --all-features`. A
+  lock entry Cargo does not resolve that way cannot be licence-checked and fails
+  the gate rather than passing unverified.
+- The tests print two expected `dependency audit FAILED` lines while checking the
+  command's exit codes.
