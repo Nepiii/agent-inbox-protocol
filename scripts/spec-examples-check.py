@@ -85,6 +85,13 @@ for v in versions:
     check(all(r["decision"] in ("auto", "needs-approval", "refuse") for r in ex["rules"]),
           "rules: unknown decision")
     check(all({"project", "provenance"} <= set(f) for f in [ex["fact"]]), "fact: no scope/provenance")
+    registered = {"fact.lookup", "billing.question", "activity.query"}
+    answers = ex["fact"].get("answers")
+    answers_ok = (isinstance(answers, list) and len(answers) > 0
+                  and all(isinstance(a, str) and a in registered for a in answers))
+    check(answers_ok, "fact: answers must be a non-empty list of registered request types")
+    check(answers_ok and ext["type"] in answers,
+          "fact: example fact does not answer the example request's type")
 
 for e in errors:
     print(f"spec examples: {e}", file=sys.stderr)

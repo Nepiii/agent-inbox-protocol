@@ -289,7 +289,8 @@ Request types in 0.1:
 | `activity.query` | A question about what the owner or their agent has been doing. |
 
 - R1. An unknown type is refused. New types need a new contract version.
-- R2. `contextId` is not used for scope. The only scope input is `project`.
+- R2. `contextId` is not used for scope. The scope inputs are `project` and `type`,
+  and they select facts only through what the owner recorded on each fact (F3).
 - R3. **Validity.** With the receiver's clock `now`, skew allowance `SKEW` = 5 minutes
   and `MAX_VALIDITY` = 7 days, a request is valid only if `createdAt` <= `now` + `SKEW`,
   `now` < `expiresAt`, and `expiresAt` - `createdAt` <= `MAX_VALIDITY`. `expiresAt` is the
@@ -337,6 +338,7 @@ This is the local contract for #5; only the parts marked "sent" leave the machin
 |---|---|---|---|
 | `id` | yes | no | Local identifier. |
 | `project` | yes | yes, in provenance | Exactly one project scope. |
+| `answers` | yes | no | The request types (section 6) this fact may be used to answer. A non-empty list of registered types. |
 | `statement` | yes | only as reply text | The fact. |
 | `provenance.source` | yes | yes | Owner-chosen reference to the record the fact came from. A reference, never content; choose labels that are safe to disclose. |
 | `provenance.recordedAt` | yes | yes | RFC 3339 UTC time the source recorded it. |
@@ -346,6 +348,26 @@ This is the local contract for #5; only the parts marked "sent" leave the machin
 - F1. A fact without a project or without provenance MUST NOT be used in a reply.
 - F2. `reviewed` and `synonyms` may change which decision applies or which in-scope fact
   matches. They never widen the scope.
+- F3. **The request type is a boundary the owner sets.** The requester chooses the
+  `type` of a request, so the type alone protects nothing. What protects a fact is its
+  `answers` list: a fact is in scope for a request only if its `project` equals the
+  request's `project` **and** its `answers` contains the request's `type`. A billing
+  fact that lists only `billing.question` cannot be obtained by asking a `fact.lookup`.
+  The fact source enforces this itself: it is asked for one project and one type and
+  reads only matching facts. Reading more and filtering afterwards does not satisfy F3.
+- F4. `answers` is validated when facts are loaded, not when a question arrives. A fact
+  whose `answers` is missing, empty, not a list, contains anything that is not a
+  registered type, or mixes registered and unregistered entries, is rejected as a whole
+  at load: it answers nothing, and no part of it is salvaged. The loader reports the
+  rejected fact to the owner; other, valid facts are unaffected.
+- F5. **Listing a fact under several types lets the peer choose.** A peer may send any
+  request type it has a rule for. A fact listed under several types can therefore be
+  reached through whichever of those types has the most permissive path for that peer,
+  subject to the effective decision (8.1) and the release gate (8.5). Example, with no
+  `requireReviewed` on either rule: a fact lists `fact.lookup` and `billing.question`,
+  and the owner's rules make the first `auto` and the second `needs-approval`; the peer
+  gets the fact automatically by asking a `fact.lookup`. List a fact under a type only
+  if that type's release rule is acceptable for that fact.
 
 ## 8. Decision, reply and release
 
@@ -366,7 +388,7 @@ The receiver MUST perform these steps in this order and stop at the first failur
 | 1 | Decrypt and apply the session binding (4.1). Failure: drop, no response. | no |
 | 2 | Validate, in this order: `kind`; a usable request ID (R5); `aip` version and extension; every required metadata field and its format; validity (R3, R8). Then claim the request in one transaction (R6): repeat, drop; limit reached (R7), refuse; otherwise record the marker. | no |
 | 3 | Look up the rule for (pairing, `type`, `project`) in the rule table. `refuse` or no rule: send the refusal. | no |
-| 4 | Retrieve, restricted to facts whose `project` equals the request's `project`. | yes, that project only |
+| 4 | Retrieve, restricted to facts whose `project` equals the request's `project` and whose `answers` contains the request's `type` (F3). No other fact is read. | yes, that project and type only |
 | 5 | Compose the reply. Every statement used carries provenance in the same project (F1). | no |
 | 6 | Release through the gate in 8.5: `auto` goes straight to the gate, `needs-approval` is held for the owner first (8.4). | no |
 
@@ -440,7 +462,11 @@ A reply is an A2A `Task` ([example](examples/reply.json),
 
 A composed reply (outcome `answer` or `no-facts`) is kept as a local **release item**:
 one immutable serialised copy of the reply `task` (the **snapshot**), plus the request,
-the `pairingId` and the IDs of the facts used. Only the snapshot is ever sent.
+the `pairingId` and the IDs of the facts used. The ID list is written with the snapshot,
+in the same step, and names every fact the snapshot uses; for an `answer` it is never
+empty. Only the snapshot is ever sent. The gate
+never retrieves fact content: it checks the recorded fact IDs against their current
+scope metadata, and a snapshot whose facts no longer qualify is refused, not recomposed.
 
 Every release item, automatic or approved, passes the gate. The gate evaluates current
 state, in this order, and yields exactly one result:
@@ -450,6 +476,7 @@ state, in this order, and yields exactly one result:
 | G1 | Pairing revoked, or the session binding (4.1) no longer holds | **Discard.** Item destroyed. Nothing is sent, not even a refusal. |
 | G2 | `now` >= the request's `expiresAt` (R3) | **Discard.** Nothing is sent. |
 | G3 | The snapshot's `inReplyTo` is not the request ID, or a provenance entry is outside the request's project (F1) | **Refuse.** Item destroyed, uniform refusal sent. |
+| G3a | **Fact list.** For an `answer`: the release item has no list of fact IDs, the list is empty, it cannot be read or trusted, it was not produced together with this exact snapshot, or it does not cover every fact used in it. For a `no-facts` snapshot the list is empty and that is correct. **Eligibility.** For any listed fact ID: the fact no longer exists or was replaced, its scope metadata cannot be read or trusted, its `project` is no longer the request's project, or its `answers` no longer contains the request's `type` (F3) | **Refuse.** A matching approval does not override this, and it is decided before G6 to G8: a missing or empty list never leads to hold or approval. |
 | G4 | The current effective decision (8.1) for (pairing, `type`, `project`) is `refuse`, or there is no rule | **Refuse.** |
 | G5 | The owner declined this item (A5) | **Refuse.** |
 | G6 | Effective decision is `needs-approval` and no approval record exists for this request ID | **Hold.** Item kept for the owner. Nothing is sent. |
@@ -459,14 +486,18 @@ state, in this order, and yields exactly one result:
 - G9. **Effective decision is recomputed at the gate** from the current rule and the
   current `reviewed` state of the facts listed in the release item. An item composed
   under `auto` is therefore held (G6) if the rule has since become `needs-approval`, or
-  if `requireReviewed` applies and a listed fact is no longer `reviewed`. If the fact
-  list is missing, or a listed fact no longer exists in the request's project, the gate
-  treats the facts as not reviewed. This reads only the `reviewed` flag of facts already
-  in scope for this request.
+  if `requireReviewed` applies and a listed fact is no longer `reviewed`. G9 is reached
+  only after G3a passed, so the fact list is complete and every listed fact still
+  exists and is in scope; a missing list or a vanished fact is a refusal under G3a, not
+  a reason to hold. This reads only the `reviewed` flag of facts already in scope for
+  this request.
 - G10. **Commit point.** The gate and the hand-over of the snapshot to the library for
   encryption form one critical section per pairing, mutually exclusive with revocation,
-  rule changes, approval and decline for that pairing. A revocation or rule change that
-  completed before the critical section began is seen by it. A reply is *released* when
+  rule changes, approval and decline for that pairing, and with every change to a fact
+  that G3a or G9 reads: edits to its scope metadata (`project`, `answers`, `reviewed`),
+  and its deletion or replacement. A revocation, rule change or fact change that
+  completed before the critical section began is seen by it; one that has not begun
+  waits until the snapshot is handed over or refused. A reply is *released* when
   the library has taken the snapshot inside that section. There is no queue of gated
   plaintext replies: anything waiting to be sent is either a release item that has not
   yet passed the gate, or ciphertext.

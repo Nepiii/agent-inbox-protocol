@@ -62,8 +62,8 @@ If the peers use different homeservers, each relay sees the above.
 
 | Can do | Limited by |
 |---|---|
-| Ask for any project or type | Default refuse; exact-match rules checked before retrieval (8.1, 8.2). |
-| Put instructions in the question text | Text does not affect the decision or scope (R4). Retrieval is limited to the project even if the agent's language model is misled. A misled model could still phrase in-scope facts badly, which is why sensitive types use `needs-approval`. |
+| Ask for any project or type, or label a question with a more permissive type | Default refuse; exact-match rules checked before retrieval (8.1, 8.2). The type is not trusted as a description of the question: only facts the owner listed for that type can be read (F3). An owner who lists a fact under two types accepts the more permissive rule (F5). |
+| Put instructions in the question text | Text does not affect the decision or scope (R4). Retrieval is limited to the facts the owner listed for that project and request type (F3), even if the agent's language model is misled. A misled model could still phrase in-scope facts badly, which is why sensitive types use `needs-approval`. |
 | Replay or flood requests | Durable replay markers, bounded validity and a per-pairing limit that refuses instead of evicting (R3, R6 to R8). |
 | Forward what it legitimately received | Not prevented. Release is the owner's decision. |
 | Send a crafted reply to the requester | Requester treats reply text as untrusted input and accepts one reply per request from the pinned peer (D4). |
@@ -125,7 +125,9 @@ is shown with a spy on the rule table; "no retrieval" with a spy on the fact sou
 | Relay boundary | The transport accepts only a loopback relay over plain HTTP for the pilot, follows no redirects, uses no proxy, and refuses paths outside the client API. Its debug output never contains a response body. A to-device message the library queues on its own is not sent. | #4 |
 | Library capability (T7) | The tests above run on the pinned library version with synthetic accounts against a local relay. | #4 |
 | Checks precede retrieval | Denied type, denied project and unknown project: the fact source and the project store record zero calls of any kind. | #5 |
-| Scope holds | Allowed request: the source is called with that project only; a fact from another project never appears. | #5 |
+| Scope holds | Allowed request: the source is asked for that project and that request type only. A fact from another project never appears, and a fact in the same project that does not list the request's type is never read (a billing fact for a `fact.lookup`). The spy that proves this is itself proven with a deliberate out-of-scope read. | #5 |
+| Facts fail closed at load (F4) | A fact with a missing, empty, non-list, unregistered or mixed `answers` list is rejected as a whole when facts are loaded and is never returned; valid facts in the same load still work and the rejection is reported. | #5 |
+| Type eligibility holds at release (G3a) | A reply is held or approved; the owner then removes the request's type from a used fact's `answers`, moves the fact to another project, or deletes it. At the gate the reply is refused with the uniform refusal, also with a matching approval record, and no fact content is read at the gate. An `answer` whose fact list is missing or empty is refused the same way and never held; a `no-facts` reply with an empty list passes this check. | #5, #6 |
 | Uniform refusal | Denied type, denied project, unknown project, invalid metadata, expired request, limit reached, owner decline and a refusal at the gate (G3, G4) produce identical replies apart from `id` and `inReplyTo`. | #5, #6 |
 | Invalid envelopes | No usable request ID, unknown `kind`, and an invalid `reply`: no response and no rule lookup. Unsupported version with a usable ID: one `unsupported`, no rule lookup. Missing required metadata: uniform refusal, no rule lookup. | #4, #5 |
 | No provenance, no release | A reply using a fact without provenance, or with provenance in another project, is blocked. | #5 |
