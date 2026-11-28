@@ -2095,3 +2095,193 @@ async fn an_existing_identity_is_never_replaced() {
         .unwrap();
     assert_eq!(master.values().next().unwrap(), &json!(pin.master_key));
 }
+
+/// Own-account answers that differ from the agent's identity in ways a comparison of the
+/// master and self-signing fingerprints would not notice, or that are malformed or
+/// partial. Each is refused before the encryption library sees it: nothing is uploaded
+/// and the recorded identity is untouched. With an honest relay the agent then starts
+/// with its original pin, and its private keys still work: it verifies a peer (which
+/// needs the user-signing key) and exchanges messages (which needs the others).
+#[tokio::test(flavor = "multi_thread")]
+async fn subtle_or_malformed_own_identity_answers_are_refused() {
+    let variants = [
+        "foreign-user-signing-key",
+        "second-key-in-master-map",
+        "second-key-in-user-signing-map",
+        "self-signing-key-missing",
+        "user-signing-key-missing",
+        "master-key-not-an-object",
+        "self-signing-signature-stripped",
+    ];
+    for variant in variants {
+        let test = format!("ownsubtle-{variant}");
+        let alice = party(&test, "alice").await;
+        let mallory = party(&test, "mallory").await;
+        let pin = alice.agent.pin().await.unwrap();
+        // Mallory's own answer includes her user-signing key, which only she is shown.
+        let published = mallory
+            .tap
+            .raw(
+                Method::Post,
+                "/_matrix/client/v3/keys/query",
+                Some(json!({ "device_keys": { &mallory.account.user_id: [] } })),
+            )
+            .await
+            .unwrap();
+        assert!(published["user_signing_keys"][&mallory.account.user_id].is_object());
+
+        let Party {
+            account,
+            tap,
+            agent,
+            dir,
+        } = alice;
+        drop(agent);
+        let state_before = std::fs::read(dir.join("state.json")).unwrap();
+        let (me, other) = (account.user_id.clone(), mallory.account.user_id.clone());
+        tap.rewrite(move |path, response| {
+            if !path.contains("/keys/query") || response["master_keys"].get(&me).is_none() {
+                return;
+            }
+            let foreign = |section: &str| {
+                let mut key = published[section][&other].clone();
+                key["user_id"] = json!(me);
+                key
+            };
+            match variant {
+                "foreign-user-signing-key" => {
+                    response["user_signing_keys"][&me] = foreign("user_signing_keys")
+                }
+                "second-key-in-master-map" => {
+                    response["master_keys"][&me]["keys"]["ed25519:extra"] =
+                        json!("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA");
+                }
+                "second-key-in-user-signing-map" => {
+                    let extra = foreign("user_signing_keys")["keys"]
+                        .as_object()
+                        .unwrap()
+                        .clone();
+                    for (id, key) in extra {
+                        response["user_signing_keys"][&me]["keys"][id] = key;
+                    }
+                }
+                "self-signing-key-missing" => {
+                    response["self_signing_keys"]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove(&me);
+                }
+                "user-signing-key-missing" => {
+                    response["user_signing_keys"]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove(&me);
+                }
+                "master-key-not-an-object" => response["master_keys"][&me] = json!("not a key"),
+                _ => {
+                    response["self_signing_keys"][&me]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("signatures");
+                }
+            }
+        });
+        let uploads = |tap: &Tap| {
+            tap.calls()
+                .iter()
+                .filter(|c| {
+                    c.path.contains("/keys/device_signing/upload")
+                        || c.path.contains("/keys/signatures/upload")
+                })
+                .count()
+        };
+        let uploads_before = uploads(&tap);
+        let reopened = Agent::open(
+            tap.clone(),
+            &account.user_id,
+            &account.device_id,
+            &dir,
+            &passphrase(),
+            Some(&account.password),
+        )
+        .await;
+        // Which guard refused matters: the first two kinds are decided before the answer
+        // reaches the encryption library; only the stripped signature, whose key material
+        // is the agent's own, is necessarily judged after the library processed it.
+        let error = match reopened {
+            Ok(_) => panic!("{variant}: the agent started"),
+            Err(e) => e,
+        };
+        let shown = error.to_string();
+        match variant {
+            "foreign-user-signing-key" => {
+                assert!(
+                    matches!(error, AgentError::State(_))
+                        && shown.contains("not the one in this agent's store"),
+                    "{variant}: {shown}"
+                )
+            }
+            "self-signing-signature-stripped" => {
+                assert!(
+                    shown.contains("do not carry the signatures"),
+                    "{variant}: {shown}"
+                )
+            }
+            _ => assert!(shown.contains("malformed or partial"), "{variant}: {shown}"),
+        }
+        assert_eq!(
+            uploads(&tap),
+            uploads_before,
+            "{variant}: something was uploaded"
+        );
+        assert_eq!(
+            std::fs::read(dir.join("state.json")).unwrap(),
+            state_before,
+            "{variant}: the record changed"
+        );
+
+        tap.clear_rewrite();
+        let agent = Agent::open(
+            tap.clone(),
+            &account.user_id,
+            &account.device_id,
+            &dir,
+            &passphrase(),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            agent.pin().await.unwrap(),
+            pin,
+            "{variant}: the pin changed"
+        );
+        assert_eq!(
+            uploads(&tap),
+            uploads_before,
+            "{variant}: the identity was published again"
+        );
+        let mut alice = Party {
+            account,
+            tap,
+            agent,
+            dir,
+        };
+        let mut bob = party(&test, "bob").await;
+        let (pa, pb) = pair(&mut alice, &mut bob).await;
+        assert_eq!(
+            deliver(&mut alice, &pa, &mut bob, &Envelope::request(request()))
+                .await
+                .len(),
+            1,
+            "{variant}"
+        );
+        assert_eq!(
+            deliver(&mut bob, &pb, &mut alice, &Envelope::reply(reply()))
+                .await
+                .len(),
+            1,
+            "{variant}"
+        );
+    }
+}

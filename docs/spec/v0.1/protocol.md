@@ -117,6 +117,11 @@ anything is uploaded. An identity is created only in a store that never had one,
 if the relay holds none for the account. If the relay shows a different identity for the
 agent's own account, that answer is not passed to the library (which would otherwise
 discard the private keys that no longer match), nothing is uploaded, and the agent stops.
+"Different" is judged on all three keys of the identity (master, self-signing and
+user-signing): account, usage and a key map with exactly one key, compared with the
+library's own equality against the identity the library holds locally. An answer in
+which some of the three are missing, or that does not parse, is an error and never
+counts as "no identity published".
 If a store that had an identity has lost its keys, the agent stops and does not create
 another. The same boundary applies to key queries the library starts on its own, and an
 answer containing accounts that were not asked about is refused.
