@@ -1,14 +1,17 @@
 #!/usr/bin/env bash
 # Secret scan with redaction. Fails on any finding or scanner error.
 #
-#   scripts/secret-scan.sh                   what can be pushed: every tracked file as it
+#   scripts/secret-scan.sh                   what can be pushed: the staged content of
+#                                            every tracked file, every tracked file as it
 #                                            is in the working tree, every untracked file
 #                                            that git does not ignore, and the full history
 #   scripts/secret-scan.sh --full-directory  the above, plus every file in the working
 #                                            directory including git-ignored ones (CI)
 #
-# It first proves the scanner detects a synthetic secret generated at run time
-# (never committed, never a real credential).
+# The scanner is always a private, checksum-verified install made by this run; a
+# scanner supplied by the caller's environment is never used. Before scanning, the
+# run proves the scanner detects a synthetic secret generated at run time (never
+# committed, never a real credential).
 set -euo pipefail
 full=0
 case "${1:-}" in
@@ -18,21 +21,20 @@ case "${1:-}" in
 esac
 [ "$#" -le 1 ] || { echo "usage: secret-scan.sh [--full-directory]" >&2; exit 2; }
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-cd "$(git rev-parse --show-toplevel)"
+root="$(git rev-parse --show-toplevel)"
+root="$(cd "$root" && pwd -P)"
+cd "$root"
 
-owned_tools=0
-[ -n "${TOOLS_DIR:-}" ] || owned_tools=1
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+TOOLS_DIR="$work/tools"
+mkdir "$TOOLS_DIR"
 # shellcheck source=scripts/tools.sh
 source "$here/tools.sh"
-work="$(mktemp -d)"
-cleanup() {
-  rm -rf "$work"
-  if [ "$owned_tools" -eq 1 ]; then rm -rf "$TOOLS_DIR"; fi
-}
-trap cleanup EXIT
-[ -x "$TOOLS_DIR/gitleaks" ] || install_gitleaks
+install_gitleaks
+gitleaks="$TOOLS_DIR/gitleaks"
 
-scan_dir() { gitleaks dir --redact --no-banner --exit-code 1 "$1"; }
+scan_dir() { "$gitleaks" dir --redact --no-banner --exit-code 1 "$1"; }
 
 # Detection self-test: synthetic AWS-shaped token assembled from fragments.
 mkdir "$work/fixture"
@@ -45,23 +47,48 @@ if [ "$rc" -ne 1 ]; then
 fi
 echo "secret scan self-test: synthetic fixture detected"
 
-# Pushable files: tracked (with local modifications) and untracked-but-not-ignored.
-# They are copied out so that git-ignored directories are never walked.
+# 1. Staged content, exactly as it would be committed, independent of the working tree.
+mkdir "$work/index"
+git checkout-index --all --prefix="$work/index/"
+scan_dir "$work/index"
+
+# 2. Working-tree content of pushable files: tracked (with local modifications) and
+#    untracked-but-not-ignored. Files are copied out so that git-ignored directories
+#    are never walked, and a path is skipped if any parent directory is a symlink.
+git ls-files -z --cached --others --exclude-standard > "$work/list"
 mkdir "$work/tree"
+declare -A parent_ok
 count=0
+skipped=0
 while IFS= read -r -d '' path; do
+  dir="$(dirname "$path")"
+  if [ -z "${parent_ok[$dir]:-}" ]; then
+    if [ "$dir" = "." ] || [ "$(cd "$dir" 2>/dev/null && pwd -P)" = "$root/$dir" ]; then
+      parent_ok[$dir]=yes
+    else
+      parent_ok[$dir]=no
+    fi
+  fi
+  if [ "${parent_ok[$dir]}" = no ]; then
+    skipped=$((skipped + 1))
+    continue
+  fi
   if [ -L "$path" ] || [ -f "$path" ]; then
-    mkdir -p "$work/tree/$(dirname "$path")"
+    mkdir -p "$work/tree/$dir"
     cp -P -- "$path" "$work/tree/$path"
     count=$((count + 1))
   fi
-done < <(git ls-files -z --cached --others --exclude-standard)
+done < "$work/list"
 [ "$count" -gt 0 ] || { echo "secret scan FAILED: no files to scan" >&2; exit 1; }
+[ "$skipped" -eq 0 ] || echo "secret scan: $skipped path(s) under a symlinked or missing directory were not read from the working tree"
 scan_dir "$work/tree"
-gitleaks git --redact --no-banner --exit-code 1 .
+
+# 3. Full history.
+"$gitleaks" git --redact --no-banner --exit-code 1 .
+
 if [ "$full" -eq 1 ]; then
   scan_dir .
-  echo "secret scan: $count pushable file(s), full history and the whole working directory clean"
+  echo "secret scan: staged content, $count pushable file(s), full history and the whole working directory clean"
 else
-  echo "secret scan: $count pushable file(s) and full history clean (git-ignored paths not scanned)"
+  echo "secret scan: staged content, $count pushable file(s) and full history clean (git-ignored paths not scanned)"
 fi

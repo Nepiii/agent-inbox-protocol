@@ -4,29 +4,34 @@
 # repository and is not a real credential.
 set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-# shellcheck source=scripts/tools.sh
-source "$here/tools.sh"
 base="$(mktemp -d)"
-trap 'rm -rf "$base" "$TOOLS_DIR"' EXIT
-install_gitleaks
-export TOOLS_DIR
+trap 'rm -rf "$base"' EXIT
+# Every scan below makes its own verified scanner install; the archive is fetched
+# once into a cache that is checksum-verified again on each use.
+export TOOL_CACHE_DIR="$base/cache"
+mkdir "$TOOL_CACHE_DIR"
+unset TOOLS_DIR
 token="AKIA""QYLPMN5HHHFPZAM2"
 fail=0
+cases=0
+commit() { git -C "$repo" -c user.name=test -c user.email=test@example.invalid commit -q -m "$1"; }
 
 new_repo() {
   repo="$(mktemp -d -p "$base")"
   git init -q "$repo"
-  mkdir "$repo/scripts"
+  mkdir "$repo/scripts" "$repo/docs"
   cp "$here/secret-scan.sh" "$here/tools.sh" "$repo/scripts/"
   printf 'ignored/\n' > "$repo/.gitignore"
   printf 'clean\n' > "$repo/readme.txt"
+  printf 'clean\n' > "$repo/docs/page.txt"
   git -C "$repo" add -A
-  git -C "$repo" -c user.name=test -c user.email=test@example.invalid commit -q -m init
+  commit init
 }
 # expect NAME WANT_RC [ARGS...]: run the scan in $repo and compare its exit status.
 expect() {
   local name="$1" want="$2" rc=0
   shift 2
+  cases=$((cases + 1))
   (cd "$repo" && scripts/secret-scan.sh "$@") >"$base/out" 2>&1 || rc=$?
   if [ "$rc" -ne "$want" ]; then
     echo "secret-scan test FAILED: $name: exit $rc, expected $want" >&2
@@ -37,22 +42,55 @@ expect() {
     fail=1
   fi
 }
-plant() { mkdir -p "$(dirname "$repo/$1")"; printf 'aws_access_key_id = %s\n' "$token" > "$repo/$1"; }
+plant() { mkdir -p "$(dirname "$1")"; printf 'aws_access_key_id = %s\n' "$token" > "$1"; }
 
 new_repo; expect "clean tree" 0
 new_repo; expect "clean tree, full directory" 0 --full-directory
-new_repo; plant readme.txt; expect "modified tracked file" 1
-new_repo; plant staged.txt; git -C "$repo" add staged.txt; expect "staged new file" 1
-new_repo; plant notes/untracked.txt; expect "untracked file that git does not ignore" 1
-new_repo; plant ignored/local.txt; expect "git-ignored file is not swept locally" 0
-new_repo; plant ignored/local.txt; expect "git-ignored file is found with --full-directory" 1 --full-directory
-new_repo; plant readme.txt; expect "pushable file is found with --full-directory" 1 --full-directory
-new_repo; plant old.txt; git -C "$repo" add old.txt
-git -C "$repo" -c user.name=test -c user.email=test@example.invalid commit -q -m add
-git -C "$repo" rm -q old.txt
-git -C "$repo" -c user.name=test -c user.email=test@example.invalid commit -q -m remove
+new_repo; plant "$repo/readme.txt"; expect "modified tracked file" 1
+new_repo; plant "$repo/staged.txt"; git -C "$repo" add staged.txt; expect "staged new file" 1
+new_repo; plant "$repo/notes/untracked.txt"; expect "untracked file that git does not ignore" 1
+new_repo; plant "$repo/ignored/local.txt"; expect "git-ignored file is not swept locally" 0
+new_repo; plant "$repo/ignored/local.txt"; expect "git-ignored file is found with --full-directory" 1 --full-directory
+new_repo; plant "$repo/readme.txt"; expect "pushable file is found with --full-directory" 1 --full-directory
+
+# Staged content that differs from the working tree: the index holds the secret,
+# the working copy has been restored to clean text.
+for mode in "" --full-directory; do
+  new_repo; plant "$repo/readme.txt"; git -C "$repo" add readme.txt; printf 'clean\n' > "$repo/readme.txt"
+  expect "staged blob differs from clean working copy ${mode}" 1 ${mode:+"$mode"}
+  new_repo; plant "$repo/new.txt"; git -C "$repo" add new.txt; rm "$repo/new.txt"
+  expect "staged new file deleted from working tree ${mode}" 1 ${mode:+"$mode"}
+done
+
+new_repo; plant "$repo/old.txt"; git -C "$repo" add old.txt; commit add
+git -C "$repo" rm -q old.txt; commit remove
 expect "secret only in history" 1
+
+# A tracked directory replaced by a symlink to a directory outside the checkout:
+# the scoped copy must not read through it (the staged content is still scanned).
+new_repo; outside="$(mktemp -d -p "$base")"; plant "$outside/page.txt"
+rm -r "$repo/docs"; ln -s "$outside" "$repo/docs"
+expect "symlinked parent directory is not followed" 0
+grep -q "were not read from the working tree" "$base/out" || { echo "secret-scan test FAILED: symlink skip not reported" >&2; fail=1; }
+
+# A scanner supplied through the caller's environment is never used.
+new_repo; plant "$repo/readme.txt"; fake="$(mktemp -d -p "$base")"
+printf '#!/bin/sh\nexit 0\n' > "$fake/gitleaks"; chmod +x "$fake/gitleaks"
+cases=$((cases + 1)); rc=0
+(cd "$repo" && TOOLS_DIR="$fake" PATH="$fake:$PATH" scripts/secret-scan.sh) >"$base/out" 2>&1 || rc=$?
+[ "$rc" -eq 1 ] || { echo "secret-scan test FAILED: caller-supplied scanner was trusted (exit $rc)" >&2; fail=1; }
+[ -x "$fake/gitleaks" ] || { echo "secret-scan test FAILED: caller-owned tool directory was modified" >&2; fail=1; }
+
 new_repo; expect "unknown option" 2 --no-such-option
 
-[ "$fail" -eq 0 ] && echo "secret-scan tests: 10 cases passed"
+# A tampered cached archive must fail the checksum, not be used. Keep this last.
+new_repo
+for archive in "$TOOL_CACHE_DIR"/gitleaks_*; do printf 'tampered' > "$archive"; done
+cases=$((cases + 1)); rc=0
+(cd "$repo" && scripts/secret-scan.sh) >"$base/out" 2>&1 || rc=$?
+if [ "$rc" -eq 0 ] || ! grep -q "checksum mismatch" "$base/out"; then
+  echo "secret-scan test FAILED: tampered scanner archive was accepted (exit $rc)" >&2; fail=1
+fi
+
+[ "$fail" -eq 0 ] && echo "secret-scan tests: $cases cases passed"
 exit "$fail"
