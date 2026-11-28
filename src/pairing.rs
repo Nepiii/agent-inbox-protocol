@@ -1,5 +1,7 @@
 //! Pairing data (spec section 4). These values are public; none is a credential.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
@@ -68,6 +70,12 @@ pub struct Pairing {
     pub room_id: Option<String>,
     #[serde(flatten)]
     pub state: PairingState,
+    /// T4: for each Megolm session admitted for this pairing, the highest message index
+    /// admitted so far. Required: a stored pairing without it does not load.
+    pub replay_marks: BTreeMap<String, u32>,
+    /// B7: the outbound Megolm session whose key this agent itself sent to the pinned
+    /// device, if any.
+    pub shared_session: Option<String>,
 }
 
 /// An invite this agent issued and has not yet consumed (P1: single use, expires).

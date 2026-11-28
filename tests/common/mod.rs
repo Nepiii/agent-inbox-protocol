@@ -46,7 +46,11 @@ pub fn relay() -> &'static Relay {
 /// selects a locally installed Synapse instead, for cross-checking on a developer machine.
 pub fn start_relay(name: &str) -> Relay {
     let dir = scratch(name);
-    let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let port = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
     let command = match std::env::var("AGENT_INBOX_TEST_RELAY").as_deref() {
         Ok("synapse") => synapse_command(&dir, port),
         Ok("tuwunel") | Err(_) => tuwunel_command(&dir, port),
@@ -60,25 +64,45 @@ pub fn start_relay(name: &str) -> Relay {
     // Not waited on by design: the relay must outlive this function, and the wrapper
     // ends it once the test process is gone.
     #[allow(clippy::zombie_processes)]
-    Command::new("sh").arg("-c").arg(wrapped).current_dir(&dir).stdin(Stdio::null()).spawn().unwrap();
+    Command::new("sh")
+        .arg("-c")
+        .arg(wrapped)
+        .current_dir(&dir)
+        .stdin(Stdio::null())
+        .spawn()
+        .unwrap();
     let base = format!("http://127.0.0.1:{port}");
     let ready = (0..120).any(|_| {
         std::thread::sleep(Duration::from_millis(250));
         Command::new("curl")
-            .args(["-fsS", "-o", "/dev/null", &format!("{base}/_matrix/client/versions")])
+            .args([
+                "-fsS",
+                "-o",
+                "/dev/null",
+                &format!("{base}/_matrix/client/versions"),
+            ])
             .stderr(Stdio::null())
             .status()
             .is_ok_and(|s| s.success())
     });
-    assert!(ready, "relay did not start; see {}/homeserver.log", dir.display());
+    assert!(
+        ready,
+        "relay did not start; see {}/homeserver.log",
+        dir.display()
+    );
     Relay { base, dir }
 }
 
-/// Tuwunel (Apache-2.0), installed by scripts/test-relay.sh. Debug logging, so that the
-/// "relay never sees plaintext" test also covers verbose logs.
+/// Tuwunel (Apache-2.0), installed by scripts/test-relay.sh. Database compression is
+/// switched off so that the "relay never sees plaintext" test can search what is stored;
+/// that test proves the search works with a deliberately unencrypted message. The
+/// release binary logs at info level at most (debug is compiled out).
 fn tuwunel_command(dir: &Path, port: u16) -> String {
     let binary = repo().join(".relay/tuwunel/tuwunel");
-    assert!(binary.exists(), "test relay missing: run scripts/test-relay.sh first");
+    assert!(
+        binary.exists(),
+        "test relay missing: run scripts/test-relay.sh first"
+    );
     let d = dir.display();
     std::fs::write(
         dir.join("tuwunel.toml"),
@@ -96,8 +120,10 @@ grant_admin_to_first_user = false
 create_admin_room = false
 new_user_displayname_suffix = ""
 startup_netburst = false
-log = "debug"
+log = "info"
 log_colors = false
+rocksdb_compression_algo = "none"
+rocksdb_bottommost_compression = false
 "#
         ),
     )
@@ -109,7 +135,10 @@ log_colors = false
 /// repository; its licence is not on the project's allow-list.
 fn synapse_command(dir: &Path, port: u16) -> String {
     let python = repo().join(".relay/venv/bin/python");
-    assert!(python.exists(), "no local Synapse environment at .relay/venv");
+    assert!(
+        python.exists(),
+        "no local Synapse environment at .relay/venv"
+    );
     let d = dir.display();
     std::fs::write(
         dir.join("homeserver.yaml"),
@@ -167,7 +196,10 @@ rc_login:
         .status()
         .unwrap();
     assert!(generated.success(), "synapse --generate-keys failed");
-    format!("'{}' -m synapse.app.homeserver -c '{d}/homeserver.yaml'", python.display())
+    format!(
+        "'{}' -m synapse.app.homeserver -c '{d}/homeserver.yaml'",
+        python.display()
+    )
 }
 
 /// A synthetic account on the relay.
@@ -195,9 +227,15 @@ pub async fn register(relay: &Relay, name: &str, device_id: &str) -> Account {
     let v = match anonymous.call(Method::Post, path, Some(body.clone())).await {
         Ok(v) => v,
         // Some servers want the dummy stage tied to the session they hand out first.
-        Err(TransportError::Status { status: 401, body: challenge }) => {
+        Err(TransportError::Status {
+            status: 401,
+            body: challenge,
+        }) => {
             body["auth"]["session"] = challenge["session"].clone();
-            anonymous.call(Method::Post, path, Some(body)).await.unwrap()
+            anonymous
+                .call(Method::Post, path, Some(body))
+                .await
+                .unwrap()
         }
         Err(e) => panic!("registration failed: {e:?}"),
     };
@@ -627,4 +665,27 @@ pub fn inject(sync: &mut Value, room_id: &str, event: Value) {
         *events = json!([]);
     }
     events.as_array_mut().unwrap().push(event);
+}
+
+/// All regular files under `dir`, recursively.
+pub fn files_under(dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut stack = vec![dir.to_owned()];
+    while let Some(d) = stack.pop() {
+        for entry in std::fs::read_dir(&d).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.is_file() {
+                out.push(path);
+            }
+        }
+    }
+    out
+}
+
+pub fn contains(haystack: &[u8], needle: &str) -> bool {
+    haystack
+        .windows(needle.len())
+        .any(|w| w == needle.as_bytes())
 }

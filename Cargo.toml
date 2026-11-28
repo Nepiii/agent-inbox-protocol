@@ -9,7 +9,8 @@ repository = "https://github.com/Nepiii/agent-inbox-protocol"
 publish = false
 
 [dependencies]
-# Encryption is done only by these two crates (spec T6). Exact pins; see docs/dependencies.md.
+# Encryption is done only by the matrix-sdk crates (spec T6). Exact pins; evidence and
+# limits are in docs/decisions/001-transport.md.
 matrix-sdk-crypto = { version = "=0.19.1", default-features = false }
 matrix-sdk-common = { version = "=0.19.1", default-features = false }
 matrix-sdk-sqlite = { version = "=0.19.1", default-features = false, features = ["crypto-store", "bundled"] }

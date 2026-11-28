@@ -104,7 +104,7 @@ pub enum BindFailure {
     DeviceNotSigned,
     #[error("the pin names this agent itself")]
     OwnIdentity,
-    #[error("the encryption library chose a key recipient other than the pinned device")]
+    #[error("the room key would not go to exactly the pinned device")]
     RecipientMismatch,
 }
 
@@ -115,6 +115,7 @@ pub enum DropReason {
     NotEncrypted,
     Undecryptable,
     UnverifiedSender,
+    /// T4: message index not strictly higher than the pairing's mark for that session.
     Replayed,
     RoomMismatch,
     WrongEventType,
@@ -136,9 +137,6 @@ struct State {
     counter: u64,
     pairings: BTreeMap<String, Pairing>,
     invites: BTreeMap<String, IssuedInvite>,
-    /// T4: per pairing and Megolm session, the highest message index accepted so far.
-    #[serde(default)]
-    megolm_index: BTreeMap<String, BTreeMap<String, u32>>,
 }
 
 pub struct Agent<T: Transport> {
@@ -438,6 +436,8 @@ impl<T: Transport> Agent<T> {
                 pin,
                 room_id,
                 state,
+                replay_marks: BTreeMap::new(),
+                shared_session: None,
             },
         );
         self.save()?;
@@ -600,13 +600,14 @@ impl<T: Transport> Agent<T> {
             .share_room_key(&room, [user.as_ref()].into_iter(), settings)
             .await
             .map_err(crypto_err)?;
-        // The strategy is not trusted to be the last word: every recipient the library
-        // actually chose must be the pinned device, or nothing is sent at all.
-        if !only_pinned_recipients(
+        // The strategy is not the last word. What the library actually prepared must be
+        // a key for exactly the pinned device, or nothing at all (judged below).
+        let batch = key_batch(
             key_requests.iter().map(|r| r.as_ref()),
             &user,
             &pin.device_id,
-        ) {
+        );
+        if batch == KeyBatch::Other {
             self.machine
                 .discard_room_key(&room)
                 .await
@@ -632,6 +633,36 @@ impl<T: Transport> Agent<T> {
             .content
             .deserialize_as_unchecked()
             .map_err(crypto_err)?;
+        let session_id = body
+            .get("session_id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+
+        // B7: an empty batch proves nothing. It is acceptable only for the session whose
+        // key this agent already sent to the bound device; before any key was shared,
+        // "no recipient" is a failure and the message is not sent.
+        let previously_shared = self
+            .state
+            .pairings
+            .get(pairing_id)
+            .and_then(|p| p.shared_session.clone());
+        if !sharing_allowed(batch, previously_shared.as_deref(), &session_id) {
+            self.machine
+                .discard_room_key(&room)
+                .await
+                .map_err(crypto_err)?;
+            return self.halt(
+                pairing_id,
+                AgentError::BindingFailed(BindFailure::RecipientMismatch),
+            );
+        }
+        if batch == KeyBatch::ExactlyPinned {
+            if let Some(p) = self.state.pairings.get_mut(pairing_id) {
+                p.shared_session = Some(session_id);
+            }
+            self.save()?;
+        }
         let path = format!(
             "{CS}/rooms/{}/send/m.room.encrypted/{}",
             enc(room.as_str()),
@@ -1016,35 +1047,7 @@ impl<T: Transport> Agent<T> {
             return self.drop_event(DropReason::UnverifiedSender);
         }
 
-        // T4. The Megolm ratchet lets a holder of the session decrypt the same message
-        // again, and matrix-sdk-crypto 0.19.1 does not track indices for room events, so
-        // the Matrix spec's replay rule is applied here: within a session, an accepted
-        // message must have a higher index than every message accepted before. The index
-        // is read by the library from the ciphertext that just authenticated. The relay
-        // delivers a room's events in order, so a lower or equal index is a replay.
-        let index = match raw.deserialize().map(|e| e.content.scheme) {
-            Ok(RoomEventEncryptionScheme::MegolmV1AesSha2(c)) if matches!(&info.algorithm_info, AlgorithmInfo::MegolmV1AesSha2 { session_id: Some(id), .. } if *id == c.session_id) => {
-                Some((c.session_id, c.ciphertext.message_index()))
-            }
-            _ => None,
-        };
-        let Some((session_id, index)) = index else {
-            return self.drop_event(DropReason::Undecryptable);
-        };
-        let seen = self
-            .state
-            .megolm_index
-            .entry(pairing_id.to_owned())
-            .or_default();
-        if seen
-            .get(&session_id)
-            .is_some_and(|highest| index <= *highest)
-        {
-            return self.drop_event(DropReason::Replayed);
-        }
-        seen.insert(session_id, index);
-        self.save()?;
-
+        // The payload must be this protocol's event for this pairing's room.
         let plain: Value = decrypted
             .event
             .deserialize_as_unchecked()
@@ -1055,6 +1058,37 @@ impl<T: Transport> Agent<T> {
         if plain["type"] != EVENT_TYPE {
             return self.drop_event(DropReason::WrongEventType);
         }
+
+        // T4. A holder of a Megolm session can decrypt the same message again, and
+        // matrix-sdk-crypto 0.19.1 does not track indices for room events. So the agent
+        // keeps a high-water mark per pairing and authenticated session and admits only a
+        // strictly higher index. The relay's ordering is not trusted: a lower index is
+        // dropped whether or not it was seen before. The index is read by the library
+        // from the ciphertext that just authenticated.
+        let index = match raw.deserialize().map(|e| e.content.scheme) {
+            Ok(RoomEventEncryptionScheme::MegolmV1AesSha2(c)) if matches!(&info.algorithm_info, AlgorithmInfo::MegolmV1AesSha2 { session_id: Some(id), .. } if *id == c.session_id) => {
+                Some((c.session_id, c.ciphertext.message_index()))
+            }
+            _ => None,
+        };
+        let Some((session_id, index)) = index else {
+            return self.drop_event(DropReason::Undecryptable);
+        };
+        let Some(pairing) = self.state.pairings.get_mut(pairing_id) else {
+            return Ok(None);
+        };
+        if pairing
+            .replay_marks
+            .get(&session_id)
+            .is_some_and(|mark| index <= *mark)
+        {
+            return self.drop_event(DropReason::Replayed);
+        }
+        // Advance durably first, hand the envelope on second (at most once). If the mark
+        // cannot be written, the error stops this sync and nothing is handed on.
+        pairing.replay_marks.insert(session_id, index);
+        self.save()?;
+
         Ok(Some(envelope::parse(&plain["content"])))
     }
 
@@ -1063,32 +1097,66 @@ impl<T: Transport> Agent<T> {
         Ok(None)
     }
 
+    /// Writes the state so that it is on stable storage when this returns: new file,
+    /// sync, atomic rename over the old one, sync of the directory.
     fn save(&self) -> Result<(), AgentError> {
+        use std::io::Write;
         let tmp = self.dir.join("state.json.tmp");
-        std::fs::write(
-            &tmp,
-            serde_json::to_vec_pretty(&self.state).map_err(state_err)?,
-        )
-        .map_err(state_err)?;
-        std::fs::rename(tmp, self.dir.join("state.json")).map_err(state_err)
+        let mut file = std::fs::File::create(&tmp).map_err(state_err)?;
+        file.write_all(&serde_json::to_vec_pretty(&self.state).map_err(state_err)?)
+            .map_err(state_err)?;
+        file.sync_all().map_err(state_err)?;
+        std::fs::rename(&tmp, self.dir.join("state.json")).map_err(state_err)?;
+        std::fs::File::open(&self.dir)
+            .and_then(|d| d.sync_all())
+            .map_err(state_err)
     }
 }
 
-/// True if every to-device message in `requests` is addressed to exactly `device_id` of
-/// `user`: no other account, no other device, no wildcard.
-fn only_pinned_recipients<'a>(
+/// What the library prepared when asked to share a room key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KeyBatch {
+    /// No key message at all.
+    Empty,
+    /// Key messages for exactly the pinned device of the pinned account.
+    ExactlyPinned,
+    /// Anything else: another account, another device, a wildcard.
+    Other,
+}
+
+fn key_batch<'a>(
     requests: impl IntoIterator<Item = &'a ToDeviceRequest>,
     user: &UserId,
     device_id: &str,
-) -> bool {
-    requests.into_iter().all(|request| {
-        request.messages.iter().all(|(to_user, devices)| {
-            to_user == user
-                && devices.keys().all(
-                    |d| matches!(d, DeviceIdOrAllDevices::DeviceId(id) if id.as_str() == device_id),
-                )
-        })
-    })
+) -> KeyBatch {
+    let mut any = false;
+    for request in requests {
+        for (to_user, devices) in &request.messages {
+            for device in devices.keys() {
+                let pinned = to_user == user
+                    && matches!(device, DeviceIdOrAllDevices::DeviceId(id) if id.as_str() == device_id);
+                if !pinned {
+                    return KeyBatch::Other;
+                }
+                any = true;
+            }
+        }
+    }
+    if any {
+        KeyBatch::ExactlyPinned
+    } else {
+        KeyBatch::Empty
+    }
+}
+
+/// B7. `session_id` is the session the message was just encrypted under;
+/// `previously_shared` is the session whose key this agent sent to the bound device.
+fn sharing_allowed(batch: KeyBatch, previously_shared: Option<&str>, session_id: &str) -> bool {
+    match batch {
+        KeyBatch::ExactlyPinned => !session_id.is_empty(),
+        KeyBatch::Empty => !session_id.is_empty() && previously_shared == Some(session_id),
+        KeyBatch::Other => false,
+    }
 }
 
 fn typed<R: IncomingResponse>(body: &Value) -> Result<R, AgentError> {
@@ -1164,11 +1232,22 @@ mod tests {
     }
 
     #[test]
-    fn room_keys_may_only_go_to_the_pinned_device() {
+    fn room_keys_go_to_exactly_the_pinned_device_or_nowhere() {
         let bob = user_id!("@bob-agent:relay.example");
         let ok = request(&[("@bob-agent:relay.example", device("BOBDEVICE"))]);
-        assert!(only_pinned_recipients([&ok], bob, "BOBDEVICE"));
-        assert!(only_pinned_recipients(std::iter::empty(), bob, "BOBDEVICE"));
+        assert_eq!(key_batch([&ok], bob, "BOBDEVICE"), KeyBatch::ExactlyPinned);
+        assert_eq!(
+            key_batch([&ok, &ok], bob, "BOBDEVICE"),
+            KeyBatch::ExactlyPinned
+        );
+        assert_eq!(
+            key_batch(std::iter::empty(), bob, "BOBDEVICE"),
+            KeyBatch::Empty
+        );
+        assert_eq!(
+            key_batch([&request(&[])], bob, "BOBDEVICE"),
+            KeyBatch::Empty
+        );
 
         let second_device = request(&[
             ("@bob-agent:relay.example", device("BOBDEVICE")),
@@ -1177,8 +1256,37 @@ mod tests {
         let wildcard = request(&[("@bob-agent:relay.example", DeviceIdOrAllDevices::AllDevices)]);
         let other_account = request(&[("@carol-agent:relay.example", device("BOBDEVICE"))]);
         for bad in [&second_device, &wildcard, &other_account] {
-            assert!(!only_pinned_recipients([bad], bob, "BOBDEVICE"));
-            assert!(!only_pinned_recipients([&ok, bad], bob, "BOBDEVICE"));
+            assert_eq!(key_batch([bad], bob, "BOBDEVICE"), KeyBatch::Other);
+            assert_eq!(key_batch([&ok, bad], bob, "BOBDEVICE"), KeyBatch::Other);
         }
+    }
+
+    #[test]
+    fn an_empty_key_batch_is_not_evidence() {
+        // A key was just sent to exactly the pinned device.
+        assert!(sharing_allowed(KeyBatch::ExactlyPinned, None, "session-1"));
+        // Nothing was sent now, but this very session's key was sent before.
+        assert!(sharing_allowed(
+            KeyBatch::Empty,
+            Some("session-1"),
+            "session-1"
+        ));
+        // No eligible recipient before any key was shared: refuse.
+        assert!(!sharing_allowed(KeyBatch::Empty, None, "session-1"));
+        // Nothing sent now, and the earlier key was for another session: refuse.
+        assert!(!sharing_allowed(
+            KeyBatch::Empty,
+            Some("session-0"),
+            "session-1"
+        ));
+        // Any other recipient: refuse, whatever was shared before.
+        assert!(!sharing_allowed(
+            KeyBatch::Other,
+            Some("session-1"),
+            "session-1"
+        ));
+        // A message with no session cannot be accounted for.
+        assert!(!sharing_allowed(KeyBatch::ExactlyPinned, None, ""));
+        assert!(!sharing_allowed(KeyBatch::Empty, Some(""), ""));
     }
 }

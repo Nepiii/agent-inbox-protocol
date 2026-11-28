@@ -37,6 +37,9 @@ jobs:
       - name: Dependency audit (Rust and Python locks, advisories, sources, licences; fails closed)
         run: scripts/dependency-audit.sh
 
+      - name: Agent build and tests (pinned toolchain, local test relay on 127.0.0.1)
+        run: scripts/rust-check.sh
+
       - name: Dependency review (new or changed dependencies)
         if: github.event_name == 'pull_request'
         uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec # v5.0.1

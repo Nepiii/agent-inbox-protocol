@@ -819,8 +819,12 @@ async fn unknown_version_gets_unsupported_and_unknown_kind_gets_nothing() {
 
 // ---- what the relay sees (section 9, issue #4) --------------------------------------
 
-/// The relay stores and logs only ciphertext and the metadata of spec section 9. Run on
-/// a relay of its own, with debug logging, so that every file it wrote can be searched.
+/// The relay stores and logs only ciphertext and the metadata of spec section 9.
+///
+/// Runs on a relay of its own so that every file it wrote can be searched. The search is
+/// proven first: a deliberately unencrypted synthetic message (the canary) is sent
+/// through the same relay and must be found in its storage. Only then does "not found"
+/// mean anything for the protocol's own content.
 #[tokio::test(flavor = "multi_thread")]
 async fn relay_sees_only_ciphertext_and_listed_metadata() {
     let private_relay = start_relay("relay-capture");
@@ -841,6 +845,20 @@ async fn relay_sees_only_ciphertext_and_listed_metadata() {
     );
     let room = bob.agent.pairing_room(&pb).unwrap().to_owned();
 
+    // Positive control: an unencrypted message in the same room, outside the protocol.
+    let canary = format!("CANARY-unencrypted-synthetic-{}", std::process::id());
+    alice
+        .tap
+        .raw(
+            Method::Put,
+            &format!("/_matrix/client/v3/rooms/{room}/send/m.room.message/canary-txn"),
+            Some(json!({ "msgtype": "m.text", "body": canary })),
+        )
+        .await
+        .unwrap();
+    // Bob ignores it: it is not this protocol's event.
+    assert!(bob.agent.sync_once(500).await.unwrap().is_empty());
+
     // Everything from inside the envelope that must never reach the relay.
     let needles = [
         "example-garden-app",
@@ -856,7 +874,7 @@ async fn relay_sees_only_ciphertext_and_listed_metadata() {
         "inReplyTo",
     ];
 
-    // 1. Every request body sent to the relay and every response it returned.
+    // 1. Every request body the agents sent to the relay and every response it returned.
     let calls: Vec<Call> = alice
         .tap
         .calls()
@@ -878,32 +896,44 @@ async fn relay_sees_only_ciphertext_and_listed_metadata() {
             );
         }
     }
+    // Control for (1): the canary did come back to Bob through the same recorded channel.
+    assert!(
+        bob.tap
+            .calls()
+            .iter()
+            .any(|c| c.response.to_string().contains(&canary)),
+        "the recorded traffic does not show an unencrypted message, so it proves nothing"
+    );
 
-    // 2. Every file the relay wrote: database, write-ahead log, debug log.
+    // 2. Every file the relay wrote: database, write-ahead log, server log.
+    let files = files_under(&private_relay.dir);
     let mut searched = 0;
-    for entry in std::fs::read_dir(&private_relay.dir).unwrap() {
-        let path = entry.unwrap().path();
-        if !path.is_file() {
-            continue;
-        }
-        let bytes = std::fs::read(&path).unwrap();
+    let mut canary_files = Vec::new();
+    for path in &files {
+        let bytes = std::fs::read(path).unwrap();
         searched += bytes.len();
+        if contains(&bytes, &canary) {
+            canary_files.push(path.clone());
+        }
         for needle in needles {
-            let found = bytes.windows(needle.len()).any(|w| w == needle.as_bytes());
-            assert!(!found, "{needle:?} found in the relay's {}", path.display());
+            assert!(
+                !contains(&bytes, needle),
+                "{needle:?} found in the relay's {}",
+                path.display()
+            );
         }
     }
-    let log = std::fs::read_to_string(private_relay.dir.join("homeserver.log")).unwrap();
     assert!(
-        log.contains("DEBUG"),
-        "the relay was not logging at debug level"
+        !canary_files.is_empty(),
+        "the unencrypted canary was not found in {} relay files ({searched} bytes): the search cannot see stored content",
+        files.len()
     );
     assert!(
-        searched > 100_000,
-        "relay files were not really searched ({searched} bytes)"
+        files.iter().any(|f| f.ends_with("homeserver.log")),
+        "the relay's log was not searched"
     );
 
-    // 3. The cleartext fields of a message event are exactly these (4.1 B5, section 9).
+    // 3. The cleartext fields of a protocol message event are exactly these (B5, section 9).
     let sent: Vec<&Call> = calls.iter().filter(|c| c.path.contains("/send/")).collect();
     assert_eq!(sent.len(), 2);
     for call in sent {
@@ -956,7 +986,33 @@ async fn relay_sees_only_ciphertext_and_listed_metadata() {
         );
     }
 
-    // 5. Room state has nothing that names an owner, a peer or a project (M1).
+    // 5. Setup and pairing metadata of section 9, as actually uploaded: each agent
+    //    published its cross-signing keys once, and signed its peer's master key.
+    for (me, peer) in [(&alice, &bob), (&bob, &alice)] {
+        let mine = me.tap.calls();
+        let identity_uploads = mine
+            .iter()
+            .filter(|c| c.path.contains("/keys/device_signing/upload"))
+            .count();
+        assert_eq!(
+            identity_uploads, 1,
+            "{} identity uploads",
+            me.account.user_id
+        );
+        let verified_peer = mine.iter().any(|c| {
+            c.path.contains("/keys/signatures/upload")
+                && c.request
+                    .as_ref()
+                    .is_some_and(|r| r.get(&peer.account.user_id).is_some())
+        });
+        assert!(
+            verified_peer,
+            "{} did not publish a signature over its peer's identity",
+            me.account.user_id
+        );
+    }
+
+    // 6. Room state has nothing that names an owner, a peer or a project (M1).
     let state = alice
         .tap
         .raw(
@@ -986,4 +1042,177 @@ async fn relay_sees_only_ciphertext_and_listed_metadata() {
         );
     }
     assert!(types.contains(&"m.room.encryption"));
+}
+
+// ---- transport replay admission (T4) ------------------------------------------------
+
+fn request_with_id(id: &str) -> Value {
+    let mut message = request();
+    message["messageId"] = json!(id);
+    message
+}
+
+fn marks_on_disk(party: &Party, pairing: &str) -> Vec<u64> {
+    let state: Value =
+        serde_json::from_slice(&std::fs::read(party.dir.join("state.json")).unwrap()).unwrap();
+    state["pairings"][pairing]["replay_marks"]
+        .as_object()
+        .unwrap()
+        .values()
+        .map(|v| v.as_u64().unwrap())
+        .collect()
+}
+
+/// T4 (2), (3): the relay delivers two genuine messages in the wrong order. The later
+/// one is admitted; the earlier one, arriving after it, is dropped although it was never
+/// seen. A later, higher index is admitted again. After each admission the mark is
+/// already in the state file on disk.
+#[tokio::test(flavor = "multi_thread")]
+async fn reordered_delivery_admits_only_ascending_indices() {
+    let mut alice = party("reorder", "alice").await;
+    let mut bob = party("reorder", "bob").await;
+    let (pa, pb) = pair(&mut alice, &mut bob).await;
+    let room = bob.agent.pairing_room(&pb).unwrap().to_owned();
+
+    let got = deliver(
+        &mut alice,
+        &pa,
+        &mut bob,
+        &Envelope::request(request_with_id("req-first")),
+    )
+    .await;
+    assert_eq!(got.len(), 1);
+    assert_eq!(
+        marks_on_disk(&bob, &pb),
+        [0],
+        "the mark was not on disk when the envelope was handed on"
+    );
+
+    alice
+        .agent
+        .send(&pa, &Envelope::request(request_with_id("req-second")))
+        .await
+        .unwrap();
+    alice
+        .agent
+        .send(&pa, &Envelope::request(request_with_id("req-third")))
+        .await
+        .unwrap();
+    let target = room.clone();
+    bob.tap.rewrite(move |path, response| {
+        if path.contains("/sync") {
+            if let Some(events) = timeline(response, &target) {
+                events.reverse();
+            }
+        }
+    });
+    let got = bob.agent.sync_once(500).await.unwrap();
+    bob.tap.clear_rewrite();
+    let ids: Vec<&str> = got
+        .iter()
+        .map(|r| match &r.parsed {
+            Parsed::Request { request_id, .. } => request_id.as_str(),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(ids, ["req-third"], "dropped: {:?}", bob.agent.dropped());
+    assert_eq!(bob.agent.dropped(), [DropReason::Replayed]);
+    assert_eq!(marks_on_disk(&bob, &pb), [2]);
+
+    let got = deliver(
+        &mut alice,
+        &pa,
+        &mut bob,
+        &Envelope::request(request_with_id("req-fourth")),
+    )
+    .await;
+    assert_eq!(
+        got.len(),
+        1,
+        "a later, higher index was not admitted: {:?}",
+        bob.agent.dropped()
+    );
+    assert_eq!(marks_on_disk(&bob, &pb), [3]);
+}
+
+/// T4 (6): replay state that is missing or unreadable means nothing is accepted. With
+/// the marks removed from a stored pairing, or the state file damaged, the agent does
+/// not load that state at all.
+#[tokio::test(flavor = "multi_thread")]
+async fn unavailable_replay_state_means_nothing_is_accepted() {
+    let mut alice = party("nomarks", "alice").await;
+    let mut bob = party("nomarks", "bob").await;
+    let (pa, pb) = pair(&mut alice, &mut bob).await;
+    assert_eq!(
+        deliver(&mut alice, &pa, &mut bob, &Envelope::request(request()))
+            .await
+            .len(),
+        1
+    );
+
+    let Party {
+        account,
+        tap,
+        agent,
+        dir,
+    } = bob;
+    drop(agent);
+    let path = dir.join("state.json");
+    let intact = std::fs::read(&path).unwrap();
+    let reopen = || {
+        Agent::open(
+            tap.clone(),
+            &account.user_id,
+            &account.device_id,
+            &dir,
+            "",
+            None,
+        )
+    };
+    let reopen_ok = |pass: String| {
+        let (tap, account, dir) = (tap.clone(), account.clone(), dir.clone());
+        async move { Agent::open(tap, &account.user_id, &account.device_id, &dir, &pass, None).await }
+    };
+    let _ = reopen;
+
+    let mut without_marks: Value = serde_json::from_slice(&intact).unwrap();
+    without_marks["pairings"][&pb]
+        .as_object_mut()
+        .unwrap()
+        .remove("replay_marks")
+        .unwrap();
+    std::fs::write(&path, serde_json::to_vec(&without_marks).unwrap()).unwrap();
+    assert!(
+        matches!(reopen_ok(passphrase()).await, Err(AgentError::State(_))),
+        "loaded a pairing without replay marks"
+    );
+
+    std::fs::write(&path, &intact[..intact.len() / 2]).unwrap();
+    assert!(
+        matches!(reopen_ok(passphrase()).await, Err(AgentError::State(_))),
+        "loaded a damaged state file"
+    );
+
+    // With the intact state back, the agent works again and still refuses the old message.
+    std::fs::write(&path, &intact).unwrap();
+    let agent = reopen_ok(passphrase()).await.unwrap();
+    let mut bob = Party {
+        account,
+        tap,
+        agent,
+        dir,
+    };
+    let room = bob.agent.pairing_room(&pb).unwrap().to_owned();
+    let old = seen_events(&bob.tap.calls(), &room)
+        .into_iter()
+        .rfind(|e| e["type"] == "m.room.encrypted")
+        .unwrap();
+    let target = room.clone();
+    bob.tap.rewrite(move |path, response| {
+        if path.contains("/sync") {
+            inject(response, &target, old.clone());
+        }
+    });
+    assert!(bob.agent.sync_once(0).await.unwrap().is_empty());
+    assert_eq!(bob.agent.dropped(), [DropReason::Replayed]);
 }
