@@ -35,12 +35,17 @@ pub fn scratch(name: &str) -> PathBuf {
     dir
 }
 
-/// Starts one Synapse per test binary, bound to 127.0.0.1 on a free port, client API only.
+/// The relay shared by the tests of this binary.
 pub fn relay() -> &'static Relay {
-    RELAY.get_or_init(|| {
+    RELAY.get_or_init(|| start_relay("relay"))
+}
+
+/// Starts a Synapse bound to 127.0.0.1 on a free port, client API only.
+pub fn start_relay(name: &str) -> Relay {
+    {
         let python = repo().join(".relay/venv/bin/python");
         assert!(python.exists(), "test relay missing: run scripts/test-relay.sh first");
-        let dir = scratch("relay");
+        let dir = scratch(name);
         let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
         let d = dir.display();
         std::fs::write(
@@ -118,12 +123,13 @@ rc_login:
         });
         assert!(ready, "relay did not start; see {d}/homeserver.log");
         Relay { base, dir }
-    })
+    }
 }
 
 /// A synthetic account on the relay.
 #[derive(Clone)]
 pub struct Account {
+    pub base: String,
     pub user_id: String,
     pub device_id: String,
     pub token: String,
@@ -134,8 +140,7 @@ async fn post(base: &str, path: &str, body: Value) -> Value {
     HttpTransport::new(base, "").call(Method::Post, path, Some(body)).await.unwrap()
 }
 
-pub async fn register(name: &str, device_id: &str) -> Account {
-    let relay = relay();
+pub async fn register(relay: &Relay, name: &str, device_id: &str) -> Account {
     let password = format!("synthetic-{name}-{}", std::process::id());
     let v = post(
         &relay.base,
@@ -144,6 +149,7 @@ pub async fn register(name: &str, device_id: &str) -> Account {
     )
     .await;
     Account {
+        base: relay.base.clone(),
         user_id: v["user_id"].as_str().unwrap().into(),
         device_id: device_id.into(),
         token: v["access_token"].as_str().unwrap().into(),
@@ -154,7 +160,7 @@ pub async fn register(name: &str, device_id: &str) -> Account {
 /// Logs the same user in on a second device.
 pub async fn login_second_device(account: &Account, device_id: &str) -> Account {
     let v = post(
-        &relay().base,
+        &account.base,
         "/_matrix/client/v3/login",
         json!({
             "type": "m.login.password",
@@ -190,7 +196,7 @@ pub struct Tap {
 impl Tap {
     pub fn new(account: &Account) -> Self {
         Self {
-            inner: Arc::new(HttpTransport::new(relay().base.clone(), account.token.clone())),
+            inner: Arc::new(HttpTransport::new(account.base.clone(), account.token.clone())),
             calls: Arc::default(),
             rewrite: Arc::default(),
         }
@@ -233,23 +239,32 @@ pub struct Party {
 }
 
 pub async fn party(test: &str, name: &str) -> Party {
+    party_on(relay(), test, name).await
+}
+
+pub async fn party_on(relay: &Relay, test: &str, name: &str) -> Party {
     let device = format!("{}DEVICE", name.to_uppercase());
-    let account = register(&format!("{test}-{name}"), &device).await;
+    let account = register(relay, &format!("{test}-{name}"), &device).await;
     let dir = scratch(&format!("{test}-{name}"));
     let tap = Tap::new(&account);
     let agent = open(&account, &tap, &dir).await;
     Party { account, tap, agent, dir }
 }
 
+/// The store passphrase is made up per run; a real agent gets it from the owner's secret store.
+pub fn passphrase() -> String {
+    format!("synthetic-store-{}", std::process::id())
+}
+
 pub async fn open(account: &Account, tap: &Tap, dir: &Path) -> Agent<Tap> {
-    // The store passphrase is made up per run; a real agent gets it from the owner's secret store.
-    let passphrase = format!("synthetic-store-{}", std::process::id());
-    Agent::open(tap.clone(), &account.user_id, &account.device_id, dir, &passphrase).await.unwrap()
+    Agent::open(tap.clone(), &account.user_id, &account.device_id, dir, &passphrase(), Some(&account.password))
+        .await
+        .unwrap()
 }
 
 /// Full pairing: invite, acceptance, confirmation, and the inviter joining the room.
 pub async fn pair(inviter: &mut Party, invitee: &mut Party) -> (String, String) {
-    let invite = inviter.agent.create_invite(Duration::from_secs(600)).unwrap();
+    let invite = inviter.agent.create_invite(Duration::from_secs(600)).await.unwrap();
     let (invitee_pairing, acceptance) = invitee.agent.accept_invite(&invite).await.unwrap();
     let inviter_pairing = inviter.agent.confirm(&acceptance).await.unwrap();
     for _ in 0..20 {
@@ -270,4 +285,96 @@ pub fn example(name: &str) -> Value {
 /// Timeline events of one joined room in a sync response.
 pub fn timeline<'a>(sync: &'a mut Value, room_id: &str) -> Option<&'a mut Vec<Value>> {
     sync.get_mut("rooms")?.get_mut("join")?.get_mut(room_id)?.get_mut("timeline")?.get_mut("events")?.as_array_mut()
+}
+
+/// Sends one request and returns what the receiver's next sync yields.
+pub async fn deliver(from: &mut Party, pairing: &str, to: &mut Party, envelope: &agent_inbox::Envelope) -> Vec<agent_inbox::Received> {
+    from.agent.send(pairing, envelope).await.unwrap();
+    to.agent.sync_once(500).await.unwrap()
+}
+
+/// A device driven by hand with the encryption library, outside the agent's rules: what
+/// an attacker who controls a second device of a paired account (or the relay) could do.
+pub struct RawDevice {
+    pub account: Account,
+    pub tap: Tap,
+    pub machine: matrix_sdk_crypto::OlmMachine,
+}
+
+impl RawDevice {
+    pub async fn new(account: Account) -> Self {
+        use ruma::{OwnedDeviceId, UserId};
+        let user = UserId::parse(&account.user_id).unwrap();
+        let device: OwnedDeviceId = account.device_id.as_str().into();
+        let machine = matrix_sdk_crypto::OlmMachine::new(&user, &device).await;
+        let this = Self { tap: Tap::new(&account), account, machine };
+        this.drive().await;
+        this
+    }
+
+    async fn typed<R: ruma::api::IncomingResponse>(v: &Value) -> R {
+        use ruma::api::IncomingResponseExt;
+        let bytes = serde_json::to_vec(v).unwrap();
+        let r = http::Response::builder().status(200).header("content-type", "application/json").body(bytes.as_slice()).unwrap();
+        R::try_from_http_response(r).ok().unwrap()
+    }
+
+    async fn to_device(&self, r: &matrix_sdk_crypto::types::requests::ToDeviceRequest) {
+        let path = format!("/_matrix/client/v3/sendToDevice/{}/{}", r.event_type, r.txn_id);
+        let v = self.tap.call(Method::Put, &path, Some(json!({ "messages": r.messages }))).await.unwrap();
+        let resp: ruma::api::client::to_device::send_event_to_device::v3::Response = Self::typed(&v).await;
+        self.machine.mark_request_as_sent(&r.txn_id, &resp).await.unwrap();
+    }
+
+    pub async fn drive(&self) {
+        use matrix_sdk_crypto::types::requests::AnyOutgoingRequest as Any;
+        use ruma::api::client::keys::{claim_keys, get_keys, upload_keys};
+        for request in self.machine.outgoing_requests().await.unwrap() {
+            let id = request.request_id();
+            match request.request() {
+                Any::KeysUpload(r) => {
+                    let body = json!({ "device_keys": r.device_keys, "one_time_keys": r.one_time_keys, "fallback_keys": r.fallback_keys });
+                    let v = self.tap.call(Method::Post, "/_matrix/client/v3/keys/upload", Some(body)).await.unwrap();
+                    let resp: upload_keys::v3::Response = Self::typed(&v).await;
+                    self.machine.mark_request_as_sent(id, &resp).await.unwrap();
+                }
+                Any::KeysQuery(r) => {
+                    let v = self.tap.call(Method::Post, "/_matrix/client/v3/keys/query", Some(json!({ "device_keys": r.device_keys }))).await.unwrap();
+                    let resp: get_keys::v3::Response = Self::typed(&v).await;
+                    self.machine.mark_request_as_sent(id, &resp).await.unwrap();
+                }
+                Any::KeysClaim(r) => {
+                    let v = self.tap.call(Method::Post, "/_matrix/client/v3/keys/claim", Some(json!({ "one_time_keys": r.one_time_keys }))).await.unwrap();
+                    let resp: claim_keys::v3::Response = Self::typed(&v).await;
+                    self.machine.mark_request_as_sent(id, &resp).await.unwrap();
+                }
+                Any::ToDeviceRequest(r) => self.to_device(r).await,
+                _ => {}
+            }
+        }
+    }
+
+    /// Encrypts `content` for every device of `recipient` (no trust check at all) and
+    /// posts it to `room_id` as this device.
+    pub async fn send_encrypted(&self, room_id: &str, recipient: &str, event_type: &str, content: &Value) {
+        use ruma::{api::client::keys::claim_keys, serde::Raw, RoomId, TransactionId, UserId};
+        let room = RoomId::parse(room_id).unwrap();
+        let user = UserId::parse(recipient).unwrap();
+        self.machine.update_tracked_users([user.as_ref()]).await.unwrap();
+        self.drive().await;
+        if let Some((txn, r)) = self.machine.get_missing_sessions([user.as_ref()].into_iter()).await.unwrap() {
+            let v = self.tap.call(Method::Post, "/_matrix/client/v3/keys/claim", Some(json!({ "one_time_keys": r.one_time_keys }))).await.unwrap();
+            let resp: claim_keys::v3::Response = Self::typed(&v).await;
+            self.machine.mark_request_as_sent(&txn, &resp).await.unwrap();
+        }
+        let settings = matrix_sdk_crypto::EncryptionSettings::default();
+        for r in self.machine.share_room_key(&room, [user.as_ref()].into_iter(), settings).await.unwrap() {
+            self.to_device(&r).await;
+        }
+        let raw = Raw::new(content).unwrap().cast_unchecked();
+        let encrypted = self.machine.encrypt_room_event_raw(&room, event_type, &raw).await.unwrap();
+        let body: Value = encrypted.content.deserialize_as_unchecked().unwrap();
+        let path = format!("/_matrix/client/v3/rooms/{room_id}/send/m.room.encrypted/{}", TransactionId::new());
+        self.tap.call(Method::Put, &path, Some(body)).await.unwrap();
+    }
 }

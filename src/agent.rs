@@ -12,12 +12,13 @@ use std::{
     time::Duration,
 };
 
+use matrix_sdk_common::deserialized_responses::{AlgorithmInfo, VerificationState};
 use matrix_sdk_crypto::{
     types::{
         events::room::encrypted::EncryptedEvent,
-        requests::{AnyOutgoingRequest, ToDeviceRequest},
+        requests::{AnyOutgoingRequest, OutgoingRequest, ToDeviceRequest},
     },
-    CollectStrategy, DecryptionSettings, EncryptionSettings, EncryptionSyncChanges, LocalTrust, MegolmError,
+    CollectStrategy, DecryptionSettings, EncryptionSettings, EncryptionSyncChanges, MegolmError,
     OlmMachine, OlmMachineBuilder, TrustRequirement,
 };
 use matrix_sdk_sqlite::SqliteCryptoStore;
@@ -32,7 +33,7 @@ use ruma::{
     },
     events::AnyToDeviceEvent,
     serde::Raw,
-    DeviceId, OneTimeKeyAlgorithm, OwnedDeviceId, OwnedRoomId, OwnedUserId, RoomId, TransactionId, UInt, UserId,
+    to_device::DeviceIdOrAllDevices, DeviceId, OneTimeKeyAlgorithm, OwnedDeviceId, OwnedRoomId, OwnedUserId, RoomId, TransactionId, UInt, UserId,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -46,10 +47,11 @@ use crate::{
 
 const CS: &str = "/_matrix/client/v3";
 
-/// Decryption never filters on cross-signing (not used in 0.1, spec Q4); the binding is
-/// checked explicitly in [`Agent::accept_event`] against the locally verified pinned device.
+/// The library refuses to decrypt anything from a device that is not cross-signed by its
+/// owner. That alone still admits an identity the owner never verified, so
+/// [`Agent::accept_event`] additionally requires the library's verdict `Verified`.
 const DECRYPTION: DecryptionSettings =
-    DecryptionSettings { sender_device_trust_requirement: TrustRequirement::Untrusted };
+    DecryptionSettings { sender_device_trust_requirement: TrustRequirement::CrossSigned };
 
 #[derive(Debug, thiserror::Error)]
 pub enum AgentError {
@@ -69,23 +71,37 @@ pub enum AgentError {
     BindingFailed(BindFailure),
     #[error("pairing is not active")]
     PairingNotActive,
+    #[error("the relay requires the account password to publish this agent's identity")]
+    SetupAuthRequired,
     #[error("relay response not understood: {0}")]
     Protocol(&'static str),
 }
 
-/// Why the peer's device could not be bound to the pin (4.1 B1, T2, P5).
+/// Why the peer could not be bound to the pin (spec 4.1). Any of these halts the pairing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum BindFailure {
-    #[error("the relay returned no verifiable device for the pinned user")]
+    #[error("the relay returned no verifiable cross-signing identity for the pinned account")]
+    NoIdentity,
+    #[error("the account's master key differs from the pin")]
+    MasterKeyMismatch,
+    #[error("the account's identity changed after it was verified")]
+    IdentityChanged,
+    #[error("the identity is not verified by this agent")]
+    IdentityNotVerified,
+    #[error("the relay returned no verifiable device for the pinned account")]
     NoVerifiableDevice,
-    #[error("the pinned user has more than one device")]
+    #[error("the pinned account has more than one device")]
     ExtraDevice,
     #[error("device ID differs from the pin")]
     DeviceIdMismatch,
-    #[error("Ed25519 key differs from the pin")]
-    KeyMismatch,
+    #[error("device key differs from the pin")]
+    DeviceKeyMismatch,
+    #[error("the device is not signed by the pinned identity")]
+    DeviceNotSigned,
     #[error("the pin names this agent itself")]
     OwnIdentity,
+    #[error("the encryption library chose a key recipient other than the pinned device")]
+    RecipientMismatch,
 }
 
 /// Why an incoming event was discarded. Carries no content.
@@ -135,6 +151,7 @@ impl<T: Transport> Agent<T> {
         device_id: &str,
         dir: &Path,
         passphrase: &str,
+        setup_password: Option<&str>,
     ) -> Result<Self, AgentError> {
         let user_id = UserId::parse(user_id).map_err(|_| AgentError::State("invalid user ID".into()))?;
         let device_id: OwnedDeviceId = device_id.into();
@@ -149,20 +166,83 @@ impl<T: Transport> Agent<T> {
         };
         let agent = Self { transport, machine, user_id, dir: dir.to_owned(), state, dropped: Vec::new() };
         agent.process_outgoing().await?;
+        agent.publish_identity(setup_password).await?;
         Ok(agent)
     }
 
+    /// Creates this account's cross-signing identity once and signs this device with it.
+    /// The private keys stay in the library's store. The relay may ask for the account
+    /// password for this one upload (user-interactive auth); it is used here and not kept.
+    async fn publish_identity(&self, setup_password: Option<&str>) -> Result<(), AgentError> {
+        if self.machine.cross_signing_status().await.is_complete() {
+            return Ok(());
+        }
+        let bootstrap = self.machine.bootstrap_cross_signing(false).await.map_err(crypto_err)?;
+        if let Some(request) = &bootstrap.upload_keys_req {
+            self.send_outgoing(request).await?;
+        }
+        let keys = &bootstrap.upload_signing_keys_req;
+        let mut body = json!({
+            "master_key": keys.master_key,
+            "self_signing_key": keys.self_signing_key,
+            "user_signing_key": keys.user_signing_key,
+        });
+        let path = format!("{CS}/keys/device_signing/upload");
+        match self.transport.call(Method::Post, &path, Some(body.clone())).await {
+            Ok(_) => {}
+            Err(TransportError::Status { status: 401, body: challenge }) => {
+                let (Some(password), Some(session)) = (setup_password, challenge.get("session")) else {
+                    return Err(AgentError::SetupAuthRequired);
+                };
+                body["auth"] = json!({
+                    "type": "m.login.password",
+                    "identifier": { "type": "m.id.user", "user": self.user_id },
+                    "password": password,
+                    "session": session,
+                });
+                self.transport.call(Method::Post, &path, Some(body)).await?;
+            }
+            Err(e) => return Err(e.into()),
+        }
+        let signatures = serde_json::to_value(&bootstrap.upload_signatures_req.signed_keys).map_err(crypto_err)?;
+        self.transport.call(Method::Post, &format!("{CS}/keys/signatures/upload"), Some(signatures)).await?;
+        // Load our own identity as the relay now reports it.
+        self.refresh(&self.user_id.clone()).await
+    }
+
+    /// Asks the relay again for one account's identity and devices.
+    async fn refresh(&self, user: &UserId) -> Result<(), AgentError> {
+        self.machine.update_tracked_users([user]).await.map_err(crypto_err)?;
+        let (id, request) = self.machine.query_keys_for_users([user]);
+        let body = json!({ "device_keys": request.device_keys, "timeout": 10_000 });
+        let v = self.transport.call(Method::Post, &format!("{CS}/keys/query"), Some(body)).await?;
+        let response: get_keys::v3::Response = typed(&v)?;
+        self.machine.mark_request_as_sent(&id, &response).await.map_err(crypto_err)?;
+        self.process_outgoing().await
+    }
+
     /// This agent's own pin, to be given to a peer out of band.
-    pub fn pin(&self) -> Pin {
-        Pin {
+    pub async fn pin(&self) -> Result<Pin, AgentError> {
+        let own = self.machine.get_identity(&self.user_id, None).await.map_err(crypto_err)?.and_then(|i| i.own());
+        let master_key = own
+            .filter(|o| o.is_verified())
+            .and_then(|o| o.master_key().get_first_key())
+            .ok_or_else(|| AgentError::State("this agent has no verified identity of its own".into()))?;
+        Ok(Pin {
             user_id: self.user_id.to_string(),
             device_id: self.machine.device_id().to_string(),
-            ed25519: self.machine.identity_keys().ed25519.to_base64(),
-        }
+            master_key: master_key.to_base64(),
+            device_key: self.machine.identity_keys().ed25519.to_base64(),
+        })
     }
 
     pub fn pairing_state(&self, pairing_id: &str) -> Option<&PairingState> {
         self.state.pairings.get(pairing_id).map(|p| &p.state)
+    }
+
+    /// The Matrix room of a pairing, once known. Visible to the relay anyway.
+    pub fn pairing_room(&self, pairing_id: &str) -> Option<&str> {
+        self.state.pairings.get(pairing_id).and_then(|p| p.room_id.as_deref())
     }
 
     /// Events discarded so far, oldest first.
@@ -173,12 +253,12 @@ impl<T: Transport> Agent<T> {
     // ---- pairing (section 4) ----------------------------------------------------
 
     /// Step 1. The invite is single use and expires (P1).
-    pub fn create_invite(&mut self, valid_for: Duration) -> Result<Invite, AgentError> {
+    pub async fn create_invite(&mut self, valid_for: Duration) -> Result<Invite, AgentError> {
         let invite = Invite {
             aip: AIP_VERSION.into(),
             kind: InviteKind::Invite,
             invite_id: TransactionId::new().to_string(),
-            inviter: self.pin(),
+            inviter: self.pin().await?,
             expires_at: OffsetDateTime::now_utc() + valid_for,
         };
         self.state.invites.insert(invite.invite_id.clone(), IssuedInvite { expires_at: invite.expires_at });
@@ -195,7 +275,7 @@ impl<T: Transport> Agent<T> {
         if OffsetDateTime::now_utc() >= invite.expires_at {
             return Err(AgentError::InviteExpired);
         }
-        self.bind(&invite.inviter).await?;
+        self.bind(&invite.inviter, true).await?;
         // M1: no name, topic, alias or avatar. Encryption is on from the first event.
         let created = self
             .transport
@@ -220,7 +300,7 @@ impl<T: Transport> Agent<T> {
             aip: AIP_VERSION.into(),
             kind: AcceptanceKind::Acceptance,
             invite_id: invite.invite_id.clone(),
-            invitee: self.pin(),
+            invitee: self.pin().await?,
         };
         Ok((id, acceptance))
     }
@@ -236,7 +316,7 @@ impl<T: Transport> Agent<T> {
         if OffsetDateTime::now_utc() >= issued.expires_at {
             return Err(AgentError::InviteExpired);
         }
-        self.bind(&acceptance.invitee).await?;
+        self.bind(&acceptance.invitee, true).await?;
         self.add_pairing(acceptance.invitee.clone(), None, PairingState::AwaitingRoom)
     }
 
@@ -274,35 +354,77 @@ impl<T: Transport> Agent<T> {
 
     // ---- session binding (4.1) --------------------------------------------------
 
-    /// B1. The library accepts a device from the relay only if its signed device-keys
-    /// object names that user and device and is signed by the Ed25519 key it contains.
-    /// Here that key is compared with the out-of-band pin; only then is the device marked
-    /// verified, which is what binds its Curve25519 key. Any second device fails (T2).
-    async fn bind(&self, pin: &Pin) -> Result<(), AgentError> {
+    /// Refreshes the peer's identity and devices from the relay and checks them against
+    /// the pin. With `establish`, which only pairing sets, an identity whose master key
+    /// equals the owner-supplied pin is verified (signed with this agent's user-signing
+    /// key). Later calls never verify anything; they only confirm nothing has changed.
+    async fn bind(&self, pin: &Pin, establish: bool) -> Result<(), AgentError> {
         let user = UserId::parse(&pin.user_id).map_err(|_| AgentError::InvalidPairingInput("user ID"))?;
         if user == self.user_id {
             return Err(AgentError::BindingFailed(BindFailure::OwnIdentity));
         }
-        self.machine.update_tracked_users([user.as_ref()]).await.map_err(crypto_err)?;
-        self.process_outgoing().await?;
-        let devices = self.machine.get_user_devices(&user, Some(Duration::from_secs(10))).await.map_err(crypto_err)?;
+        self.refresh(&user).await?;
+        if establish {
+            let identity = self.peer_identity(&user, pin).await?;
+            if !identity.is_verified() {
+                let request = identity.verify().await.map_err(crypto_err)?;
+                let body = serde_json::to_value(&request.signed_keys).map_err(crypto_err)?;
+                self.transport.call(Method::Post, &format!("{CS}/keys/signatures/upload"), Some(body)).await?;
+                self.refresh(&user).await?;
+            }
+        }
+        self.check_bound(&user, pin).await.map(drop)
+    }
+
+    /// The peer's identity as the library holds it, if its master key is the pinned one.
+    async fn peer_identity(
+        &self,
+        user: &UserId,
+        pin: &Pin,
+    ) -> Result<matrix_sdk_crypto::OtherUserIdentity, AgentError> {
+        let identity = self
+            .machine
+            .get_identity(user, Some(Duration::from_secs(10)))
+            .await
+            .map_err(crypto_err)?
+            .and_then(|i| i.other())
+            .ok_or(AgentError::BindingFailed(BindFailure::NoIdentity))?;
+        if identity.master_key().get_first_key().map(|k| k.to_base64()).as_deref() != Some(pin.master_key.as_str()) {
+            return Err(AgentError::BindingFailed(BindFailure::MasterKeyMismatch));
+        }
+        Ok(identity)
+    }
+
+    /// B1, T2, P5, from the library's current state and without talking to the relay:
+    /// the pinned identity is verified and unchanged, and the account has exactly the
+    /// pinned device, signed by that identity. Returns that device.
+    async fn check_bound(&self, user: &UserId, pin: &Pin) -> Result<matrix_sdk_crypto::Device, AgentError> {
+        let fail = |why| AgentError::BindingFailed(why);
+        let identity = self.peer_identity(user, pin).await?;
+        if identity.has_verification_violation() {
+            return Err(fail(BindFailure::IdentityChanged));
+        }
+        if !identity.is_verified() {
+            return Err(fail(BindFailure::IdentityNotVerified));
+        }
+        let devices = self.machine.get_user_devices(user, None).await.map_err(crypto_err)?;
         let mut devices = devices.devices();
-        let device = devices.next().ok_or(AgentError::BindingFailed(BindFailure::NoVerifiableDevice))?;
+        let device = devices.next().ok_or(fail(BindFailure::NoVerifiableDevice))?;
         if devices.next().is_some() {
-            return Err(AgentError::BindingFailed(BindFailure::ExtraDevice));
+            return Err(fail(BindFailure::ExtraDevice));
         }
         if device.device_id().as_str() != pin.device_id {
-            return Err(AgentError::BindingFailed(BindFailure::DeviceIdMismatch));
+            return Err(fail(BindFailure::DeviceIdMismatch));
         }
-        if device.ed25519_key().map(|k| k.to_base64()).as_deref() != Some(pin.ed25519.as_str())
+        if device.ed25519_key().map(|k| k.to_base64()).as_deref() != Some(pin.device_key.as_str())
             || device.curve25519_key().is_none()
         {
-            return Err(AgentError::BindingFailed(BindFailure::KeyMismatch));
+            return Err(fail(BindFailure::DeviceKeyMismatch));
         }
-        if !device.is_locally_trusted() {
-            device.set_local_trust(LocalTrust::Verified).await.map_err(crypto_err)?;
+        if !device.is_cross_signing_trusted() {
+            return Err(fail(BindFailure::DeviceNotSigned));
         }
-        Ok(())
+        Ok(device)
     }
 
     // ---- sending ----------------------------------------------------------------
@@ -317,12 +439,9 @@ impl<T: Transport> Agent<T> {
         let pin = pairing.pin.clone();
         let user = UserId::parse(&pin.user_id).map_err(|_| AgentError::State("user ID".into()))?;
 
-        // T2, P5: re-check the binding before every send; stop on any change.
-        if let Err(e) = self.bind(&pin).await {
-            if let AgentError::BindingFailed(why) = &e {
-                self.suspend(pairing_id, &why.to_string())?;
-            }
-            return Err(e);
+        // T2, P5: re-check the binding before every send; halt on any change.
+        if let Err(e) = self.bind(&pin, false).await {
+            return self.halt(pairing_id, e);
         }
 
         if let Some((txn, request)) =
@@ -339,6 +458,18 @@ impl<T: Transport> Agent<T> {
             EncryptionSettings { sharing_strategy: CollectStrategy::OnlyTrustedDevices, ..Default::default() };
         let key_requests =
             self.machine.share_room_key(&room, [user.as_ref()].into_iter(), settings).await.map_err(crypto_err)?;
+        // The strategy is not trusted to be the last word: every recipient the library
+        // actually chose must be the pinned device, or nothing is sent at all.
+        let only_pinned = key_requests.iter().all(|request| {
+            request.messages.iter().all(|(to_user, devices)| {
+                *to_user == user
+                    && devices.keys().all(|d| matches!(d, DeviceIdOrAllDevices::DeviceId(id) if id.as_str() == pin.device_id))
+            })
+        });
+        if !only_pinned {
+            self.machine.discard_room_key(&room).await.map_err(crypto_err)?;
+            return self.halt(pairing_id, AgentError::BindingFailed(BindFailure::RecipientMismatch));
+        }
         for request in key_requests {
             self.send_to_device(&request).await?;
         }
@@ -349,6 +480,14 @@ impl<T: Transport> Agent<T> {
         let path = format!("{CS}/rooms/{}/send/m.room.encrypted/{}", enc(room.as_str()), enc(TransactionId::new().as_str()));
         self.transport.call(Method::Put, &path, Some(body)).await?;
         Ok(())
+    }
+
+    /// Halts a pairing after a binding failure and passes the error on.
+    fn halt<R>(&mut self, pairing_id: &str, error: AgentError) -> Result<R, AgentError> {
+        if let AgentError::BindingFailed(why) = &error {
+            self.suspend(pairing_id, &why.to_string())?;
+        }
+        Err(error)
     }
 
     async fn send_to_device(&self, request: &ToDeviceRequest) -> Result<(), AgentError> {
@@ -365,43 +504,48 @@ impl<T: Transport> Agent<T> {
     /// Sends what the library asks for: key uploads, key queries, to-device messages.
     async fn process_outgoing(&self) -> Result<(), AgentError> {
         for request in self.machine.outgoing_requests().await.map_err(crypto_err)? {
-            let id = request.request_id();
-            match request.request() {
-                AnyOutgoingRequest::KeysUpload(r) => {
-                    let mut body = serde_json::Map::new();
-                    if let Some(keys) = &r.device_keys {
-                        body.insert("device_keys".into(), serde_json::to_value(keys).map_err(crypto_err)?);
-                    }
-                    if !r.one_time_keys.is_empty() {
-                        body.insert("one_time_keys".into(), serde_json::to_value(&r.one_time_keys).map_err(crypto_err)?);
-                    }
-                    if !r.fallback_keys.is_empty() {
-                        body.insert("fallback_keys".into(), serde_json::to_value(&r.fallback_keys).map_err(crypto_err)?);
-                    }
-                    let v = self.transport.call(Method::Post, &format!("{CS}/keys/upload"), Some(body.into())).await?;
-                    let response: upload_keys::v3::Response = typed(&v)?;
-                    self.machine.mark_request_as_sent(id, &response).await.map_err(crypto_err)?;
-                }
-                AnyOutgoingRequest::KeysQuery(r) => {
-                    let body = json!({ "device_keys": r.device_keys, "timeout": 10_000 });
-                    let v = self.transport.call(Method::Post, &format!("{CS}/keys/query"), Some(body)).await?;
-                    let response: get_keys::v3::Response = typed(&v)?;
-                    self.machine.mark_request_as_sent(id, &response).await.map_err(crypto_err)?;
-                }
-                AnyOutgoingRequest::KeysClaim(r) => {
-                    let body = json!({ "one_time_keys": r.one_time_keys, "timeout": 10_000 });
-                    let v = self.transport.call(Method::Post, &format!("{CS}/keys/claim"), Some(body)).await?;
-                    let response: claim_keys::v3::Response = typed(&v)?;
-                    self.machine.mark_request_as_sent(id, &response).await.map_err(crypto_err)?;
-                }
-                AnyOutgoingRequest::ToDeviceRequest(r) => self.send_to_device(r).await?,
-                // Cross-signing uploads and in-room verification are not part of 0.1.
-                AnyOutgoingRequest::SignatureUpload(_) | AnyOutgoingRequest::RoomMessage(_) => {
-                    return Err(AgentError::Protocol("unexpected request from the encryption library"));
-                }
-            }
+            self.send_outgoing(&request).await?;
         }
         Ok(())
+    }
+
+    async fn send_outgoing(&self, request: &OutgoingRequest) -> Result<(), AgentError> {
+        let id = request.request_id();
+        match request.request() {
+            AnyOutgoingRequest::KeysUpload(r) => {
+                let mut body = serde_json::Map::new();
+                if let Some(keys) = &r.device_keys {
+                    body.insert("device_keys".into(), serde_json::to_value(keys).map_err(crypto_err)?);
+                }
+                if !r.one_time_keys.is_empty() {
+                    body.insert("one_time_keys".into(), serde_json::to_value(&r.one_time_keys).map_err(crypto_err)?);
+                }
+                if !r.fallback_keys.is_empty() {
+                    body.insert("fallback_keys".into(), serde_json::to_value(&r.fallback_keys).map_err(crypto_err)?);
+                }
+                let v = self.transport.call(Method::Post, &format!("{CS}/keys/upload"), Some(body.into())).await?;
+                let response: upload_keys::v3::Response = typed(&v)?;
+                self.machine.mark_request_as_sent(id, &response).await.map_err(crypto_err)
+            }
+            AnyOutgoingRequest::KeysQuery(r) => {
+                let body = json!({ "device_keys": r.device_keys, "timeout": 10_000 });
+                let v = self.transport.call(Method::Post, &format!("{CS}/keys/query"), Some(body)).await?;
+                let response: get_keys::v3::Response = typed(&v)?;
+                self.machine.mark_request_as_sent(id, &response).await.map_err(crypto_err)
+            }
+            AnyOutgoingRequest::KeysClaim(r) => {
+                let body = json!({ "one_time_keys": r.one_time_keys, "timeout": 10_000 });
+                let v = self.transport.call(Method::Post, &format!("{CS}/keys/claim"), Some(body)).await?;
+                let response: claim_keys::v3::Response = typed(&v)?;
+                self.machine.mark_request_as_sent(id, &response).await.map_err(crypto_err)
+            }
+            AnyOutgoingRequest::ToDeviceRequest(r) => self.send_to_device(r).await,
+            // Signature uploads are sent where they are created; in-room verification
+            // is not part of 0.1.
+            AnyOutgoingRequest::SignatureUpload(_) | AnyOutgoingRequest::RoomMessage(_) => {
+                Err(AgentError::Protocol("unexpected request from the encryption library"))
+            }
+        }
     }
 
     // ---- receiving --------------------------------------------------------------
@@ -448,7 +592,7 @@ impl<T: Transport> Agent<T> {
             .map(|p| (p.id.clone(), p.pin.clone()))
             .collect();
         for (id, pin) in changed {
-            match self.bind(&pin).await {
+            match self.bind(&pin, false).await {
                 Ok(()) => {}
                 Err(AgentError::BindingFailed(why)) => self.suspend(&id, &why.to_string())?,
                 Err(e) => return Err(e),
@@ -584,20 +728,34 @@ impl<T: Transport> Agent<T> {
             Err(_) => return self.drop_event(DropReason::Undecryptable),
         };
 
-        // B2: the library's verdict on who sent it, then the pin once more.
+        // B2 to B4. The verdict is the library's: `Verified` means the session is linked
+        // to a device that is cross-signed by an identity this agent verified. On top of
+        // it, every pinned fact is compared and the session must have come directly over
+        // Olm from the pinned device: no imported, forwarded or backed-up key.
         let info = &decrypted.encryption_info;
         let device_id: &DeviceId = pin.device_id.as_str().into();
-        let device = self.machine.get_device(&user, device_id, None).await.map_err(crypto_err)?;
-        let bound = device.as_ref().is_some_and(|d| {
-            d.is_locally_trusted()
-                && d.ed25519_key().map(|k| k.to_base64()).as_deref() == Some(pin.ed25519.as_str())
-                && session_curve25519(info).is_some()
-                && d.curve25519_key().map(|k| k.to_base64()) == session_curve25519(info)
-        });
-        let verified = matches!(info.verification_state, matrix_sdk_common::deserialized_responses::VerificationState::Verified)
+        let verdict = info.verification_state == VerificationState::Verified
             && info.sender == user
-            && info.sender_device.as_deref() == Some(device_id);
-        if !(bound && verified) {
+            && info.sender_device.as_deref() == Some(device_id)
+            && info.forwarder.is_none();
+        let session = match &info.algorithm_info {
+            AlgorithmInfo::MegolmV1AesSha2 { session_id: Some(id), .. } if verdict => {
+                self.machine.store().get_inbound_group_session(&room, id).await.map_err(crypto_err)?
+            }
+            _ => None,
+        };
+        let device = match self.check_bound(&user, &pin).await {
+            Ok(device) => Some(device),
+            Err(AgentError::BindingFailed(_)) => None,
+            Err(e) => return Err(e),
+        };
+        let direct_from_pinned_device = match (&device, &session) {
+            (Some(device), Some(session)) => {
+                !session.has_been_imported() && matches!(device.is_owner_of_session(session), Ok(true))
+            }
+            _ => false,
+        };
+        if !direct_from_pinned_device {
             return self.drop_event(DropReason::UnverifiedSender);
         }
 
@@ -620,13 +778,6 @@ impl<T: Transport> Agent<T> {
         let tmp = self.dir.join("state.json.tmp");
         std::fs::write(&tmp, serde_json::to_vec_pretty(&self.state).map_err(state_err)?).map_err(state_err)?;
         std::fs::rename(tmp, self.dir.join("state.json")).map_err(state_err)
-    }
-}
-
-fn session_curve25519(info: &matrix_sdk_common::deserialized_responses::EncryptionInfo) -> Option<String> {
-    match &info.algorithm_info {
-        matrix_sdk_common::deserialized_responses::AlgorithmInfo::MegolmV1AesSha2 { curve25519_key, .. } => Some(curve25519_key.clone()),
-        _ => None,
     }
 }
 

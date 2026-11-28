@@ -3,14 +3,17 @@
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
-/// What an owner receives out of band about the other agent: the pin.
+/// What an owner receives out of band about the other agent: the pin. It names the
+/// account, its cross-signing identity and the one device that may speak for it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Pin {
     pub user_id: String,
     pub device_id: String,
-    /// Unpadded base64 Ed25519 device key.
-    pub ed25519: String,
+    /// Unpadded base64 Ed25519 public key of the account's cross-signing master key.
+    pub master_key: String,
+    /// Unpadded base64 Ed25519 public key of the device.
+    pub device_key: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

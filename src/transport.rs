@@ -57,8 +57,10 @@ impl Transport for HttpTransport {
             Method::Get => self.client.get(url),
             Method::Post => self.client.post(url),
             Method::Put => self.client.put(url),
+        };
+        if !self.access_token.is_empty() {
+            req = req.bearer_auth(&self.access_token);
         }
-        .bearer_auth(&self.access_token);
         if let Some(body) = body {
             req = req.json(&body);
         }
