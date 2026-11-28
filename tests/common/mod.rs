@@ -287,6 +287,8 @@ pub struct Tap {
     inner: Arc<HttpTransport>,
     pub calls: Arc<Mutex<Vec<Call>>>,
     rewrite: Arc<Mutex<Option<Rewrite>>>,
+    /// Path fragment of requests that are cut off before they reach the relay.
+    interrupt: Arc<Mutex<Option<String>>>,
 }
 
 impl Tap {
@@ -297,12 +299,19 @@ impl Tap {
             ),
             calls: Arc::default(),
             rewrite: Arc::default(),
+            interrupt: Arc::default(),
         }
     }
 
     /// `f(path, response)` runs on every later response.
     pub fn rewrite(&self, f: impl FnMut(&str, &mut Value) + Send + 'static) {
         *self.rewrite.lock().unwrap() = Some(Box::new(f));
+    }
+
+    /// Every later request whose path contains `fragment` fails without reaching the
+    /// relay, as if the connection had dropped. `None` restores normal service.
+    pub fn interrupt(&self, fragment: Option<&str>) {
+        *self.interrupt.lock().unwrap() = fragment.map(str::to_owned);
     }
 
     pub fn clear_rewrite(&self) {
@@ -330,6 +339,17 @@ impl Transport for Tap {
         path: &str,
         body: Option<Value>,
     ) -> Result<Value, TransportError> {
+        if self
+            .interrupt
+            .lock()
+            .unwrap()
+            .as_deref()
+            .is_some_and(|fragment| path.contains(fragment))
+        {
+            return Err(TransportError::Unreachable(
+                "interrupted by the test".into(),
+            ));
+        }
         let mut response = self.inner.call(method, path, body.clone()).await?;
         self.calls.lock().unwrap().push(Call {
             method,

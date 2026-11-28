@@ -1659,3 +1659,232 @@ async fn corrupted_key_delivery_gains_nothing_and_triggers_no_traffic() {
     );
     assert_eq!(bob.agent.pairing_state(&pb), Some(&PairingState::Active));
 }
+
+// ---- the relay's current key answer, and resumable setup ------------------------------
+
+/// After a valid pairing, the relay answers a key query for the peer with something the
+/// library rejects. The library keeps its earlier, valid copy, so its cache still looks
+/// fine; the agent must judge the current answer. Each variant halts the pairing, and no
+/// room key or message leaves.
+#[tokio::test(flavor = "multi_thread")]
+async fn rejected_current_key_answer_halts_pairing() {
+    for variant in [
+        "broken-device-signature",
+        "foreign-self-signing-key",
+        "foreign-device-keys",
+    ] {
+        let test = format!("rejected-{variant}");
+        let mut alice = party(&test, "alice").await;
+        let mut bob = party(&test, "bob").await;
+        let mallory = party(&test, "mallory").await;
+        let (pa, pb) = pair(&mut alice, &mut bob).await;
+        // A first exchange, so that Bob's library holds a valid copy of Alice's keys.
+        assert_eq!(
+            deliver(&mut alice, &pa, &mut bob, &Envelope::request(request()))
+                .await
+                .len(),
+            1
+        );
+        assert_eq!(
+            deliver(&mut bob, &pb, &mut alice, &Envelope::reply(reply()))
+                .await
+                .len(),
+            1
+        );
+
+        let published = mallory
+            .tap
+            .raw(
+                Method::Post,
+                "/_matrix/client/v3/keys/query",
+                Some(json!({ "device_keys": { &mallory.account.user_id: [] } })),
+            )
+            .await
+            .unwrap();
+        let (a, m) = (alice.account.clone(), mallory.account.clone());
+        bob.tap.rewrite(move |path, response| {
+            if !path.contains("/keys/query") || response["device_keys"].get(&a.user_id).is_none() {
+                return;
+            }
+            match variant {
+                // Alice's own device keys with one key altered: the self-signature fails.
+                "broken-device-signature" => {
+                    let keys = response["device_keys"][&a.user_id][&a.device_id]["keys"]
+                        .as_object_mut()
+                        .unwrap();
+                    let curve = keys
+                        .keys()
+                        .find(|k| k.starts_with("curve25519:"))
+                        .unwrap()
+                        .clone();
+                    let mallory_curve = published["device_keys"][&m.user_id][&m.device_id]["keys"]
+                        [format!("curve25519:{}", m.device_id)]
+                    .clone();
+                    keys.insert(curve, mallory_curve);
+                }
+                // A genuine self-signing key, but another account's.
+                "foreign-self-signing-key" => {
+                    response["self_signing_keys"][&a.user_id] =
+                        published["self_signing_keys"][&m.user_id].clone();
+                }
+                // Another account's genuine device keys filed under Alice's device ID.
+                _ => {
+                    response["device_keys"][&a.user_id][&a.device_id] =
+                        published["device_keys"][&m.user_id][&m.device_id].clone();
+                }
+            }
+        });
+        let sends_before = bob
+            .tap
+            .calls()
+            .iter()
+            .filter(|c| c.path.contains("/send/"))
+            .count();
+        let keys_before = bob
+            .tap
+            .calls()
+            .iter()
+            .filter(|c| c.path.contains("/sendToDevice/"))
+            .count();
+        let sent = bob.agent.send(&pb, &Envelope::reply(reply())).await;
+        let why = binding_failure(sent);
+        assert!(
+            matches!(
+                why,
+                BindFailure::RejectedKeyAnswer | BindFailure::DeviceKeyMismatch
+            ),
+            "{variant}: {why:?}"
+        );
+        assert!(is_suspended(bob.agent.pairing_state(&pb)), "{variant}");
+        let calls = bob.tap.calls();
+        assert_eq!(
+            calls.iter().filter(|c| c.path.contains("/send/")).count(),
+            sends_before,
+            "{variant}"
+        );
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|c| c.path.contains("/sendToDevice/"))
+                .count(),
+            keys_before,
+            "{variant}"
+        );
+
+        // The halt is durable: it is still there after a restart with an honest relay.
+        bob.tap.clear_rewrite();
+        let Party {
+            account,
+            tap,
+            agent,
+            dir,
+        } = bob;
+        drop(agent);
+        let agent = open(&account, &tap, &dir).await;
+        assert!(
+            is_suspended(agent.pairing_state(&pb)),
+            "{variant}: halt was not kept"
+        );
+    }
+}
+
+/// First-time setup is cut off after the library saved the new identity locally but
+/// before it was published (first case), or after the identity was published but before
+/// this device's signature was (second case). Reopening the same store finishes the same
+/// setup: the identity is not rotated, and a peer can then bind the agent.
+#[tokio::test(flavor = "multi_thread")]
+async fn interrupted_first_setup_is_resumed_on_reopen() {
+    for (n, cut) in ["/keys/device_signing/upload", "/keys/signatures/upload"]
+        .into_iter()
+        .enumerate()
+    {
+        let test = format!("setup-{n}");
+        let account = register(relay(), &format!("{test}-alice"), "ALICEDEVICE").await;
+        let dir = scratch(&format!("{test}-alice"));
+        let tap = Tap::new(&account);
+        let open_once = || {
+            Agent::open(
+                tap.clone(),
+                &account.user_id,
+                &account.device_id,
+                &dir,
+                "synthetic-store",
+                Some(&account.password),
+            )
+        };
+
+        tap.interrupt(Some(cut));
+        let first = open_once().await;
+        assert!(
+            first.is_err(),
+            "{cut}: setup reported success although it was cut off"
+        );
+        drop(first);
+        let uploads = |fragment: &str| {
+            tap.calls()
+                .iter()
+                .filter(|c| c.path.contains(fragment))
+                .count()
+        };
+        let identity_uploads_before = uploads("/keys/device_signing/upload");
+
+        tap.interrupt(None);
+        let agent = open_once().await.unwrap();
+        let pin = agent.pin().await.unwrap();
+        // The relay shows the identity the store already held: published now if it was
+        // not, and never replaced by a second one.
+        let published = tap
+            .raw(
+                Method::Post,
+                "/_matrix/client/v3/keys/query",
+                Some(json!({ "device_keys": { &account.user_id: [] } })),
+            )
+            .await
+            .unwrap();
+        let master = published["master_keys"][&account.user_id]["keys"]
+            .as_object()
+            .unwrap();
+        assert_eq!(
+            master.values().next().unwrap(),
+            &json!(pin.master_key),
+            "{cut}"
+        );
+        assert!(
+            uploads("/keys/device_signing/upload") <= identity_uploads_before + 1,
+            "{cut}"
+        );
+
+        // A third open finds everything in place and uploads nothing.
+        drop(agent);
+        let before = (
+            uploads("/keys/device_signing/upload"),
+            uploads("/keys/signatures/upload"),
+        );
+        let agent = open_once().await.unwrap();
+        assert_eq!(
+            (
+                uploads("/keys/device_signing/upload"),
+                uploads("/keys/signatures/upload")
+            ),
+            before,
+            "{cut}"
+        );
+        assert_eq!(agent.pin().await.unwrap(), pin);
+
+        // And a peer can bind it: its device is signed by the published identity.
+        let mut alice = Party {
+            account: account.clone(),
+            tap: tap.clone(),
+            agent,
+            dir: dir.clone(),
+        };
+        let mut bob = party(&test, "bob").await;
+        let (pa, _pb) = pair(&mut alice, &mut bob).await;
+        assert_eq!(
+            deliver(&mut alice, &pa, &mut bob, &Envelope::request(request()))
+                .await
+                .len(),
+            1
+        );
+    }
+}

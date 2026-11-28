@@ -108,7 +108,11 @@ An agent identity is one Matrix account with exactly one device and a
 [cross-signing](https://spec.matrix.org/v1.19/client-server-api/#cross-signing) identity. When an agent is set up it creates that
 identity once, signs its device with it, and publishes the public parts; the private keys
 stay in the library's encrypted local store. The relay may require the account password
-for that one upload; the agent uses it once and does not keep it.
+for that one upload; the agent uses it once and does not keep it. On every start the
+agent establishes from the relay's answer, not from the presence of local keys, that the
+identity is published and has signed its device. A first setup that was cut off is
+finished with the same identity; the agent never replaces an identity on its own, and
+stops if the relay shows a different one for its account.
 
 The **pin** of a peer is what the owner received out of band, four public values:
 
@@ -177,7 +181,11 @@ Rules:
 - P11. **The relay's answer must be complete.** When the agent re-checks a peer, the
   relay's key answer itself MUST contain the account's cross-signing keys and exactly the
   pinned device. A missing or partial answer is a failed check, never a reason to fall
-  back on what the library remembers.
+  back on what the library remembers. The answer must also be valid in itself: the
+  library's signature checks are applied to the device keys and to the identity's
+  signature over them as the relay just sent them, and what the library holds afterwards
+  must be exactly that answer. A library that keeps its earlier copy after rejecting an
+  update does not thereby show that the current answer was acceptable.
 
 ### 4.1 Session binding
 
