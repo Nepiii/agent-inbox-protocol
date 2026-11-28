@@ -115,9 +115,14 @@ the sharing strategy alone.
 
 **Finding 3: the SDK does not reject replayed room events.** A genuine Megolm event
 re-delivered under a new event ID decrypted again. The Matrix specification assigns
-replay protection to the client. The agent now accepts, per session, only a message
-index higher than any it accepted before, stored durably (spec T4). The index is read
-by the library from the authenticated ciphertext.
+replay protection to the client. The agent therefore keeps, for each local pairing and
+authenticated Megolm session, the highest message index it has admitted, and admits only
+a strictly higher one, advancing the mark durably before the envelope is handed on (spec
+T4). The index is read by the library from the authenticated ciphertext. Consequences,
+all accepted for the pilot: admission is at most once, so a message is lost if the agent
+stops between the advance and the hand-over; a genuine message that the relay delivers
+after a later one is dropped; one mark is retained per usable session; and missing or
+unreadable marks halt the pairing.
 
 **What neither trust model protects against:** a compromised endpoint or stolen keys
 (the identity keys sit in the same store as the device keys); the relay's view of
@@ -126,10 +131,10 @@ relay or by anyone who can reset an account.
 
 | Evidence | Status |
 |---|---|
-| T7 with cross-signing (N4) | Demonstrated on the #4 branch, unreviewed: correct peer and room accepted; wrong master key, wrong device key, substituted keys, hidden second device, visible second device, identity reset, moved, tampered and replayed events refused; room keys sent to the pinned device only. |
-| Encrypted SQLite store (N6) | Demonstrated on the #4 branch, unreviewed: opens only with its passphrase; same identity and working pairing after restart. |
-| Relay under test (N5) | Demonstrated against Synapse 1.165.0 only, on the #4 branch. That server's licence is not approved (section 4 item 5), so a permissively licensed homeserver is being evaluated; nothing is claimed for any other server. |
-| Dependency licences (N7) | **Open.** The dependency gate refuses 33 crates of the Rust tree. Unicode-3.0, Zlib, BSL-1.0 and CDLA-Permissive-2.0 (26 crates, permissive) are being handled by a separate, reviewed policy change. MPL-2.0 (7 crates the Matrix SDK itself depends on: `as_variant`, `eyeball`, `eyeball-im`, `readlock`, `readlock-tokio`, `imbl`, `imbl-sized-chunks`) is a licence-policy decision for the owner. #4 cannot merge before it is made, and those crates are never patched or vendored. |
+| T7 with cross-signing (N4) | Run on the #4 branch, **not reviewed and not accepted as demonstrated**: correct peer and room accepted; wrong master key, wrong device key, substituted keys, hidden second device, visible second device, identity reset, moved, tampered and replayed events refused; room keys sent to the pinned device only. Still owed there: the replay cases of spec T4 (restart from disk, reordering, unavailable state) and the empty-recipient case of B7. |
+| Encrypted SQLite store (N6) | Run on the #4 branch, not reviewed: opens only with its passphrase; same identity and working pairing after restart. |
+| Relay under test (N5) | The findings above were produced against Synapse 1.165.0. That server's licence is not approved (section 4 item 5), so the committed tests are being moved to Tuwunel 1.9.4 (Apache-2.0, release binary with a published SHA-256); a first run there passes 18 of 19 tests, the remaining one being a test that does not yet search that server's storage layout. Nothing is claimed for any other server. |
+| Dependency licences (N7) | **Open.** With the policy on `main` after #15 (Unicode-3.0, Zlib, BSL-1.0 and CDLA-Permissive-2.0 allowed), the draft lockfile on the #4 branch is still refused for 7 crates under MPL-2.0 that the Matrix SDK itself depends on (`as_variant`, `eyeball`, `eyeball-im`, `readlock`, `readlock-tokio`, `imbl`, `imbl-sized-chunks`). Whether MPL-2.0 is admitted for unmodified dependencies is a licence-policy decision for the owner. The lockfile is a draft and is not accepted by this record; #4 cannot merge before the decision, and those crates are never patched or vendored. |
 | XMTP hands-on | Not done. Everything in the XMTP column is from its documentation and repository, not from running it. |
 
 ## 6. When to reopen

@@ -55,13 +55,33 @@ Matrix references are to
 - T3. An agent MUST encrypt only to the pinned device of the peer and MUST accept
   incoming events only under the session binding in section 4.1. The relay controls
   membership and device lists, so neither is trusted.
-- T4. An agent MUST reject replayed room events. The Matrix spec gives this duty to the
-  client ("clients must guard against replay attacks by keeping track of the ratchet
-  indices of Megolm sessions"), and the library may not do it: within one Megolm session
-  the agent accepts a message only if its message index is higher than that of every
-  message it accepted before, keeps the highest index durably, and reads the index
-  through the library from a ciphertext that has just authenticated. R6 in section 6
-  applies in addition.
+- T4. **Replayed room events.** The Matrix spec gives this duty to the client ("clients
+  must guard against replay attacks by keeping track of the ratchet indices of Megolm
+  sessions"), and the library may not do it. The agent keeps a **high-water mark**: for
+  each local pairing and each Megolm session accepted for it under 4.1, the highest
+  message index admitted so far.
+  1. The mark is consulted only after the event passed B1 to B4 and its decrypted payload
+     is this protocol's event for that pairing room. The index is read through the
+     library from the ciphertext that just authenticated.
+  2. An index that is not strictly higher than the mark is dropped. This includes a
+     genuine message that arrives after a later one: the relay's ordering is not trusted,
+     so a lower index is never admitted, seen before or not.
+  3. Otherwise the agent advances the mark **durably** (written and synced to stable
+     storage, replacing the old value atomically) and only then hands the envelope on.
+     Compare and advance are one step; two deliveries of one index cannot both pass.
+  4. Admission is therefore at most once. If the agent stops between the durable advance
+     and the hand-over, that message is lost and is not admitted again.
+  5. A mark is kept for as long as its session key remains usable by the agent. Marks
+     are stored with the pairing they belong to; they are never cleared while the
+     pairing exists.
+  6. If the marks of a pairing are missing, unreadable or cannot be written, the agent
+     accepts nothing for that pairing and halts it. A new pairing uses a new room, so
+     the old sessions are not accepted for it (B4). A store restored from an older copy
+     cannot be detected by the agent; that is a compromise of the owner's machine
+     (threat model R-5).
+
+  T4 is transport admission. R6 in section 6 is separate: it is the request-level
+  replay marker and applies to what T4 admitted.
 - T5. An agent MUST NOT upload room keys to
   [server-side key backup](https://spec.matrix.org/v1.19/client-server-api/#server-side-key-backups),
   and MUST NOT answer key requests or share keys with any device other than the pinned one.
@@ -123,10 +143,16 @@ Rules:
   performed by the library; the result is the same pin, and 4.1 applies unchanged.
 - P4. Each pairing has a local `pairingId`. Rules and approval records refer to it. It is
   never sent.
-- P5. **Halt on change.** A replaced identity (new master key), a changed device key, or
-  any additional device on the peer's account, including one signed by the pinned
-  identity, halts the pairing: nothing more is sent to or accepted from that peer until
-  the owners pair again. The agent tells its owner. It never re-verifies by itself.
+- P5. **Halt on observed change, fail closed on missing information.** When the agent
+  observes a replaced identity (new master key), a changed device key, or any
+  additional device on the peer's account, including one signed by the pinned identity,
+  it halts the pairing: nothing more is sent to or accepted from that peer until the
+  owners pair again. The same happens when expected identity or device information is
+  missing or does not match. The agent tells its owner and never re-verifies by itself.
+  A hostile relay can conceal a new device, a room member or an identity reset from the
+  agent. The guarantee is therefore not that every change on the relay is detected, but
+  that whatever is hidden gains nothing: no key is sent to it (B7) and nothing from it
+  is accepted (B2 to B4).
 - P6. Events that fail the session binding in 4.1, including any from an unpaired sender,
   are dropped without any reply.
 - P7. Either owner can revoke a pairing locally. Revocation takes effect at once and
@@ -166,9 +192,17 @@ comparisons with the pin and fails closed on anything missing, changed or mismat
   no rule lookup, no reply.
 - B7. **Recipients.** Before sending, the agent re-checks B1 against the relay's current
   answer and halts on any difference (P5). It asks the library to share the room key
-  with verified devices only, then inspects the recipients the library actually chose:
-  if any is not the pinned device of the pinned account, nothing is sent and the pairing
-  halts. This applies to both agents.
+  with verified devices only, and then inspects what the library actually prepared:
+  - If a room key has to be shared, the recipients MUST be exactly the pinned device of
+    the pinned account: not more, not fewer, not none. Anything else sends nothing and
+    halts the pairing.
+  - If the library prepares no key message, that is acceptable only when the message
+    will be encrypted under a Megolm session whose key this agent has itself already
+    sent to that same bound device. An empty recipient list is otherwise not evidence
+    of anything: the agent sends nothing and halts. In particular, before the first
+    key has been shared, "no eligible recipient" is a failure.
+
+  This applies to both agents.
 
 A second device is refused even when the pinned identity signed it. Cross-signing would
 allow it; 0.1 does not (decision Q4), so that a stolen identity key cannot add a
@@ -430,12 +464,19 @@ What the relay necessarily sees for each message ([example](examples/relay-view.
 | Event type `m.room.encrypted`, algorithm, Megolm session ID. Also the sender's device ID and Curve25519 key if the library sends the deprecated `device_id` and `sender_key` fields (Matrix: SHOULD still be sent) | Required by [`m.room.encrypted`](https://spec.matrix.org/v1.19/client-server-api/#mroomencrypted). |
 | Ciphertext length; time and frequency of messages | Unavoidable without padding or cover traffic. |
 | Room membership and state; device public keys; account data the agent uploads | Stored by the homeserver in cleartext. |
-| Each account's public cross-signing keys, the signatures on its device, and each agent's signature over its peer's master key | Needed for cross-signing. The last one tells the relay that A verified B; it already sees that they share a room. |
 | IP addresses of both agents | Network layer. |
+
+In addition, once per agent and once per pairing, not per message:
+
+| Visible to the relay at setup and pairing | Why |
+|---|---|
+| Each account's public cross-signing keys and the signature on its device (agent setup) | Cross-signing, as used by this Matrix binding. Another transport binding would not have this. |
+| Each agent's signature over its peer's master key (pairing) | The library publishes the verification. It tells the relay that A verified B. The relay already sees that A and B share a room; this adds that the relationship was confirmed by the owners. For the pilot the relay is local and run by the pilot itself (Q3); this must be reconsidered before any hosted relay. |
 
 The exact cleartext fields depend on the library chosen in #4. The relay capture test in
 #4 lists the fields the pinned library version emits and fails on any field outside
-that list.
+that list. It also captures the cross-signing and verification-signature uploads, so
+that this table is checked against what was actually sent.
 
 To keep this minimal an agent MUST:
 
