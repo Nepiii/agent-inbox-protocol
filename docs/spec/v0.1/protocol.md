@@ -302,6 +302,7 @@ This is the local contract for #5; only the parts marked "sent" leave the machin
 |---|---|---|---|
 | `id` | yes | no | Local identifier. |
 | `project` | yes | yes, in provenance | Exactly one project scope. |
+| `answers` | yes | no | The request types (section 6) this fact may be used to answer. A non-empty list of registered types. |
 | `statement` | yes | only as reply text | The fact. |
 | `provenance.source` | yes | yes | Owner-chosen reference to the record the fact came from. A reference, never content; choose labels that are safe to disclose. |
 | `provenance.recordedAt` | yes | yes | RFC 3339 UTC time the source recorded it. |
@@ -311,6 +312,19 @@ This is the local contract for #5; only the parts marked "sent" leave the machin
 - F1. A fact without a project or without provenance MUST NOT be used in a reply.
 - F2. `reviewed` and `synonyms` may change which decision applies or which in-scope fact
   matches. They never widen the scope.
+- F3. **The request type is a boundary the owner sets.** The requester chooses the
+  `type` of a request, so the type alone protects nothing. What protects a fact is its
+  `answers` list: a fact is in scope for a request only if its `project` equals the
+  request's `project` **and** its `answers` contains the request's `type`. A billing
+  fact that lists only `billing.question` cannot be obtained by asking a `fact.lookup`.
+- F4. `answers` is validated when facts are loaded, not when a question arrives. A fact
+  whose `answers` is missing, empty, not a list, or names an unregistered type is
+  rejected at load and answers nothing.
+- F5. **Listing a fact under two types means it is released under the more permissive
+  of the two rules.** If a fact lists `fact.lookup` and `billing.question`, and the
+  owner's rules make the first `auto` and the second `needs-approval`, a peer gets it
+  automatically by asking a `fact.lookup`. List a fact under a type only if its release
+  rule for that type is acceptable for that fact.
 
 ## 8. Decision, reply and release
 
@@ -331,7 +345,7 @@ The receiver MUST perform these steps in this order and stop at the first failur
 | 1 | Decrypt and apply the session binding (4.1). Failure: drop, no response. | no |
 | 2 | Validate, in this order: `kind`; a usable request ID (R5); `aip` version and extension; every required metadata field and its format; validity (R3, R8). Then claim the request in one transaction (R6): repeat, drop; limit reached (R7), refuse; otherwise record the marker. | no |
 | 3 | Look up the rule for (pairing, `type`, `project`) in the rule table. `refuse` or no rule: send the refusal. | no |
-| 4 | Retrieve, restricted to facts whose `project` equals the request's `project`. | yes, that project only |
+| 4 | Retrieve, restricted to facts whose `project` equals the request's `project` and whose `answers` contains the request's `type` (F3). No other fact is read. | yes, that project and type only |
 | 5 | Compose the reply. Every statement used carries provenance in the same project (F1). | no |
 | 6 | Release through the gate in 8.5: `auto` goes straight to the gate, `needs-approval` is held for the owner first (8.4). | no |
 
