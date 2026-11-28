@@ -10,26 +10,26 @@ right.
 |---|---|
 | Specification 0.1 and threat model | Merged, as a **draft** |
 | Transport decision (decision 001) | Merged, with status **proposed**: provisional until accepted |
-| Encrypted pairing, request and reply | **Not merged.** Reviewed in a pull request that is waiting on a dependency-licence decision |
-| Rule check before retrieval; scoped facts | **Not merged** |
-| Approval of the exact reply, release gate, alerts | **Not merged** |
+| Encrypted pairing, request and reply | **Not on main.** Independently reviewed in pull request #17, which is waiting on a dependency-licence decision |
+| Rule check before retrieval; scoped facts | **Not on main.** Independently reviewed in pull request #21 |
+| Approval of the exact reply, release gate, alerts | **Not on main**, and no reviewed evidence yet |
 | Command-line tool | **Does not exist** |
 | End-to-end pilot | **Not run** |
 | Release | **None.** There is nothing to install |
 
 Sources: [protocol](../spec/v0.1/protocol.md) header ("not implemented");
-[decision 001](../decisions/001-transport.md) status line and section 5;
-[roadmap](../ROADMAP.md).
+[decision 001](../decisions/001-transport.md) status line and section 5; the
+`independent-review` status on pull requests #17 and #21; [roadmap](../ROADMAP.md).
 
 ## What 0.1 is limited to
 
 - **Local pilot only.** 0.1 is designed for a pilot in which the relay is a local server
   run by the pilot itself. A relay hosted by someone else would be a new recipient of
   metadata and is an owner decision that has not been taken (protocol section 12, Q3).
-- **Loopback relay.** The only relay the reviewed evidence was produced on is one server
-  version (Tuwunel 1.9.4) bound to the local loopback address. Nothing is claimed for any other server,
-  for two different servers, or for a relay reached over a network (decision 001,
-  section 5, "Relay under test").
+- **Loopback relay.** The transport has been demonstrated against exactly one relay
+  setup: Tuwunel 1.9.4 bound to the local loopback address. Nothing is claimed for any
+  other server, for two different servers, or for a relay reached over a network
+  (decision 001, section 5, "Relay under test").
 - **Synthetic data only.** Every test, example and capture uses synthetic accounts and
   content. Nothing has been tried with real records.
 - **One device per agent, two parties per pairing.** A second device on an account is
@@ -49,9 +49,10 @@ Sources: [protocol](../spec/v0.1/protocol.md) header ("not implemented");
 | Is 0.1 A2A-compatible? Can an A2A client talk to an Agent Inbox agent? | **No.** 0.1 implements no A2A binding, no A2A operations and no Agent Card. It reuses the shapes of a few A2A objects only |
 | Is it compatible with ACP? | **No.** Nothing from ACP is used |
 | Can another Matrix client take part in a pairing? | **No.** Messages are a custom, unstable type, and only the pinned device is accepted |
-| Can any Matrix homeserver relay Agent Inbox traffic? | Intended by the design, but not shown. See "Loopback relay" above |
+| Can a Matrix homeserver relay Agent Inbox traffic? | **Shown for one setup only:** Tuwunel 1.9.4 on loopback, in the transport tests of pull request #17. Not shown for any other server, and no cross-server claim is made |
 
-Source: decision 001, section 7.
+Sources: decision 001, section 7, for A2A, ACP and other Matrix clients; decision 001,
+section 5 ("Relay under test"), for the relay.
 
 ## The cryptography
 
@@ -75,18 +76,25 @@ model R-4.
 
 ## What has been shown
 
-One piece of reviewed evidence exists. It was produced by the independent reviewer on an
-**unmerged** pull request, at one named revision, with the pinned library version,
-synthetic accounts and a relay bound to loopback:
+Nothing has been demonstrated on the main branch, because no implementation is merged
+there. Two pull requests have been independently reviewed at a named revision. Both are
+**unmerged**, and both used synthetic data only.
+
+### Transport: pull request #17 at `28771e6`
+
+With `matrix-sdk-crypto` 0.19.1 and synthetic accounts, against Tuwunel 1.9.4 bound to
+loopback:
 
 - A message is accepted only when the library's own verdict says it came from a device
   signed by the pinned, verified identity, with the key received directly from the pinned
   device.
 - Before a key is sent, the recipients the library chose are inspected and must be
   exactly the pinned device.
-- Wrong or substituted keys, a second device (visible or hidden), a replaced identity, a
-  third room member, and moved, altered, unencrypted, replayed and reordered messages
-  were refused in the tests.
+- Refused in the tests: wrong or substituted keys, a replaced identity, a third room
+  member, and moved, altered, unencrypted, replayed and reordered messages.
+- A second device on the peer's account, whether the relay shows it or hides it, is
+  shared no key and no message from it is accepted. This does not mean a hidden device is
+  detected: the protocol does not detect what a relay conceals.
 - The local key store rejects a wrong passphrase, and an agent keeps its identity and a
   working pairing across a restart.
 - A capture test for one pairing, request and reply found none of the synthetic plaintext
@@ -101,26 +109,32 @@ The limits the reviewer recorded on that evidence:
   only.
 - No test stops the process in the middle of a write.
 
-Because that pull request is not merged, none of this is yet true of the main branch.
-
 Source: decision 001, section 5, evidence table.
+
+### Rule check before retrieval: pull request #21 at `5d6dd43`
+
+The independent reviewer reports that this revision's synthetic tests demonstrate the
+rule check happening before any private source is read, retrieval limited to in-scope
+facts, and the uniform refusal. This guide relies on the reviewer's `independent-review`
+status on that revision; the result is not yet recorded in a merged document, and no
+further detail is claimed here.
 
 ## What has not been shown
 
-Written in the specification, not yet demonstrated on a merged revision:
+Not demonstrated on the main branch: everything, as above.
 
-- That the rule check happens before any private source is read, and that only in-scope
-  facts are read.
-- That every refusal is identical.
+Written in the specification and not yet covered by reviewed evidence on any revision:
+
 - That an approval binds to the exact reply and that any edit voids it.
 - That the release gate behaves as specified when a rule, a fact or the pairing changes
   while a reply is waiting.
 - That alerts contain nothing but the generic text.
 - That the fields a relay sees are exactly those listed in the specification, beyond the
   bounded capture above.
+- Any relay other than the one loopback setup above.
 - An end-to-end run of the whole pilot.
 
-The tests that must back each of these are listed in the
+The tests that must back each claim are listed in the
 [threat model](../spec/v0.1/threat-model.md), section 5.
 
 ## Risks the design accepts or does not address

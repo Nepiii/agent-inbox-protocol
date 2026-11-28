@@ -7,9 +7,10 @@ differ, the specification is right and this guide has a bug.
 
 > **Status, read this first.** Version 0.1 is a draft design for a local pilot. The
 > specification is merged. **No implementation is merged yet**, there is no command-line
-> tool, and nothing has been released. Most of what this guide describes is how the
-> protocol is designed to behave, not something that has been demonstrated. The
-> [limits page](limits.md) says exactly what has been shown so far and what has not.
+> tool, and nothing has been released. What this guide describes is how the protocol is
+> designed to behave. Nothing has been demonstrated on the main branch; the
+> [limits page](limits.md) says what has been shown on reviewed, unmerged revisions and
+> what has not been shown at all.
 
 ## What it is
 

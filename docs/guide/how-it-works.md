@@ -98,8 +98,8 @@ Specified in: sections 7 (F3, F5), 8.1, 8.2 and 8.3 (D1).
 
 | Decision | What happens |
 |---|---|
-| Automatic | The reply goes to the release gate and, if nothing has changed, is sent |
-| Needs approval | The reply is held on the owner's machine until the owner approves or declines it |
+| Automatic | The reply goes to the release gate and is sent only if the gate's checks on the current state permit it |
+| Needs approval | The reply is held on the owner's machine until the owner approves or declines it, and then goes through the same gate |
 | Refuse | The uniform refusal is sent. Nothing private was read |
 
 A rule can also require that every fact used has been reviewed by the owner; if one has
@@ -107,7 +107,7 @@ not, an automatic decision becomes "needs approval".
 
 The reply does not tell the asker whether it was released automatically or approved.
 
-Specified in: sections 8.1 and 8.3 (D5).
+Specified in: sections 8.1, 8.3 (D5) and 8.5.
 
 ## 5. Approval of the exact reply
 
@@ -119,18 +119,29 @@ When a reply needs approval:
   machine.
 - If the reply is edited in any way afterwards, the approval no longer matches, counts
   for nothing, and the reply stays held until the owner approves the new version.
-- The owner can decline. The held reply is destroyed and the asker gets the same uniform
-  refusal as in every other case.
+- The owner can decline. The held reply is destroyed, and the decline goes through the
+  release gate like everything else.
 - The approval record never leaves the owner's machine, and nothing sent to the peer
   claims that an approval happened.
 
-Just before anything is sent, automatic or approved, a final **release gate** re-checks
-the current state: the pairing has not been revoked, the request has not expired, the
-rule still allows it, and every fact used still exists and is still in scope. If the
-pairing was revoked or the request expired, nothing is sent at all. If the rule now
-refuses, or a fact used no longer exists or is no longer in scope, the reply is refused,
-not rewritten. If the rule now requires approval, the reply is held for the owner. What
-is encrypted is the same stored copy that was checked.
+### The release gate
+
+Just before anything is sent, whether an automatic reply, an approved reply or a refusal
+after a decline, a final **release gate** re-checks the current state. In order:
+
+| The gate finds | Result |
+|---|---|
+| The pairing has been revoked, or the message can no longer be tied to the pinned peer | **Nothing is sent**, not even a refusal |
+| The request has expired | **Nothing is sent**, not even a refusal |
+| The stored reply does not belong to this request or names a source outside the requested project; or a fact used in it no longer exists, has been replaced, or is no longer in scope for this project and request type | The stored reply is refused, not rewritten. An approval does not override this. A replaced fact counts even if the replacement would have the same scope |
+| The rule now refuses, or there is no rule any more | Refused |
+| The owner declined | Refused |
+| The rule requires approval and there is no matching approval of this exact reply | Held for the owner |
+| Otherwise | The stored reply is sent |
+
+So an asker gets the uniform refusal after a decline only if the pairing still holds and
+the request has not expired; otherwise the asker gets nothing. What is encrypted is the
+same stored copy that was checked.
 
 Once a reply has been released it cannot be recalled.
 
@@ -138,8 +149,10 @@ Specified in: sections 8.4 (A1 to A5) and 8.5 (G1 to G12).
 
 ## 6. Alerts
 
-When a reply is waiting for approval, the agent may notify the owner through a service
-off the owner's machine, such as push, email or chat. That alert is **generic**: a fixed
+The specification allows, but does not require, an agent to notify the owner through a
+service off the owner's machine, such as push, email or chat, when a reply is waiting for
+approval. This describes a rule for any such notification; no notification service or
+adapter is offered by this project. That alert is **generic**: a fixed
 sentence saying an item is waiting. It contains no question or reply text, no peer, no
 project, no request type and no identifier that the service could link to a pairing. The
 alert carries no action; approving happens only in the local agent. No alert is sent for

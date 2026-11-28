@@ -10,7 +10,8 @@ Two things to keep in mind while reading it:
   mean the item cannot be guessed from timing or size.
 - **This is the design, not a measured result.** The threat model says of itself that
   nothing in it is proven until its tests exist and pass on a named revision. What has
-  been checked so far is on the [limits page](limits.md#what-has-been-shown).
+  been checked so far, and on which unmerged revisions, is on the
+  [limits page](limits.md#what-has-been-shown).
 
 ## The relay
 
@@ -35,7 +36,7 @@ A relay can also interfere:
 |---|---|
 | Drop or delay messages | Nothing. A relay can deny service |
 | Replay or reorder messages | A replayed or out-of-order message is never accepted twice or out of order. The cost is that a genuine message delivered late can be lost |
-| Add a device or a member, or swap an account's identity, openly or hidden | If the agent sees it, the pairing stops. If the relay hides it, the addition receives no key and nothing from it is accepted. The hiding itself is not detected |
+| Add a device or a member, or swap an account's identity, openly or hidden | If the agent sees it, the pairing stops. If the relay hides it, the hiding is not detected; the addition is sent no key and nothing from it is accepted |
 | Alter a message or move it to another room | The message fails authentication, or does not match the pairing, and is dropped |
 
 The exact fields a relay sees in clear text depend on the encryption library version, so
@@ -70,15 +71,17 @@ Specified in: threat model 3.2 and risks R-3, R-7; protocol sections 7 and 8.3 (
 
 ## A notification service
 
-If the owner chooses to be alerted through push, email or chat:
+The design allows an optional alert through push, email or chat; no such service or
+adapter is offered by this project. If one were used:
 
 | The service can see | The service cannot see |
 |---|---|
 | That this owner has something to review, and when | The question or the reply |
 | How often alerts happen | The peer, project, request type, outcome, or any identifier of the pairing |
 
-A service that suppresses an alert only delays the owner: the reply stays held and is
-destroyed when the request expires. A forged alert does nothing, because an alert carries
+A service that suppresses or delays an alert cannot cause anything to be released: the
+reply stays held and is destroyed when the request expires. It can mean the owner does
+not find out in time, so the asker gets no answer. A forged alert does nothing, because an alert carries
 no action. Matrix's own push notifications are not used, because a push gateway would
 learn identifiers that point to the pairing.
 
