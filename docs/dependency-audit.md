@@ -1,0 +1,109 @@
+# Dependency audit gate
+
+`scripts/dependency-audit.sh` runs in the required `ci` job on every pull request,
+on `main`, daily and on manual dispatch. It exits `0` for a clean result, `1` for
+findings (an advisory match or a policy violation) and `2` when a tool, registry
+or advisory feed could not be trusted. Anything other than `0` blocks the merge.
+
+This gate checks dependency inputs. It proves nothing about protocol behaviour.
+
+## What is accepted
+
+| Ecosystem | Accepted input | Everything else |
+|-----------|----------------|-----------------|
+| Rust | `Cargo.toml` with a tracked `Cargo.lock` that covers it | fails |
+| Python | `requirements*.txt` containing only `name==version --hash=sha256:<digest>` entries | fails |
+| Any other manifest or lockfile type | none | fails until an audit is added by a reviewed change |
+
+With no manifests at all the gate says so explicitly and passes.
+
+## Checks
+
+- **Inputs.** Manifests and locks must be regular tracked files inside the
+  checkout. Symlinked inputs are refused.
+- **Rust.** Every lock entry must come from crates.io with a SHA-256 checksum.
+  Git dependencies, other registries, `registry`/`git` keys, `[patch]`/`[replace]`,
+  tracked `.cargo/config` and path dependencies that are not tracked packages in
+  the checkout are refused from the file contents, before Cargo runs. A pinned
+  Cargo then runs `cargo metadata --locked` from an empty working directory with
+  its own `CARGO_HOME`; the gate refuses to run if any Cargo configuration is on
+  that lookup path, so configuration in the checkout or the owner's home is never
+  read. Cargo refuses a stale lock and verifies checksums. Nothing is compiled
+  and no build script runs.
+- **Python.** Lock files are verified for Python 3.12 on Linux. Includes,
+  options, URLs, paths, editable installs, extras, markers and ranges are
+  refused. A pinned pip runs a dry-run resolution with
+  `--require-hashes --only-binary :all:` against public PyPI only, which fails if
+  any transitive dependency is not pinned. The gate then downloads each selected
+  wheel from `files.pythonhosted.org`, checks its SHA-256 against the lock and
+  reads name, version and licence from the wheel's own metadata. Nothing is
+  installed by the gate.
+- **Advisories.** The gate downloads the OSV archive for each ecosystem from the
+  official bucket on every run and checks it against the bucket's object
+  metadata (size, MD5, generation), then a pinned OSV-Scanner matches both graphs
+  against it offline, so package names never leave the runner. Any matching
+  advisory fails, at any severity. The scanner's package inventory must equal the
+  lock contents. An archive that is altered, truncated, older than 30 days,
+  dated in the future or unreadable is a failure, not a pass.
+- **Licences.** Every registry package must carry an SPDX expression that the
+  policy in `scripts/dependency-policy.json` fully understands and allows. `OR`
+  needs one alternative that is wholly on the allow-list, `AND` needs both sides.
+  A `<licence> WITH <exception>` term is never eligible itself: it fails alone
+  and under `AND`, but `Apache-2.0 WITH LLVM-exception OR MIT` passes as MIT.
+  The exception must be one of the real SPDX exception identifiers on the
+  reviewed `recognised_exceptions` list; any other exception refuses the whole
+  expression. Listing an exception there never makes it allowed.
+  An expression is refused as a whole if it contains an identifier that is
+  neither allowed nor on the reviewed `recognised_not_allowed` list, a `+`
+  suffix, `LicenseRef-*` or broken syntax. A Python wheel without SPDX metadata
+  needs a reviewed exact-version entry in `python_licence_overrides`.
+
+## Exceptions
+
+There are none: no ignored advisories and no scanner configuration.
+`scripts/osv-scanner-no-exceptions.toml` is deliberately empty and any other
+scanner or source-override configuration in the tree fails the gate. An exception
+needs its own reviewed policy change with an exact advisory, package and version
+scope, a rationale, an owner and an expiry.
+
+## Tools
+
+All tools are pinned by version and SHA-256 in `scripts/tools.sh` and unpacked
+into a temporary directory: OSV-Scanner, Cargo and rustc, and pip (run from its
+wheel). No owner toolchain, cache or configuration is read or modified.
+
+## Installing the Python test lock
+
+`scripts/python-locked-install.sh LOCK` installs one tracked lock into the
+dedicated environment `.venv-test` at the repository root. The lock passes the
+same parser and wheel verification as the gate before anything on disk changes.
+Only the verified wheels are installed, from a local directory, with hash
+checking and no index access, followed by `pip check`. An existing `.venv-test`
+is replaced only if this installer created it; anything else is left untouched
+and the install is refused. The installer does not run the advisory scan; the
+gate does.
+
+## Tests
+
+`scripts/dependency_audit_test.py` builds throwaway repositories and covers the
+clean tree, valid inputs for both ecosystems, an advisory match in each (from a
+synthetic advisory database), missing, invalid and stale locks, unsupported
+manifests, unpinned Python input, unexpected sources, denied and unknown
+licences, and scanner or feed failures. It needs network access to crates.io,
+PyPI and the OSV database bucket.
+
+## Known limits
+
+- Python locks with environment markers are refused, so one lock covers Python
+  3.12 on Linux only.
+- Licences of crates are read from `cargo metadata --locked --all-features`. A
+  lock entry Cargo does not resolve that way cannot be licence-checked and fails
+  the gate rather than passing unverified.
+- A licence that is only available under a `WITH` exception, or under an
+  identifier the policy does not list, is refused until a reviewed policy change.
+- Feed checks prove the archive is the one the official OSV bucket serves and
+  that it is recent and well formed. They cannot prove upstream published every
+  advisory; the minimum record count is a sanity floor, not a completeness proof.
+  MD5 is the only content hash the bucket publishes.
+- The tests print two expected `dependency audit FAILED` lines while checking the
+  command's exit codes.

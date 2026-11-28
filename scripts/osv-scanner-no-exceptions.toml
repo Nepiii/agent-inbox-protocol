@@ -1,0 +1,4 @@
+# Reviewed OSV-Scanner configuration: deliberately empty.
+# No advisory is ignored and no package is overridden. The dependency gate passes
+# this file explicitly and refuses any other scanner configuration in the tree.
+# An exception needs its own reviewed policy change (see docs/dependency-audit.md).
