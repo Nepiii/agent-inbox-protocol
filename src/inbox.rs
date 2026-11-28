@@ -579,12 +579,14 @@ impl<F: FactSource, R: Rules> Responder<'_, F, R> {
             // written with: the owner's clock offset is not something a reply discloses.
             let mut provenance = Vec::new();
             for fact in &used {
-                let Ok(recorded_at) = fact
+                // `checked_to_offset`: a time so close to the end of the representable range
+                // that its UTC form does not exist is refused like any other provenance
+                // that cannot be written out. The unchecked conversion would panic.
+                let utc = fact
                     .provenance
                     .recorded_at
-                    .to_offset(UtcOffset::UTC)
-                    .format(&Rfc3339)
-                else {
+                    .checked_to_offset(UtcOffset::UTC);
+                let Some(Ok(recorded_at)) = utc.map(|t| t.format(&Rfc3339)) else {
                     return Ok(Handled::Refuse);
                 };
                 provenance.push(json!({

@@ -1323,3 +1323,51 @@ fn provenance_time_is_sent_in_utc() {
         "a clock offset was disclosed: {sent}"
     );
 }
+
+/// A recorded time whose UTC form cannot be represented does not crash the agent and is
+/// not sent in some other form: the request is refused. Other facts are unaffected.
+#[test]
+fn a_provenance_time_without_a_utc_form_refuses_the_request() {
+    let mut edge = fact(
+        "fact-edge",
+        PROJECT,
+        &["fact.lookup"],
+        "The pond liner lasts for decades.",
+        &["pond liner"],
+        true,
+    );
+    edge["provenance"]["recordedAt"] = json!("9999-12-31T23:59:59-01:00");
+    let fine = fact(
+        "fact-fine",
+        PROJECT,
+        &["fact.lookup"],
+        "The fence is painted green.",
+        &["fence"],
+        true,
+    );
+    let (facts, rejected) = load_facts(&json!([edge, fine]));
+    assert!(rejected.is_empty(), "{rejected:?}");
+
+    let source = MemoryFacts::new(facts);
+    let table = RuleTable::new(rules()).unwrap();
+    let dir = scratch("utc-edge");
+    let mut markers = MarkerStore::create(&dir.join("markers.json")).unwrap();
+    let mut responder = Responder {
+        facts: &source,
+        rules: &table,
+        markers: &mut markers,
+    };
+    let about_edge = request(
+        "req-1",
+        "fact.lookup",
+        PROJECT,
+        "How long does the pond liner last?",
+    );
+    assert_eq!(
+        responder.handle(PEER, &about_edge, now(), "t").unwrap(),
+        Handled::Refuse
+    );
+    let about_other = request("req-2", "fact.lookup", PROJECT, "What colour is the fence?");
+    let item = released(responder.handle(PEER, &about_other, now(), "t").unwrap());
+    assert_eq!(item.fact_ids, ["fact-fine"]);
+}
