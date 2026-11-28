@@ -15,8 +15,8 @@ use std::{
 };
 
 use agent_inbox::inbox::{
-    load_facts, Claim, Decision, Fact, FactSource, Handled, MarkerError, MarkerStore, MemoryFacts, Outcome, ReadLog,
-    ReleaseItem, Responder, Rule, RuleTable, Rules, SourceError, MAX_LIVE, SKEW,
+    load_facts, Claim, Decision, Fact, FactSource, Handled, MarkerError, MarkerStore, MemoryFacts,
+    Outcome, ReadLog, ReleaseItem, Responder, Rule, RuleTable, Rules, SourceError, MAX_LIVE, SKEW,
 };
 use serde_json::{json, Value};
 use time::{format_description::well_known::Rfc3339, Duration, OffsetDateTime};
@@ -29,9 +29,16 @@ const PEER: &str = "pairing-0001";
 #[derive(Clone, Debug, PartialEq)]
 enum Access {
     /// The rule table was consulted; `allowed` is whether it returned a rule that permits retrieval.
-    Rule { request_type: String, project: String, allowed: bool },
+    Rule {
+        request_type: String,
+        project: String,
+        allowed: bool,
+    },
     /// The fact source was asked for a scope.
-    Source { project: String, request_type: String },
+    Source {
+        project: String,
+        request_type: String,
+    },
 }
 
 type Log = Rc<RefCell<Vec<Access>>>;
@@ -44,8 +51,14 @@ struct SpyRules<R: Rules> {
 impl<R: Rules> Rules for SpyRules<R> {
     fn lookup(&self, pairing_id: &str, request_type: &str, project: &str) -> Option<Rule> {
         let rule = self.inner.lookup(pairing_id, request_type, project);
-        let allowed = rule.as_ref().is_some_and(|r| r.decision != Decision::Refuse);
-        self.log.borrow_mut().push(Access::Rule { request_type: request_type.into(), project: project.into(), allowed });
+        let allowed = rule
+            .as_ref()
+            .is_some_and(|r| r.decision != Decision::Refuse);
+        self.log.borrow_mut().push(Access::Rule {
+            request_type: request_type.into(),
+            project: project.into(),
+            allowed,
+        });
         rule
     }
 }
@@ -57,7 +70,10 @@ struct SpySource<F: FactSource> {
 
 impl<F: FactSource> FactSource for SpySource<F> {
     fn facts(&self, project: &str, request_type: &str) -> Result<Vec<Fact>, SourceError> {
-        self.log.borrow_mut().push(Access::Source { project: project.into(), request_type: request_type.into() });
+        self.log.borrow_mut().push(Access::Source {
+            project: project.into(),
+            request_type: request_type.into(),
+        });
         self.inner.facts(project, request_type)
     }
 }
@@ -69,14 +85,23 @@ fn violations(log: &[Access]) -> Vec<String> {
     let mut allowed_scope: Option<(String, String)> = None;
     for access in log {
         match access {
-            Access::Rule { request_type, project, allowed } => {
+            Access::Rule {
+                request_type,
+                project,
+                allowed,
+            } => {
                 allowed_scope = allowed.then(|| (project.clone(), request_type.clone()));
             }
-            Access::Source { project, request_type } => match &allowed_scope {
-                None => found.push(format!("source read for {project}/{request_type} before any rule allowed it")),
-                Some(scope) if scope != &(project.clone(), request_type.clone()) => {
-                    found.push(format!("source read for {project}/{request_type} outside the allowed scope"))
-                }
+            Access::Source {
+                project,
+                request_type,
+            } => match &allowed_scope {
+                None => found.push(format!(
+                    "source read for {project}/{request_type} before any rule allowed it"
+                )),
+                Some(scope) if scope != &(project.clone(), request_type.clone()) => found.push(
+                    format!("source read for {project}/{request_type} outside the allowed scope"),
+                ),
                 Some(_) => {}
             },
         }
@@ -85,11 +110,15 @@ fn violations(log: &[Access]) -> Vec<String> {
 }
 
 fn source_reads(log: &[Access]) -> usize {
-    log.iter().filter(|a| matches!(a, Access::Source { .. })).count()
+    log.iter()
+        .filter(|a| matches!(a, Access::Source { .. }))
+        .count()
 }
 
 fn rule_lookups(log: &[Access]) -> usize {
-    log.iter().filter(|a| matches!(a, Access::Rule { .. })).count()
+    log.iter()
+        .filter(|a| matches!(a, Access::Rule { .. }))
+        .count()
 }
 
 // ---- synthetic records ---------------------------------------------------------------
@@ -104,11 +133,21 @@ fn now() -> OffsetDateTime {
 }
 
 fn example(name: &str) -> Value {
-    let path = format!("{}/docs/spec/v0.1/examples/{name}.json", env!("CARGO_MANIFEST_DIR"));
+    let path = format!(
+        "{}/docs/spec/v0.1/examples/{name}.json",
+        env!("CARGO_MANIFEST_DIR")
+    );
     serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
 }
 
-fn fact(id: &str, project: &str, answers: &[&str], statement: &str, synonyms: &[&str], reviewed: bool) -> Value {
+fn fact(
+    id: &str,
+    project: &str,
+    answers: &[&str],
+    statement: &str,
+    synonyms: &[&str],
+    reviewed: bool,
+) -> Value {
     json!({
         "id": id, "project": project, "answers": answers, "statement": statement,
         "provenance": { "source": format!("note:{id}"), "recordedAt": "2030-02-10T09:00:00Z" },
@@ -121,10 +160,38 @@ fn fact(id: &str, project: &str, answers: &[&str], statement: &str, synonyms: &[
 fn records() -> Value {
     json!([
         example("fact"),
-        fact("fact-billing", PROJECT, &["billing.question"], "Invoice 7 for the seed order is 120 euros.", &["invoice", "seed order"], true),
-        fact("fact-activity", PROJECT, &["activity.query"], "The owner worked on the seed order on Tuesday evening.", &["seed order", "worked"], true),
-        fact("fact-other", "example-other-project", &["fact.lookup"], "Seed order for the other project is due in May.", &["seed order"], true),
-        fact("fact-draft", PROJECT, &["fact.lookup"], "Greenhouse delivery is planned for April.", &["greenhouse"], false),
+        fact(
+            "fact-billing",
+            PROJECT,
+            &["billing.question"],
+            "Invoice 7 for the seed order is 120 euros.",
+            &["invoice", "seed order"],
+            true
+        ),
+        fact(
+            "fact-activity",
+            PROJECT,
+            &["activity.query"],
+            "The owner worked on the seed order on Tuesday evening.",
+            &["seed order", "worked"],
+            true
+        ),
+        fact(
+            "fact-other",
+            "example-other-project",
+            &["fact.lookup"],
+            "Seed order for the other project is due in May.",
+            &["seed order"],
+            true
+        ),
+        fact(
+            "fact-draft",
+            PROJECT,
+            &["fact.lookup"],
+            "Greenhouse delivery is planned for April.",
+            &["greenhouse"],
+            false
+        ),
     ])
 }
 
@@ -144,7 +211,8 @@ fn request(id: &str, request_type: &str, project: &str, question: &str) -> Value
 const SEED_QUESTION: &str = "What deadline did we agree for the seed order?";
 
 fn scratch(name: &str) -> PathBuf {
-    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("inbox-{name}-{}", std::process::id()));
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("inbox-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir
@@ -168,8 +236,14 @@ impl Bench {
         let read: ReadLog = Arc::new(Mutex::new(Vec::new()));
         let dir = scratch(name);
         Self {
-            rules: SpyRules { inner: RuleTable(rules), log: log.clone() },
-            source: SpySource { inner: MemoryFacts::new(facts).observed(read.clone()), log: log.clone() },
+            rules: SpyRules {
+                inner: RuleTable(rules),
+                log: log.clone(),
+            },
+            source: SpySource {
+                inner: MemoryFacts::new(facts).observed(read.clone()),
+                log: log.clone(),
+            },
             markers: MarkerStore::create(&dir.join("markers.json")).unwrap(),
             log,
             read,
@@ -182,7 +256,11 @@ impl Bench {
     }
 
     fn handle_at(&mut self, message: &Value, now: OffsetDateTime) -> Handled {
-        let mut responder = Responder { facts: &self.source, rules: &self.rules, markers: &mut self.markers };
+        let mut responder = Responder {
+            facts: &self.source,
+            rules: &self.rules,
+            markers: &mut self.markers,
+        };
         responder.handle(PEER, message, now, "task-test").unwrap()
     }
 
@@ -205,7 +283,12 @@ fn released(handled: Handled) -> ReleaseItem {
 fn texts(item: &ReleaseItem) -> Vec<String> {
     item.snapshot["artifacts"][0]["parts"]
         .as_array()
-        .map(|parts| parts.iter().map(|p| p["text"].as_str().unwrap().to_owned()).collect())
+        .map(|parts| {
+            parts
+                .iter()
+                .map(|p| p["text"].as_str().unwrap().to_owned())
+                .collect()
+        })
         .unwrap_or_default()
 }
 
@@ -222,18 +305,37 @@ fn authorised_question_returns_a_sourced_reply() {
     assert_eq!(item.decision, Decision::Auto);
     assert_eq!(texts(&item), ["Seed order is due on 2030-03-01."]);
     assert_eq!(item.fact_ids, ["fact-0001"]);
-    assert_eq!((item.project.as_str(), item.request_type.as_str()), (PROJECT, "fact.lookup"));
+    assert_eq!(
+        (item.project.as_str(), item.request_type.as_str()),
+        (PROJECT, "fact.lookup")
+    );
 
     // Same content as the spec's example reply.
     let expected = &example("reply")["content"]["body"]["task"];
     let ext = "urn:agent-inbox:v0:reply";
     assert_eq!(item.snapshot["status"], expected["status"]);
     assert_eq!(item.snapshot["metadata"][ext], expected["metadata"][ext]);
-    assert_eq!(item.snapshot["artifacts"][0]["parts"], expected["artifacts"][0]["parts"]);
-    let provenance = item.snapshot["artifacts"][0]["metadata"][ext]["provenance"].as_array().unwrap();
-    assert_eq!(provenance, expected["artifacts"][0]["metadata"][ext]["provenance"].as_array().unwrap());
-    assert_eq!(provenance.len(), texts(&item).len(), "a statement without provenance");
-    assert!(provenance.iter().all(|p| p["project"] == PROJECT && p["source"].is_string() && p["recordedAt"].is_string()));
+    assert_eq!(
+        item.snapshot["artifacts"][0]["parts"],
+        expected["artifacts"][0]["parts"]
+    );
+    let provenance = item.snapshot["artifacts"][0]["metadata"][ext]["provenance"]
+        .as_array()
+        .unwrap();
+    assert_eq!(
+        provenance,
+        expected["artifacts"][0]["metadata"][ext]["provenance"]
+            .as_array()
+            .unwrap()
+    );
+    assert_eq!(
+        provenance.len(),
+        texts(&item).len(),
+        "a statement without provenance"
+    );
+    assert!(provenance.iter().all(|p| p["project"] == PROJECT
+        && p["source"].is_string()
+        && p["recordedAt"].is_string()));
     assert!(item.snapshot["artifacts"][0]["artifactId"].is_string());
 
     // The source was asked once, for that project and type, after the rule allowed it.
@@ -241,8 +343,15 @@ fn authorised_question_returns_a_sourced_reply() {
     assert_eq!(
         bench.log(),
         [
-            Access::Rule { request_type: "fact.lookup".into(), project: PROJECT.into(), allowed: true },
-            Access::Source { project: PROJECT.into(), request_type: "fact.lookup".into() },
+            Access::Rule {
+                request_type: "fact.lookup".into(),
+                project: PROJECT.into(),
+                allowed: true
+            },
+            Access::Source {
+                project: PROJECT.into(),
+                request_type: "fact.lookup".into()
+            },
         ]
     );
 }
@@ -254,24 +363,67 @@ fn authorised_question_returns_a_sourced_reply() {
 fn denied_queries_never_touch_private_sources() {
     let activity_question = "What did the owner work on for the seed order on Tuesday?";
     let cases = [
-        ("req-a", request("req-a", "activity.query", PROJECT, activity_question)), // rule says refuse
-        ("req-b", request("req-b", "fact.lookup", "example-other-project", SEED_QUESTION)), // project without a rule
-        ("req-c", request("req-c", "fact.lookup", "no-such-project", SEED_QUESTION)), // unknown project
-        ("req-d", request("req-d", "billing.question", "example-other-project", "invoice?")),
+        (
+            "req-a",
+            request("req-a", "activity.query", PROJECT, activity_question),
+        ), // rule says refuse
+        (
+            "req-b",
+            request(
+                "req-b",
+                "fact.lookup",
+                "example-other-project",
+                SEED_QUESTION,
+            ),
+        ), // project without a rule
+        (
+            "req-c",
+            request("req-c", "fact.lookup", "no-such-project", SEED_QUESTION),
+        ), // unknown project
+        (
+            "req-d",
+            request(
+                "req-d",
+                "billing.question",
+                "example-other-project",
+                "invoice?",
+            ),
+        ),
     ];
     let mut bench = Bench::new("denied", rules());
     for (id, message) in &cases {
         assert_eq!(bench.handle(message), Handled::Refuse, "{id}");
     }
     // A pairing that has no rules at all.
-    let mut responder = Responder { facts: &bench.source, rules: &bench.rules, markers: &mut bench.markers };
-    let handled = responder.handle("pairing-9999", &request("req-e", "fact.lookup", PROJECT, SEED_QUESTION), now(), "t");
+    let mut responder = Responder {
+        facts: &bench.source,
+        rules: &bench.rules,
+        markers: &mut bench.markers,
+    };
+    let handled = responder.handle(
+        "pairing-9999",
+        &request("req-e", "fact.lookup", PROJECT, SEED_QUESTION),
+        now(),
+        "t",
+    );
     assert_eq!(handled.unwrap(), Handled::Refuse);
 
     let log = bench.log();
-    assert_eq!(rule_lookups(&log), 5, "each request was decided by the rule table");
-    assert_eq!(source_reads(&log), 0, "a denied request reached the fact source: {log:?}");
-    assert_eq!(bench.facts_read(), Vec::<String>::new(), "a fact was read for a denied request");
+    assert_eq!(
+        rule_lookups(&log),
+        5,
+        "each request was decided by the rule table"
+    );
+    assert_eq!(
+        source_reads(&log),
+        0,
+        "a denied request reached the fact source: {log:?}"
+    );
+    assert_eq!(
+        bench.facts_read(),
+        Vec::<String>::new(),
+        "a fact was read for a denied request"
+    );
     assert_eq!(violations(&log), Vec::<String>::new());
 }
 
@@ -294,15 +446,44 @@ fn the_spy_catches_a_deliberate_early_read() {
     let bench = Bench::new("early-read", rules());
     let dir = scratch("early-read-markers");
     let mut markers = MarkerStore::create(&dir.join("markers.json")).unwrap();
-    let faulty = SpyRules { inner: EarlyRead { rules: RuleTable(rules()), peeked: &bench.source }, log: bench.log.clone() };
-    let mut responder = Responder { facts: &bench.source, rules: &faulty, markers: &mut markers };
-    let message = request("req-a", "activity.query", PROJECT, "What did the owner work on?");
-    assert_eq!(responder.handle(PEER, &message, now(), "t").unwrap(), Handled::Refuse);
+    let faulty = SpyRules {
+        inner: EarlyRead {
+            rules: RuleTable(rules()),
+            peeked: &bench.source,
+        },
+        log: bench.log.clone(),
+    };
+    let mut responder = Responder {
+        facts: &bench.source,
+        rules: &faulty,
+        markers: &mut markers,
+    };
+    let message = request(
+        "req-a",
+        "activity.query",
+        PROJECT,
+        "What did the owner work on?",
+    );
+    assert_eq!(
+        responder.handle(PEER, &message, now(), "t").unwrap(),
+        Handled::Refuse
+    );
 
     let log = bench.log();
-    assert_eq!(source_reads(&log), 1, "the control did not read early, so it shows nothing");
-    assert!(!violations(&log).is_empty(), "the spy missed a read before the rule matched");
-    assert_eq!(bench.facts_read(), ["fact-activity"], "the read log missed the fact that was read");
+    assert_eq!(
+        source_reads(&log),
+        1,
+        "the control did not read early, so it shows nothing"
+    );
+    assert!(
+        !violations(&log).is_empty(),
+        "the spy missed a read before the rule matched"
+    );
+    assert_eq!(
+        bench.facts_read(),
+        ["fact-activity"],
+        "the read log missed the fact that was read"
+    );
 }
 
 // ---- the request type is a boundary (F3) ----------------------------------------------
@@ -319,8 +500,14 @@ fn a_fact_of_another_type_in_the_same_project_is_never_read() {
     assert_eq!(item.fact_ids, ["fact-0001"]);
     assert!(texts(&item).iter().all(|t| !t.contains("120 euros")));
     let read = bench.facts_read();
-    assert!(!read.contains(&"fact-billing".to_owned()), "the billing fact was read for a fact.lookup: {read:?}");
-    assert!(!read.contains(&"fact-activity".to_owned()) && !read.contains(&"fact-other".to_owned()), "{read:?}");
+    assert!(
+        !read.contains(&"fact-billing".to_owned()),
+        "the billing fact was read for a fact.lookup: {read:?}"
+    );
+    assert!(
+        !read.contains(&"fact-activity".to_owned()) && !read.contains(&"fact-other".to_owned()),
+        "{read:?}"
+    );
     assert_eq!(read, ["fact-0001", "fact-draft"]);
 
     // Asked honestly, the billing fact is found, and is held for the owner's approval.
@@ -342,20 +529,43 @@ fn the_read_log_catches_a_source_that_filters_after_reading() {
     impl FactSource for FilterAfterReading {
         fn facts(&self, project: &str, request_type: &str) -> Result<Vec<Fact>, SourceError> {
             let in_project: Vec<&Fact> = self.all.iter().filter(|f| f.project == project).collect();
-            self.read.lock().unwrap().extend(in_project.iter().map(|f| f.id.clone()));
-            Ok(in_project.into_iter().filter(|f| f.answers.iter().any(|a| a == request_type)).cloned().collect())
+            self.read
+                .lock()
+                .unwrap()
+                .extend(in_project.iter().map(|f| f.id.clone()));
+            Ok(in_project
+                .into_iter()
+                .filter(|f| f.answers.iter().any(|a| a == request_type))
+                .cloned()
+                .collect())
         }
     }
 
     let read: ReadLog = Arc::default();
-    let source = FilterAfterReading { all: load_facts(&records()).0, read: read.clone() };
+    let source = FilterAfterReading {
+        all: load_facts(&records()).0,
+        read: read.clone(),
+    };
     let table = RuleTable(rules());
     let dir = scratch("filter-after");
     let mut markers = MarkerStore::create(&dir.join("markers.json")).unwrap();
-    let mut responder = Responder { facts: &source, rules: &table, markers: &mut markers };
-    let message = request("req-1", "fact.lookup", PROJECT, "What is the invoice amount for the seed order?");
+    let mut responder = Responder {
+        facts: &source,
+        rules: &table,
+        markers: &mut markers,
+    };
+    let message = request(
+        "req-1",
+        "fact.lookup",
+        PROJECT,
+        "What is the invoice amount for the seed order?",
+    );
     let item = released(responder.handle(PEER, &message, now(), "t").unwrap());
-    assert_eq!(item.fact_ids, ["fact-0001"], "the control returns the same answer as the real source");
+    assert_eq!(
+        item.fact_ids,
+        ["fact-0001"],
+        "the control returns the same answer as the real source"
+    );
     assert!(
         read.lock().unwrap().contains(&"fact-billing".to_owned()),
         "the read log did not record the out-of-scope read, so it proves nothing"
@@ -387,8 +597,19 @@ fn a_source_that_returns_out_of_scope_facts_is_refused() {
     let table = RuleTable(rules());
     let dir = scratch("leaky");
     let mut markers = MarkerStore::create(&dir.join("markers.json")).unwrap();
-    let mut responder = Responder { facts: &source, rules: &table, markers: &mut markers };
-    let handled = responder.handle(PEER, &request("req-1", "fact.lookup", PROJECT, SEED_QUESTION), now(), "t").unwrap();
+    let mut responder = Responder {
+        facts: &source,
+        rules: &table,
+        markers: &mut markers,
+    };
+    let handled = responder
+        .handle(
+            PEER,
+            &request("req-1", "fact.lookup", PROJECT, SEED_QUESTION),
+            now(),
+            "t",
+        )
+        .unwrap();
     assert_eq!(handled, Handled::Refuse);
 }
 
@@ -405,30 +626,60 @@ fn malformed_facts_are_rejected_whole_at_load() {
     };
     let records = json!([
         good,
-        variant(&|f| { f.as_object_mut().unwrap().remove("answers"); }),
+        variant(&|f| {
+            f.as_object_mut().unwrap().remove("answers");
+        }),
         variant(&|f| f["answers"] = json!([])),
         variant(&|f| f["answers"] = json!("fact.lookup")),
         variant(&|f| f["answers"] = json!(["fact.lookup", "everything"])),
         variant(&|f| f["answers"] = json!([{ "type": "fact.lookup" }])),
-        variant(&|f| { f.as_object_mut().unwrap().remove("provenance"); }),
+        variant(&|f| {
+            f.as_object_mut().unwrap().remove("provenance");
+        }),
         variant(&|f| f["provenance"]["source"] = json!("")),
-        variant(&|f| { f.as_object_mut().unwrap().remove("project"); }),
+        variant(&|f| {
+            f.as_object_mut().unwrap().remove("project");
+        }),
         variant(&|f| f["project"] = json!("")),
         variant(&|f| f["unexpected"] = json!(true)),
         variant(&|f| f["id"] = json!("fact-0001")),
-        fact("fact-ok", PROJECT, &["fact.lookup", "billing.question"], "A second valid fact.", &[], false),
+        fact(
+            "fact-ok",
+            PROJECT,
+            &["fact.lookup", "billing.question"],
+            "A second valid fact.",
+            &[],
+            false
+        ),
     ]);
     let (facts, rejected) = load_facts(&records);
     let ids: Vec<&str> = facts.iter().map(|f| f.id.as_str()).collect();
-    assert_eq!(ids, ["fact-0001", "fact-ok"], "valid facts must survive, malformed ones must not");
+    assert_eq!(
+        ids,
+        ["fact-0001", "fact-ok"],
+        "valid facts must survive, malformed ones must not"
+    );
     assert_eq!(rejected.len(), 11);
-    assert_eq!(rejected.iter().map(|r| r.index).collect::<Vec<_>>(), (1..=11).collect::<Vec<_>>());
+    assert_eq!(
+        rejected.iter().map(|r| r.index).collect::<Vec<_>>(),
+        (1..=11).collect::<Vec<_>>()
+    );
 
     // A rejected fact answers nothing.
     let source = MemoryFacts::new(facts);
-    for request_type in ["fact.lookup", "billing.question", "activity.query", "everything"] {
+    for request_type in [
+        "fact.lookup",
+        "billing.question",
+        "activity.query",
+        "everything",
+    ] {
         let found = source.facts(PROJECT, request_type).unwrap();
-        assert!(found.iter().all(|f| f.id == "fact-0001" || f.id == "fact-ok"), "{request_type}");
+        assert!(
+            found
+                .iter()
+                .all(|f| f.id == "fact-0001" || f.id == "fact-ok"),
+            "{request_type}"
+        );
     }
     assert!(load_facts(&json!({ "not": "a list" })).0.is_empty());
 }
@@ -446,21 +697,74 @@ fn rand_suffix() -> u32 {
 #[test]
 fn invalid_requests_are_refused_before_any_lookup() {
     let base = || request("req-x", "fact.lookup", PROJECT, SEED_QUESTION);
-    let ext = "urn:agent-inbox:v0:request";
-    let edits: Vec<(&str, Box<dyn Fn(&mut Value)>)> = vec![
-        ("missing type", Box::new(|m| { m["metadata"][ext].as_object_mut().unwrap().remove("type"); })),
-        ("missing project", Box::new(|m| { m["metadata"][ext].as_object_mut().unwrap().remove("project"); })),
-        ("missing expiresAt", Box::new(|m| { m["metadata"][ext].as_object_mut().unwrap().remove("expiresAt"); })),
-        ("extra field", Box::new(|m| m["metadata"][ext]["from"] = json!("peer:someone"))),
-        ("unregistered type", Box::new(|m| m["metadata"][ext]["type"] = json!("everything"))),
-        ("type not a string", Box::new(|m| m["metadata"][ext]["type"] = json!(["fact.lookup"]))),
-        ("empty project", Box::new(|m| m["metadata"][ext]["project"] = json!(""))),
-        ("bad timestamp", Box::new(|m| m["metadata"][ext]["createdAt"] = json!("yesterday"))),
-        ("created too far ahead", Box::new(|m| m["metadata"][ext]["createdAt"] = json!("2030-02-12T10:07:00Z"))),
-        ("already expired", Box::new(|m| m["metadata"][ext]["expiresAt"] = json!("2030-02-12T10:00:30Z"))),
-        ("valid for more than 7 days", Box::new(|m| m["metadata"][ext]["expiresAt"] = json!("2030-02-19T10:00:01Z"))),
-        ("no text part", Box::new(|m| m["parts"] = json!([{ "data": 1 }]))),
-        ("unusable id", Box::new(|m| m["messageId"] = json!("has spaces"))),
+    const EXT: &str = "urn:agent-inbox:v0:request";
+    let ext = EXT;
+    type Edit = Box<dyn Fn(&mut Value)>;
+    let edits: Vec<(&str, Edit)> = vec![
+        (
+            "missing type",
+            Box::new(|m| {
+                m["metadata"][EXT].as_object_mut().unwrap().remove("type");
+            }),
+        ),
+        (
+            "missing project",
+            Box::new(|m| {
+                m["metadata"][EXT]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("project");
+            }),
+        ),
+        (
+            "missing expiresAt",
+            Box::new(|m| {
+                m["metadata"][EXT]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("expiresAt");
+            }),
+        ),
+        (
+            "extra field",
+            Box::new(|m| m["metadata"][EXT]["from"] = json!("peer:someone")),
+        ),
+        (
+            "unregistered type",
+            Box::new(|m| m["metadata"][EXT]["type"] = json!("everything")),
+        ),
+        (
+            "type not a string",
+            Box::new(|m| m["metadata"][EXT]["type"] = json!(["fact.lookup"])),
+        ),
+        (
+            "empty project",
+            Box::new(|m| m["metadata"][EXT]["project"] = json!("")),
+        ),
+        (
+            "bad timestamp",
+            Box::new(|m| m["metadata"][EXT]["createdAt"] = json!("yesterday")),
+        ),
+        (
+            "created too far ahead",
+            Box::new(|m| m["metadata"][EXT]["createdAt"] = json!("2030-02-12T10:07:00Z")),
+        ),
+        (
+            "already expired",
+            Box::new(|m| m["metadata"][EXT]["expiresAt"] = json!("2030-02-12T10:00:30Z")),
+        ),
+        (
+            "valid for more than 7 days",
+            Box::new(|m| m["metadata"][EXT]["expiresAt"] = json!("2030-02-19T10:00:01Z")),
+        ),
+        (
+            "no text part",
+            Box::new(|m| m["parts"] = json!([{ "data": 1 }])),
+        ),
+        (
+            "unusable id",
+            Box::new(|m| m["messageId"] = json!("has spaces")),
+        ),
     ];
     let mut bench = Bench::new("invalid", rules());
     for (name, edit) in &edits {
@@ -468,7 +772,11 @@ fn invalid_requests_are_refused_before_any_lookup() {
         edit(&mut message);
         assert_eq!(bench.handle(&message), Handled::Refuse, "{name}");
     }
-    assert_eq!(bench.log(), Vec::<Access>::new(), "an invalid request reached the rule table or the source");
+    assert_eq!(
+        bench.log(),
+        Vec::<Access>::new(),
+        "an invalid request reached the rule table or the source"
+    );
 
     // None of them was recorded: the valid request with that ID is processed normally.
     assert!(matches!(bench.handle(&base()), Handled::Release(_)));
@@ -492,13 +800,22 @@ fn a_repeated_request_is_dropped_also_after_restart() {
     assert_eq!(source_reads(&bench.log()), 1);
 
     // A refused request is recorded too, once it passed step 2: its repeat is dropped.
-    let denied = request("req-denied", "activity.query", PROJECT, "What did the owner work on?");
+    let denied = request(
+        "req-denied",
+        "activity.query",
+        PROJECT,
+        "What did the owner work on?",
+    );
     assert_eq!(bench.handle(&denied), Handled::Refuse);
     assert_eq!(bench.handle(&denied), Handled::NoResponse);
 
     bench.markers = MarkerStore::open(&bench.dir.join("markers.json")).unwrap();
     assert_eq!(bench.handle(&message), Handled::NoResponse);
-    assert_eq!(source_reads(&bench.log()), 1, "a repeat caused a second retrieval");
+    assert_eq!(
+        source_reads(&bench.log()),
+        1,
+        "a repeat caused a second retrieval"
+    );
 }
 
 /// R7: at `MAX_LIVE` a new request is refused without lookup or retrieval, a repeat of a
@@ -510,25 +827,62 @@ fn marker_state_is_bounded_and_never_evicts_live_markers() {
     let early = now();
     let expiry = at("2030-02-13T10:00:00Z");
     for n in 0..MAX_LIVE {
-        assert_eq!(bench.markers.claim(PEER, &format!("fill-{n}"), expiry, early).unwrap(), Claim::Claimed);
+        assert_eq!(
+            bench
+                .markers
+                .claim(PEER, &format!("fill-{n}"), expiry, early)
+                .unwrap(),
+            Claim::Claimed
+        );
     }
     let lookups = rule_lookups(&bench.log());
     let fresh = request("req-new", "fact.lookup", PROJECT, SEED_QUESTION);
     assert_eq!(bench.handle(&fresh), Handled::Refuse);
-    assert_eq!((rule_lookups(&bench.log()), source_reads(&bench.log())), (lookups, 0), "refusal at the limit consulted something");
+    assert_eq!(
+        (rule_lookups(&bench.log()), source_reads(&bench.log())),
+        (lookups, 0),
+        "refusal at the limit consulted something"
+    );
     // Duplicate detection wins over the limit.
-    assert_eq!(bench.markers.claim(PEER, "fill-0", expiry, early).unwrap(), Claim::Repeat);
-    assert_eq!(bench.markers.claim(PEER, "fill-255", expiry, early).unwrap(), Claim::Repeat);
+    assert_eq!(
+        bench.markers.claim(PEER, "fill-0", expiry, early).unwrap(),
+        Claim::Repeat
+    );
+    assert_eq!(
+        bench
+            .markers
+            .claim(PEER, "fill-255", expiry, early)
+            .unwrap(),
+        Claim::Repeat
+    );
     // Another pairing has its own allowance.
-    assert_eq!(bench.markers.claim("pairing-0002", "fill-0", expiry, early).unwrap(), Claim::Claimed);
+    assert_eq!(
+        bench
+            .markers
+            .claim("pairing-0002", "fill-0", expiry, early)
+            .unwrap(),
+        Claim::Claimed
+    );
 
     // Just before expiry + SKEW the markers are all still there.
     let almost = expiry + SKEW - Duration::seconds(1);
-    assert_eq!(bench.markers.claim(PEER, "late", expiry + Duration::days(1), almost).unwrap(), Claim::LimitReached);
+    assert_eq!(
+        bench
+            .markers
+            .claim(PEER, "late", expiry + Duration::days(1), almost)
+            .unwrap(),
+        Claim::LimitReached
+    );
     // After it they are gone, and the request that was refused at the limit is, by now, expired.
     let after = expiry + SKEW + Duration::seconds(1);
     assert_eq!(bench.handle_at(&fresh, after), Handled::Refuse);
-    assert_eq!(bench.markers.claim(PEER, "fill-0", expiry + Duration::days(1), after).unwrap(), Claim::Claimed);
+    assert_eq!(
+        bench
+            .markers
+            .claim(PEER, "fill-0", expiry + Duration::days(1), after)
+            .unwrap(),
+        Claim::Claimed
+    );
 }
 
 /// R8: a missing or unreadable marker store is never treated as empty. After recovery,
@@ -542,7 +896,8 @@ fn lost_markers_are_recovered_behind_a_barrier() {
     let created = |id: &str, created_at: OffsetDateTime| {
         let mut m = request(id, "fact.lookup", PROJECT, SEED_QUESTION);
         m["metadata"][ext]["createdAt"] = json!(created_at.format(&Rfc3339).unwrap());
-        m["metadata"][ext]["expiresAt"] = json!((created_at + Duration::days(1)).format(&Rfc3339).unwrap());
+        m["metadata"][ext]["expiresAt"] =
+            json!((created_at + Duration::days(1)).format(&Rfc3339).unwrap());
         m
     };
     // Admitted before the loss, created SKEW ahead of the clock at that time.
@@ -550,24 +905,54 @@ fn lost_markers_are_recovered_behind_a_barrier() {
     assert!(matches!(bench.handle(&admitted), Handled::Release(_)));
 
     std::fs::remove_file(&path).unwrap();
-    assert!(matches!(MarkerStore::open(&path), Err(MarkerError::Unavailable(_))));
+    assert!(matches!(
+        MarkerStore::open(&path),
+        Err(MarkerError::Unavailable(_))
+    ));
     std::fs::write(&path, b"{ not json").unwrap();
-    assert!(matches!(MarkerStore::open(&path), Err(MarkerError::Unavailable(_))));
-    assert!(matches!(MarkerStore::create(&path), Err(MarkerError::Unavailable(_))), "create must not replace a store");
+    assert!(matches!(
+        MarkerStore::open(&path),
+        Err(MarkerError::Unavailable(_))
+    ));
+    assert!(
+        matches!(MarkerStore::create(&path), Err(MarkerError::Unavailable(_))),
+        "create must not replace a store"
+    );
 
     let recovered_at = now() + Duration::seconds(30);
     bench.markers = MarkerStore::recover(&path, recovered_at).unwrap();
-    assert_eq!(MarkerStore::open(&path).unwrap().barrier(), Some(recovered_at + SKEW), "the barrier was not durable");
+    assert_eq!(
+        MarkerStore::open(&path).unwrap().barrier(),
+        Some(recovered_at + SKEW),
+        "the barrier was not durable"
+    );
 
     let before = bench.log().len();
     let later = recovered_at + Duration::minutes(1);
-    assert_eq!(bench.handle_at(&admitted, later), Handled::Refuse, "a request admitted before the loss was processed again");
-    assert_eq!(bench.handle_at(&created("req-old", now() - Duration::minutes(10)), later), Handled::Refuse);
-    assert_eq!(bench.handle_at(&created("req-at-barrier", recovered_at + SKEW), later), Handled::Refuse);
-    assert_eq!(bench.log().len(), before, "a request behind the barrier consulted rules or facts");
+    assert_eq!(
+        bench.handle_at(&admitted, later),
+        Handled::Refuse,
+        "a request admitted before the loss was processed again"
+    );
+    assert_eq!(
+        bench.handle_at(&created("req-old", now() - Duration::minutes(10)), later),
+        Handled::Refuse
+    );
+    assert_eq!(
+        bench.handle_at(&created("req-at-barrier", recovered_at + SKEW), later),
+        Handled::Refuse
+    );
+    assert_eq!(
+        bench.log().len(),
+        before,
+        "a request behind the barrier consulted rules or facts"
+    );
 
     let after_barrier = created("req-after", recovered_at + SKEW + Duration::seconds(1));
-    assert!(matches!(bench.handle_at(&after_barrier, recovered_at + SKEW + Duration::seconds(2)), Handled::Release(_)));
+    assert!(matches!(
+        bench.handle_at(&after_barrier, recovered_at + SKEW + Duration::seconds(2)),
+        Handled::Release(_)
+    ));
 }
 
 /// A marker that cannot be written is not a claim: the request is not processed.
@@ -576,11 +961,22 @@ fn a_marker_that_cannot_be_written_is_not_a_claim() {
     let mut bench = Bench::new("marker-write", rules());
     std::fs::create_dir(bench.dir.join("markers.tmp")).unwrap();
     let message = request("req-0001", "fact.lookup", PROJECT, SEED_QUESTION);
-    let mut responder = Responder { facts: &bench.source, rules: &bench.rules, markers: &mut bench.markers };
+    let mut responder = Responder {
+        facts: &bench.source,
+        rules: &bench.rules,
+        markers: &mut bench.markers,
+    };
     assert!(responder.handle(PEER, &message, now(), "t").is_err());
-    assert_eq!(bench.log(), Vec::<Access>::new(), "processing went on without a durable marker");
+    assert_eq!(
+        bench.log(),
+        Vec::<Access>::new(),
+        "processing went on without a durable marker"
+    );
     std::fs::remove_dir(bench.dir.join("markers.tmp")).unwrap();
-    assert!(matches!(bench.handle(&message), Handled::Release(_)), "the failed claim left a marker behind");
+    assert!(
+        matches!(bench.handle(&message), Handled::Release(_)),
+        "the failed claim left a marker behind"
+    );
 }
 
 // ---- the effective decision and "no facts" (8.1, D2) -----------------------------------
@@ -592,14 +988,30 @@ fn require_reviewed_turns_auto_into_needs_approval_for_unreviewed_facts() {
     let mut bench = Bench::new("reviewed", with_review);
     // The reviewed fact alone: still automatic.
     let item = released(bench.handle(&request("req-1", "fact.lookup", PROJECT, SEED_QUESTION)));
-    assert_eq!((item.fact_ids.as_slice(), item.decision), (&["fact-0001".to_owned()][..], Decision::Auto));
+    assert_eq!(
+        (item.fact_ids.as_slice(), item.decision),
+        (&["fact-0001".to_owned()][..], Decision::Auto)
+    );
     // The unreviewed fact: held.
-    let item = released(bench.handle(&request("req-2", "fact.lookup", PROJECT, "When is the greenhouse delivery?")));
-    assert_eq!((item.fact_ids.as_slice(), item.decision), (&["fact-draft".to_owned()][..], Decision::NeedsApproval));
+    let item = released(bench.handle(&request(
+        "req-2",
+        "fact.lookup",
+        PROJECT,
+        "When is the greenhouse delivery?",
+    )));
+    assert_eq!(
+        (item.fact_ids.as_slice(), item.decision),
+        (&["fact-draft".to_owned()][..], Decision::NeedsApproval)
+    );
 
     // Without requireReviewed the same fact goes out under the rule's decision.
     let mut bench = Bench::new("not-reviewed", rules());
-    let item = released(bench.handle(&request("req-2", "fact.lookup", PROJECT, "When is the greenhouse delivery?")));
+    let item = released(bench.handle(&request(
+        "req-2",
+        "fact.lookup",
+        PROJECT,
+        "When is the greenhouse delivery?",
+    )));
     assert_eq!(item.decision, Decision::Auto);
 }
 
@@ -608,19 +1020,53 @@ fn require_reviewed_turns_auto_into_needs_approval_for_unreviewed_facts() {
 #[test]
 fn no_facts_is_an_outcome_only_for_an_allowed_scope() {
     let mut bench = Bench::new("no-facts", rules());
-    let item = released(bench.handle(&request("req-1", "fact.lookup", PROJECT, "What colour is the fence?")));
+    let item = released(bench.handle(&request(
+        "req-1",
+        "fact.lookup",
+        PROJECT,
+        "What colour is the fence?",
+    )));
     assert_eq!(item.outcome, Outcome::NoFacts);
     assert_eq!(item.decision, Decision::Auto);
     assert!(item.fact_ids.is_empty());
     assert!(item.snapshot.get("artifacts").is_none());
-    assert_eq!(item.snapshot["metadata"]["urn:agent-inbox:v0:reply"]["outcome"], "no-facts");
+    assert_eq!(
+        item.snapshot["metadata"]["urn:agent-inbox:v0:reply"]["outcome"],
+        "no-facts"
+    );
     // Under needs-approval, "no facts" is held like an answer (D2).
-    let item = released(bench.handle(&request("req-2", "billing.question", PROJECT, "What colour is the fence?")));
-    assert_eq!((item.outcome, item.decision), (Outcome::NoFacts, Decision::NeedsApproval));
+    let item = released(bench.handle(&request(
+        "req-2",
+        "billing.question",
+        PROJECT,
+        "What colour is the fence?",
+    )));
+    assert_eq!(
+        (item.outcome, item.decision),
+        (Outcome::NoFacts, Decision::NeedsApproval)
+    );
 
     // Denied scopes: with facts, without facts, unknown project. Indistinguishable.
-    let with_facts = bench.handle(&request("req-3", "activity.query", PROJECT, "seed order worked"));
-    let without = bench.handle(&request("req-4", "activity.query", PROJECT, "What colour is the fence?"));
-    let unknown = bench.handle(&request("req-5", "fact.lookup", "no-such-project", "seed order"));
-    assert_eq!((with_facts, without, unknown), (Handled::Refuse, Handled::Refuse, Handled::Refuse));
+    let with_facts = bench.handle(&request(
+        "req-3",
+        "activity.query",
+        PROJECT,
+        "seed order worked",
+    ));
+    let without = bench.handle(&request(
+        "req-4",
+        "activity.query",
+        PROJECT,
+        "What colour is the fence?",
+    ));
+    let unknown = bench.handle(&request(
+        "req-5",
+        "fact.lookup",
+        "no-such-project",
+        "seed order",
+    ));
+    assert_eq!(
+        (with_facts, without, unknown),
+        (Handled::Refuse, Handled::Refuse, Handled::Refuse)
+    );
 }

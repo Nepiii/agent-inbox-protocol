@@ -66,19 +66,34 @@ pub fn load_facts(records: &Value) -> (Vec<Fact>, Vec<RejectedFact>) {
     let mut facts = Vec::new();
     let mut rejected = Vec::new();
     let Some(records) = records.as_array() else {
-        rejected.push(RejectedFact { index: 0, id: None, reason: "facts are not a list" });
+        rejected.push(RejectedFact {
+            index: 0,
+            id: None,
+            reason: "facts are not a list",
+        });
         return (facts, rejected);
     };
     for (index, record) in records.iter().enumerate() {
         let id = record.get("id").and_then(Value::as_str).map(str::to_owned);
         let reason = match serde_json::from_value::<Fact>(record.clone()) {
             Err(_) => Some("a required field is missing or malformed"),
-            Ok(fact) if fact.id.is_empty() || fact.project.is_empty() || fact.statement.is_empty() => {
+            Ok(fact)
+                if fact.id.is_empty() || fact.project.is_empty() || fact.statement.is_empty() =>
+            {
                 Some("id, project and statement must not be empty")
             }
-            Ok(fact) if fact.provenance.source.is_empty() => Some("provenance source must not be empty"),
-            Ok(fact) if fact.answers.is_empty() => Some("answers must list at least one request type"),
-            Ok(fact) if !fact.answers.iter().all(|a| REQUEST_TYPES.contains(&a.as_str())) => {
+            Ok(fact) if fact.provenance.source.is_empty() => {
+                Some("provenance source must not be empty")
+            }
+            Ok(fact) if fact.answers.is_empty() => {
+                Some("answers must list at least one request type")
+            }
+            Ok(fact)
+                if !fact
+                    .answers
+                    .iter()
+                    .all(|a| REQUEST_TYPES.contains(&a.as_str())) =>
+            {
                 Some("answers names a request type that is not registered")
             }
             Ok(fact) if facts.iter().any(|f: &Fact| f.id == fact.id) => Some("duplicate fact id"),
@@ -128,20 +143,31 @@ impl MemoryFacts {
         let mut by_scope: BTreeMap<(String, String), Vec<Fact>> = BTreeMap::new();
         for fact in facts {
             for request_type in &fact.answers {
-                by_scope.entry((fact.project.clone(), request_type.clone())).or_default().push(fact.clone());
+                by_scope
+                    .entry((fact.project.clone(), request_type.clone()))
+                    .or_default()
+                    .push(fact.clone());
             }
         }
-        Self { by_scope, read_log: None }
+        Self {
+            by_scope,
+            read_log: None,
+        }
     }
 }
 
 impl FactSource for MemoryFacts {
     fn facts(&self, project: &str, request_type: &str) -> Result<Vec<Fact>, SourceError> {
-        let Some(in_scope) = self.by_scope.get(&(project.to_owned(), request_type.to_owned())) else {
+        let Some(in_scope) = self
+            .by_scope
+            .get(&(project.to_owned(), request_type.to_owned()))
+        else {
             return Ok(Vec::new());
         };
         if let Some(log) = &self.read_log {
-            let mut log = log.lock().map_err(|_| SourceError("read log unavailable".into()))?;
+            let mut log = log
+                .lock()
+                .map_err(|_| SourceError("read log unavailable".into()))?;
             log.extend(in_scope.iter().map(|f| f.id.clone()));
         }
         Ok(in_scope.clone())
@@ -182,7 +208,9 @@ impl Rules for RuleTable {
     fn lookup(&self, pairing_id: &str, request_type: &str, project: &str) -> Option<Rule> {
         self.0
             .iter()
-            .find(|r| r.peer == pairing_id && r.request_type == request_type && r.project == project)
+            .find(|r| {
+                r.peer == pairing_id && r.request_type == request_type && r.project == project
+            })
             .cloned()
     }
 }
@@ -228,9 +256,14 @@ impl MarkerStore {
     /// For a new agent: creates an empty store. Fails if one exists.
     pub fn create(path: &Path) -> Result<Self, MarkerError> {
         if path.exists() {
-            return Err(MarkerError::Unavailable("a marker store already exists".into()));
+            return Err(MarkerError::Unavailable(
+                "a marker store already exists".into(),
+            ));
         }
-        let store = Self { path: path.to_owned(), data: MarkerData::default() };
+        let store = Self {
+            path: path.to_owned(),
+            data: MarkerData::default(),
+        };
         store.write()?;
         Ok(store)
     }
@@ -239,16 +272,25 @@ impl MarkerStore {
     /// empty store: the caller must decide to [`MarkerStore::recover`].
     pub fn open(path: &Path) -> Result<Self, MarkerError> {
         let bytes = std::fs::read(path).map_err(|e| MarkerError::Unavailable(e.to_string()))?;
-        let data = serde_json::from_slice(&bytes).map_err(|e| MarkerError::Unavailable(e.to_string()))?;
-        Ok(Self { path: path.to_owned(), data })
+        let data =
+            serde_json::from_slice(&bytes).map_err(|e| MarkerError::Unavailable(e.to_string()))?;
+        Ok(Self {
+            path: path.to_owned(),
+            data,
+        })
     }
 
     /// R8: after loss of the markers. Records the recovery barrier (`now` + `SKEW`)
     /// durably before anything can be claimed; every request created at or before the
     /// barrier is refused from then on.
     pub fn recover(path: &Path, now: OffsetDateTime) -> Result<Self, MarkerError> {
-        let store =
-            Self { path: path.to_owned(), data: MarkerData { barrier: Some(now + SKEW), markers: BTreeMap::new() } };
+        let store = Self {
+            path: path.to_owned(),
+            data: MarkerData {
+                barrier: Some(now + SKEW),
+                markers: BTreeMap::new(),
+            },
+        };
         store.write()?;
         Ok(store)
     }
@@ -268,7 +310,9 @@ impl MarkerStore {
     ) -> Result<Claim, MarkerError> {
         let markers = self.data.markers.entry(pairing_id.to_owned()).or_default();
         markers.retain(|_, expiry| {
-            OffsetDateTime::parse(expiry, &Rfc3339).map(|e| now <= e + SKEW).unwrap_or(true)
+            OffsetDateTime::parse(expiry, &Rfc3339)
+                .map(|e| now <= e + SKEW)
+                .unwrap_or(true)
         });
         if markers.contains_key(request_id) {
             return Ok(Claim::Repeat);
@@ -276,7 +320,9 @@ impl MarkerStore {
         if markers.len() >= MAX_LIVE {
             return Ok(Claim::LimitReached);
         }
-        let expiry = expires_at.format(&Rfc3339).map_err(|e| MarkerError::Write(e.to_string()))?;
+        let expiry = expires_at
+            .format(&Rfc3339)
+            .map_err(|e| MarkerError::Write(e.to_string()))?;
         markers.insert(request_id.to_owned(), expiry);
         if let Err(e) = self.write() {
             // Not durable, so not claimed.
@@ -293,12 +339,15 @@ impl MarkerStore {
         let err = |e: std::io::Error| MarkerError::Write(e.to_string());
         let tmp = self.path.with_extension("tmp");
         let mut file = std::fs::File::create(&tmp).map_err(err)?;
-        let bytes = serde_json::to_vec(&self.data).map_err(|e| MarkerError::Write(e.to_string()))?;
+        let bytes =
+            serde_json::to_vec(&self.data).map_err(|e| MarkerError::Write(e.to_string()))?;
         file.write_all(&bytes).map_err(err)?;
         file.sync_all().map_err(err)?;
         std::fs::rename(&tmp, &self.path).map_err(err)?;
         if let Some(dir) = self.path.parent() {
-            std::fs::File::open(dir).and_then(|d| d.sync_all()).map_err(err)?;
+            std::fs::File::open(dir)
+                .and_then(|d| d.sync_all())
+                .map_err(err)?;
         }
         Ok(())
     }
@@ -366,18 +415,31 @@ impl<F: FactSource, R: Rules> Responder<'_, F, R> {
         task_id: &str,
     ) -> Result<Handled, InboxError> {
         // Step 2: required metadata and format, validity, then the claim.
-        let Some(request) = Request::parse(message) else { return Ok(Handled::Refuse) };
-        if !request.valid_at(now) || self.markers.barrier().is_some_and(|barrier| request.created_at <= barrier) {
+        let Some(request) = Request::parse(message) else {
+            return Ok(Handled::Refuse);
+        };
+        if !request.valid_at(now)
+            || self
+                .markers
+                .barrier()
+                .is_some_and(|barrier| request.created_at <= barrier)
+        {
             return Ok(Handled::Refuse);
         }
-        match self.markers.claim(pairing_id, &request.id, request.expires_at, now)? {
+        match self
+            .markers
+            .claim(pairing_id, &request.id, request.expires_at, now)?
+        {
             Claim::Repeat => return Ok(Handled::NoResponse),
             Claim::LimitReached => return Ok(Handled::Refuse),
             Claim::Claimed => {}
         }
 
         // Step 3: the rule table, and nothing else.
-        let Some(rule) = self.rules.lookup(pairing_id, &request.request_type, &request.project) else {
+        let Some(rule) = self
+            .rules
+            .lookup(pairing_id, &request.request_type, &request.project)
+        else {
             return Ok(Handled::Refuse);
         };
         if rule.decision == Decision::Refuse {
@@ -387,14 +449,24 @@ impl<F: FactSource, R: Rules> Responder<'_, F, R> {
         // Step 4: the first and only access to private data, for this project and type.
         let in_scope = self.facts.facts(&request.project, &request.request_type)?;
         // F1, F3: a source that returns anything out of scope is not trusted at all.
-        if in_scope.iter().any(|f| f.project != request.project || !f.answers.contains(&request.request_type)) {
+        if in_scope
+            .iter()
+            .any(|f| f.project != request.project || !f.answers.contains(&request.request_type))
+        {
             return Ok(Handled::Refuse);
         }
 
         // Step 5: compose from matching in-scope facts only. The text of the question
         // selects among them; it cannot widen the scope (R4, F2).
-        let used: Vec<&Fact> = in_scope.iter().filter(|f| matches_question(f, &request.question)).collect();
-        let outcome = if used.is_empty() { Outcome::NoFacts } else { Outcome::Answer };
+        let used: Vec<&Fact> = in_scope
+            .iter()
+            .filter(|f| matches_question(f, &request.question))
+            .collect();
+        let outcome = if used.is_empty() {
+            Outcome::NoFacts
+        } else {
+            Outcome::Answer
+        };
         let mut task = json!({
             "id": task_id,
             "status": { "state": "TASK_STATE_COMPLETED" },
@@ -421,8 +493,11 @@ impl<F: FactSource, R: Rules> Responder<'_, F, R> {
             }]);
         }
         let needs_review = rule.require_reviewed && used.iter().any(|f| !f.reviewed);
-        let decision =
-            if rule.decision == Decision::Auto && !needs_review { Decision::Auto } else { Decision::NeedsApproval };
+        let decision = if rule.decision == Decision::Auto && !needs_review {
+            Decision::Auto
+        } else {
+            Decision::NeedsApproval
+        };
         Ok(Handled::Release(ReleaseItem {
             pairing_id: pairing_id.to_owned(),
             request_id: request.id,
@@ -451,14 +526,19 @@ impl Request {
     /// Every required field must be present and well formed, and the type registered
     /// (R1). Anything else is refused before the claim.
     fn parse(message: &Value) -> Option<Self> {
-        let id = message.get("messageId")?.as_str().filter(|id| usable_id(id))?;
+        let id = message
+            .get("messageId")?
+            .as_str()
+            .filter(|id| usable_id(id))?;
         let ext = message.get("metadata")?.get(REQUEST_EXT)?.as_object()?;
         let known = ["type", "project", "createdAt", "expiresAt"];
         if ext.len() != known.len() || !known.iter().all(|k| ext.contains_key(*k)) {
             return None;
         }
         let request_type = ext["type"].as_str().filter(|t| REQUEST_TYPES.contains(t))?;
-        let project = ext["project"].as_str().filter(|p| !p.is_empty() && p.len() <= 128)?;
+        let project = ext["project"]
+            .as_str()
+            .filter(|p| !p.is_empty() && p.len() <= 128)?;
         let created_at = OffsetDateTime::parse(ext["createdAt"].as_str()?, &Rfc3339).ok()?;
         let expires_at = OffsetDateTime::parse(ext["expiresAt"].as_str()?, &Rfc3339).ok()?;
         let parts = message.get("parts")?.as_array()?;
@@ -479,7 +559,9 @@ impl Request {
 
     /// R3.
     fn valid_at(&self, now: OffsetDateTime) -> bool {
-        self.created_at <= now + SKEW && now < self.expires_at && self.expires_at - self.created_at <= MAX_VALIDITY
+        self.created_at <= now + SKEW
+            && now < self.expires_at
+            && self.expires_at - self.created_at <= MAX_VALIDITY
     }
 }
 
@@ -488,14 +570,24 @@ impl Request {
 /// simple and deterministic; it only ever selects among facts already in scope.
 fn matches_question(fact: &Fact, question: &str) -> bool {
     let question = question.to_lowercase();
-    if fact.synonyms.iter().any(|s| !s.trim().is_empty() && question.contains(&s.to_lowercase())) {
+    if fact
+        .synonyms
+        .iter()
+        .any(|s| !s.trim().is_empty() && question.contains(&s.to_lowercase()))
+    {
         return true;
     }
     let words = |text: &str| -> Vec<String> {
-        text.split(|c: char| !c.is_alphanumeric()).filter(|w| w.chars().count() >= 4).map(str::to_owned).collect()
+        text.split(|c: char| !c.is_alphanumeric())
+            .filter(|w| w.chars().count() >= 4)
+            .map(str::to_owned)
+            .collect()
     };
     let asked = words(&question);
-    let mut shared: Vec<String> = words(&fact.statement.to_lowercase()).into_iter().filter(|w| asked.contains(w)).collect();
+    let mut shared: Vec<String> = words(&fact.statement.to_lowercase())
+        .into_iter()
+        .filter(|w| asked.contains(w))
+        .collect();
     shared.sort();
     shared.dedup();
     shared.len() >= 2
