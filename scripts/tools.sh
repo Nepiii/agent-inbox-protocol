@@ -14,9 +14,19 @@ case "$(uname -m)" in
 esac
 
 # fetch_verified URL SHA256 DEST_ARCHIVE
+# The checksum is verified on every call. With TOOL_CACHE_DIR set, an archive
+# already in that directory is used instead of the network, and a freshly
+# verified download is saved there; a cached file is never trusted unverified.
 fetch_verified() {
-  curl -fsSL --retry 3 -o "$3" "$1"
+  local cached=""
+  [ -z "${TOOL_CACHE_DIR:-}" ] || cached="$TOOL_CACHE_DIR/$(basename "$1")"
+  if [ -n "$cached" ] && [ -f "$cached" ] && [ ! -L "$cached" ]; then
+    cp -- "$cached" "$3"
+  else
+    curl -fsSL --retry 3 -o "$3" "$1"
+  fi
   echo "$2  $3" | sha256sum -c - >/dev/null || { echo "checksum mismatch for $1" >&2; exit 1; }
+  if [ -n "$cached" ] && [ ! -e "$cached" ]; then cp -- "$3" "$cached"; fi
 }
 
 install_gitleaks() {
