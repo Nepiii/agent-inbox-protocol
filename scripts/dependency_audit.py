@@ -158,10 +158,12 @@ def licence_allowed(expression, allowed, recognised=frozenset()):
     """Evaluate an SPDX expression against the allow-list, failing closed.
 
     The whole expression is refused if any part of it is not understood: an
-    identifier that is neither allowed nor on the reviewed recognised list, any
-    WITH exception, a '+' suffix, LicenseRef-*, lower-case operators or broken
-    syntax. In a fully understood expression, OR needs one allowed side and AND
-    needs both. The legacy Cargo form "A/B" is read as "A OR B".
+    identifier that is neither allowed nor on the reviewed recognised list, a
+    '+' suffix, LicenseRef-*, lower-case operators or broken syntax. In a fully
+    understood expression, OR needs one wholly allowed side and AND needs both.
+    A well-formed "<licence> WITH <exception>" term is never eligible itself, so
+    it fails alone or under AND, but a different, wholly allowed OR alternative
+    can still satisfy the expression. The legacy Cargo form "A/B" is "A OR B".
     """
     if not expression or not isinstance(expression, str):
         return False
@@ -198,11 +200,16 @@ def licence_allowed(expression, allowed, recognised=frozenset()):
                 raise ValueError("unbalanced parenthesis")
             pos += 1
             return value
-        if tok in allowed:
-            return True
-        if tok in recognised:
+        if tok not in allowed and tok not in recognised:
+            raise ValueError(f"unknown or unsupported term {tok!r}")  # includes '+', LicenseRef
+        if pos < len(tokens) and tokens[pos] == "WITH":
+            # "<licence> WITH <exception>": well formed, but never eligible itself.
+            if pos + 1 >= len(tokens) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.-]*", tokens[pos + 1]) \
+                    or tokens[pos + 1] in ("OR", "AND", "WITH"):
+                raise ValueError("malformed WITH clause")
+            pos += 2
             return False
-        raise ValueError(f"unknown or unsupported term {tok!r}")  # includes WITH, '+', LicenseRef
+        return tok in allowed
 
     try:
         result = parse_or()

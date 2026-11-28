@@ -47,11 +47,13 @@ With no manifests at all the gate says so explicitly and passes.
   dated in the future or unreadable is a failure, not a pass.
 - **Licences.** Every registry package must carry an SPDX expression that the
   policy in `scripts/dependency-policy.json` fully understands and allows. `OR`
-  needs one allowed side, `AND` needs both. An expression is refused as a whole
-  if it contains an identifier that is neither allowed nor on the reviewed
-  `recognised_not_allowed` list, any `WITH` exception, a `+` suffix or broken
-  syntax. A Python wheel without SPDX metadata needs a reviewed exact-version
-  entry in `python_licence_overrides`.
+  needs one alternative that is wholly on the allow-list, `AND` needs both sides.
+  A `<licence> WITH <exception>` term is never eligible itself: it fails alone
+  and under `AND`, but `Apache-2.0 WITH LLVM-exception OR MIT` passes as MIT.
+  An expression is refused as a whole if it contains an identifier that is
+  neither allowed nor on the reviewed `recognised_not_allowed` list, a `+`
+  suffix, `LicenseRef-*` or broken syntax. A Python wheel without SPDX metadata
+  needs a reviewed exact-version entry in `python_licence_overrides`.
 
 ## Exceptions
 
@@ -94,9 +96,8 @@ PyPI and the OSV database bucket.
 - Licences of crates are read from `cargo metadata --locked --all-features`. A
   lock entry Cargo does not resolve that way cannot be licence-checked and fails
   the gate rather than passing unverified.
-- Any licence expression with a `WITH` exception is refused, including the common
-  `Apache-2.0 WITH LLVM-exception OR MIT`. Crates licensed that way cannot be
-  added without a reviewed policy change.
+- A licence that is only available under a `WITH` exception, or under an
+  identifier the policy does not list, is refused until a reviewed policy change.
 - Feed checks prove the archive is the one the official OSV bucket serves and
   that it is recent and well formed. They cannot prove upstream published every
   advisory; the minimum record count is a sanity floor, not a completeness proof.

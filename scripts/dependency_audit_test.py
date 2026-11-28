@@ -194,12 +194,28 @@ class GateTest(unittest.TestCase):
 
     def test_licence_expressions(self):
         allowed, recognised = {"MIT", "Apache-2.0"}, {"GPL-3.0-only", "GPL-2.0-only"}
-        for ok in ("MIT", "MIT OR GPL-3.0-only", "MIT/Apache-2.0", "(MIT OR GPL-2.0-only) AND Apache-2.0"):
+        for ok in ("MIT", "MIT OR GPL-3.0-only", "MIT/Apache-2.0", "(MIT OR GPL-2.0-only) AND Apache-2.0",
+                   # a well-formed WITH branch is ineligible, a distinct allowed OR branch still passes
+                   "Apache-2.0 WITH LLVM-exception OR MIT", "MIT OR Apache-2.0 WITH LLVM-exception",
+                   "(Apache-2.0 WITH LLVM-exception) OR MIT", "GPL-3.0-only WITH Classpath-exception-2.0 OR MIT",
+                   "Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT",
+                   "(Apache-2.0 WITH LLVM-exception OR MIT) AND Apache-2.0"):
             self.assertTrue(da.licence_allowed(ok, allowed, recognised), ok)
-        for bad in (None, "", "GPL-3.0-only", "MIT AND GPL-3.0-only", "Apache-2.0 WITH LLVM-exception",
-                    "MIT OR Apache-2.0 WITH LLVM-exception", "MIT OR NotALicence", "MIT OR LicenseRef-custom",
-                    "MIT OR GPL-3.0+", "LicenseRef-custom", "MIT OR", "(MIT", "MIT Apache-2.0", "mit",
-                    "MIT or Apache-2.0", "MIT+", "UNKNOWN", "MIT AND (Apache-2.0 OR BSD-4-Clause)"):
+        for bad in (None, "", "GPL-3.0-only", "MIT AND GPL-3.0-only", "UNKNOWN", "mit", "MIT+",
+                    # bare WITH, and WITH under AND, stay refused
+                    "Apache-2.0 WITH LLVM-exception", "MIT WITH LLVM-exception",
+                    "MIT AND Apache-2.0 WITH LLVM-exception", "Apache-2.0 WITH LLVM-exception AND MIT",
+                    "(Apache-2.0 WITH LLVM-exception)", "MIT AND (Apache-2.0 WITH LLVM-exception)",
+                    "Apache-2.0 WITH LLVM-exception OR GPL-3.0-only",
+                    "Apache-2.0 WITH LLVM-exception OR Apache-2.0 WITH Swift-exception",
+                    # unknown identifiers, '+', LicenseRef poison the whole expression, even inside OR
+                    "MIT OR NotALicence", "MIT OR LicenseRef-custom", "MIT OR GPL-3.0+", "LicenseRef-custom",
+                    "NotALicence WITH LLVM-exception OR MIT", "MIT AND (Apache-2.0 OR BSD-4-Clause)",
+                    # malformed syntax
+                    "MIT OR", "OR MIT", "(MIT", "MIT)", "MIT Apache-2.0", "MIT or Apache-2.0",
+                    "Apache-2.0 WITH OR MIT", "Apache-2.0 WITH", "WITH LLVM-exception OR MIT",
+                    "Apache-2.0 WITH LLVM-exception WITH x OR MIT", "Apache-2.0 WITH (LLVM-exception) OR MIT",
+                    "Apache-2.0 WITH LLVM_exception OR MIT", "Apache-2.0 with LLVM-exception OR MIT", "()"):
             self.assertFalse(da.licence_allowed(bad, allowed, recognised), bad)
 
     def test_policy_file_is_valid_and_disjoint(self):
