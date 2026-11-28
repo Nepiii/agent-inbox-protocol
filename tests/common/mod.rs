@@ -41,25 +41,80 @@ pub fn relay() -> &'static Relay {
     RELAY.get_or_init(|| start_relay("relay"))
 }
 
-/// Starts a Synapse bound to 127.0.0.1 on a free port, client API only.
+/// Starts a homeserver bound to 127.0.0.1 on a free port. The default is Tuwunel, the
+/// relay the committed evidence is produced against. `AGENT_INBOX_TEST_RELAY=synapse`
+/// selects a locally installed Synapse instead, for cross-checking on a developer machine.
 pub fn start_relay(name: &str) -> Relay {
-    {
-        let python = repo().join(".relay/venv/bin/python");
-        assert!(
-            python.exists(),
-            "test relay missing: run scripts/test-relay.sh first"
-        );
-        let dir = scratch(name);
-        let port = TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
-        let d = dir.display();
-        std::fs::write(
-            dir.join("homeserver.yaml"),
-            format!(
-                r#"server_name: "relay.test"
+    let dir = scratch(name);
+    let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let command = match std::env::var("AGENT_INBOX_TEST_RELAY").as_deref() {
+        Ok("synapse") => synapse_command(&dir, port),
+        Ok("tuwunel") | Err(_) => tuwunel_command(&dir, port),
+        Ok(other) => panic!("unknown AGENT_INBOX_TEST_RELAY {other:?}"),
+    };
+    // The wrapper stops the homeserver when the test process goes away.
+    let wrapped = format!(
+        "{command} >'{d}/homeserver.log' 2>&1 & pid=$!; while kill -0 $PPID 2>/dev/null; do sleep 1; done; kill $pid",
+        d = dir.display()
+    );
+    // Not waited on by design: the relay must outlive this function, and the wrapper
+    // ends it once the test process is gone.
+    #[allow(clippy::zombie_processes)]
+    Command::new("sh").arg("-c").arg(wrapped).current_dir(&dir).stdin(Stdio::null()).spawn().unwrap();
+    let base = format!("http://127.0.0.1:{port}");
+    let ready = (0..120).any(|_| {
+        std::thread::sleep(Duration::from_millis(250));
+        Command::new("curl")
+            .args(["-fsS", "-o", "/dev/null", &format!("{base}/_matrix/client/versions")])
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    });
+    assert!(ready, "relay did not start; see {}/homeserver.log", dir.display());
+    Relay { base, dir }
+}
+
+/// Tuwunel (Apache-2.0), installed by scripts/test-relay.sh. Debug logging, so that the
+/// "relay never sees plaintext" test also covers verbose logs.
+fn tuwunel_command(dir: &Path, port: u16) -> String {
+    let binary = repo().join(".relay/tuwunel/tuwunel");
+    assert!(binary.exists(), "test relay missing: run scripts/test-relay.sh first");
+    let d = dir.display();
+    std::fs::write(
+        dir.join("tuwunel.toml"),
+        format!(
+            r#"[global]
+server_name = "relay.test"
+database_path = "{d}/db"
+address = ["127.0.0.1"]
+port = {port}
+allow_registration = true
+yes_i_am_very_very_sure_i_want_an_open_registration_server_prone_to_abuse = true
+allow_federation = false
+trusted_servers = []
+grant_admin_to_first_user = false
+create_admin_room = false
+new_user_displayname_suffix = ""
+startup_netburst = false
+log = "debug"
+log_colors = false
+"#
+        ),
+    )
+    .unwrap();
+    format!("'{}' -c '{d}/tuwunel.toml'", binary.display())
+}
+
+/// Synapse from a local virtual environment. Not installed by any script in this
+/// repository; its licence is not on the project's allow-list.
+fn synapse_command(dir: &Path, port: u16) -> String {
+    let python = repo().join(".relay/venv/bin/python");
+    assert!(python.exists(), "no local Synapse environment at .relay/venv");
+    let d = dir.display();
+    std::fs::write(
+        dir.join("homeserver.yaml"),
+        format!(
+            r#"server_name: "relay.test"
 pid_file: "{d}/homeserver.pid"
 listeners:
   - port: {port}
@@ -93,66 +148,26 @@ rc_login:
   address: {{ per_second: 1000, burst_count: 1000 }}
   account: {{ per_second: 1000, burst_count: 1000 }}
 "#
-            ),
-        )
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("log.yaml"),
+        "version: 1\nformatters:\n  f: { format: '%(asctime)s %(name)s %(levelname)s %(message)s' }\n\
+         handlers:\n  console: { class: logging.StreamHandler, formatter: f }\n\
+         root: { level: DEBUG, handlers: [console] }\ndisable_existing_loggers: false\n",
+    )
+    .unwrap();
+    let generated = Command::new(&python)
+        .args(["-m", "synapse.app.homeserver", "--generate-keys", "-c"])
+        .arg(dir.join("homeserver.yaml"))
+        .current_dir(dir)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
         .unwrap();
-        // DEBUG, so that the "relay never sees plaintext" test also covers verbose logs.
-        std::fs::write(
-            dir.join("log.yaml"),
-            format!(
-                "version: 1\nformatters:\n  f: {{ format: '%(asctime)s %(name)s %(levelname)s %(message)s' }}\n\
-                 handlers:\n  file: {{ class: logging.FileHandler, formatter: f, filename: '{d}/homeserver.log' }}\n\
-                 root: {{ level: DEBUG, handlers: [file] }}\ndisable_existing_loggers: false\n"
-            ),
-        )
-        .unwrap();
-        let synapse = |extra: &[&str]| {
-            let mut c = Command::new(&python);
-            c.args(["-m", "synapse.app.homeserver", "-c"])
-                .arg(dir.join("homeserver.yaml"))
-                .args(extra);
-            c.current_dir(&dir)
-                .stdout(Stdio::null())
-                .stderr(Stdio::null());
-            c
-        };
-        assert!(
-            synapse(&["--generate-keys"]).status().unwrap().success(),
-            "synapse --generate-keys failed"
-        );
-        // The wrapper stops Synapse when the test process goes away.
-        let cmd = format!(
-            "'{}' -m synapse.app.homeserver -c '{d}/homeserver.yaml' >/dev/null 2>&1 & pid=$!; \
-             while kill -0 $PPID 2>/dev/null; do sleep 1; done; kill $pid",
-            python.display()
-        );
-        // Not waited on by design: the relay must outlive this function, and the wrapper
-        // ends it once the test process is gone.
-        #[allow(clippy::zombie_processes)]
-        Command::new("sh")
-            .arg("-c")
-            .arg(cmd)
-            .current_dir(&dir)
-            .stdin(Stdio::null())
-            .spawn()
-            .unwrap();
-        let base = format!("http://127.0.0.1:{port}");
-        let ready = (0..120).any(|_| {
-            std::thread::sleep(Duration::from_millis(250));
-            Command::new("curl")
-                .args([
-                    "-fsS",
-                    "-o",
-                    "/dev/null",
-                    &format!("{base}/_matrix/client/versions"),
-                ])
-                .stderr(Stdio::null())
-                .status()
-                .is_ok_and(|s| s.success())
-        });
-        assert!(ready, "relay did not start; see {d}/homeserver.log");
-        Relay { base, dir }
-    }
+    assert!(generated.success(), "synapse --generate-keys failed");
+    format!("'{}' -m synapse.app.homeserver -c '{d}/homeserver.yaml'", python.display())
 }
 
 /// A synthetic account on the relay.
@@ -174,12 +189,18 @@ async fn post(base: &str, path: &str, body: Value) -> Value {
 
 pub async fn register(relay: &Relay, name: &str, device_id: &str) -> Account {
     let password = format!("synthetic-{name}-{}", std::process::id());
-    let v = post(
-        &relay.base,
-        "/_matrix/client/v3/register",
-        json!({ "username": name, "password": password, "device_id": device_id, "auth": { "type": "m.login.dummy" } }),
-    )
-    .await;
+    let anonymous = HttpTransport::new(relay.base.clone(), "");
+    let mut body = json!({ "username": name, "password": password, "device_id": device_id, "auth": { "type": "m.login.dummy" } });
+    let path = "/_matrix/client/v3/register";
+    let v = match anonymous.call(Method::Post, path, Some(body.clone())).await {
+        Ok(v) => v,
+        // Some servers want the dummy stage tied to the session they hand out first.
+        Err(TransportError::Status { status: 401, body: challenge }) => {
+            body["auth"]["session"] = challenge["session"].clone();
+            anonymous.call(Method::Post, path, Some(body)).await.unwrap()
+        }
+        Err(e) => panic!("registration failed: {e:?}"),
+    };
     Account {
         base: relay.base.clone(),
         user_id: v["user_id"].as_str().unwrap().into(),
