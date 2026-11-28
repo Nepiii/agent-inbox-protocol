@@ -427,7 +427,9 @@ A reply is an A2A `Task` ([example](examples/reply.json),
 
 A composed reply (outcome `answer` or `no-facts`) is kept as a local **release item**:
 one immutable serialised copy of the reply `task` (the **snapshot**), plus the request,
-the `pairingId` and the IDs of the facts used. Only the snapshot is ever sent. The gate
+the `pairingId` and the IDs of the facts used. The ID list is written with the snapshot,
+in the same step, and names every fact the snapshot uses; for an `answer` it is never
+empty. Only the snapshot is ever sent. The gate
 never retrieves fact content: it checks the recorded fact IDs against their current
 scope metadata, and a snapshot whose facts no longer qualify is refused, not recomposed.
 
@@ -439,7 +441,7 @@ state, in this order, and yields exactly one result:
 | G1 | Pairing revoked, or the session binding (4.1) no longer holds | **Discard.** Item destroyed. Nothing is sent, not even a refusal. |
 | G2 | `now` >= the request's `expiresAt` (R3) | **Discard.** Nothing is sent. |
 | G3 | The snapshot's `inReplyTo` is not the request ID, or a provenance entry is outside the request's project (F1) | **Refuse.** Item destroyed, uniform refusal sent. |
-| G3a | For any fact ID recorded in the release item: the fact no longer exists, its scope metadata cannot be read or trusted, its `project` is no longer the request's project, or its `answers` no longer contains the request's `type` (F3). Also if the fact list is missing for an `answer` | **Refuse.** A matching approval does not override this. |
+| G3a | **Fact list.** For an `answer`: the release item has no list of fact IDs, the list is empty, it cannot be read or trusted, it was not produced together with this exact snapshot, or it does not cover every fact used in it. For a `no-facts` snapshot the list is empty and that is correct. **Eligibility.** For any listed fact ID: the fact no longer exists or was replaced, its scope metadata cannot be read or trusted, its `project` is no longer the request's project, or its `answers` no longer contains the request's `type` (F3) | **Refuse.** A matching approval does not override this, and it is decided before G6 to G8: a missing or empty list never leads to hold or approval. |
 | G4 | The current effective decision (8.1) for (pairing, `type`, `project`) is `refuse`, or there is no rule | **Refuse.** |
 | G5 | The owner declined this item (A5) | **Refuse.** |
 | G6 | Effective decision is `needs-approval` and no approval record exists for this request ID | **Hold.** Item kept for the owner. Nothing is sent. |
@@ -449,15 +451,18 @@ state, in this order, and yields exactly one result:
 - G9. **Effective decision is recomputed at the gate** from the current rule and the
   current `reviewed` state of the facts listed in the release item. An item composed
   under `auto` is therefore held (G6) if the rule has since become `needs-approval`, or
-  if `requireReviewed` applies and a listed fact is no longer `reviewed`. If the fact
-  list is missing, or a listed fact no longer exists in the request's project, the gate
-  treats the facts as not reviewed. This reads only the `reviewed` flag of facts already
-  in scope for this request.
+  if `requireReviewed` applies and a listed fact is no longer `reviewed`. G9 is reached
+  only after G3a passed, so the fact list is complete and every listed fact still
+  exists and is in scope; a missing list or a vanished fact is a refusal under G3a, not
+  a reason to hold. This reads only the `reviewed` flag of facts already in scope for
+  this request.
 - G10. **Commit point.** The gate and the hand-over of the snapshot to the library for
   encryption form one critical section per pairing, mutually exclusive with revocation,
-  rule changes, approval and decline for that pairing, and with edits to the scope
-  metadata (`project`, `answers`, `reviewed`) of facts. A revocation, rule change or
-  scope edit that completed before the critical section began is seen by it. A reply is *released* when
+  rule changes, approval and decline for that pairing, and with every change to a fact
+  that G3a or G9 reads: edits to its scope metadata (`project`, `answers`, `reviewed`),
+  and its deletion or replacement. A revocation, rule change or fact change that
+  completed before the critical section began is seen by it; one that has not begun
+  waits until the snapshot is handed over or refused. A reply is *released* when
   the library has taken the snapshot inside that section. There is no queue of gated
   plaintext replies: anything waiting to be sent is either a release item that has not
   yet passed the gate, or ciphertext.
