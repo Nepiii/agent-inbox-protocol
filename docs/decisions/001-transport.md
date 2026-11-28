@@ -12,19 +12,22 @@ where the evidence favours another option on a criterion, it says so.
 **Use Matrix for the pilot, as a replaceable binding, and re-examine XMTP before any
 release.**
 
-- Matrix is the only option of the three that today has a released, pinned SDK with its
-  own encrypted on-disk key store, a self-hostable relay that stores messages while both
-  agents are offline, and a specified way to pin and verify one device.
-- XMTP has the better cryptographic protocol (MLS) and leaks less to the relay, and its
-  SDK core has a more recent public audit. It is not chosen now because the variant that
-  lets us run our own relay exists only as release candidates published this month.
-- Direct peer-to-peer leaks the least and fails the requirement that matters most for
-  two agents on laptops: nothing is delivered while either one is offline, unless we
-  build the store-and-forward and offline key agreement ourselves, which this project
-  must not do.
+- Matrix is the only option of the three for which we found a stable, published SDK
+  release with its own encrypted on-disk key store, a self-hostable relay that keeps
+  messages until the recipient connects, and a specified way to pin and verify one device.
+- XMTP is built on a protocol (MLS) designed for stronger properties than Megolm, shows
+  the relay less about who sent a message, and its MLS code has a more recent public
+  review. It is not chosen now because the variant that lets us run our own relay is
+  published only as pre-releases (`8.0.0-rc1` on 2026-10-07 to `rc5` on 2026-11-16).
+- Direct authenticated sessions show a relay nothing, because there is none, and for the
+  same reason nothing is kept for a recipient who is not connected. Two agents on laptops
+  need that durability; adding it means adding and operating a relay of some kind, which
+  is the thing the other two options already provide.
 
-The choice of Matrix therefore rests on maturity and operability for a pilot, not on
-Matrix having the strongest security properties. Section 4 lists what that costs.
+The choice is **conditional**: it holds only if the #4 tests show the pinned SDK meets
+T7 (section 5) and the test-relay licence question is settled (section 4, item 5). It
+rests on maturity and operability for a pilot, not on Matrix having the strongest
+security properties. Section 4 lists what that costs.
 
 ## 2. What the transport must do
 
@@ -33,7 +36,7 @@ From the spec ([protocol v0.1](../spec/v0.1/protocol.md)) and issue #4:
 | # | Requirement |
 |---|---|
 | N1 | End-to-end encryption and authentication of content from an existing, maintained library. No cryptography designed here. |
-| N2 | Delivery when sender and recipient are not online at the same time, including both offline. |
+| N2 | Store and forward: a sender can hand a message to the relay and disconnect, and the recipient gets it on its next connection, however long both were offline in between (within the relay's retention). No option lets a disconnected sender submit. |
 | N3 | Peer identity that an owner can verify out of band, and that the agent can pin; a key or device change must be detectable so the agent can stop (P5, T2). |
 | N4 | The library exposes what spec T7 needs: verify a device's keys against a given key, name the verified device behind each decrypted message, control exactly which devices receive keys. |
 | N5 | The relay can be run locally for the pilot, with no third party receiving metadata. |
@@ -44,38 +47,47 @@ From the spec ([protocol v0.1](../spec/v0.1/protocol.md)) and issue #4:
 
 | Criterion | Matrix (Olm/Megolm) | XMTP (MLS) | Direct authenticated peer-to-peer |
 |---|---|---|---|
-| Specification | Open spec with versioned releases; [Client-Server API v1.19](https://spec.matrix.org/v1.19/client-server-api/#end-to-end-encryption), [Megolm](https://spec.matrix.org/v1.19/olm-megolm/megolm/). Several server implementations ([list](https://matrix.org/ecosystem/servers/)). | Built on IETF MLS ([RFC 9420](https://www.rfc-editor.org/rfc/rfc9420)); the delivery and identity services are XMTP's own ([overview](https://xmtp.org/protocol/overview/)). One vendor implements both SDK and backend. | Standard channel protocols exist: TLS 1.3 with raw public keys ([RFC 8446](https://www.rfc-editor.org/rfc/rfc8446), [RFC 7250](https://www.rfc-editor.org/rfc/rfc7250)) or [Noise](https://noiseprotocol.org/noise.html). No standard for the rest (N2). |
-| Content secrecy over time | Weaker. Megolm by itself has no post-compromise security and only partial forward secrecy ([limitations](https://spec.matrix.org/v1.19/olm-megolm/megolm/#limitations)); mitigated by session rotation. | Stronger. MLS gives forward secrecy and post-compromise security through commits ([XMTP security](https://xmtp.org/protocol/security/#post-compromise-security), RFC 9420). | Forward secrecy per connection from the handshake. Nothing persists between connections. |
-| What the relay sees (N5) | Sender user ID, room, membership, timestamps, sizes, device keys, IPs (spec section 9). The sender of every message is in cleartext. | Topic identifiers, timing, sizes, connection metadata; the sender of a group message is hidden by MLS framing; "query patterns can reveal relationships" ([trust boundary](https://xmtp.org/protocol/security/#trust-boundary)). Less than Matrix. | No relay. Each peer learns the other's IP address and online times. Least metadata of the three, if a direct connection is possible at all. |
-| Both endpoints offline (N2) | Yes. The homeserver stores room events and pending to-device messages until the device syncs ([send-to-device](https://spec.matrix.org/v1.19/client-server-api/#send-to-device-messaging)). | Yes. The backend "provides ordered storage and delivery"; state is in its PostgreSQL database ([deployment](https://xmtp.org/deploy/overview/)). | **No.** Both handshakes are interactive. Offline delivery needs a mailbox service and asynchronous key agreement with prekeys, i.e. building a relay and assembling a messaging protocol. Out of bounds under N1. |
+| Specification | Open spec with versioned releases; [Client-Server API v1.19](https://spec.matrix.org/v1.19/client-server-api/#end-to-end-encryption), [Megolm](https://spec.matrix.org/v1.19/olm-megolm/megolm/). Several server implementations ([list](https://matrix.org/ecosystem/servers/)). | Built on IETF MLS ([RFC 9420](https://www.rfc-editor.org/rfc/rfc9420)); the delivery and identity services are XMTP's own ([overview](https://xmtp.org/protocol/overview/)). SDK and backend come from one repository ([xmtp/libxmtp](https://github.com/xmtp/libxmtp), backend under `apps/backend`); no second implementation found. | Standard channel protocols exist: TLS 1.3 with raw public keys ([RFC 8446](https://www.rfc-editor.org/rfc/rfc8446), [RFC 7250](https://www.rfc-editor.org/rfc/rfc7250)) or [Noise](https://noiseprotocol.org/noise.html). No standard for the rest (N2). |
+| Content secrecy over time | Megolm's own specification lists "lack of backward secrecy" (post-compromise security) and "partial forward secrecy" as [limitations](https://spec.matrix.org/v1.19/olm-megolm/megolm/#limitations): a compromised session key decrypts later messages of that session. Mitigation is session rotation. | MLS is designed for forward secrecy and post-compromise security (RFC 9420). XMTP states the latter conditionally: protection returns "after a suitable key update removes the attacker's access", once "an honest member contributes fresh key material" ([security](https://xmtp.org/protocol/security/#post-compromise-security)). Whether and how often such updates happen in a two-member group was not examined. | Forward secrecy per connection from the handshake. Nothing persists between connections. |
+| What the relay sees (N5) | Sender user ID, room, membership, timestamps, sizes, device keys, IPs (spec section 9). The sender of every message is in cleartext. | "The backend operator can observe topic identifiers, request timing, request size, and client connection metadata" ([trust boundary](https://xmtp.org/protocol/security/#trust-boundary)). MLS framing hides the sender and content of group messages, but per the [same page](https://xmtp.org/protocol/security/#user-anonymity) the backend sees Welcome recipients ("how many groups a user was invited to"), validates identity updates and key packages (so it holds the public identity log), and can "analyze query patterns per IP address"; "query patterns can reveal relationships". No per-message sender in cleartext, unlike Matrix. | No relay, so no relay metadata. Each peer learns the other's IP address and online times. Any rendezvous or NAT-traversal server that is needed sees connection metadata. |
+| Store and forward (N2) | Yes. The homeserver keeps room events, and pending to-device messages "until they are successfully delivered" ([send-to-device](https://spec.matrix.org/v1.19/client-server-api/#send-to-device-messaging)). Retention is server configuration. | Yes. The backend "provides ordered storage and delivery" ([overview](https://xmtp.org/protocol/overview/)); durable state is in PostgreSQL and retention is configured per envelope kind ([deployment](https://xmtp.org/deploy/overview/), [operations](https://xmtp.org/specs/ops-backend-operations/#1-retention)). | Not by itself. An authenticated session exists only while both ends are connected, so there is no durability for an absent recipient. It can be added with a mailbox or relay service and a protocol for encrypting to an absent peer; established ones exist, and adopting one amounts to choosing a relay-based option like the other two. Not evaluated further. |
 | Identity and verification (N3) | A device has an Ed25519 key that signs its other keys; out-of-band [device verification](https://spec.matrix.org/v1.19/client-server-api/#device-verification) is specified. Fits "pin one device". Matrix now prefers cross-signing, which the spec does not use (Q4). | An inbox ID with linked identities (Ethereum accounts, smart-contract wallets, passkeys) and up to 10 installations, each with its own keys; an identity can authorise a new installation ([identity](https://xmtp.org/protocol/identity/), [inboxes](https://xmtp.org/sdk/inboxes/)). Pinning the inbox ID is natural; pinning a single installation and stopping on a new one would be our own rule on top. The agent would also hold a wallet or passkey key. Not examined: how a group admits a new installation. | Pin the peer's static public key. Simple and exact. A key change is a new peer. |
-| SDK availability and maturity (N4, N6) | Released: [`matrix-sdk-crypto` 0.19.1](https://github.com/matrix-org/matrix-rust-sdk/releases/tag/matrix-sdk-0.19.1) (2026-09-18) and `matrix-sdk-sqlite` 0.19.1 on crates.io, with an encrypted SQLite key store. T7 functions are present in the pinned source (section 5). | Self-hosted variant: SDKs and backend at `8.0.0-rc4`/`rc5`, release candidates dated 2026-11-16; "the backend does not join or copy the previous XMTP network" ([migration guide](https://xmtp.org/get-started/migrate-to-self-hosted/)). The stable Node SDK (6.1.1) targets the earlier shared network. Rust crates live in [xmtp/libxmtp](https://github.com/xmtp/libxmtp) and are not published on crates.io, so a Rust build would pin a git revision. T7 equivalents not examined. | Mature libraries exist for the channel only. Not evaluated further because the option fails N2. |
-| Local relay for the pilot (N5) | Yes. Any homeserver; Synapse 1.165.0 installs on this host from PyPI with hash-pinned requirements. Running it under test is part of #4. | Yes in principle: one backend binary plus PostgreSQL 17 ([deployment](https://xmtp.org/deploy/overview/)). Release candidate. Not tried here. | Not applicable. NAT traversal between two home networks usually needs a rendezvous or relay server anyway. |
-| Audit | `vodozemac` (the Olm/Megolm primitives): one public audit, [Least Authority, report of 2022-03-30](https://leastauthority.com/static/publications/LeastAuthority-Matrix_vodozemac_Final_Audit_Report.pdf), on a 2022 version. **No published audit of `matrix-sdk-crypto` found.** | `libxmtp`: [NCC Group public report, 2024-12-09](https://www.nccgroup.com/research/public-report-xmtp-mls-implementation-review/), on a 2024 commit, before the self-hosted backend existed. No audit of the self-hosted backend found. More recent and broader than Matrix's. | Depends on the library; not evaluated. |
-| Maintenance | `matrix-rust-sdk` and `vodozemac` pushed within 5 days of retrieval; not archived. | `libxmtp` pushed within 1 day; not archived. Architecture changed this year. | Not evaluated. |
-| Licence (N7) | SDK Apache-2.0. Synapse is AGPL-3.0-or-later or commercial; used here only as a separate test process, never linked or shipped. | SDK and backend repositories MIT. | Varies. |
-| Reproducibility (N7) | Exact crate versions and `Cargo.lock`; registry checksums. | Git revision pin plus `Cargo.lock`; pre-release tags. | Not evaluated. |
+| SDK availability and maturity (N4, N6) | Stable releases on crates.io: [`matrix-sdk-crypto` 0.19.1](https://github.com/matrix-org/matrix-rust-sdk/releases/tag/matrix-sdk-0.19.1) (2026-09-18) and `matrix-sdk-sqlite` 0.19.1, the latter with an encrypted SQLite key store. The functions T7 needs exist in that source; this shows feasibility only (section 5). | Self-hosted variant: GitHub releases of [xmtp/libxmtp](https://github.com/xmtp/libxmtp/releases) tag the backend `backend-8.0.0-rc1` (2026-10-07) to `rc4` (2026-10-20) and `rc5` (2026-11-16), all marked pre-release. npm dist-tags for `@xmtp/node-sdk`: `latest` 6.1.1, `prerelease` 8.0.0-rc5. The [migration guide](https://xmtp.org/get-started/migrate-to-self-hosted/) says the new SDKs "use a backend that you operate" which "does not join or copy the previous XMTP network", so 6.1.1 and 8.0.0 are different networks. For Rust: the workspace manifest at tag `backend-8.0.0-rc5` (commit `690af7ce11`) sets `publish = false`, so the v8 crates (`xmtp_mls`, `xmtp_id`, ...) are not on crates.io and a build would pin a git revision. (A crate named `xmtp` 0.9.3 on crates.io is a third-party client from another repository; not evaluated.) T7 equivalents not examined. | Libraries exist for the channel. Not evaluated. |
+| Local relay for the pilot (N5) | Expected, not yet shown. A homeserver configured for the client API with end-to-end encryption endpoints should suffice. Candidate: Synapse 1.165.0, subject to section 4 item 5. Whether our traffic works against it, or against any other server, is untested until #4; no interoperability claim is made. | Documented: one backend binary plus PostgreSQL 17 or later ([deployment](https://xmtp.org/deploy/overview/)). Pre-release. Not tried here. | Not applicable. NAT traversal between two home networks usually needs a rendezvous or relay server anyway. |
+| Public security reviews found | [Least Authority, final report of 30 March 2022](https://leastauthority.com/static/publications/LeastAuthority-Matrix_vodozemac_Final_Audit_Report.pdf), covers `vodozemac` as of then, not the version pinned today. **No public audit applicable to `matrix-sdk-crypto` was found** in the sources searched (Matrix blog, Least Authority publications, the crate's documentation); others may exist. | [NCC Group public report of 9 December 2024](https://www.nccgroup.com/research/public-report-xmtp-mls-implementation-review/), a review of XMTP's MLS implementation on selected 2024 commits of `libxmtp`. It does not cover the current v8 SDK or the self-hosted backend, for which no review was found. More recent than the vodozemac report. | Not evaluated. |
+| Maintenance (GitHub repository metadata, 2026-11-28) | `matrix-org/matrix-rust-sdk` last pushed 2026-11-27, `matrix-org/vodozemac` 2026-11-24; neither archived. | `xmtp/libxmtp`, which holds SDK and self-hosted backend, last pushed 2026-11-28; not archived. The backend has no separate repository. | Not evaluated. |
+| Licence (N7) | `matrix-sdk-crypto`, `matrix-sdk-sqlite`, `vodozemac`: Apache-2.0 (crates.io metadata). Test relay candidate Synapse 1.165.0: `AGPL-3.0-or-later OR LicenseRef-Element-Commercial` (PyPI metadata); see section 4 item 5. | `xmtp/libxmtp` at `backend-8.0.0-rc5`: MIT (`LICENSE`, workspace manifest). | Varies. |
+| Reproducibility (N7) | Exact crate versions with registry checksums in `Cargo.lock`. Planned; the lock file arrives with #4. | Would be a git revision pin plus `Cargo.lock`, on pre-release tags. | Not evaluated. |
 
 ## 4. What choosing Matrix costs
 
 These are accepted for the pilot and must not be described as strengths.
 
-1. **Weaker protocol properties than MLS.** A stolen Megolm session key exposes the rest
-   of that session (threat model R-4). XMTP would not have this weakness.
-2. **More relay metadata than XMTP.** The relay sees who sent each message (R-1). For the
-   pilot the relay is local and ours (decision Q3); a hosted Matrix relay would be a worse
-   metadata recipient than a hosted XMTP backend.
-3. **The state machine is unaudited.** The audit covers the 2022 primitives, not the
-   library that makes our trust decisions. The docs must not say or imply "audited".
+1. **Megolm's stated limitations.** A stolen Megolm session key exposes the rest of that
+   session (threat model R-4). MLS is designed to recover from this after a key update;
+   we have not measured how XMTP behaves in practice.
+2. **The relay sees the sender of every message** (R-1), which XMTP's framing hides.
+   XMTP's backend still sees topics, timing, sizes, Welcome recipients and query patterns.
+   For the pilot the relay is local and ours (decision Q3).
+3. **No applicable public audit found for the library that makes our trust decisions.**
+   The one report found covers the 2022 primitives. The docs must not say or imply that
+   the stack is audited.
 4. **Deviation from current Matrix guidance.** We pin device keys directly instead of
-   cross-signing, and the test relay (Synapse) is a large AGPL server.
+   cross-signing (spec Q4).
+5. **The test relay's licence is not approved.** Synapse is offered under AGPL-3.0-or-later
+   or a commercial licence. Running it as a separate test process is a technical
+   boundary, not a licence approval, and it is outside the dependency policy proposed in
+   #13. Its use is conditional on a test-tool policy accepted by the Product Lead and the
+   owner, or on an approved alternative relay. Its hash-pinned requirements file exists
+   only on the #4 branch; no reproducible install is claimed here.
 
 ## 5. Evidence still owed
 
 | Item | Status |
 |---|---|
-| T7 on the pinned SDK (N4) | **Not yet demonstrated.** Read in the source of `matrix-sdk-crypto` 0.19.1: `Device::ed25519_key`, `set_local_trust`, `is_locally_trusted`; `EncryptionInfo { sender, sender_device, verification_state }` from `decrypt_room_event`; `CollectStrategy::OnlyTrustedDevices` for `share_room_key`. Presence of an API is not proof of behaviour. The #4 pull request must show, on synthetic accounts against a local relay, that a wrong key, an unverifiable session and an extra device are refused, and that room keys go to the pinned device only. If it cannot, this decision falls. |
-| Encrypted SQLite store survives restart (N6) | Not yet demonstrated; test owed in #4. |
+| T7 on the pinned SDK (N4) | **Not yet demonstrated.** Read in the source of `matrix-sdk-crypto` 0.19.1: `Device::ed25519_key`, `set_local_trust`, `is_locally_trusted`; `EncryptionInfo { sender, sender_device, verification_state }` from `decrypt_room_event`; `CollectStrategy::OnlyTrustedDevices` for `share_room_key`. This shows feasibility only. The #4 pull request must show, on synthetic accounts against a local relay: the correct authenticated peer and room are accepted; a wrong pin, an unverifiable session and an extra device are refused; and the room key is actually sent to the pinned device only. If it cannot, this decision falls. |
+| Encrypted SQLite store (N6) | Not yet demonstrated. #4 must show the store opened with an actual configured key, unreadable without it, and a pairing that still works after restart. |
+| Relay under test (N5) | Not yet demonstrated; depends on section 4 item 5. |
 | XMTP hands-on | Not done. Everything in the XMTP column is from its documentation and repository, not from running it. |
 
 ## 6. When to reopen
@@ -86,6 +98,7 @@ These are accepted for the pilot and must not be described as strengths.
 - The pilot needs a hosted relay or multi-device agents: both weaken Matrix's position
   (metadata; cross-signing) relative to XMTP.
 - A published audit or a serious advisory changes the picture for either stack.
+- No relay acceptable under the test-tool policy can be found for Matrix.
 
 To keep reopening cheap, the contract is already split: spec sections 5 to 8 (envelope,
 request, facts, decision, release) do not depend on Matrix; sections 3, 4.1 and 9 are the
@@ -97,7 +110,7 @@ rules.
 
 | Claim | True? |
 |---|---|
-| A Matrix homeserver that implements Client-Server API v1.19 can relay Agent Inbox traffic. | Yes, by design; tested so far only as far as #4 gets with Synapse. |
+| A Matrix homeserver can relay Agent Inbox traffic. | Intended: the design uses only Client-Server API v1.19 operations (rooms, sync, end-to-end encryption key endpoints, send-to-device). **Untested**; no server has been shown to work yet, and no cross-server claim is made. |
 | Another Matrix client can take part in a pairing. | No. Events are a custom, unstable type, and only the pinned device is accepted. |
 | Agent Inbox v0.1 is A2A-compatible, or an A2A client can talk to an Agent Inbox agent. | **No.** v0.1 implements no A2A binding (JSON-RPC, gRPC or HTTP+JSON), no A2A operations and no Agent Card. A2A requires even a custom binding to implement all core operations ([§12.1](https://a2a-protocol.org/latest/specification/#121-binding-requirements)); v0.1 does not. |
 | What v0.1 takes from A2A. | Object shapes only: `Message`, `Task`, `Artifact`, the `TASK_STATE_*` names, and the extension-URI convention ([A2A v1.0.0 §4.1](https://a2a-protocol.org/latest/specification/#41-core-objects)). This keeps a later gateway possible; it is not interoperability. |
