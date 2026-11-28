@@ -1,6 +1,9 @@
 {
   "id": "fact-0001",
   "project": "example-garden-app",
+  "answers": [
+    "fact.lookup"
+  ],
   "statement": "Seed order is due on 2030-03-01.",
   "provenance": {
     "source": "note:example-001",
