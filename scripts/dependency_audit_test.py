@@ -52,8 +52,8 @@ PY_OPEN = "pytest==8.3.4 --hash=sha256:50e16d954148559c9a74109af1eaf0c945ba2d8f3
 HASH = "--hash=sha256:" + "0" * 64
 
 
-def advisory(ident, ecosystem, name):
-    return {"schema_version": "1.6.0", "id": ident, "modified": "2026-01-01T00:00:00Z",
+def advisory(ident, ecosystem, name, modified="2026-01-01T00:00:00Z"):
+    return {"schema_version": "1.6.0", "id": ident, "modified": modified,
             "summary": "Synthetic advisory for the gate self-test",
             "affected": [{"package": {"ecosystem": ecosystem, "name": name},
                           "ranges": [{"type": "SEMVER" if ecosystem == "crates.io" else "ECOSYSTEM",
@@ -94,8 +94,8 @@ class GateTest(unittest.TestCase):
         subprocess.run(["git", "-C", str(root), "add", "-A"], check=True)
         return root
 
-    def gate(self, files, db=None, allowed=None, live=False):
-        opts = da.Options(self.repo(files), self.tools,
+    def gate(self, files, db=None, allowed=None, live=False, root=None):
+        opts = da.Options(root or self.repo(files), self.tools,
                           osv_offline_db=None if live else (db or self.db_clean), allowed_licences=allowed)
         try:
             da.audit(opts)
@@ -193,12 +193,137 @@ class GateTest(unittest.TestCase):
         self.expect(1, "licence is unknown or not on the allow-list", self.PY, allowed=["ISC"])
 
     def test_licence_expressions(self):
-        allowed = {"MIT", "Apache-2.0"}
+        allowed, recognised = {"MIT", "Apache-2.0"}, {"GPL-3.0-only", "GPL-2.0-only"}
         for ok in ("MIT", "MIT OR GPL-3.0-only", "MIT/Apache-2.0", "(MIT OR GPL-2.0-only) AND Apache-2.0"):
-            self.assertTrue(da.licence_allowed(ok, allowed), ok)
+            self.assertTrue(da.licence_allowed(ok, allowed, recognised), ok)
         for bad in (None, "", "GPL-3.0-only", "MIT AND GPL-3.0-only", "Apache-2.0 WITH LLVM-exception",
-                    "LicenseRef-custom", "MIT OR", "(MIT", "MIT Apache-2.0", "mit", "MIT+", "UNKNOWN"):
-            self.assertFalse(da.licence_allowed(bad, allowed), bad)
+                    "MIT OR Apache-2.0 WITH LLVM-exception", "MIT OR NotALicence", "MIT OR LicenseRef-custom",
+                    "MIT OR GPL-3.0+", "LicenseRef-custom", "MIT OR", "(MIT", "MIT Apache-2.0", "mit",
+                    "MIT or Apache-2.0", "MIT+", "UNKNOWN", "MIT AND (Apache-2.0 OR BSD-4-Clause)"):
+            self.assertFalse(da.licence_allowed(bad, allowed, recognised), bad)
+
+    def test_policy_file_is_valid_and_disjoint(self):
+        policy = da.load_policy(da.Options(self.base, self.tools))
+        self.assertIn("MIT", policy["allowed"])
+        self.assertFalse(policy["allowed"] & policy["recognised"])
+
+    def test_wheel_licence_comes_from_the_wheel(self):
+        import io
+        def wheel(meta):
+            buf = io.BytesIO()
+            with zipfile.ZipFile(buf, "w") as z:
+                z.writestr("aip_synthetic-1.0.dist-info/METADATA", meta)
+            return buf.getvalue()
+        key = ("aip-synthetic", "1.0")
+        base = "Metadata-Version: 2.4\nName: aip_synthetic\nVersion: 1.0\n"
+        self.assertEqual(da.wheel_metadata(wheel(base + "License-Expression: MIT\n"), key), "MIT")
+        self.assertIsNone(da.wheel_metadata(wheel(base + "License: MIT\nClassifier: License :: OSI Approved :: MIT License\n"), key))
+        with self.assertRaises(da.Finding):
+            da.wheel_metadata(wheel(base.replace("1.0", "2.0")), key)
+        with self.assertRaises(da.Finding):
+            da.wheel_metadata(b"not a wheel", key)
+
+    # --- input containment and Cargo configuration isolation
+    def test_symlinked_inputs_are_refused(self):
+        root = self.repo({"real/lock.txt": PY_LOCK})
+        os.symlink("real/lock.txt", root / "requirements-test.txt")
+        subprocess.run(["git", "-C", str(root), "add", "-A"], check=True)
+        code, message = self.gate({}, root=root)
+        self.assertEqual((code, "regular tracked files" in message), (1, True), message)
+        root = self.repo({"real/Cargo.toml": CARGO_TOML, "real/Cargo.lock": CARGO_LOCK, "real/src/lib.rs": ""})
+        os.symlink("real", root / "linked")
+        subprocess.run(["git", "-C", str(root), "add", "-A"], check=True)
+        self.assertEqual(self.gate({}, root=root)[0], 0)  # git tracks the link itself, not files through it
+        outside = Path(tempfile.mkdtemp(dir=self.base))
+        (outside / "requirements-test.txt").write_text(PY_LOCK)
+        root = self.repo({"deps/requirements-test.txt": PY_LOCK})
+        shutil.rmtree(root / "deps")
+        os.symlink(outside, root / "deps")
+        code, message = self.gate({}, root=root)
+        self.assertEqual((code, "outside the checkout" in message), (1, True), message)
+
+    def test_manifest_source_and_path_overrides_refused_before_cargo(self):
+        for dep in ('itoa = { git = "https://example.invalid/itoa" }',
+                    'itoa = { version = "1", registry = "other" }',
+                    'itoa = { version = "1", registry-index = "https://example.invalid/index" }',
+                    'itoa = { path = "../outside" }', 'itoa = { path = "/abs/outside" }',
+                    'itoa = { path = "untracked" }'):
+            with self.subTest(dep=dep):
+                manifest = CARGO_TOML.replace('itoa = "=1.0.11"', dep)
+                code, message = self.gate({**self.RUST, "Cargo.toml": manifest})
+                self.assertEqual(code, 1, message)
+                self.assertRegex(message, "only crates.io is allowed|not a tracked package")
+        target = CARGO_TOML + '\n[target."cfg(unix)".dev-dependencies]\nx = { git = "https://example.invalid/x" }\n'
+        self.expect(1, "only crates.io is allowed", {**self.RUST, "Cargo.toml": target})
+
+    def test_untracked_cargo_config_in_checkout_is_not_consulted(self):
+        root = self.repo(self.RUST)
+        (root / ".cargo").mkdir()
+        (root / ".cargo" / "config.toml").write_text(
+            '[source.crates-io]\nreplace-with = "aip-unused"\n[source.aip-unused]\nregistry = "sparse+https://example.invalid/"\n')
+        code, message = self.gate({}, root=root)  # would fail to resolve if Cargo read it
+        self.assertEqual(code, 0, message)
+
+    def test_cargo_config_on_lookup_path_is_refused(self):
+        base = Path(tempfile.mkdtemp(dir=self.base))
+        (base / "a" / "b").mkdir(parents=True)
+        (base / "home").mkdir()
+        da.assert_no_cargo_config(base / "a" / "b", base / "home")
+        (base / "home" / "config.toml").write_text("")
+        with self.assertRaisesRegex(da.ToolFailure, "lookup path"):
+            da.assert_no_cargo_config(base / "a" / "b", base / "home")
+        (base / "home" / "config.toml").unlink()
+        (base / "a" / ".cargo").mkdir()
+        (base / "a" / ".cargo" / "config").write_text("")
+        with self.assertRaisesRegex(da.ToolFailure, "lookup path"):
+            da.assert_no_cargo_config(base / "a" / "b", base / "home")
+
+    # --- locked installer
+    def install(self, root, lock):
+        try:
+            da.locked_install(da.Options(root, self.tools), lock)
+        except da.Finding as exc:
+            return 1, str(exc)
+        except da.ToolFailure as exc:
+            return 2, str(exc)
+        return 0, ""
+
+    def test_installer_refuses_bad_input_before_touching_disk(self):
+        cases = {"requirements-test.txt": "--index-url https://example.invalid/simple\niniconfig==2.0.0 " + HASH + "\n",
+                 "requirements-inc.txt": "-r requirements-test.txt\n",
+                 "requirements-url.txt": "iniconfig @ https://example.invalid/i.whl " + HASH + "\n",
+                 "requirements-open.txt": PY_OPEN, "notes.txt": PY_LOCK}
+        root = self.repo(cases)
+        (root / "requirements-untracked.txt").write_text(PY_LOCK)
+        for lock in [*cases, "requirements-untracked.txt", "../requirements-test.txt", "/etc/hostname", "missing.txt"]:
+            with self.subTest(lock=lock):
+                code, message = self.install(root, lock)
+                self.assertEqual(code, 1, message)
+                self.assertFalse((root / da.VENV_NAME).exists())
+
+    def test_installer_never_clears_a_directory_it_does_not_own(self):
+        root = self.repo(self.PY)
+        (root / da.VENV_NAME).mkdir()
+        (root / da.VENV_NAME / "keep.txt").write_text("owner data")
+        code, message = self.install(root, "requirements-test.txt")
+        self.assertEqual((code, "not created by this installer" in message), (1, True), message)
+        self.assertTrue((root / da.VENV_NAME / "keep.txt").exists())
+        shutil.rmtree(root / da.VENV_NAME)
+        victim = Path(tempfile.mkdtemp(dir=self.base))
+        (victim / da.VENV_MARKER).write_text("")
+        (victim / "keep.txt").write_text("owner data")
+        os.symlink(victim, root / da.VENV_NAME)
+        self.assertEqual(self.install(root, "requirements-test.txt")[0], 1)
+        self.assertTrue((victim / "keep.txt").exists())
+
+    def test_installer_installs_exactly_the_verified_wheels(self):
+        root = self.repo(self.PY)
+        self.assertEqual(self.install(root, "requirements-test.txt"), (0, ""))
+        venv = root / da.VENV_NAME
+        self.assertTrue((venv / da.VENV_MARKER).is_file())
+        installed = sorted(p.name for p in venv.glob("lib/python*/site-packages/*.dist-info"))
+        self.assertEqual(installed, ["iniconfig-2.0.0.dist-info"])
+        self.assertEqual(self.install(root, "requirements-test.txt"), (0, ""))  # owned: may be replaced
 
     # --- scanner and feed failures (exit 2, distinct from findings)
     def test_missing_ecosystem_feed_is_tool_failure(self):
@@ -218,24 +343,42 @@ class GateTest(unittest.TestCase):
             da.verify_scan(report, ok, 1)
         self.assertEqual(da.verify_scan(report, ok, 0), [])
 
-    def test_stale_or_partial_feed_is_tool_failure(self):
+    def feed(self, count=None, modified="2026-01-01T00:00:00Z", updated="2026-01-09T00:00:00.000Z"):
+        import base64, hashlib, io
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as archive:
+            for i in range(count if count is not None else da.FEED_MIN_ENTRIES["crates.io"]):
+                archive.writestr(f"A-{i}.json", json.dumps(advisory(f"A-{i}", "crates.io", "x", modified)))
+        data = buf.getvalue()
+        meta = {"size": str(len(data)), "generation": "42", "updated": updated,
+                "md5Hash": base64.b64encode(hashlib.md5(data).digest()).decode()}
+        return data, meta
+
+    def test_feed_integrity_freshness_and_timestamps(self):
         now = dt.datetime(2026, 1, 10, tzinfo=dt.timezone.utc)
-        root = self.base / "db-feed"
-        (root / "osv-scalibr" / "crates.io").mkdir(parents=True)
-        path = root / "osv-scalibr" / "crates.io" / "all.zip"
-        with zipfile.ZipFile(path, "w") as archive:
-            for i in range(da.FEED_MIN_ENTRIES["crates.io"]):
-                archive.writestr(f"A-{i}.json", json.dumps(advisory(f"A-{i}", "crates.io", "x")))
-        da.check_feed(root, "crates.io", now=now)  # fresh and complete enough
-        with self.assertRaisesRegex(da.ToolFailure, "stale"):
-            da.check_feed(root, "crates.io", now=now + dt.timedelta(days=da.FEED_MAX_AGE_DAYS + 10))
-        with self.assertRaisesRegex(da.ToolFailure, "partial"):
-            da.check_feed(self.db_clean, "crates.io", now=now)
-        with self.assertRaisesRegex(da.ToolFailure, "missing or unreadable"):
-            da.check_feed(root, "PyPI", now=now)
-        path.write_bytes(path.read_bytes()[:200])
-        with self.assertRaisesRegex(da.ToolFailure, "missing or unreadable"):
-            da.check_feed(root, "crates.io", now=now)
+        check = lambda data, meta, gen="42", when=now: da.verify_feed_archive(data, meta, gen, "crates.io", now=when)
+        data, meta = self.feed()
+        check(data, meta)  # matches upstream metadata, recent, well formed
+        for label, call in {
+            "stale": lambda: check(data, meta, when=now + dt.timedelta(days=da.FEED_MAX_AGE_DAYS + 10)),
+            "does not match upstream": lambda: check(data[:-10], meta),
+            "does not match upstream ": lambda: check(data, {**meta, "md5Hash": "AAAAAAAAAAAAAAAAAAAAAA=="}),
+            "generation": lambda: check(data, meta, gen="43"),
+            "generation ": lambda: check(data, meta, gen=None),
+            "metadata is unusable": lambda: check(data, {"size": "x"}),
+            "in the future": lambda: check(*self.feed(updated="2026-02-01T00:00:00.000Z")),
+            "modified in the future": lambda: check(*self.feed(modified="2027-01-01T00:00:00Z")),
+            "invalid timestamp": lambda: check(*self.feed(modified="yesterday")),
+            "invalid timestamp ": lambda: check(*self.feed(updated="2026-01-09")),
+            "implausibly small": lambda: check(*self.feed(count=3)),
+        }.items():
+            with self.subTest(case=label), self.assertRaisesRegex(da.ToolFailure, label.strip()):
+                call()
+        garbage = b"not a zip"
+        import base64, hashlib
+        with self.assertRaisesRegex(da.ToolFailure, "unreadable"):
+            check(garbage, {**meta, "size": str(len(garbage)),
+                            "md5Hash": base64.b64encode(hashlib.md5(garbage).digest()).decode()})
 
     def test_bad_tool_checksum_is_refused(self):
         script = (f'source "{da.SCRIPTS}/tools.sh"; printf x > "$TOOLS_DIR/src"; '

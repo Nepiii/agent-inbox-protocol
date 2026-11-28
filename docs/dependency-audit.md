@@ -19,25 +19,39 @@ With no manifests at all the gate says so explicitly and passes.
 
 ## Checks
 
-- **Rust.** Every lock entry must come from crates.io with a SHA-256 checksum. Git
-  dependencies, other registries, `[patch]`/`[replace]`, `.cargo/config` and path
-  dependencies outside the workspace are refused. A pinned Cargo runs
-  `cargo metadata --locked`, which refuses a stale lock and verifies checksums.
-  Nothing is compiled and no build script runs.
-- **Python.** Lock files are verified for Python 3.12. Includes, options, URLs,
-  paths, editable installs, extras, markers and ranges are refused. A pinned pip
-  runs a dry-run resolution with `--require-hashes --only-binary :all:` against
-  public PyPI only, which fails if any transitive dependency is not pinned.
-  Each selected artifact must be a wheel from `files.pythonhosted.org` whose hash
-  is in the lock. Nothing is installed by the gate.
-- **Advisories.** A pinned OSV-Scanner matches both graphs against OSV databases
-  downloaded fresh on each run. Any matching advisory fails, at any severity. The
-  scanner's package inventory must equal the lock contents, and a missing, partial
-  or stale database is a failure, not a pass. Package lists are matched locally.
-- **Licences.** Every registry package must carry an SPDX expression satisfied by
-  the allow-list in `scripts/dependency-policy.json`. Unknown, ambiguous or
-  exception-bearing terms fail. A Python distribution without SPDX metadata needs
-  a reviewed exact-version entry in `python_licence_overrides`.
+- **Inputs.** Manifests and locks must be regular tracked files inside the
+  checkout. Symlinked inputs are refused.
+- **Rust.** Every lock entry must come from crates.io with a SHA-256 checksum.
+  Git dependencies, other registries, `registry`/`git` keys, `[patch]`/`[replace]`,
+  tracked `.cargo/config` and path dependencies that are not tracked packages in
+  the checkout are refused from the file contents, before Cargo runs. A pinned
+  Cargo then runs `cargo metadata --locked` from an empty working directory with
+  its own `CARGO_HOME`; the gate refuses to run if any Cargo configuration is on
+  that lookup path, so configuration in the checkout or the owner's home is never
+  read. Cargo refuses a stale lock and verifies checksums. Nothing is compiled
+  and no build script runs.
+- **Python.** Lock files are verified for Python 3.12 on Linux. Includes,
+  options, URLs, paths, editable installs, extras, markers and ranges are
+  refused. A pinned pip runs a dry-run resolution with
+  `--require-hashes --only-binary :all:` against public PyPI only, which fails if
+  any transitive dependency is not pinned. The gate then downloads each selected
+  wheel from `files.pythonhosted.org`, checks its SHA-256 against the lock and
+  reads name, version and licence from the wheel's own metadata. Nothing is
+  installed by the gate.
+- **Advisories.** The gate downloads the OSV archive for each ecosystem from the
+  official bucket on every run and checks it against the bucket's object
+  metadata (size, MD5, generation), then a pinned OSV-Scanner matches both graphs
+  against it offline, so package names never leave the runner. Any matching
+  advisory fails, at any severity. The scanner's package inventory must equal the
+  lock contents. An archive that is altered, truncated, older than 30 days,
+  dated in the future or unreadable is a failure, not a pass.
+- **Licences.** Every registry package must carry an SPDX expression that the
+  policy in `scripts/dependency-policy.json` fully understands and allows. `OR`
+  needs one allowed side, `AND` needs both. An expression is refused as a whole
+  if it contains an identifier that is neither allowed nor on the reviewed
+  `recognised_not_allowed` list, any `WITH` exception, a `+` suffix or broken
+  syntax. A Python wheel without SPDX metadata needs a reviewed exact-version
+  entry in `python_licence_overrides`.
 
 ## Exceptions
 
@@ -55,9 +69,14 @@ wheel). No owner toolchain, cache or configuration is read or modified.
 
 ## Installing the Python test lock
 
-`scripts/python-locked-install.sh LOCK [VENV]` creates an isolated virtual
-environment inside the repository and installs exactly the hashed wheels, with no
-dependency resolution, then runs `pip check`.
+`scripts/python-locked-install.sh LOCK` installs one tracked lock into the
+dedicated environment `.venv-test` at the repository root. The lock passes the
+same parser and wheel verification as the gate before anything on disk changes.
+Only the verified wheels are installed, from a local directory, with hash
+checking and no index access, followed by `pip check`. An existing `.venv-test`
+is replaced only if this installer created it; anything else is left untouched
+and the install is refused. The installer does not run the advisory scan; the
+gate does.
 
 ## Tests
 
@@ -70,10 +89,17 @@ PyPI and the OSV database bucket.
 
 ## Known limits
 
-- Python locks with environment markers are refused, so one lock covers one
-  Python version and platform family (Python 3.12, wheels selectable on Linux CI).
+- Python locks with environment markers are refused, so one lock covers Python
+  3.12 on Linux only.
 - Licences of crates are read from `cargo metadata --locked --all-features`. A
   lock entry Cargo does not resolve that way cannot be licence-checked and fails
   the gate rather than passing unverified.
+- Any licence expression with a `WITH` exception is refused, including the common
+  `Apache-2.0 WITH LLVM-exception OR MIT`. Crates licensed that way cannot be
+  added without a reviewed policy change.
+- Feed checks prove the archive is the one the official OSV bucket serves and
+  that it is recent and well formed. They cannot prove upstream published every
+  advisory; the minimum record count is a sanity floor, not a completeness proof.
+  MD5 is the only content hash the bucket publishes.
 - The tests print two expected `dependency audit FAILED` lines while checking the
   command's exit codes.

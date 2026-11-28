@@ -14,14 +14,21 @@ OSV-Scanner. See docs/dependency-audit.md.
 from __future__ import annotations
 
 import argparse
+import base64
 import datetime as dt
+import email.parser
+import hashlib
+import io
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
 import tomllib
+import urllib.parse
+import urllib.request
 import zipfile
 from pathlib import Path
 
@@ -33,7 +40,11 @@ SUPPORTED_PYTHON = (3, 12)
 NO_EXCEPTIONS_CONFIG = "scripts/osv-scanner-no-exceptions.toml"
 POLICY_FILE = "scripts/dependency-policy.json"
 FEED_MAX_AGE_DAYS = 30
-FEED_MIN_ENTRIES = {"crates.io": 500, "PyPI": 5000}
+FEED_MIN_ENTRIES = {"crates.io": 500, "PyPI": 5000}  # sanity floor only, not a completeness proof
+FEED_CLOCK_SKEW = dt.timedelta(minutes=10)
+OSV_BUCKET = "osv-vulnerabilities"
+VENV_NAME = ".venv-test"
+VENV_MARKER = ".aip-locked-env"
 
 PY_LOCK_RE = re.compile(r"(^|/)requirements[^/]*\.txt$")
 UNSUPPORTED_RE = re.compile(
@@ -75,10 +86,25 @@ def run(cmd, cwd=None, env=None, timeout=900):
 
 
 def tracked_files(root):
-    res = run(["git", "-C", str(root), "ls-files", "-z"])
+    """Tracked paths with their git file mode, e.g. {"Cargo.lock": "100644"}."""
+    res = run(["git", "-C", str(root), "ls-files", "-s", "-z"])
     if res.returncode != 0:
         raise ToolFailure(f"git ls-files failed: {res.stderr.strip()}")
-    return sorted(p for p in res.stdout.split("\0") if p)
+    files = {}
+    for entry in res.stdout.split("\0"):
+        if entry:
+            meta, path = entry.split("\t", 1)
+            files[path] = meta.split()[0]
+    return files
+
+
+def checked_input(root, files, rel):
+    """A dependency input must be a regular tracked file that really lives inside the checkout."""
+    path = root / rel
+    if files.get(rel) not in ("100644", "100755") or path.is_symlink() or not path.is_file():
+        raise Finding(f"{rel}: dependency inputs must be regular tracked files (no symlinks)")
+    if os.path.realpath(path) != os.path.join(os.path.realpath(root), rel):
+        raise Finding(f"{rel}: resolves outside the checkout through a symlinked directory")
 
 
 def ensure_tool(opts, name):
@@ -115,32 +141,37 @@ def load_policy(opts):
     try:
         policy = json.loads(path.read_text())
         allowed = policy["allowed_licences"]
+        recognised = policy["recognised_not_allowed"]
         overrides = policy["python_licence_overrides"]
-        assert isinstance(allowed, list) and allowed and all(isinstance(x, str) for x in allowed)
-        assert isinstance(overrides, dict)
+        for group in (allowed, recognised):
+            assert isinstance(group, list) and all(isinstance(x, str) for x in group)
+        assert allowed and isinstance(overrides, dict) and not set(allowed) & set(recognised)
     except Exception as exc:  # noqa: BLE001 - any defect in the policy file fails closed
         raise ToolFailure(f"licence policy {POLICY_FILE} is missing or invalid: {exc}") from exc
     if opts.allowed_licences is not None:
+        recognised = sorted((set(allowed) | set(recognised)) - set(opts.allowed_licences))
         allowed = opts.allowed_licences
-    return set(allowed), overrides
+    return {"allowed": set(allowed), "recognised": set(recognised), "overrides": overrides}
 
 
-def licence_allowed(expression, allowed):
-    """Evaluate an SPDX expression against the allow-list. Anything unknown is refused.
+def licence_allowed(expression, allowed, recognised=frozenset()):
+    """Evaluate an SPDX expression against the allow-list, failing closed.
 
-    OR needs one allowed side, AND needs both. WITH exceptions, '+' suffixes,
-    LicenseRef-* and unparseable text are refused (fail closed).
+    The whole expression is refused if any part of it is not understood: an
+    identifier that is neither allowed nor on the reviewed recognised list, any
+    WITH exception, a '+' suffix, LicenseRef-*, lower-case operators or broken
+    syntax. In a fully understood expression, OR needs one allowed side and AND
+    needs both. The legacy Cargo form "A/B" is read as "A OR B".
     """
     if not expression or not isinstance(expression, str):
         return False
-    text = expression.replace("/", " OR ")  # legacy Cargo "MIT/Apache-2.0"
-    tokens = re.findall(r"\(|\)|[^\s()]+", text)
+    tokens = re.findall(r"\(|\)|[^\s()]+", expression.replace("/", " OR "))
     pos = 0
 
     def parse_or():
         nonlocal pos
         value = parse_and()
-        while pos < len(tokens) and tokens[pos].upper() == "OR":
+        while pos < len(tokens) and tokens[pos] == "OR":
             pos += 1
             rhs = parse_and()
             value = value or rhs
@@ -149,7 +180,7 @@ def licence_allowed(expression, allowed):
     def parse_and():
         nonlocal pos
         value = parse_atom()
-        while pos < len(tokens) and tokens[pos].upper() == "AND":
+        while pos < len(tokens) and tokens[pos] == "AND":
             pos += 1
             rhs = parse_atom()
             value = value and rhs
@@ -167,12 +198,11 @@ def licence_allowed(expression, allowed):
                 raise ValueError("unbalanced parenthesis")
             pos += 1
             return value
-        if tok == ")" or tok.upper() in ("OR", "AND", "WITH"):
-            raise ValueError("unexpected token")
-        if pos < len(tokens) and tokens[pos].upper() == "WITH":
-            pos += 2  # licence WITH exception: never allowed
+        if tok in allowed:
+            return True
+        if tok in recognised:
             return False
-        return tok in allowed
+        raise ValueError(f"unknown or unsupported term {tok!r}")  # includes WITH, '+', LicenseRef
 
     try:
         result = parse_or()
@@ -197,6 +227,8 @@ def enumerate_inputs(root):
         problems.append("unsupported dependency manifests (no audit exists for them): " + ", ".join(unsupported))
     if problems:
         raise Finding("; ".join(problems))
+    for rel in cargo_tomls + cargo_locks + py_locks:
+        checked_input(root, files, rel)
     return files, cargo_tomls, cargo_locks, py_locks
 
 
@@ -232,7 +264,11 @@ def parse_cargo_lock(root, lock):
     return registry, local
 
 
-def check_cargo_manifest(root, manifest):
+DEP_TABLES = ("dependencies", "dev-dependencies", "build-dependencies")
+
+
+def check_cargo_manifest(root, manifest, files):
+    """Refuse source and path overrides from the manifest text, before Cargo runs."""
     try:
         data = tomllib.loads((root / manifest).read_text())
     except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
@@ -240,12 +276,48 @@ def check_cargo_manifest(root, manifest):
     for section in ("patch", "replace"):
         if section in data:
             raise Finding(f"{manifest}: [{section}] source overrides are not allowed")
+    holders = [data, data.get("workspace", {})]
+    target = data.get("target", {})
+    holders += list(target.values()) if isinstance(target, dict) else []
+    for holder in holders:
+        for table_name in DEP_TABLES:
+            table = holder.get(table_name, {}) if isinstance(holder, dict) else {}
+            for name, spec in (table.items() if isinstance(table, dict) else []):
+                if not isinstance(spec, dict):
+                    continue
+                for key in ("git", "registry", "registry-index"):
+                    if key in spec:
+                        raise Finding(f"{manifest}: dependency {name} uses `{key}`; only crates.io is allowed")
+                if "path" in spec:
+                    rel = os.path.normpath(os.path.join(os.path.dirname(manifest), str(spec["path"]), "Cargo.toml"))
+                    if os.path.isabs(str(spec["path"])) or rel.startswith("..") or rel not in files:
+                        raise Finding(f"{manifest}: dependency {name} points to a path that is not a tracked "
+                                      "package inside the checkout")
 
 
-def audit_rust(opts, files, cargo_tomls, cargo_locks, allowed):
+def isolated_cargo_dir(opts):
+    """Working directory for Cargo with no configuration anywhere on its lookup path."""
+    cwd = opts.tools_dir / "cargo-cwd"
+    home = opts.tools_dir / "cargo-home"
+    cwd.mkdir(exist_ok=True)
+    assert_no_cargo_config(cwd, home)
+    return cwd, home
+
+
+def assert_no_cargo_config(cwd, home):
+    cwd = Path(os.path.realpath(cwd))
+    candidates = [d / ".cargo" for d in (cwd, *cwd.parents)] + [Path(home)]
+    for directory in candidates:
+        for name in ("config", "config.toml"):
+            if (directory / name).exists():
+                raise ToolFailure(f"Cargo configuration {directory / name} is on the lookup path; "
+                                  "the audit refuses to run with inherited Cargo configuration")
+
+
+def audit_rust(opts, files, cargo_tomls, cargo_locks, policy):
     root = opts.root
     for manifest in cargo_tomls:
-        check_cargo_manifest(root, manifest)
+        check_cargo_manifest(root, manifest, files)
     if cargo_tomls and not cargo_locks:
         raise Finding("Cargo.toml is tracked but no Cargo.lock is tracked: " + ", ".join(cargo_tomls))
     locks, covered = {}, set()
@@ -257,12 +329,12 @@ def audit_rust(opts, files, cargo_tomls, cargo_locks, allowed):
         locks[lock] = parse_cargo_lock(root, lock)
 
     ensure_tool(opts, "rust")
-    env = clean_env(opts, CARGO_HOME=str(opts.tools_dir / "cargo-home"), CARGO_TERM_COLOR="never",
-                    CARGO_NET_GIT_FETCH_WITH_CLI="false")
+    cargo_cwd, cargo_home = isolated_cargo_dir(opts)
+    env = clean_env(opts, CARGO_HOME=str(cargo_home), CARGO_TERM_COLOR="never")
     for lock, (registry, local) in locks.items():
         manifest = root / os.path.dirname(lock) / "Cargo.toml"
         res = run([str(opts.tools_dir / "cargo"), "metadata", "--locked", "--all-features",
-                   "--format-version", "1", "--manifest-path", str(manifest)], env=env)
+                   "--format-version", "1", "--manifest-path", str(manifest)], cwd=cargo_cwd, env=env)
         if res.returncode != 0:
             err = res.stderr.strip()
             if "--locked was passed" in err or "needs to be updated" in err:
@@ -282,7 +354,7 @@ def audit_rust(opts, files, cargo_tomls, cargo_locks, allowed):
             key = (pkg["name"], pkg["version"])
             if pkg.get("source") is None:
                 rel = os.path.relpath(pkg["manifest_path"], root)
-                if rel.startswith("..") or rel not in files or pkg["id"] not in members:
+                if rel.startswith("..") or rel not in cargo_tomls or pkg["id"] not in members:
                     raise Finding(f"{lock}: local package {key[0]} is not a tracked workspace member "
                                   f"(path dependencies outside the workspace are not allowed)")
                 covered.add(rel)
@@ -299,7 +371,7 @@ def audit_rust(opts, files, cargo_tomls, cargo_locks, allowed):
             raise Finding(f"{lock}: registry packages could not all be verified against cargo metadata: "
                           f"{sorted(registry ^ set(seen_registry))}")
         for key, licence in sorted(seen_registry.items()):
-            if not licence_allowed(licence, allowed):
+            if not licence_allowed(licence, policy["allowed"], policy["recognised"]):
                 raise Finding(f"{lock}: {key[0]} {key[1]} licence is not on the allow-list: {licence!r}")
         print(f"dependency audit: {lock}: {len(registry)} crates.io package(s) verified "
               f"(locked, checksummed, licence allowed), {len(local)} workspace package(s)")
@@ -351,77 +423,207 @@ PIP_INPUT_ERRORS = ("--require-hashes mode", "DO NOT MATCH", "No matching distri
                     "ResolutionImpossible", "conflicting dependencies", "Could not find a version")
 
 
-def audit_python(opts, py_locks, allowed, overrides):
-    parsed = {lock: parse_python_lock(opts.root, lock) for lock in py_locks}
-    if sys.version_info[:2] != SUPPORTED_PYTHON:
+def http_get(url, limit=400 * 1024 * 1024):
+    if not url.startswith("https://"):
+        raise ToolFailure(f"refusing non-HTTPS download: {url}")
+    try:
+        with urllib.request.urlopen(url, timeout=120) as resp:  # noqa: S310 - https only, checked above
+            data = resp.read(limit + 1)
+            headers = {k.lower(): v for k, v in resp.headers.items()}
+    except Exception as exc:  # noqa: BLE001
+        raise ToolFailure(f"download failed: {url}: {exc}") from exc
+    if len(data) > limit:
+        raise ToolFailure(f"download too large: {url}")
+    return data, headers
+
+
+def wheel_metadata(data, key):
+    """Read name, version and licence expression from the wheel's own METADATA file."""
+    try:
+        with zipfile.ZipFile(io.BytesIO(data)) as wheel:
+            names = [n for n in wheel.namelist() if re.fullmatch(r"[^/]+\.dist-info/METADATA", n)]
+            if len(names) != 1:
+                raise ValueError("expected exactly one dist-info/METADATA")
+            meta = email.parser.BytesParser().parsebytes(wheel.read(names[0]))
+    except Exception as exc:  # noqa: BLE001
+        raise Finding(f"{key[0]} {key[1]}: wheel metadata is unreadable: {exc}") from exc
+    if (norm(meta.get("Name", "")), meta.get("Version", "")) != key:
+        raise Finding(f"{key[0]} {key[1]}: wheel metadata names a different distribution")
+    return meta.get("License-Expression")
+
+
+def verify_python_lock(opts, lock, packages, policy, wheel_dir=None):
+    """Resolve the lock with the pinned pip (dry run), then fetch and check the exact wheels.
+
+    Returns {(name, version): (wheel filename, sha256)} for the wheels selected on
+    this interpreter and platform. Wheels are kept in wheel_dir when given.
+    """
+    if sys.version_info[:2] != SUPPORTED_PYTHON or sys.platform != "linux":
         raise ToolFailure(f"Python locks are verified for Python {SUPPORTED_PYTHON[0]}.{SUPPORTED_PYTHON[1]} "
-                          f"only; this interpreter is {sys.version.split()[0]}")
+                          f"on Linux only; this is {sys.version.split()[0]} on {sys.platform}")
     ensure_tool(opts, "pip")
     pip = str(opts.tools_dir / "pip.whl" / "pip")
+    with tempfile.TemporaryDirectory(dir=opts.tools_dir) as tmp:
+        report = Path(tmp) / "report.json"
+        res = run([sys.executable, "-I", pip, "--isolated", "--disable-pip-version-check", "--no-input",
+                   "--no-cache-dir", "install", "--dry-run", "--ignore-installed", "--require-hashes",
+                   "--only-binary", ":all:", "--index-url", PYPI_INDEX, "--quiet",
+                   "--report", str(report), "-r", str(opts.root / lock)],
+                  cwd=tmp, env=clean_env(opts, PIP_CONFIG_FILE=os.devnull))
+        if res.returncode != 0:
+            err = res.stderr.strip()
+            if any(marker in err for marker in PIP_INPUT_ERRORS):
+                raise Finding(f"{lock}: lock is incomplete, unpinned or does not match PyPI wheels: {err[-400:]}")
+            raise ToolFailure(f"{lock}: pip dry-run resolution failed: {err[-400:]}")
+        try:
+            installs = json.loads(report.read_text())["install"]
+        except (OSError, ValueError, KeyError) as exc:
+            raise ToolFailure(f"{lock}: unreadable pip report: {exc}") from exc
+    verified = {}
+    for item in installs:
+        meta, info = item.get("metadata", {}), item.get("download_info", {})
+        key = (norm(meta.get("name", "")), meta.get("version", ""))
+        url = info.get("url", "")
+        if key not in packages:
+            raise Finding(f"{lock}: resolution needs {key[0]} {key[1]}, which the lock does not pin")
+        if not url.startswith(PYPI_ARTIFACT_HOST) or not url.endswith(".whl") or "#" in url or "?" in url:
+            raise Finding(f"{lock}: {key[0]} {key[1]} is not a wheel from the approved PyPI artifact host")
+        data, _ = http_get(url)
+        digest = hashlib.sha256(data).hexdigest()
+        if digest not in packages[key]:
+            raise Finding(f"{lock}: {key[0]} {key[1]} wheel hash is not pinned in the lock")
+        licence = wheel_metadata(data, key) or policy["overrides"].get(f"{key[0]}=={key[1]}")
+        if not licence_allowed(licence, policy["allowed"], policy["recognised"]):
+            raise Finding(f"{lock}: {key[0]} {key[1]} licence is unknown or not on the allow-list: {licence!r} "
+                          f"(SPDX metadata in the wheel or a reviewed exact-version override is required)")
+        filename = urllib.parse.unquote(url.rsplit("/", 1)[1])
+        if not re.fullmatch(r"[A-Za-z0-9._+-]+\.whl", filename):
+            raise Finding(f"{lock}: {key[0]} {key[1]} has an unexpected wheel filename")
+        if wheel_dir:
+            (Path(wheel_dir) / filename).write_bytes(data)
+        verified[key] = (filename, digest)
+    missing = sorted(set(packages) - set(verified))
+    if missing:
+        raise Finding(f"{lock}: pinned packages that the resolver did not select: {missing}")
+    return verified
+
+
+def audit_python(opts, py_locks, policy):
+    parsed = {lock: parse_python_lock(opts.root, lock) for lock in py_locks}
     for lock, packages in parsed.items():
-        with tempfile.TemporaryDirectory(dir=opts.tools_dir) as tmp:
-            report = Path(tmp) / "report.json"
-            res = run([sys.executable, "-I", pip, "--isolated", "--disable-pip-version-check", "--no-input",
-                       "--no-cache-dir", "install", "--dry-run", "--ignore-installed", "--require-hashes",
-                       "--only-binary", ":all:", "--index-url", PYPI_INDEX, "--quiet",
-                       "--report", str(report), "-r", str(opts.root / lock)],
-                      env=clean_env(opts, PIP_CONFIG_FILE=os.devnull))
-            if res.returncode != 0:
-                err = res.stderr.strip()
-                if any(marker in err for marker in PIP_INPUT_ERRORS):
-                    raise Finding(f"{lock}: lock is incomplete, unpinned or does not match PyPI wheels: {err[-400:]}")
-                raise ToolFailure(f"{lock}: pip dry-run resolution failed: {err[-400:]}")
-            try:
-                installs = json.loads(report.read_text())["install"]
-            except (OSError, ValueError, KeyError) as exc:
-                raise ToolFailure(f"{lock}: unreadable pip report: {exc}") from exc
-        resolved = {}
-        for item in installs:
-            meta, info = item.get("metadata", {}), item.get("download_info", {})
-            key = (norm(meta.get("name", "")), meta.get("version", ""))
-            url = info.get("url", "")
-            digest = info.get("archive_info", {}).get("hashes", {}).get("sha256")
-            if key not in packages:
-                raise Finding(f"{lock}: resolution needs {key[0]} {key[1]}, which the lock does not pin")
-            if not url.startswith(PYPI_ARTIFACT_HOST) or not url.endswith(".whl"):
-                raise Finding(f"{lock}: {key[0]} {key[1]} is not a wheel from the approved PyPI artifact host")
-            if digest not in packages[key]:
-                raise Finding(f"{lock}: {key[0]} {key[1]} wheel hash is not pinned in the lock")
-            licence = meta.get("license_expression") or overrides.get(f"{key[0]}=={key[1]}")
-            if not licence_allowed(licence, allowed):
-                raise Finding(f"{lock}: {key[0]} {key[1]} licence is unknown or not on the allow-list: {licence!r} "
-                              f"(SPDX metadata or a reviewed exact-version override is required)")
-            resolved[key] = True
-        missing = sorted(set(packages) - set(resolved))
-        if missing:
-            raise Finding(f"{lock}: pinned packages that the resolver did not select: {missing}")
+        verify_python_lock(opts, lock, packages, policy)
         print(f"dependency audit: {lock}: {len(packages)} PyPI wheel(s) verified "
-              f"(exact, hashed, closed set, licence allowed)")
+              f"(exact, hashed, closed set, licence read from the wheel and allowed)")
     return {lock: set(pkgs) for lock, pkgs in parsed.items()}
+
+
+def locked_install(opts, lock):
+    """Install one audited lock into the dedicated environment <checkout>/.venv-test.
+
+    Everything is validated before the filesystem is touched. Only the exact
+    wheels that passed verification are installed, from a local directory, with
+    hash checking and no index access.
+    """
+    root = opts.root
+    files = tracked_files(root)
+    lock = os.path.normpath(lock)
+    if os.path.isabs(lock) or lock.startswith("..") or not PY_LOCK_RE.search(lock) or lock not in files:
+        raise Finding(f"{lock}: not a tracked requirements*.txt lock inside the checkout")
+    checked_input(root, files, lock)
+    packages = parse_python_lock(root, lock)
+    policy = load_policy(opts)
+    dest = root / VENV_NAME
+    if VENV_NAME in files or any(f.startswith(VENV_NAME + "/") for f in files):
+        raise Finding(f"{VENV_NAME} is tracked; refusing to use it as a disposable environment")
+    if dest.is_symlink() or (dest.exists() and not (dest.is_dir() and (dest / VENV_MARKER).is_file()
+                                                    and not (dest / VENV_MARKER).is_symlink())):
+        raise Finding(f"{VENV_NAME} exists but was not created by this installer; remove it yourself first")
+    wheels = Path(tempfile.mkdtemp(dir=opts.tools_dir))
+    verified = verify_python_lock(opts, lock, packages, policy, wheel_dir=wheels)
+    exact = wheels / "verified-lock.txt"
+    exact.write_text("".join(f"{name}=={version} --hash=sha256:{digest}\n"
+                             for (name, version), (_, digest) in sorted(verified.items())))
+    if dest.exists():
+        shutil.rmtree(dest)
+    env = clean_env(opts, PIP_CONFIG_FILE=os.devnull)
+    res = run([sys.executable, "-I", "-m", "venv", "--without-pip", str(dest)], cwd=wheels, env=env)
+    if res.returncode != 0:
+        raise ToolFailure(f"could not create {VENV_NAME}: {res.stderr.strip()[-300:]}")
+    (dest / VENV_MARKER).write_text("created by scripts/python-locked-install.sh; safe to delete\n")
+    pip = [str(dest / "bin" / "python"), "-I", str(opts.tools_dir / "pip.whl" / "pip"), "--isolated",
+           "--disable-pip-version-check", "--no-input"]
+    for step in (["install", "--no-cache-dir", "--no-index", "--find-links", str(wheels), "--require-hashes",
+                  "--no-deps", "--only-binary", ":all:", "--quiet", "-r", str(exact)], ["check"]):
+        res = run(pip + step, cwd=wheels, env=env)
+        if res.returncode != 0:
+            raise ToolFailure(f"locked install failed at `pip {step[0]}`: {(res.stderr or res.stdout).strip()[-400:]}")
+    print(f"locked install: {len(verified)} verified wheel(s) installed into {VENV_NAME}")
 
 
 # ----------------------------------------------------------------------- OSV
 
-def check_feed(db_dir, ecosystem, now=None):
-    """The advisory database must be present, complete enough and recently modified."""
-    path = Path(db_dir) / "osv-scalibr" / ecosystem / "all.zip"
-    now = now or dt.datetime.now(dt.timezone.utc)
+def parse_time(value, what):
     try:
-        with zipfile.ZipFile(path) as archive:
-            names = [n for n in archive.namelist() if n.endswith(".json")]
-            if len(names) < FEED_MIN_ENTRIES[ecosystem]:
-                raise ToolFailure(f"{ecosystem} advisory feed is partial: {len(names)} entries")
-            newest = max(json.loads(archive.read(n)).get("modified", "") for n in names)
-    except ToolFailure:
-        raise
-    except Exception as exc:  # noqa: BLE001 - missing, truncated or corrupt feed
-        raise ToolFailure(f"{ecosystem} advisory feed is missing or unreadable: {exc}") from exc
-    try:
-        stamp = dt.datetime.fromisoformat(newest[:19]).replace(tzinfo=dt.timezone.utc)
+        if not isinstance(value, str) or not value.endswith("Z"):
+            raise ValueError(value)
+        return dt.datetime.fromisoformat(value[:19]).replace(tzinfo=dt.timezone.utc)
     except ValueError as exc:
-        raise ToolFailure(f"{ecosystem} advisory feed has no usable modification time") from exc
+        raise ToolFailure(f"{what} has an invalid timestamp: {value!r}") from exc
+
+
+def verify_feed_archive(data, meta, generation, ecosystem, now=None):
+    """Check a downloaded OSV archive against the bucket's own object metadata.
+
+    Proves: the bytes are the object the official bucket currently serves (size,
+    MD5 and generation from the storage API), the object is recent, no timestamp
+    lies in the future, and the archive is a readable set of advisory records.
+    It cannot prove that upstream published every advisory it should have.
+    """
+    now = now or dt.datetime.now(dt.timezone.utc)
+    name = f"{ecosystem} advisory feed"
+    try:
+        size, md5, meta_generation, updated = int(meta["size"]), meta["md5Hash"], str(meta["generation"]), meta["updated"]
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ToolFailure(f"{name}: upstream object metadata is unusable: {exc}") from exc
+    if generation != meta_generation:
+        raise ToolFailure(f"{name}: archive generation does not match upstream metadata (changed mid-run; rerun)")
+    if len(data) != size or base64.b64encode(hashlib.md5(data, usedforsecurity=False).digest()).decode() != md5:
+        raise ToolFailure(f"{name}: archive does not match upstream size/MD5 (truncated or altered download)")
+    stamp = parse_time(updated, name)
+    if stamp > now + FEED_CLOCK_SKEW:
+        raise ToolFailure(f"{name}: upstream object time {updated} is in the future")
     if now - stamp > dt.timedelta(days=FEED_MAX_AGE_DAYS):
-        raise ToolFailure(f"{ecosystem} advisory feed is stale: newest advisory change {newest[:10]}")
+        raise ToolFailure(f"{name} is stale: upstream object last updated {updated[:10]}")
+    try:
+        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+            if archive.testzip() is not None:
+                raise ValueError("corrupt member")
+            names = [n for n in archive.namelist() if n.endswith(".json")]
+            records = [json.loads(archive.read(n)) for n in names]
+    except Exception as exc:  # noqa: BLE001 - truncated or corrupt archive
+        raise ToolFailure(f"{name} is unreadable: {exc}") from exc
+    if len(records) < FEED_MIN_ENTRIES[ecosystem]:
+        raise ToolFailure(f"{name} is implausibly small: {len(records)} records")
+    for record in records:
+        if not isinstance(record, dict) or not record.get("id"):
+            raise ToolFailure(f"{name} contains a record without an id")
+        if parse_time(record.get("modified"), f"{name} record {record['id']}") > now + FEED_CLOCK_SKEW:
+            raise ToolFailure(f"{name} record {record['id']} is modified in the future")
+
+
+def fetch_feed(db_dir, ecosystem):
+    """Download one ecosystem archive from the official OSV bucket and verify it."""
+    obj = urllib.parse.quote(f"{ecosystem}/all.zip", safe="")
+    meta_raw, _ = http_get(f"https://storage.googleapis.com/storage/v1/b/{OSV_BUCKET}/o/{obj}", limit=1 << 20)
+    data, headers = http_get(f"https://{OSV_BUCKET}.storage.googleapis.com/{ecosystem}/all.zip")
+    try:
+        meta = json.loads(meta_raw)
+    except ValueError as exc:
+        raise ToolFailure(f"{ecosystem} advisory feed: unreadable upstream metadata") from exc
+    verify_feed_archive(data, meta, headers.get("x-goog-generation"), ecosystem)
+    target = Path(db_dir) / "osv-scalibr" / ecosystem
+    target.mkdir(parents=True)
+    (target / "all.zip").write_bytes(data)
 
 
 def verify_scan(output, expected, returncode):
@@ -470,17 +672,17 @@ def osv_scan(opts, rust_inventory, python_inventory):
     with tempfile.TemporaryDirectory(dir=opts.tools_dir) as tmp:
         out = Path(tmp) / "osv.json"
         if opts.osv_offline_db:  # tests only: archived advisory data, no network
-            db_dir, mode = opts.osv_offline_db, ["--offline", "--offline-vulnerabilities"]
-        else:  # fresh databases on every run; package names never leave the runner
-            db_dir, mode = Path(tmp) / "db", ["--offline-vulnerabilities", "--download-offline-databases"]
-        res = run([str(opts.tools_dir / "osv-scanner"), "scan", "source", "--config", str(config), *mode,
+            db_dir = opts.osv_offline_db
+        else:  # fresh, verified databases on every run; package names never leave the runner
+            db_dir = Path(tmp) / "db"
+            for ecosystem in sorted(ecosystems):
+                fetch_feed(db_dir, ecosystem)
+        res = run([str(opts.tools_dir / "osv-scanner"), "scan", "source", "--config", str(config),
+                   "--offline", "--offline-vulnerabilities",
                    "--all-packages", "--format", "json", "--output-file", str(out), *args],
-                  env=clean_env(opts, OSV_SCANNER_LOCAL_DB_CACHE_DIRECTORY=str(db_dir)))
+                  cwd=tmp, env=clean_env(opts, OSV_SCANNER_LOCAL_DB_CACHE_DIRECTORY=str(db_dir)))
         if res.returncode not in (0, 1):
             raise ToolFailure(f"OSV-Scanner failed (exit {res.returncode}): {res.stderr.strip()[-400:]}")
-        if not opts.osv_offline_db:
-            for ecosystem in sorted(ecosystems):
-                check_feed(db_dir, ecosystem)
         try:
             output = json.loads(out.read_text())
         except (OSError, ValueError) as exc:
@@ -500,9 +702,9 @@ def audit(opts):
         print("dependency audit: verified no dependency manifests or lockfiles are tracked; nothing to audit")
         return
     print("dependency audit: tracked inputs: " + ", ".join(cargo_tomls + cargo_locks + py_locks))
-    allowed, overrides = load_policy(opts)
-    rust = audit_rust(opts, set(files), cargo_tomls, cargo_locks, allowed) if (cargo_tomls or cargo_locks) else {}
-    python = audit_python(opts, py_locks, allowed, overrides) if py_locks else {}
+    policy = load_policy(opts)
+    rust = audit_rust(opts, files, cargo_tomls, cargo_locks, policy) if (cargo_tomls or cargo_locks) else {}
+    python = audit_python(opts, py_locks, policy) if py_locks else {}
     osv_scan(opts, rust, python)
 
 
@@ -510,9 +712,15 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--root", default=".")
     parser.add_argument("--tools-dir", required=True)
+    parser.add_argument("--install-lock", metavar="LOCK",
+                        help="verify LOCK and install it into the dedicated .venv-test environment")
     args = parser.parse_args(argv)
     try:
-        audit(Options(args.root, args.tools_dir))
+        opts = Options(args.root, args.tools_dir)
+        if args.install_lock:
+            locked_install(opts, args.install_lock)
+        else:
+            audit(opts)
     except Finding as exc:
         print(f"dependency audit FAILED (findings): {exc}", file=sys.stderr)
         return 1
