@@ -1,0 +1,4 @@
+# Default owner for everything; refine as maintainers are added.
+*                    @Nepiii
+/.github/            @Nepiii
+/SECURITY.md         @Nepiii

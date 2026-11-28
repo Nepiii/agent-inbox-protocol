@@ -1,0 +1,30 @@
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  ci:
+    name: ci
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out (full history for secret scan)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Tests and lint (placeholder until code lands)
+        run: scripts/ci-check.sh
+
+      - name: Secret scan (gitleaks, checksum-verified)
+        run: scripts/secret-scan.sh
+
+      - name: Dependency audit
+        run: scripts/dependency-audit.sh
