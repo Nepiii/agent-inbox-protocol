@@ -194,13 +194,14 @@ class GateTest(unittest.TestCase):
 
     def test_licence_expressions(self):
         allowed, recognised = {"MIT", "Apache-2.0"}, {"GPL-3.0-only", "GPL-2.0-only"}
+        exceptions = {"LLVM-exception", "Classpath-exception-2.0", "Swift-exception"}
         for ok in ("MIT", "MIT OR GPL-3.0-only", "MIT/Apache-2.0", "(MIT OR GPL-2.0-only) AND Apache-2.0",
                    # a well-formed WITH branch is ineligible, a distinct allowed OR branch still passes
                    "Apache-2.0 WITH LLVM-exception OR MIT", "MIT OR Apache-2.0 WITH LLVM-exception",
                    "(Apache-2.0 WITH LLVM-exception) OR MIT", "GPL-3.0-only WITH Classpath-exception-2.0 OR MIT",
                    "Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT",
                    "(Apache-2.0 WITH LLVM-exception OR MIT) AND Apache-2.0"):
-            self.assertTrue(da.licence_allowed(ok, allowed, recognised), ok)
+            self.assertTrue(da.licence_allowed(ok, allowed, recognised, exceptions), ok)
         for bad in (None, "", "GPL-3.0-only", "MIT AND GPL-3.0-only", "UNKNOWN", "mit", "MIT+",
                     # bare WITH, and WITH under AND, stay refused
                     "Apache-2.0 WITH LLVM-exception", "MIT WITH LLVM-exception",
@@ -211,17 +212,28 @@ class GateTest(unittest.TestCase):
                     # unknown identifiers, '+', LicenseRef poison the whole expression, even inside OR
                     "MIT OR NotALicence", "MIT OR LicenseRef-custom", "MIT OR GPL-3.0+", "LicenseRef-custom",
                     "NotALicence WITH LLVM-exception OR MIT", "MIT AND (Apache-2.0 OR BSD-4-Clause)",
+                    # the exception must be a recognised SPDX exception identifier
+                    "Apache-2.0 WITH Unknown-exception OR MIT", "Apache-2.0 WITH LicenseRef-private OR MIT",
+                    "Apache-2.0 WITH MIT OR MIT", "Apache-2.0 WITH GPL-3.0-only OR MIT",
+                    "Apache-2.0 WITH llvm-exception OR MIT", "MIT OR Apache-2.0 WITH Unknown-exception",
                     # malformed syntax
                     "MIT OR", "OR MIT", "(MIT", "MIT)", "MIT Apache-2.0", "MIT or Apache-2.0",
                     "Apache-2.0 WITH OR MIT", "Apache-2.0 WITH", "WITH LLVM-exception OR MIT",
                     "Apache-2.0 WITH LLVM-exception WITH x OR MIT", "Apache-2.0 WITH (LLVM-exception) OR MIT",
                     "Apache-2.0 WITH LLVM_exception OR MIT", "Apache-2.0 with LLVM-exception OR MIT", "()"):
-            self.assertFalse(da.licence_allowed(bad, allowed, recognised), bad)
+            self.assertFalse(da.licence_allowed(bad, allowed, recognised, exceptions), bad)
 
     def test_policy_file_is_valid_and_disjoint(self):
         policy = da.load_policy(da.Options(self.base, self.tools))
         self.assertIn("MIT", policy["allowed"])
         self.assertFalse(policy["allowed"] & policy["recognised"])
+        self.assertIn("LLVM-exception", policy["exceptions"])
+        self.assertFalse(policy["exceptions"] & (policy["allowed"] | policy["recognised"]))
+        check = lambda e: da.licence_allowed(e, policy["allowed"], policy["recognised"], policy["exceptions"])
+        self.assertTrue(check("Apache-2.0 WITH LLVM-exception OR MIT"))
+        for bad in ("Apache-2.0 WITH LLVM-exception", "Apache-2.0 WITH Unknown-exception OR MIT",
+                    "Apache-2.0 WITH LicenseRef-private OR MIT", "Apache-2.0 WITH MIT OR MIT"):
+            self.assertFalse(check(bad), bad)
 
     def test_wheel_licence_comes_from_the_wheel(self):
         import io

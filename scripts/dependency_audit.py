@@ -142,28 +142,32 @@ def load_policy(opts):
         policy = json.loads(path.read_text())
         allowed = policy["allowed_licences"]
         recognised = policy["recognised_not_allowed"]
+        exceptions = policy["recognised_exceptions"]
         overrides = policy["python_licence_overrides"]
-        for group in (allowed, recognised):
+        for group in (allowed, recognised, exceptions):
             assert isinstance(group, list) and all(isinstance(x, str) for x in group)
         assert allowed and isinstance(overrides, dict) and not set(allowed) & set(recognised)
+        assert not set(exceptions) & (set(allowed) | set(recognised))
     except Exception as exc:  # noqa: BLE001 - any defect in the policy file fails closed
         raise ToolFailure(f"licence policy {POLICY_FILE} is missing or invalid: {exc}") from exc
     if opts.allowed_licences is not None:
         recognised = sorted((set(allowed) | set(recognised)) - set(opts.allowed_licences))
         allowed = opts.allowed_licences
-    return {"allowed": set(allowed), "recognised": set(recognised), "overrides": overrides}
+    return {"allowed": set(allowed), "recognised": set(recognised), "exceptions": set(exceptions),
+            "overrides": overrides}
 
 
-def licence_allowed(expression, allowed, recognised=frozenset()):
+def licence_allowed(expression, allowed, recognised=frozenset(), exceptions=frozenset()):
     """Evaluate an SPDX expression against the allow-list, failing closed.
 
     The whole expression is refused if any part of it is not understood: an
     identifier that is neither allowed nor on the reviewed recognised list, a
     '+' suffix, LicenseRef-*, lower-case operators or broken syntax. In a fully
     understood expression, OR needs one wholly allowed side and AND needs both.
-    A well-formed "<licence> WITH <exception>" term is never eligible itself, so
-    it fails alone or under AND, but a different, wholly allowed OR alternative
-    can still satisfy the expression. The legacy Cargo form "A/B" is "A OR B".
+    A "<licence> WITH <exception>" term whose exception is on the reviewed list
+    of SPDX exception identifiers is never eligible itself, so it fails alone or
+    under AND, but a different, wholly allowed OR alternative can still satisfy
+    the expression. Any other exception refuses the whole expression. The legacy Cargo form "A/B" is "A OR B".
     """
     if not expression or not isinstance(expression, str):
         return False
@@ -204,9 +208,9 @@ def licence_allowed(expression, allowed, recognised=frozenset()):
             raise ValueError(f"unknown or unsupported term {tok!r}")  # includes '+', LicenseRef
         if pos < len(tokens) and tokens[pos] == "WITH":
             # "<licence> WITH <exception>": well formed, but never eligible itself.
-            if pos + 1 >= len(tokens) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.-]*", tokens[pos + 1]) \
-                    or tokens[pos + 1] in ("OR", "AND", "WITH"):
-                raise ValueError("malformed WITH clause")
+            # The exception must be a reviewed, real SPDX exception identifier.
+            if pos + 1 >= len(tokens) or tokens[pos + 1] not in exceptions:
+                raise ValueError("malformed WITH clause or unrecognised exception")
             pos += 2
             return False
         return tok in allowed
@@ -378,7 +382,7 @@ def audit_rust(opts, files, cargo_tomls, cargo_locks, policy):
             raise Finding(f"{lock}: registry packages could not all be verified against cargo metadata: "
                           f"{sorted(registry ^ set(seen_registry))}")
         for key, licence in sorted(seen_registry.items()):
-            if not licence_allowed(licence, policy["allowed"], policy["recognised"]):
+            if not licence_allowed(licence, policy["allowed"], policy["recognised"], policy["exceptions"]):
                 raise Finding(f"{lock}: {key[0]} {key[1]} licence is not on the allow-list: {licence!r}")
         print(f"dependency audit: {lock}: {len(registry)} crates.io package(s) verified "
               f"(locked, checksummed, licence allowed), {len(local)} workspace package(s)")
@@ -500,7 +504,7 @@ def verify_python_lock(opts, lock, packages, policy, wheel_dir=None):
         if digest not in packages[key]:
             raise Finding(f"{lock}: {key[0]} {key[1]} wheel hash is not pinned in the lock")
         licence = wheel_metadata(data, key) or policy["overrides"].get(f"{key[0]}=={key[1]}")
-        if not licence_allowed(licence, policy["allowed"], policy["recognised"]):
+        if not licence_allowed(licence, policy["allowed"], policy["recognised"], policy["exceptions"]):
             raise Finding(f"{lock}: {key[0]} {key[1]} licence is unknown or not on the allow-list: {licence!r} "
                           f"(SPDX metadata in the wheel or a reviewed exact-version override is required)")
         filename = urllib.parse.unquote(url.rsplit("/", 1)[1])

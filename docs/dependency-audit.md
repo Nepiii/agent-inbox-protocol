@@ -50,6 +50,9 @@ With no manifests at all the gate says so explicitly and passes.
   needs one alternative that is wholly on the allow-list, `AND` needs both sides.
   A `<licence> WITH <exception>` term is never eligible itself: it fails alone
   and under `AND`, but `Apache-2.0 WITH LLVM-exception OR MIT` passes as MIT.
+  The exception must be one of the real SPDX exception identifiers on the
+  reviewed `recognised_exceptions` list; any other exception refuses the whole
+  expression. Listing an exception there never makes it allowed.
   An expression is refused as a whole if it contains an identifier that is
   neither allowed nor on the reviewed `recognised_not_allowed` list, a `+`
   suffix, `LicenseRef-*` or broken syntax. A Python wheel without SPDX metadata
