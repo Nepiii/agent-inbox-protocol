@@ -227,10 +227,18 @@ class GateTest(unittest.TestCase):
         policy = da.load_policy(da.Options(self.base, self.tools))
         self.assertIn("MIT", policy["allowed"])
         self.assertFalse(policy["allowed"] & policy["recognised"])
+        self.assertEqual(policy["allowed"], {"Apache-2.0", "MIT", "BSD-2-Clause", "BSD-3-Clause", "ISC",
+                                             "Unicode-3.0", "Zlib", "BSL-1.0", "CDLA-Permissive-2.0"})
+        self.assertIn("MPL-2.0", policy["recognised"])  # recognised, deliberately not allowed
         self.assertIn("LLVM-exception", policy["exceptions"])
         self.assertFalse(policy["exceptions"] & (policy["allowed"] | policy["recognised"]))
         check = lambda e: da.licence_allowed(e, policy["allowed"], policy["recognised"], policy["exceptions"])
         self.assertTrue(check("Apache-2.0 WITH LLVM-exception OR MIT"))
+        for ok in ("(MIT OR Apache-2.0) AND Unicode-3.0", "Unicode-3.0", "Zlib", "BSL-1.0", "CDLA-Permissive-2.0"):
+            self.assertTrue(check(ok), ok)
+        for bad in ("MPL-2.0", "MIT AND MPL-2.0", "Unicode-DFS-2016", "CDLA-Permissive-1.0", "CDLA-Sharing-1.0",
+                    "Zlib AND GPL-3.0-only", "BSL-1.1", "BUSL-1.1"):
+            self.assertFalse(check(bad), bad)
         for bad in ("Apache-2.0 WITH LLVM-exception", "Apache-2.0 WITH Unknown-exception OR MIT",
                     "Apache-2.0 WITH LicenseRef-private OR MIT", "Apache-2.0 WITH MIT OR MIT"):
             self.assertFalse(check(bad), bad)
