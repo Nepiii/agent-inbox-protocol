@@ -1,0 +1,484 @@
+//! What the recipient does with an authenticated request (spec sections 6 to 8, up to
+//! the composed reply). Independent of the transport: it sees a pairing ID and the
+//! request's JSON, and it reaches private data only through [`FactSource`].
+//!
+//! The order of [`Responder::handle`] is the order of spec 8.2. Steps 1 to 3 consult the
+//! replay markers and the rule table and nothing else: no fact and no project is read,
+//! counted or tested for existence before a rule allows the request.
+
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use time::{format_description::well_known::Rfc3339, Duration, OffsetDateTime};
+
+use crate::envelope::{usable_id, REPLY_EXT, REQUEST_EXT};
+
+/// Request types of contract version 0.1 (spec section 6). An unknown type is refused.
+pub const REQUEST_TYPES: [&str; 3] = ["fact.lookup", "billing.question", "activity.query"];
+/// R3.
+pub const SKEW: Duration = Duration::minutes(5);
+pub const MAX_VALIDITY: Duration = Duration::days(7);
+/// R7.
+pub const MAX_LIVE: usize = 256;
+
+// ---- facts (section 7) -------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Provenance {
+    pub source: String,
+    #[serde(with = "time::serde::rfc3339")]
+    pub recorded_at: OffsetDateTime,
+}
+
+/// One fact. `answers` is what makes the request type a boundary (F3): the fact is in
+/// scope only for its project and for the request types listed here.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Fact {
+    pub id: String,
+    pub project: String,
+    pub answers: Vec<String>,
+    pub statement: String,
+    pub provenance: Provenance,
+    #[serde(default)]
+    pub synonyms: Vec<String>,
+    #[serde(default)]
+    pub reviewed: bool,
+}
+
+/// A record that was not accepted as a fact when facts were loaded (F4).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RejectedFact {
+    /// Position in the loaded list.
+    pub index: usize,
+    pub id: Option<String>,
+    pub reason: &'static str,
+}
+
+/// F4: validates every record when facts are loaded. A record that is malformed in any
+/// way is rejected as a whole and reported; valid records are unaffected.
+pub fn load_facts(records: &Value) -> (Vec<Fact>, Vec<RejectedFact>) {
+    let mut facts = Vec::new();
+    let mut rejected = Vec::new();
+    let Some(records) = records.as_array() else {
+        rejected.push(RejectedFact { index: 0, id: None, reason: "facts are not a list" });
+        return (facts, rejected);
+    };
+    for (index, record) in records.iter().enumerate() {
+        let id = record.get("id").and_then(Value::as_str).map(str::to_owned);
+        let reason = match serde_json::from_value::<Fact>(record.clone()) {
+            Err(_) => Some("a required field is missing or malformed"),
+            Ok(fact) if fact.id.is_empty() || fact.project.is_empty() || fact.statement.is_empty() => {
+                Some("id, project and statement must not be empty")
+            }
+            Ok(fact) if fact.provenance.source.is_empty() => Some("provenance source must not be empty"),
+            Ok(fact) if fact.answers.is_empty() => Some("answers must list at least one request type"),
+            Ok(fact) if !fact.answers.iter().all(|a| REQUEST_TYPES.contains(&a.as_str())) => {
+                Some("answers names a request type that is not registered")
+            }
+            Ok(fact) if facts.iter().any(|f: &Fact| f.id == fact.id) => Some("duplicate fact id"),
+            Ok(fact) => {
+                facts.push(fact);
+                None
+            }
+        };
+        if let Some(reason) = reason {
+            rejected.push(RejectedFact { index, id, reason });
+        }
+    }
+    (facts, rejected)
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("the fact source failed: {0}")]
+pub struct SourceError(pub String);
+
+/// The only way to private data. It is asked for one project and one request type and
+/// reads only facts that match both (F3); it has no way to list projects or to say
+/// whether one exists.
+pub trait FactSource {
+    fn facts(&self, project: &str, request_type: &str) -> Result<Vec<Fact>, SourceError>;
+}
+
+/// Facts held in memory, indexed by (project, request type), so a lookup touches the
+/// matching facts only.
+#[derive(Default)]
+pub struct MemoryFacts {
+    by_scope: BTreeMap<(String, String), Vec<Fact>>,
+}
+
+impl MemoryFacts {
+    pub fn new(facts: Vec<Fact>) -> Self {
+        let mut by_scope: BTreeMap<(String, String), Vec<Fact>> = BTreeMap::new();
+        for fact in facts {
+            for request_type in &fact.answers {
+                by_scope.entry((fact.project.clone(), request_type.clone())).or_default().push(fact.clone());
+            }
+        }
+        Self { by_scope }
+    }
+}
+
+impl FactSource for MemoryFacts {
+    fn facts(&self, project: &str, request_type: &str) -> Result<Vec<Fact>, SourceError> {
+        Ok(self.by_scope.get(&(project.to_owned(), request_type.to_owned())).cloned().unwrap_or_default())
+    }
+}
+
+// ---- rules (8.1) -------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Decision {
+    Auto,
+    NeedsApproval,
+    Refuse,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Rule {
+    /// Local pairing ID.
+    pub peer: String,
+    pub request_type: String,
+    pub project: String,
+    pub decision: Decision,
+    #[serde(default)]
+    pub require_reviewed: bool,
+}
+
+/// Exact match on (peer, request type, project); no wildcards. No rule means refuse.
+pub trait Rules {
+    fn lookup(&self, pairing_id: &str, request_type: &str, project: &str) -> Option<Rule>;
+}
+
+#[derive(Default)]
+pub struct RuleTable(pub Vec<Rule>);
+
+impl Rules for RuleTable {
+    fn lookup(&self, pairing_id: &str, request_type: &str, project: &str) -> Option<Rule> {
+        self.0
+            .iter()
+            .find(|r| r.peer == pairing_id && r.request_type == request_type && r.project == project)
+            .cloned()
+    }
+}
+
+// ---- replay markers (R6 to R9) ------------------------------------------------------
+
+#[derive(Debug, thiserror::Error)]
+pub enum MarkerError {
+    #[error("the marker store is missing or unreadable: {0}")]
+    Unavailable(String),
+    #[error("the marker store could not be written: {0}")]
+    Write(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Claim {
+    /// The marker was inserted durably; this delivery may continue.
+    Claimed,
+    /// A marker for this request ID exists: drop, no response.
+    Repeat,
+    /// The pairing holds `MAX_LIVE` markers: refuse; nothing is evicted.
+    LimitReached,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct MarkerData {
+    /// R8: requests created at or before this time are refused.
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    barrier: Option<OffsetDateTime>,
+    /// pairing -> request ID -> `expiresAt`.
+    markers: BTreeMap<String, BTreeMap<String, String>>,
+}
+
+/// Request-level replay markers of one agent, kept in one file. A claim is one
+/// transaction: look up, check the limit, insert, and write to stable storage before
+/// returning. The store has one user (it is borrowed mutably for every claim).
+pub struct MarkerStore {
+    path: PathBuf,
+    data: MarkerData,
+}
+
+impl MarkerStore {
+    /// For a new agent: creates an empty store. Fails if one exists.
+    pub fn create(path: &Path) -> Result<Self, MarkerError> {
+        if path.exists() {
+            return Err(MarkerError::Unavailable("a marker store already exists".into()));
+        }
+        let store = Self { path: path.to_owned(), data: MarkerData::default() };
+        store.write()?;
+        Ok(store)
+    }
+
+    /// Opens an existing store. A missing or unreadable store is an error, never an
+    /// empty store: the caller must decide to [`MarkerStore::recover`].
+    pub fn open(path: &Path) -> Result<Self, MarkerError> {
+        let bytes = std::fs::read(path).map_err(|e| MarkerError::Unavailable(e.to_string()))?;
+        let data = serde_json::from_slice(&bytes).map_err(|e| MarkerError::Unavailable(e.to_string()))?;
+        Ok(Self { path: path.to_owned(), data })
+    }
+
+    /// R8: after loss of the markers. Records the recovery barrier (`now` + `SKEW`)
+    /// durably before anything can be claimed; every request created at or before the
+    /// barrier is refused from then on.
+    pub fn recover(path: &Path, now: OffsetDateTime) -> Result<Self, MarkerError> {
+        let store =
+            Self { path: path.to_owned(), data: MarkerData { barrier: Some(now + SKEW), markers: BTreeMap::new() } };
+        store.write()?;
+        Ok(store)
+    }
+
+    pub fn barrier(&self) -> Option<OffsetDateTime> {
+        self.data.barrier
+    }
+
+    /// R6, R7. Markers whose `expiresAt` + `SKEW` has passed are removed first; a live
+    /// marker is never removed.
+    pub fn claim(
+        &mut self,
+        pairing_id: &str,
+        request_id: &str,
+        expires_at: OffsetDateTime,
+        now: OffsetDateTime,
+    ) -> Result<Claim, MarkerError> {
+        let markers = self.data.markers.entry(pairing_id.to_owned()).or_default();
+        markers.retain(|_, expiry| {
+            OffsetDateTime::parse(expiry, &Rfc3339).map(|e| now <= e + SKEW).unwrap_or(true)
+        });
+        if markers.contains_key(request_id) {
+            return Ok(Claim::Repeat);
+        }
+        if markers.len() >= MAX_LIVE {
+            return Ok(Claim::LimitReached);
+        }
+        let expiry = expires_at.format(&Rfc3339).map_err(|e| MarkerError::Write(e.to_string()))?;
+        markers.insert(request_id.to_owned(), expiry);
+        if let Err(e) = self.write() {
+            // Not durable, so not claimed.
+            if let Some(markers) = self.data.markers.get_mut(pairing_id) {
+                markers.remove(request_id);
+            }
+            return Err(e);
+        }
+        Ok(Claim::Claimed)
+    }
+
+    fn write(&self) -> Result<(), MarkerError> {
+        use std::io::Write;
+        let err = |e: std::io::Error| MarkerError::Write(e.to_string());
+        let tmp = self.path.with_extension("tmp");
+        let mut file = std::fs::File::create(&tmp).map_err(err)?;
+        let bytes = serde_json::to_vec(&self.data).map_err(|e| MarkerError::Write(e.to_string()))?;
+        file.write_all(&bytes).map_err(err)?;
+        file.sync_all().map_err(err)?;
+        std::fs::rename(&tmp, &self.path).map_err(err)?;
+        if let Some(dir) = self.path.parent() {
+            std::fs::File::open(dir).and_then(|d| d.sync_all()).map_err(err)?;
+        }
+        Ok(())
+    }
+}
+
+// ---- the decision (8.2) ------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    Answer,
+    NoFacts,
+}
+
+/// A composed reply before release (8.5). Only `snapshot` is ever sent; the rest stays
+/// local. The release gate and approval are not part of this module.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ReleaseItem {
+    pub pairing_id: String,
+    pub request_id: String,
+    pub request_type: String,
+    pub project: String,
+    pub expires_at: OffsetDateTime,
+    /// IDs of the facts used, for the gate's later checks (G3a, G9). Never sent.
+    pub fact_ids: Vec<String>,
+    pub outcome: Outcome,
+    /// The reply `task` exactly as it would be sent.
+    pub snapshot: Value,
+    /// The effective decision (8.1): `Auto` or `NeedsApproval`, never `Refuse`.
+    pub decision: Decision,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Handled {
+    /// A repeat of a recorded request: no processing, no response.
+    NoResponse,
+    /// The uniform refusal is owed for this request ID (D1). Nothing was retrieved.
+    Refuse,
+    /// A reply was composed from in-scope facts and awaits release.
+    Release(ReleaseItem),
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum InboxError {
+    #[error(transparent)]
+    Markers(#[from] MarkerError),
+    #[error(transparent)]
+    Source(#[from] SourceError),
+}
+
+pub struct Responder<'a, F: FactSource, R: Rules> {
+    pub facts: &'a F,
+    pub rules: &'a R,
+    pub markers: &'a mut MarkerStore,
+}
+
+impl<F: FactSource, R: Rules> Responder<'_, F, R> {
+    /// Steps 2 to 5 of spec 8.2 for a request that the transport authenticated and whose
+    /// ID, version and extension the envelope layer already accepted. `message` is the
+    /// A2A message of the request; `task_id` is the ID to give a composed reply.
+    pub fn handle(
+        &mut self,
+        pairing_id: &str,
+        message: &Value,
+        now: OffsetDateTime,
+        task_id: &str,
+    ) -> Result<Handled, InboxError> {
+        // Step 2: required metadata and format, validity, then the claim.
+        let Some(request) = Request::parse(message) else { return Ok(Handled::Refuse) };
+        if !request.valid_at(now) || self.markers.barrier().is_some_and(|barrier| request.created_at <= barrier) {
+            return Ok(Handled::Refuse);
+        }
+        match self.markers.claim(pairing_id, &request.id, request.expires_at, now)? {
+            Claim::Repeat => return Ok(Handled::NoResponse),
+            Claim::LimitReached => return Ok(Handled::Refuse),
+            Claim::Claimed => {}
+        }
+
+        // Step 3: the rule table, and nothing else.
+        let Some(rule) = self.rules.lookup(pairing_id, &request.request_type, &request.project) else {
+            return Ok(Handled::Refuse);
+        };
+        if rule.decision == Decision::Refuse {
+            return Ok(Handled::Refuse);
+        }
+
+        // Step 4: the first and only access to private data, for this project and type.
+        let in_scope = self.facts.facts(&request.project, &request.request_type)?;
+        // F1, F3: a source that returns anything out of scope is not trusted at all.
+        if in_scope.iter().any(|f| f.project != request.project || !f.answers.contains(&request.request_type)) {
+            return Ok(Handled::Refuse);
+        }
+
+        // Step 5: compose from matching in-scope facts only. The text of the question
+        // selects among them; it cannot widen the scope (R4, F2).
+        let used: Vec<&Fact> = in_scope.iter().filter(|f| matches_question(f, &request.question)).collect();
+        let outcome = if used.is_empty() { Outcome::NoFacts } else { Outcome::Answer };
+        let mut task = json!({
+            "id": task_id,
+            "status": { "state": "TASK_STATE_COMPLETED" },
+            "metadata": { REPLY_EXT: {
+                "inReplyTo": request.id,
+                "outcome": if used.is_empty() { "no-facts" } else { "answer" },
+            } },
+        });
+        if !used.is_empty() {
+            let provenance: Vec<Value> = used
+                .iter()
+                .map(|f| {
+                    json!({
+                        "source": f.provenance.source,
+                        "project": f.project,
+                        "recordedAt": f.provenance.recorded_at.format(&Rfc3339).unwrap_or_default(),
+                    })
+                })
+                .collect();
+            task["artifacts"] = json!([{
+                "artifactId": format!("{task_id}-a1"),
+                "parts": used.iter().map(|f| json!({ "text": f.statement })).collect::<Vec<_>>(),
+                "metadata": { REPLY_EXT: { "provenance": provenance } },
+            }]);
+        }
+        let needs_review = rule.require_reviewed && used.iter().any(|f| !f.reviewed);
+        let decision =
+            if rule.decision == Decision::Auto && !needs_review { Decision::Auto } else { Decision::NeedsApproval };
+        Ok(Handled::Release(ReleaseItem {
+            pairing_id: pairing_id.to_owned(),
+            request_id: request.id,
+            request_type: request.request_type,
+            project: request.project,
+            expires_at: request.expires_at,
+            fact_ids: used.iter().map(|f| f.id.clone()).collect(),
+            outcome,
+            snapshot: task,
+            decision,
+        }))
+    }
+}
+
+/// The fields of a request this module acts on (section 6).
+struct Request {
+    id: String,
+    request_type: String,
+    project: String,
+    created_at: OffsetDateTime,
+    expires_at: OffsetDateTime,
+    question: String,
+}
+
+impl Request {
+    /// Every required field must be present and well formed, and the type registered
+    /// (R1). Anything else is refused before the claim.
+    fn parse(message: &Value) -> Option<Self> {
+        let id = message.get("messageId")?.as_str().filter(|id| usable_id(id))?;
+        let ext = message.get("metadata")?.get(REQUEST_EXT)?.as_object()?;
+        let known = ["type", "project", "createdAt", "expiresAt"];
+        if ext.len() != known.len() || !known.iter().all(|k| ext.contains_key(*k)) {
+            return None;
+        }
+        let request_type = ext["type"].as_str().filter(|t| REQUEST_TYPES.contains(t))?;
+        let project = ext["project"].as_str().filter(|p| !p.is_empty() && p.len() <= 128)?;
+        let created_at = OffsetDateTime::parse(ext["createdAt"].as_str()?, &Rfc3339).ok()?;
+        let expires_at = OffsetDateTime::parse(ext["expiresAt"].as_str()?, &Rfc3339).ok()?;
+        let parts = message.get("parts")?.as_array()?;
+        let mut question = String::new();
+        for part in parts {
+            question.push_str(part.get("text")?.as_str()?);
+            question.push(' ');
+        }
+        Some(Self {
+            id: id.to_owned(),
+            request_type: request_type.to_owned(),
+            project: project.to_owned(),
+            created_at,
+            expires_at,
+            question,
+        })
+    }
+
+    /// R3.
+    fn valid_at(&self, now: OffsetDateTime) -> bool {
+        self.created_at <= now + SKEW && now < self.expires_at && self.expires_at - self.created_at <= MAX_VALIDITY
+    }
+}
+
+/// The pilot's matcher: a fact matches a question that contains one of its synonyms, or
+/// shares at least two words of four or more letters with its statement. Deliberately
+/// simple and deterministic; it only ever selects among facts already in scope.
+fn matches_question(fact: &Fact, question: &str) -> bool {
+    let question = question.to_lowercase();
+    if fact.synonyms.iter().any(|s| !s.trim().is_empty() && question.contains(&s.to_lowercase())) {
+        return true;
+    }
+    let words = |text: &str| -> Vec<String> {
+        text.split(|c: char| !c.is_alphanumeric()).filter(|w| w.chars().count() >= 4).map(str::to_owned).collect()
+    };
+    let asked = words(&question);
+    let mut shared: Vec<String> = words(&fact.statement.to_lowercase()).into_iter().filter(|w| asked.contains(w)).collect();
+    shared.sort();
+    shared.dedup();
+    shared.len() >= 2
+}
