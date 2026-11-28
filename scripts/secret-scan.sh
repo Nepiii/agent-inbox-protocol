@@ -47,9 +47,31 @@ if [ "$rc" -ne 1 ]; then
 fi
 echo "secret scan self-test: synthetic fixture detected"
 
-# 1. Staged content, exactly as it would be committed, independent of the working tree.
+# 1. Staged content: the raw blob bytes of every index entry, exactly as they would
+#    be committed. Blobs are read with `git cat-file`, never checked out, so no
+#    end-of-line, smudge or other checkout conversion can alter what is scanned.
+#    Unmerged entries (stages 1-3) are scanned too; a symlink entry is scanned as
+#    its target text; a submodule entry (gitlink) has no blob here and is counted.
+git ls-files --stage -z > "$work/index-list"
 mkdir "$work/index"
-git checkout-index --all --prefix="$work/index/"
+staged=0
+gitlinks=0
+while IFS= read -r -d '' entry; do
+  meta="${entry%%$'\t'*}"
+  path="${entry#*$'\t'}"
+  read -r mode object stage <<< "$meta"
+  case "$mode" in
+    160000) gitlinks=$((gitlinks + 1)); continue ;;
+    100644|100755|120000) ;;
+    *) echo "secret scan FAILED: unexpected index entry mode $mode" >&2; exit 1 ;;
+  esac
+  [[ "$object" =~ ^[0-9a-f]{40,64}$ && "$stage" =~ ^[0-3]$ ]] || { echo "secret scan FAILED: unreadable index entry" >&2; exit 1; }
+  mkdir -p "$work/index/stage$stage/$(dirname "$path")"
+  git cat-file blob "$object" > "$work/index/stage$stage/$path"
+  staged=$((staged + 1))
+done < "$work/index-list"
+[ "$staged" -gt 0 ] || { echo "secret scan FAILED: the index holds no file content to scan" >&2; exit 1; }
+[ "$gitlinks" -eq 0 ] || echo "secret scan: $gitlinks submodule entr(y/ies) in the index: submodule content is not scanned here"
 scan_dir "$work/index"
 
 # 2. Working-tree content of pushable files: tracked (with local modifications) and
@@ -88,7 +110,7 @@ scan_dir "$work/tree"
 
 if [ "$full" -eq 1 ]; then
   scan_dir .
-  echo "secret scan: staged content, $count pushable file(s), full history and the whole working directory clean"
+  echo "secret scan: $staged staged blob(s), $count pushable file(s), full history and the whole working directory clean"
 else
-  echo "secret scan: staged content, $count pushable file(s) and full history clean (git-ignored paths not scanned)"
+  echo "secret scan: $staged staged blob(s), $count pushable file(s) and full history clean (git-ignored paths not scanned)"
 fi

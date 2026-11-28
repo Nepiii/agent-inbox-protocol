@@ -62,6 +62,41 @@ for mode in "" --full-directory; do
   expect "staged new file deleted from working tree ${mode}" 1 ${mode:+"$mode"}
 done
 
+# Raw staged bytes are scanned even when a checkout conversion would hide them:
+# a smudge filter rewrites the token on checkout, and the working copy is clean.
+for mode in "" --full-directory; do
+  new_repo
+  git -C "$repo" config filter.hide.clean cat
+  git -C "$repo" config filter.hide.smudge "sed s/AKIA/XXXX/"
+  printf 'hidden.txt filter=hide\n' > "$repo/.gitattributes"
+  plant "$repo/hidden.txt"; git -C "$repo" add .gitattributes hidden.txt
+  printf 'clean\n' > "$repo/hidden.txt"
+  git -C "$repo" checkout-index --prefix="$base/converted/" hidden.txt
+  if grep -q "$token" "$base/converted/hidden.txt"; then
+    echo "secret-scan test FAILED: fixture does not exercise a checkout conversion" >&2; fail=1
+  fi
+  rm -rf "$base/converted"
+  expect "staged blob hidden by a smudge filter on checkout ${mode}" 1 ${mode:+"$mode"}
+done
+
+# Unmerged index entry (stage 2) holding the token, with a clean working copy.
+new_repo; plant "$base/blob.txt"; object="$(git -C "$repo" hash-object -w "$base/blob.txt")"; rm "$base/blob.txt"
+printf '100644 %s 2\tconflict.txt\n' "$object" | git -C "$repo" update-index --index-info
+expect "unmerged index entry" 1
+
+# Submodule entry (gitlink): no blob to read; reported, and the rest is still scanned.
+new_repo
+git -C "$repo" update-index --add --cacheinfo 160000,"$(git -C "$repo" rev-parse HEAD)",vendor/sub
+expect "gitlink entry is reported and skipped" 0
+grep -q "submodule entr" "$base/out" || { echo "secret-scan test FAILED: gitlink not reported" >&2; fail=1; }
+plant "$repo/readme.txt"; git -C "$repo" add readme.txt; printf 'clean\n' > "$repo/readme.txt"
+expect "staged secret beside a gitlink entry" 1
+
+# A tracked symlink is scanned as its target text, not followed.
+new_repo; outside="$(mktemp -d -p "$base")"; plant "$outside/target.txt"
+ln -s "$outside/target.txt" "$repo/link.txt"; git -C "$repo" add link.txt
+expect "tracked symlink to an outside file is not followed" 0
+
 new_repo; plant "$repo/old.txt"; git -C "$repo" add old.txt; commit add
 git -C "$repo" rm -q old.txt; commit remove
 expect "secret only in history" 1
