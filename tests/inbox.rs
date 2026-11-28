@@ -15,8 +15,9 @@ use std::{
 };
 
 use agent_inbox::inbox::{
-    load_facts, Claim, Decision, Fact, FactSource, Handled, MarkerError, MarkerStore, MemoryFacts,
-    Outcome, ReadLog, ReleaseItem, Responder, Rule, RuleTable, Rules, SourceError, MAX_LIVE, SKEW,
+    load_facts, Claim, Decision, DuplicateRule, Fact, FactSource, Handled, MarkerError,
+    MarkerStore, MemoryFacts, Outcome, ReadLog, ReleaseItem, Responder, Rule, RuleTable, Rules,
+    SourceError, TrustedNow, ValidFact, MAX_LIVE, SKEW,
 };
 use serde_json::{json, Value};
 use time::{format_description::well_known::Rfc3339, Duration, OffsetDateTime};
@@ -69,7 +70,7 @@ struct SpySource<F: FactSource> {
 }
 
 impl<F: FactSource> FactSource for SpySource<F> {
-    fn facts(&self, project: &str, request_type: &str) -> Result<Vec<Fact>, SourceError> {
+    fn facts(&self, project: &str, request_type: &str) -> Result<Vec<ValidFact>, SourceError> {
         self.log.borrow_mut().push(Access::Source {
             project: project.into(),
             request_type: request_type.into(),
@@ -224,7 +225,8 @@ struct Bench {
     read: ReadLog,
     rules: SpyRules<RuleTable>,
     source: SpySource<MemoryFacts>,
-    markers: MarkerStore,
+    /// `None` only while a test has given the store up to reopen it.
+    markers: Option<MarkerStore>,
     dir: PathBuf,
 }
 
@@ -237,14 +239,14 @@ impl Bench {
         let dir = scratch(name);
         Self {
             rules: SpyRules {
-                inner: RuleTable(rules),
+                inner: RuleTable::new(rules).unwrap(),
                 log: log.clone(),
             },
             source: SpySource {
                 inner: MemoryFacts::new(facts).observed(read.clone()),
                 log: log.clone(),
             },
-            markers: MarkerStore::create(&dir.join("markers.json")).unwrap(),
+            markers: Some(MarkerStore::create(&dir.join("markers.json")).unwrap()),
             log,
             read,
             dir,
@@ -259,7 +261,7 @@ impl Bench {
         let mut responder = Responder {
             facts: &self.source,
             rules: &self.rules,
-            markers: &mut self.markers,
+            markers: self.markers.as_mut().unwrap(),
         };
         responder.handle(PEER, message, now, "task-test").unwrap()
     }
@@ -398,7 +400,7 @@ fn denied_queries_never_touch_private_sources() {
     let mut responder = Responder {
         facts: &bench.source,
         rules: &bench.rules,
-        markers: &mut bench.markers,
+        markers: bench.markers.as_mut().unwrap(),
     };
     let handled = responder.handle(
         "pairing-9999",
@@ -448,7 +450,7 @@ fn the_spy_catches_a_deliberate_early_read() {
     let mut markers = MarkerStore::create(&dir.join("markers.json")).unwrap();
     let faulty = SpyRules {
         inner: EarlyRead {
-            rules: RuleTable(rules()),
+            rules: RuleTable::new(rules()).unwrap(),
             peeked: &bench.source,
         },
         log: bench.log.clone(),
@@ -523,12 +525,13 @@ fn a_fact_of_another_type_in_the_same_project_is_never_read() {
 #[test]
 fn the_read_log_catches_a_source_that_filters_after_reading() {
     struct FilterAfterReading {
-        all: Vec<Fact>,
+        all: Vec<ValidFact>,
         read: ReadLog,
     }
     impl FactSource for FilterAfterReading {
-        fn facts(&self, project: &str, request_type: &str) -> Result<Vec<Fact>, SourceError> {
-            let in_project: Vec<&Fact> = self.all.iter().filter(|f| f.project == project).collect();
+        fn facts(&self, project: &str, request_type: &str) -> Result<Vec<ValidFact>, SourceError> {
+            let in_project: Vec<&ValidFact> =
+                self.all.iter().filter(|f| f.project == project).collect();
             self.read
                 .lock()
                 .unwrap()
@@ -546,7 +549,7 @@ fn the_read_log_catches_a_source_that_filters_after_reading() {
         all: load_facts(&records()).0,
         read: read.clone(),
     };
-    let table = RuleTable(rules());
+    let table = RuleTable::new(rules()).unwrap();
     let dir = scratch("filter-after");
     let mut markers = MarkerStore::create(&dir.join("markers.json")).unwrap();
     let mut responder = Responder {
@@ -587,14 +590,14 @@ fn question_text_cannot_widen_the_scope() {
 /// A source that hands back something outside the asked scope is not trusted: refused.
 #[test]
 fn a_source_that_returns_out_of_scope_facts_is_refused() {
-    struct Leaky(Vec<Fact>);
+    struct Leaky(Vec<ValidFact>);
     impl FactSource for Leaky {
-        fn facts(&self, _: &str, _: &str) -> Result<Vec<Fact>, SourceError> {
+        fn facts(&self, _: &str, _: &str) -> Result<Vec<ValidFact>, SourceError> {
             Ok(self.0.clone())
         }
     }
     let source = Leaky(load_facts(&records()).0);
-    let table = RuleTable(rules());
+    let table = RuleTable::new(rules()).unwrap();
     let dir = scratch("leaky");
     let mut markers = MarkerStore::create(&dir.join("markers.json")).unwrap();
     let mut responder = Responder {
@@ -809,7 +812,9 @@ fn a_repeated_request_is_dropped_also_after_restart() {
     assert_eq!(bench.handle(&denied), Handled::Refuse);
     assert_eq!(bench.handle(&denied), Handled::NoResponse);
 
-    bench.markers = MarkerStore::open(&bench.dir.join("markers.json")).unwrap();
+    // Give the store up, then open it again from disk.
+    bench.markers = None;
+    bench.markers = Some(MarkerStore::open(&bench.dir.join("markers.json")).unwrap());
     assert_eq!(bench.handle(&message), Handled::NoResponse);
     assert_eq!(
         source_reads(&bench.log()),
@@ -830,6 +835,8 @@ fn marker_state_is_bounded_and_never_evicts_live_markers() {
         assert_eq!(
             bench
                 .markers
+                .as_mut()
+                .unwrap()
                 .claim(PEER, &format!("fill-{n}"), expiry, early)
                 .unwrap(),
             Claim::Claimed
@@ -845,12 +852,19 @@ fn marker_state_is_bounded_and_never_evicts_live_markers() {
     );
     // Duplicate detection wins over the limit.
     assert_eq!(
-        bench.markers.claim(PEER, "fill-0", expiry, early).unwrap(),
+        bench
+            .markers
+            .as_mut()
+            .unwrap()
+            .claim(PEER, "fill-0", expiry, early)
+            .unwrap(),
         Claim::Repeat
     );
     assert_eq!(
         bench
             .markers
+            .as_mut()
+            .unwrap()
             .claim(PEER, "fill-255", expiry, early)
             .unwrap(),
         Claim::Repeat
@@ -859,6 +873,8 @@ fn marker_state_is_bounded_and_never_evicts_live_markers() {
     assert_eq!(
         bench
             .markers
+            .as_mut()
+            .unwrap()
             .claim("pairing-0002", "fill-0", expiry, early)
             .unwrap(),
         Claim::Claimed
@@ -869,6 +885,8 @@ fn marker_state_is_bounded_and_never_evicts_live_markers() {
     assert_eq!(
         bench
             .markers
+            .as_mut()
+            .unwrap()
             .claim(PEER, "late", expiry + Duration::days(1), almost)
             .unwrap(),
         Claim::LimitReached
@@ -879,6 +897,8 @@ fn marker_state_is_bounded_and_never_evicts_live_markers() {
     assert_eq!(
         bench
             .markers
+            .as_mut()
+            .unwrap()
             .claim(PEER, "fill-0", expiry + Duration::days(1), after)
             .unwrap(),
         Claim::Claimed
@@ -904,6 +924,8 @@ fn lost_markers_are_recovered_behind_a_barrier() {
     let admitted = created("req-admitted", now() + SKEW);
     assert!(matches!(bench.handle(&admitted), Handled::Release(_)));
 
+    // The agent stops; its markers are then lost.
+    bench.markers = None;
     std::fs::remove_file(&path).unwrap();
     assert!(matches!(
         MarkerStore::open(&path),
@@ -920,12 +942,15 @@ fn lost_markers_are_recovered_behind_a_barrier() {
     );
 
     let recovered_at = now() + Duration::seconds(30);
-    bench.markers = MarkerStore::recover(&path, recovered_at).unwrap();
+    bench.markers = Some(MarkerStore::recover(&path, TrustedNow(recovered_at)).unwrap());
+    bench.markers = None;
+    let reopened = MarkerStore::open(&path).unwrap();
     assert_eq!(
-        MarkerStore::open(&path).unwrap().barrier(),
+        reopened.barrier(),
         Some(recovered_at + SKEW),
         "the barrier was not durable"
     );
+    bench.markers = Some(reopened);
 
     let before = bench.log().len();
     let later = recovered_at + Duration::minutes(1);
@@ -964,7 +989,7 @@ fn a_marker_that_cannot_be_written_is_not_a_claim() {
     let mut responder = Responder {
         facts: &bench.source,
         rules: &bench.rules,
-        markers: &mut bench.markers,
+        markers: bench.markers.as_mut().unwrap(),
     };
     assert!(responder.handle(PEER, &message, now(), "t").is_err());
     assert_eq!(
@@ -1069,4 +1094,171 @@ fn no_facts_is_an_outcome_only_for_an_allowed_scope() {
         (with_facts, without, unknown),
         (Handled::Refuse, Handled::Refuse, Handled::Refuse)
     );
+}
+
+// ---- one owner for the markers; recovery only after loss (R6, R8) ----------------------
+
+/// A marker store has one owner at a time. While it is held, nobody else can open it,
+/// create over it or recover it, so two writers can never admit from stale copies. After
+/// the owner lets go, a proper reopen sees the marks that were made.
+#[test]
+fn a_marker_store_has_one_owner() {
+    let dir = scratch("one-owner");
+    let path = dir.join("markers.json");
+    let expiry = at("2030-02-13T10:00:00Z");
+    let mut first = MarkerStore::create(&path).unwrap();
+    assert_eq!(
+        first.claim(PEER, "req-1", expiry, now()).unwrap(),
+        Claim::Claimed
+    );
+
+    assert!(
+        matches!(MarkerStore::open(&path), Err(MarkerError::InUse)),
+        "a second writer opened the store"
+    );
+    assert!(matches!(
+        MarkerStore::create(&path),
+        Err(MarkerError::InUse)
+    ));
+    assert!(matches!(
+        MarkerStore::recover(&path, TrustedNow(now())),
+        Err(MarkerError::InUse)
+    ));
+    // The owner is unaffected by the attempts.
+    assert_eq!(
+        first.claim(PEER, "req-1", expiry, now()).unwrap(),
+        Claim::Repeat
+    );
+    assert_eq!(
+        first.claim(PEER, "req-2", expiry, now()).unwrap(),
+        Claim::Claimed
+    );
+
+    drop(first);
+    let mut second = MarkerStore::open(&path).unwrap();
+    assert_eq!(second.barrier(), None);
+    assert_eq!(
+        second.claim(PEER, "req-1", expiry, now()).unwrap(),
+        Claim::Repeat,
+        "a mark was lost across owners"
+    );
+    assert_eq!(
+        second.claim(PEER, "req-2", expiry, now()).unwrap(),
+        Claim::Repeat
+    );
+}
+
+/// Recovery is for lost markers only. On a store that can still be read it is refused,
+/// and the live marks stay as they were.
+#[test]
+fn a_healthy_marker_store_is_never_recovered() {
+    let dir = scratch("healthy");
+    let path = dir.join("markers.json");
+    let expiry = at("2030-02-13T10:00:00Z");
+    let mut store = MarkerStore::create(&path).unwrap();
+    assert_eq!(
+        store.claim(PEER, "req-1", expiry, now()).unwrap(),
+        Claim::Claimed
+    );
+    drop(store);
+    let before = std::fs::read(&path).unwrap();
+
+    assert!(matches!(
+        MarkerStore::recover(&path, TrustedNow(now())),
+        Err(MarkerError::NotLost)
+    ));
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        before,
+        "a refused recovery changed the store"
+    );
+    let mut store = MarkerStore::open(&path).unwrap();
+    assert_eq!(store.barrier(), None);
+    assert_eq!(
+        store.claim(PEER, "req-1", expiry, now()).unwrap(),
+        Claim::Repeat
+    );
+}
+
+// ---- only validated facts exist past the loader (F1, F4) -------------------------------
+
+/// A fact can be indexed, returned by a source or used in a reply only as a `ValidFact`,
+/// and that cannot be built from a fact that fails validation. So a source cannot hand
+/// the responder an otherwise matching fact without provenance or with a mixed
+/// `answers` list: there is no value of the required type to hand over.
+#[test]
+fn an_invalid_fact_cannot_be_built_even_if_it_would_match() {
+    let good: Fact = serde_json::from_value(example("fact")).unwrap();
+    assert!(ValidFact::new(good.clone()).is_ok());
+    type Breakage = Box<dyn Fn(&mut Fact)>;
+    let broken: Vec<(&str, Breakage)> = vec![
+        (
+            "no provenance source",
+            Box::new(|f| f.provenance.source.clear()),
+        ),
+        (
+            "mixed answers",
+            Box::new(|f| f.answers.push("everything".into())),
+        ),
+        (
+            "unregistered answers",
+            Box::new(|f| f.answers = vec!["everything".into()]),
+        ),
+        ("empty answers", Box::new(|f| f.answers.clear())),
+        ("no project", Box::new(|f| f.project.clear())),
+        ("no statement", Box::new(|f| f.statement.clear())),
+        ("no id", Box::new(|f| f.id.clear())),
+    ];
+    for (name, breakage) in &broken {
+        let mut fact = good.clone();
+        breakage(&mut fact);
+        assert!(
+            ValidFact::new(fact).is_err(),
+            "{name}: an invalid fact was accepted"
+        );
+    }
+    // The loader and the constructor agree: the same records are rejected at load.
+    let mut record = example("fact");
+    record["provenance"]["source"] = json!("");
+    assert!(load_facts(&json!([record])).0.is_empty());
+}
+
+// ---- rules cannot conflict (8.1) ---------------------------------------------------------
+
+/// Two rules for the same peer, request type and project are refused when the table is
+/// built, whichever comes first. Order can never turn a refusal into `auto`.
+#[test]
+fn conflicting_rules_are_refused() {
+    let rule = |decision: Decision| Rule {
+        peer: PEER.into(),
+        request_type: "billing.question".into(),
+        project: PROJECT.into(),
+        decision,
+        require_reviewed: false,
+    };
+    for pair in [
+        [Decision::Refuse, Decision::Auto],
+        [Decision::Auto, Decision::Refuse],
+        [Decision::Auto, Decision::Auto],
+    ] {
+        let mut all = rules();
+        all.retain(|r| r.request_type != "billing.question");
+        all.extend(pair.map(rule));
+        let refused = RuleTable::new(all).unwrap_err();
+        assert_eq!(
+            refused,
+            DuplicateRule {
+                peer: PEER.into(),
+                request_type: "billing.question".into(),
+                project: PROJECT.into()
+            }
+        );
+    }
+    // Same type and project for another peer is not a conflict.
+    let mut all = rules();
+    all.push(Rule {
+        peer: "pairing-0002".into(),
+        ..rule(Decision::Auto)
+    });
+    assert!(RuleTable::new(all).is_ok());
 }

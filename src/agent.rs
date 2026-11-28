@@ -18,7 +18,7 @@ use matrix_sdk_crypto::{
     types::{
         events::room::encrypted::{EncryptedEvent, RoomEventEncryptionScheme},
         requests::{AnyOutgoingRequest, OutgoingRequest, ToDeviceRequest},
-        DeviceKeys, MasterPubkey, SelfSigningPubkey,
+        DeviceKeys, MasterPubkey, SelfSigningPubkey, UserSigningPubkey,
     },
     CollectStrategy, DecryptionSettings, EncryptionSettings, EncryptionSyncChanges, MegolmError,
     OlmMachine, OlmMachineBuilder, TrustRequirement,
@@ -160,6 +160,7 @@ struct State {
 struct OwnIdentity {
     master_key: String,
     self_signing_key: String,
+    user_signing_key: String,
 }
 
 pub struct Agent<T: Transport> {
@@ -261,6 +262,7 @@ impl<T: Transport> Agent<T> {
                 Some(OwnIdentity {
                     master_key: own.master_key().get_first_key()?.to_base64(),
                     self_signing_key: own.self_signing_key().get_first_key()?.to_base64(),
+                    user_signing_key: own.user_signing_key().get_first_key()?.to_base64(),
                 })
             });
         match (&self.state.identity, complete, local) {
@@ -276,34 +278,60 @@ impl<T: Transport> Agent<T> {
         }
     }
 
-    /// How a keys/query answer relates to this agent's own identity. Decided on the raw
-    /// answer, before the library sees it: the library replaces its record of the own
-    /// identity, and discards private keys that no longer match, when an answer shows a
-    /// different one.
-    fn own_identity_in(&self, answer: &Value) -> OwnAnswer {
-        let first_key = |section: &str| {
-            answer
-                .get(section)
-                .and_then(|s| s.get(self.user_id.as_str()))
-                .and_then(|k| k.get("keys"))
-                .and_then(Value::as_object)
-                .and_then(|keys| keys.values().next())
-                .and_then(Value::as_str)
-                .map(str::to_owned)
+    /// How a keys/query answer relates to this agent's own identity. Decided before the
+    /// library sees the answer: the library replaces its record of the own identity, and
+    /// discards every private key that no longer matches, when an answer shows a
+    /// different one. So the comparison covers what the library compares: for each of
+    /// the three keys (master, self-signing, user-signing) the account, the usage and the
+    /// complete key map, which must hold exactly one key. The answer's objects are parsed
+    /// into the library's types and compared with the public identity the library holds
+    /// locally, using the library's own equality. No private key is read for this.
+    async fn own_identity_in(&self, answer: &Value) -> Result<OwnAnswer, AgentError> {
+        let section = |name: &str| answer.get(name).and_then(|s| s.get(self.user_id.as_str()));
+        let raw = (
+            section("master_keys"),
+            section("self_signing_keys"),
+            section("user_signing_keys"),
+        );
+        let (master, self_signing, user_signing) = match raw {
+            (None, None, None) => return Ok(OwnAnswer::Absent),
+            (Some(m), Some(s), Some(u)) => (m, s, u),
+            // Some keys without the others is not a state this agent ever publishes.
+            _ => return Ok(OwnAnswer::Malformed),
         };
-        match (
-            first_key("master_keys"),
-            first_key("self_signing_keys"),
-            &self.state.identity,
-        ) {
-            (None, None, _) => OwnAnswer::Absent,
-            (Some(master), Some(self_signing), Some(recorded))
-                if master == recorded.master_key && self_signing == recorded.self_signing_key =>
-            {
-                OwnAnswer::Matches
-            }
-            _ => OwnAnswer::Differs,
+        let one_key = |v: &Value| {
+            v.get("keys")
+                .and_then(Value::as_object)
+                .is_some_and(|keys| keys.len() == 1)
+        };
+        if !(one_key(master) && one_key(self_signing) && one_key(user_signing)) {
+            return Ok(OwnAnswer::Malformed);
         }
+        let (Ok(master), Ok(self_signing), Ok(user_signing)) = (
+            serde_json::from_value::<MasterPubkey>(master.clone()),
+            serde_json::from_value::<SelfSigningPubkey>(self_signing.clone()),
+            serde_json::from_value::<UserSigningPubkey>(user_signing.clone()),
+        ) else {
+            return Ok(OwnAnswer::Malformed);
+        };
+        let local = self
+            .machine
+            .get_identity(&self.user_id, None)
+            .await
+            .map_err(crypto_err)?
+            .and_then(|i| i.own());
+        let Some(local) = local else {
+            // An identity on the relay for an account whose store has none.
+            return Ok(OwnAnswer::Differs);
+        };
+        let same = &master == local.master_key()
+            && &self_signing == local.self_signing_key()
+            && &user_signing == local.user_signing_key();
+        Ok(if same {
+            OwnAnswer::Matches
+        } else {
+            OwnAnswer::Differs
+        })
     }
 
     /// Hands a keys/query answer to the library only if it is confined to the accounts
@@ -330,11 +358,19 @@ impl<T: Transport> Agent<T> {
                 ));
             }
         }
-        if self.own_identity_in(answer) == OwnAnswer::Differs {
-            return Err(AgentError::State(
-                "the relay shows a different identity for this account than this agent's store"
-                    .into(),
-            ));
+        match self.own_identity_in(answer).await? {
+            OwnAnswer::Absent | OwnAnswer::Matches => {}
+            OwnAnswer::Differs => {
+                return Err(AgentError::State(
+                    "the relay shows a different identity for this account than this agent's store"
+                        .into(),
+                ));
+            }
+            OwnAnswer::Malformed => {
+                return Err(AgentError::Protocol(
+                    "the relay's keys for this agent's own account are malformed or partial",
+                ));
+            }
         }
         let response: get_keys::v3::Response = typed(answer)?;
         self.machine
@@ -377,9 +413,10 @@ impl<T: Transport> Agent<T> {
                 .and_then(|k| k.get_first_key_and_id())
                 .map(|(_, k)| k.to_base64())
         };
-        let (Some(master_key), Some(self_signing_key)) = (
+        let (Some(master_key), Some(self_signing_key), Some(user_signing_key)) = (
             fingerprint(&keys.master_key),
             fingerprint(&keys.self_signing_key),
+            fingerprint(&keys.user_signing_key),
         ) else {
             return Err(AgentError::Crypto(
                 "the library produced an incomplete identity".into(),
@@ -388,6 +425,7 @@ impl<T: Transport> Agent<T> {
         let emitted = OwnIdentity {
             master_key,
             self_signing_key,
+            user_signing_key,
         };
         match &self.state.identity {
             None => {
@@ -482,31 +520,55 @@ impl<T: Transport> Agent<T> {
             .transport
             .call(Method::Post, &format!("{CS}/keys/query"), Some(body))
             .await?;
-        match self.own_identity_in(&v) {
+        match self.own_identity_in(&v).await? {
             OwnAnswer::Absent => return Ok(Publication::Missing),
             OwnAnswer::Differs => return Ok(Publication::Different),
+            // Not "missing": a malformed or partial answer must never lead to an upload.
+            OwnAnswer::Malformed => {
+                return Err(AgentError::Protocol(
+                    "the relay's keys for this agent's own account are malformed or partial",
+                ));
+            }
             OwnAnswer::Matches => {}
         }
         self.accept_key_answer(&id, &[user.as_ref()], &v).await?;
 
-        let answer = KeyAnswer::parse(&v, &user, self.machine.device_id().as_str());
-        let (Some(_), Some(self_signing)) = (&answer.master, &answer.self_signing) else {
-            return Ok(Publication::Different);
-        };
-        let own_device_key = self.machine.identity_keys().ed25519;
-        let local_verified = self
+        // Complete means: the chain in THIS answer is valid. The master key's signatures
+        // over the two subkeys cannot be checked through a public library call, so, as
+        // for peers, the subkey objects are compared whole (signatures included) with
+        // what the library holds after it processed the answer; it keeps its earlier
+        // objects when it rejects new ones. The device signature is checked directly.
+        let section = |name: &str| v.get(name).and_then(|s| s.get(user.as_str())).cloned();
+        let held = self
             .machine
             .get_identity(&user, None)
             .await
             .map_err(crypto_err)?
-            .and_then(|i| i.own())
-            .is_some_and(|own| own.is_verified());
+            .and_then(|i| i.own());
+        let chain_is_current = held.as_ref().is_some_and(|own| {
+            own.is_verified()
+                && serde_json::to_value(own.self_signing_key().as_ref()).ok()
+                    == section("self_signing_keys")
+                && serde_json::to_value(own.user_signing_key().as_ref()).ok()
+                    == section("user_signing_keys")
+        });
+        if !chain_is_current {
+            return Err(AgentError::Protocol(
+                "the relay's keys for this agent's own account do not carry the signatures this agent made",
+            ));
+        }
+        let answer = KeyAnswer::parse(&v, &user, self.machine.device_id().as_str());
+        let Some(self_signing) = &answer.self_signing else {
+            return Err(AgentError::Protocol(
+                "the relay's keys for this agent's own account are malformed or partial",
+            ));
+        };
+        let own_device_key = self.machine.identity_keys().ed25519;
         match &answer.device {
             Some(device)
                 if device.ed25519_key() == Some(own_device_key)
                     && device.check_self_signature().is_ok()
-                    && self_signing.verify_device_keys(device).is_ok()
-                    && local_verified =>
+                    && self_signing.verify_device_keys(device).is_ok() =>
             {
                 Ok(Publication::Complete)
             }
@@ -1574,10 +1636,14 @@ fn automatic_request_allowed(request: &AnyOutgoingRequest) -> bool {
 enum OwnAnswer {
     /// No cross-signing keys for this account in the answer.
     Absent,
-    /// Exactly the recorded master and self-signing keys.
+    /// Master, self-signing and user-signing keys all equal the local identity.
     Matches,
-    /// Anything else, including an identity where this store has none recorded.
+    /// A well-formed identity that is not the local one, including any identity where
+    /// this store has none.
     Differs,
+    /// Some of the three keys missing, a key map without exactly one key, or an object
+    /// that does not parse.
+    Malformed,
 }
 
 /// What the relay publishes for this agent's own account.

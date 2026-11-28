@@ -51,6 +51,50 @@ pub struct Fact {
     pub reviewed: bool,
 }
 
+impl Fact {
+    /// F1, F4: everything a fact must satisfy before it may be indexed, returned by a
+    /// source or used in a reply.
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.id.is_empty() || self.project.is_empty() || self.statement.is_empty() {
+            return Err("id, project and statement must not be empty");
+        }
+        if self.provenance.source.is_empty() {
+            return Err("provenance source must not be empty");
+        }
+        if self.answers.is_empty() {
+            return Err("answers must list at least one request type");
+        }
+        if !self
+            .answers
+            .iter()
+            .all(|a| REQUEST_TYPES.contains(&a.as_str()))
+        {
+            return Err("answers names a request type that is not registered");
+        }
+        Ok(())
+    }
+}
+
+/// A fact that passed [`Fact::validate`]. This is the only form in which a fact can be
+/// indexed, returned by a [`FactSource`] or used in a reply: there is no way to build
+/// one from a fact that is missing its provenance, its project or a clean `answers` list.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ValidFact(Fact);
+
+impl ValidFact {
+    pub fn new(fact: Fact) -> Result<Self, &'static str> {
+        fact.validate()?;
+        Ok(Self(fact))
+    }
+}
+
+impl std::ops::Deref for ValidFact {
+    type Target = Fact;
+    fn deref(&self) -> &Fact {
+        &self.0
+    }
+}
+
 /// A record that was not accepted as a fact when facts were loaded (F4).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RejectedFact {
@@ -62,8 +106,8 @@ pub struct RejectedFact {
 
 /// F4: validates every record when facts are loaded. A record that is malformed in any
 /// way is rejected as a whole and reported; valid records are unaffected.
-pub fn load_facts(records: &Value) -> (Vec<Fact>, Vec<RejectedFact>) {
-    let mut facts = Vec::new();
+pub fn load_facts(records: &Value) -> (Vec<ValidFact>, Vec<RejectedFact>) {
+    let mut facts: Vec<ValidFact> = Vec::new();
     let mut rejected = Vec::new();
     let Some(records) = records.as_array() else {
         rejected.push(RejectedFact {
@@ -75,35 +119,14 @@ pub fn load_facts(records: &Value) -> (Vec<Fact>, Vec<RejectedFact>) {
     };
     for (index, record) in records.iter().enumerate() {
         let id = record.get("id").and_then(Value::as_str).map(str::to_owned);
-        let reason = match serde_json::from_value::<Fact>(record.clone()) {
-            Err(_) => Some("a required field is missing or malformed"),
-            Ok(fact)
-                if fact.id.is_empty() || fact.project.is_empty() || fact.statement.is_empty() =>
-            {
-                Some("id, project and statement must not be empty")
-            }
-            Ok(fact) if fact.provenance.source.is_empty() => {
-                Some("provenance source must not be empty")
-            }
-            Ok(fact) if fact.answers.is_empty() => {
-                Some("answers must list at least one request type")
-            }
-            Ok(fact)
-                if !fact
-                    .answers
-                    .iter()
-                    .all(|a| REQUEST_TYPES.contains(&a.as_str())) =>
-            {
-                Some("answers names a request type that is not registered")
-            }
-            Ok(fact) if facts.iter().any(|f: &Fact| f.id == fact.id) => Some("duplicate fact id"),
-            Ok(fact) => {
-                facts.push(fact);
-                None
-            }
+        let outcome = match serde_json::from_value::<Fact>(record.clone()) {
+            Err(_) => Err("a required field is missing or malformed"),
+            Ok(fact) if facts.iter().any(|f| f.id == fact.id) => Err("duplicate fact id"),
+            Ok(fact) => ValidFact::new(fact),
         };
-        if let Some(reason) = reason {
-            rejected.push(RejectedFact { index, id, reason });
+        match outcome {
+            Ok(fact) => facts.push(fact),
+            Err(reason) => rejected.push(RejectedFact { index, id, reason }),
         }
     }
     (facts, rejected)
@@ -117,7 +140,7 @@ pub struct SourceError(pub String);
 /// reads only facts that match both (F3); it has no way to list projects or to say
 /// whether one exists.
 pub trait FactSource {
-    fn facts(&self, project: &str, request_type: &str) -> Result<Vec<Fact>, SourceError>;
+    fn facts(&self, project: &str, request_type: &str) -> Result<Vec<ValidFact>, SourceError>;
 }
 
 /// IDs of facts in the order a source read them. A source that is given one records
@@ -128,7 +151,7 @@ pub type ReadLog = std::sync::Arc<std::sync::Mutex<Vec<String>>>;
 /// matching facts only.
 #[derive(Default)]
 pub struct MemoryFacts {
-    by_scope: BTreeMap<(String, String), Vec<Fact>>,
+    by_scope: BTreeMap<(String, String), Vec<ValidFact>>,
     read_log: Option<ReadLog>,
 }
 
@@ -139,8 +162,8 @@ impl MemoryFacts {
         self
     }
 
-    pub fn new(facts: Vec<Fact>) -> Self {
-        let mut by_scope: BTreeMap<(String, String), Vec<Fact>> = BTreeMap::new();
+    pub fn new(facts: Vec<ValidFact>) -> Self {
+        let mut by_scope: BTreeMap<(String, String), Vec<ValidFact>> = BTreeMap::new();
         for fact in facts {
             for request_type in &fact.answers {
                 by_scope
@@ -157,7 +180,7 @@ impl MemoryFacts {
 }
 
 impl FactSource for MemoryFacts {
-    fn facts(&self, project: &str, request_type: &str) -> Result<Vec<Fact>, SourceError> {
+    fn facts(&self, project: &str, request_type: &str) -> Result<Vec<ValidFact>, SourceError> {
         let Some(in_scope) = self
             .by_scope
             .get(&(project.to_owned(), request_type.to_owned()))
@@ -201,8 +224,41 @@ pub trait Rules {
     fn lookup(&self, pairing_id: &str, request_type: &str, project: &str) -> Option<Rule>;
 }
 
-#[derive(Default)]
-pub struct RuleTable(pub Vec<Rule>);
+/// The owner's rules. Two rules for the same (peer, request type, project) are refused
+/// when the table is built, so the order of the rules can never decide between, say, a
+/// refusal and `auto`.
+#[derive(Debug, Default)]
+pub struct RuleTable(Vec<Rule>);
+
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "two rules for the same peer, request type and project: {peer} / {request_type} / {project}"
+)]
+pub struct DuplicateRule {
+    pub peer: String,
+    pub request_type: String,
+    pub project: String,
+}
+
+impl RuleTable {
+    pub fn new(rules: Vec<Rule>) -> Result<Self, DuplicateRule> {
+        for (n, rule) in rules.iter().enumerate() {
+            let same = |other: &Rule| {
+                other.peer == rule.peer
+                    && other.request_type == rule.request_type
+                    && other.project == rule.project
+            };
+            if rules[..n].iter().any(same) {
+                return Err(DuplicateRule {
+                    peer: rule.peer.clone(),
+                    request_type: rule.request_type.clone(),
+                    project: rule.project.clone(),
+                });
+            }
+        }
+        Ok(Self(rules))
+    }
+}
 
 impl Rules for RuleTable {
     fn lookup(&self, pairing_id: &str, request_type: &str, project: &str) -> Option<Rule> {
@@ -223,6 +279,10 @@ pub enum MarkerError {
     Unavailable(String),
     #[error("the marker store could not be written: {0}")]
     Write(String),
+    #[error("the marker store is already open elsewhere")]
+    InUse,
+    #[error("the marker store is readable and must not be recovered")]
+    NotLost,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -244,17 +304,46 @@ struct MarkerData {
     markers: BTreeMap<String, BTreeMap<String, String>>,
 }
 
-/// Request-level replay markers of one agent, kept in one file. A claim is one
-/// transaction: look up, check the limit, insert, and write to stable storage before
-/// returning. The store has one user (it is borrowed mutably for every claim).
+/// The agent's clock reading that the caller vouches for (R8): it is not earlier than
+/// the clock was at any time before the markers were lost. Recovery is only possible
+/// with such a reading. A caller that cannot vouch for its clock must not recover; the
+/// pairing then stays suspended until the owners pair again.
+#[derive(Clone, Copy, Debug)]
+pub struct TrustedNow(pub OffsetDateTime);
+
+/// Request-level replay markers of one agent, kept in one file with one owner. Whoever
+/// creates, opens or recovers the store holds an exclusive lock on it until the value is
+/// dropped; a second holder is refused, so two writers can never admit from stale copies.
+/// A claim is one transaction: look up, check the limit, insert, and write to stable
+/// storage before returning.
 pub struct MarkerStore {
     path: PathBuf,
     data: MarkerData,
+    /// Exclusive for the lifetime of this value. The data file is replaced atomically on
+    /// every write, so the lock lives on a separate file.
+    _lock: std::fs::File,
 }
 
 impl MarkerStore {
+    fn lock(path: &Path) -> Result<std::fs::File, MarkerError> {
+        let lock = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(path.with_extension("lock"))
+            .map_err(|e| MarkerError::Unavailable(e.to_string()))?;
+        lock.try_lock().map_err(|_| MarkerError::InUse)?;
+        Ok(lock)
+    }
+
+    fn read(path: &Path) -> Result<MarkerData, MarkerError> {
+        let bytes = std::fs::read(path).map_err(|e| MarkerError::Unavailable(e.to_string()))?;
+        serde_json::from_slice(&bytes).map_err(|e| MarkerError::Unavailable(e.to_string()))
+    }
+
     /// For a new agent: creates an empty store. Fails if one exists.
     pub fn create(path: &Path) -> Result<Self, MarkerError> {
+        let lock = Self::lock(path)?;
         if path.exists() {
             return Err(MarkerError::Unavailable(
                 "a marker store already exists".into(),
@@ -263,33 +352,41 @@ impl MarkerStore {
         let store = Self {
             path: path.to_owned(),
             data: MarkerData::default(),
+            _lock: lock,
         };
         store.write()?;
         Ok(store)
     }
 
     /// Opens an existing store. A missing or unreadable store is an error, never an
-    /// empty store: the caller must decide to [`MarkerStore::recover`].
+    /// empty store: the caller must decide whether it can [`MarkerStore::recover`].
     pub fn open(path: &Path) -> Result<Self, MarkerError> {
-        let bytes = std::fs::read(path).map_err(|e| MarkerError::Unavailable(e.to_string()))?;
-        let data =
-            serde_json::from_slice(&bytes).map_err(|e| MarkerError::Unavailable(e.to_string()))?;
+        let lock = Self::lock(path)?;
         Ok(Self {
             path: path.to_owned(),
-            data,
+            data: Self::read(path)?,
+            _lock: lock,
         })
     }
 
-    /// R8: after loss of the markers. Records the recovery barrier (`now` + `SKEW`)
-    /// durably before anything can be claimed; every request created at or before the
-    /// barrier is refused from then on.
-    pub fn recover(path: &Path, now: OffsetDateTime) -> Result<Self, MarkerError> {
+    /// R8: after loss of the markers, and only then. A store that can still be read is
+    /// never recovered: that would clear live markers. With a clock reading the caller
+    /// vouches for, records the recovery barrier (that time + `SKEW`) durably before
+    /// anything can be claimed; every request created at or before the barrier is
+    /// refused from then on.
+    pub fn recover(path: &Path, now: TrustedNow) -> Result<Self, MarkerError> {
+        let lock = Self::lock(path)?;
+        if Self::read(path).is_ok() {
+            return Err(MarkerError::NotLost);
+        }
+        let data = MarkerData {
+            barrier: Some(now.0 + SKEW),
+            markers: BTreeMap::new(),
+        };
         let store = Self {
             path: path.to_owned(),
-            data: MarkerData {
-                barrier: Some(now + SKEW),
-                markers: BTreeMap::new(),
-            },
+            data,
+            _lock: lock,
         };
         store.write()?;
         Ok(store)
@@ -458,7 +555,7 @@ impl<F: FactSource, R: Rules> Responder<'_, F, R> {
 
         // Step 5: compose from matching in-scope facts only. The text of the question
         // selects among them; it cannot widen the scope (R4, F2).
-        let used: Vec<&Fact> = in_scope
+        let used: Vec<&ValidFact> = in_scope
             .iter()
             .filter(|f| matches_question(f, &request.question))
             .collect();
@@ -476,16 +573,19 @@ impl<F: FactSource, R: Rules> Responder<'_, F, R> {
             } },
         });
         if !used.is_empty() {
-            let provenance: Vec<Value> = used
-                .iter()
-                .map(|f| {
-                    json!({
-                        "source": f.provenance.source,
-                        "project": f.project,
-                        "recordedAt": f.provenance.recorded_at.format(&Rfc3339).unwrap_or_default(),
-                    })
-                })
-                .collect();
+            // A fact whose provenance cannot be written out is not used: no reply is
+            // ever composed with a blank in place of a source or a time.
+            let mut provenance = Vec::new();
+            for fact in &used {
+                let Ok(recorded_at) = fact.provenance.recorded_at.format(&Rfc3339) else {
+                    return Ok(Handled::Refuse);
+                };
+                provenance.push(json!({
+                    "source": fact.provenance.source,
+                    "project": fact.project,
+                    "recordedAt": recorded_at,
+                }));
+            }
             task["artifacts"] = json!([{
                 "artifactId": format!("{task_id}-a1"),
                 "parts": used.iter().map(|f| json!({ "text": f.statement })).collect::<Vec<_>>(),
