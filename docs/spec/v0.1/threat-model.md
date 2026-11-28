@@ -91,7 +91,7 @@ Matrix push is not used, because a push gateway learns room and event IDs (8.6).
 | R-2 | Ciphertext length can hint at the outcome (a refusal is short). | Open (Q5). |
 | R-3 | Response time can hint at the decision and, for an allowed project, at coverage (a refusal is fast, an approval is slow). Steps 1 to 3 do not consult projects or facts, so the time of a refusal does not depend on whether they exist. | Accepted for 0.1; D3 forbids explicit status. |
 | R-4 | Megolm does not give post-compromise security within a session. A stolen device key exposes that session's traffic. | Inherited from Matrix. Mitigated by revoke and re-pair (P5, P7); session rotation follows the library defaults. |
-| R-9 | A receiver clock that is wrong by more than `SKEW` accepts or refuses requests at the wrong time. | Accepted; the replay marker still prevents a second retrieval while it is live. |
+| R-9 | A receiver clock that is wrong by more than `SKEW`, or that moves backwards, accepts or refuses requests at the wrong time and can weaken the recovery barrier (R8). | Accepted for 0.1; live markers still prevent a second retrieval, and an untrusted clock after store loss suspends the pairing. |
 | R-5 | A compromised owner machine exposes everything on it. | Out of scope. |
 | R-6 | An owner approves a reply they did not read carefully. | Out of scope; A1 ensures the exact reply is what is shown. |
 | R-7 | A provenance `source` label is itself revealing. | Owner guidance in section 7 of the protocol. |
@@ -105,7 +105,8 @@ is shown with a spy on the rule table; "no retrieval" with a spy on the fact sou
 | Claim | Test | Ticket |
 |---|---|---|
 | Relay sees only ciphertext and section 9 metadata | Capture everything the relay stores and logs during a request and reply. No plaintext, project or type appears, and the cleartext fields are exactly the list recorded for the pinned library version. | #4 |
-| Session binding (4.1) | Each of these is dropped before rule lookup, with no response: device keys not signed by the pinned Ed25519 key; a different Curve25519 key behind a correctly named device; an Olm or Megolm session that cannot be verified; a valid event from the peer replayed into, or claiming, a different room; an unpaired sender; modified ciphertext; forged `sender_key` or `device_id`. | #4 |
+| Session binding (4.1) | Each of these is dropped before rule lookup, with no response: device keys not signed by the pinned Ed25519 key; a different Curve25519 key behind a correctly named device; an Olm or Megolm session that cannot be verified; a valid event from the peer replayed into, or claiming, a different room; an unpaired sender; modified ciphertext. | #4 |
+| Deprecated fields carry no trust (B5) | Changing or removing the cleartext `sender_key` or `device_id` never changes which pairing or session an event is attributed to: an event from the pinned peer is attributed to the same pairing or discarded, and an event from another device carrying the pinned peer's values is dropped. | #4 |
 | Recipient selection | The room key is shared with the pinned device only, also after the relay adds a device or a member. The agent then stops sending and alerts. | #4 |
 | Library capability (T7) | The evidence for the chosen library shows the three capabilities on the pinned version. | #4 |
 | Checks precede retrieval | Denied type, denied project and unknown project: the fact source and the project store record zero calls of any kind. | #5 |
@@ -114,11 +115,13 @@ is shown with a spy on the rule table; "no retrieval" with a spy on the fact sou
 | Invalid envelopes | No usable request ID, unknown `kind`, and an invalid `reply`: no response and no rule lookup. Unsupported version with a usable ID: one `unsupported`, no rule lookup. Missing required metadata: uniform refusal, no rule lookup. | #4, #5 |
 | No provenance, no release | A reply using a fact without provenance, or with provenance in another project, is blocked. | #5 |
 | Validity and expiry | `createdAt` too far ahead, validity longer than `MAX_VALIDITY`, and an expired request are refused without rule lookup. | #5 |
-| Replay | A repeated request ID causes no second retrieval and no second response, also after a restart. | #5 |
-| Bounded state | At `MAX_LIVE` a new request is refused and every live marker still blocks its repeat. After `expiresAt` + `SKEW` the marker is gone and the same ID is refused as expired. | #5 |
-| Marker store loss | After the store is reset, a request created before the reset is refused without retrieval. | #5 |
-| Approval binds to the exact reply | Approved reply sends. Blocked: one character edited; record for another request ID, pairing, type or project; record with decision other than `approved`; snapshot swapped between check and send. | #6 |
-| Gate re-checks current state | While a reply is held: revoking the pairing sends nothing at all; changing the rule to `refuse` or removing it sends the uniform refusal; changing `auto` to `needs-approval` holds an unsent automatic reply. | #6 |
-| Expiry while held | A held reply approved after `expiresAt` is not sent. | #6 |
+| Replay | A repeated request ID causes no second retrieval and no second response, also after a restart. Two concurrent deliveries of the same request cause exactly one retrieval. | #5 |
+| Bounded state | At `MAX_LIVE` a new request is refused without retrieval and every live marker still blocks its repeat. Once capacity frees, a redelivery of the request refused at the limit is processed as a fresh request with exactly one retrieval. After `expiresAt` + `SKEW` a marker is gone and a copy of that same request is refused as expired. | #5 |
+| Marker store loss | After the store is reset, these are refused without retrieval: a request created before the reset, and a request admitted before the reset whose `createdAt` was up to `SKEW` ahead of the clock. A request created after the barrier is processed. If the barrier cannot be stored, the pairing is suspended. | #5 |
+| Approval binds to the exact reply | Approved reply sends. Held and not sent, with the record void: one character edited; record for another request ID, pairing, type or project; record with decision other than `approved`. A snapshot swapped between check and hand-over is not what gets encrypted. | #6 |
+| Gate results (8.5) | Pending approval: held, nothing sent. Owner declines: uniform refusal. Rule changed to `refuse` or removed while held: uniform refusal. Pairing revoked while held or approved: nothing sent at all. `auto` changed to `needs-approval` before release: the unsent automatic reply is held. | #6 |
+| `requireReviewed` at the gate | A fact used in an unsent automatic reply loses `reviewed`, or the fact list is missing: the reply is held. | #6 |
+| Commit point | A revocation or a rule tightening that completes before the gate's critical section is never followed by a release, including with a send already queued; run with the two racing. | #6 |
+| Expiry while held | A held reply approved after `expiresAt` is not sent, and no refusal is sent. | #6 |
 | `no-facts` follows the release decision | Under `needs-approval`, `no-facts` is held until approved. | #6 |
 | Alerts are generic | The alert payload equals the fixed generic text and contains no field from the request. | #6 |

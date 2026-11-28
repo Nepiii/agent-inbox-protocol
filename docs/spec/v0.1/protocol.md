@@ -194,17 +194,30 @@ Request types in 0.1:
   (8.5), and the requester stops accepting a reply at `expiresAt` + `SKEW`.
 - R5. **Request ID.** `messageId` MUST be a string of 1 to 64 characters from
   `A-Z a-z 0-9 - _`. Anything else is not a usable ID.
-- R6. **Replay marker.** Before step 3 of 8.2 the receiver durably records a marker
-  (pairing, request ID, `expiresAt`). A request whose marker exists is a repeat and is
-  dropped without processing or response. A marker is removed only after
-  `expiresAt` + `SKEW`; a request with that ID is by then invalid under R3, so removal
-  never re-opens it.
+- R6. **Replay marker.** Before step 3 of 8.2 the receiver claims the request by an
+  atomic, durable insert-if-absent of a marker (pairing, request ID, `expiresAt`). Only
+  the delivery whose insert succeeded continues; any other delivery of that ID,
+  concurrent or later, finds the marker and is dropped without processing or response.
+  A marker is removed only after `expiresAt` + `SKEW`.
 - R7. **Bounded state.** A receiver holds at most `MAX_LIVE` markers per pairing
   (default 256). When the limit is reached, further requests are refused; a live marker
   is never evicted to make room. R3 and R5 bound the size and lifetime of each marker.
-- R8. **Restart and loss.** Markers survive restart. If the marker store is lost or
-  cannot be read, the receiver records the recovery time and refuses every request whose
-  `createdAt` is not later than it, since a marker for that request may have existed.
+- R8. **Restart and loss.** Markers survive restart. If the marker store of a pairing is
+  lost or cannot be read, the receiver durably records a **recovery barrier** equal to
+  the recovery time plus `SKEW`, before it accepts anything, and from then on refuses
+  every request from that pairing whose `createdAt` is not later than the barrier. Any
+  request admitted before the loss had `createdAt` at most `SKEW` ahead of the clock
+  then (R3), so it lies behind the barrier. If the barrier cannot be recorded durably,
+  or the clock cannot be trusted to be at or after its value before the loss, the
+  pairing is suspended until the owners pair again.
+- R9. **What the guarantee is.** For a given pairing, a request ID leads to at most one
+  retrieval while its marker is live. `createdAt` and `expiresAt` are inside the
+  authenticated payload, so a copy of a recorded request replayed after its marker is
+  removed is the same expired request and is refused under R3. A request that was
+  refused in step 2 was never recorded and caused no retrieval; if the same ID arrives
+  again it is validated afresh and may be accepted if it is then valid and within the
+  limit. A peer that reuses an old ID with new times after the marker is gone has sent
+  a new request.
 - R4. The question text is untrusted input. It MUST NOT influence the rule decision or
   the retrieval scope, which depend only on the pinned sender, `type` and `project`.
 
@@ -233,8 +246,9 @@ This is the local contract for #5; only the parts marked "sent" leave the machin
 
 A rule is the tuple (`peer`, `requestType`, `project`) with a `decision`
 ([example](examples/rules.json)). Matching is exact; there are no wildcards in 0.1. No
-matching rule means `refuse`. A rule MAY add `requireReviewed: true`, which turns `auto`
-into `needs-approval` when any fact used is not `reviewed` (detail in #6).
+matching rule means `refuse`. A rule MAY add `requireReviewed: true`. The **effective decision** is the
+rule's decision, except that `auto` with `requireReviewed` becomes `needs-approval` when
+any fact used in the reply is not `reviewed`, or when that cannot be established.
 
 ### 8.2 Order of processing
 
@@ -243,7 +257,7 @@ The receiver MUST perform these steps in this order and stop at the first failur
 | Step | Action | Touches private sources |
 |---|---|---|
 | 1 | Decrypt and apply the session binding (4.1). Failure: drop, no response. | no |
-| 2 | Validate, in this order: `kind`; a usable request ID (R5); `aip` version and extension; every required metadata field and its format; validity (R3, R8); repeat (R6); limit (R7). Then record the marker (R6). | no |
+| 2 | Validate, in this order: `kind`; a usable request ID (R5); `aip` version and extension; every required metadata field and its format; validity (R3, R8); limit (R7). Then claim the request atomically (R6); if the marker already exists, drop. | no |
 | 3 | Look up the rule for (pairing, `type`, `project`) in the rule table. `refuse` or no rule: send the refusal. | no |
 | 4 | Retrieve, restricted to facts whose `project` equals the request's `project`. | yes, that project only |
 | 5 | Compose the reply. Every statement used carries provenance in the same project (F1). | no |
@@ -265,8 +279,9 @@ Responses to a failure in step 2:
 | Usable ID and supported version, but a required field is missing or malformed, the request is not valid (R3, R8), or the limit is reached (R7) | The uniform refusal, once. |
 
 A receiver sends at most one final response per recorded request ID. A request refused
-in step 2 leaves no marker; a repeat of it is validated again and can only be refused
-again, never retrieved.
+in step 2 leaves no marker, so a later delivery of it is a fresh request (R9). The
+requester has by then closed that request ID on the refusal and ignores any further
+reply to it (D4).
 
 ### 8.3 Reply
 
@@ -294,7 +309,7 @@ A reply is an A2A `Task` ([example](examples/reply.json),
   every request that passes step 2, whatever the decision. No other interim status is
   sent. The time a reply takes is a residual signal (threat model, R-3).
 - D4. The requester accepts at most one reply per outstanding request ID, and only from
-  the pinned peer it sent the request to.
+  the pinned peer it sent the request to. The first accepted reply closes the request ID.
 - D5. The reply does not say whether it was released automatically or approved. That is
   the recipient's local policy and is not disclosed. (This narrows the sketch in
   Recommendation 001, which showed an approval label on the wire.)
@@ -306,8 +321,8 @@ A reply is an A2A `Task` ([example](examples/reply.json),
   ([example](examples/approval-record.json)) with the request ID, `pairingId`, type,
   project, decision and `replySha256`: SHA-256 over the reply `task` object serialised
   with JCS ([RFC 8785](https://www.rfc-editor.org/rfc/rfc8785)).
-- A3. Any edit to the reply after approval needs a new approval; the gate in 8.5
-  enforces this.
+- A3. Any edit to the reply produces a new snapshot and needs a new approval; an
+  approval record that does not match is void, and the item stays held (G7).
 - A5. The owner may decline. The held reply is destroyed and the uniform refusal is sent
   through the gate.
 - A4. The record never leaves the machine. Approval is evidence only to the owner's own
@@ -315,28 +330,47 @@ A reply is an A2A `Task` ([example](examples/reply.json),
 
 ### 8.5 Release gate
 
-Every reply with outcome `answer` or `no-facts`, automatic or approved, passes this gate
-immediately before it is sent. The gate works on one immutable serialised copy of the
-reply `task` (the **snapshot**). All of the following MUST hold at that moment:
+A composed reply (outcome `answer` or `no-facts`) is kept as a local **release item**:
+one immutable serialised copy of the reply `task` (the **snapshot**), plus the request,
+the `pairingId` and the IDs of the facts used. Only the snapshot is ever sent.
 
-- G1. The pairing is active (not revoked, P7) and the peer's session binding still holds
-  (4.1). Otherwise nothing is sent, not even a refusal, and the held reply is destroyed.
-- G2. `now` < the request's `expiresAt` (R3).
-- G3. The **current** rule for (pairing, `type`, `project`) is looked up again. If it is
-  now `refuse` or absent, the reply is blocked. If it is now `needs-approval`, G4 applies
-  even if the reply was composed under `auto`.
-- G4. Under `needs-approval`: an approval record exists whose decision is `approved` and
-  whose request ID, `pairingId`, type and project equal those of the request, and whose
-  `replySha256` equals the digest of the snapshot.
-- G5. The snapshot's `inReplyTo` is the request ID, and every provenance entry is in the
-  request's project (F1).
-- G6. The bytes handed to the library for encryption are the snapshot that was checked,
-  and they are encrypted for the pairing that G1 checked. The reply is not re-serialised,
-  re-composed or re-read from an editable store between the check and the send.
+Every release item, automatic or approved, passes the gate. The gate evaluates current
+state, in this order, and yields exactly one result:
 
-If G2 to G5 fail, the held reply is destroyed and the uniform refusal is sent, provided
-G1 holds and the request has not expired; after expiry nothing is sent. The refusal
-itself passes G1.
+| # | Condition at the gate | Result |
+|---|---|---|
+| G1 | Pairing revoked, or the session binding (4.1) no longer holds | **Discard.** Item destroyed. Nothing is sent, not even a refusal. |
+| G2 | `now` >= the request's `expiresAt` (R3) | **Discard.** Nothing is sent. |
+| G3 | The snapshot's `inReplyTo` is not the request ID, or a provenance entry is outside the request's project (F1) | **Refuse.** Item destroyed, uniform refusal sent. |
+| G4 | The current effective decision (8.1) for (pairing, `type`, `project`) is `refuse`, or there is no rule | **Refuse.** |
+| G5 | The owner declined this item (A5) | **Refuse.** |
+| G6 | Effective decision is `needs-approval` and no approval record exists for this request ID | **Hold.** Item kept for the owner. Nothing is sent. |
+| G7 | Effective decision is `needs-approval` and a record exists, but its decision is not `approved`, or its request ID, `pairingId`, type, project or `replySha256` does not match the request and the snapshot | **Hold.** The record is void; the owner must approve the current snapshot. Nothing is sent. |
+| G8 | Effective decision is `auto`, or `needs-approval` with a matching `approved` record | **Send** the snapshot. |
+
+- G9. **Effective decision is recomputed at the gate** from the current rule and the
+  current `reviewed` state of the facts listed in the release item. An item composed
+  under `auto` is therefore held (G6) if the rule has since become `needs-approval`, or
+  if `requireReviewed` applies and a listed fact is no longer `reviewed`. If the fact
+  list is missing, or a listed fact no longer exists in the request's project, the gate
+  treats the facts as not reviewed. This reads only the `reviewed` flag of facts already
+  in scope for this request.
+- G10. **Commit point.** The gate and the hand-over of the snapshot to the library for
+  encryption form one critical section per pairing, mutually exclusive with revocation,
+  rule changes, approval and decline for that pairing. A revocation or rule change that
+  completed before the critical section began is seen by it. A reply is *released* when
+  the library has taken the snapshot inside that section. There is no queue of gated
+  plaintext replies: anything waiting to be sent is either a release item that has not
+  yet passed the gate, or ciphertext.
+- G11. The bytes encrypted are the snapshot that was checked, for the pairing G1
+  checked. The reply is not re-serialised, re-composed or re-read from an editable
+  store between the check and the hand-over.
+- G12. A held item is re-evaluated whenever the owner approves or declines, when a rule
+  or the pairing changes, and at `expiresAt`. A uniform refusal sent by the gate is
+  itself subject to G1 and G2.
+
+Once a reply is released it cannot be recalled; revocation stops everything after the
+commit point of the last release.
 
 ### 8.6 Alerts
 
