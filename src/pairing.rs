@@ -36,6 +36,9 @@ pub struct Acceptance {
     pub kind: AcceptanceKind,
     pub invite_id: String,
     pub invitee: Pin,
+    /// The room the invitee created for this pairing. The inviter joins this room and
+    /// no other, whatever the relay offers.
+    pub room_id: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

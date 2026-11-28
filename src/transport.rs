@@ -7,7 +7,7 @@ use std::future::Future;
 
 use serde_json::Value;
 
-#[derive(Debug, thiserror::Error)]
+#[derive(thiserror::Error)]
 pub enum TransportError {
     #[error("relay unreachable: {0}")]
     Unreachable(String),
@@ -15,6 +15,23 @@ pub enum TransportError {
     Status { status: u16, body: Value },
     #[error("relay sent a body that is not JSON")]
     NotJson,
+    #[error("relay address is not approved: {0}")]
+    NotApproved(&'static str),
+}
+
+/// Response bodies can carry session identifiers and other relay data, so they are
+/// never printed: `Debug` shows the status only.
+impl std::fmt::Debug for TransportError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unreachable(why) => write!(f, "Unreachable({why:?})"),
+            Self::Status { status, .. } => {
+                write!(f, "Status {{ status: {status}, body: <withheld> }}")
+            }
+            Self::NotJson => f.write_str("NotJson"),
+            Self::NotApproved(why) => write!(f, "NotApproved({why:?})"),
+        }
+    }
 }
 
 /// HTTP method subset the client uses.
@@ -36,7 +53,12 @@ pub trait Transport: Send + Sync {
     ) -> impl Future<Output = Result<Value, TransportError>> + Send;
 }
 
-/// Plain client-server API transport with a bearer access token.
+/// Client-server API transport with a bearer access token.
+///
+/// For the pilot the only approved relay is one on this machine: plain HTTP to a loopback
+/// address. Anything else is refused when the transport is created. Redirects are not
+/// followed and no proxy is used, so a request, which may carry the access token or (once,
+/// at setup) the account password, cannot be sent anywhere else.
 pub struct HttpTransport {
     base: String,
     access_token: String,
@@ -44,13 +66,40 @@ pub struct HttpTransport {
 }
 
 impl HttpTransport {
-    /// `base` is the homeserver URL without a trailing slash.
-    pub fn new(base: impl Into<String>, access_token: impl Into<String>) -> Self {
-        Self {
-            base: base.into(),
-            access_token: access_token.into(),
-            client: reqwest::Client::new(),
+    /// `base` must be `http://127.0.0.1:<port>`, `http://[::1]:<port>` or
+    /// `http://localhost:<port>`, with nothing after the port.
+    pub fn new(
+        base: impl Into<String>,
+        access_token: impl Into<String>,
+    ) -> Result<Self, TransportError> {
+        let base = base.into();
+        let authority = base
+            .strip_prefix("http://")
+            .ok_or(TransportError::NotApproved("only plain HTTP to loopback"))?;
+        let (host, port) = authority
+            .rsplit_once(':')
+            .ok_or(TransportError::NotApproved("a port is required"))?;
+        if !matches!(host, "127.0.0.1" | "[::1]" | "localhost") {
+            return Err(TransportError::NotApproved(
+                "the host is not a loopback address",
+            ));
         }
+        if port.is_empty()
+            || !port.bytes().all(|b| b.is_ascii_digit())
+            || port.parse::<u16>().is_err()
+        {
+            return Err(TransportError::NotApproved("the port is not a number"));
+        }
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .build()
+            .map_err(|e| TransportError::Unreachable(e.to_string()))?;
+        Ok(Self {
+            base,
+            access_token: access_token.into(),
+            client,
+        })
     }
 }
 
@@ -61,6 +110,14 @@ impl Transport for HttpTransport {
         path: &str,
         body: Option<Value>,
     ) -> Result<Value, TransportError> {
+        // Only client-server API paths, and nothing that could re-target the request.
+        if !path.starts_with("/_matrix/client/")
+            || path.contains("://")
+            || path.contains('@')
+            || path.contains("..")
+        {
+            return Err(TransportError::NotApproved("not a client-server API path"));
+        }
         let url = format!("{}{}", self.base, path);
         let mut req = match method {
             Method::Get => self.client.get(url),
@@ -84,5 +141,74 @@ impl Transport for HttpTransport {
         } else {
             Err(TransportError::Status { status, body })
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_loopback_relay_over_plain_http_is_approved() {
+        for ok in [
+            "http://127.0.0.1:8008",
+            "http://[::1]:8008",
+            "http://localhost:1",
+        ] {
+            assert!(HttpTransport::new(ok, "t").is_ok(), "{ok}");
+        }
+        for bad in [
+            "https://127.0.0.1:8008",
+            "http://relay.example:8008",
+            "http://127.0.0.1",
+            "http://127.0.0.1:8008/",
+            "http://127.0.0.1:8008/x",
+            "http://127.0.0.1:8008@relay.example:80",
+            "http://user@127.0.0.1:8008",
+            "http://127.0.0.1.relay.example:8008",
+            "http://10.0.0.1:8008",
+            "http://0.0.0.0:8008",
+            "http://127.0.0.1:99999",
+            "ftp://127.0.0.1:21",
+            "",
+        ] {
+            assert!(
+                matches!(
+                    HttpTransport::new(bad, "t"),
+                    Err(TransportError::NotApproved(_))
+                ),
+                "{bad}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn paths_outside_the_client_api_are_refused_before_any_request() {
+        let transport = HttpTransport::new("http://127.0.0.1:9", "t").unwrap();
+        for bad in [
+            "/other",
+            "//relay.example/_matrix/client/v3/sync",
+            "/_matrix/client/../admin",
+            "/_matrix/client/v3/x?u=http://a",
+        ] {
+            assert!(
+                matches!(
+                    transport.call(Method::Get, bad, None).await,
+                    Err(TransportError::NotApproved(_))
+                ),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn debug_output_withholds_response_bodies() {
+        let e = TransportError::Status {
+            status: 401,
+            body: serde_json::json!({ "session": "synthetic-session-value" }),
+        };
+        let shown = format!("{e:?} {e}");
+        assert!(!shown.contains("synthetic-session-value"), "{shown}");
+        assert!(shown.contains("401"));
     }
 }

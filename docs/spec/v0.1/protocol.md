@@ -75,8 +75,12 @@ Matrix references are to
      are stored with the pairing they belong to; they are never cleared while the
      pairing exists.
   6. If the marks of a pairing are missing, unreadable or cannot be written, the agent
-     accepts nothing for that pairing and halts it. A new pairing uses a new room, so
-     the old sessions are not accepted for it (B4). A store restored from an older copy
+     accepts nothing for that pairing and halts it. A new pairing uses a new room (P9),
+     so the old sessions are not accepted for it (B4). The store has one writer at a
+     time: a second agent instance on the same store is refused. If the pairing state is
+     gone while the key store survives, the agent does not start as if it were new. If
+     a mark cannot be written, the agent stops admitting and sending altogether until
+     it is restarted. A store restored from an older copy
      cannot be detected by the agent; that is a compromise of the owner's machine
      (threat model R-5).
 
@@ -125,9 +129,10 @@ unchanged: pass one invite and one acceptance.
    pin and an expiry. Alice gives it to Bob out of band.
 2. **Acceptance.** Bob's agent binds Alice from the invite (4.1 B1), creates the pairing
    room, invites Alice's user ID, and produces an [acceptance](examples/acceptance.json):
-   the same `inviteId` and Bob's pin. Bob gives it to Alice out of band.
+   the same `inviteId`, Bob's pin, and the `roomId` of the room it created. Bob gives it
+   to Alice out of band.
 3. **Confirmation.** Alice's agent binds Bob from the acceptance (4.1 B1), joins the
-   room, and the pairing becomes active.
+   room named in the acceptance, and the pairing becomes active.
 
 A pairing becomes active for an agent only when 4.1 B1 has succeeded for the peer. On
 any failure pairing fails and the owner is told.
@@ -160,6 +165,19 @@ Rules:
   from or released to that peer, including replies already held or approved (8.5).
 - P8. Losing the local store loses the device and identity keys. There is no key backup
   (T5); the agent gets a new identity and every pairing is made again.
+- P9. **The pairing room is named out of band, and is new.** The inviter joins exactly
+  the room named in the acceptance and no room the relay offers. Neither agent uses a
+  room that belongs, or ever belonged, to one of its pairings: the invitee refuses such a
+  room when the relay returns it at creation, and the inviter refuses an acceptance that
+  names one. Old Megolm sessions can therefore never be presented to a pairing whose
+  replay marks are empty (T4).
+- P10. **Before publishing anything about a peer**, the agent checks the whole
+  candidate against the pin: identity, exactly one device, its ID and key, and the
+  identity's signature on it. Only then does it sign the peer's identity (B1).
+- P11. **The relay's answer must be complete.** When the agent re-checks a peer, the
+  relay's key answer itself MUST contain the account's cross-signing keys and exactly the
+  pinned device. A missing or partial answer is a failed check, never a reason to fall
+  back on what the library remembers.
 
 ### 4.1 Session binding
 

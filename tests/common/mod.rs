@@ -214,6 +214,7 @@ pub struct Account {
 
 async fn post(base: &str, path: &str, body: Value) -> Value {
     HttpTransport::new(base, "")
+        .unwrap()
         .call(Method::Post, path, Some(body))
         .await
         .unwrap()
@@ -221,7 +222,7 @@ async fn post(base: &str, path: &str, body: Value) -> Value {
 
 pub async fn register(relay: &Relay, name: &str, device_id: &str) -> Account {
     let password = format!("synthetic-{name}-{}", std::process::id());
-    let anonymous = HttpTransport::new(relay.base.clone(), "");
+    let anonymous = HttpTransport::new(relay.base.clone(), "").unwrap();
     let mut body = json!({ "username": name, "password": password, "device_id": device_id, "auth": { "type": "m.login.dummy" } });
     let path = "/_matrix/client/v3/register";
     let v = match anonymous.call(Method::Post, path, Some(body.clone())).await {
@@ -291,10 +292,9 @@ pub struct Tap {
 impl Tap {
     pub fn new(account: &Account) -> Self {
         Self {
-            inner: Arc::new(HttpTransport::new(
-                account.base.clone(),
-                account.token.clone(),
-            )),
+            inner: Arc::new(
+                HttpTransport::new(account.base.clone(), account.token.clone()).unwrap(),
+            ),
             calls: Arc::default(),
             rewrite: Arc::default(),
         }

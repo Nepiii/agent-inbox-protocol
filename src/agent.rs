@@ -9,6 +9,7 @@
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
     time::Duration,
 };
 
@@ -77,6 +78,8 @@ pub enum AgentError {
     PairingNotActive,
     #[error("the relay requires the account password to publish this agent's identity")]
     SetupAuthRequired,
+    #[error("the agent stopped after a failed write of its state; reopen it")]
+    Halted,
     #[error("relay response not understood: {0}")]
     Protocol(&'static str),
 }
@@ -104,6 +107,8 @@ pub enum BindFailure {
     DeviceNotSigned,
     #[error("the pin names this agent itself")]
     OwnIdentity,
+    #[error("the relay's key answer does not contain the expected identity and device")]
+    IncompleteKeyQuery,
     #[error("the room key would not go to exactly the pinned device")]
     RecipientMismatch,
 }
@@ -146,6 +151,11 @@ pub struct Agent<T: Transport> {
     dir: PathBuf,
     state: State,
     dropped: Vec<DropReason>,
+    /// Held for the agent's lifetime: one writer per store.
+    _lock: std::fs::File,
+    /// Set when the state could not be written. Nothing is admitted or sent afterwards.
+    halted: AtomicBool,
+    refused_outgoing: AtomicUsize,
 }
 
 impl<T: Transport> Agent<T> {
@@ -163,6 +173,19 @@ impl<T: Transport> Agent<T> {
             UserId::parse(user_id).map_err(|_| AgentError::State("invalid user ID".into()))?;
         let device_id: OwnedDeviceId = device_id.into();
         std::fs::create_dir_all(dir).map_err(state_err)?;
+        // One writer per store: a second agent on the same directory could admit a
+        // message the first already admitted (T4), so it is refused outright.
+        let lock = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(dir.join("agent.lock"))
+            .map_err(state_err)?;
+        lock.try_lock().map_err(|_| {
+            AgentError::State("this agent's store is already open elsewhere".into())
+        })?;
+
+        let had_keys = dir.join("crypto").exists();
         let store = SqliteCryptoStore::open(dir.join("crypto"), Some(passphrase))
             .await
             .map_err(crypto_err)?;
@@ -171,9 +194,16 @@ impl<T: Transport> Agent<T> {
             .build()
             .await
             .map_err(crypto_err)?;
+        // Keys without state means the pairings and their replay marks are gone while
+        // old session keys are still usable. That must not look like a fresh agent.
         let state = match std::fs::read(dir.join("state.json")) {
             Ok(bytes) => serde_json::from_slice(&bytes).map_err(state_err)?,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => State::default(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && !had_keys => State::default(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(AgentError::State(
+                    "the state file is missing although the key store exists".into(),
+                ));
+            }
             Err(e) => return Err(state_err(e)),
         };
         let agent = Self {
@@ -183,7 +213,12 @@ impl<T: Transport> Agent<T> {
             dir: dir.to_owned(),
             state,
             dropped: Vec::new(),
+            _lock: lock,
+            halted: AtomicBool::new(false),
+            refused_outgoing: AtomicUsize::new(0),
         };
+        // The state file exists from the first moment the key store does.
+        agent.save()?;
         agent.process_outgoing().await?;
         agent.publish_identity(setup_password).await?;
         Ok(agent)
@@ -268,6 +303,79 @@ impl<T: Transport> Agent<T> {
         self.process_outgoing().await
     }
 
+    /// Refreshes a peer and requires the relay's answer itself to contain what is expected:
+    /// the account's cross-signing keys and exactly the pinned device. The library's cache
+    /// is not accepted as a substitute for a missing or partial answer.
+    async fn refresh_peer(&self, user: &UserId, pin: &Pin) -> Result<(), AgentError> {
+        self.machine
+            .update_tracked_users([user])
+            .await
+            .map_err(crypto_err)?;
+        let (id, request) = self.machine.query_keys_for_users([user]);
+        let body = json!({ "device_keys": request.device_keys, "timeout": 10_000 });
+        let v = self
+            .transport
+            .call(Method::Post, &format!("{CS}/keys/query"), Some(body))
+            .await?;
+        let incomplete = AgentError::BindingFailed(BindFailure::IncompleteKeyQuery);
+        if v.get("failures")
+            .and_then(Value::as_object)
+            .is_some_and(|f| !f.is_empty())
+        {
+            return Err(incomplete);
+        }
+        for section in ["master_keys", "self_signing_keys"] {
+            if !v
+                .get(section)
+                .and_then(|s| s.get(user.as_str()))
+                .is_some_and(Value::is_object)
+            {
+                return Err(incomplete);
+            }
+        }
+        let Some(devices) = v
+            .get("device_keys")
+            .and_then(|d| d.get(user.as_str()))
+            .and_then(Value::as_object)
+        else {
+            return Err(incomplete);
+        };
+        if !devices.contains_key(&pin.device_id) {
+            return Err(incomplete);
+        }
+        if devices.len() != 1 {
+            return Err(AgentError::BindingFailed(BindFailure::ExtraDevice));
+        }
+        let response: get_keys::v3::Response = typed(&v)?;
+        self.machine
+            .mark_request_as_sent(&id, &response)
+            .await
+            .map_err(crypto_err)?;
+        self.process_outgoing().await
+    }
+
+    /// Automatic to-device messages the library queued and this agent refused to send.
+    pub fn refused_outgoing(&self) -> usize {
+        self.refused_outgoing.load(Ordering::Relaxed)
+    }
+
+    fn ensure_running(&self) -> Result<(), AgentError> {
+        if self.halted.load(Ordering::Relaxed) {
+            return Err(AgentError::Halted);
+        }
+        Ok(())
+    }
+
+    /// True if `room_id` belongs, or ever belonged, to a pairing of this agent. Such a
+    /// room is never used for a new pairing: its old Megolm sessions must not meet an
+    /// empty replay history (T4).
+    fn room_was_used(&self, room_id: &str) -> bool {
+        self.state
+            .pairings
+            .values()
+            .any(|p| p.room_id.as_deref() == Some(room_id))
+    }
+
     /// This agent's own pin, to be given to a peer out of band.
     pub async fn pin(&self) -> Result<Pin, AgentError> {
         let own = self
@@ -311,6 +419,7 @@ impl<T: Transport> Agent<T> {
 
     /// Step 1. The invite is single use and expires (P1).
     pub async fn create_invite(&mut self, valid_for: Duration) -> Result<Invite, AgentError> {
+        self.ensure_running()?;
         let invite = Invite {
             aip: AIP_VERSION.into(),
             kind: InviteKind::Invite,
@@ -337,6 +446,7 @@ impl<T: Transport> Agent<T> {
         if invite.aip != AIP_VERSION {
             return Err(AgentError::InvalidPairingInput("unsupported version"));
         }
+        self.ensure_running()?;
         if OffsetDateTime::now_utc() >= invite.expires_at {
             return Err(AgentError::InviteExpired);
         }
@@ -363,21 +473,42 @@ impl<T: Transport> Agent<T> {
             .and_then(Value::as_str)
             .ok_or(AgentError::Protocol("createRoom"))?
             .to_owned();
-        let id = self.add_pairing(invite.inviter.clone(), Some(room_id), PairingState::Active)?;
+        // The relay names the room. It must be a new one for this agent.
+        if RoomId::parse(&room_id).is_err() || self.room_was_used(&room_id) {
+            return Err(AgentError::InvalidPairingInput(
+                "the relay returned a room that cannot be used",
+            ));
+        }
+        let id = self.add_pairing(
+            invite.inviter.clone(),
+            Some(room_id.clone()),
+            PairingState::Active,
+        )?;
         let acceptance = Acceptance {
             aip: AIP_VERSION.into(),
             kind: AcceptanceKind::Acceptance,
             invite_id: invite.invite_id.clone(),
             invitee: self.pin().await?,
+            room_id,
         };
         Ok((id, acceptance))
     }
 
-    /// Step 3, on the inviter. Consumes the invite, binds the invitee's device to the
-    /// pin in the acceptance and waits for that user's room invitation (joined on sync).
+    /// Step 3, on the inviter. Consumes the invite, binds the invitee to the pin in the
+    /// acceptance and records the room the acceptance names. That room, and no other, is
+    /// joined when the pinned account's invitation to it arrives (on sync).
     pub async fn confirm(&mut self, acceptance: &Acceptance) -> Result<String, AgentError> {
+        self.ensure_running()?;
         if acceptance.aip != AIP_VERSION {
             return Err(AgentError::InvalidPairingInput("unsupported version"));
+        }
+        if RoomId::parse(&acceptance.room_id).is_err() {
+            return Err(AgentError::InvalidPairingInput("room ID"));
+        }
+        if self.room_was_used(&acceptance.room_id) {
+            return Err(AgentError::InvalidPairingInput(
+                "the room was already used by a pairing",
+            ));
         }
         let issued = self
             .state
@@ -389,7 +520,11 @@ impl<T: Transport> Agent<T> {
             return Err(AgentError::InviteExpired);
         }
         self.bind(&acceptance.invitee, true).await?;
-        self.add_pairing(acceptance.invitee.clone(), None, PairingState::AwaitingRoom)
+        self.add_pairing(
+            acceptance.invitee.clone(),
+            Some(acceptance.room_id.clone()),
+            PairingState::AwaitingRoom,
+        )
     }
 
     /// P7: effective at once, with no cooperation from the peer or the relay.
@@ -417,12 +552,10 @@ impl<T: Transport> Agent<T> {
         room_id: Option<String>,
         state: PairingState,
     ) -> Result<String, AgentError> {
-        if self
-            .state
-            .pairings
-            .values()
-            .any(|p| p.pin.user_id == pin.user_id && p.state != PairingState::Revoked)
-        {
+        if self.state.pairings.values().any(|p| {
+            p.pin.user_id == pin.user_id
+                && matches!(p.state, PairingState::Active | PairingState::AwaitingRoom)
+        }) {
             return Err(AgentError::InvalidPairingInput(
                 "already paired with this user",
             ));
@@ -465,9 +598,12 @@ impl<T: Transport> Agent<T> {
         if user == self.user_id {
             return Err(AgentError::BindingFailed(BindFailure::OwnIdentity));
         }
-        self.refresh(&user).await?;
+        self.refresh_peer(&user, pin).await?;
         if establish {
+            // Nothing is published before the whole candidate matched the pin: identity,
+            // exactly one device, its ID and key, and the identity's signature on it.
             let identity = self.peer_identity(&user, pin).await?;
+            self.pinned_device(&user, pin, false).await?;
             if !identity.is_verified() {
                 let request = identity.verify().await.map_err(crypto_err)?;
                 let body = serde_json::to_value(&request.signed_keys).map_err(crypto_err)?;
@@ -478,7 +614,7 @@ impl<T: Transport> Agent<T> {
                         Some(body),
                     )
                     .await?;
-                self.refresh(&user).await?;
+                self.refresh_peer(&user, pin).await?;
             }
         }
         self.check_bound(&user, pin).await.map(drop)
@@ -525,6 +661,19 @@ impl<T: Transport> Agent<T> {
         if !identity.is_verified() {
             return Err(fail(BindFailure::IdentityNotVerified));
         }
+        self.pinned_device(user, pin, true).await
+    }
+
+    /// The account's one device, if it is exactly the pinned one. With `trusted`, the
+    /// library must report it as signed by an identity this agent verified; without, as
+    /// signed by the account's own identity (used before that identity is verified).
+    async fn pinned_device(
+        &self,
+        user: &UserId,
+        pin: &Pin,
+        trusted: bool,
+    ) -> Result<matrix_sdk_crypto::Device, AgentError> {
+        let fail = |why| AgentError::BindingFailed(why);
         let devices = self
             .machine
             .get_user_devices(user, None)
@@ -545,7 +694,12 @@ impl<T: Transport> Agent<T> {
         {
             return Err(fail(BindFailure::DeviceKeyMismatch));
         }
-        if !device.is_cross_signing_trusted() {
+        let signed = if trusted {
+            device.is_cross_signing_trusted()
+        } else {
+            device.is_cross_signed_by_owner()
+        };
+        if !signed {
             return Err(fail(BindFailure::DeviceNotSigned));
         }
         Ok(device)
@@ -555,6 +709,7 @@ impl<T: Transport> Agent<T> {
 
     /// Encrypts `envelope` for the pinned device of an active pairing and sends it.
     pub async fn send(&mut self, pairing_id: &str, envelope: &Envelope) -> Result<(), AgentError> {
+        self.ensure_running()?;
         let pairing = self
             .state
             .pairings
@@ -710,6 +865,10 @@ impl<T: Transport> Agent<T> {
     }
 
     async fn send_outgoing(&self, request: &OutgoingRequest) -> Result<(), AgentError> {
+        if !automatic_request_allowed(request.request()) {
+            self.refused_outgoing.fetch_add(1, Ordering::Relaxed);
+            return Ok(());
+        }
         let id = request.request_id();
         match request.request() {
             AnyOutgoingRequest::KeysUpload(r) => {
@@ -770,7 +929,7 @@ impl<T: Transport> Agent<T> {
                     .await
                     .map_err(crypto_err)
             }
-            AnyOutgoingRequest::ToDeviceRequest(r) => self.send_to_device(r).await,
+            AnyOutgoingRequest::ToDeviceRequest(_) => unreachable!("refused above"),
             // Signature uploads are sent where they are created; in-room verification
             // is not part of 0.1.
             AnyOutgoingRequest::SignatureUpload(_) | AnyOutgoingRequest::RoomMessage(_) => Err(
@@ -784,6 +943,7 @@ impl<T: Transport> Agent<T> {
     /// One `/sync` round: feeds key material to the library, joins the room of a
     /// pairing that is waiting for it, and returns the authenticated envelopes.
     pub async fn sync_once(&mut self, timeout_ms: u32) -> Result<Vec<Received>, AgentError> {
+        self.ensure_running()?;
         let mut path = format!("{CS}/sync?timeout={timeout_ms}");
         if let Some(since) = &self.state.since {
             path.push_str(&format!("&since={}", enc(since)));
@@ -843,7 +1003,7 @@ impl<T: Transport> Agent<T> {
             }
         }
 
-        self.join_awaited_rooms(&v).await?;
+        self.join_awaited_rooms().await?;
 
         let mut received = Vec::new();
         let joined = v
@@ -895,42 +1055,37 @@ impl<T: Transport> Agent<T> {
         Ok(received)
     }
 
-    /// Joins a room only when a pairing is waiting for it and the invitation comes from
-    /// that pairing's pinned user. The relay controls invitations, so joining proves
-    /// nothing: events in the room are still accepted only under B3 and B4.
-    async fn join_awaited_rooms(&mut self, sync: &Value) -> Result<(), AgentError> {
-        let Some(invites) = sync.pointer("/rooms/invite").and_then(Value::as_object) else {
-            return Ok(());
-        };
-        for (room_id, invite) in invites {
-            let inviter = invite
-                .pointer("/invite_state/events")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .find(|e| {
-                    e["type"] == "m.room.member"
-                        && e["state_key"] == self.user_id.as_str()
-                        && e["content"]["membership"] == "invite"
-                })
-                .and_then(|e| e["sender"].as_str());
-            let Some(pairing) = self.state.pairings.values_mut().find(|p| {
-                p.state == PairingState::AwaitingRoom && Some(p.pin.user_id.as_str()) == inviter
-            }) else {
-                continue;
-            };
-            if RoomId::parse(room_id).is_err() {
-                continue;
+    /// Joins the room of a pairing that is waiting for it: exactly the room named in the
+    /// out-of-band acceptance, never a room the relay offers. The relay decides whether the
+    /// join succeeds (it does once the peer's invitation exists), so the attempt is simply
+    /// repeated on each sync; what arrives in the sync response is not consulted. Joining
+    /// proves nothing by itself: events are still accepted only under 4.1, and any member
+    /// other than the two agents halts the pairing (T2).
+    async fn join_awaited_rooms(&mut self) -> Result<(), AgentError> {
+        let waiting: Vec<(String, String)> = self
+            .state
+            .pairings
+            .values()
+            .filter(|p| p.state == PairingState::AwaitingRoom)
+            .filter_map(|p| Some((p.id.clone(), p.room_id.clone()?)))
+            .collect();
+        for (pairing_id, room_id) in waiting {
+            let path = format!("{CS}/rooms/{}/join", enc(&room_id));
+            match self
+                .transport
+                .call(Method::Post, &path, Some(json!({})))
+                .await
+            {
+                Ok(_) => {}
+                // Not invited yet, or the relay does not know the room.
+                Err(TransportError::Status {
+                    status: 403 | 404, ..
+                }) => continue,
+                Err(e) => return Err(e.into()),
             }
-            self.transport
-                .call(
-                    Method::Post,
-                    &format!("{CS}/rooms/{}/join", enc(room_id)),
-                    Some(json!({})),
-                )
-                .await?;
-            pairing.room_id = Some(room_id.clone());
-            pairing.state = PairingState::Active;
+            if let Some(pairing) = self.state.pairings.get_mut(&pairing_id) {
+                pairing.state = PairingState::Active;
+            }
             self.save()?;
         }
         Ok(())
@@ -1031,9 +1186,13 @@ impl<T: Transport> Agent<T> {
                 .map_err(crypto_err)?,
             _ => None,
         };
+        // P5 on the receiving side too: an observed binding failure halts the pairing.
         let device = match self.check_bound(&user, &pin).await {
             Ok(device) => Some(device),
-            Err(AgentError::BindingFailed(_)) => None,
+            Err(AgentError::BindingFailed(why)) => {
+                self.suspend(pairing_id, &why.to_string())?;
+                return self.drop_event(DropReason::UnverifiedSender);
+            }
             Err(e) => return Err(e),
         };
         let direct_from_pinned_device = match (&device, &session) {
@@ -1100,6 +1259,15 @@ impl<T: Transport> Agent<T> {
     /// Writes the state so that it is on stable storage when this returns: new file,
     /// sync, atomic rename over the old one, sync of the directory.
     fn save(&self) -> Result<(), AgentError> {
+        let written = self.write_state();
+        if written.is_err() {
+            // What is in memory may now be ahead of what is on disk. Stop everything.
+            self.halted.store(true, Ordering::Relaxed);
+        }
+        written
+    }
+
+    fn write_state(&self) -> Result<(), AgentError> {
         use std::io::Write;
         let tmp = self.dir.join("state.json.tmp");
         let mut file = std::fs::File::create(&tmp).map_err(state_err)?;
@@ -1110,6 +1278,22 @@ impl<T: Transport> Agent<T> {
         std::fs::File::open(&self.dir)
             .and_then(|d| d.sync_all())
             .map_err(state_err)
+    }
+}
+
+/// Which of the requests the library queues on its own may be sent. Key uploads, key
+/// queries and one-time-key claims are relay bookkeeping. A to-device message is content
+/// for another device: the only ones this agent sends are room keys for the pinned
+/// device, prepared and checked in `send` (B7). Whatever the library queues by itself
+/// (key requests, session repair, verification, withheld notices) is refused.
+fn automatic_request_allowed(request: &AnyOutgoingRequest) -> bool {
+    match request {
+        AnyOutgoingRequest::KeysUpload(_)
+        | AnyOutgoingRequest::KeysQuery(_)
+        | AnyOutgoingRequest::KeysClaim(_) => true,
+        AnyOutgoingRequest::ToDeviceRequest(_) => false,
+        // Not part of 0.1; `send_outgoing` reports these as an error.
+        AnyOutgoingRequest::SignatureUpload(_) | AnyOutgoingRequest::RoomMessage(_) => true,
     }
 }
 
@@ -1258,6 +1442,30 @@ mod tests {
         for bad in [&second_device, &wildcard, &other_account] {
             assert_eq!(key_batch([bad], bob, "BOBDEVICE"), KeyBatch::Other);
             assert_eq!(key_batch([&ok, bad], bob, "BOBDEVICE"), KeyBatch::Other);
+        }
+    }
+
+    #[test]
+    fn automatic_to_device_requests_are_refused() {
+        for event_type in [
+            "m.room_key_request",
+            "m.dummy",
+            "m.room.encrypted",
+            "m.room_key.withheld",
+            "m.key.verification.request",
+        ] {
+            for recipient in [
+                device("BOBDEVICE"),
+                device("OTHER"),
+                DeviceIdOrAllDevices::AllDevices,
+            ] {
+                let mut r = request(&[("@bob-agent:relay.example", recipient)]);
+                r.event_type = event_type.into();
+                assert!(
+                    !automatic_request_allowed(&AnyOutgoingRequest::ToDeviceRequest(r)),
+                    "{event_type}"
+                );
+            }
         }
     }
 
