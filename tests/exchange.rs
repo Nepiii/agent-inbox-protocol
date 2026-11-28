@@ -1672,6 +1672,7 @@ async fn rejected_current_key_answer_halts_pairing() {
         "broken-device-signature",
         "foreign-self-signing-key",
         "foreign-device-keys",
+        "bad-master-signature",
     ] {
         let test = format!("rejected-{variant}");
         let mut alice = party(&test, "alice").await;
@@ -1721,6 +1722,21 @@ async fn rejected_current_key_answer_halts_pairing() {
                         [format!("curve25519:{}", m.device_id)]
                     .clone();
                     keys.insert(curve, mallory_curve);
+                }
+                // Alice's genuine self-signing key, same key material, but the master
+                // key's signature over it is not valid. The library rejects the update and
+                // keeps its earlier, valid copy, whose key material is identical.
+                "bad-master-signature" => {
+                    let signatures = response["self_signing_keys"][&a.user_id]["signatures"]
+                        [&a.user_id]
+                        .as_object_mut()
+                        .unwrap();
+                    for signature in signatures.values_mut() {
+                        let mut bytes = signature.as_str().unwrap().as_bytes().to_vec();
+                        let i = bytes.len() / 2;
+                        bytes[i] = if bytes[i] == b'A' { b'B' } else { b'A' };
+                        *signature = json!(String::from_utf8(bytes).unwrap());
+                    }
                 }
                 // A genuine self-signing key, but another account's.
                 "foreign-self-signing-key" => {
@@ -1827,10 +1843,21 @@ async fn interrupted_first_setup_is_resumed_on_reopen() {
                 .count()
         };
         let identity_uploads_before = uploads("/keys/device_signing/upload");
+        // What the store recorded as its identity before anything was published.
+        let recorded: Value =
+            serde_json::from_slice(&std::fs::read(dir.join("state.json")).unwrap()).unwrap();
+        let fingerprint_before = recorded["identity"]["masterKey"]
+            .as_str()
+            .unwrap()
+            .to_owned();
 
         tap.interrupt(None);
         let agent = open_once().await.unwrap();
         let pin = agent.pin().await.unwrap();
+        assert_eq!(
+            pin.master_key, fingerprint_before,
+            "{cut}: the identity changed across the interruption"
+        );
         // The relay shows the identity the store already held: published now if it was
         // not, and never replaced by a second one.
         let published = tap
@@ -1887,4 +1914,184 @@ async fn interrupted_first_setup_is_resumed_on_reopen() {
             1
         );
     }
+}
+
+/// The agent's own identity is protected from the relay. If the relay shows a different
+/// identity for the agent's account, the agent stops before that answer reaches the
+/// encryption library: nothing is uploaded, the local keys and their recorded
+/// fingerprint are untouched, and with an honest relay the agent starts again as itself.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_different_own_identity_on_the_relay_is_refused() {
+    let alice = party("ownidentity", "alice").await;
+    let mallory = party("ownidentity", "mallory").await;
+    let pin = alice.agent.pin().await.unwrap();
+    let state_before = std::fs::read(alice.dir.join("state.json")).unwrap();
+    let published = mallory
+        .tap
+        .raw(
+            Method::Post,
+            "/_matrix/client/v3/keys/query",
+            Some(json!({ "device_keys": { &mallory.account.user_id: [] } })),
+        )
+        .await
+        .unwrap();
+
+    let Party {
+        account,
+        tap,
+        agent,
+        dir,
+    } = alice;
+    drop(agent);
+    let (me, other) = (account.user_id.clone(), mallory.account.user_id.clone());
+    tap.rewrite(move |path, response| {
+        if path.contains("/keys/query") && response["master_keys"].get(&me).is_some() {
+            for section in ["master_keys", "self_signing_keys"] {
+                let mut foreign = published[section][&other].clone();
+                foreign["user_id"] = json!(me);
+                response[section][&me] = foreign;
+            }
+        }
+    });
+    let uploads = |tap: &Tap| {
+        tap.calls()
+            .iter()
+            .filter(|c| {
+                c.path.contains("/keys/device_signing/upload")
+                    || c.path.contains("/keys/signatures/upload")
+            })
+            .count()
+    };
+    let uploads_before = uploads(&tap);
+    let reopened = Agent::open(
+        tap.clone(),
+        &account.user_id,
+        &account.device_id,
+        &dir,
+        &passphrase(),
+        Some(&account.password),
+    )
+    .await;
+    assert!(
+        matches!(reopened, Err(AgentError::State(_))),
+        "started although the relay shows another identity"
+    );
+    drop(reopened);
+    assert_eq!(
+        uploads(&tap),
+        uploads_before,
+        "something was uploaded in response to a foreign identity"
+    );
+    assert_eq!(
+        std::fs::read(dir.join("state.json")).unwrap(),
+        state_before,
+        "the recorded identity changed"
+    );
+
+    // Honest relay again: same agent, same identity, and it still has its private keys
+    // (it can produce its pin and a peer can pair with it).
+    tap.clear_rewrite();
+    let agent = Agent::open(
+        tap.clone(),
+        &account.user_id,
+        &account.device_id,
+        &dir,
+        &passphrase(),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(agent.pin().await.unwrap(), pin);
+    assert_eq!(
+        uploads(&tap),
+        uploads_before,
+        "the identity was published again although nothing was missing"
+    );
+    let mut alice = Party {
+        account,
+        tap,
+        agent,
+        dir,
+    };
+    let mut bob = party("ownidentity", "bob").await;
+    let (pa, _pb) = pair(&mut alice, &mut bob).await;
+    assert_eq!(
+        deliver(&mut alice, &pa, &mut bob, &Envelope::request(request()))
+            .await
+            .len(),
+        1
+    );
+}
+
+/// A store that never had an identity does not create one for an account that already
+/// has one on the relay, and a store that had one does not create another when its keys
+/// are gone. Neither uploads anything.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_existing_identity_is_never_replaced() {
+    let alice = party("noreplace", "alice").await;
+    let pin = alice.agent.pin().await.unwrap();
+    let uploads = |tap: &Tap| {
+        tap.calls()
+            .iter()
+            .filter(|c| c.path.contains("/keys/device_signing/upload"))
+            .count()
+    };
+
+    // A second device of the same account with a brand-new store.
+    let second = login_second_device(&alice.account, "SECONDDEVICE").await;
+    let second_tap = Tap::new(&second);
+    let fresh = scratch("noreplace-second");
+    let opened = Agent::open(
+        second_tap.clone(),
+        &second.user_id,
+        &second.device_id,
+        &fresh,
+        &passphrase(),
+        Some(&second.password),
+    )
+    .await;
+    assert!(
+        matches!(opened, Err(AgentError::State(_))),
+        "a new store took over an account that has an identity"
+    );
+    assert_eq!(uploads(&second_tap), 0);
+
+    // The original store with its record intact but its key store emptied.
+    let Party {
+        account,
+        tap,
+        agent,
+        dir,
+    } = alice;
+    drop(agent);
+    std::fs::remove_dir_all(dir.join("crypto")).unwrap();
+    let before = uploads(&tap);
+    let opened = Agent::open(
+        tap.clone(),
+        &account.user_id,
+        &account.device_id,
+        &dir,
+        &passphrase(),
+        Some(&account.password),
+    )
+    .await;
+    assert!(
+        opened.is_err(),
+        "created a new identity after the keys of the recorded one were lost"
+    );
+    assert_eq!(uploads(&tap), before);
+
+    // The relay still shows the original identity.
+    let published = tap
+        .raw(
+            Method::Post,
+            "/_matrix/client/v3/keys/query",
+            Some(json!({ "device_keys": { &account.user_id: [] } })),
+        )
+        .await
+        .unwrap();
+    let master = published["master_keys"][&account.user_id]["keys"]
+        .as_object()
+        .unwrap();
+    assert_eq!(master.values().next().unwrap(), &json!(pin.master_key));
 }
