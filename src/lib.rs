@@ -7,6 +7,7 @@
 //! reply and decides at the release gate (8.4 to 8.6). Both are independent of the transport.
 
 pub mod agent;
+pub mod digest;
 pub mod envelope;
 pub mod inbox;
 pub mod pairing;

@@ -1,8 +1,10 @@
 //! Exact-reply approval, the release gate and generic alerts (issue #6, spec 8.4 to 8.6).
-//! No relay: this layer is independent of the transport. Synthetic records only.
+//! No relay: this layer is independent of the transport, which here is a recording
+//! outbox. Synthetic records only.
 //!
-//! Every reply the gate lets through is checked by `assert_release_is_what_was_approved`.
-//! That check is itself proven: an approval made to "survive" an edit is caught by it.
+//! The outbox records every reply and refusal the gate hands over. Nothing else in these
+//! tests can send, so "what went out" is exactly what the outbox recorded. Each property
+//! has a positive control showing that the check would notice the failure.
 
 use std::path::PathBuf;
 
@@ -12,7 +14,8 @@ use agent_inbox::{
         RuleTable, ValidFact,
     },
     release::{
-        alert, gate, reply_digest, AlertSurface, ApprovalRecord, Desk, Gate, Now, OwnerDecision,
+        alert, reply_digest, AlertSurface, ApprovalRecord, Desk, ItemKey, Outbox, OutboxError,
+        OwnerDecision, ReleaseError, Released, World,
     },
 };
 use serde_json::{json, Value};
@@ -20,6 +23,7 @@ use time::{format_description::well_known::Rfc3339, Duration, OffsetDateTime};
 
 const PROJECT: &str = "example-garden-app";
 const PEER: &str = "pairing-0001";
+const OTHER_PEER: &str = "pairing-0002";
 const BILLING_TEXT: &str = "Invoice 7 for the seed order is 120 euros.";
 const BILLING_QUESTION: &str = "What is the invoice amount for the seed order?";
 
@@ -39,31 +43,13 @@ fn example(name: &str) -> Value {
     serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
 }
 
-fn fact(
-    id: &str,
-    project: &str,
-    answers: &[&str],
-    statement: &str,
-    synonyms: &[&str],
-    reviewed: bool,
-) -> ValidFact {
+fn billing_fact(answers: &[&str], project: &str, statement: &str, reviewed: bool) -> ValidFact {
     let record = json!({
-        "id": id, "project": project, "answers": answers, "statement": statement,
-        "provenance": { "source": format!("note:{id}"), "recordedAt": "2030-02-10T09:00:00Z" },
-        "synonyms": synonyms, "reviewed": reviewed,
+        "id": "fact-billing", "project": project, "answers": answers, "statement": statement,
+        "provenance": { "source": "note:example-003", "recordedAt": "2030-02-10T09:00:00Z" },
+        "synonyms": ["invoice"], "reviewed": reviewed,
     });
     ValidFact::new(serde_json::from_value(record).unwrap()).unwrap()
-}
-
-fn billing_fact(answers: &[&str], project: &str, reviewed: bool) -> ValidFact {
-    fact(
-        "fact-billing",
-        project,
-        answers,
-        BILLING_TEXT,
-        &["invoice"],
-        reviewed,
-    )
 }
 
 /// Alerts as a surface outside the machine would receive them: bytes only.
@@ -76,6 +62,50 @@ impl AlertSurface for Alerts {
     }
 }
 
+#[derive(Clone, Debug, PartialEq)]
+enum Out {
+    Reply { pairing: String, task: Value },
+    Refusal { pairing: String, request: String },
+}
+
+/// The transport as a recorder. `revoked` pairings are not active; `fail` makes a
+/// hand-over fail as a transport would on a broken connection.
+#[derive(Default)]
+struct Recorder {
+    out: Vec<Out>,
+    revoked: Vec<String>,
+    fail: bool,
+}
+
+impl Outbox for Recorder {
+    fn pairing_active(&self, pairing_id: &str) -> bool {
+        !self.revoked.iter().any(|p| p == pairing_id)
+    }
+
+    async fn send_reply(&mut self, pairing_id: &str, task: &Value) -> Result<(), OutboxError> {
+        if self.fail {
+            return Err(OutboxError("connection lost".into()));
+        }
+        self.out.push(Out::Reply {
+            pairing: pairing_id.into(),
+            task: task.clone(),
+        });
+        Ok(())
+    }
+
+    async fn send_refusal(
+        &mut self,
+        pairing_id: &str,
+        request_id: &str,
+    ) -> Result<(), OutboxError> {
+        self.out.push(Out::Refusal {
+            pairing: pairing_id.into(),
+            request: request_id.into(),
+        });
+        Ok(())
+    }
+}
+
 /// The owner's local state for one test.
 struct Owner {
     facts: MemoryFacts,
@@ -83,31 +113,53 @@ struct Owner {
     markers: MarkerStore,
     desk: Desk,
     alerts: Alerts,
-    pairing_active: bool,
+    outbox: Recorder,
+    time: OffsetDateTime,
 }
 
 impl Owner {
     fn new(name: &str) -> Self {
         let (mut facts, rejected) = load_facts(&json!([example("fact")]));
         assert!(rejected.is_empty());
-        facts.push(billing_fact(&["billing.question"], PROJECT, true));
+        facts.push(billing_fact(
+            &["billing.question"],
+            PROJECT,
+            BILLING_TEXT,
+            true,
+        ));
         let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
             .join(format!("release-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
+        // The example rules for the first pairing, and the same for a second one.
+        let mut rules: Vec<Rule> = serde_json::from_value(example("rules")).unwrap();
+        let second: Vec<Rule> = rules
+            .iter()
+            .cloned()
+            .map(|r| Rule {
+                peer: OTHER_PEER.into(),
+                ..r
+            })
+            .collect();
+        rules.extend(second);
         Self {
             facts: MemoryFacts::new(facts),
-            rules: RuleTable::new(serde_json::from_value(example("rules")).unwrap()).unwrap(),
+            rules: RuleTable::new(rules).unwrap(),
             markers: MarkerStore::create(&dir.join("markers.json")).unwrap(),
             desk: Desk::default(),
             alerts: Alerts::default(),
-            pairing_active: true,
+            outbox: Recorder::default(),
+            time: now(),
         }
     }
 
-    /// A request arrives and is decided (issue #5); the result goes to the gate, and a
-    /// reply the gate holds goes to the desk, which raises the alert.
-    fn receive(&mut self, id: &str, request_type: &str, question: &str) -> Gate {
+    fn compose(
+        &mut self,
+        peer: &str,
+        id: &str,
+        request_type: &str,
+        question: &str,
+    ) -> Option<ReleaseItem> {
         let mut message = example("request")["content"]["body"]["message"].clone();
         message["messageId"] = json!(id);
         message["parts"] = json!([{ "text": question }]);
@@ -117,39 +169,91 @@ impl Owner {
             rules: &self.rules,
             markers: &mut self.markers,
         };
-        let item = match responder
-            .handle(PEER, &message, now(), &format!("task-{id}"))
+        match responder
+            .handle(peer, &message, now(), &format!("task-{id}"))
             .unwrap()
         {
-            Handled::Release(item) => item,
-            Handled::Refuse => return Gate::Refuse,
+            Handled::Release(item) => Some(item),
+            Handled::Refuse => None,
             Handled::NoResponse => panic!("unexpected repeat"),
-        };
-        let world = Now {
-            time: now(),
-            pairing_active: self.pairing_active,
-            rules: &self.rules,
-            facts: &self.facts,
-        };
-        let result = gate(&item, None, &world);
-        if result == Gate::Hold {
-            self.desk.hold(item, &mut self.alerts);
         }
-        result
     }
 
-    fn release(&mut self, id: &str) -> Gate {
-        self.release_at(id, now())
-    }
-
-    fn release_at(&mut self, id: &str, time: OffsetDateTime) -> Gate {
-        let world = Now {
-            time,
-            pairing_active: self.pairing_active,
+    /// A request arrives, is decided (issue #5) and goes straight through the gate.
+    async fn receive_from(
+        &mut self,
+        peer: &str,
+        id: &str,
+        request_type: &str,
+        question: &str,
+    ) -> Released {
+        let Some(item) = self.compose(peer, id, request_type, question) else {
+            return Released::Refused;
+        };
+        let world = World {
+            time: self.time,
             rules: &self.rules,
             facts: &self.facts,
         };
-        self.desk.release(id, &world).unwrap()
+        self.desk
+            .submit(item, &world, &mut self.outbox, &mut self.alerts)
+            .await
+            .unwrap()
+    }
+
+    async fn receive(&mut self, id: &str, request_type: &str, question: &str) -> Released {
+        self.receive_from(PEER, id, request_type, question).await
+    }
+
+    async fn approve(&mut self, key: &ItemKey, revision: u64) -> Result<Released, ReleaseError> {
+        let world = World {
+            time: self.time,
+            rules: &self.rules,
+            facts: &self.facts,
+        };
+        self.desk
+            .approve(key, revision, &world, &mut self.outbox)
+            .await
+    }
+
+    /// Approves while the transport is down, so that an approved reply is still held.
+    async fn approve_but_do_not_send(&mut self, key: &ItemKey) -> Value {
+        let review = self.desk.review(key).unwrap();
+        self.outbox.fail = true;
+        assert!(matches!(
+            self.approve(key, review.revision).await,
+            Err(ReleaseError::Outbox(_))
+        ));
+        self.outbox.fail = false;
+        assert!(
+            self.desk.record(key).is_some(),
+            "the approval was not recorded"
+        );
+        review.snapshot
+    }
+
+    async fn release(&mut self, key: &ItemKey) -> Released {
+        let world = World {
+            time: self.time,
+            rules: &self.rules,
+            facts: &self.facts,
+        };
+        self.desk
+            .release(key, &world, &mut self.outbox)
+            .await
+            .unwrap()
+    }
+
+    async fn reevaluate(&mut self) -> Vec<(ItemKey, Released)> {
+        let world = World {
+            time: self.time,
+            rules: &self.rules,
+            facts: &self.facts,
+        };
+        self.desk
+            .reevaluate(&world, &mut self.outbox)
+            .await
+            .unwrap()
     }
 
     fn rule(&mut self, request_type: &str, decision: Decision, require_reviewed: bool) {
@@ -161,438 +265,662 @@ impl Owner {
             require_reviewed,
         });
     }
-}
 
-/// The invariant every release must satisfy: what goes out is exactly what the owner
-/// approved. Returns the reason it is not, if any.
-fn release_differs_from_approval(sent: &Value, record: &ApprovalRecord) -> Option<String> {
-    if record.decision != OwnerDecision::Approved {
-        return Some("the record is not an approval".into());
+    fn replies(&self) -> Vec<&Value> {
+        self.outbox
+            .out
+            .iter()
+            .filter_map(|o| {
+                if let Out::Reply { task, .. } = o {
+                    Some(task)
+                } else {
+                    None
+                }
+            })
+            .collect()
     }
-    let digest = reply_digest(sent).unwrap();
-    (digest != record.reply_sha256)
-        .then(|| format!("sent {digest}, approved {}", record.reply_sha256))
 }
 
-fn assert_release_is_what_was_approved(sent: &Value, record: &ApprovalRecord) {
-    assert_eq!(
-        release_differs_from_approval(sent, record),
-        None,
-        "a reply went out that the owner did not approve"
-    );
+fn key(id: &str) -> ItemKey {
+    ItemKey::new(PEER, id)
 }
 
-fn text_of(snapshot: &Value) -> String {
-    snapshot["artifacts"][0]["parts"][0]["text"]
-        .as_str()
-        .unwrap()
-        .to_owned()
+fn refusal(id: &str) -> Out {
+    Out::Refusal {
+        pairing: PEER.into(),
+        request: id.into(),
+    }
+}
+
+/// The invariant: what went out is exactly what the owner was shown and approved.
+fn release_differs_from_consent(
+    sent: &Value,
+    shown: &Value,
+    record: &ApprovalRecord,
+) -> Option<&'static str> {
+    if record.decision != OwnerDecision::Approved {
+        return Some("the record is not an approval");
+    }
+    if sent != shown {
+        return Some("what was sent is not what was shown");
+    }
+    (reply_digest(sent).unwrap() != record.reply_sha256)
+        .then_some("what was sent is not what was approved")
 }
 
 // ---- what the pilot is judged on -------------------------------------------------------
 
-/// A billing answer is held for approval: nothing is sent, the owner is shown the whole
-/// reply, and after approval exactly that reply is released.
-#[test]
-fn a_billing_answer_is_held_until_the_owner_approves_exactly_it() {
+/// A billing answer is held for approval: nothing is handed to the transport, the owner
+/// is shown the whole reply, and after approval of that revision exactly that reply goes
+/// out, once.
+#[tokio::test]
+async fn a_billing_answer_is_held_until_the_owner_approves_exactly_it() {
     let mut owner = Owner::new("billing");
     assert_eq!(
-        owner.receive("req-b1", "billing.question", BILLING_QUESTION),
-        Gate::Hold
+        owner
+            .receive("req-b1", "billing.question", BILLING_QUESTION)
+            .await,
+        Released::Held
     );
-    assert_eq!(
-        owner.release("req-b1"),
-        Gate::Hold,
-        "released without approval"
+    assert_eq!(owner.release(&key("req-b1")).await, Released::Held);
+    assert!(
+        owner.outbox.out.is_empty(),
+        "something was handed to the transport without approval"
     );
 
-    let review = owner.desk.review("req-b1").unwrap();
+    let review = owner.desk.review(&key("req-b1")).unwrap();
     assert_eq!(review.statements, [BILLING_TEXT]);
     assert_eq!(review.provenance.len(), 1);
-    assert_eq!(review.provenance[0]["source"], "note:fact-billing");
+    assert_eq!(review.provenance[0]["source"], "note:example-003");
     assert_eq!(
         (review.project.as_str(), review.request_type.as_str()),
         (PROJECT, "billing.question")
     );
 
-    let record = owner.desk.approve("req-b1", now()).unwrap().clone();
-    assert_eq!(record.reply_sha256, reply_digest(&review.snapshot).unwrap());
     assert_eq!(
-        (record.request_id.as_str(), record.peer.as_str()),
-        ("req-b1", PEER)
+        owner
+            .approve(&key("req-b1"), review.revision)
+            .await
+            .unwrap(),
+        Released::Sent
     );
-    let Gate::Send(sent) = owner.release("req-b1") else {
-        panic!("an approved reply was not released")
-    };
-    assert_eq!(sent, review.snapshot);
-    assert_release_is_what_was_approved(&sent, &record);
-    // Released once: the item and its record are gone.
-    assert!(owner.desk.review("req-b1").is_err() && owner.desk.record("req-b1").is_none());
+    assert_eq!(
+        owner.outbox.out,
+        [Out::Reply {
+            pairing: PEER.into(),
+            task: review.snapshot.clone()
+        }]
+    );
+    // Sent once: the item and its record are gone, and asking again sends nothing.
+    assert!(
+        owner.desk.review(&key("req-b1")).is_err() && owner.desk.record(&key("req-b1")).is_none()
+    );
+    assert!(owner.reevaluate().await.is_empty());
+    assert_eq!(owner.outbox.out.len(), 1);
 
-    // An ordinary project question under the `auto` rule is not held at all.
-    assert!(matches!(
-        owner.receive("req-f1", "fact.lookup", "When is the seed order due?"),
-        Gate::Send(_)
-    ));
+    // An ordinary project question under the `auto` rule is handed over at once, unheld.
+    assert_eq!(
+        owner
+            .receive("req-f1", "fact.lookup", "When is the seed order due?")
+            .await,
+        Released::Sent
+    );
     assert_eq!(owner.desk.held().count(), 0);
+    assert_eq!(
+        owner.replies()[1]["artifacts"][0]["parts"][0]["text"],
+        "Seed order is due on 2030-03-01."
+    );
 }
 
-/// Approval binds to the exact reply. Any edit after approval voids it: the edited reply
-/// is not released until the owner approves that text.
-#[test]
-fn an_edit_after_approval_invalidates_it() {
-    let mut owner = Owner::new("edit");
+/// Consent is to what was shown. An edit makes a new revision: approving the revision
+/// seen before the edit is refused, and it does not become valid again when the text is
+/// changed back.
+#[tokio::test]
+async fn stale_consent_is_refused_also_after_the_text_is_changed_back() {
+    let mut owner = Owner::new("stale");
     assert_eq!(
-        owner.receive("req-b1", "billing.question", BILLING_QUESTION),
-        Gate::Hold
+        owner
+            .receive("req-b1", "billing.question", BILLING_QUESTION)
+            .await,
+        Released::Held
     );
-    let approved = owner.desk.approve("req-b1", now()).unwrap().clone();
+    let shown = owner.desk.review(&key("req-b1")).unwrap();
 
-    // One character is enough.
+    // The reply changes after the owner looked at it and before they approve.
+    let edited = owner
+        .desk
+        .edit_statement(
+            &key("req-b1"),
+            0,
+            "Invoice 7 for the seed order is 999 euros.",
+        )
+        .unwrap();
+    assert_ne!(edited, shown.revision);
+    let stale = owner.approve(&key("req-b1"), shown.revision).await;
+    assert!(
+        matches!(stale, Err(ReleaseError::StaleReview)),
+        "approved a text the owner never saw: {stale:?}"
+    );
+    assert!(owner.desk.record(&key("req-b1")).is_none());
+
+    // Changing the text back gives the same text under a new revision, not the old one.
+    let back = owner
+        .desk
+        .edit_statement(&key("req-b1"), 0, BILLING_TEXT)
+        .unwrap();
+    assert!(
+        back != shown.revision && back != edited,
+        "a revision number was reused"
+    );
+    assert_eq!(
+        owner.desk.review(&key("req-b1")).unwrap().snapshot,
+        shown.snapshot
+    );
+    assert!(matches!(
+        owner.approve(&key("req-b1"), shown.revision).await,
+        Err(ReleaseError::StaleReview)
+    ));
+    assert_eq!(owner.release(&key("req-b1")).await, Released::Held);
+    assert!(
+        owner.outbox.out.is_empty(),
+        "consent to an earlier revision released the reply"
+    );
+
+    // The owner edits, looks again, and approves what is now shown.
     owner
         .desk
-        .edit_statement("req-b1", 0, "Invoice 7 for the seed order is 220 euros.")
+        .edit_statement(
+            &key("req-b1"),
+            0,
+            "Invoice 7 for the seed order is 220 euros.",
+        )
         .unwrap();
-    assert_eq!(
-        owner.release("req-b1"),
-        Gate::Hold,
-        "an edited reply was released on the old approval"
-    );
-    // A second, different edit: still not what was approved.
-    owner
-        .desk
-        .edit_statement("req-b1", 0, "Invoice 7 for the seed order is 220 euros!")
-        .unwrap();
-    assert_eq!(owner.release("req-b1"), Gate::Hold);
-
-    let review = owner.desk.review("req-b1").unwrap();
+    let review = owner.desk.review(&key("req-b1")).unwrap();
     assert_eq!(
         review.statements,
-        ["Invoice 7 for the seed order is 220 euros!"]
+        ["Invoice 7 for the seed order is 220 euros."]
     );
-    let reapproved = owner.desk.approve("req-b1", now()).unwrap().clone();
-    assert_ne!(reapproved.reply_sha256, approved.reply_sha256);
-    let Gate::Send(sent) = owner.release("req-b1") else {
-        panic!("the re-approved reply was not released")
-    };
-    assert_eq!(text_of(&sent), "Invoice 7 for the seed order is 220 euros!");
-    assert_release_is_what_was_approved(&sent, &reapproved);
-    // The first approval never covered what was sent.
-    assert!(release_differs_from_approval(&sent, &approved).is_some());
+    assert_eq!(
+        owner
+            .approve(&key("req-b1"), review.revision)
+            .await
+            .unwrap(),
+        Released::Sent
+    );
+    assert_eq!(owner.replies(), [&review.snapshot]);
 }
 
-/// Positive control. If an approval were allowed to survive an edit (here: a record
-/// rewritten to carry the digest of the edited text, as a faulty gate would effectively
-/// accept), the check used by every test above reports it.
-#[test]
-fn the_check_catches_an_approval_that_survives_an_edit() {
-    let mut owner = Owner::new("control");
+/// An approval that was given, then an edit: the approval is deleted and the edited
+/// reply is held. Positive control: the invariant check reports a release that differs
+/// from what was shown or approved.
+#[tokio::test]
+async fn an_approval_does_not_survive_an_edit() {
+    let mut owner = Owner::new("survive");
     assert_eq!(
-        owner.receive("req-b1", "billing.question", BILLING_QUESTION),
-        Gate::Hold
+        owner
+            .receive("req-b1", "billing.question", BILLING_QUESTION)
+            .await,
+        Released::Held
     );
-    let approved = owner.desk.approve("req-b1", now()).unwrap().clone();
-    let approved_snapshot = owner.desk.review("req-b1").unwrap().snapshot;
+    let shown = owner.approve_but_do_not_send(&key("req-b1")).await;
+    let record = owner.desk.record(&key("req-b1")).cloned().unwrap();
+    assert_eq!(
+        owner.desk.held().count(),
+        1,
+        "a reply that could not be sent was lost"
+    );
+    assert_eq!(release_differs_from_consent(&shown, &shown, &record), None);
+
+    // The owner edits while the approved reply is still waiting.
     owner
         .desk
-        .edit_statement("req-b1", 0, "Invoice 7 for the seed order is 999 euros.")
+        .edit_statement(
+            &key("req-b1"),
+            0,
+            "Invoice 7 for the seed order is 999 euros.",
+        )
         .unwrap();
-    let edited = owner.desk.review("req-b1").unwrap().snapshot;
-
-    // What a gate that ignored the digest would send: the edited snapshot.
-    assert_eq!(
-        release_differs_from_approval(&approved_snapshot, &approved),
-        None
-    );
-    let caught = release_differs_from_approval(&edited, &approved);
     assert!(
-        caught.is_some(),
-        "the check accepted an edited reply under the old approval"
+        owner.desk.record(&key("req-b1")).is_none(),
+        "the approval survived the edit"
     );
-    // And the real gate does not send it.
-    assert_eq!(owner.release("req-b1"), Gate::Hold);
+    assert_eq!(owner.release(&key("req-b1")).await, Released::Held);
+    assert!(
+        owner.outbox.out.is_empty(),
+        "an edited reply went out on the old approval"
+    );
+    // Also when the text is changed back to what was approved.
+    owner
+        .desk
+        .edit_statement(&key("req-b1"), 0, BILLING_TEXT)
+        .unwrap();
+    assert_eq!(owner.release(&key("req-b1")).await, Released::Held);
+    assert!(
+        owner.outbox.out.is_empty(),
+        "the old approval came back with the old text"
+    );
+
+    // Positive control: had an edited reply gone out under that approval, the check sees it.
+    owner
+        .desk
+        .edit_statement(
+            &key("req-b1"),
+            0,
+            "Invoice 7 for the seed order is 999 euros.",
+        )
+        .unwrap();
+    let edited = owner.desk.review(&key("req-b1")).unwrap().snapshot;
+    assert_eq!(
+        release_differs_from_consent(&edited, &shown, &record),
+        Some("what was sent is not what was shown")
+    );
+    assert_eq!(
+        release_differs_from_consent(&edited, &edited, &record),
+        Some("what was sent is not what was approved")
+    );
 }
 
-/// A record that is for another request, pairing, type or project, or that is not an
-/// approval, releases nothing.
-#[test]
-fn an_approval_for_something_else_releases_nothing() {
-    let mut owner = Owner::new("mismatch");
+/// Held replies are kept per pairing. The same request ID from two pairings gives two
+/// items; approving one releases only that one, to its own pairing. A second reply for a
+/// pairing and request already held never replaces the first.
+#[tokio::test]
+async fn pairings_do_not_share_or_replace_held_replies() {
+    let mut owner = Owner::new("pairings");
     assert_eq!(
-        owner.receive("req-b1", "billing.question", BILLING_QUESTION),
-        Gate::Hold
+        owner
+            .receive_from(PEER, "req-same", "billing.question", BILLING_QUESTION)
+            .await,
+        Released::Held
     );
-    let item: ReleaseItem = owner.desk.held().next().unwrap().clone();
-    let good = owner.desk.approve("req-b1", now()).unwrap().clone();
-    let world = Now {
+    assert_eq!(
+        owner
+            .receive_from(OTHER_PEER, "req-same", "billing.question", BILLING_QUESTION)
+            .await,
+        Released::Held
+    );
+    assert_eq!(
+        owner.desk.held().count(),
+        2,
+        "one pairing's reply replaced the other's"
+    );
+    let (first, second) = (
+        ItemKey::new(PEER, "req-same"),
+        ItemKey::new(OTHER_PEER, "req-same"),
+    );
+    let (review_1, review_2) = (
+        owner.desk.review(&first).unwrap(),
+        owner.desk.review(&second).unwrap(),
+    );
+    assert_ne!(review_1.revision, review_2.revision);
+
+    // The revision shown for one pairing does not approve the other's reply.
+    assert!(matches!(
+        owner.approve(&second, review_1.revision).await,
+        Err(ReleaseError::StaleReview)
+    ));
+    assert_eq!(
+        owner.approve(&first, review_1.revision).await.unwrap(),
+        Released::Sent
+    );
+    assert_eq!(
+        owner.outbox.out,
+        [Out::Reply {
+            pairing: PEER.into(),
+            task: review_1.snapshot
+        }]
+    );
+    assert_eq!(owner.desk.held().collect::<Vec<_>>(), [&second]);
+
+    // The same pairing and request again while one is held: refused, the held one stays.
+    let duplicate = owner
+        .compose(
+            OTHER_PEER,
+            "req-other",
+            "billing.question",
+            BILLING_QUESTION,
+        )
+        .unwrap();
+    let world = World {
         time: now(),
-        pairing_active: true,
         rules: &owner.rules,
         facts: &owner.facts,
     };
-    assert!(matches!(gate(&item, Some(&good), &world), Gate::Send(_)));
-
-    type Change = Box<dyn Fn(&mut ApprovalRecord)>;
-    let changes: Vec<(&str, Change)> = vec![
-        (
-            "other request",
-            Box::new(|r| r.request_id = "req-b2".into()),
-        ),
-        (
-            "other pairing",
-            Box::new(|r| r.peer = "pairing-0002".into()),
-        ),
-        (
-            "other type",
-            Box::new(|r| r.request_type = "fact.lookup".into()),
-        ),
-        (
-            "other project",
-            Box::new(|r| r.project = "example-other-project".into()),
-        ),
-        (
-            "other digest",
-            Box::new(|r| r.reply_sha256 = "0".repeat(64)),
-        ),
-    ];
-    for (name, change) in &changes {
-        let mut record = good.clone();
-        change(&mut record);
-        assert_eq!(gate(&item, Some(&record), &world), Gate::Hold, "{name}");
-    }
-    assert_eq!(gate(&item, None, &world), Gate::Hold);
+    let first_time = owner
+        .desk
+        .submit(
+            duplicate.clone(),
+            &world,
+            &mut owner.outbox,
+            &mut owner.alerts,
+        )
+        .await;
+    assert_eq!(first_time.unwrap(), Released::Held);
+    let again = owner
+        .desk
+        .submit(duplicate, &world, &mut owner.outbox, &mut owner.alerts)
+        .await;
+    assert!(matches!(again, Err(ReleaseError::AlreadyHeld)));
+    assert_eq!(owner.desk.review(&second).unwrap(), review_2);
 }
 
-// ---- current state at release (G1, G2, G4, G9) ------------------------------------------
+// ---- current state at release (G1, G2, G4, G9, G12) --------------------------------------
 
-/// The rule is looked up again at release. A rule removed or turned into a refusal while
-/// a reply is held, also an approved one, stops the send with the uniform refusal.
-#[test]
-fn a_rule_withdrawn_before_release_stops_the_send() {
+/// The rule is looked up again when a reply is released. A rule removed or turned into a
+/// refusal while an approved reply waits stops it: the uniform refusal goes out instead.
+#[tokio::test]
+async fn a_rule_withdrawn_before_release_stops_the_send() {
     for withdraw in ["refuse", "remove"] {
         let mut owner = Owner::new(&format!("rule-{withdraw}"));
         assert_eq!(
-            owner.receive("req-b1", "billing.question", BILLING_QUESTION),
-            Gate::Hold
+            owner
+                .receive("req-b1", "billing.question", BILLING_QUESTION)
+                .await,
+            Released::Held
         );
-        owner.desk.approve("req-b1", now()).unwrap();
+        owner.approve_but_do_not_send(&key("req-b1")).await;
         match withdraw {
             "refuse" => owner.rule("billing.question", Decision::Refuse, false),
             _ => owner.rules.remove(PEER, "billing.question", PROJECT),
         }
         assert_eq!(
-            owner.release("req-b1"),
-            Gate::Refuse,
-            "{withdraw}: an approved reply went out after its rule was withdrawn"
+            owner.reevaluate().await,
+            [(key("req-b1"), Released::Refused)],
+            "{withdraw}"
         );
-        assert!(
-            owner.desk.review("req-b1").is_err(),
+        assert_eq!(owner.outbox.out, [refusal("req-b1")], "{withdraw}");
+        assert_eq!(
+            owner.desk.held().count(),
+            0,
             "{withdraw}: the refused reply was kept"
         );
     }
 }
 
 /// A request that expired while its reply was held is not answered, approved or not, and
-/// gets no refusal either. The same when the pairing was revoked.
-#[test]
-fn expiry_or_revocation_before_release_sends_nothing_at_all() {
+/// gets no refusal either. The same when the pairing was revoked. Re-evaluation at the
+/// time the desk names clears it.
+#[tokio::test]
+async fn expiry_or_revocation_before_release_sends_nothing_at_all() {
     let expires = at("2030-02-13T10:00:00Z");
-    let mut owner = Owner::new("expired");
-    assert_eq!(
-        owner.receive("req-b1", "billing.question", BILLING_QUESTION),
-        Gate::Hold
-    );
-    owner.desk.approve("req-b1", now()).unwrap();
-    assert_eq!(
-        owner.release_at("req-b1", expires),
-        Gate::Discard,
-        "released at the moment of expiry"
-    );
-
-    let mut owner = Owner::new("expired-just-before");
-    assert_eq!(
-        owner.receive("req-b1", "billing.question", BILLING_QUESTION),
-        Gate::Hold
-    );
-    owner.desk.approve("req-b1", now()).unwrap();
-    assert!(matches!(
-        owner.release_at("req-b1", expires - Duration::seconds(1)),
-        Gate::Send(_)
-    ));
-
-    let mut owner = Owner::new("revoked");
-    assert_eq!(
-        owner.receive("req-b1", "billing.question", BILLING_QUESTION),
-        Gate::Hold
-    );
-    owner.desk.approve("req-b1", now()).unwrap();
-    owner.pairing_active = false;
-    assert_eq!(
-        owner.release("req-b1"),
-        Gate::Discard,
-        "an approved reply went out after revocation"
-    );
-    assert_eq!(owner.desk.held().count(), 0);
-}
-
-/// An automatic reply that was not yet sent is held if the rule has become
-/// `needs-approval`, or if `requireReviewed` now applies to an unreviewed fact.
-#[test]
-fn a_tightened_rule_holds_a_reply_composed_as_automatic() {
-    let mut owner = Owner::new("tightened");
-    let mut message = example("request")["content"]["body"]["message"].clone();
-    message["messageId"] = json!("req-f1");
-    let mut responder = Responder {
-        facts: &owner.facts,
-        rules: &owner.rules,
-        markers: &mut owner.markers,
-    };
-    let Handled::Release(item) = responder.handle(PEER, &message, now(), "task-f1").unwrap() else {
-        panic!()
-    };
-    assert_eq!(item.decision, Decision::Auto);
-
-    owner.rule("fact.lookup", Decision::NeedsApproval, false);
-    let world = Now {
-        time: now(),
-        pairing_active: true,
-        rules: &owner.rules,
-        facts: &owner.facts,
-    };
-    assert_eq!(gate(&item, None, &world), Gate::Hold);
-
-    // requireReviewed with a fact that is no longer reviewed.
-    owner.rule("fact.lookup", Decision::Auto, true);
-    let world = Now {
-        time: now(),
-        pairing_active: true,
-        rules: &owner.rules,
-        facts: &owner.facts,
-    };
-    assert!(matches!(gate(&item, None, &world), Gate::Send(_)));
-    let mut unreviewed: agent_inbox::inbox::Fact = serde_json::from_value(example("fact")).unwrap();
-    unreviewed.reviewed = false;
-    owner.facts.put(ValidFact::new(unreviewed).unwrap());
-    let world = Now {
-        time: now(),
-        pairing_active: true,
-        rules: &owner.rules,
-        facts: &owner.facts,
-    };
-    assert_eq!(gate(&item, None, &world), Gate::Hold);
-}
-
-/// A5: the owner declines; the reply is destroyed and the uniform refusal is owed.
-#[test]
-fn a_declined_reply_is_refused() {
-    let mut owner = Owner::new("declined");
-    assert_eq!(
-        owner.receive("req-b1", "billing.question", BILLING_QUESTION),
-        Gate::Hold
-    );
-    assert_eq!(
-        owner.desk.decline("req-b1", now()).unwrap().decision,
-        OwnerDecision::Declined
-    );
-    assert_eq!(owner.release("req-b1"), Gate::Refuse);
-    assert_eq!(owner.desk.held().count(), 0);
-}
-
-// ---- the facts behind a held reply (G3, G3a) ---------------------------------------------
-
-/// A held or approved reply is refused if a fact it used is no longer eligible: the
-/// request's type removed from its `answers`, the fact moved to another project, or the
-/// fact deleted. A matching approval does not override this.
-#[test]
-fn a_reply_whose_fact_lost_eligibility_is_refused_despite_approval() {
-    for change in ["type-removed", "moved-project", "deleted"] {
-        let mut owner = Owner::new(&format!("eligibility-{change}"));
+    for case in ["expired", "revoked"] {
+        let mut owner = Owner::new(case);
         assert_eq!(
-            owner.receive("req-b1", "billing.question", BILLING_QUESTION),
-            Gate::Hold
+            owner
+                .receive("req-b1", "billing.question", BILLING_QUESTION)
+                .await,
+            Released::Held
         );
-        let record = owner.desk.approve("req-b1", now()).unwrap().clone();
-        let snapshot = owner.desk.review("req-b1").unwrap().snapshot;
-        assert_eq!(
-            release_differs_from_approval(&snapshot, &record),
-            None,
-            "{change}: the approval does match"
-        );
-        match change {
-            "type-removed" => owner
-                .facts
-                .put(billing_fact(&["activity.query"], PROJECT, true)),
-            "moved-project" => owner.facts.put(billing_fact(
-                &["billing.question"],
-                "example-other-project",
-                true,
-            )),
-            _ => owner.facts.remove("fact-billing"),
+        assert_eq!(owner.desk.next_expiry(), Some(expires));
+        owner.approve_but_do_not_send(&key("req-b1")).await;
+        match case {
+            "expired" => owner.time = expires,
+            _ => owner.outbox.revoked.push(PEER.into()),
         }
         assert_eq!(
-            owner.release("req-b1"),
-            Gate::Refuse,
-            "{change}: released although the fact no longer qualifies"
+            owner.reevaluate().await,
+            [(key("req-b1"), Released::Discarded)],
+            "{case}"
+        );
+        assert!(
+            owner.outbox.out.is_empty(),
+            "{case}: something was sent: {:?}",
+            owner.outbox.out
+        );
+        assert_eq!(
+            (owner.desk.held().count(), owner.desk.next_expiry()),
+            (0, None),
+            "{case}"
+        );
+    }
+    // One second before expiry an approved reply still goes out.
+    let mut owner = Owner::new("not-yet-expired");
+    assert_eq!(
+        owner
+            .receive("req-b1", "billing.question", BILLING_QUESTION)
+            .await,
+        Released::Held
+    );
+    let review = owner.desk.review(&key("req-b1")).unwrap();
+    owner.time = expires - Duration::seconds(1);
+    assert_eq!(
+        owner
+            .approve(&key("req-b1"), review.revision)
+            .await
+            .unwrap(),
+        Released::Sent
+    );
+}
+
+/// A reply the transport could not take stays held and goes out on a later
+/// re-evaluation, unchanged. If the transport fails because the pairing is gone, the
+/// reply is discarded instead.
+#[tokio::test]
+async fn a_failed_handover_keeps_the_reply_unless_the_pairing_is_gone() {
+    let mut owner = Owner::new("handover");
+    assert_eq!(
+        owner
+            .receive("req-b1", "billing.question", BILLING_QUESTION)
+            .await,
+        Released::Held
+    );
+    let approved = owner.approve_but_do_not_send(&key("req-b1")).await;
+    assert_eq!(owner.desk.held().count(), 1);
+    assert_eq!(owner.reevaluate().await, [(key("req-b1"), Released::Sent)]);
+    assert_eq!(owner.replies(), [&approved]);
+
+    /// A transport whose binding check fails at the moment of encryption.
+    struct BindingLost(bool);
+    impl Outbox for BindingLost {
+        fn pairing_active(&self, _: &str) -> bool {
+            self.0
+        }
+        async fn send_reply(&mut self, _: &str, _: &Value) -> Result<(), OutboxError> {
+            self.0 = false;
+            Err(OutboxError("session binding failed".into()))
+        }
+        async fn send_refusal(&mut self, _: &str, _: &str) -> Result<(), OutboxError> {
+            panic!("a refusal was sent on a pairing that is gone")
+        }
+    }
+    let mut owner = Owner::new("binding-lost");
+    let item = owner
+        .compose(PEER, "req-f1", "fact.lookup", "When is the seed order due?")
+        .unwrap();
+    let world = World {
+        time: now(),
+        rules: &owner.rules,
+        facts: &owner.facts,
+    };
+    let released = owner
+        .desk
+        .submit(item, &world, &mut BindingLost(true), &mut owner.alerts)
+        .await
+        .unwrap();
+    assert_eq!(released, Released::Discarded);
+    assert_eq!(owner.desk.held().count(), 0);
+}
+
+/// An automatic reply that could not be sent yet is held for the owner if the rule has
+/// since become `needs-approval`, or if `requireReviewed` now applies to an unreviewed fact.
+#[tokio::test]
+async fn a_tightened_rule_holds_a_reply_composed_as_automatic() {
+    for tighten in ["needs-approval", "require-reviewed"] {
+        let mut owner = Owner::new(&format!("tightened-{tighten}"));
+        owner.outbox.fail = true;
+        let item = owner
+            .compose(PEER, "req-f1", "fact.lookup", "When is the seed order due?")
+            .unwrap();
+        assert_eq!(item.decision(), Decision::Auto);
+        let world = World {
+            time: now(),
+            rules: &owner.rules,
+            facts: &owner.facts,
+        };
+        assert!(owner
+            .desk
+            .submit(item, &world, &mut owner.outbox, &mut owner.alerts)
+            .await
+            .is_err());
+        owner.outbox.fail = false;
+        match tighten {
+            "needs-approval" => owner.rule("fact.lookup", Decision::NeedsApproval, false),
+            _ => {
+                owner.rule("fact.lookup", Decision::Auto, true);
+                // Only the review flag changes: the same fact, so not a replacement.
+                let mut unreviewed: agent_inbox::inbox::Fact =
+                    serde_json::from_value(example("fact")).unwrap();
+                unreviewed.reviewed = false;
+                owner.facts.put(ValidFact::new(unreviewed).unwrap());
+            }
+        }
+        assert_eq!(
+            owner.reevaluate().await,
+            [(key("req-f1"), Released::Held)],
+            "{tighten}"
+        );
+        assert!(owner.outbox.out.is_empty(), "{tighten}");
+        // The owner can now approve it like any held reply.
+        let review = owner.desk.review(&key("req-f1")).unwrap();
+        assert_eq!(
+            owner
+                .approve(&key("req-f1"), review.revision)
+                .await
+                .unwrap(),
+            Released::Sent,
+            "{tighten}"
         );
     }
 }
 
-/// The fact list of a release item must be complete: an answer with a missing or short
-/// list is refused, never held for approval. "No facts" with an empty list is correct. A
-/// snapshot that answers another request or cites another project is refused.
-#[test]
-fn an_incomplete_fact_list_or_a_foreign_snapshot_is_refused() {
-    let mut owner = Owner::new("factlist");
+/// A5: the owner declines; the reply is destroyed and the uniform refusal goes out.
+#[tokio::test]
+async fn a_declined_reply_is_refused() {
+    let mut owner = Owner::new("declined");
     assert_eq!(
-        owner.receive("req-b1", "billing.question", BILLING_QUESTION),
-        Gate::Hold
+        owner
+            .receive("req-b1", "billing.question", BILLING_QUESTION)
+            .await,
+        Released::Held
     );
-    let item: ReleaseItem = owner.desk.held().next().unwrap().clone();
-    let record = owner.desk.approve("req-b1", now()).unwrap().clone();
-    let world = Now {
+    let review = owner.desk.review(&key("req-b1")).unwrap();
+    let world = World {
         time: now(),
-        pairing_active: true,
         rules: &owner.rules,
         facts: &owner.facts,
     };
-    assert!(matches!(gate(&item, Some(&record), &world), Gate::Send(_)));
+    let stale = owner
+        .desk
+        .decline(
+            &key("req-b1"),
+            review.revision + 1,
+            &world,
+            &mut owner.outbox,
+        )
+        .await;
+    assert!(matches!(stale, Err(ReleaseError::StaleReview)));
+    let released = owner
+        .desk
+        .decline(&key("req-b1"), review.revision, &world, &mut owner.outbox)
+        .await
+        .unwrap();
+    assert_eq!(released, Released::Refused);
+    assert_eq!(owner.outbox.out, [refusal("req-b1")]);
+    assert_eq!(owner.desk.held().count(), 0);
+}
 
-    let mut empty = item.clone();
-    empty.fact_ids.clear();
+// ---- the facts behind a held reply (G3a) -------------------------------------------------
+
+/// A held, approved reply is refused if a fact behind it is no longer the fact it was
+/// composed from or is no longer eligible: its source replaced (same ID, same scope, new
+/// statement), the request's type removed, the fact moved to another project, or deleted.
+/// A change of scope that keeps it eligible, or of the review flag, is not a replacement.
+#[tokio::test]
+async fn a_reply_whose_fact_was_replaced_or_lost_eligibility_is_refused_despite_approval() {
+    for change in [
+        "replaced",
+        "type-removed",
+        "moved-project",
+        "deleted",
+        "scope-widened",
+    ] {
+        let mut owner = Owner::new(&format!("fact-{change}"));
+        assert_eq!(
+            owner
+                .receive("req-b1", "billing.question", BILLING_QUESTION)
+                .await,
+            Released::Held
+        );
+        let approved = owner.approve_but_do_not_send(&key("req-b1")).await;
+        match change {
+            // The owner corrects the fact: same ID, same project and type.
+            "replaced" => {
+                let corrected = "Invoice 7 for the seed order is 150 euros.";
+                owner.facts.put(billing_fact(
+                    &["billing.question"],
+                    PROJECT,
+                    corrected,
+                    true,
+                ));
+            }
+            "type-removed" => owner.facts.put(billing_fact(
+                &["activity.query"],
+                PROJECT,
+                BILLING_TEXT,
+                true,
+            )),
+            "moved-project" => {
+                owner.facts.put(billing_fact(
+                    &["billing.question"],
+                    "example-other-project",
+                    BILLING_TEXT,
+                    true,
+                ));
+            }
+            "deleted" => owner.facts.remove("fact-billing"),
+            _ => owner.facts.put(billing_fact(
+                &["billing.question", "fact.lookup"],
+                PROJECT,
+                BILLING_TEXT,
+                false,
+            )),
+        }
+        let expected = if change == "scope-widened" {
+            Released::Sent
+        } else {
+            Released::Refused
+        };
+        assert_eq!(
+            owner.reevaluate().await,
+            [(key("req-b1"), expected)],
+            "{change}"
+        );
+        match expected {
+            Released::Sent => assert_eq!(owner.replies(), [&approved], "{change}"),
+            _ => assert_eq!(owner.outbox.out, [refusal("req-b1")], "{change}"),
+        }
+    }
+}
+
+/// "No facts" under `needs-approval` is held and released like an answer.
+#[tokio::test]
+async fn no_facts_is_held_and_released_on_approval() {
+    let mut owner = Owner::new("nofacts");
     assert_eq!(
-        gate(&empty, Some(&record), &world),
-        Gate::Refuse,
-        "an answer without its fact list was not refused"
+        owner
+            .receive("req-b2", "billing.question", "What colour is the fence?")
+            .await,
+        Released::Held
     );
+    let review = owner.desk.review(&key("req-b2")).unwrap();
+    assert!(review.statements.is_empty() && review.provenance.is_empty());
     assert_eq!(
-        gate(&empty, None, &world),
-        Gate::Refuse,
-        "an answer without its fact list was held instead of refused"
+        owner
+            .approve(&key("req-b2"), review.revision)
+            .await
+            .unwrap(),
+        Released::Sent
     );
-
-    let mut unknown = item.clone();
-    unknown.fact_ids = vec!["fact-that-never-existed".into()];
-    assert_eq!(gate(&unknown, Some(&record), &world), Gate::Refuse);
-
-    let mut other_request = item.clone();
-    other_request.snapshot["metadata"]["urn:agent-inbox:v0:reply"]["inReplyTo"] =
-        json!("req-other");
-    assert_eq!(gate(&other_request, Some(&record), &world), Gate::Refuse);
-
-    let mut other_project = item.clone();
-    other_project.snapshot["artifacts"][0]["metadata"]["urn:agent-inbox:v0:reply"]["provenance"]
-        [0]["project"] = json!("example-other-project");
-    assert_eq!(gate(&other_project, Some(&record), &world), Gate::Refuse);
-
-    // "No facts" under needs-approval: held with an empty list, released when approved.
-    assert_eq!(
-        owner.receive("req-b2", "billing.question", "What colour is the fence?"),
-        Gate::Hold
-    );
-    owner.desk.approve("req-b2", now()).unwrap();
-    let Gate::Send(sent) = owner.release("req-b2") else {
-        panic!("an approved 'no facts' reply was not released")
-    };
+    let sent = owner.replies()[0];
     assert_eq!(
         sent["metadata"]["urn:agent-inbox:v0:reply"]["outcome"],
         "no-facts"
@@ -600,21 +928,57 @@ fn an_incomplete_fact_list_or_a_foreign_snapshot_is_refused() {
     assert!(sent.get("artifacts").is_none());
 }
 
+/// Local fact identifiers stay local: neither the fact ID nor its content identity is in
+/// anything handed to the transport.
+#[tokio::test]
+async fn fact_identity_is_not_sent() {
+    let mut owner = Owner::new("identity");
+    assert_eq!(
+        owner
+            .receive("req-b1", "billing.question", BILLING_QUESTION)
+            .await,
+        Released::Held
+    );
+    let review = owner.desk.review(&key("req-b1")).unwrap();
+    assert_eq!(
+        owner
+            .approve(&key("req-b1"), review.revision)
+            .await
+            .unwrap(),
+        Released::Sent
+    );
+    let content_id = billing_fact(&["billing.question"], PROJECT, BILLING_TEXT, true).content_id();
+    assert_eq!(content_id.len(), 64);
+    let sent = format!("{:?}", owner.outbox.out);
+    assert!(
+        !sent.contains(&content_id),
+        "a fact's content identity was sent"
+    );
+    assert!(
+        !sent.contains("fact-billing"),
+        "a local fact ID was sent: {sent}"
+    );
+}
+
 // ---- alerts (8.6) ------------------------------------------------------------------------
 
 /// One alert per held reply, always the same bytes, equal to the spec's example, and
 /// containing nothing of the request, the reply, the fact, the peer or the project.
 /// Nothing is alerted for an automatic reply or a refusal.
-#[test]
-fn alerts_carry_no_content() {
+#[tokio::test]
+async fn alerts_carry_no_content() {
     let mut owner = Owner::new("alerts");
-    assert!(matches!(
-        owner.receive("req-f1", "fact.lookup", "When is the seed order due?"),
-        Gate::Send(_)
-    ));
     assert_eq!(
-        owner.receive("req-a1", "activity.query", "What did the owner work on?"),
-        Gate::Refuse
+        owner
+            .receive("req-f1", "fact.lookup", "When is the seed order due?")
+            .await,
+        Released::Sent
+    );
+    assert_eq!(
+        owner
+            .receive("req-a1", "activity.query", "What did the owner work on?")
+            .await,
+        Released::Refused
     );
     assert!(
         owner.alerts.0.is_empty(),
@@ -622,12 +986,16 @@ fn alerts_carry_no_content() {
     );
 
     assert_eq!(
-        owner.receive("req-b1", "billing.question", BILLING_QUESTION),
-        Gate::Hold
+        owner
+            .receive("req-b1", "billing.question", BILLING_QUESTION)
+            .await,
+        Released::Held
     );
     assert_eq!(
-        owner.receive("req-b2", "billing.question", "Is invoice 7 paid?"),
-        Gate::Hold
+        owner
+            .receive("req-b2", "billing.question", "Is invoice 7 paid?")
+            .await,
+        Released::Held
     );
     assert_eq!(owner.alerts.0.len(), 2);
     assert_eq!(
@@ -638,7 +1006,7 @@ fn alerts_carry_no_content() {
     assert_eq!(sent, example("alert"));
     assert_eq!(sent, alert());
 
-    let review = owner.desk.review("req-b1").unwrap();
+    let review = owner.desk.review(&key("req-b1")).unwrap();
     let forbidden = [
         BILLING_QUESTION,
         "Is invoice 7 paid?",
@@ -655,8 +1023,9 @@ fn alerts_carry_no_content() {
         PROJECT,
         "garden",
         "billing",
-        "note:fact-billing",
+        "note:example-003",
         "fact-billing",
+        "revision",
         review.provenance[0]["recordedAt"].as_str().unwrap(),
     ];
     for bytes in &owner.alerts.0 {

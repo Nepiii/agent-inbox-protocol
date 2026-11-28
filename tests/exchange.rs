@@ -2170,8 +2170,8 @@ async fn question_is_answered_from_scoped_facts_or_refused_uniformly() {
         {
             Handled::Refuse => Envelope::refusal(&task_id, request_id),
             Handled::Release(item) => {
-                assert_eq!(item.decision, Decision::Auto);
-                Envelope::reply(item.snapshot)
+                assert_eq!(item.decision(), Decision::Auto);
+                Envelope::reply(item.snapshot().clone())
             }
             Handled::NoResponse => panic!("first delivery treated as a repeat"),
         };
@@ -2592,16 +2592,17 @@ async fn a_bad_answer_to_the_own_key_query_never_leads_to_publication() {
 
 // ---- held reply, approval and release over the relay (issue #6) -----------------------
 
-/// A billing question travels encrypted to Bob and its answer is held: nothing goes back
-/// and the only alert is the generic one. After Bob's owner approves, Alice receives
-/// exactly the approved reply. A second held reply is approved but the pairing is then
-/// revoked: nothing is sent for it, not even a refusal.
+/// With the agent itself as the release gate's outbox. A billing question travels
+/// encrypted to Bob and its answer is held: nothing goes back and the only alert is the
+/// generic one. When Bob's owner approves the revision shown, the gate hands exactly that
+/// reply to the agent, and Alice receives it. A second held reply is approved while the
+/// pairing has been revoked: the gate sends nothing for it, not even a refusal.
 #[tokio::test(flavor = "multi_thread")]
 async fn held_reply_is_released_exactly_as_approved_and_not_after_revocation() {
     use agent_inbox::inbox::{
         load_facts, Handled, MarkerStore, MemoryFacts, Responder, Rule, RuleTable,
     };
-    use agent_inbox::release::{gate, reply_digest, AlertSurface, Desk, Gate, Now};
+    use agent_inbox::release::{reply_digest, AlertSurface, Desk, ItemKey, Released, World};
 
     struct Alerts(Vec<Vec<u8>>);
     impl AlertSurface for Alerts {
@@ -2635,6 +2636,11 @@ async fn held_reply_is_released_exactly_as_approved_and_not_after_revocation() {
         &time::format_description::well_known::Rfc3339,
     )
     .unwrap();
+    let world = World {
+        time: now,
+        rules: &table,
+        facts: &source,
+    };
     let billing = |id: &str| {
         let mut message = request();
         message["messageId"] = json!(id);
@@ -2660,15 +2666,12 @@ async fn held_reply_is_released_exactly_as_approved_and_not_after_revocation() {
         else {
             panic!("the billing question was not composed")
         };
-        let active = bob.agent.pairing_state(&pb) == Some(&PairingState::Active);
-        let world = Now {
-            time: now,
-            pairing_active: active,
-            rules: &table,
-            facts: &source,
-        };
-        assert_eq!(gate(&item, None, &world), Gate::Hold);
-        desk.hold(item, &mut alerts);
+        assert_eq!(
+            desk.submit(item, &world, &mut bob.agent, &mut alerts)
+                .await
+                .unwrap(),
+            Released::Held
+        );
     }
     // Held: Bob sent nothing back, and the alerts are the generic one.
     assert!(
@@ -2683,42 +2686,41 @@ async fn held_reply_is_released_exactly_as_approved_and_not_after_revocation() {
         );
     }
 
-    // The owner approves the first; exactly that reply reaches Alice.
-    let approved = desk.review("req-b1").unwrap().snapshot;
-    let record = desk.approve("req-b1", now).unwrap().clone();
-    let active = bob.agent.pairing_state(&pb) == Some(&PairingState::Active);
-    let world = Now {
-        time: now,
-        pairing_active: active,
-        rules: &table,
-        facts: &source,
-    };
-    let Gate::Send(snapshot) = desk.release("req-b1", &world).unwrap() else {
-        panic!("not released after approval")
-    };
-    let got = deliver(&mut bob, &pb, &mut alice, &Envelope::reply(snapshot)).await;
+    // The owner approves the revision shown; the gate hands that reply to the agent.
+    let first = ItemKey::new(&pb, "req-b1");
+    let shown = desk.review(&first).unwrap();
+    assert_eq!(
+        desk.approve(&first, shown.revision, &world, &mut bob.agent)
+            .await
+            .unwrap(),
+        Released::Sent
+    );
+    let got = alice.agent.sync_once(500).await.unwrap();
     assert_eq!(got.len(), 1, "dropped: {:?}", alice.agent.dropped());
     let Parsed::Reply { in_reply_to, task } = &got[0].parsed else {
         panic!("{got:?}")
     };
     assert_eq!(in_reply_to, "req-b1");
     assert_eq!(
-        task, &approved,
-        "Alice received something other than the approved reply"
+        task, &shown.snapshot,
+        "Alice received something other than the reply the owner was shown"
     );
-    assert_eq!(reply_digest(task).unwrap(), record.reply_sha256);
+    assert_eq!(
+        reply_digest(task).unwrap(),
+        reply_digest(&shown.snapshot).unwrap()
+    );
 
-    // The second is approved too, but the pairing is revoked before release.
-    desk.approve("req-b2", now).unwrap();
+    // The pairing is revoked; approving the second reply now sends nothing at all.
+    let second = ItemKey::new(&pb, "req-b2");
+    let shown = desk.review(&second).unwrap();
     bob.agent.revoke(&pb).await.unwrap();
-    let active = bob.agent.pairing_state(&pb) == Some(&PairingState::Active);
-    let world = Now {
-        time: now,
-        pairing_active: active,
-        rules: &table,
-        facts: &source,
-    };
-    assert_eq!(desk.release("req-b2", &world).unwrap(), Gate::Discard);
+    assert_eq!(
+        desk.approve(&second, shown.revision, &world, &mut bob.agent)
+            .await
+            .unwrap(),
+        Released::Discarded
+    );
+    assert_eq!(desk.held().count(), 0);
     assert!(
         alice.agent.sync_once(300).await.unwrap().is_empty(),
         "something was sent after revocation"

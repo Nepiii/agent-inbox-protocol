@@ -88,6 +88,29 @@ impl ValidFact {
     }
 }
 
+impl ValidFact {
+    /// The identity of what this fact says and where it came from: a digest over its ID,
+    /// statement and provenance. It changes when the owner replaces the fact, and does
+    /// not change when only its scope (`project`, `answers`) or `reviewed` flag changes.
+    /// Local only; never sent.
+    pub fn content_id(&self) -> String {
+        let recorded_at = self
+            .0
+            .provenance
+            .recorded_at
+            .unix_timestamp_nanos()
+            .to_string();
+        let content = json!({
+            "id": self.0.id,
+            "statement": self.0.statement,
+            "source": self.0.provenance.source,
+            "recordedAt": recorded_at,
+        });
+        // A JSON object of four strings always has a canonical form.
+        crate::digest::canonical_sha256(&content).unwrap_or_default()
+    }
+}
+
 impl std::ops::Deref for ValidFact {
     type Target = Fact;
     fn deref(&self) -> &Fact {
@@ -186,6 +209,8 @@ pub struct FactScope {
     pub project: String,
     pub answers: Vec<String>,
     pub reviewed: bool,
+    /// [`ValidFact::content_id`] of the fact as it is now.
+    pub content_id: String,
 }
 
 /// Scope metadata of facts by ID, for the release gate. `None` means the fact no longer
@@ -225,6 +250,7 @@ impl FactScopes for MemoryFacts {
             project: f.project.clone(),
             answers: f.answers.clone(),
             reviewed: f.reviewed,
+            content_id: f.content_id(),
         })
     }
 }
@@ -524,22 +550,64 @@ pub enum Outcome {
     NoFacts,
 }
 
-/// A composed reply before release (8.5). Only `snapshot` is ever sent; the rest stays
-/// local. The release gate and approval are not part of this module.
+/// One fact behind one statement of a composed reply: which fact, and which content of
+/// it (see [`ValidFact::content_id`]). Local only.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FactUse {
+    pub(crate) fact_id: String,
+    pub(crate) content_id: String,
+}
+
+/// A composed reply before release (8.5). It can only be made by [`Responder::handle`],
+/// from facts the source returned for the request's scope: the snapshot and the list of
+/// facts behind it are produced together, one entry per statement, and neither can be
+/// changed from outside this crate. Only the snapshot is ever sent; the rest stays local.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ReleaseItem {
-    pub pairing_id: String,
-    pub request_id: String,
-    pub request_type: String,
-    pub project: String,
-    pub expires_at: OffsetDateTime,
-    /// IDs of the facts used, for the gate's later checks (G3a, G9). Never sent.
-    pub fact_ids: Vec<String>,
-    pub outcome: Outcome,
+    pub(crate) pairing_id: String,
+    pub(crate) request_id: String,
+    pub(crate) request_type: String,
+    pub(crate) project: String,
+    pub(crate) expires_at: OffsetDateTime,
+    /// The fact behind each statement of the snapshot, in order (G3a, G9). Never sent.
+    pub(crate) uses: Vec<FactUse>,
+    pub(crate) outcome: Outcome,
     /// The reply `task` exactly as it would be sent.
-    pub snapshot: Value,
-    /// The effective decision (8.1): `Auto` or `NeedsApproval`, never `Refuse`.
-    pub decision: Decision,
+    pub(crate) snapshot: Value,
+    /// The effective decision (8.1) at composition: `Auto` or `NeedsApproval`.
+    pub(crate) decision: Decision,
+}
+
+impl ReleaseItem {
+    pub fn pairing_id(&self) -> &str {
+        &self.pairing_id
+    }
+    pub fn request_id(&self) -> &str {
+        &self.request_id
+    }
+    pub fn request_type(&self) -> &str {
+        &self.request_type
+    }
+    pub fn project(&self) -> &str {
+        &self.project
+    }
+    pub fn expires_at(&self) -> OffsetDateTime {
+        self.expires_at
+    }
+    pub fn outcome(&self) -> Outcome {
+        self.outcome
+    }
+    pub fn decision(&self) -> Decision {
+        self.decision
+    }
+    /// IDs of the facts used, in the order of the statements.
+    pub fn fact_ids(&self) -> Vec<&str> {
+        self.uses.iter().map(|u| u.fact_id.as_str()).collect()
+    }
+    /// The composed reply. Not a permission to send it: only the release gate sends.
+    pub fn snapshot(&self) -> &Value {
+        &self.snapshot
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -679,7 +747,13 @@ impl<F: FactSource, R: Rules> Responder<'_, F, R> {
             request_type: request.request_type,
             project: request.project,
             expires_at: request.expires_at,
-            fact_ids: used.iter().map(|f| f.id.clone()).collect(),
+            uses: used
+                .iter()
+                .map(|f| FactUse {
+                    fact_id: f.id.clone(),
+                    content_id: f.content_id(),
+                })
+                .collect(),
             outcome,
             snapshot: task,
             decision,

@@ -1739,6 +1739,36 @@ impl KeyAnswer {
     }
 }
 
+/// The agent as the release layer's way out (spec 8.5). `send` re-checks the session
+/// binding against the relay before it encrypts and halts the pairing if it does not
+/// hold, so G1 is enforced again at the moment of encryption.
+impl<T: Transport> crate::release::Outbox for Agent<T> {
+    fn pairing_active(&self, pairing_id: &str) -> bool {
+        self.pairing_state(pairing_id) == Some(&PairingState::Active)
+    }
+
+    async fn send_reply(
+        &mut self,
+        pairing_id: &str,
+        task: &Value,
+    ) -> Result<(), crate::release::OutboxError> {
+        self.send(pairing_id, &Envelope::reply(task.clone()))
+            .await
+            .map_err(|e| crate::release::OutboxError(e.to_string()))
+    }
+
+    async fn send_refusal(
+        &mut self,
+        pairing_id: &str,
+        request_id: &str,
+    ) -> Result<(), crate::release::OutboxError> {
+        let refusal = Envelope::refusal(TransactionId::new().as_str(), request_id);
+        self.send(pairing_id, &refusal)
+            .await
+            .map_err(|e| crate::release::OutboxError(e.to_string()))
+    }
+}
+
 /// What the library prepared when asked to share a room key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum KeyBatch {
