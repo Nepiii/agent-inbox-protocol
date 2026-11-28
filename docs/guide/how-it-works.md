@@ -100,7 +100,7 @@ Specified in: sections 7 (F3, F5), 8.1, 8.2 and 8.3 (D1).
 |---|---|
 | Automatic | The reply goes to the release gate and is sent only if the gate's checks on the current state permit it |
 | Needs approval | The reply is held on the owner's machine until the owner approves or declines it, and then goes through the same gate |
-| Refuse | The uniform refusal is sent. Nothing private was read |
+| Refuse | When the rule itself refuses, nothing private was read. The uniform refusal is sent only if the pairing still holds and the request has not expired; otherwise nothing is sent |
 
 A rule can also require that every fact used has been reviewed by the owner; if one has
 not, an automatic decision becomes "needs approval".
@@ -134,13 +134,16 @@ after a decline, a final **release gate** re-checks the current state. In order:
 | The pairing has been revoked, or the message can no longer be tied to the pinned peer | **Nothing is sent**, not even a refusal |
 | The request has expired | **Nothing is sent**, not even a refusal |
 | The stored reply does not belong to this request or names a source outside the requested project; or a fact used in it no longer exists, has been replaced, or is no longer in scope for this project and request type | The stored reply is refused, not rewritten. An approval does not override this. A replaced fact counts even if the replacement would have the same scope |
+| The reply is an answer, and there is no complete, trustworthy record of which facts this exact reply used, or the current scope of one of those facts cannot be read or trusted | Refused, even if approved. It is never held or sent. A genuine "nothing recorded answers this" reply uses no facts, so its empty record is correct |
 | The rule now refuses, or there is no rule any more | Refused |
 | The owner declined | Refused |
 | The rule requires approval and there is no matching approval of this exact reply | Held for the owner |
 | Otherwise | The stored reply is sent |
 
-So an asker gets the uniform refusal after a decline only if the pairing still holds and
-the request has not expired; otherwise the asker gets nothing. What is encrypted is the
+"Refused" here means the uniform refusal, and it is itself sent only if the first two
+checks pass. So an asker gets the uniform refusal, after a decline or any other refusal
+at the gate, only if the pairing still holds and the request has not expired; otherwise
+the asker gets nothing. What is encrypted is the
 same stored copy that was checked.
 
 Once a reply has been released it cannot be recalled.
