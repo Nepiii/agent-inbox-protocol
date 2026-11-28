@@ -1,0 +1,14 @@
+{
+  "id": "fact-0001",
+  "project": "example-garden-app",
+  "statement": "Seed order is due on 2030-03-01.",
+  "provenance": {
+    "source": "note:example-001",
+    "recordedAt": "2030-02-10T09:00:00Z"
+  },
+  "synonyms": [
+    "seed order",
+    "seed purchase"
+  ],
+  "reviewed": true
+}

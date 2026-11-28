@@ -1,0 +1,10 @@
+{
+  "aip": "0.1",
+  "kind": "acceptance",
+  "inviteId": "inv-0001",
+  "invitee": {
+    "userId": "@bob-agent:relay.example",
+    "deviceId": "BOBDEVICE",
+    "ed25519": "SYNTHETIC-ED25519-FINGERPRINT-BOB"
+  }
+}
