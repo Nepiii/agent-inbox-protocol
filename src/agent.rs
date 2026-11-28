@@ -342,22 +342,7 @@ impl<T: Transport> Agent<T> {
         asked: &[&UserId],
         answer: &Value,
     ) -> Result<(), AgentError> {
-        for section in [
-            "device_keys",
-            "master_keys",
-            "self_signing_keys",
-            "user_signing_keys",
-        ] {
-            let unsolicited = answer
-                .get(section)
-                .and_then(Value::as_object)
-                .is_some_and(|users| users.keys().any(|u| !asked.iter().any(|a| a.as_str() == u)));
-            if unsolicited {
-                return Err(AgentError::Protocol(
-                    "the relay sent keys for an account that was not asked about",
-                ));
-            }
-        }
+        key_answer_is_well_formed(answer, asked)?;
         match self.own_identity_in(answer).await? {
             OwnAnswer::Absent | OwnAnswer::Matches => {}
             OwnAnswer::Differs => {
@@ -520,6 +505,22 @@ impl<T: Transport> Agent<T> {
             .transport
             .call(Method::Post, &format!("{CS}/keys/query"), Some(body))
             .await?;
+        // "No identity published" may only be concluded from a well-formed, successful
+        // answer to this very query: the right shape, no reported failure, nothing about
+        // other accounts, and this agent's own device in it (the relay knows that device,
+        // because its keys were uploaded before this point). Anything else is unknown,
+        // not absent, and stops here.
+        key_answer_is_well_formed(&v, &[user.as_ref()])?;
+        let describes_this_device = v
+            .get("device_keys")
+            .and_then(|d| d.get(user.as_str()))
+            .and_then(|devices| devices.get(self.machine.device_id().as_str()))
+            .is_some_and(Value::is_object);
+        if !describes_this_device {
+            return Err(AgentError::Protocol(
+                "the relay's answer about this agent's own account does not include this device",
+            ));
+        }
         match self.own_identity_in(&v).await? {
             OwnAnswer::Absent => return Ok(Publication::Missing),
             OwnAnswer::Differs => return Ok(Publication::Different),
@@ -1631,6 +1632,52 @@ fn automatic_request_allowed(request: &AnyOutgoingRequest) -> bool {
     }
 }
 
+/// The outer shape of a keys/query answer: a JSON object, no failure reported for any
+/// server, each key section (if present) an object of accounts, and no account that was
+/// not asked about. An answer that fails this is neither "keys" nor "no keys".
+fn key_answer_is_well_formed(answer: &Value, asked: &[&UserId]) -> Result<(), AgentError> {
+    let Some(answer) = answer.as_object() else {
+        return Err(AgentError::Protocol(
+            "the relay's key answer is not an object",
+        ));
+    };
+    match answer.get("failures") {
+        None => {}
+        Some(Value::Object(failures)) if failures.is_empty() => {}
+        Some(_) => {
+            return Err(AgentError::Protocol(
+                "the relay reported a failed key query",
+            ))
+        }
+    }
+    for section in [
+        "device_keys",
+        "master_keys",
+        "self_signing_keys",
+        "user_signing_keys",
+    ] {
+        match answer.get(section) {
+            None => {}
+            Some(Value::Object(accounts)) => {
+                if accounts
+                    .keys()
+                    .any(|account| !asked.iter().any(|a| a.as_str() == account))
+                {
+                    return Err(AgentError::Protocol(
+                        "the relay sent keys for an account that was not asked about",
+                    ));
+                }
+            }
+            Some(_) => {
+                return Err(AgentError::Protocol(
+                    "the relay's key answer has a malformed section",
+                ))
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Whether a keys/query answer shows this agent's recorded identity.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum OwnAnswer {
@@ -1828,6 +1875,41 @@ mod tests {
         for bad in [&second_device, &wildcard, &other_account] {
             assert_eq!(key_batch([bad], bob, "BOBDEVICE"), KeyBatch::Other);
             assert_eq!(key_batch([&ok, bad], bob, "BOBDEVICE"), KeyBatch::Other);
+        }
+    }
+
+    #[test]
+    fn key_answers_must_be_well_formed_successful_and_scoped() {
+        let alice = user_id!("@alice-agent:relay.example");
+        let asked = [alice];
+        let ok = |v: Value| key_answer_is_well_formed(&v, &asked).is_ok();
+        assert!(ok(json!({})));
+        assert!(ok(
+            json!({ "failures": {}, "device_keys": { "@alice-agent:relay.example": {} } })
+        ));
+        assert!(ok(
+            json!({ "master_keys": { "@alice-agent:relay.example": {} }, "unrelated": 1 })
+        ));
+        // Not an answer at all.
+        assert!(!ok(json!([])) && !ok(json!("ok")) && !ok(json!(null)));
+        // A reported failure, in any form.
+        assert!(!ok(json!({ "failures": { "relay.example": {} } })));
+        assert!(!ok(json!({ "failures": "timeout" })) && !ok(json!({ "failures": null })));
+        // A section that is not an object of accounts.
+        for section in [
+            "device_keys",
+            "master_keys",
+            "self_signing_keys",
+            "user_signing_keys",
+        ] {
+            assert!(!ok(json!({ section: [] })), "{section}");
+            assert!(!ok(json!({ section: "x" })), "{section}");
+            assert!(!ok(json!({ section: null })), "{section}");
+            // An account that was not asked about.
+            assert!(
+                !ok(json!({ section: { "@mallory:relay.example": {} } })),
+                "{section}"
+            );
         }
     }
 

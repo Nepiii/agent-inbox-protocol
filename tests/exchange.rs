@@ -2406,3 +2406,142 @@ async fn subtle_or_malformed_own_identity_answers_are_refused() {
         );
     }
 }
+
+/// "No identity published" is concluded only from a well-formed, successful answer to
+/// the agent's own key query. A malformed wrapper, a reported query failure, a malformed
+/// section, or an answer that does not even contain the agent's device is unknown, not
+/// absent: nothing is published, on first setup and on a later start alike. Honest
+/// first setup and honest restart still work afterwards.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bad_answer_to_the_own_key_query_never_leads_to_publication() {
+    let variants = [
+        "not-an-object",
+        "failure-reported",
+        "section-not-an-object",
+        "device-keys-missing",
+        "own-device-missing",
+    ];
+    let bad_answers = |tap: &Tap, me: String, variant: &'static str| {
+        tap.rewrite(move |path, response| {
+            if !path.contains("/keys/query") {
+                return;
+            }
+            match variant {
+                "not-an-object" => *response = json!([]),
+                // A failure with no keys at all: what a lookup that did not happen looks like.
+                "failure-reported" => {
+                    *response = json!({ "failures": { "relay.test": { "status": 503 } } })
+                }
+                "section-not-an-object" => response["master_keys"] = json!("unavailable"),
+                "device-keys-missing" => {
+                    response.as_object_mut().unwrap().remove("device_keys");
+                }
+                _ => response["device_keys"][&me] = json!({}),
+            }
+        });
+    };
+    let uploads = |tap: &Tap| {
+        tap.calls()
+            .iter()
+            .filter(|c| {
+                c.path.contains("/keys/device_signing/upload")
+                    || c.path.contains("/keys/signatures/upload")
+            })
+            .count()
+    };
+
+    for variant in variants {
+        // First setup: a store that never had an identity.
+        let test = format!("badquery-{variant}");
+        let account = register(relay(), &format!("{test}-new"), "NEWDEVICE").await;
+        let dir = scratch(&format!("{test}-new"));
+        let tap = Tap::new(&account);
+        bad_answers(&tap, account.user_id.clone(), variant);
+        let opened = Agent::open(
+            tap.clone(),
+            &account.user_id,
+            &account.device_id,
+            &dir,
+            &passphrase(),
+            Some(&account.password),
+        )
+        .await;
+        assert!(
+            opened.is_err(),
+            "{variant}: first setup went ahead on a bad answer"
+        );
+        drop(opened);
+        assert_eq!(
+            uploads(&tap),
+            0,
+            "{variant}: an identity was published on a bad answer"
+        );
+        tap.clear_rewrite();
+        let agent = Agent::open(
+            tap.clone(),
+            &account.user_id,
+            &account.device_id,
+            &dir,
+            &passphrase(),
+            Some(&account.password),
+        )
+        .await
+        .unwrap();
+        assert!(
+            agent.pin().await.is_ok(),
+            "{variant}: honest first setup did not complete"
+        );
+        drop(agent);
+
+        // A later start of an established agent.
+        let alice = party(&test, "alice").await;
+        let pin = alice.agent.pin().await.unwrap();
+        let Party {
+            account,
+            tap,
+            agent,
+            dir,
+        } = alice;
+        drop(agent);
+        let state_before = std::fs::read(dir.join("state.json")).unwrap();
+        let uploads_before = uploads(&tap);
+        bad_answers(&tap, account.user_id.clone(), variant);
+        let reopened = Agent::open(
+            tap.clone(),
+            &account.user_id,
+            &account.device_id,
+            &dir,
+            &passphrase(),
+            Some(&account.password),
+        )
+        .await;
+        assert!(
+            reopened.is_err(),
+            "{variant}: an established agent started on a bad answer"
+        );
+        drop(reopened);
+        assert_eq!(
+            uploads(&tap),
+            uploads_before,
+            "{variant}: the identity was re-published on a bad answer"
+        );
+        assert_eq!(
+            std::fs::read(dir.join("state.json")).unwrap(),
+            state_before,
+            "{variant}"
+        );
+        tap.clear_rewrite();
+        let agent = Agent::open(
+            tap.clone(),
+            &account.user_id,
+            &account.device_id,
+            &dir,
+            &passphrase(),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(agent.pin().await.unwrap(), pin, "{variant}");
+        assert_eq!(uploads(&tap), uploads_before, "{variant}");
+    }
+}
