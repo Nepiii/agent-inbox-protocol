@@ -590,7 +590,7 @@ impl<T: Transport> Agent<T> {
                 .map_err(crypto_err)?;
         }
 
-        // B7: the room key goes to locally verified devices only, i.e. the pinned one.
+        // B7: ask the library to share the room key with verified devices only.
         let settings = EncryptionSettings {
             sharing_strategy: CollectStrategy::OnlyTrustedDevices,
             ..Default::default()
