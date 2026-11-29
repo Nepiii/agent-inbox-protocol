@@ -398,6 +398,10 @@ pub struct Owner<A: AlertSurface, C: Channel> {
     /// Set from the moment an agent's take was allowed until its commit returns: the
     /// loop does not drop that commit for anything but a deadline.
     agent_taking: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// The take whose commit has not returned yet. Set inside the take itself, so that
+    /// if the commit is dropped after the take (a deadline won), the next turn knows the
+    /// ask was taken and must never be taken again (G6).
+    in_take: std::cell::RefCell<Option<crate::requester::Take>>,
     agent_events: Vec<AgentEvent>,
     /// The endpoint's calls, until the loop takes them.
     agent_calls: Option<tokio::sync::mpsc::UnboundedReceiver<AgentCall>>,
@@ -437,6 +441,7 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
             harness_uid: None,
             sessions: std::collections::BTreeMap::new(),
             agent_taking: std::sync::Arc::default(),
+            in_take: std::cell::RefCell::new(None),
             agent_events: Vec::new(),
             agent_calls: None,
         }
@@ -584,6 +589,7 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
     /// checked again at its take, on a fresh clock; a take that was allowed is never
     /// repeated. Stops at the first ask the relay could not take now.
     async fn send_agent_asks(&mut self) {
+        self.recover_dropped_take();
         while let Some(take) = self.requester.next_take() {
             let live = |sessions: &std::collections::BTreeMap<
                 u64,
@@ -603,23 +609,27 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
                 self.requester.never_taken(&take.handle, now);
                 continue;
             }
-            let allowed = std::cell::Cell::new(false);
             let result = {
-                let (requester, sessions, clock, line) =
-                    (&self.requester, &self.sessions, &self.clock, &self.line);
+                let (requester, sessions, clock, line, in_take) = (
+                    &self.requester,
+                    &self.sessions,
+                    &self.clock,
+                    &self.line,
+                    &self.in_take,
+                );
                 let taking = self.agent_taking.clone();
-                let handle = take.handle.clone();
-                let pairing = take.pairing.clone();
                 let check = || {
                     let ok = requester.may_take(
-                        &handle,
+                        &take.handle,
                         clock(),
                         |s| live(sessions, s),
-                        !line.gone(&pairing),
+                        !line.gone(&take.pairing),
                     );
                     if ok {
+                        // From this moment the ask is taken, whatever becomes of the
+                        // commit: recorded before any of its later work can be dropped.
+                        *in_take.borrow_mut() = Some(take.clone());
                         taking.store(true, std::sync::atomic::Ordering::SeqCst);
-                        allowed.set(true);
                     }
                     ok
                 };
@@ -627,16 +637,18 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
                     .request_once(&take.pairing, &take.message, check)
                     .await
             };
+            // The commit returned: its result is known, nothing is left to recover.
+            let was_taken = self.in_take.borrow_mut().take().is_some();
             self.agent_taking
                 .store(false, std::sync::atomic::Ordering::SeqCst);
             let now = (self.clock)();
-            if allowed.get() {
+            if was_taken {
                 self.requester.taken(&take.handle);
             }
             match result {
-                TakeResult::Stored(queue_id) => self.requester.stored(&take.handle, queue_id),
+                TakeResult::Stored(queue_id) => self.requester.stored(&take, queue_id),
                 TakeResult::Failed(_) => {
-                    self.requester.failed(&take.handle);
+                    self.requester.failed(&take);
                     self.agent_events.push(AgentEvent::Uncertain {
                         request_id: take.request_id.clone(),
                     });
@@ -650,6 +662,22 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
                 }
             }
         }
+    }
+
+    /// A commit that was dropped after its take (the loop gives way to a deadline even
+    /// then) left its take behind. The ask is never taken again: its outcome is not
+    /// known, and the owner is told (G6).
+    fn recover_dropped_take(&mut self) {
+        let Some(take) = self.in_take.borrow_mut().take() else {
+            return;
+        };
+        self.agent_taking
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        self.requester.taken(&take.handle);
+        self.requester.failed(&take);
+        self.agent_events.push(AgentEvent::Uncertain {
+            request_id: take.request_id,
+        });
     }
 
     fn session_live(&self, session: u64) -> bool {
@@ -873,6 +901,8 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
         let mut listen_after: Option<OffsetDateTime> = None;
         let mut deliver_after: Option<OffsetDateTime> = None;
         loop {
+            // A take whose commit was dropped last turn is settled first: never again.
+            self.recover_dropped_take();
             // What is due is destroyed first: held replies, then stored ciphertext.
             // Neither needs the relay.
             self.owe_unsupported();

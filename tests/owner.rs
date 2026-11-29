@@ -128,6 +128,8 @@ struct Wire {
     after_take_fails: bool,
     /// Takes the check refused.
     declined: usize,
+    /// Takes the check allowed.
+    takes: usize,
     /// Answers taken in, waiting for the owner.
     arrivals: Vec<agent_inbox::owner::Arrival>,
     /// `unsupported` answers staged on the line, as (pairing, request ID, deadline).
@@ -286,6 +288,7 @@ impl Channel for Recorder {
             self.wire.borrow_mut().declined += 1;
             return TakeResult::Declined;
         }
+        self.wire.borrow_mut().takes += 1;
         while_stalled(|| self.wire.borrow().after_take_stalled).await;
         if self.wire.borrow().after_take_fails {
             return TakeResult::Failed("the store write failed".into());
@@ -2138,4 +2141,76 @@ async fn agent_and_owner_share_the_open_question_limit() {
         ])
         .await;
     assert!(matches!(&answers[0].1, Outcome::Failed(why) if why.contains("too many")));
+}
+
+/// An unrelated deadline wins while an agent's commit is past its take: the loop drops
+/// the commit, and the ask is never taken again. Its outcome is not known.
+#[tokio::test(start_paused = true)]
+async fn a_deadline_that_wins_after_the_take_never_causes_a_second_take() {
+    let (mut b, _tx) = agent_bench("agent-deadline-after-take");
+    open(&mut b, 1);
+    let g = grant(&mut b, 60, 5).await;
+    // An unrelated deadline in the middle of the commit: a held reply that expires.
+    // (Composed first: handling a request settles, and would take the ask too early.)
+    let mut held = billing("req-held");
+    held["metadata"]["urn:agent-inbox:v0:request"]["expiresAt"] = json!("2030-02-12T10:03:00Z");
+    assert_eq!(
+        b.owner.on_request(PEER, &held).await.unwrap(),
+        Answer::Composed(Released::Held)
+    );
+    let handle = asked(call(&mut b, 1, HARNESS, ask_seed(&g)));
+    b.wire.borrow_mut().after_take_stalled = true;
+    let wire = b.wire.clone();
+    let clock = b.clock;
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            tokio::task::spawn_local(async move {
+                clock.go_to("2030-02-12T10:10:00Z").await;
+                wire.borrow_mut().after_take_stalled = false;
+            });
+            b.run(vec![("2030-02-12T10:20:00Z", Command::Stop)]).await
+        })
+        .await;
+    assert_eq!(b.owner.held().count(), 0, "the unrelated deadline was kept");
+    assert_eq!(b.wire.borrow().takes, 1, "one take only");
+    assert!(
+        b.wire.borrow().taken.is_empty(),
+        "the dropped commit stored nothing here"
+    );
+    assert!(b
+        .events
+        .iter()
+        .any(|(_, e)| matches!(e, AgentEvent::Uncertain { .. })));
+    assert_eq!(
+        call(&mut b, 1, HARNESS, AgentRequest::Answer { handle }),
+        AgentReply::Answer(AnswerStatus::Final(Final::Uncertain))
+    );
+}
+
+/// The asking session disconnects, then the owner ends the grant: the message still
+/// counts the question that is stored and waiting.
+#[tokio::test(start_paused = true)]
+async fn ending_a_grant_after_a_disconnect_still_counts_its_queued_question() {
+    let (mut b, _tx) = agent_bench("agent-disconnect-ungrant");
+    let flag = open(&mut b, 1);
+    let g = grant(&mut b, 60, 5).await;
+    asked(call(&mut b, 1, HARNESS, ask_seed(&g)));
+    b.owner.settle().await;
+    flag.store(false, std::sync::atomic::Ordering::SeqCst);
+    b.owner.agent(AgentCall {
+        session: 1,
+        caller_uid: HARNESS,
+        request: AgentRequest::Ended,
+        reply: None,
+    });
+    let answers = b
+        .run(vec![(START, Command::EndGrant(g)), (START, Command::Stop)])
+        .await;
+    match &answers[0].1 {
+        Outcome::GrantEnded(end) => {
+            assert_eq!((end.queued, end.uncertain), (1, 0));
+            assert_eq!(end.latest, Some(at(START) + Duration::minutes(60)));
+        }
+        other => panic!("{other:?}"),
+    }
 }

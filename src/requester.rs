@@ -486,9 +486,17 @@ pub enum ArrivalFate {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Take {
     pub handle: String,
+    pub grant: String,
     pub pairing: String,
     pub request_id: String,
     pub message: Value,
+    pub expires_at: OffsetDateTime,
+}
+
+#[derive(Clone, Debug, Default)]
+struct GrantOutcomes {
+    stored: Vec<(Option<String>, OffsetDateTime)>,
+    uncertain: usize,
 }
 
 /// The requester side of the agent interface, owned by the owner's runtime.
@@ -501,6 +509,11 @@ pub struct Requester {
     /// Agent asks of this process whose handle ended while their request may still be
     /// answered: (pairing, request ID) with its deadline. In memory only (G7).
     ended: BTreeMap<(String, String), OffsetDateTime>,
+    /// For each live grant, what its takes left behind, independent of any handle
+    /// (G7): the queue identifiers of stored questions with their deadlines, and the
+    /// number of takes whose outcome is not known. Bounded by the grant's asks; gone
+    /// with the grant. In memory only.
+    outcomes: BTreeMap<String, GrantOutcomes>,
     random: Box<dyn FnMut() -> String>,
 }
 
@@ -513,6 +526,7 @@ impl Requester {
             handles: BTreeMap::new(),
             order: VecDeque::new(),
             ended: BTreeMap::new(),
+            outcomes: BTreeMap::new(),
             random: Box::new(random),
         }
     }
@@ -654,16 +668,17 @@ impl Requester {
             latest: None,
             uncertain: 0,
         };
-        for h in self.handles.values().filter(|h| h.grant == g.id) {
-            match &h.stage {
-                Stage::Stored(Some(txn)) if is_queued(txn) && now < h.expires_at => {
-                    end.queued += 1;
-                    end.latest = end.latest.max(Some(h.expires_at));
-                }
-                Stage::Failed => end.uncertain += 1,
-                _ => {}
+        let outcomes = self.outcomes.remove(&g.id).unwrap_or_default();
+        for (queue_id, until) in &outcomes.stored {
+            // A question with no queue identifier cannot be looked up: it is counted as
+            // waiting until its deadline, never as gone.
+            let waiting = queue_id.as_deref().is_none_or(&is_queued);
+            if waiting && now < *until {
+                end.queued += 1;
+                end.latest = end.latest.max(Some(*until));
             }
         }
+        end.uncertain = outcomes.uncertain;
         self.drop_handles(|h| h.grant == g.id);
         Some(end)
     }
@@ -678,6 +693,7 @@ impl Requester {
             .collect();
         for g in gone {
             self.grants.remove(&g);
+            self.outcomes.remove(&g);
             self.drop_handles(|h| h.grant == g);
         }
         // Nothing for that pairing can be answered any more.
@@ -700,6 +716,7 @@ impl Requester {
             .collect();
         for g in expired {
             self.grants.remove(&g);
+            self.outcomes.remove(&g);
             self.drop_handles(|h| h.grant == g);
         }
         for h in self.handles.values_mut() {
@@ -748,16 +765,22 @@ impl Requester {
 
     /// The oldest accepted ask, to be taken next.
     pub fn next_take(&self) -> Option<Take> {
-        let id = self.order.front()?;
-        let h = self.handles.get(id)?;
+        self.take_for(self.order.front()?)
+    }
+
+    /// The take of this handle, while its ask is accepted and not yet taken.
+    pub fn take_for(&self, handle: &str) -> Option<Take> {
+        let h = self.handles.get(handle)?;
         let Stage::Accepted(message) = &h.stage else {
             return None;
         };
         Some(Take {
-            handle: id.clone(),
+            handle: handle.to_owned(),
+            grant: h.grant.clone(),
             pairing: h.pairing.clone(),
             request_id: h.request_id.clone(),
             message: message.clone(),
+            expires_at: h.expires_at,
         })
     }
 
@@ -820,20 +843,40 @@ impl Requester {
     }
 
     /// The ciphertext is stored (G6). `queue_id` identifies the queue entry, to tell
-    /// later whether it is still waiting for delivery. A handle that ended during the
-    /// take was already recorded as ended, and its late answer will be discarded.
-    pub fn stored(&mut self, handle: &str, queue_id: Option<String>) {
-        if let Some(h) = self.handles.get_mut(handle) {
-            h.stage = Stage::Stored(queue_id);
+    /// later whether it is still waiting for delivery. Recorded for the grant whether or
+    /// not the handle is still live; a handle that ended during the take was recorded as
+    /// ended, and its late answer will be discarded.
+    pub fn stored(&mut self, take: &Take, queue_id: Option<String>) {
+        let until = take.expires_at;
+        if let Some(o) = self.outcomes_of(&take.grant) {
+            o.stored.push((queue_id.clone(), until));
+        }
+        match self.handles.get_mut(&take.handle) {
+            Some(h) => h.stage = Stage::Stored(queue_id),
+            None => {
+                self.ended
+                    .insert((take.pairing.clone(), take.request_id.clone()), until);
+            }
         }
     }
 
-    /// The handle's take was followed by an observed failure (G6): `uncertain`, once,
-    /// if the handle is still live.
-    pub fn failed(&mut self, handle: &str) {
-        if let Some(h) = self.handles.get_mut(handle) {
+    /// The take was followed by a failure, observed or not (the commit was dropped
+    /// after the take): `uncertain`, once, if the handle is still live (G6).
+    pub fn failed(&mut self, take: &Take) {
+        if let Some(o) = self.outcomes_of(&take.grant) {
+            o.uncertain += 1;
+        }
+        if let Some(h) = self.handles.get_mut(&take.handle) {
             h.stage = Stage::Failed;
         }
+    }
+
+    /// The record of a live grant's outcomes.
+    fn outcomes_of(&mut self, grant: &str) -> Option<&mut GrantOutcomes> {
+        if !self.grants.contains_key(grant) {
+            return None;
+        }
+        Some(self.outcomes.entry(grant.to_owned()).or_default())
     }
 
     // ---- arrivals ----
@@ -1497,8 +1540,9 @@ mod tests {
             .unwrap();
         // A shorter template expires while grant and session are live: `expired` once.
         let (h, _) = ask(&mut r, &g.id, "short", json!({ "item": "seed" }), now).unwrap();
+        let t = r.take_for(&h).unwrap();
         r.taken(&h);
-        r.stored(&h, Some("txn-1".into()));
+        r.stored(&t, Some("txn-1".into()));
         assert_eq!(r.answer(UID, 1, &h, at(1)), Ok(AnswerStatus::Pending));
         assert_eq!(
             r.answer(UID, 1, &h, at(5)),
@@ -1518,8 +1562,9 @@ mod tests {
             now,
         )
         .unwrap();
+        let t = r.take_for(&h).unwrap();
         r.taken(&h);
-        r.stored(&h, Some("txn-2".into()));
+        r.stored(&t, Some("txn-2".into()));
         assert_eq!(r.answer(UID, 1, &h, at(60)), Err(AgentError::UnknownHandle));
         // Another session, another account, a made-up handle: all the same.
         let g = r
@@ -1567,8 +1612,9 @@ mod tests {
             now,
         )
         .unwrap();
+        let t = r.take_for(&h).unwrap();
         r.taken(&h);
-        r.failed(&h);
+        r.failed(&t);
         assert_eq!(
             r.answer(UID, 1, &h, now),
             Ok(AnswerStatus::Final(Final::Uncertain))
@@ -1581,10 +1627,14 @@ mod tests {
             now,
         )
         .unwrap();
+        let t = r.take_for(&h).unwrap();
         r.taken(&h);
-        r.failed(&h);
+        r.failed(&t);
         let end = r.end_grant(&g.id, |_| true, now).unwrap();
-        assert_eq!(end.uncertain, 1, "reported separately, not as waiting");
+        assert_eq!(
+            end.uncertain, 2,
+            "both takes of the grant, whatever became of their handles, reported apart"
+        );
         assert_eq!(r.answer(UID, 1, &h, now), Err(AgentError::UnknownHandle));
     }
 
@@ -1597,8 +1647,9 @@ mod tests {
             .unwrap();
         let stored = |r: &mut Requester, template: &str, txn: &str| {
             let (h, until) = ask(r, &g.id, template, json!({ "item": "seed" }), now).unwrap();
+            let t = r.take_for(&h).unwrap();
             r.taken(&h);
-            r.stored(&h, Some(txn.into()));
+            r.stored(&t, Some(txn.into()));
             (h, until)
         };
         let (_, long) = stored(&mut r, "delivery-date", "txn-a");
@@ -1623,6 +1674,40 @@ mod tests {
             .unwrap();
         let end = r.end_grant(&empty.id, |_| true, now).unwrap();
         assert_eq!((end.queued, end.latest), (0, None));
+    }
+
+    #[test]
+    fn a_disconnect_does_not_hide_queued_questions_from_the_grant_end() {
+        let mut r = requester();
+        let now = at(0);
+        let g = r
+            .create_grant(&spec(&["delivery-date"], 60, 9), UID, now, true)
+            .unwrap();
+        let (h, until) = ask(
+            &mut r,
+            &g.id,
+            "delivery-date",
+            json!({ "item": "seed" }),
+            now,
+        )
+        .unwrap();
+        let t = r.take_for(&h).unwrap();
+        r.taken(&h);
+        r.stored(&t, Some("txn-q".into()));
+        let (h2, _) = ask(
+            &mut r,
+            &g.id,
+            "delivery-date",
+            json!({ "item": "seed" }),
+            now,
+        )
+        .unwrap();
+        let t2 = r.take_for(&h2).unwrap();
+        r.taken(&h2);
+        r.failed(&t2);
+        r.end_session(1);
+        let end = r.end_grant(&g.id, |txn| txn == "txn-q", now).unwrap();
+        assert_eq!((end.queued, end.latest, end.uncertain), (1, Some(until), 1));
     }
 
     fn reply(outcome: &str) -> Value {
@@ -1657,8 +1742,9 @@ mod tests {
         )
         .unwrap();
         let take = r.next_take().unwrap();
+        let t = r.take_for(&h).unwrap();
         r.taken(&h);
-        r.stored(&h, Some("txn".into()));
+        r.stored(&t, Some("txn".into()));
         // Another pairing's reply with the same ID is not ours.
         assert_eq!(
             r.arrival(
@@ -1712,8 +1798,9 @@ mod tests {
             .unwrap();
         let (h, until) = ask(&mut r, &g.id, "short", json!({ "item": "seed" }), now).unwrap();
         let id = r.next_take().unwrap().request_id;
+        let t = r.take_for(&h).unwrap();
         r.taken(&h);
-        r.stored(&h, Some("txn".into()));
+        r.stored(&t, Some("txn".into()));
         assert_eq!(
             r.arrival("pairing-0001", &id, Some(&reply("answer")), until),
             ArrivalFate::NotOurs
@@ -1728,8 +1815,9 @@ mod tests {
         )
         .unwrap();
         let id = r.next_take().unwrap().request_id;
+        let t = r.take_for(&h).unwrap();
         r.taken(&h);
-        r.stored(&h, Some("txn".into()));
+        r.stored(&t, Some("txn".into()));
         r.end_session(1);
         assert_eq!(
             r.arrival("pairing-0001", &id, Some(&reply("no-facts")), now),
