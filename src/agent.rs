@@ -379,6 +379,9 @@ pub struct Agent<T: Transport> {
     /// Authenticated replies and acknowledgements that arrived while an owner's loop
     /// was taking in requests ([`crate::owner::Channel`]).
     arrived: Vec<Received>,
+    /// Requests owed an `unsupported` answer, as (pairing, request ID), until the
+    /// caller of [`Agent::sync_apply`] takes them.
+    unsupported: Vec<(String, String)>,
     /// How long one [`crate::owner::Channel::wait`] asks the relay to wait for news.
     wait_ms: Arc<AtomicU32>,
     refused_outgoing: AtomicUsize,
@@ -460,6 +463,7 @@ impl<T: Transport> Agent<T> {
             halted: Arc::new(AtomicBool::new(false)),
             outgoing,
             arrived: Vec::new(),
+            unsupported: Vec::new(),
             wait_ms: Arc::new(AtomicU32::new(30_000)),
             refused_outgoing: AtomicUsize::new(0),
         };
@@ -1524,13 +1528,18 @@ impl<T: Transport> Agent<T> {
         // ---- The hand-over. From here on nothing is retried and nothing waits for the
         // relay. The given bytes become the event content as they are; they are not
         // parsed and serialised again on the way into the encryption library.
-        let raw = serde_json::value::RawValue::from_string(content()).map_err(crypto_err)?;
-        let content = Raw::<Value>::from_json(raw).cast_unchecked();
-        let encrypted = self
-            .machine
-            .encrypt_room_event_raw(&room, EVENT_TYPE, &content)
-            .await
-            .map_err(crypto_err)?;
+        //
+        // The plaintext exists only inside this block: it is dropped when the library
+        // returns the ciphertext, before anything else is awaited.
+        let encrypted = {
+            let plaintext =
+                serde_json::value::RawValue::from_string(content()).map_err(crypto_err)?;
+            let plaintext = Raw::<Value>::from_json(plaintext).cast_unchecked();
+            self.machine
+                .encrypt_room_event_raw(&room, EVENT_TYPE, &plaintext)
+                .await
+                .map_err(crypto_err)?
+        };
         let ciphertext = encrypted.content.json().get().to_owned();
         let session_id = serde_json::from_str::<Value>(&ciphertext)
             .ok()
@@ -1703,6 +1712,11 @@ impl<T: Transport> Agent<T> {
         let _ = self.flush_outgoing().await;
         let news = self.sync_wait(timeout_ms).await?;
         let received = self.sync_apply(news).await;
+        // Without an owner, `unsupported` is answered here, after taking in.
+        for (pairing_id, request_id) in std::mem::take(&mut self.unsupported) {
+            let reply = Envelope::unsupported(TransactionId::new().as_str(), &request_id);
+            self.enqueue(&pairing_id, &reply).await?;
+        }
         // What this round committed (an `unsupported` answer) is offered at once.
         let _ = self.flush_outgoing().await;
         received
@@ -1803,12 +1817,10 @@ impl<T: Transport> Agent<T> {
             for event in &timeline {
                 if let Some(parsed) = self.accept_event(&pairing_id, room_id, event).await? {
                     match parsed {
+                        // Owed an `unsupported` answer. Nothing is prepared or sent here:
+                        // that could wait for the relay and hold up what else arrived.
                         Parsed::Unsupported { request_id } => {
-                            let reply =
-                                Envelope::unsupported(TransactionId::new().as_str(), &request_id);
-                            // Committed only. Its delivery is the line's business and
-                            // must not hold up the taking-in of what else arrived.
-                            self.enqueue(&pairing_id, &reply).await?;
+                            self.unsupported.push((pairing_id.clone(), request_id));
                         }
                         Parsed::Drop(why) => self.dropped.push(DropReason::Envelope(why)),
                         parsed => received.push(Received {
@@ -2272,6 +2284,10 @@ impl<T: Transport> crate::owner::Channel for Agent<T> {
         Agent::revoke(self, pairing_id)
             .await
             .map_err(|e| e.to_string())
+    }
+
+    fn unsupported(&mut self) -> Vec<(String, String)> {
+        std::mem::take(&mut self.unsupported)
     }
 }
 

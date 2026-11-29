@@ -1513,3 +1513,20 @@ async fn an_owed_refusal_is_handed_over_once_when_the_transport_can_take_it() {
         [(key("req-b1"), Released::Refused)]
     );
 }
+
+/// At most `MAX_OWED` content-free answers are owed at once. Beyond that a refusal is
+/// not owed (the request gets no answer), and nothing already owed is pushed out.
+#[test]
+fn owed_answers_are_bounded() {
+    use agent_inbox::release::MAX_OWED;
+    let mut desk = Desk::default();
+    let until = now() + Duration::hours(1);
+    for n in 0..MAX_OWED {
+        assert!(desk.refuse(PEER, &format!("req-{n}"), until), "{n}");
+    }
+    assert!(!desk.refuse(PEER, "req-one-too-many", until));
+    assert!(!desk.unsupported(PEER, "req-one-too-many-2", until));
+    let owed = desk.owed();
+    assert_eq!(owed.len(), MAX_OWED);
+    assert_eq!(owed[0].0, key("req-0"));
+}

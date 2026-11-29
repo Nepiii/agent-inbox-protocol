@@ -104,6 +104,8 @@ struct Wire {
     slow_disk: Option<std::time::Duration>,
     /// When stored ciphertext was deleted.
     pruned_at: Vec<OffsetDateTime>,
+    /// Requests that taking in found unsupported, as (pairing, request ID).
+    unsupported: Vec<(String, String)>,
     /// News that the relay has only from a certain time on.
     later: VecDeque<(OffsetDateTime, Vec<Value>, bool)>,
     /// While set: delivering stored ciphertext does not finish. Listening still works.
@@ -197,6 +199,9 @@ impl Channel for Recorder {
                 message,
             })
             .collect())
+    }
+    fn unsupported(&mut self) -> Vec<(String, String)> {
+        std::mem::take(&mut self.wire.borrow_mut().unsupported)
     }
     async fn revoke(&mut self, _: &str) -> Result<(), String> {
         let mut wire = self.wire.borrow_mut();
@@ -832,6 +837,83 @@ async fn a_buffered_request_reads_nothing_once_its_pairing_is_gone() {
             assert_eq!(answers, [Answer::Composed(Released::Sent)]);
             assert_eq!(read, ["fact-0001"]);
         }
+    }
+}
+
+/// Runs the owner's loop until `until`, with a console that has nothing to say.
+/// True if the loop was still running then.
+async fn run_until(b: &mut Bench, until: &str) -> bool {
+    let wait = (at(until) - b.clock.now()).try_into().unwrap();
+    let far = vec![("2031-01-01T00:00:00Z", Command::Stop)];
+    tokio::time::timeout(wait, b.run(far)).await.is_err()
+}
+
+/// A refusal that cannot be handed over now is owed, and the running owner keeps its
+/// deadline even when nothing else is held or stored. The request here is out of
+/// policy (valid for 30 days, which R3 refuses), so its own stated deadline is not
+/// used: five minutes are. The relay never takes a commit; the refusal is in hand-over
+/// and owed at 10:05:59, and gone at 10:06:00. When the relay works again, nothing is
+/// sent for it.
+#[tokio::test(start_paused = true)]
+async fn an_owed_refusal_is_dropped_at_its_deadline_while_the_relay_stalls() {
+    let mut b = bench("owed-refusal");
+    let mut out_of_policy = billing("req-r1");
+    out_of_policy["metadata"]["urn:agent-inbox:v0:request"]["expiresAt"] =
+        json!("2030-03-14T10:00:00Z");
+    {
+        let mut wire = b.wire.borrow_mut();
+        wire.stalled = true;
+        wire.later
+            .push_back((at("2030-02-12T10:01:00Z"), vec![out_of_policy], false));
+    }
+    assert!(b.owner.owed().is_empty() && b.owner.next_expiry().is_none());
+    assert!(run_until(&mut b, "2030-02-12T10:05:59Z").await);
+    let owed = b.owner.owed();
+    let in_hand = b.owner.answer_in_hand();
+    assert!(
+        in_hand || owed.iter().any(|(k, _, _)| k == &key("req-r1")),
+        "positive control: the refusal was owed"
+    );
+    if let Some((_, _, until)) = owed.first() {
+        assert_eq!(
+            *until,
+            at("2030-02-12T10:06:00Z"),
+            "the stated deadline was used"
+        );
+    }
+    assert!(run_until(&mut b, "2030-02-12T10:06:01Z").await);
+    assert!(b.owner.owed().is_empty() && !b.owner.answer_in_hand());
+    // The relay works again: nothing was owed any more, nothing is sent.
+    b.wire.borrow_mut().stalled = false;
+    assert!(run_until(&mut b, "2030-02-12T10:10:00Z").await);
+    assert!(b.out().is_empty(), "sent after its deadline: {:?}", b.out());
+}
+
+/// An owed refusal and an owed `unsupported` answer for a pairing that the relay's news
+/// then halts are dropped at once, with minutes (the `unsupported` answer) and hours
+/// (the refusal) to go; one second before, they are owed.
+#[tokio::test(start_paused = true)]
+async fn owed_answers_are_dropped_when_their_pairing_is_halted() {
+    let mut refused = billing("req-r1");
+    refused["metadata"]["urn:agent-inbox:v0:request"]["type"] = json!("activity.query");
+    for (stop, owed) in [("2030-02-12T10:31:59Z", 2), ("2030-02-12T10:32:05Z", 0)] {
+        let mut b = bench("owed-halt");
+        {
+            let mut wire = b.wire.borrow_mut();
+            wire.stalled = true;
+            wire.unsupported.push((PEER.into(), "req-u1".into()));
+            wire.later
+                .push_back((at("2030-02-12T10:30:00Z"), vec![refused.clone()], false));
+            wire.later
+                .push_back((at("2030-02-12T10:32:00Z"), Vec::new(), true));
+        }
+        let clock = b.clock;
+        let wait = (at(stop) - clock.now()).try_into().unwrap();
+        let far = vec![("2031-01-01T00:00:00Z", Command::Stop)];
+        assert!(tokio::time::timeout(wait, b.run(far)).await.is_err());
+        let count = b.owner.owed().len() + usize::from(b.owner.answer_in_hand());
+        assert_eq!(count, owed, "at {stop}: {:?}", b.owner.owed());
+        assert!(b.out().is_empty());
     }
 }
 

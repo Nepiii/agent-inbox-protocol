@@ -111,7 +111,17 @@ pub struct Refusal<'a> {
     pairing_id: &'a str,
     request_id: &'a str,
     not_after: OffsetDateTime,
+    kind: Answer,
     taken: &'a AtomicBool,
+}
+
+/// Which content-free answer is owed for a request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Answer {
+    /// The uniform refusal (D1).
+    Refusal,
+    /// `unsupported`: the request's version or extension is not supported.
+    Unsupported,
 }
 
 impl<'a> Refusal<'a> {
@@ -125,8 +135,13 @@ impl<'a> Refusal<'a> {
             pairing_id,
             request_id,
             not_after,
+            kind: Answer::Refusal,
             taken,
         }
+    }
+    /// Which answer this is.
+    pub fn kind(&self) -> Answer {
+        self.kind
     }
     pub fn pairing_id(&self) -> &str {
         self.pairing_id
@@ -325,6 +340,8 @@ pub struct Desk {
     deadline: tokio::sync::watch::Sender<Option<OffsetDateTime>>,
     /// Deadline of the reply that is in the middle of a hand-over, if any.
     in_hand: Option<OffsetDateTime>,
+    /// Deadline of the refusal that is in the middle of a hand-over, if any.
+    refusal_in_hand: Option<OffsetDateTime>,
     /// Uniform refusals that are owed and not yet handed over. No reply or fact text.
     refusals: Vec<Owed>,
     /// What became of replies, in the order it happened, until someone asks.
@@ -343,7 +360,12 @@ pub struct Desk {
 struct Owed {
     key: ItemKey,
     not_after: OffsetDateTime,
+    kind: Answer,
 }
+
+/// The most content-free answers that may be owed at one time. A request refused while
+/// the list is full gets no answer.
+pub const MAX_OWED: usize = 64;
 
 /// The most outcomes kept for [`Desk::take_finished`].
 const FINISHED_KEPT: usize = 256;
@@ -356,6 +378,7 @@ impl Default for Desk {
             last_revision: 0,
             deadline: tokio::sync::watch::Sender::new(None),
             in_hand: None,
+            refusal_in_hand: None,
             refusals: Vec::new(),
             finished: Vec::new(),
             last_tried: None,
@@ -406,12 +429,14 @@ struct RefusalInHand<'d> {
 
 impl Drop for RefusalInHand<'_> {
     fn drop(&mut self) {
+        self.desk.refusal_in_hand = None;
         if !self.taken.load(Ordering::SeqCst) {
             if let Some(owed) = self.owed.take() {
                 // To the back: the next attempt starts with another one.
                 self.desk.refusals.push(owed);
             }
         }
+        self.desk.announce();
     }
 }
 
@@ -583,12 +608,48 @@ impl Desk {
     }
 
     /// A uniform refusal is owed for a request that was refused before anything was
-    /// composed. It is handed over at the next [`Desk::reevaluate`].
-    pub fn refuse(&mut self, pairing_id: &str, request_id: &str, not_after: OffsetDateTime) {
-        self.refusals.push(Owed {
-            key: ItemKey::new(pairing_id, request_id),
+    /// composed. It is handed over at the next [`Desk::reevaluate`]. Returns `false`,
+    /// and owes nothing, if [`MAX_OWED`] answers are already owed.
+    pub fn refuse(
+        &mut self,
+        pairing_id: &str,
+        request_id: &str,
+        not_after: OffsetDateTime,
+    ) -> bool {
+        self.owe(
+            ItemKey::new(pairing_id, request_id),
             not_after,
+            Answer::Refusal,
+        )
+    }
+
+    /// An `unsupported` answer is owed for a request. Handed over like a refusal.
+    /// Returns `false`, and owes nothing, if [`MAX_OWED`] answers are already owed.
+    pub fn unsupported(
+        &mut self,
+        pairing_id: &str,
+        request_id: &str,
+        not_after: OffsetDateTime,
+    ) -> bool {
+        self.owe(
+            ItemKey::new(pairing_id, request_id),
+            not_after,
+            Answer::Unsupported,
+        )
+    }
+
+    fn owe(&mut self, key: ItemKey, not_after: OffsetDateTime, kind: Answer) -> bool {
+        let pending = self.refusals.len() + usize::from(self.refusal_in_hand.is_some());
+        if pending >= MAX_OWED {
+            return false;
+        }
+        self.refusals.push(Owed {
+            key,
+            not_after,
+            kind,
         });
+        self.announce();
+        true
     }
 
     /// What became of replies since this was last asked: sent, refused, discarded or
@@ -631,8 +692,10 @@ impl Desk {
             }
             let owed = self.refusals.remove(0);
             if now >= owed.not_after || !outbox.pairing_active(&owed.key.pairing_id) {
+                self.announce();
                 continue;
             }
+            self.refusal_in_hand = Some(owed.not_after);
             let in_hand = RefusalInHand {
                 desk: self,
                 owed: Some(owed),
@@ -646,6 +709,7 @@ impl Desk {
                     pairing_id: &owed.key.pairing_id,
                     request_id: &owed.key.request_id,
                     not_after: owed.not_after,
+                    kind: owed.kind,
                     taken: &in_hand.taken,
                 };
                 outbox.commit_refusal(refusal).await
@@ -676,6 +740,8 @@ impl Desk {
             .values()
             .map(|h| h.item.expires_at)
             .chain(self.in_hand)
+            .chain(self.refusals.iter().map(|owed| owed.not_after))
+            .chain(self.refusal_in_hand)
             .min();
         self.deadline.send_if_modified(|current| {
             let changed = *current != next;
@@ -698,7 +764,22 @@ impl Desk {
             self.finish(key, Released::Discarded);
         }
         self.refusals.retain(|owed| !gone(&owed.key.pairing_id));
+        self.announce();
         lost
+    }
+
+    /// The content-free answers that are owed, with their deadlines, including the one
+    /// whose hand-over is under way. Identifiers and times only.
+    pub fn owed(&self) -> Vec<(ItemKey, Answer, OffsetDateTime)> {
+        self.refusals
+            .iter()
+            .map(|owed| (owed.key.clone(), owed.kind, owed.not_after))
+            .collect()
+    }
+
+    /// True while a refusal or `unsupported` answer is being handed over.
+    pub fn answer_in_hand(&self) -> bool {
+        self.refusal_in_hand.is_some()
     }
 
     /// True if the reply is on the desk and no decision of the owner is recorded for
@@ -733,6 +814,7 @@ impl Desk {
             self.finish(key, Released::Discarded);
         }
         self.refusals.retain(|owed| now < owed.not_after);
+        self.announce();
         due
     }
 
@@ -868,10 +950,7 @@ impl Desk {
                 // handed over at once if the transport can take it, otherwise later.
                 self.forget(key);
                 self.finish(key, Released::Refused);
-                self.refusals.push(Owed {
-                    key: key.clone(),
-                    not_after,
-                });
+                self.owe(key.clone(), not_after, Answer::Refusal);
                 self.send_refusals(world.time, outbox).await;
                 return Ok(Released::Refused);
             }

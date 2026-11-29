@@ -2887,6 +2887,77 @@ async fn a_running_owner_deletes_ciphertext_stored_mid_step_and_keeps_listening(
     assert!(alice.agent.sync_once(500).await.unwrap().is_empty());
 }
 
+/// Carol's request is in a version Bob does not support, so it is owed an `unsupported`
+/// answer; preparing that answer waits for the relay to take the room key for Carol's
+/// device, which it never does. (Receiving Carol's request is not stalled: the agent
+/// asks the relay about the sender of every event it takes in, and a stall there is the
+/// documented limit of taking in.) Alice's ordinary request, sent while that is stuck, is still received,
+/// answered and delivered by the same running owner. The stuck answer is not sent
+/// (positive control that the stall was real).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stuck_unsupported_answer_does_not_stop_receiving() {
+    let mut alice = party("unsup", "alice").await;
+    let mut carol = party("unsup", "carol").await;
+    let mut bob = party("unsup", "bob").await;
+    let (pa, pb) = pair(&mut alice, &mut bob).await;
+    let (pc, _) = pair(&mut carol, &mut bob).await;
+    let carol_id = carol.account.user_id.clone();
+    let Desked { mut owner, tap, .. } = desked_live(bob, &pb);
+
+    let mut future = Envelope::request(request_now(
+        "req-c1",
+        "fact.lookup",
+        time::Duration::hours(1),
+    ))
+    .content()
+    .clone();
+    future["aip"] = json!("9.9");
+    carol
+        .agent
+        .send_unguarded(&pc, &Envelope::raw(future))
+        .await
+        .unwrap();
+    tap.hang_when(move |path, body| {
+        path.contains("/sendToDevice/")
+            && body.is_some_and(|b| b["messages"].get(&carol_id).is_some())
+    });
+
+    let mut quiet = Quiet;
+    let running = tokio::time::timeout(Duration::from_secs(8), owner.run(&mut quiet, real_sleep));
+    let asking = async {
+        // Once Carol's answer is stuck, Alice asks.
+        for _ in 0..40 {
+            if !tap.hung.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let mut question = request_now("req-a1", "fact.lookup", time::Duration::hours(1));
+        question["parts"] = json!([{ "text": "What deadline did we agree for the seed order?" }]);
+        alice
+            .agent
+            .send_unguarded(&pa, &Envelope::request(question))
+            .await
+            .unwrap();
+    };
+    let (stopped, ()) = tokio::join!(running, asking);
+    assert!(stopped.is_err(), "the loop ended by itself");
+    assert!(
+        !tap.hung.lock().unwrap().is_empty(),
+        "no room key for Carol was sent: the stall was not exercised"
+    );
+    let (in_reply_to, task) = one_reply(&mut alice).await;
+    assert_eq!(in_reply_to, "req-a1");
+    assert_eq!(
+        task["metadata"]["urn:agent-inbox:v0:reply"]["outcome"],
+        "answer"
+    );
+    assert!(
+        carol.agent.sync_once(300).await.unwrap().is_empty(),
+        "the stuck answer was sent"
+    );
+}
+
 /// A pairing is halted by what the relay reports while news is being taken in, and the
 /// same taking-in then waits for a relay call that is never answered. Bob holds a
 /// reply for that pairing and has ciphertext stored for it, both valid for another

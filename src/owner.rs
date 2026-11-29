@@ -51,6 +51,11 @@ pub trait Channel: Outbox {
     ) -> impl Future<Output = Result<Vec<Incoming>, String>>;
     /// Revokes a pairing locally, at once.
     fn revoke(&mut self, pairing_id: &str) -> impl Future<Output = Result<(), String>>;
+    /// Requests taken in since this was last called that have a usable ID but a
+    /// version or extension this agent does not support, as (pairing, request ID).
+    /// They are owed an `unsupported` answer, which the owner hands over like a
+    /// refusal.
+    fn unsupported(&mut self) -> Vec<(String, String)>;
 }
 
 /// What can be done with the relay and with the ciphertext stored for it (G10b) while
@@ -234,6 +239,16 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
         self.desk.review(key)
     }
 
+    /// See [`Desk::owed`].
+    pub fn owed(&self) -> Vec<(ItemKey, crate::release::Answer, OffsetDateTime)> {
+        self.desk.owed()
+    }
+
+    /// See [`Desk::answer_in_hand`].
+    pub fn answer_in_hand(&self) -> bool {
+        self.desk.answer_in_hand()
+    }
+
     pub fn next_expiry(&self) -> Option<OffsetDateTime> {
         self.desk.next_expiry()
     }
@@ -295,6 +310,7 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
         let news = self.line.wait().await.map_err(OwnerError::Channel)?;
         let taken = self.channel.take_in(news).await;
         self.line.prune().await;
+        self.owe_unsupported();
         let answers = self.answer_all(taken.as_deref().unwrap_or_default()).await;
         self.settle().await;
         taken.map_err(OwnerError::Channel)?;
@@ -493,6 +509,7 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
                     for request in &requests {
                         let _ = self.admit(&request.pairing_id, &request.message);
                     }
+                    self.owe_unsupported();
                 }
             }
         }
@@ -621,8 +638,8 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
                     .get("messageId")
                     .and_then(Value::as_str)
                     .unwrap_or_default();
-                let not_after =
-                    crate::inbox::expiry_of(message).unwrap_or(now + time::Duration::minutes(5));
+                // The request's own deadline only if R3 accepted it; otherwise short.
+                let not_after = crate::inbox::answer_deadline(message, now);
                 self.desk.refuse(pairing_id, request_id, not_after);
                 Admitted::Refused
             }
@@ -635,6 +652,20 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
                 Admitted::Composed(self.desk.place(item, &world, &mut self.alerts)?)
             }
         })
+    }
+
+    /// Notes an `unsupported` answer as owed for each such request the channel took in.
+    /// Local; handed over by [`Owner::settle`] like a refusal, within the same bound.
+    fn owe_unsupported(&mut self) {
+        let now = (self.clock)();
+        for (pairing_id, request_id) in self.channel.unsupported() {
+            if self.channel.pairing_active(&pairing_id) && !self.line.gone(&pairing_id) {
+                // The request was not parsed far enough to have a deadline that R3
+                // checked, so the short fallback applies.
+                let until = now + crate::inbox::NO_DEADLINE_GRACE;
+                self.desk.unsupported(&pairing_id, &request_id, until);
+            }
+        }
     }
 
     /// What became of replies since this was last asked (see [`Console::settled`]).

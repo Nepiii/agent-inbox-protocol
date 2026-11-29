@@ -819,6 +819,21 @@ impl<F: FactSource, R: Rules> Responder<'_, F, R> {
     }
 }
 
+/// How long a refusal or an `unsupported` answer is kept for the transport when the
+/// request has no usable deadline of its own (spec G10b).
+pub const NO_DEADLINE_GRACE: Duration = Duration::minutes(5);
+
+/// Until when an answer to this request (a refusal, or `unsupported`) may be kept and
+/// handed over: the request's own `expiresAt` if the request is well formed and valid
+/// under R3 at `now`; otherwise [`NO_DEADLINE_GRACE`] from `now`. A deadline the
+/// request states but R3 refused is never used.
+pub fn answer_deadline(message: &Value, now: OffsetDateTime) -> OffsetDateTime {
+    match Request::parse(message) {
+        Some(request) if request.valid_at(now) => request.expires_at,
+        _ => now + NO_DEADLINE_GRACE,
+    }
+}
+
 /// The `expiresAt` a request states, if it states one that can be read.
 pub fn expiry_of(message: &Value) -> Option<OffsetDateTime> {
     let stated = message

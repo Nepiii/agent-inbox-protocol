@@ -1371,3 +1371,51 @@ fn a_provenance_time_without_a_utc_form_refuses_the_request() {
     let item = released(responder.handle(PEER, &about_other, now(), "t").unwrap());
     assert_eq!(item.fact_ids(), ["fact-fine"]);
 }
+
+/// The deadline an answer to a request may be kept for: the request's own `expiresAt`
+/// only if R3 accepts the request at that moment; otherwise five minutes. A deadline
+/// the request states but R3 refused is never used, however far away it is.
+#[test]
+fn an_answer_keeps_the_request_deadline_only_if_r3_accepted_it() {
+    use agent_inbox::inbox::{answer_deadline, NO_DEADLINE_GRACE};
+    let at = |t: &str| {
+        time::OffsetDateTime::parse(t, &time::format_description::well_known::Rfc3339).unwrap()
+    };
+    let now = at("2030-02-12T10:01:00Z");
+    let with = |created: &str, expires: &str| {
+        let mut message = example("request")["content"]["body"]["message"].clone();
+        let meta = &mut message["metadata"]["urn:agent-inbox:v0:request"];
+        meta["createdAt"] = serde_json::json!(created);
+        meta["expiresAt"] = serde_json::json!(expires);
+        message
+    };
+    // Valid: its own deadline.
+    assert_eq!(
+        answer_deadline(&with("2030-02-12T10:00:00Z", "2030-02-13T10:00:00Z"), now),
+        at("2030-02-13T10:00:00Z")
+    );
+    for (created, expires, why) in [
+        (
+            "2030-02-12T10:00:00Z",
+            "2030-03-30T10:00:00Z",
+            "valid for longer than seven days",
+        ),
+        (
+            "2030-02-12T09:00:00Z",
+            "2030-02-12T10:00:00Z",
+            "already expired",
+        ),
+        (
+            "2030-02-12T11:00:00Z",
+            "2030-02-13T10:00:00Z",
+            "created too far ahead",
+        ),
+        ("not a time", "2030-02-13T10:00:00Z", "malformed"),
+    ] {
+        assert_eq!(
+            answer_deadline(&with(created, expires), now),
+            now + NO_DEADLINE_GRACE,
+            "{why}"
+        );
+    }
+}
