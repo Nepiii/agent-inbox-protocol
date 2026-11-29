@@ -34,6 +34,25 @@ REPORTED_HEADERS = ("content-type", "cache-control", "content-security-policy", 
                     "x-content-type-options", "referrer-policy", "permissions-policy", "server", "nel", "report-to")
 
 
+PATH_RE = re.compile(r"[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)*")
+
+
+def manifest_problem(reviewed):
+    """None if the manifest is a non-empty object of canonical relative paths to SHA-256 values
+    that includes the home page and the 404 page; otherwise what is wrong."""
+    if not isinstance(reviewed, dict) or not reviewed:
+        return "empty or not an object"
+    for rel, digest in reviewed.items():
+        if not isinstance(rel, str) or not PATH_RE.fullmatch(rel) or any(p in (".", "..") for p in rel.split("/")):
+            return "a path is not a canonical relative path"
+        if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+            return f"{rel} has no SHA-256 value"
+    for required in ("index.html", "404.html"):
+        if required not in reviewed:
+            return f"no {required}"
+    return None
+
+
 def route(rel):
     if rel == "index.html":
         return "/"
@@ -68,10 +87,13 @@ def main(argv):
     except (OSError, ValueError) as exc:
         print(f"site postdeploy check: no reviewed manifest ({exc.__class__.__name__})", file=sys.stderr)
         return 2
+    invalid = manifest_problem(reviewed)
+    if invalid:  # checked before any request: an empty or partial manifest cannot pass
+        print(f"site postdeploy check: invalid reviewed manifest: {invalid}", file=sys.stderr)
+        return 2
     problems, seen_headers = [], {}
     checks = [(rel, route(rel), 200) for rel in sorted(reviewed) if rel != "404.html"]
-    if "404.html" in reviewed:
-        checks.append(("404.html", MISSING, 404))
+    checks.append(("404.html", MISSING, 404))
     try:
         for rel, path, want in checks:
             status, headers, body = fetch(origin, path)

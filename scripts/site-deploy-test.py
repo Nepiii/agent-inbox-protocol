@@ -38,7 +38,7 @@ def parse_form(headers, body):
 
 class FakeCloudflare(http.server.BaseHTTPRequestHandler):
     """The documented endpoints, recording every request. `fail` names a step to fail."""
-    requests, stored, fail, extra_bucket_hash = [], set(), None, None
+    requests, stored, fail, extra_bucket_hash, redirect_to = [], set(), None, None, None
 
     def log_message(self, *args):
         pass
@@ -57,6 +57,13 @@ class FakeCloudflare(http.server.BaseHTTPRequestHandler):
         cls = FakeCloudflare
         cls.requests.append((self.command, self.path, self.headers.get("Authorization"), dict(self.headers), body))
         acct = f"/client/v4/accounts/{ACCOUNT}"
+        if cls.redirect_to:  # every request redirected to the second listener
+            code, target = cls.redirect_to
+            self.send_response(code)
+            self.send_header("Location", target + self.path)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
         if self.command == "POST" and self.path == f"{acct}/workers/scripts/agentinboxprotocol/assets-upload-session":
             if self.headers.get("Authorization") != f"Bearer {TOKEN}":
                 return self.reply(403, None, success=False)
@@ -104,6 +111,8 @@ class FakeSite(http.server.BaseHTTPRequestHandler):
             body = body + b'<script defer src="https://static.cloudflareinsights.com/beacon.min.js" data-cf-beacon="{}"></script>'
         if FakeSite.tamper == "cookie" and rel == "docs/index.html":
             headers["Set-Cookie"] = "__cf_bm=x; path=/"
+        if FakeSite.tamper == "no404" and status == 404:
+            status, body = 200, (FakeSite.dist / "index.html").read_bytes()
         if FakeSite.tamper == "missing" and rel == "_astro/app.js":
             status, body = 404, (FakeSite.dist / "404.html").read_bytes()
         self.send_response(status)
@@ -129,17 +138,20 @@ class DeployTest(unittest.TestCase):
             (self.dist / rel).write_bytes(data)
         self.manifest = self.tmp / "dist-manifest.json"
         self.manifest.write_text(json.dumps({rel: hashlib.sha256(d).hexdigest() for rel, d in SITE.items()}))
-        FakeCloudflare.requests, FakeCloudflare.stored, FakeCloudflare.fail, FakeCloudflare.extra_bucket_hash = [], set(), None, None
+        FakeCloudflare.requests, FakeCloudflare.stored, FakeCloudflare.fail = [], set(), None
+        FakeCloudflare.extra_bucket_hash = FakeCloudflare.redirect_to = None
         self.server, origin = serve(FakeCloudflare)
         self.api = origin + "/client/v4"
 
     def tearDown(self):
         self.server.shutdown()
 
-    def deploy(self, env_extra=None, api=None):
+    def deploy(self, env_extra=None, api=None, args=None):
         env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "CLOUDFLARE_API_TOKEN": TOKEN,
                "CLOUDFLARE_ACCOUNT_ID": ACCOUNT, **(env_extra or {})}
-        cmd = [sys.executable, "-I", str(DEPLOY), "--api-base", api or self.api, "--dist", str(self.dist), "--manifest", str(self.manifest)]
+        env = {k: v for k, v in env.items() if v is not None}
+        cmd = [sys.executable, "-I", str(DEPLOY), *(args if args is not None else
+               ["--api-base", api or self.api, "--dist", str(self.dist), "--manifest", str(self.manifest)])]
         self.assertFalse(any(TOKEN in c or ACCOUNT in c for c in cmd))  # credentials never in argv
         run = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=120)
         for secret in (TOKEN, ACCOUNT, UPLOAD_JWT, COMPLETION_JWT):
@@ -203,22 +215,58 @@ class DeployTest(unittest.TestCase):
                 self.assertIn("does not match the reviewed manifest", run.stderr)
                 self.assertEqual(FakeCloudflare.requests, [])
                 self.tearDown()
-        for env, needle in (({"CLOUDFLARE_API_TOKEN": ""}, "must be injected"), ({"CLOUDFLARE_ACCOUNT_ID": "acct"}, "must be injected")):
-            run = self.deploy(env_extra=env)
-            self.assertEqual(run.returncode, 1)
-            self.assertIn(needle, run.stderr)
-        run = self.deploy(api="http://example.com/client/v4")
-        self.assertEqual(run.returncode, 1)
-        self.assertIn("API base must be Cloudflare's", run.stderr)
+        refusals = [
+            ({"env_extra": {"CLOUDFLARE_API_TOKEN": ""}}, "must be injected"),
+            ({"env_extra": {"CLOUDFLARE_ACCOUNT_ID": "acct"}}, "must be injected"),
+            ({"env_extra": {"GEMINI_API_KEY": "x"}}, "also present: GEMINI_API_KEY"),        # only the two values
+            ({"env_extra": {"HTTPS_PROXY": "http://127.0.0.1:9"}}, "also present: HTTPS_PROXY"),
+            ({"api": "http://example.com/client/v4"}, "API base must be Cloudflare's"),
+            ({"env_extra": {"CLOUDFLARE_API_TOKEN": "real-looking-token"}}, "only with a synthetic test token"),
+            # live mode (Cloudflare's API base): fixture inputs and synthetic tokens are refused
+            ({"args": ["--dist", "x"]}, "test-mode inputs"),
+            ({"args": []}, "a synthetic test token cannot be used against Cloudflare"),
+        ]
+        for kwargs, needle in refusals:
+            with self.subTest(needle=needle):
+                run = self.deploy(**kwargs)
+                self.assertEqual(run.returncode, 1, run.stderr)
+                self.assertIn(needle, run.stderr)
         self.assertEqual(FakeCloudflare.requests, [])
 
     def test_a_failure_stops_without_retry_and_leaks_nothing(self):
         FakeCloudflare.fail = "script"
         run = self.deploy()
         self.assertEqual(run.returncode, 2)
-        self.assertIn("FAILED at script and assets: HTTP 500", run.stderr)
-        self.assertIn("[redacted]", run.stderr)  # the fake echoes the token in its error message
+        # status and numeric codes only: the fake's error message, which echoes the token, is not reflected
+        self.assertIn("FAILED at script and assets: HTTP 500, not successful (Cloudflare error codes 10000)", run.stderr)
+        self.assertNotIn("failed; token", run.stderr)
+        self.assertIn("live Worker is already updated", run.stderr)
         self.assertEqual(sum(1 for m, p, *_ in FakeCloudflare.requests if m == "PUT"), 1)  # not retried, domain not attached
+
+    def test_redirects_are_never_followed(self):
+        class Second(http.server.BaseHTTPRequestHandler):
+            seen = []
+            def log_message(self, *a): pass
+            def handle_one_request(self):
+                Second.seen.append(self.client_address)
+                super().handle_one_request()
+            def do_POST(self):
+                self.send_response(200); self.end_headers()
+            do_PUT = do_GET = do_POST
+        second, second_origin = serve(Second)
+        try:
+            for code in (301, 302, 303, 307, 308):
+                with self.subTest(code=code):
+                    FakeCloudflare.requests, Second.seen = [], []
+                    FakeCloudflare.redirect_to = (code, second_origin)
+                    run = self.deploy()
+                    self.assertEqual(run.returncode, 2, run.stderr)
+                    self.assertIn(f"FAILED at upload manifest: HTTP {code} redirect refused (not followed)", run.stderr)
+                    self.assertEqual(Second.seen, [])                     # the second listener saw nothing
+                    self.assertEqual(len(FakeCloudflare.requests), 1)     # one request, no retry
+                    self.assertNotIn(second_origin.split(":")[-1], run.stderr)  # no destination in the output
+        finally:
+            second.shutdown()
 
     def test_a_bucket_outside_the_reviewed_build_is_refused(self):
         FakeCloudflare.extra_bucket_hash = "f" * 32
@@ -262,6 +310,26 @@ class PostDeployCheckTest(unittest.TestCase):
                 run = self.check()
                 self.assertEqual(run.returncode, 1, run.stdout)
                 self.assertIn(needle, run.stderr)
+
+    def test_invalid_manifest_fails_before_any_request(self):
+        good = json.loads(self.manifest.read_text())
+        bad = {"empty": {}, "no 404": {k: v for k, v in good.items() if k != "404.html"},
+               "no index": {k: v for k, v in good.items() if k != "index.html"},
+               "bad digest": {**good, "index.html": "abc"}, "absolute path": {**good, "/x.html": "0" * 64},
+               "dot-dot": {**good, "../x.html": "0" * 64}, "not an object": []}
+        for name, manifest in bad.items():
+            with self.subTest(name=name):
+                self.manifest.write_text(json.dumps(manifest))
+                run = self.check("http://127.0.0.1:1")  # nothing listens: any request would fail as unreachable
+                self.assertEqual(run.returncode, 2, run.stdout)
+                self.assertIn("invalid reviewed manifest", run.stderr)
+                self.assertNotIn("serve the reviewed bytes", run.stdout)
+
+    def test_the_404_check_is_required(self):
+        FakeSite.tamper = "no404"
+        run = self.check()
+        self.assertEqual(run.returncode, 1)
+        self.assertIn(f"/aip-postdeploy-check-missing-path/: HTTP 200, expected 404", run.stderr)
 
     def test_only_the_live_site_or_loopback(self):
         run = self.check("https://example.com")

@@ -20,23 +20,47 @@ network namespace, so they never reach Cloudflare and use no token.
   Workers Scripts: Edit. That permission covers every Worker on the account, so the
   token is given an expiry of a few days and revoked after the deploy.
   `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID` live in Infisical at
-  `comms` / `dev` / `/runtime`. They are injected into the deploy command only.
-  The script accepts them only from its environment, never prints them, and
-  redacts them from any error.
-- **No retries.** The first failed request stops the deploy and names the step. It
-  is safe to run again from the start.
+  `comms` / `dev` / `/runtime`. They are injected into the deploy command only, never
+  as arguments.
+  - The script refuses if its environment holds any other variable apart from a few
+    ordinary, non-secret ones, such as another project secret or a proxy setting.
+  - It sends credentials only to Cloudflare's API origin: TLS is verified, proxy
+    settings are ignored, and any redirect fails the step without being followed.
+  - A failed step reports the HTTP status and Cloudflare's numeric error codes only.
+- **Only the reviewed revision.** In live mode the script uses only the tracked
+  `site/dist-manifest.json` and `site/dist`. Its test inputs (`--dist`, `--manifest`,
+  a loopback API) work only in test mode with a synthetic token. It refuses if the
+  script, the Worker module or the manifest differs from the checked-out commit, and
+  prints that commit and their SHA-256 before sending anything.
+- **No retries, and partial updates.** The first failed request stops the deploy and
+  names the step. The script step replaces the live Worker's code and assets. If a
+  later step, such as attaching the domain, fails, the Worker is already updated.
+  Running the whole deploy again from the start is safe.
 
 ## Steps
 
-1. Build: `scripts/site-build.sh`. It ends with every check green and the dist
-   matching the reviewed manifest.
-2. Tell product-lead that the deploy is about to run.
-3. Deploy, with the two values injected for this one command, for example:
-   `infisical run --env=dev --path=/runtime -- python3 -I scripts/site-deploy.py`
-4. Check the live site (read-only, no credentials):
-   `python3 -I scripts/site-postdeploy-check.py`. Every reviewed file must be served
-   with exactly the reviewed bytes, with no cookie. A missing path must answer 404
-   with the reviewed 404 page. Any script the host injects fails the check: Web
-   Analytics, email obfuscation, Rocket Loader, Zaraz. The script also prints the
-   response headers for review.
-5. Revoke the token.
+1. Check out the approved commit: the merge commit that review-security approved and
+   product-lead named, with a clean tree. Build with `scripts/site-build.sh`. It ends
+   with every check green and the dist matching the reviewed manifest.
+2. Compare what the deploy will use with the approved revision: the commit, and the
+   SHA-256 of `scripts/site-deploy.py`, `scripts/site-worker.mjs` and
+   `site/dist-manifest.json`. The script prints all four first and refuses on a
+   modified file.
+3. Tell product-lead that the deploy is about to run, with those values.
+4. Deploy, injecting only the two values and nothing else from the project. Use an
+   Infisical path that holds just these two secrets, and a clean environment, for
+   example:
+   `env -i PATH=/usr/bin:/bin HOME="$HOME" infisical run --env=dev --path=<path holding only the two> -- python3 -I scripts/site-deploy.py`
+   If the path holds other secrets, the script refuses and names them.
+5. Check the live site (read-only, no credentials):
+   `python3 -I scripts/site-postdeploy-check.py`.
+   - Before any request, it validates the reviewed manifest: not empty, canonical
+     relative paths, SHA-256 values, and both the home page and the 404 page present.
+   - Every reviewed file must be served with exactly the reviewed bytes and no cookie.
+   - A missing path must answer 404 with the reviewed 404 page.
+   - Any script the host injects fails the check: Web Analytics, email obfuscation,
+     Rocket Loader, Zaraz.
+   - It prints the response headers. Reviewing those headers and the host-side
+     settings is a separate step before the site is announced; this check does not
+     enforce a header policy.
+6. Revoke the token.

@@ -18,13 +18,25 @@ library only, and only the documented direct-upload flow:
 All four accept a token with the account permission "Workers Scripts Write" alone.
 
 Credentials come only from the environment, injected from Infisical for this one command:
-CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID. Neither is accepted as an argument, and
-neither the token, the account ID nor any upload token is printed. TLS is verified. Nothing
-is retried: the first failure stops the deploy and names the step. Every step is safe to run
-again from the start (the session skips files already uploaded; the script and domain calls
-are PUTs that replace).
+CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID. The environment may hold nothing else
+except a few ordinary, non-secret variables (ALLOWED_ENV). Neither credential is accepted
+as an argument, and neither, nor any upload token, is printed: a failed step reports its
+HTTP status and Cloudflare's numeric error codes only. Requests go only to the fixed API
+origin: TLS is verified, proxy settings in the environment are ignored, and any redirect
+fails the step without being followed, so a credential is never sent anywhere else. Nothing
+is retried: the first failure stops the deploy and names the step.
 
-Usage: CLOUDFLARE_API_TOKEN=… CLOUDFLARE_ACCOUNT_ID=… site-deploy.py [--api-base URL]
+A failure after step 4 leaves a partial update: step 4 already replaced the live Worker's
+code and assets, even if the domain attach in step 5 then failed. Running the whole deploy
+again from the start is safe (the session skips stored files; steps 4 and 5 are PUTs).
+
+Live mode (the default) uses the tracked site/dist-manifest.json and site/dist only, and
+refuses unless this script, the Worker module and the manifest are unmodified in the git
+checkout; it prints the commit and their SHA-256 so they can be compared with the approved
+revision before anything is sent. Test mode (--api-base on 127.0.0.1, synthetic credentials
+only) is the only mode that accepts other --dist/--manifest inputs.
+
+Usage: CLOUDFLARE_API_TOKEN=… CLOUDFLARE_ACCOUNT_ID=… site-deploy.py
 Exit 0 deployed, 1 refused before any request, 2 a request failed.
 """
 import argparse
@@ -35,6 +47,7 @@ import os
 import re
 import secrets
 import ssl
+import subprocess
 import sys
 import urllib.error
 import urllib.request
@@ -55,6 +68,13 @@ CONTENT_TYPES = {
     "ico": "image/x-icon", "woff2": "font/woff2",
 }
 ASSETS_CONFIG = {"html_handling": "auto-trailing-slash", "not_found_handling": "404-page"}
+CREDENTIALS = ("CLOUDFLARE_API_TOKEN", "CLOUDFLARE_ACCOUNT_ID")
+ALLOWED_ENV = {"PATH", "HOME", "LANG", "LC_ALL", "TERM", "USER", "LOGNAME", "TZ", "PWD", "OLDPWD", "SHLVL", "_"}
+SYNTHETIC_TOKEN_PREFIX = "aip-test-token-"  # test mode accepts only tokens that start with this
+TEST_API_RE = re.compile(r"http://127\.0\.0\.1:\d{1,5}/client/v4")
+REVIEWED_PATHS = ("scripts/site-deploy.py", "scripts/site-worker.mjs", "site/dist-manifest.json")
+PATH_RE = re.compile(r"[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)*")
+SHA256_RE = re.compile(r"[0-9a-f]{64}")
 
 
 class Refused(Exception):
@@ -65,14 +85,27 @@ class RequestFailed(Exception):
     """A Cloudflare request failed; the deploy stopped at that step."""
 
 
+def check_manifest(reviewed):
+    """A non-empty object of canonical relative paths to SHA-256 values, with the home and 404 pages."""
+    if not isinstance(reviewed, dict) or not reviewed:
+        raise Refused("reviewed manifest is empty or not an object")
+    for rel, digest in reviewed.items():
+        if not isinstance(rel, str) or not PATH_RE.fullmatch(rel) or any(p in (".", "..") for p in rel.split("/")):
+            raise Refused("reviewed manifest has a path that is not a canonical relative path")
+        if not isinstance(digest, str) or not SHA256_RE.fullmatch(digest):
+            raise Refused(f"reviewed manifest: {rel} has no SHA-256 value")
+    for required in ("index.html", "404.html"):
+        if required not in reviewed:
+            raise Refused(f"reviewed manifest has no {required}")
+
+
 def reviewed_files(dist, manifest_path):
     """dist must equal the reviewed manifest: same file set, same SHA-256. Returns {rel: bytes}."""
     try:
         reviewed = json.loads(manifest_path.read_text())
     except (OSError, ValueError) as exc:
         raise Refused(f"reviewed manifest {manifest_path} is unreadable ({exc.__class__.__name__})") from None
-    if not isinstance(reviewed, dict) or not reviewed:
-        raise Refused("reviewed manifest is empty or not an object")
+    check_manifest(reviewed)
     built = {p.relative_to(dist).as_posix(): p for p in sorted(dist.rglob("*")) if p.is_file()}
     extra, missing = sorted(set(built) - set(reviewed)), sorted(set(reviewed) - set(built))
     if extra or missing:
@@ -107,22 +140,27 @@ def multipart(parts):
     return f"multipart/form-data; boundary={boundary}", bytes(body)
 
 
+class _Redirected(Exception):
+    pass
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Every 3xx fails: a redirect is never followed, so headers are never sent to another URL."""
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise _Redirected(code)
+
+
 class Client:
     def __init__(self, api_base, token, account_id):
         self.api_base, self._token, self._account = api_base, token, account_id
-        self._secrets = {token, account_id}
-        self._context = ssl.create_default_context()  # certificate and host name verification on
-
-    def redact(self, text):
-        for value in self._secrets:
-            if value:
-                text = text.replace(value, "[redacted]")
-        return text
+        context = ssl.create_default_context()  # certificate and host name verification on
+        # A direct client: no proxy from the environment, no redirects, TLS verified.
+        self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect(),
+                                                   urllib.request.HTTPSHandler(context=context))
 
     def call(self, step, method, path, *, bearer=None, json_body=None, form=None, expect=(200,)):
         """One request, never retried. Returns the parsed `result` and the status."""
         bearer = bearer or self._token
-        self._secrets.add(bearer)
         url = self.api_base + path.replace("{account_id}", self._account)
         headers = {"Authorization": f"Bearer {bearer}", "Accept": "application/json"}
         data = None
@@ -132,26 +170,24 @@ class Client:
             headers["Content-Type"], data = multipart(form)
         request = urllib.request.Request(url, data=data, method=method, headers=headers)
         try:
-            with urllib.request.urlopen(request, timeout=120, context=self._context if url.startswith("https:") else None) as resp:
+            with self._opener.open(request, timeout=120) as resp:
                 status, raw = resp.status, resp.read()
+        except _Redirected as exc:
+            raise RequestFailed(f"{step}: HTTP {exc.args[0]} redirect refused (not followed)") from None
         except urllib.error.HTTPError as exc:
             status, raw = exc.code, exc.read()
         except (urllib.error.URLError, OSError) as exc:
-            raise RequestFailed(f"{step}: request failed ({self.redact(str(exc))})") from None
+            raise RequestFailed(f"{step}: request failed ({exc.__class__.__name__})") from None
         try:
             payload = json.loads(raw)
         except ValueError:
             raise RequestFailed(f"{step}: HTTP {status}, response is not JSON") from None
         if status not in expect or not isinstance(payload, dict) or payload.get("success") is not True:
             errors = payload.get("errors") if isinstance(payload, dict) else None
-            detail = "; ".join(f"{e.get('code')}: {e.get('message')}" for e in errors or [] if isinstance(e, dict))
-            raise RequestFailed(f"{step}: HTTP {status}, not successful ({self.redact(detail) or 'no error detail'})")
-        result = payload.get("result")
-        if result is not None and isinstance(result, dict):
-            jwt = result.get("jwt")
-            if isinstance(jwt, str):
-                self._secrets.add(jwt)
-        return result, status
+            codes = [e["code"] for e in errors or [] if isinstance(e, dict) and type(e.get("code")) is int][:5]
+            raise RequestFailed(f"{step}: HTTP {status}, not successful"
+                                + (f" (Cloudflare error codes {', '.join(map(str, codes))})" if codes else ""))
+        return payload.get("result"), status
 
 
 def deploy(client, files):
@@ -203,28 +239,59 @@ def deploy(client, files):
     print(f"site deploy: {HOSTNAME} routed to Worker {SCRIPT_NAME}; now run scripts/site-postdeploy-check.py")
 
 
+def preflight_live():
+    """Live mode: the reviewed files must be unmodified in this checkout. Prints what is deployed."""
+    env = {"PATH": "/usr/bin:/bin", "GIT_CONFIG_NOSYSTEM": "1"}  # no credentials reach git
+    try:
+        dirty = subprocess.run(["git", "-C", str(REPO), "status", "--porcelain", "--", *REVIEWED_PATHS],
+                               env=env, capture_output=True, text=True, timeout=60, check=True).stdout
+        head = subprocess.run(["git", "-C", str(REPO), "rev-parse", "HEAD"],
+                              env=env, capture_output=True, text=True, timeout=60, check=True).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        raise Refused("cannot read the git checkout to confirm the reviewed revision") from None
+    if dirty:
+        raise Refused("a reviewed file differs from the checked-out commit: " + ", ".join(REVIEWED_PATHS))
+    print(f"site deploy: commit {head}")
+    for rel in REVIEWED_PATHS:
+        print(f"site deploy: {rel} sha256 {hashlib.sha256((REPO / rel).read_bytes()).hexdigest()}")
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    parser.add_argument("--api-base", default=API_BASE, help=argparse.SUPPRESS)  # tests only: a loopback fake
-    parser.add_argument("--dist", default=str(REPO / "site" / "dist"), help=argparse.SUPPRESS)
-    parser.add_argument("--manifest", default=str(REPO / "site" / "dist-manifest.json"), help=argparse.SUPPRESS)
+    parser.add_argument("--api-base", default=API_BASE, help=argparse.SUPPRESS)  # test mode only: a loopback fake
+    parser.add_argument("--dist", help=argparse.SUPPRESS)                        # test mode only
+    parser.add_argument("--manifest", help=argparse.SUPPRESS)                    # test mode only
     args = parser.parse_args(argv)
     try:
-        if args.api_base != API_BASE and not re.fullmatch(r"http://127\.0\.0\.1:\d{1,5}/client/v4", args.api_base):
-            raise Refused("the API base must be Cloudflare's (a loopback fake is allowed for tests)")
         token, account = os.environ.get("CLOUDFLARE_API_TOKEN", ""), os.environ.get("CLOUDFLARE_ACCOUNT_ID", "")
         if not token or not re.fullmatch(r"[0-9a-f]{32}", account):
             raise Refused("CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID (32 hex characters) must be injected "
                           "from Infisical (comms / dev / /runtime)")
-        files = reviewed_files(Path(args.dist), Path(args.manifest))
+        others = sorted(k for k in os.environ if k not in ALLOWED_ENV and k not in CREDENTIALS and not k.startswith("LC_"))
+        if others:
+            raise Refused("the environment must hold only the two credentials and ordinary variables; "
+                          "also present: " + ", ".join(others[:10]))
+        live = args.api_base == API_BASE
+        if live:
+            if args.dist or args.manifest:
+                raise Refused("--dist and --manifest are test-mode inputs; live deploys use the tracked manifest and site/dist")
+            if token.startswith(SYNTHETIC_TOKEN_PREFIX):
+                raise Refused("a synthetic test token cannot be used against Cloudflare")
+            preflight_live()
+        elif not TEST_API_RE.fullmatch(args.api_base) or not token.startswith(SYNTHETIC_TOKEN_PREFIX):
+            raise Refused("the API base must be Cloudflare's; a loopback fake is allowed only with a synthetic test token")
+        dist = Path(args.dist) if args.dist else REPO / "site" / "dist"
+        manifest = Path(args.manifest) if args.manifest else REPO / "site" / "dist-manifest.json"
+        files = reviewed_files(dist, manifest)
         print(f"site deploy: dist matches the reviewed manifest ({len(files)} file(s), "
-              f"sha256 {hashlib.sha256(Path(args.manifest).read_bytes()).hexdigest()})")
+              f"sha256 {hashlib.sha256(manifest.read_bytes()).hexdigest()})")
         deploy(Client(args.api_base, token, account), files)
     except Refused as exc:
         print(f"site deploy REFUSED: {exc}", file=sys.stderr)
         return 1
     except RequestFailed as exc:
-        print(f"site deploy FAILED at {exc}. Nothing was retried; running again from the start is safe.", file=sys.stderr)
+        print(f"site deploy FAILED at {exc}. Nothing was retried. If the failure came after the script step, the "
+              "live Worker is already updated; running the whole deploy again is safe.", file=sys.stderr)
         return 2
     return 0
 
