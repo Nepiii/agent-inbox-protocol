@@ -966,6 +966,37 @@ async fn a_ready_revocation_comes_before_a_new_hand_over() {
     assert_eq!(b.owner.held().count(), 0);
 }
 
+/// Two approved replies wait for a transport that comes back; each takes two seconds
+/// of local work after its take. A revoke is typed one second into the first. The
+/// first, already taken, is finished and sent; then the revoke comes before the second
+/// is taken, so the second is destroyed with its pairing and never sent.
+#[tokio::test(start_paused = true)]
+async fn a_revoke_during_one_hand_over_comes_before_the_next() {
+    let mut b = bench("revoke-between");
+    let first = b.hold("req-b1").await;
+    let second = b.hold("req-b2").await;
+    b.wire.borrow_mut().down = true;
+    assert!(b.owner.approve(&key("req-b1"), first).await.is_err());
+    assert!(b.owner.approve(&key("req-b2"), second).await.is_err());
+    {
+        let mut wire = b.wire.borrow_mut();
+        wire.down = false;
+        wire.slow_after_reading = Some(std::time::Duration::from_secs(2));
+    }
+    let answers = b
+        .run(vec![
+            ("2030-02-12T10:01:01Z", Command::Revoke(PEER.into())),
+            ("2030-02-12T10:02:00Z", Command::Stop),
+        ])
+        .await;
+    assert!(
+        matches!(&answers[0], (when, Outcome::Done) if *when <= at("2030-02-12T10:01:02Z")),
+        "the revoke waited for more than the hand-over under way: {answers:?}"
+    );
+    assert_eq!(b.out().len(), 1, "both were sent: {:?}", b.out());
+    assert_eq!(b.owner.held().count(), 0);
+}
+
 /// A request that was received, and is waiting to be handled, when its pairing is
 /// halted or revoked: no rule is consulted for it, no fact is read, nothing is sent.
 /// The same request for an active pairing reads the fact (positive control).

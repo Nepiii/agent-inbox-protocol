@@ -375,6 +375,27 @@ struct Owed {
     kind: Answer,
 }
 
+/// Not ready the first time it is polled (and asks to be polled again at once), ready
+/// the second time: a point at which whoever drives a pass over the desk can look at
+/// other work, and drop the pass, between two items.
+#[derive(Default)]
+struct GiveWay(bool);
+
+impl Future for GiveWay {
+    type Output = ();
+    fn poll(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<()> {
+        if std::mem::replace(&mut self.0, true) {
+            std::task::Poll::Ready(())
+        } else {
+            cx.waker().wake_by_ref();
+            std::task::Poll::Pending
+        }
+    }
+}
+
 /// The most content-free answers that may be owed at one time, counting those owed on
 /// the desk, the one being handed over and those a transport has staged but not yet
 /// passed to the desk ([`OwedCount`]). A request refused while the bound is reached
@@ -766,6 +787,8 @@ impl Desk {
             }
             // Handed over, or never to be: expired or the pairing is gone.
             in_hand.taken.store(true, Ordering::SeqCst);
+            drop(in_hand);
+            GiveWay::default().await;
         }
     }
 
@@ -1093,6 +1116,10 @@ impl Desk {
             self.last_tried = Some(key.clone());
             let released = self.release(&key, world, outbox).await;
             results.push((key, released));
+            // A point at which the caller may stop the pass between two hand-overs:
+            // whatever it has to do (a revocation the owner typed, say) comes before
+            // the next reply is taken.
+            GiveWay::default().await;
         }
         if !refusals_first {
             self.send_refusals(world.time, outbox).await;
