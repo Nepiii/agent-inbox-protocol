@@ -10,7 +10,14 @@
 //!   owner loop is the only holder of the store. This module never opens a store.
 //! - AR5: when the owner loop is gone, every call is answered `inbox-unavailable`.
 //! - AR6: one connection is one session. When it breaks, its flag is cleared at once
-//!   and the owner loop is told, so that its handles end.
+//!   and the owner loop is told, so that its handles end. A watcher sees the close even
+//!   while a call of the session is waiting for the owner loop.
+//! - H3: a final status counts as handed off only once it was written to the bridge;
+//!   the endpoint then tells the owner loop (`Delivered`). If the write fails or the
+//!   session has ended, it is not handed off.
+//! - One endpoint per directory (a lock on it), at most [`MAX_SESSIONS`] sessions, one
+//!   call in flight per session, and writes that give up after [`WRITE_TIMEOUT`]: the
+//!   owner loop is never waiting on the endpoint, and the endpoint's work stays bounded.
 //!
 //! Only configuration C (no isolation: the harness runs as the owner) is served here.
 //! Configuration A, a separate account, needs the group or access-control setup of AR2
@@ -43,6 +50,10 @@ use crate::{
 pub const SOCKET_NAME: &str = "inbox.sock";
 /// The longest line accepted from a bridge.
 pub const MAX_LINE: usize = 64 * 1024;
+/// The most sessions at once; a further connection is closed with nothing sent.
+pub const MAX_SESSIONS: usize = 4;
+/// How long a write to a bridge may take.
+pub const WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 /// What every result says in configuration C (section 3).
 pub const ISOLATION: &str = "none";
 /// The line the owner process prints at start in configuration C (section 3).
@@ -53,6 +64,8 @@ pub const NO_ISOLATION: &str =
 pub struct Endpoint {
     socket: PathBuf,
     stop: Arc<AtomicBool>,
+    /// The lock on the directory; released after the socket is removed.
+    _lock: std::fs::File,
 }
 
 impl Endpoint {
@@ -70,7 +83,7 @@ impl Endpoint {
                     .into(),
             );
         }
-        let dir = crate::storedir::prepare_socket_dir(dir, SOCKET_NAME)?;
+        let (dir, lock) = crate::storedir::prepare_socket_dir(dir, SOCKET_NAME)?;
         let socket = dir.join(SOCKET_NAME);
         let listener =
             UnixListener::bind(&socket).map_err(|e| format!("{}: {e}", socket.display()))?;
@@ -87,7 +100,14 @@ impl Endpoint {
         let stop = Arc::new(AtomicBool::new(false));
         let stopped = stop.clone();
         std::thread::spawn(move || accept(listener, harness_uid, calls, stopped));
-        Ok((Endpoint { socket, stop }, received))
+        Ok((
+            Endpoint {
+                socket,
+                stop,
+                _lock: lock,
+            },
+            received,
+        ))
     }
 
     pub fn socket(&self) -> &Path {
@@ -141,6 +161,7 @@ fn accept(
     stop: Arc<AtomicBool>,
 ) {
     let sessions = AtomicU64::new(0);
+    let open = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     while !stop.load(Ordering::SeqCst) {
         let stream = match listener.accept() {
             Ok((stream, _)) => stream,
@@ -155,9 +176,18 @@ fn accept(
             Ok(uid) if caller_accepted(uid, harness_uid) => {}
             _ => continue,
         }
-        if stream.set_nonblocking(false).is_err() {
+        // Bounded: a further session is closed at once.
+        if open.load(Ordering::SeqCst) >= MAX_SESSIONS {
             continue;
         }
+        if stream.set_nonblocking(false).is_err()
+            || stream.set_write_timeout(Some(WRITE_TIMEOUT)).is_err()
+        {
+            continue;
+        }
+        let Ok(watched) = stream.try_clone() else {
+            continue;
+        };
         let session = sessions.fetch_add(1, Ordering::SeqCst) + 1;
         let live = Arc::new(AtomicBool::new(true));
         let opened = AgentCall {
@@ -170,52 +200,116 @@ fn accept(
             // The owner loop is gone: nothing is served.
             return;
         }
+        open.fetch_add(1, Ordering::SeqCst);
+        let ended = Arc::new(AtomicBool::new(false));
+        // AR6: the session ends the moment its connection does, once.
+        let end = {
+            let (calls, live, ended, open) =
+                (calls.clone(), live.clone(), ended.clone(), open.clone());
+            move || {
+                live.store(false, Ordering::SeqCst);
+                if !ended.swap(true, Ordering::SeqCst) {
+                    open.fetch_sub(1, Ordering::SeqCst);
+                    let _ = calls.send(AgentCall {
+                        session,
+                        caller_uid: harness_uid,
+                        request: AgentRequest::Ended,
+                        reply: None,
+                    });
+                }
+            }
+        };
+        let end_watched = end.clone();
+        std::thread::spawn(move || {
+            wait_for_close(&watched);
+            end_watched();
+        });
         let calls = calls.clone();
         let stop = stop.clone();
         std::thread::spawn(move || {
-            serve_session(stream, session, harness_uid, &calls, &stop);
-            // AR6: the session ends the moment its connection does.
-            live.store(false, Ordering::SeqCst);
-            let _ = calls.send(AgentCall {
-                session,
-                caller_uid: harness_uid,
-                request: AgentRequest::Ended,
-                reply: None,
-            });
+            serve_session(&stream, session, harness_uid, &calls, &stop, &live);
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+            end();
         });
     }
 }
 
+/// Returns when the other end has closed the connection (or it failed). Data waiting to
+/// be read does not wake it: only the close.
+fn wait_for_close(stream: &UnixStream) {
+    use std::os::fd::AsRawFd;
+    let mut fd = libc::pollfd {
+        fd: stream.as_raw_fd(),
+        events: libc::POLLRDHUP,
+        revents: 0,
+    };
+    loop {
+        // SAFETY: one valid `pollfd`, for the duration of the call.
+        let n = unsafe { libc::poll(&mut fd, 1, -1) };
+        if n > 0
+            || (n < 0 && std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted)
+        {
+            return;
+        }
+    }
+}
+
 fn serve_session(
-    stream: UnixStream,
+    stream: &UnixStream,
     session: u64,
     caller_uid: u32,
     calls: &tokio::sync::mpsc::UnboundedSender<AgentCall>,
     stop: &AtomicBool,
+    live: &AtomicBool,
 ) {
     let Ok(mut out) = stream.try_clone() else {
         return;
     };
-    let mut lines = BufReader::new(stream);
+    let Ok(input) = stream.try_clone() else {
+        return;
+    };
+    let mut lines = BufReader::new(input);
     loop {
         let Some(line) = read_line(&mut lines) else {
             return;
         };
-        let (id, result) = match parse_call(&line) {
+        let (id, result, handed) = match parse_call(&line) {
             Ok((id, request)) => {
+                let handle = match &request {
+                    AgentRequest::Answer { handle } => Some(handle.clone()),
+                    _ => None,
+                };
                 let result = if stop.load(Ordering::SeqCst) {
                     error(Failure::Unavailable)
                 } else {
                     call(calls, session, caller_uid, request)
                 };
-                (id, result)
+                // A final status (not pending, not an error) is handed off once written.
+                let final_status = result
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| s != "pending");
+                (id, result, handle.filter(|_| final_status))
             }
-            Err(id) => (id, error(Failure::InvalidCall)),
+            Err(id) => (id, error(Failure::InvalidCall), None),
         };
+        // The session may have ended while the call waited: then nothing is written,
+        // and nothing is handed off.
+        if !live.load(Ordering::SeqCst) {
+            return;
+        }
         let mut text = json!({ "id": id, "result": result }).to_string();
         text.push('\n');
         if out.write_all(text.as_bytes()).is_err() || out.flush().is_err() {
             return;
+        }
+        if let Some(handle) = handed {
+            let _ = calls.send(AgentCall {
+                session,
+                caller_uid,
+                request: AgentRequest::Delivered { handle },
+                reply: None,
+            });
         }
     }
 }

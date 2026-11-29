@@ -26,8 +26,7 @@ use crate::{
         Review, World,
     },
     requester::{
-        AgentError, AnswerStatus, ArrivalFate, Final, Grant, GrantEnd, GrantSpec, Requester,
-        Templates,
+        AgentError, AnswerStatus, ArrivalFate, Grant, GrantEnd, GrantSpec, Requester, Templates,
     },
 };
 
@@ -303,6 +302,11 @@ pub enum AgentRequest {
     Answer {
         handle: String,
     },
+    /// The endpoint wrote this handle's final status to the agent (H3): only now is it
+    /// handed off. Sent with no reply.
+    Delivered {
+        handle: String,
+    },
     /// The session ended (AR6).
     Ended,
 }
@@ -331,6 +335,9 @@ pub enum AgentEvent {
     },
     /// The answer to this request was handed to the agent.
     HandedOff { request_id: String },
+    /// The answer to this request was given to the endpoint, but its session ended
+    /// before it was written to the agent: it is discarded.
+    NotHandedOff { request_id: String },
     /// An answer arrived for an agent question whose handle had ended: discarded.
     LateAnswerDiscarded { request_id: String },
     /// Encryption or storage failed after the take: the outcome is not known (G6).
@@ -707,7 +714,19 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
             }
             AgentRequest::Ended => {
                 self.sessions.remove(&session);
+                for request_id in self.requester.undelivered(session) {
+                    self.agent_events
+                        .push(AgentEvent::NotHandedOff { request_id });
+                }
                 self.requester.end_session(session);
+                return;
+            }
+            AgentRequest::Delivered { handle } => {
+                if let Some((request_id, true)) =
+                    self.requester.delivered(caller_uid, session, &handle)
+                {
+                    self.agent_events.push(AgentEvent::HandedOff { request_id });
+                }
                 return;
             }
             _ if !permitted_caller || !self.session_live(session) => {
@@ -757,21 +776,10 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
                     Err(e) => AgentReply::Error(e),
                 }
             }
+            // Handed off only when the endpoint confirms the write (Delivered).
             AgentRequest::Answer { handle } => {
-                let request_id = self.requester.describe_handle(&handle).map(|d| d.2);
                 match self.requester.answer(caller_uid, session, &handle, now) {
-                    Ok(status) => {
-                        if let (
-                            AnswerStatus::Final(
-                                Final::Answered(_) | Final::NoFacts | Final::Refused,
-                            ),
-                            Some(request_id),
-                        ) = (&status, request_id)
-                        {
-                            self.agent_events.push(AgentEvent::HandedOff { request_id });
-                        }
-                        AgentReply::Answer(status)
-                    }
+                    Ok(status) => AgentReply::Answer(status),
                     Err(e) => AgentReply::Error(e),
                 }
             }
@@ -1037,6 +1045,8 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
                     for event in std::mem::take(&mut self.agent_events) {
                         console.agent_event(event);
                     }
+                    // The endpoint's calls stay with the owner, for a later loop.
+                    self.agent_calls = calls;
                     return;
                 }
                 Woke::Agent(None) => calls = None,

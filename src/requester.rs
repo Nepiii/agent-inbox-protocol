@@ -437,6 +437,9 @@ enum Stage {
     Failed,
     /// The answer, or another final status, ready to be handed off once.
     Done(Final),
+    /// Given to the endpoint, which has not yet confirmed that it reached the agent.
+    /// Spent for the agent: asking again gives `unknown-handle`.
+    Handing(Final),
 }
 
 #[derive(Clone, Debug)]
@@ -540,7 +543,7 @@ impl Requester {
     pub fn open(&self) -> usize {
         self.handles
             .values()
-            .filter(|h| !matches!(h.stage, Stage::Done(_) | Stage::Failed))
+            .filter(|h| !matches!(h.stage, Stage::Done(_) | Stage::Failed | Stage::Handing(_)))
             .count()
     }
 
@@ -1049,6 +1052,7 @@ impl Requester {
             return Err(AgentError::UnknownHandle);
         }
         let status = match &h.stage {
+            Stage::Handing(_) => return Err(AgentError::UnknownHandle),
             Stage::Done(done) => Some(done.clone()),
             Stage::Failed => Some(Final::Uncertain),
             Stage::Stored(_) | Stage::Accepted(_) if now >= h.expires_at => Some(Final::Expired),
@@ -1056,11 +1060,50 @@ impl Requester {
         };
         match status {
             Some(done) => {
-                self.handles.remove(handle);
+                if let Some(h) = self.handles.get_mut(handle) {
+                    h.stage = Stage::Handing(done.clone());
+                }
                 Ok(AnswerStatus::Final(done))
             }
             None => Ok(AnswerStatus::Pending),
         }
+    }
+
+    /// The endpoint wrote the final status to the agent: the handle is spent. Returns the
+    /// request ID and whether it was an answer from the peer, for the owner's line (H5).
+    pub fn delivered(
+        &mut self,
+        caller_uid: u32,
+        session: u64,
+        handle: &str,
+    ) -> Option<(String, bool)> {
+        let h = self.handles.get(handle)?;
+        if h.caller_uid != caller_uid || h.session != session {
+            return None;
+        }
+        let Stage::Handing(done) = &h.stage else {
+            return None;
+        };
+        let from_peer = matches!(done, Final::Answered(_) | Final::NoFacts | Final::Refused);
+        let request_id = h.request_id.clone();
+        self.handles.remove(handle);
+        Some((request_id, from_peer))
+    }
+
+    /// Final statuses given to the endpoint for this session and never confirmed as
+    /// written: the request IDs of those that carried the peer's reply.
+    pub fn undelivered(&self, session: u64) -> Vec<String> {
+        self.handles
+            .values()
+            .filter(|h| h.session == session)
+            .filter(|h| {
+                matches!(
+                    h.stage,
+                    Stage::Handing(Final::Answered(_) | Final::NoFacts | Final::Refused)
+                )
+            })
+            .map(|h| h.request_id.clone())
+            .collect()
     }
 }
 

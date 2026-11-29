@@ -1203,6 +1203,10 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
             AgentEvent::HandedOff { request_id } => {
                 format!("* The answer to request {} was handed to your agent.", inert(&request_id))
             }
+            AgentEvent::NotHandedOff { request_id } => format!(
+                "* The answer to request {} could not be handed to your agent (its session ended); it was discarded.",
+                inert(&request_id)
+            ),
             AgentEvent::LateAnswerDiscarded { request_id } => format!(
                 "* An answer to request {} arrived after your agent's handle ended; it was discarded.",
                 inert(&request_id)

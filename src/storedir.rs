@@ -138,9 +138,14 @@ fn prepare_as(dir: &Path, me: u32, owner_of: OwnerOf<'_>) -> Result<Prepared, St
 /// existing part and parents pass the same rule as a store's. It must belong to the
 /// current user, give group and others no access, and hold nothing but `socket_name`,
 /// which, if present, must be a socket of the current user (left by an earlier run) and
-/// is removed. Returns the checked path.
-#[cfg(unix)]
-pub(crate) fn prepare_socket_dir(dir: &Path, socket_name: &str) -> Result<PathBuf, String> {
+/// is removed. Before anything in it is looked at, the directory is locked (`flock`),
+/// so that one endpoint at a time uses it and a live socket is never replaced. Returns
+/// the checked path and the lock, which is held for as long as the file is open.
+#[cfg(target_os = "linux")]
+pub(crate) fn prepare_socket_dir(
+    dir: &Path,
+    socket_name: &str,
+) -> Result<(PathBuf, std::fs::File), String> {
     use std::os::unix::fs::FileTypeExt;
     // SAFETY: `geteuid` has no preconditions and cannot fail.
     let me = unsafe { libc::geteuid() };
@@ -192,6 +197,17 @@ pub(crate) fn prepare_socket_dir(dir: &Path, socket_name: &str) -> Result<PathBu
             own.mode() & 0o7777
         ));
     }
+    let lock = std::fs::File::open(&absolute).map_err(|e| shown(&absolute, e))?;
+    {
+        use std::os::fd::AsRawFd;
+        // SAFETY: the descriptor belongs to `lock` for the duration of the call.
+        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            return Err(format!(
+                "{} is in use by another agent endpoint",
+                absolute.display()
+            ));
+        }
+    }
     for entry in std::fs::read_dir(&absolute).map_err(|e| shown(&absolute, e))? {
         let path = entry.map_err(|e| e.to_string())?.path();
         let meta = std::fs::symlink_metadata(&path).map_err(|e| shown(&path, e))?;
@@ -208,7 +224,7 @@ pub(crate) fn prepare_socket_dir(dir: &Path, socket_name: &str) -> Result<PathBu
         std::fs::remove_file(&path).map_err(|e| shown(&path, e))?;
     }
     check_above(&above(&absolute, owner_of)?, me)?;
-    Ok(absolute)
+    Ok((absolute, lock))
 }
 
 /// The directories above `path`, nearest first, as (path, owner, mode).

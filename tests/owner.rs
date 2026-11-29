@@ -2214,3 +2214,219 @@ async fn ending_a_grant_after_a_disconnect_still_counts_its_queued_question() {
         other => panic!("{other:?}"),
     }
 }
+
+/// An answer counts as handed off only when the endpoint confirms the write; a session
+/// that ends first discards it, and the owner is told which.
+#[tokio::test(start_paused = true)]
+async fn an_answer_is_handed_off_only_once_written() {
+    for written in [true, false] {
+        let (mut b, _tx) = agent_bench(&format!("agent-handoff-{written}"));
+        open(&mut b, 1);
+        let g = grant(&mut b, 60, 5).await;
+        let handle = asked(call(&mut b, 1, HARNESS, ask_seed(&g)));
+        b.owner.settle().await;
+        let id = b.wire.borrow().taken[0]["messageId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        b.wire.borrow_mut().arrivals.push(reply_to(&id, "no-facts"));
+        b.wire.borrow_mut().news.push_back((vec![], false));
+        b.run(vec![("2030-02-12T10:02:00Z", Command::Stop)]).await;
+        assert_eq!(
+            call(
+                &mut b,
+                1,
+                HARNESS,
+                AgentRequest::Answer {
+                    handle: handle.clone()
+                }
+            ),
+            AgentReply::Answer(AnswerStatus::Final(Final::NoFacts))
+        );
+        assert_eq!(
+            call(
+                &mut b,
+                1,
+                HARNESS,
+                AgentRequest::Answer {
+                    handle: handle.clone()
+                }
+            ),
+            AgentReply::Error(AgentError::UnknownHandle),
+            "spent for the agent at once"
+        );
+        let request = if written {
+            AgentRequest::Delivered { handle }
+        } else {
+            AgentRequest::Ended
+        };
+        b.owner.agent(AgentCall {
+            session: 1,
+            caller_uid: HARNESS,
+            request,
+            reply: None,
+        });
+        b.run(vec![("2030-02-12T10:03:00Z", Command::Stop)]).await;
+        let want = if written {
+            AgentEvent::HandedOff { request_id: id }
+        } else {
+            AgentEvent::NotHandedOff { request_id: id }
+        };
+        assert!(b.events.iter().any(|(_, e)| *e == want), "{:?}", b.events);
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod over_the_socket {
+    use super::*;
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::{fs::PermissionsExt, net::UnixStream};
+
+    fn endpoint_dir(name: &str) -> PathBuf {
+        let base = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+            .join(format!("owner-ep-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).unwrap();
+        base.join("agent")
+    }
+
+    fn me() -> u32 {
+        std::os::unix::fs::MetadataExt::uid(&std::fs::metadata("/proc/self").unwrap())
+    }
+
+    /// A bench whose owner serves a real endpoint, for the current user (configuration C).
+    fn socket_bench(name: &str) -> (Bench, agent_inbox::endpoint::Endpoint) {
+        let mut b = bench(name);
+        let (templates, _) = Templates::load(&example("templates"));
+        let mut n = 0u32;
+        let requester = Requester::new(templates, move || {
+            n += 1;
+            format!("{n:032x}")
+        });
+        let (endpoint, calls) =
+            agent_inbox::endpoint::Endpoint::serve(&endpoint_dir(name), me()).unwrap();
+        b.owner.serve_agents(requester, me(), calls);
+        (b, endpoint)
+    }
+
+    fn send(stream: &mut UnixStream, line: &str) -> Value {
+        stream.write_all(format!("{line}\n").as_bytes()).unwrap();
+        let mut reply = String::new();
+        BufReader::new(stream.try_clone().unwrap())
+            .read_line(&mut reply)
+            .unwrap();
+        serde_json::from_str(&reply).unwrap()
+    }
+
+    /// The bridge asks, then its connection closes while the commit waits before the
+    /// take: the take sees the closed session, nothing is encrypted.
+    #[tokio::test(start_paused = true)]
+    async fn a_real_close_before_the_take_drops_the_ask() {
+        // With the connection kept open (the control), the same ask is taken.
+        for close in [true, false] {
+            let (mut b, endpoint) = socket_bench(&format!("close-before-take-{close}"));
+            let socket = endpoint.socket().to_owned();
+            let g = {
+                let answers = b
+                    .run(vec![
+                        (
+                            START,
+                            Command::Grant(GrantSpec {
+                                peer: PEER.into(),
+                                templates: vec!["delivery-date".into()],
+                                purpose: "Plan the planting week".into(),
+                                max_asks: 5,
+                                minutes: 60,
+                            }),
+                        ),
+                        (START, Command::Stop),
+                    ])
+                    .await;
+                match &answers[0].1 {
+                    Outcome::Granted(g) => g.id.clone(),
+                    other => panic!("{other:?}"),
+                }
+            };
+            b.wire.borrow_mut().before_take_stalled = true;
+            let wire = b.wire.clone();
+            let clock = b.clock;
+            let asked = std::sync::Arc::new(std::sync::Mutex::new(None));
+            let seen = asked.clone();
+            let (release, keep) = std::sync::mpsc::channel::<()>();
+            let client = std::thread::spawn(move || {
+                let mut c = UnixStream::connect(&socket).unwrap();
+                let r = send(
+                    &mut c,
+                    &format!(
+                        r#"{{"id":1,"tool":"inbox_ask","arguments":{{"grant":"{g}","template":"delivery-date","inputs":{{"item":"seed"}}}}}}"#
+                    ),
+                );
+                *seen.lock().unwrap() = Some(r);
+                if !close {
+                    let _ = keep.recv();
+                }
+                drop(c);
+            });
+            let answered = asked.clone();
+            tokio::task::LocalSet::new()
+                .run_until(async {
+                    tokio::task::spawn_local(async move {
+                        // Real time for the client thread; paused time for the owner.
+                        while answered.lock().unwrap().is_none() {
+                            std::thread::sleep(std::time::Duration::from_millis(5));
+                            clock.sleep_until(clock.now() + Duration::seconds(1)).await;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(200));
+                        clock.go_to("2030-02-12T10:30:00Z").await;
+                        wire.borrow_mut().before_take_stalled = false;
+                    });
+                    b.run(vec![("2030-02-12T10:40:00Z", Command::Stop)]).await
+                })
+                .await;
+            let _ = release.send(());
+            client.join().unwrap();
+            let r = asked.lock().unwrap().clone().expect("the ask was answered");
+            assert!(r["result"]["handle"].is_string(), "{r}");
+            let takes = b.wire.borrow().takes;
+            if close {
+                assert_eq!(takes, 0, "nothing was taken after the close");
+                assert!(b.wire.borrow().taken.is_empty());
+            } else {
+                assert_eq!(takes, 1, "control: with the session live it is taken");
+            }
+            drop(endpoint);
+        }
+    }
+
+    /// Idle bridges holding every session do not hold up the owner: commands are served
+    /// and a held reply is destroyed at its deadline.
+    #[tokio::test(start_paused = true)]
+    async fn idle_clients_do_not_hold_up_the_owner_loop() {
+        let (mut b, endpoint) = socket_bench("idle-clients");
+        let idle: Vec<UnixStream> = (0..agent_inbox::endpoint::MAX_SESSIONS)
+            .map(|_| UnixStream::connect(endpoint.socket()).unwrap())
+            .collect();
+        let mut held = billing("req-held");
+        held["metadata"]["urn:agent-inbox:v0:request"]["expiresAt"] = json!("2030-02-12T10:05:00Z");
+        b.owner.on_request(PEER, &held).await.unwrap();
+        let answers = b
+            .run(vec![
+                ("2030-02-12T10:02:00Z", Command::Grants),
+                ("2030-02-12T10:06:00Z", Command::Summary),
+                ("2030-02-12T10:07:00Z", Command::Stop),
+            ])
+            .await;
+        assert_eq!(answers[0].0, at("2030-02-12T10:02:00Z"));
+        assert!(
+            matches!(&answers[1].1, Outcome::Summary(held) if held.is_empty()),
+            "destroyed at its deadline"
+        );
+        assert!(b
+            .settled
+            .iter()
+            .any(|(t, _, r)| *r == Released::Discarded && *t == at("2030-02-12T10:05:00Z")));
+        drop(idle);
+        drop(endpoint);
+    }
+}

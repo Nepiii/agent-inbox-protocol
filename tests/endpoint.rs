@@ -72,6 +72,7 @@ fn owner_thread(
                 AgentRequest::Grants => "grants",
                 AgentRequest::Ask { .. } => "ask",
                 AgentRequest::Answer { .. } => "answer",
+                AgentRequest::Delivered { .. } => "delivered",
             };
             seen.push(format!("{what}:{}:{}", call.session, call.caller_uid));
             if let Some(reply) = call.reply {
@@ -191,15 +192,128 @@ fn an_unsafe_directory_is_refused_and_a_stale_socket_replaced() {
     // A parent others can write to is refused by the same rule as a store's parents
     // (`check_above`, unit-tested in src/storedir.rs). It is not rebuilt here: every
     // directory of this checkout lies below a private home directory, which shields it.
-    // Control: a socket left by an earlier run is replaced.
+    // Control: a socket left by a run that stopped without cleaning up is replaced.
     let d = dir("stale");
-    let (first, calls) = Endpoint::serve(&d, me()).unwrap();
-    let socket = first.socket().to_owned();
-    std::mem::forget(first); // as if the process had stopped without cleaning up
-    drop(calls);
+    std::fs::create_dir(&d).unwrap();
+    std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let socket = d.join(SOCKET_NAME);
+    drop(std::os::unix::net::UnixListener::bind(&socket).unwrap());
     assert!(socket.exists());
     let (second, _calls) = Endpoint::serve(&d, me()).unwrap();
     assert_eq!(second.socket(), socket);
+}
+
+/// A second endpoint on the same directory is refused while the first is live, and
+/// the first keeps working: a live socket is never replaced.
+#[test]
+fn a_live_endpoint_is_never_replaced() {
+    let d = dir("collision");
+    let (first, calls) = Endpoint::serve(&d, me()).unwrap();
+    let second = Endpoint::serve(&d, me()).err().unwrap();
+    assert!(second.contains("in use"), "{second}");
+    let owner = owner_thread(calls);
+    let mut c = Client::connect(&first);
+    assert_eq!(
+        c.send(r#"{"id":1,"tool":"inbox_grants","arguments":{}}"#)["result"]["grants"],
+        json!([])
+    );
+    drop(c);
+    drop(first);
+    // Once it has ended, the directory can be served again.
+    let (_again, _calls) = Endpoint::serve(&d, me()).unwrap();
+    drop(owner);
+}
+
+/// Sessions are bounded: a connection beyond the limit is closed with nothing sent,
+/// and is never announced to the owner loop.
+#[test]
+fn sessions_are_bounded() {
+    use agent_inbox::endpoint::MAX_SESSIONS;
+    let d = dir("bounded");
+    let (endpoint, mut calls) = Endpoint::serve(&d, me()).unwrap();
+    let mut held = Vec::new();
+    for _ in 0..MAX_SESSIONS {
+        held.push(UnixStream::connect(endpoint.socket()).unwrap());
+    }
+    for _ in 0..MAX_SESSIONS {
+        assert!(matches!(
+            calls.blocking_recv().unwrap().request,
+            AgentRequest::Opened(_)
+        ));
+    }
+    let extra = UnixStream::connect(endpoint.socket()).unwrap();
+    let mut reply = String::new();
+    BufReader::new(extra).read_line(&mut reply).unwrap();
+    assert!(reply.is_empty(), "closed with nothing sent");
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    assert!(
+        calls.try_recv().is_err(),
+        "the extra connection was never announced"
+    );
+}
+
+/// The bridge closes while its call waits for the owner loop: the close is seen at once
+/// (the session's flag is cleared and the owner told, before the call is answered), the
+/// answer is not written, and nothing is reported as handed off.
+#[test]
+fn a_close_while_a_call_waits_is_seen_and_nothing_is_handed_off() {
+    let d = dir("close-race");
+    let (endpoint, mut calls) = Endpoint::serve(&d, me()).unwrap();
+    let mut c = Client::connect(&endpoint);
+    let AgentRequest::Opened(flag) = calls.blocking_recv().unwrap().request else {
+        panic!("no opening");
+    };
+    c.out
+        .write_all(b"{\"id\":1,\"tool\":\"inbox_answer\",\"arguments\":{\"handle\":\"h-1\"}}\n")
+        .unwrap();
+    let waiting = calls.blocking_recv().unwrap();
+    assert!(matches!(waiting.request, AgentRequest::Answer { .. }));
+    // The call is held by the owner loop; the bridge goes away.
+    drop(c);
+    let ended = calls.blocking_recv().unwrap();
+    assert!(
+        matches!(ended.request, AgentRequest::Ended),
+        "the close was seen while the call waited"
+    );
+    assert!(!flag.load(Ordering::SeqCst));
+    // Now the owner loop answers with a final status: it is not written, not handed off.
+    let _ = waiting
+        .reply
+        .unwrap()
+        .send(AgentReply::Answer(AnswerStatus::Final(
+            agent_inbox::requester::Final::Refused,
+        )));
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    while let Ok(after) = calls.try_recv() {
+        assert!(
+            !matches!(after.request, AgentRequest::Delivered { .. }),
+            "reported as handed off"
+        );
+    }
+    drop(endpoint);
+}
+
+/// A final status that was written is confirmed to the owner loop as handed off.
+#[test]
+fn a_written_final_status_is_confirmed() {
+    let d = dir("delivered");
+    let (endpoint, mut calls) = Endpoint::serve(&d, me()).unwrap();
+    let mut c = Client::connect(&endpoint);
+    let _opened = calls.blocking_recv().unwrap();
+    let answering = std::thread::spawn(move || {
+        let call = calls.blocking_recv().unwrap();
+        let _ = call
+            .reply
+            .unwrap()
+            .send(AgentReply::Answer(AnswerStatus::Final(
+                agent_inbox::requester::Final::NoFacts,
+            )));
+        let next = calls.blocking_recv().unwrap();
+        matches!(next.request, AgentRequest::Delivered { ref handle } if handle == "h-7")
+    });
+    let r = c.send(r#"{"id":1,"tool":"inbox_answer","arguments":{"handle":"h-7"}}"#);
+    assert_eq!(r["result"]["status"], "no-facts");
+    assert!(answering.join().unwrap(), "the write was confirmed");
 }
 
 #[test]
