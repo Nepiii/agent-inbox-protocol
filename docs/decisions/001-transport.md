@@ -195,6 +195,41 @@ that someone else could use to swap the store.
 | Linked SQLite | 3.54.1, read from the library at run time; a test fails below 3.54.0. |
 | Dependency gate | The audit of draft #27 at `501b91f` passes on the 0.20.0 tree: 323 crates.io packages verified, no advisories. The MPL-2.0 set is unchanged by the move (the same seven crates, same versions); its admission is still the owner's decision. |
 
+## 5b. The test relay moved to Tuwunel 2.1.0 (2026-11-29, #54)
+
+**Why.** Tuwunel 1.9.4 was no longer current: 2.0.0 (2026-11-10) and 2.1.0
+(2026-11-26) are stable releases, and upstream's
+[SECURITY.md at v2.1.0](https://github.com/matrix-construct/tuwunel/blob/v2.1.0/SECURITY.md)
+says "Older releases do not receive backports". The relay is test-only and bound to
+127.0.0.1, but `scripts/dev-relay.sh` points people at it, and #47 must not start from
+an unsupported server.
+
+**The pin.** Tuwunel 2.1.0, Apache-2.0, the `release-default` x86_64-v1 and aarch64-v8
+Linux binaries (2.x renamed the artifacts from `release-all`), each download and the
+binary in it pinned by SHA-256 in `scripts/relay-pins.sh`. The download checksums equal
+the digests GitHub publishes for the release assets. An install of 1.9.4 is refused and
+left as it is, as for any binary that is not the pinned one.
+
+**The 2.x changes that touch us** (from the
+[2.0.0](https://github.com/matrix-construct/tuwunel/releases/tag/v2.0.0-assets) and
+[2.1.0](https://github.com/matrix-construct/tuwunel/releases/tag/v2.1.0) release notes):
+
+| Change | Effect here |
+|---|---|
+| Access tokens in the query string are refused (MSC4127). | None: the agent sends its token only in the `Authorization` header (`src/transport.rs`, `bearer_auth`). |
+| Room policy servers are enforced by default and fail closed (MSC4284): for a room with an `m.room.policy` event, outgoing events are sent to the policy server's federation `/sign` endpoint. | Turned off (`rooms.policy_server.enable = false`) in both relay configurations. Federation is off as before, and pairing rooms name no policy server, so this removes a path that could only fail, or be used by a peer to make sends fail. |
+| Sentry reporting is built into default builds; off unless enabled. | Turned off explicitly in both configurations (`telemetry.sentry.enable = false`). |
+| The configuration is organized into tables; every flat setting name keeps working throughout 2.x. | The existing flat settings are kept; the two new ones are tables. |
+
+What this establishes is configuration and documentation only: no test here captures
+the relay's own outbound traffic. The relay still listens on 127.0.0.1 only, with
+federation off.
+
+**Evidence produced on 1.9.4 stays as it was recorded** (sections 5 and 5a, and the
+review of #17): it names the server it was produced on. On 2.1.0, every relay, store,
+SDK-behaviour and built-program suite was run again for #54; the pull request and its
+exact-head review hold the result.
+
 ## 6. When to reopen
 
 - XMTP's self-hosted SDK and backend reach a stable release, or an audit of them is

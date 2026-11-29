@@ -150,6 +150,16 @@ new_user_displayname_suffix = ""
 startup_netburst = false
 log = "warn"
 log_colors = false
+
+# No outbound contact from the loopback relay (#54). Federation is off above; Tuwunel
+# 2.x also enforces room policy servers by default, which would ask another server to
+# sign events in a room that names one, and has Sentry reporting built in (off by
+# default). Both are turned off here explicitly.
+[global.rooms.policy_server]
+enable = false
+
+[global.telemetry.sentry]
+enable = false
 EOF
 
 # In a session of its own: Ctrl-C reaches this script, which stops the relay; the relay

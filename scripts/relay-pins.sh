@@ -10,18 +10,18 @@
 # already exists is changed: a check that fails says what to look at and what you
 # can do.
 
-RELAY_VERSION=1.9.4
+RELAY_VERSION=2.1.0
 # RELAY_ASSET and RELAY_ASSET_SHA are used by scripts/test-relay.sh, which sources this.
 # shellcheck disable=SC2034
 case "$(uname -m)" in
   x86_64)
-    RELAY_ASSET=release-all-x86_64-v1-linux-gnu
-    RELAY_ASSET_SHA=78628e6d13deda9e4832aeb93f2d10332e3c4e70a8815b45e6ef773404edd5a3
-    RELAY_BINARY_SHA=8e9a5873d8a2cea62c808106426fbeae16bf49333089f1eb2adec9fd3d6e0b2b ;;
+    RELAY_ASSET=release-default-x86_64-v1-linux-gnu
+    RELAY_ASSET_SHA=05c686aeae2c8ef01d288de844347c0630cd982862b5f9cbb8972cd20dc424a4
+    RELAY_BINARY_SHA=099f497c4dbf5c1a17e750d5040fc4092073ed024d434a0e8c9434aacb51730a ;;
   aarch64|arm64)
-    RELAY_ASSET=release-all-aarch64-v8-linux-gnu
-    RELAY_ASSET_SHA=67295bb052d5973e51ce63620bbb0d7864cced19f7ad3018b1fc6e10062b97f7
-    RELAY_BINARY_SHA=8dd2d2f106080c8115e327649e2f1b8df597cbd3a06b7e6d4d992ee0b18f7c79 ;;
+    RELAY_ASSET=release-default-aarch64-v8-linux-gnu
+    RELAY_ASSET_SHA=9e657ae6b960b93b215f6926e91c02e22fe478576cea765d13a4812f54386049
+    RELAY_BINARY_SHA=107647699911998649d462f9d3e6c967d2d34f54a942abc3995ea0a61a4c7303 ;;
   *) echo "unsupported architecture: $(uname -m)" >&2; exit 1 ;;
 esac
 RELAY_DIR=.relay/tuwunel
