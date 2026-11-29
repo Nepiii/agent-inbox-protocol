@@ -181,7 +181,7 @@ in that setting; it is not an assurance about other setups, a hosted relay or a 
   is released (`the_built_program_pairs_asks_holds_and_releases_only_what_was_approved`).
   In the acceptance job it runs against the release build as well. It gives the secrets
   through the environment; typing them at the prompts is covered by the prompt tests
-  below, and the same path was also run by hand once (see the
+  below. An earlier revision of the same path was run by hand once during #35 (see the
   [quickstart](quickstart.md)).
   The independent reviewer verified with it, on `0efd9f7`, that an authorised project
   question gets a sourced reply, that a billing answer needs approval and an edit

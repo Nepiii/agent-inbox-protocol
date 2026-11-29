@@ -5,9 +5,10 @@ a local relay. alice asks, bob answers under his own rules. This is the **local 
 only**: synthetic accounts and content, and a relay on the loopback address
 (`127.0.0.1`). It is not a release; read the [limits page](limits.md) first.
 
-The steps below were run by hand once (2026-11-29, Linux, release build), and the same
-path runs automatically in `tests/cli_binary.rs`, which the project's acceptance job runs
-against the release build. The full reference is [docs/cli.md](../cli.md).
+The steps below were run by hand once during #35 (2026-11-29, Linux, release build of
+an earlier revision). The final revision's path runs automatically in
+`tests/cli_binary.rs`, which the project's acceptance job runs against the release
+build; the final relay start and stop were also checked by hand. The full reference is [docs/cli.md](../cli.md).
 
 You need three terminals in the project folder: one for the relay and one per owner.
 `<dir-a>` and `<dir-b>` are each owner's own new directory.
@@ -39,6 +40,9 @@ scripts/dev-relay.sh
 It prints a warning that open registration is enabled, which is expected for this local
 relay, then `local relay ready: http://127.0.0.1:8008 ...`. Ctrl-C stops it.
 `scripts/dev-relay.sh reset`, while it is stopped, deletes its accounts and data.
+
+If it says `.relay can be written by group or others`, run `chmod go-w .relay` and start
+it again. This happens when your umask is `002`, common on desktop Ubuntu.
 
 ## 3. Create each owner's agent
 
@@ -105,6 +109,7 @@ loaded, ...`. Inside `run`, `help` lists the commands; `peers` shows
 | bob | `show 1`, then `approve 1 M` | `Recorded.`, then `sent.` |
 | alice | | the answer, with exactly the edited text |
 | alice | `ask pairing-0001 activity.query example-garden-app 30`, then the question | `refused`: the uniform refusal |
+| bob | | `* Reply to request req-… from pairing-0001: activity.query / example-garden-app, refused (the peer gets the uniform refusal).` |
 | bob | `held`, `show 1`, `refuse 1 <revision>` on a held reply | `refused (the peer gets the uniform refusal).` |
 | alice | `revoke pairing-0001` | `peers` shows `(revoked)`. Revocation is local: bob still sees `(active)`, and a reply already committed for transmission cannot be recalled |
 | both | `quit` | the program ends; held replies are destroyed |
