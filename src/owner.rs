@@ -51,21 +51,32 @@ pub trait Channel: Outbox {
     /// Takes in what `wait` returned and gives back the authenticated requests. Pairings
     /// may be halted by what is found; [`Outbox::pairing_active`] shows it afterwards.
     fn take_in(&mut self, news: Self::News) -> impl Future<Output = Result<Vec<Incoming>, String>>;
-    /// Deletes stored ciphertext that is overdue or whose pairing is gone. Local: it does
-    /// not wait for the relay.
-    fn prune(&mut self) -> impl Future<Output = ()>;
-    /// Prunes, then offers the remaining ciphertext to the relay.
+    /// The stored ciphertext, as a handle that can be used while the channel is busy.
+    type Stored: Stored;
+    fn stored(&self) -> Self::Stored;
+    /// Deletes stored ciphertext that is due, then offers the rest to the relay.
     fn deliver(&mut self) -> impl Future<Output = Result<(), String>>;
-    /// The earliest time at which stored ciphertext is due for deletion.
-    fn next_deadline(&self) -> Option<OffsetDateTime>;
     /// Revokes a pairing locally, at once.
     fn revoke(&mut self, pairing_id: &str) -> impl Future<Output = Result<(), String>>;
+}
+
+/// Ciphertext that a channel keeps for the relay (G10b). Separate from the channel so
+/// that the owner's timer can delete what is due while the channel waits for the relay.
+pub trait Stored {
+    /// The earliest time at which something stored is due for deletion.
+    fn next_deadline(&self) -> Option<OffsetDateTime>;
+    /// Deletes what is due: overdue, or for a pairing that is revoked or halted. Local:
+    /// it does not wait for the relay. When it returns, the deletion is on stable
+    /// storage; if it is dropped before, what it had not deleted is still reported by
+    /// [`Stored::next_deadline`].
+    fn prune(&self) -> impl Future<Output = ()>;
 }
 
 /// What became of a request.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Answer {
-    /// A repeat of a recorded request: nothing was done.
+    /// A repeat of a recorded request, or a request for a pairing that is no longer
+    /// active: nothing was looked up and nothing was sent.
     NoResponse,
     /// Refused before any retrieval; the uniform refusal was committed.
     Refused,
@@ -127,9 +138,16 @@ pub enum Outcome {
     },
     Done,
     Failed(String),
-    /// A deadline was reached while the command was waiting for the relay. Nothing was
-    /// handed over; the command can be given again.
+    /// A deadline was reached while the command was waiting for the relay, before
+    /// anything was handed over. A reply the command concerned is still held as it was
+    /// (unless that deadline was its own); a change the command made to rules, facts or
+    /// a pairing was made. The command can be given again.
     Interrupted,
+    /// A deadline was reached while the command was waiting for the relay, and the
+    /// reply it concerned had already left the desk. The reply is destroyed and is not
+    /// offered again. Whether it, or a refusal in its place, reaches the peer is not
+    /// known.
+    Unknown,
 }
 
 /// Where the owner's commands come from and where the answers go.
@@ -150,6 +168,7 @@ pub struct Owner<A: AlertSurface, C: Channel> {
     desk: Desk,
     alerts: A,
     channel: C,
+    stored: C::Stored,
     clock: Box<dyn Fn() -> OffsetDateTime>,
     task_ids: Box<dyn FnMut() -> String>,
 }
@@ -173,6 +192,7 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
             markers,
             desk: Desk::default(),
             alerts,
+            stored: channel.stored(),
             channel,
             clock: Box::new(clock),
             task_ids: Box::new(task_ids),
@@ -219,9 +239,21 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
     }
 
     /// To be called when the owner's program starts, before anything held is shown or
-    /// used: whatever expired or was revoked while nothing was running is destroyed.
+    /// used: whatever expired or was revoked while nothing was running is destroyed,
+    /// held replies and stored ciphertext alike. The deletions need no relay.
     pub async fn start(&mut self) -> Settled {
+        self.expire();
+        self.stored.prune().await;
         self.settle().await
+    }
+
+    /// The next time at which something must be destroyed: a held reply or stored
+    /// ciphertext.
+    fn due(&self) -> Option<OffsetDateTime> {
+        [self.desk.next_expiry(), self.stored.next_deadline()]
+            .into_iter()
+            .flatten()
+            .min()
     }
 
     /// P7 and G1 in one call: the pairing is revoked, and what was held for it is gone
@@ -291,14 +323,11 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
             // What is due is destroyed first: held replies, then stored ciphertext.
             // Neither needs the relay.
             self.expire();
-            self.channel.prune().await;
+            self.stored.prune().await;
             // Everything that waits for the relay is given up at the next deadline, and
             // for a command, and is taken up again on the next turn of this loop.
-            let deadline = self.desk.next_expiry();
-            let wake = [deadline, self.channel.next_deadline(), relay_after]
-                .into_iter()
-                .flatten()
-                .min();
+            let deadline = self.due();
+            let wake = [deadline, relay_after].into_iter().flatten().min();
             let woke = {
                 let rests = relay_after.is_some_and(|t| (self.clock)() < t);
                 let news = async {
@@ -344,25 +373,51 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
                 }
                 Woke::Command(None | Some(Command::Stop)) => return,
                 Woke::Command(Some(command)) => {
-                    let outcome = before(deadline, &sleep_until, self.execute(command))
-                        .await
-                        .unwrap_or(Outcome::Interrupted);
+                    let concerned = match &command {
+                        Command::Approve { key, .. } | Command::Decline { key, .. } => {
+                            Some(key.clone()).filter(|key| self.desk.holds(key))
+                        }
+                        _ => None,
+                    };
+                    let outcome = match before(deadline, &sleep_until, self.execute(command)).await
+                    {
+                        Some(outcome) => outcome,
+                        // Cut off. If the reply has left the desk, it was handed over
+                        // (or destroyed for a refusal) and that cannot be taken back.
+                        None if concerned.is_some_and(|key| !self.desk.holds(&key)) => {
+                            Outcome::Unknown
+                        }
+                        None => Outcome::Interrupted,
+                    };
                     console.answer(outcome);
                 }
                 Woke::News(Err(_)) => relay_after = Some((self.clock)() + RELAY_PAUSE),
                 Woke::News(Ok(news)) => {
                     relay_after = None;
                     // Taking in is not interrupted. It uses only the channel, so the
-                    // desk stays free: replies that fall due meanwhile are destroyed.
+                    // desk and the stored ciphertext stay free: whatever falls due
+                    // meanwhile is destroyed at its deadline, while taking in goes on.
                     let taken = {
                         let mut taking = pin!(self.channel.take_in(news));
                         loop {
-                            let next = self.desk.next_expiry();
-                            match before(next, &sleep_until, taking.as_mut()).await {
-                                Some(taken) => break taken,
-                                None => {
-                                    self.desk.expire((self.clock)());
+                            let next = [self.desk.next_expiry(), self.stored.next_deadline()]
+                                .into_iter()
+                                .flatten()
+                                .min();
+                            if let Some(taken) = before(next, &sleep_until, taking.as_mut()).await {
+                                break taken;
+                            }
+                            self.desk.expire((self.clock)());
+                            let mut pruning = pin!(self.stored.prune());
+                            let finished = std::future::poll_fn(|cx| {
+                                if let Poll::Ready(taken) = taking.as_mut().poll(cx) {
+                                    return Poll::Ready(Some(taken));
                                 }
+                                pruning.as_mut().poll(cx).map(|()| None)
+                            })
+                            .await;
+                            if let Some(taken) = finished {
+                                break taken;
                             }
                         }
                     };
@@ -372,10 +427,10 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
                     };
                     for request in &requests {
                         self.expire();
-                        let deadline = self.desk.next_expiry();
+                        self.stored.prune().await;
                         // Cut short at a deadline, a request gets no response (8.2).
                         let _ = before(
-                            deadline,
+                            self.due(),
                             &sleep_until,
                             self.on_request(&request.pairing_id, &request.message),
                         )
@@ -442,6 +497,12 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
         pairing_id: &str,
         message: &Value,
     ) -> Result<Answer, OwnerError> {
+        // A request that was waiting to be handled while its pairing was revoked or
+        // halted is dropped here: before the rules are consulted and before any fact is
+        // looked at (G1 for what would be composed; 8.2 for the retrieval).
+        if !self.channel.pairing_active(pairing_id) {
+            return Ok(Answer::NoResponse);
+        }
         let now = (self.clock)();
         let task_id = (self.task_ids)();
         let handled = {

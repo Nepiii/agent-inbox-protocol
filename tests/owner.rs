@@ -9,8 +9,8 @@
 use std::{cell::RefCell, collections::VecDeque, path::PathBuf, rc::Rc};
 
 use agent_inbox::{
-    inbox::{load_facts, Decision, MarkerStore, MemoryFacts, Rule, RuleTable, ValidFact},
-    owner::{Answer, Channel, Command, Console, Incoming, Outcome, Owner},
+    inbox::{load_facts, Decision, MarkerStore, MemoryFacts, ReadLog, Rule, RuleTable, ValidFact},
+    owner::{Answer, Channel, Command, Console, Incoming, Outcome, Owner, Stored},
     release::{AlertSurface, Approved, Handoff, ItemKey, NotCommitted, Outbox, Released},
 };
 use serde_json::{json, Value};
@@ -94,6 +94,14 @@ struct Wire {
     stalled: bool,
     /// While set: taking in news does not finish.
     take_in_stalled: bool,
+    /// While set: a hand-over reads the reply's bytes and then does not finish.
+    stalled_after_reading: bool,
+    /// Deadline of the one piece of stored ciphertext, while there is one.
+    stored_until: Option<OffsetDateTime>,
+    /// While set: deleting stored ciphertext takes this long (a slow disk).
+    slow_disk: Option<std::time::Duration>,
+    /// When stored ciphertext was deleted.
+    pruned_at: Vec<OffsetDateTime>,
     /// News waiting for `wait`: requests, and whether taking them in halts the pairing.
     news: VecDeque<(Vec<Value>, bool)>,
     delivered: usize,
@@ -124,6 +132,7 @@ impl Outbox for Recorder {
     async fn commit_reply(&mut self, reply: Approved<'_>) -> Result<Handoff, NotCommitted> {
         self.check(reply.not_after()).await?;
         let _bytes = reply.task_json();
+        while_stalled(|| self.wire.borrow().stalled_after_reading).await;
         let sent = Out::Reply(reply.request_id().into());
         self.wire.borrow_mut().out.push(sent);
         Ok(Handoff::Committed)
@@ -165,18 +174,50 @@ impl Channel for Recorder {
             })
             .collect())
     }
-    async fn prune(&mut self) {}
+    type Stored = Kept;
+    fn stored(&self) -> Kept {
+        Kept {
+            wire: self.wire.clone(),
+            clock: self.clock,
+        }
+    }
     async fn deliver(&mut self) -> Result<(), String> {
         while_stalled(|| self.wire.borrow().stalled).await;
         self.wire.borrow_mut().delivered += 1;
         Ok(())
     }
-    fn next_deadline(&self) -> Option<OffsetDateTime> {
-        None
-    }
     async fn revoke(&mut self, _: &str) -> Result<(), String> {
         self.wire.borrow_mut().revoked = true;
         Ok(())
+    }
+}
+
+/// The stand-in's stored ciphertext: one entry with a deadline.
+struct Kept {
+    wire: Rc<RefCell<Wire>>,
+    clock: Clock,
+}
+
+impl Stored for Kept {
+    fn next_deadline(&self) -> Option<OffsetDateTime> {
+        self.wire.borrow().stored_until
+    }
+    async fn prune(&self) {
+        let due = self
+            .wire
+            .borrow()
+            .stored_until
+            .is_some_and(|t| self.clock.now() >= t);
+        if !due {
+            return;
+        }
+        let slow = self.wire.borrow().slow_disk;
+        if let Some(slow) = slow {
+            tokio::time::sleep(slow).await;
+        }
+        let mut wire = self.wire.borrow_mut();
+        wire.stored_until = None;
+        wire.pruned_at.push(self.clock.now());
     }
 }
 
@@ -202,6 +243,8 @@ struct Bench {
     owner: Owner<Alerts, Recorder>,
     wire: Rc<RefCell<Wire>>,
     clock: Clock,
+    /// The IDs of the facts that were read.
+    read: ReadLog,
 }
 
 fn bench(name: &str) -> Bench {
@@ -214,9 +257,10 @@ fn bench(name: &str) -> Bench {
     let clock = Clock(tokio::time::Instant::now());
     let wire = Rc::new(RefCell::new(Wire::default()));
     let mut n = 0;
+    let read = ReadLog::default();
     let owner = Owner::new(
         RuleTable::new(serde_json::from_value(example("rules")).unwrap()).unwrap(),
-        MemoryFacts::new(facts),
+        MemoryFacts::new(facts).observed(read.clone()),
         MarkerStore::create(&dir.join("markers.json")).unwrap(),
         Alerts::default(),
         Recorder {
@@ -229,7 +273,12 @@ fn bench(name: &str) -> Bench {
             format!("task-{n}")
         },
     );
-    Bench { owner, wire, clock }
+    Bench {
+        owner,
+        wire,
+        clock,
+        read,
+    }
 }
 
 fn billing(id: &str) -> Value {
@@ -433,7 +482,78 @@ async fn deadlines_are_kept_while_the_relay_stalls() {
     let mut b = bench("stall-commit");
     let revision = b.hold("req-b1").await;
     b.hold("req-b2").await;
-    b.wire.borrow_mut().stalled = true;
+    {
+        let mut wire = b.wire.borrow_mut();
+        wire.stalled = true;
+        wire.stored_until = Some(at("2030-02-12T12:00:00Z"));
+    }
+    let answers = b
+        .run(vec![
+            (
+                "2030-02-12T11:00:00Z",
+                Command::Approve {
+                    key: key("req-b1"),
+                    revision,
+                },
+            ),
+            ("2030-02-13T10:00:01Z", Command::Held),
+            ("2030-02-13T11:00:00Z", Command::Stop),
+        ])
+        .await;
+    // The command is given up at the first thing that falls due, here the stored
+    // ciphertext at 12:00; the reply it concerned stays held until its own deadline.
+    assert!(
+        matches!(answers[0], (when, Outcome::Interrupted) if when == at("2030-02-12T12:00:00Z")),
+        "{answers:?}"
+    );
+    assert!(matches!(&answers[1].1, Outcome::Held(held) if held.is_empty()));
+    assert!(b.out().is_empty());
+    assert_eq!(b.wire.borrow().delivered, 0, "the stand-in did deliver");
+    // The stored ciphertext was deleted at its own deadline, in the middle of the
+    // hand-over that never finished.
+    assert_eq!(b.wire.borrow().pruned_at, [at("2030-02-12T12:00:00Z")]);
+
+    // Taking in stalls for ever.
+    let mut b = bench("stall-take-in");
+    b.hold("req-b1").await;
+    {
+        let mut wire = b.wire.borrow_mut();
+        wire.take_in_stalled = true;
+        wire.news.push_back((Vec::new(), false));
+        wire.stored_until = Some(at("2030-02-12T12:00:00Z"));
+        // The deletion itself takes a minute, and the taking-in must go on meanwhile.
+        wire.slow_disk = Some(std::time::Duration::from_secs(60));
+    }
+    let clock = b.clock;
+    let wait = (at("2030-02-13T10:00:01Z") - clock.now())
+        .try_into()
+        .unwrap();
+    let far = vec![("2031-01-01T00:00:00Z", Command::Stop)];
+    assert!(tokio::time::timeout(wait, b.run(far)).await.is_err());
+    assert!(
+        b.wire.borrow().news.is_empty(),
+        "the news was never taken up: the stall was not exercised"
+    );
+    assert_eq!(b.owner.held().count(), 0, "held past its deadline");
+    assert!(b.out().is_empty());
+    assert_eq!(
+        b.wire.borrow().pruned_at,
+        [at("2030-02-12T12:01:00Z")],
+        "stored ciphertext was not deleted by the timer while taking in was stuck"
+    );
+}
+
+/// A command that is cut off at a deadline is reported for what it is. Cut off before
+/// the reply's bytes were read: "interrupted", the reply is still held (shown by
+/// `deadlines_are_kept_while_the_relay_stalls` and the test below). Cut off after: the
+/// reply has left the desk and may be on its way, and the owner is told exactly that,
+/// not that nothing was handed over.
+#[tokio::test(start_paused = true)]
+async fn a_command_cut_off_after_the_hand_over_is_not_reported_as_nothing_sent() {
+    let mut b = bench("cut-after");
+    let revision = b.hold("req-b1").await;
+    b.hold("req-b2").await;
+    b.wire.borrow_mut().stalled_after_reading = true;
     let answers = b
         .run(vec![
             (
@@ -448,33 +568,36 @@ async fn deadlines_are_kept_while_the_relay_stalls() {
         ])
         .await;
     assert!(
-        matches!(answers[0], (when, Outcome::Interrupted) if when == at(DEADLINE)),
+        matches!(answers[0], (when, Outcome::Unknown) if when == at(DEADLINE)),
         "{answers:?}"
     );
-    assert!(matches!(&answers[1].1, Outcome::Held(held) if held.is_empty()));
-    assert!(b.out().is_empty());
-    assert_eq!(b.wire.borrow().delivered, 0, "the stand-in did deliver");
+    assert!(b.owner.review(&key("req-b1")).is_err(), "offered again");
+}
 
-    // Taking in stalls for ever.
-    let mut b = bench("stall-take-in");
-    b.hold("req-b1").await;
-    {
-        let mut wire = b.wire.borrow_mut();
-        wire.take_in_stalled = true;
-        wire.news.push_back((Vec::new(), false));
+/// A request that was received, and is waiting to be handled, when its pairing is
+/// halted or revoked: no rule is consulted for it, no fact is read, nothing is sent.
+/// The same request for an active pairing reads the fact (positive control).
+#[tokio::test(start_paused = true)]
+async fn a_buffered_request_reads_nothing_once_its_pairing_is_gone() {
+    let mut ordinary = example("request")["content"]["body"]["message"].clone();
+    ordinary["messageId"] = json!("req-f1");
+    for halts in [false, true] {
+        let mut b = bench(&format!("buffered-{halts}"));
+        b.wire
+            .borrow_mut()
+            .news
+            .push_back((vec![ordinary.clone()], halts));
+        let answers = b.owner.sync().await.unwrap();
+        let read = b.read.lock().unwrap().clone();
+        if halts {
+            assert_eq!(answers, [Answer::NoResponse]);
+            assert!(read.is_empty(), "facts were read: {read:?}");
+            assert!(b.out().is_empty());
+        } else {
+            assert_eq!(answers, [Answer::Composed(Released::Sent)]);
+            assert_eq!(read, ["fact-0001"]);
+        }
     }
-    let clock = b.clock;
-    let wait = (at("2030-02-13T10:00:01Z") - clock.now())
-        .try_into()
-        .unwrap();
-    let far = vec![("2031-01-01T00:00:00Z", Command::Stop)];
-    assert!(tokio::time::timeout(wait, b.run(far)).await.is_err());
-    assert!(
-        b.wire.borrow().news.is_empty(),
-        "the news was never taken up: the stall was not exercised"
-    );
-    assert_eq!(b.owner.held().count(), 0, "held past its deadline");
-    assert!(b.out().is_empty());
 }
 
 /// A hand-over that was cut off at a deadline leaves the approved reply as it was: when

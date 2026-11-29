@@ -32,6 +32,9 @@ serde_json_canonicalizer = "=0.4.1"
 sha2 = "0.11"
 thiserror = "2"
 time = { version = "0.3", features = ["formatting", "parsing", "serde"] }
+# Only the async mutex that orders writes of the ciphertext queue. Already in the tree
+# through the matrix-sdk crates; no runtime is used by the library.
+tokio = { version = "1", default-features = false, features = ["sync"] }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "test-util"] }

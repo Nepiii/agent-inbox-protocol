@@ -28,7 +28,29 @@ fn repo() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 }
 
+/// Removes what earlier runs of the relay tests left behind: directories named for a
+/// process that no longer exists. Each run's relay database and stores would otherwise
+/// stay for ever.
+fn sweep_old_runs() {
+    static SWEPT: OnceLock<()> = OnceLock::new();
+    SWEPT.get_or_init(|| {
+        let Ok(entries) = std::fs::read_dir(env!("CARGO_TARGET_TMPDIR")) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let Some(pid) = name.rsplit('-').next().and_then(|p| p.parse::<u32>().ok()) else {
+                continue;
+            };
+            if pid != std::process::id() && !Path::new(&format!("/proc/{pid}")).exists() {
+                let _ = std::fs::remove_dir_all(entry.path());
+            }
+        }
+    });
+}
+
 pub fn scratch(name: &str) -> PathBuf {
+    sweep_old_runs();
     let dir =
         PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -291,6 +313,10 @@ pub struct Tap {
     interrupt: Arc<Mutex<Option<String>>>,
     /// Paths of the requests that were cut off.
     pub cut_off: Arc<Mutex<Vec<String>>>,
+    /// Path fragment of requests that never get an answer.
+    hang: Arc<Mutex<Option<String>>>,
+    /// Paths of the requests that were left hanging.
+    pub hung: Arc<Mutex<Vec<String>>>,
 }
 
 impl Tap {
@@ -303,6 +329,8 @@ impl Tap {
             rewrite: Arc::default(),
             interrupt: Arc::default(),
             cut_off: Arc::default(),
+            hang: Arc::default(),
+            hung: Arc::default(),
         }
     }
 
@@ -315,6 +343,12 @@ impl Tap {
     /// relay, as if the connection had dropped. `None` restores normal service.
     pub fn interrupt(&self, fragment: Option<&str>) {
         *self.interrupt.lock().unwrap() = fragment.map(str::to_owned);
+    }
+
+    /// Every later request whose path contains `fragment` is never answered, as with a
+    /// relay that has stopped responding. `None` restores normal service.
+    pub fn hang(&self, fragment: Option<&str>) {
+        *self.hang.lock().unwrap() = fragment.map(str::to_owned);
     }
 
     pub fn clear_rewrite(&self) {
@@ -353,6 +387,16 @@ impl Transport for Tap {
             return Err(TransportError::Unreachable(
                 "interrupted by the test".into(),
             ));
+        }
+        let hangs = self
+            .hang
+            .lock()
+            .unwrap()
+            .as_deref()
+            .is_some_and(|fragment| path.contains(fragment));
+        if hangs {
+            self.hung.lock().unwrap().push(path.to_owned());
+            std::future::pending::<()>().await;
         }
         let mut response = self.inner.call(method, path, body.clone()).await?;
         self.calls.lock().unwrap().push(Call {

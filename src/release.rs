@@ -447,6 +447,11 @@ impl Desk {
         self.held.keys()
     }
 
+    /// True while a reply for this pairing and request is on the desk.
+    pub fn holds(&self, key: &ItemKey) -> bool {
+        self.held.contains_key(key)
+    }
+
     /// The earliest time at which a held reply expires, so that the caller can come back
     /// then (G12).
     pub fn next_expiry(&self) -> Option<OffsetDateTime> {

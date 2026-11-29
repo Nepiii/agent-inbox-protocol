@@ -45,6 +45,7 @@ pub mod envelope;
 pub mod inbox;
 pub mod owner;
 pub mod pairing;
+mod queue;
 pub mod release;
 pub mod transport;
 
