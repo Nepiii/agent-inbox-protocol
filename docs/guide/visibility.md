@@ -9,8 +9,8 @@ Two things to keep in mind while reading it:
   reaches that party, and that party does not have the keys to decrypt it. It does not
   mean the item cannot be guessed from timing or size.
 - **This is the design, not a measured result.** The threat model says of itself that
-  nothing in it is proven until its tests exist and pass on a named revision. What has
-  been checked so far, and on which unmerged revisions, is on the
+  nothing in it is proven until its tests exist and pass on a named revision. What the
+  tests on the main branch show, and on which reviewed revisions, is on the
   [limits page](limits.md#what-has-been-shown).
 
 ## The relay
