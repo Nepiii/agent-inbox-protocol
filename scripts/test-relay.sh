@@ -4,6 +4,10 @@
 # to 127.0.0.1 with synthetic accounts. It is never linked into or shipped with the agent.
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
+# What this makes (.relay, its relay binary) is private to you, whatever your umask: a
+# permissive one (002 on many desktops) would leave .relay open to your group, and
+# scripts/dev-relay.sh then refuses it. A .relay that already exists is not changed.
+umask 077
 
 VERSION=1.9.4
 case "$(uname -m)" in

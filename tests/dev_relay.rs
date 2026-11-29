@@ -270,3 +270,66 @@ fn a_database_path_that_is_a_link_is_refused() {
     assert!(status.success(), "{text}");
     forget(&n);
 }
+
+/// With a permissive umask (002, the default on many desktops), installing the relay into
+/// a fresh checkout makes `.relay` private all the same: `dev-relay.sh` then accepts it
+/// without the owner changing any mode. In a synthetic repository of its own, with a
+/// `curl` that fails at once, so that nothing is downloaded: the directories are made
+/// before the download.
+#[test]
+fn a_fresh_relay_directory_is_private_whatever_the_umask() {
+    use std::os::unix::fs::PermissionsExt;
+    let repo_copy = common::scratch("dev-relay-umask");
+    assert!(std::process::Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&repo_copy)
+        .status()
+        .unwrap()
+        .success());
+    std::fs::create_dir_all(repo_copy.join("scripts")).unwrap();
+    for script in ["test-relay.sh", "dev-relay.sh"] {
+        std::fs::copy(
+            repo().join("scripts").join(script),
+            repo_copy.join("scripts").join(script),
+        )
+        .unwrap();
+    }
+    let fake = repo_copy.join("fake-bin");
+    std::fs::create_dir_all(&fake).unwrap();
+    std::fs::write(fake.join("curl"), "#!/bin/sh\nexit 22\n").unwrap();
+    std::fs::set_permissions(fake.join("curl"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!(
+        "{}:{}",
+        fake.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let run = |command: &str| {
+        std::process::Command::new("sh")
+            .args(["-c", &format!("umask 002; exec {command}")])
+            .current_dir(&repo_copy)
+            .env("PATH", &path)
+            .output()
+            .unwrap()
+    };
+
+    let install = run("scripts/test-relay.sh");
+    assert!(
+        !install.status.success(),
+        "the fake curl was not used: {}",
+        String::from_utf8_lossy(&install.stdout)
+    );
+    for dir in [".relay", ".relay/tuwunel"] {
+        let mode = std::fs::metadata(repo_copy.join(dir))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode & 0o022, 0, "{dir} was made with mode {mode:o}");
+    }
+    let reset = run("scripts/dev-relay.sh reset");
+    assert!(
+        reset.status.success(),
+        "dev-relay.sh refused the fresh .relay: {}",
+        String::from_utf8_lossy(&reset.stderr)
+    );
+}
