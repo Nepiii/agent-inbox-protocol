@@ -17,6 +17,9 @@ done
 grep -qE '^  ci:' .github/workflows/ci.yml || { echo "test: job 'ci' missing" >&2; fail=1; }
 grep -q 'pull_request_target' .github/workflows/*.yml && { echo "lint: pull_request_target is forbidden" >&2; fail=1; }
 
+# No file under a licence that is accepted for unmodified dependencies only.
+"$here/no-vendored-copyleft.sh" || fail=1
+
 # Static analysis (actionlint + shellcheck).
 "$here/static-checks.sh" || fail=1
 
