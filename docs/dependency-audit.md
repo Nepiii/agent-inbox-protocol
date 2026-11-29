@@ -72,31 +72,40 @@ All four additions are current SPDX identifiers for permissive terms without
 copyleft conditions. Adding a licence is a reviewed change to
 `scripts/dependency-policy.json`, this table and the tests.
 
-### MPL-2.0: unmodified dependencies only
+### MPL-2.0: unmodified crates.io dependencies only
 
-`MPL-2.0` and `MPL-2.0+` are accepted for **unmodified third-party dependencies only**.
-They are listed separately in the policy file, under
-`allowed_unmodified_dependencies_only`, and this is the only copyleft licence accepted.
+`MPL-2.0` and `MPL-2.0+` are accepted for **unmodified Rust crates from crates.io
+only**. They are listed separately in the policy file, under
+`allowed_unmodified_crates_io_only`, and this is the only copyleft licence accepted.
 
 - **Why.** Seven crates that the Matrix Rust SDK depends on are under it: `as_variant`,
   `eyeball`, `eyeball-im`, `readlock`, `readlock-tokio` (`MPL-2.0`), and `imbl`,
   `imbl-sized-chunks` (`MPL-2.0+`).
 - **The rule.** MPL-licensed files are never patched, vendored or copied into this
   repository. They are used only as published by their authors.
-- **How the gate holds it.** A dependency reaches a build only as a crates.io package
-  whose checksum matches the lock, or as a hashed PyPI wheel; source overrides, git and
-  path sources are refused. A registry package is therefore unmodified by construction.
-  A package of this repository's own workspace that declares one of these licences is
-  refused. `scripts/no-vendored-copyleft.sh` refuses any tracked file that carries an
-  MPL notice.
-- **What is not accepted.** Any other copyleft licence, any other `+` ("or later")
-  form, and MPL-2.0 for code in this repository. Adding any copyleft licence is the
-  project owner's decision, not a routine policy change.
+- **How the gate holds it.** A crate reaches a build only as a crates.io package whose
+  checksum matches the lock; source overrides, git and path sources are refused. Such a
+  package is therefore unmodified by construction. A package of this repository's own
+  workspace that declares one of these licences is refused. `scripts/no-vendored-copyleft.sh`
+  is a notice check: it refuses any tracked file that carries an MPL notice, and prints
+  paths and a count only, never file content.
+- **What is not accepted.** MPL-2.0 for Python wheels, which stay refused until there
+  is a named reason and a decision. Any other copyleft licence, any other `+` ("or
+  later") form, and MPL-2.0 for code in this repository. Adding any copyleft licence is
+  the project owner's decision, not a routine policy change.
 
-Limits: the file check looks for the licence's standard notices, so it cannot detect
+Limits: the notice check looks for the licence's standard notices, so it cannot detect
 copied code whose notice was removed. Redistributing an artifact that contains these
 crates carries its own notice and source-availability duties; those belong to release
 packaging and are not covered by this gate.
+
+### Recognised but not allowed
+
+`recognised_not_allowed` lists identifiers the policy understands and does not accept. A
+recognised identifier does not make an expression fail by being present; it simply never
+satisfies it. For example `BSD-1-Clause` is recognised so that
+`MIT OR Apache-2.0 OR BSD-1-Clause` (the licence of `fiat-crypto`) is decided by MIT or
+Apache-2.0. `BSD-1-Clause` on its own is refused.
 
 ## Exceptions
 

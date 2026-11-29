@@ -141,7 +141,7 @@ def load_policy(opts):
     try:
         policy = json.loads(path.read_text())
         allowed = policy["allowed_licences"]
-        unmodified_only = policy["allowed_unmodified_dependencies_only"]
+        unmodified_only = policy["allowed_unmodified_crates_io_only"]
         recognised = policy["recognised_not_allowed"]
         exceptions = policy["recognised_exceptions"]
         overrides = policy["python_licence_overrides"]
@@ -152,15 +152,17 @@ def load_policy(opts):
         assert sum(len(g) for g in groups) == len(set().union(*groups)), "lists must not overlap"
     except Exception as exc:  # noqa: BLE001 - any defect in the policy file fails closed
         raise ToolFailure(f"licence policy {POLICY_FILE} is missing or invalid: {exc}") from exc
-    # Registry packages are verified by checksum, so they are unmodified by construction:
-    # for them the "unmodified dependencies only" licences count as allowed. The same
-    # list is refused for the project's own workspace packages (audit_rust).
-    effective = set(allowed) | set(unmodified_only)
-    if opts.allowed_licences is not None:
-        recognised = sorted((effective | set(recognised)) - set(opts.allowed_licences))
-        effective = set(opts.allowed_licences)
-    return {"allowed": effective, "unmodified_only": set(unmodified_only), "recognised": set(recognised),
-            "exceptions": set(exceptions), "overrides": overrides}
+    # "allowed" applies to every ecosystem. "crates_allowed" adds the licences accepted
+    # for unmodified crates.io packages only: those are verified by checksum against the
+    # lock, so they are unmodified by construction. Python wheels and this repository's
+    # own workspace packages never get the extra list.
+    general, crates_only, known = set(allowed), set(unmodified_only), set(recognised)
+    if opts.allowed_licences is not None:  # test override: one plain allow-list
+        known = (general | crates_only | known) - set(opts.allowed_licences)
+        general, crates_only = set(opts.allowed_licences), set()
+    return {"allowed": general, "recognised": known | crates_only,
+            "crates_allowed": general | crates_only, "crates_recognised": known,
+            "unmodified_only": crates_only, "exceptions": set(exceptions), "overrides": overrides}
 
 
 def licence_allowed(expression, allowed, recognised=frozenset(), exceptions=frozenset()):
@@ -377,7 +379,7 @@ def audit_rust(opts, files, cargo_tomls, cargo_locks, policy):
                 declared = set(re.findall(r"[^\s()/]+", str(pkg.get("license") or "")))
                 if declared & policy["unmodified_only"]:
                     raise Finding(f"{lock}: workspace package {key[0]} declares {sorted(declared & policy['unmodified_only'])}; "
-                                  "that licence is accepted for unmodified third-party dependencies only, "
+                                  "that licence is accepted for unmodified crates.io dependencies only, "
                                   "not for code in this repository")
                 covered.add(rel)
                 seen_local.add(key)
@@ -393,7 +395,8 @@ def audit_rust(opts, files, cargo_tomls, cargo_locks, policy):
             raise Finding(f"{lock}: registry packages could not all be verified against cargo metadata: "
                           f"{sorted(registry ^ set(seen_registry))}")
         for key, licence in sorted(seen_registry.items()):
-            if not licence_allowed(licence, policy["allowed"], policy["recognised"], policy["exceptions"]):
+            if not licence_allowed(licence, policy["crates_allowed"], policy["crates_recognised"],
+                                   policy["exceptions"]):
                 raise Finding(f"{lock}: {key[0]} {key[1]} licence is not on the allow-list: {licence!r}")
         print(f"dependency audit: {lock}: {len(registry)} crates.io package(s) verified "
               f"(locked, checksummed, licence allowed), {len(local)} workspace package(s)")
@@ -474,6 +477,18 @@ def wheel_metadata(data, key):
     return meta.get("License-Expression")
 
 
+def check_wheel_licence(lock, data, key, policy):
+    """Licence of one exact wheel against the general allow-list.
+
+    The licences accepted for unmodified crates.io packages only (MPL-2.0) are
+    deliberately not applied here: a wheel under them is refused.
+    """
+    licence = wheel_metadata(data, key) or policy["overrides"].get(f"{key[0]}=={key[1]}")
+    if not licence_allowed(licence, policy["allowed"], policy["recognised"], policy["exceptions"]):
+        raise Finding(f"{lock}: {key[0]} {key[1]} licence is unknown or not on the allow-list: {licence!r} "
+                      f"(SPDX metadata in the wheel or a reviewed exact-version override is required)")
+
+
 def verify_python_lock(opts, lock, packages, policy, wheel_dir=None):
     """Resolve the lock with the pinned pip (dry run), then fetch and check the exact wheels.
 
@@ -514,10 +529,7 @@ def verify_python_lock(opts, lock, packages, policy, wheel_dir=None):
         digest = hashlib.sha256(data).hexdigest()
         if digest not in packages[key]:
             raise Finding(f"{lock}: {key[0]} {key[1]} wheel hash is not pinned in the lock")
-        licence = wheel_metadata(data, key) or policy["overrides"].get(f"{key[0]}=={key[1]}")
-        if not licence_allowed(licence, policy["allowed"], policy["recognised"], policy["exceptions"]):
-            raise Finding(f"{lock}: {key[0]} {key[1]} licence is unknown or not on the allow-list: {licence!r} "
-                          f"(SPDX metadata in the wheel or a reviewed exact-version override is required)")
+        check_wheel_licence(lock, data, key, policy)
         filename = urllib.parse.unquote(url.rsplit("/", 1)[1])
         if not re.fullmatch(r"[A-Za-z0-9._+-]+\.whl", filename):
             raise Finding(f"{lock}: {key[0]} {key[1]} has an unexpected wheel filename")
