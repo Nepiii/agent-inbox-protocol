@@ -50,6 +50,8 @@ run 1 "not plain text and provenance (H4)" \
   "edit('$A', lambda d: d['inbox_answer']['result']['statements'][0].update(action={'open': 'https://example.invalid'}))"
 run 1 "does not state the isolation" \
   "edit('$A', lambda d: d['inbox_answer']['result'].pop('isolation'))"
+run 1 "cut short to the grant's end (G3)" \
+  "edit('$A', lambda d: d['inbox_ask']['result'].update(expiresAt='2030-02-13T10:00:00Z'))"
 run 1 "exactly three tools" "edit('$A', lambda d: d.update(inbox_send={'result': {'isolation': 'none'}}))"
 
 [ "$fail" = 0 ] && echo "spec examples self-test: all cases behave as expected"

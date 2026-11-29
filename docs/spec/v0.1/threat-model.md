@@ -117,9 +117,10 @@ process. What it can reach otherwise depends on the boundary configuration
 
 | Can do | Limited by |
 |---|---|
-| Ask the granted peer, with a granted template, up to the grant's limits | Default deny; the grant is checked when the ask is made and again before the request is handed to encryption (G3). Inputs follow the template's grammar only (T1). The grant is the owner's decision and its use is visible on the owner's terminal (H5). |
+| Ask the granted peer, with a granted template, up to the grant's limits | Default deny; the grant is checked when the ask is made and again at the commit boundary, where the request is handed to encryption (agent requester G3, G5). Inputs follow the template's grammar only (T1). The grant is the owner's decision and its use is visible on the owner's terminal (H5). A request already committed is undelivered ciphertext under protocol G10b: ending the grant stops new commits, not its delivery before its deadline; revoking the pairing stops that too (G6). |
 | Spend a grant's asks, or keep questions open up to the owner's limit | Bounded by `maxAsks`, 24 hours and the existing limit of open questions. This can deny the owner's own questions for a while; the owner can end the grant. |
-| Use a handle it obtained elsewhere | Handles are bound to account and session (H1, H2). |
+| Use a handle it obtained elsewhere, or keep one across a reconnection or restart | Handles are bound to account and session, are checked again at hand-off, and never revive (agent requester AR6, H1 to H3, G6). |
+| Pose as the owner's endpoint to the bridge, or reach it from another account | Both sides check the other's kernel UID, and the endpoint lies in a directory only the owner can change (AR2, AR3). In configuration C both UIDs are the owner's, so this separates nothing. |
 | Act on peer text it receives | **Not controlled by the inbox.** See below. |
 
 **The reply is a peer-to-requester injection channel.** The answer text comes from the
@@ -153,7 +154,7 @@ to the peer, encrypted, as any question is.
 | R-8 | The relay denies service. | Not prevented. |
 | R-12 | Peer reply text reaches an agent harness that holds the owner's private context, and may steer it (3.4). | Not prevented. The agent receives only text and provenance, marked untrusted (agent requester H4). What the harness does with it is outside the inbox. |
 | R-13 | Under the owner's own account (configuration B or C), the harness is not separated from the owner's store, keys and terminal. | Accepted for synthetic data only (M2.2). Configuration A is required before the interface is used with anything else. |
-| R-14 | A granted agent discloses to the peer whatever the template text and its inputs say. | By design: the owner writes the templates and grants them (agent requester T3, G1). |
+| R-14 | A granted agent discloses to the peer whatever the template text and its inputs say. | By design: the owner writes the templates and grants them, and is shown what each input may carry (agent requester T3, G1). An input's grammar limits its format, not its meaning: templates and grants do not guarantee that nothing sensitive is disclosed. |
 
 ## 5. Tests that must back these claims
 

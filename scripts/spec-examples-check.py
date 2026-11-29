@@ -151,8 +151,10 @@ for v in versions:
                       f"ask: input {name} is not one of its choices")
             rendered = re.sub(r"\{([^{}]*)\}", lambda m: ask["input"]["inputs"][m.group(1)], t["text"])
             check(rendered == ask["questionSentToPeer"], "ask: question is not the filled-in template")
-            check(when(ask["result"]["expiresAt"]) - when(ask["askedAt"])
-                  == timedelta(minutes=t["validMinutes"]), "ask: expiry is not the template's validity")
+            check(when(ask["result"]["expiresAt"])
+                  == min(when(ask["askedAt"]) + timedelta(minutes=t["validMinutes"]),
+                         when(grant["expiresAt"])),
+                  "ask: expiry is not the template's validity cut short to the grant's end (G3)")
         check(grant["purpose"] not in ask["questionSentToPeer"], "ask: purpose reaches the peer")
         check(set(ask["result"]) == {"isolation", "handle", "expiresAt"},
               "ask: result reveals more than the handle")
