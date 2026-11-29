@@ -242,6 +242,27 @@ review of #17): it names the server it was produced on. On 2.1.0, every relay, s
 SDK-behaviour and built-program suite was run again for #54; the pull request and its
 exact-head review hold the result.
 
+## 5c. The test relay's egress is enforced (2026-11-29, #47)
+
+Section 5b recorded that a loopback bind limits where the relay listens, not where it
+connects. The relay now runs in a sandbox (`scripts/relay-sandbox.sh`, bubblewrap with
+every namespace unshared): a network namespace of its own with only its own loopback,
+an empty environment (bubblewrap sets `PWD`), and, of the machine, only `/usr`, the
+system CA bundle, the installed relay and its own directory, all read-only except that
+directory. It listens only on a Unix socket there (`http.listen.unix_socket_path`, no
+TCP address). `scripts/relay-forward.py` (Python standard library only) offers the
+socket on 127.0.0.1 and refuses any other address. Both `scripts/dev-relay.sh` and every
+relay test start it this way, so the evidence is produced on the setup that is shipped.
+
+Shown by tests (`tests/dev_relay.rs`): a probe started through the same sandbox reaches
+neither a TCP nor a UDP listener on the host's 127.0.0.1, while the same probe outside
+it reaches both (the control); the running relay's network namespace differs from the
+host's, for both launch paths; and the forwarder refuses any address but 127.0.0.1,
+leaving nothing bound. With the network shared, the first two tests fail.
+
+Not shown: anything about a relay used from a second machine as a whole; that path is
+documented in [Two machines](../two-machines.md) and tested in the pilot of #48.
+
 ## 6. When to reopen
 
 The triggers for the next release are in section 8.4; this list is kept as it was

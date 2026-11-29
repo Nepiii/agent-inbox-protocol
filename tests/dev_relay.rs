@@ -15,7 +15,9 @@ use std::{
     },
 };
 
-use common::process::{dev_relay_once, environ_names, listener_pid, repo, DevRelay};
+use common::process::{
+    dev_relay_once, environ_names, net_namespace, relay_pid_under, repo, DevRelay,
+};
 
 fn leaf(name: &str) -> PathBuf {
     repo().join(".relay/dev").join(name)
@@ -272,7 +274,13 @@ fn synthetic_repo(name: &str) -> (PathBuf, PathBuf) {
         .unwrap()
         .success());
     std::fs::create_dir_all(dir.join("scripts")).unwrap();
-    for script in ["test-relay.sh", "dev-relay.sh", "relay-pins.sh"] {
+    for script in [
+        "test-relay.sh",
+        "dev-relay.sh",
+        "relay-pins.sh",
+        "relay-sandbox.sh",
+        "relay-forward.py",
+    ] {
         std::fs::copy(
             repo().join("scripts").join(script),
             dir.join("scripts").join(script),
@@ -548,10 +556,11 @@ fn assert_contained(pid: u32, what: &str) {
         prefixed, 0,
         "{what}: the relay inherited {prefixed} configuration variable(s)"
     );
-    assert!(
-        names.is_empty(),
-        "{what}: the relay's environment has {} entries, not none",
-        names.len()
+    // The sandbox clears the environment; bubblewrap itself always sets PWD.
+    let others = names.iter().filter(|n| n.as_str() != "PWD").count();
+    assert_eq!(
+        others, 0,
+        "{what}: the relay's environment has {others} entries besides PWD"
     );
 }
 
@@ -575,8 +584,7 @@ fn assert_offered(pid: u32, what: &str) {
 fn the_dev_relay_starts_with_an_empty_environment() {
     let n = name("environment");
     let relay = DevRelay::start_with_env(&n, &INHERITED);
-    let port: u16 = relay.url.rsplit(':').next().unwrap().parse().unwrap();
-    let pid = listener_pid(port).expect("the relay's listener");
+    let pid = relay_pid_under(relay.script.child.id()).expect("the relay's process");
     assert_offered(relay.script.child.id(), "dev-relay.sh");
     assert_contained(pid, "dev-relay.sh");
     relay.stop();
@@ -586,9 +594,8 @@ fn the_dev_relay_starts_with_an_empty_environment() {
 /// its launcher only, not to this test process. Control: the launcher has them.
 #[test]
 fn the_test_relay_starts_with_an_empty_environment() {
-    let relay = common::start_relay_with_env("env-contained", &INHERITED);
-    let port: u16 = relay.base.rsplit(':').next().unwrap().parse().unwrap();
-    let pid = listener_pid(port).expect("the relay's listener");
+    let relay = common::start_relay_with_env("env-ctd", &INHERITED);
+    let pid = relay_pid_under(relay.launcher_pid).expect("the relay's process");
     assert_offered(relay.launcher_pid, "the relay's launcher");
     assert_contained(pid, "tests/common");
 }
@@ -604,4 +611,134 @@ fn an_unreadable_process_is_not_an_empty_environment() {
     assert!(environ_names(max + 1).is_err());
     // Control: this process can be read.
     assert!(environ_names(std::process::id()).is_ok());
+}
+
+// ---- enforced egress (#47) -----------------------------------------------------------
+
+/// A probe in the relay's own sandbox cannot reach this machine: neither a TCP listener
+/// nor a UDP listener on 127.0.0.1 hears from it (the sandbox's loopback is its own, and
+/// it has no other network). Control: the same probe outside the sandbox reaches both.
+/// This is the test that fails if the relay could make an unexpected outbound
+/// connection.
+#[test]
+fn nothing_in_the_relay_sandbox_reaches_the_network() {
+    use std::net::UdpSocket;
+    let tcp = TcpListener::bind("127.0.0.1:0").unwrap();
+    tcp.set_nonblocking(true).unwrap();
+    let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+    udp.set_nonblocking(true).unwrap();
+    let (tport, uport) = (
+        tcp.local_addr().unwrap().port(),
+        udp.local_addr().unwrap().port(),
+    );
+    let probe = format!(
+        "exec 3<>/dev/tcp/127.0.0.1/{tport} && echo tcp-reached; \
+         echo synthetic-probe >/dev/udp/127.0.0.1/{uport} && echo udp-sent; true"
+    );
+    let dir =
+        PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("sbx-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let heard = |tcp: &TcpListener, udp: &UdpSocket| {
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let mut buf = [0u8; 64];
+        (tcp.accept().is_ok(), udp.recv_from(&mut buf).is_ok())
+    };
+    // Control: outside the sandbox, both are reached.
+    let outside = std::process::Command::new("/usr/bin/bash")
+        .args(["-c", &probe])
+        .output()
+        .unwrap();
+    assert_eq!(
+        heard(&tcp, &udp),
+        (true, true),
+        "control: {}",
+        String::from_utf8_lossy(&outside.stdout)
+    );
+    // In the relay's sandbox, through the same launcher the relay uses: neither.
+    let inside = std::process::Command::new(repo().join("scripts/relay-sandbox.sh"))
+        .arg(&dir)
+        .args(["/usr/bin/bash", "-c", &probe])
+        .output()
+        .unwrap();
+    assert!(
+        inside.status.success(),
+        "the sandbox did not run: {}",
+        String::from_utf8_lossy(&inside.stderr)
+    );
+    let said = String::from_utf8_lossy(&inside.stdout).into_owned();
+    assert!(
+        !said.contains("tcp-reached"),
+        "a TCP connection left the sandbox"
+    );
+    assert_eq!(
+        heard(&tcp, &udp),
+        (false, false),
+        "something left the sandbox: {said}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The running relay is in a network namespace of its own, not this machine's, for both
+/// launch paths.
+#[test]
+fn the_relay_runs_in_a_network_namespace_of_its_own() {
+    let own = net_namespace(std::process::id()).unwrap();
+    let n = name("netns");
+    let relay = DevRelay::start(&n);
+    let pid = relay_pid_under(relay.script.child.id()).expect("the relay's process");
+    let ns = net_namespace(pid).expect("the relay's namespace");
+    assert_ne!(
+        ns, own,
+        "dev-relay.sh: the relay shares this machine's network"
+    );
+    relay.stop();
+    let test_relay = common::start_relay("netns");
+    let pid = relay_pid_under(test_relay.launcher_pid).expect("the relay's process");
+    assert_ne!(
+        net_namespace(pid).unwrap(),
+        own,
+        "tests/common: the relay shares this machine's network"
+    );
+}
+
+/// The forwarder listens on 127.0.0.1 only: any other address is refused before anything
+/// is bound.
+#[test]
+fn the_forwarder_refuses_any_address_but_loopback() {
+    let port = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let dir =
+        PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("fwd-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let socket = dir.join("r.sock");
+    let _listening = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    for listen in [
+        format!("0.0.0.0:{port}"),
+        format!("[::]:{port}"),
+        format!("::1:{port}"),
+        format!("localhost:{port}"),
+        format!("127.0.0.2:{port}"),
+        format!("192.0.2.1:{port}"),
+    ] {
+        let out = std::process::Command::new("python3")
+            .args(["-I"])
+            .arg(repo().join("scripts/relay-forward.py"))
+            .args(["--listen", &listen, "--socket"])
+            .arg(&socket)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2), "{listen} was not refused");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("127.0.0.1 only"),
+            "{listen}"
+        );
+    }
+    // Nothing was bound: the port is still free on every address.
+    TcpListener::bind(("0.0.0.0", port)).expect("the refused forwarder left a listener");
+    let _ = std::fs::remove_dir_all(&dir);
 }

@@ -73,8 +73,11 @@ pub fn relay() -> &'static Relay {
     RELAY.get_or_init(|| start_relay("relay"))
 }
 
-/// Starts a homeserver bound to 127.0.0.1 on a free port. The default is Tuwunel, the
-/// relay the committed evidence is produced against. `AGENT_INBOX_TEST_RELAY=synapse`
+/// Starts a homeserver reachable at 127.0.0.1 on a free port. The default is Tuwunel,
+/// the relay the committed evidence is produced against, run exactly as
+/// `scripts/dev-relay.sh` runs it (#47): in the sandbox of `scripts/relay-sandbox.sh`,
+/// with no network, listening on a Unix socket only, and reached through
+/// `scripts/relay-forward.py` on 127.0.0.1. `AGENT_INBOX_TEST_RELAY=synapse`
 /// selects a locally installed Synapse instead, for cross-checking on a developer machine.
 pub fn start_relay(name: &str) -> Relay {
     start_relay_with_env(name, &[])
@@ -94,10 +97,10 @@ pub fn start_relay_with_env(name: &str, env: &[(&str, &str)]) -> Relay {
         Ok("tuwunel") | Err(_) => tuwunel_command(&dir, port),
         Ok(other) => panic!("unknown AGENT_INBOX_TEST_RELAY {other:?}"),
     };
-    // The wrapper stops the homeserver when the test process goes away.
+    // The command starts the homeserver (and its forwarder, if any) in the background as
+    // `relay` (and `fwd`); the wrapper stops them when the test process goes away.
     let wrapped = format!(
-        "{command} >'{d}/homeserver.log' 2>&1 & pid=$!; while kill -0 $PPID 2>/dev/null; do sleep 1; done; kill $pid",
-        d = dir.display()
+        "{command}; while kill -0 $PPID 2>/dev/null; do sleep 1; done; kill $relay ${{fwd:-}}",
     );
     // Not waited on by design: the relay must outlive this function, and the wrapper
     // ends it once the test process is gone.
@@ -154,8 +157,6 @@ fn tuwunel_command(dir: &Path, port: u16) -> String {
             r#"[global]
 server_name = "relay.test"
 database_path = "{d}/db"
-address = ["127.0.0.1"]
-port = {port}
 allow_registration = true
 yes_i_am_very_very_sure_i_want_an_open_registration_server_prone_to_abuse = true
 allow_federation = false
@@ -168,6 +169,12 @@ log = "info"
 log_colors = false
 rocksdb_compression_algo = "none"
 rocksdb_bottommost_compression = false
+
+# No TCP listener: a Unix socket in the relay's own directory only (#47).
+[global.http.listen]
+address = []
+unix_socket_path = "{d}/r.sock"
+unix_socket_perms = 600
 
 # The known outbound features of the loopback relay are off (#54): federation above;
 # room policy servers, which Tuwunel 2.x enforces by default and which would ask another
@@ -183,9 +190,18 @@ enable = false
         ),
     )
     .unwrap();
-    // An empty environment: no inherited TUWUNEL_*, CONDUWUIT_* or CONDUIT_* variable
-    // overrides the file, or names another one (#54).
-    format!("env -i '{}' -c '{d}/tuwunel.toml'", binary.display())
+    // In the relay's sandbox: no network, and an empty environment, so that no inherited
+    // TUWUNEL_*, CONDUWUIT_* or CONDUIT_* variable overrides the file (#54, #47). Once its
+    // socket exists, the forwarder offers it on 127.0.0.1:{port}, as dev-relay.sh does.
+    let repo = repo();
+    format!(
+        "'{sandbox}' '{d}' '{binary}' -c '{d}/tuwunel.toml' >'{d}/homeserver.log' 2>&1 & relay=$!; \
+         n=0; while [ ! -S '{d}/r.sock' ] && [ $n -lt 240 ]; do sleep 0.25; n=$((n+1)); done; \
+         python3 -I '{forward}' --listen 127.0.0.1:{port} --socket '{d}/r.sock' >>'{d}/homeserver.log' 2>&1 & fwd=$!",
+        sandbox = repo.join("scripts/relay-sandbox.sh").display(),
+        forward = repo.join("scripts/relay-forward.py").display(),
+        binary = binary.display(),
+    )
 }
 
 /// Synapse from a local virtual environment. Not installed by any script in this
@@ -253,8 +269,9 @@ rc_login:
         .status()
         .unwrap();
     assert!(generated.success(), "synapse --generate-keys failed");
+    // A developer-machine cross-check only, not sandboxed: not the relay of the evidence.
     format!(
-        "'{}' -m synapse.app.homeserver -c '{d}/homeserver.yaml'",
+        "'{}' -m synapse.app.homeserver -c '{d}/homeserver.yaml' >'{d}/homeserver.log' 2>&1 & relay=$!",
         python.display()
     )
 }

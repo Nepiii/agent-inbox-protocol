@@ -7,7 +7,10 @@
 #                                                       Ctrl-C stops it
 #   scripts/dev-relay.sh [--name <name>] reset          deletes its accounts and data
 #
-# It listens on 127.0.0.1 only (port 8008 unless --port is given). Federation is off.
+# The relay runs in a sandbox with no network (scripts/relay-sandbox.sh): it cannot
+# connect anywhere, and listens only on a Unix socket in its own directory. A forwarder
+# (scripts/relay-forward.py) offers that socket on 127.0.0.1 only (port 8008 unless
+# --port is given), which is the address the agent uses. Federation is off.
 # Anyone on this machine who can reach 127.0.0.1 can register an account on it: open
 # registration is a property of this local pilot relay, not a recommendation for any
 # other relay.
@@ -18,8 +21,8 @@
 # yours. It refuses a <name> directory that it did not create (no marker it made
 # there) and writes nothing to it. One lock per name, held by the running relay
 # itself, keeps a start and a reset of the same name from overlapping. The ready line
-# is printed only once the listener on 127.0.0.1:<port> is the relay this script
-# started.
+# is printed only once the listener on 127.0.0.1:<port> is the forwarder this script
+# started, and the relay answers through it.
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 
@@ -125,6 +128,15 @@ command -v ss >/dev/null || fail "ss (iproute2) is needed to check who listens o
 [ -z "$(ss -Hltn "sport = :$port")" ] || fail "port $port is already in use; choose another with --port"
 
 config="$leaf/tuwunel.toml"
+# The relay's socket. One left by an earlier run of this name (the name is locked, so
+# that run has ended) is removed; anything else there is refused.
+socket="$leaf/relay.sock"
+if [ -e "$socket" ] || [ -L "$socket" ]; then
+  [ -S "$socket" ] && [ ! -L "$socket" ] && [ "$(stat -c %u "$socket")" = "$(id -u)" ] \
+    || fail "$socket is not a socket of yours; nothing done"
+  rm -f -- "$socket"
+fi
+command -v python3 >/dev/null || fail "python3 is needed for the relay's forwarder"
 [ ! -L "$config" ] || fail "$config is a link; nothing written"
 # The database directory handed to the relay: absent (the relay makes it) or a real
 # directory of yours.
@@ -138,8 +150,6 @@ rm -f -- "$config"
 [global]
 server_name = "relay.test"
 database_path = "$db"
-address = ["127.0.0.1"]
-port = $port
 allow_registration = true
 yes_i_am_very_very_sure_i_want_an_open_registration_server_prone_to_abuse = true
 allow_federation = false
@@ -150,6 +160,13 @@ new_user_displayname_suffix = ""
 startup_netburst = false
 log = "warn"
 log_colors = false
+
+# No TCP listener: a Unix socket in the relay's own directory only. The sandbox has no
+# network, so a TCP listener there could not be reached anyway.
+[global.http.listen]
+address = []
+unix_socket_path = "$socket"
+unix_socket_perms = 600
 
 # The known outbound features of the loopback relay are off (#54): federation above;
 # room policy servers, which Tuwunel 2.x enforces by default and which would ask another
@@ -169,33 +186,49 @@ EOF
 # The binary is run as you: checked again (owner, modes up to .relay, its pinned
 # SHA-256) immediately before it is started.
 relay_check_install || fail "the relay is not installed"
-# With an empty environment: Tuwunel reads TUWUNEL_*, CONDUWUIT_* and CONDUIT_* variables
-# over its file (and a config file named by one of them), so an inherited variable could
-# undo what the file above sets (#54). `env` replaces itself with the relay: $! is the
-# relay's own pid.
-setsid env -i "$binary" -c "$config" </dev/null &
+# In the sandbox (scripts/relay-sandbox.sh): no network, an empty environment (Tuwunel
+# reads TUWUNEL_*, CONDUWUIT_* and CONDUIT_* variables over its file, #54), and nothing
+# of the machine but what it needs to run. It ends with this script.
+setsid scripts/relay-sandbox.sh "$leaf" "$binary" -c "$config" </dev/null &
 pid=$!
+fpid=
 stop() {
+  [ -z "$fpid" ] || kill -TERM "$fpid" 2>/dev/null || true
   kill -TERM "$pid" 2>/dev/null || true
+  [ -z "$fpid" ] || wait "$fpid" 2>/dev/null || true
   wait "$pid" 2>/dev/null || true
   echo "local relay stopped"
 }
 trap 'stop; exit 0' INT TERM HUP
 
+for _ in $(seq 1 240); do
+  kill -0 "$pid" 2>/dev/null || fail "the relay did not start"
+  [ -S "$socket" ] && break
+  sleep 0.25
+done
+[ -S "$socket" ] || { stop >/dev/null; fail "the relay did not open its socket"; }
+# The relay's only way in from this machine: 127.0.0.1:<port>, nothing else.
+python3 -I scripts/relay-forward.py --listen "127.0.0.1:$port" --socket "$socket" </dev/null &
+fpid=$!
+
 url="http://127.0.0.1:$port"
 for _ in $(seq 1 240); do
-  kill -0 "$pid" 2>/dev/null || fail "the relay did not start (is port $port in use?)"
-  # Ready only when the listener on 127.0.0.1:<port> belongs to the process started
-  # here, and nothing else listens on that port.
+  kill -0 "$pid" 2>/dev/null || { stop >/dev/null; fail "the relay stopped"; }
+  kill -0 "$fpid" 2>/dev/null || { stop >/dev/null; fail "the forwarder did not start (is port $port in use?)"; }
+  # Ready only when the listener on 127.0.0.1:<port> is the forwarder started here,
+  # nothing else listens on that port, and the relay answers through it.
   found="$(listeners)"
-  if [ -n "$found" ] && ! grep -qv "pid=$pid," <<<"$found" \
+  if [ -n "$found" ] && ! grep -qv "pid=$fpid," <<<"$found" \
      && grep -q "127.0.0.1:$port " <<<"$found" \
      && curl -fsS -o /dev/null "$url/_matrix/client/versions" 2>/dev/null; then
-    echo "local relay ready: $url (Tuwunel $("$binary" --version | awk '{print $2}'), data in $leaf). Ctrl-C stops it."
-    wait "$pid"
-    exit $?
+    echo "local relay ready: $url (Tuwunel $RELAY_VERSION in a sandbox without network, data in $leaf). Ctrl-C stops it."
+    # Until either ends; then both are stopped.
+    rc=0
+    wait -n "$pid" "$fpid" || rc=$?
+    stop >/dev/null
+    exit "$rc"
   fi
-  if [ -n "$found" ] && grep -qv "pid=$pid," <<<"$found"; then
+  if [ -n "$found" ] && grep -qv "pid=$fpid," <<<"$found"; then
     stop >/dev/null
     fail "another process listens on port $port; the relay was stopped and nothing is ready"
   fi
