@@ -20,8 +20,8 @@ network namespace, so they never reach Cloudflare and use no token.
   Workers Scripts: Edit. That permission covers every Worker on the account, so the
   token is given an expiry of a few days and revoked after the deploy.
   `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID` live in Infisical at
-  `comms` / `dev` / `/runtime`. They are injected into the deploy command only, never
-  as arguments.
+  `comms` / `dev` / `/runtime`. They are injected into the deploy command only, one
+  each, with the approved injector, and never passed as arguments.
   - The script refuses if its environment holds any other variable apart from a few
     ordinary, non-secret ones, such as another project secret or a proxy setting.
   - It sends credentials only to Cloudflare's API origin: TLS is verified, proxy
@@ -47,11 +47,21 @@ network namespace, so they never reach Cloudflare and use no token.
    `site/dist-manifest.json`. The script prints all four first and refuses on a
    modified file.
 3. Tell product-lead that the deploy is about to run, with those values.
-4. Deploy, injecting only the two values and nothing else from the project. Use an
-   Infisical path that holds just these two secrets, and a clean environment, for
-   example:
-   `env -i PATH=/usr/bin:/bin HOME="$HOME" infisical run --env=dev --path=<path holding only the two> -- python3 -I scripts/site-deploy.py`
-   If the path holds other secrets, the script refuses and names them.
+4. Deploy, injecting only the two values with the approved injector,
+   `/home/comms/bin/comms-inject`. It reads one named secret from Infisical
+   (`comms` / `dev` / `/runtime`) and exports only that one. Nest it once per value,
+   starting from a clean environment:
+   ```sh
+   env -i PATH=/usr/bin:/bin HOME="$HOME" \
+     /home/comms/bin/comms-inject CLOUDFLARE_API_TOKEN CLOUDFLARE_API_TOKEN -- \
+     /home/comms/bin/comms-inject CLOUDFLARE_ACCOUNT_ID CLOUDFLARE_ACCOUNT_ID -- \
+     python3 -I scripts/site-deploy.py
+   ```
+   The two mappings must be configured in `comms-inject` by the project owner.
+   Alternatively, the owner's isolated-helper pattern can run the deploy without the
+   values ever entering this session. Do not use `infisical run`: it injects every
+   secret at the path. The deploy refuses any environment that holds more than the
+   two values and ordinary variables, and names what else is present.
 5. Check the live site (read-only, no credentials):
    `python3 -I scripts/site-postdeploy-check.py`.
    - Before any request, it validates the reviewed manifest: not empty, canonical

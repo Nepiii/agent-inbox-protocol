@@ -266,7 +266,7 @@ def main(argv=None):
         token, account = os.environ.get("CLOUDFLARE_API_TOKEN", ""), os.environ.get("CLOUDFLARE_ACCOUNT_ID", "")
         if not token or not re.fullmatch(r"[0-9a-f]{32}", account):
             raise Refused("CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID (32 hex characters) must be injected "
-                          "from Infisical (comms / dev / /runtime)")
+                          "with /home/comms/bin/comms-inject (docs/website-deploy.md)")
         others = sorted(k for k in os.environ if k not in ALLOWED_ENV and k not in CREDENTIALS and not k.startswith("LC_"))
         if others:
             raise Refused("the environment must hold only the two credentials and ordinary variables; "
