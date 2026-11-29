@@ -26,13 +26,13 @@ JSON fields:
 |---|---|
 | `code` | One of the codes above |
 | `check` | `disk-guard` |
-| `entry` | The script that ran the check (its first argument, else the calling script's name) |
+| `entry` | The script that ran the check, as one of the fixed labels `ci-check.sh`, `rust-check.sh`, `site-build.sh`, else `unknown` (raw arguments are never printed) |
 | `cwd`, `worktree` | Working directory and the worktree root (`git rev-parse --show-toplevel`) |
 | `filesystem` | Mount point of the working directory's filesystem, or `null` if unreadable |
 | `expected_min_free_mib` | Threshold in MiB |
 | `threshold_source` | `default` or `AIP_DISK_GUARD_MIN_KIB` |
 | `observed_free_mib` | Free space in MiB, or `null` if unreadable |
-| `largest_build_dirs` | Project-local directories that exist in this worktree (`target`, `target/tmp`, `.toolchain`, `.relay`, `.venv-test`, `site/node_modules`, `site/.toolchain`, `site/.npm-cache`, `site/dist`, `site/.astro`), largest first, as `{path, size_mib, owner}`. `owner` names the tool that creates the directory; toolchains and relay data are marked as not build output |
+| `largest_build_dirs` | Project-local directories that exist in this worktree and do not lead outside it through a symlink (`target`, `target/tmp`, `.toolchain`, `.relay`, `.venv-test`, `site/node_modules`, `site/.toolchain`, `site/.npm-cache`, `site/dist`, `site/.astro`), largest first, as `{path, size_mib, owner}`. `owner` names the tool that creates the directory; toolchains and relay data are marked as not build output |
 | `inspect_command` | A read-only command to look before deciding: `du -sh` on those paths, then `df -h .` (only `df -h .` if none exist) |
 | `threshold_override` | `AIP_DISK_GUARD_MIN_KIB`, the variable that overrides the threshold for testing |
 | `exit_status` | The exit status of the check |
@@ -48,18 +48,23 @@ git config aip.failureJournal true          # enable, for this repository
 git config --unset aip.failureJournal       # disable
 ```
 
-The key lives in the repository's local git config, which all its worktrees share. Any
-value other than `true` leaves it off, and then no file is created or touched.
+The key is read from the repository's local git config only (`git config --local`),
+which all its worktrees share; a global or system setting never turns it on. Any value
+other than `true` leaves it off, and then no file is created or touched.
 
-When enabled, a blocked run appends one JSON object per line to
-`$(git rev-parse --git-common-dir)/aip-failures.jsonl`. The file is inside `.git`: it is
-never committed or pushed and stays on the machine.
+When enabled, a blocked run appends one JSON object per line to the fixed path
+`$(git rev-parse --git-common-dir)/aip-failures.jsonl`; no other path is ever written.
+The file is inside `.git`: it is never committed or pushed and stays on the machine.
 
 - Only these fields are written: `ts` (UTC, ISO 8601), `code`, `check`, `entry`,
   `expected_min_free_mib`, `observed_free_mib` and `worktree` (the worktree directory's
   name, not its path). No command output, environment, secrets or paths.
-- Kept to 200 entries and to the last 14 days; writers take an exclusive lock, so
-  concurrent seats do not interleave lines.
+- Retention is applied **when an entry is written**: the file then keeps at most 200
+  entries and drops entries older than 14 days, and existing lines that do not match the
+  schema above are dropped too. Nothing prunes the file between writes, so a checkout
+  that stops failing keeps its last entries until the next blocked run or until someone
+  deletes the file. Writers take an exclusive lock, so concurrent seats do not interleave.
+- Only a regular file with a single name is rewritten. A symlink, a hard-linked file or
+  a directory at that path is refused and left untouched.
 - A successful run writes nothing. If the journal cannot be written, the summary and the
   exit status are unchanged, and one short note is printed.
-- `AIP_FAILURE_LOG` overrides the path, for testing this script only.

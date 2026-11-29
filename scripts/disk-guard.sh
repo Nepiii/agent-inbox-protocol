@@ -12,14 +12,17 @@
 # docs/failure-summaries.md). It lists nothing outside the worktree and deletes nothing.
 #
 # Opt-in failure journal, for agent teams: only if this repository's local git config
-# has aip.failureJournal = true, a blocked run also appends an entry with allowlisted
-# fields (timestamp, code, check, entry point, expected and observed space, worktree
-# name) to $(git rev-parse --git-common-dir)/aip-failures.jsonl, shared by all worktrees,
-# never committed or pushed, kept to 200 entries and 14 days. A clone without the key
-# writes nothing. A failed write never changes the summary or the exit status.
-# AIP_FAILURE_LOG overrides the journal path, for testing this script.
+# has aip.failureJournal = true (read with --local only: a global or system setting
+# never enables it), a blocked run also appends an entry with allowlisted fields
+# (timestamp, code, check, entry point, expected and observed space, worktree name) to
+# the fixed file $(git rev-parse --git-common-dir)/aip-failures.jsonl, shared by all
+# worktrees, never committed or pushed. On each write it keeps at most 200 entries and
+# drops entries older than 14 days; nothing prunes it between writes. A clone without
+# the key writes nothing. A failed write never changes the summary or the exit status.
 #
-# Usage: scripts/disk-guard.sh [ENTRY]   (ENTRY defaults to the calling script's name)
+# Usage: scripts/disk-guard.sh [ENTRY]
+# ENTRY, or else the calling script's name, is reported only if it is one of the known
+# entry points (ci-check.sh, rust-check.sh, site-build.sh); anything else is "unknown".
 set -euo pipefail
 [ "${CI:-}" = "true" ] && exit 0
 
@@ -35,18 +38,22 @@ cwd="$(pwd -P)"
 worktree="$(git rev-parse --show-toplevel 2>/dev/null || pwd -P)"
 common_dir="$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null || true)"
 failure_log=""
-if [ "$(git config --get aip.failureJournal 2>/dev/null || true)" = "true" ]; then
-  failure_log="${AIP_FAILURE_LOG:-${common_dir:+$common_dir/aip-failures.jsonl}}"
+if [ -n "$common_dir" ] && [ "$(git config --local --get aip.failureJournal 2>/dev/null || true)" = "true" ]; then
+  failure_log="$common_dir/aip-failures.jsonl"
 fi
 
-# The entry point: an explicit argument, else the script that called us.
+# The entry point: an explicit argument, else the script that called us; reported only
+# as one of the fixed known labels, never as raw text.
 entry="${1:-}"
 if [ -z "$entry" ] && [ -r "/proc/$PPID/cmdline" ]; then
   while IFS= read -r -d '' arg; do
     case "$arg" in *.sh) entry="$(basename "$arg")"; break ;; esac
   done < "/proc/$PPID/cmdline"
 fi
-entry="${entry:-unknown}"
+case "$entry" in
+  ci-check.sh|rust-check.sh|site-build.sh) ;;
+  *) entry=unknown ;;
+esac
 
 df_line="$(df -Pk . 2>/dev/null | awk 'NR == 2' || true)"
 free_kib="$(awk '{ print $4 }' <<< "$df_line")"
@@ -59,6 +66,8 @@ summary() {
   for path in target target/tmp .toolchain .relay .venv-test site/node_modules \
               site/.toolchain site/.npm-cache site/dist site/.astro; do
     [ -d "$worktree/$path" ] || continue
+    # Never follow a symlink, at any level, out of this worktree.
+    [ "$(cd "$worktree/$path" 2>/dev/null && pwd -P)" = "$(cd "$worktree" && pwd -P)/$path" ] || continue
     kib="$(timeout 20 du -sk "$worktree/$path" 2>/dev/null | awk '{ print $1 }' || true)"
     sizes+="${kib:-0} $worktree/$path"$'\n'
   done
@@ -117,32 +126,54 @@ line = json.dumps(record, sort_keys=True, separators=(",", ":"))
 print("aip-failure: " + line)
 
 # The opt-in journal: allowlisted fields only, bounded by count and age, locked against
-# concurrent seats. A failure to write it changes nothing but one short note.
+# concurrent seats. Only a regular, singly linked file is rewritten; links are never
+# followed. Retained lines must match the schema, or they are dropped. A failure to
+# write changes nothing but one short note.
+CODES = {"infra.disk.low_space", "infra.disk.free_space_unreadable"}
+ENTRIES = {"ci-check.sh", "rust-check.sh", "site-build.sh", "unknown"}
+KEYS = {"ts", "code", "check", "entry", "expected_min_free_mib", "observed_free_mib", "worktree"}
+TS_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
+
+
+def valid(rec, cutoff):
+    try:
+        ts = datetime.datetime.strptime(rec["ts"], TS_FORMAT).replace(tzinfo=datetime.timezone.utc)
+        return (set(rec) == KEYS and ts >= cutoff and rec["code"] in CODES
+                and rec["check"] == "disk-guard" and rec["entry"] in ENTRIES
+                and isinstance(rec["expected_min_free_mib"], int)
+                and (rec["observed_free_mib"] is None or isinstance(rec["observed_free_mib"], int))
+                and isinstance(rec["worktree"], str) and "/" not in rec["worktree"]
+                and len(rec["worktree"]) <= 255)
+    except Exception:  # noqa: BLE001 - anything unexpected is dropped
+        return False
+
+
 if log_path:
     try:
-        import fcntl
+        import fcntl, stat
         now = datetime.datetime.now(datetime.timezone.utc)
-        entry_line = json.dumps({
-            "ts": now.strftime("%Y-%m-%dT%H:%M:%SZ"), "code": code, "check": "disk-guard",
-            "entry": entry, "expected_min_free_mib": need_mib, "observed_free_mib": free_mib,
-            "worktree": os.path.basename(worktree.rstrip("/")),
-        }, sort_keys=True, separators=(",", ":"))
+        new = {"ts": now.strftime(TS_FORMAT), "code": code, "check": "disk-guard", "entry": entry,
+               "expected_min_free_mib": need_mib, "observed_free_mib": free_mib,
+               "worktree": os.path.basename(worktree.rstrip("/"))}
         cutoff = now - datetime.timedelta(days=14)
-
-        def recent(line):
-            try:
-                ts = datetime.datetime.strptime(json.loads(line)["ts"], "%Y-%m-%dT%H:%M:%SZ")
-                return ts.replace(tzinfo=datetime.timezone.utc) >= cutoff
-            except Exception:  # noqa: BLE001 - unreadable entries are dropped
-                return False
-
-        fd = os.open(log_path, os.O_RDWR | os.O_CREAT, 0o600)
+        fd = os.open(log_path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
         with os.fdopen(fd, "r+") as log:
             fcntl.flock(log, fcntl.LOCK_EX)
-            kept = [l for l in log.read().splitlines() if recent(l)][-199:]
+            info = os.fstat(log.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise OSError("journal is not a regular, singly linked file")
+            kept = []
+            for raw in log.read().splitlines():
+                try:
+                    rec = json.loads(raw)
+                except ValueError:
+                    continue
+                if isinstance(rec, dict) and valid(rec, cutoff):
+                    kept.append(json.dumps(rec, sort_keys=True, separators=(",", ":")))
+            kept = kept[-199:]
             log.seek(0)
             log.truncate()
-            log.write("\n".join(kept + [entry_line]) + "\n")
+            log.write("\n".join(kept + [json.dumps(new, sort_keys=True, separators=(",", ":"))]) + "\n")
     except Exception:  # noqa: BLE001 - the journal must never change the outcome
         print("disk-guard: note: the failure journal could not be written")
 PY

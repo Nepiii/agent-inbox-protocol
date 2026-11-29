@@ -3,9 +3,9 @@
 # the low-space case raises the threshold above the free space with
 # AIP_DISK_GUARD_MIN_KIB, and the unreadable case puts a fake `df` first on PATH.
 # A stub directory first on PATH records any call to cargo, rustup, npm or node, to
-# show that nothing expensive starts when the guard blocks. Every run points the journal
-# at its own file (AIP_FAILURE_LOG); the journal is enabled only through git's
-# environment config (GIT_CONFIG_COUNT), never in this repository's real config.
+# show that nothing expensive starts when the guard blocks. The journal tests run in a
+# disposable repository with its own git config and journal; this repository's config
+# and journal are never touched.
 set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 root="$(cd "$here/.." && pwd -P)"
@@ -30,7 +30,7 @@ run() {
   cases=$((cases + 1))
   : > "$base/calls"
   rc=0
-  (cd "$root" && env -u CI PATH="$base/stubs:$PATH" AIP_FAILURE_LOG="$base/failures.jsonl" "${envs[@]}" "$@") \
+  (cd "${RUN_DIR:-$root}" && env -u CI PATH="$base/stubs:$PATH" "${envs[@]}" "$@") \
     >"$base/out" 2>"$base/err" || rc=$?
 }
 check() {  # check NAME CONDITION...
@@ -87,54 +87,118 @@ check "success exits 0" test "$rc" -eq 0
 check "success prints nothing" test ! -s "$base/err"
 check "success logs nothing" test ! -e "$base/failures.jsonl"
 
-# 2b. The opt-in failure journal.
-ENABLE=(GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=aip.failureJournal GIT_CONFIG_VALUE_0=true)
+# 2b. The opt-in failure journal, in a disposable repository. Global git config is
+# isolated per run (GIT_CONFIG_GLOBAL), system config is ignored (GIT_CONFIG_NOSYSTEM).
+repo="$base/repo"
+git init -q "$repo"
+mkdir "$repo/scripts"
+cp "$here/disk-guard.sh" "$repo/scripts/"
+journal="$repo/.git/aip-failures.jsonl"
+: > "$base/global-off"
+printf '[aip]\n\tfailureJournal = true\n' > "$base/global-on"
+G_OFF=(GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL="$base/global-off")
+G_ON=(GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL="$base/global-on")
+local_key() { if [ -n "$1" ]; then git -C "$repo" config --local aip.failureJournal "$1"; else git -C "$repo" config --local --unset aip.failureJournal || true; fi; }
 # shellcheck disable=SC2329  # called indirectly, through check
 journal_ok() {
   python3 -I -c '
 import json, sys
 lines = open(sys.argv[1]).read().splitlines()
 assert len(lines) == int(sys.argv[2]), len(lines)
+for line in lines:
+    rec = json.loads(line)
+    assert set(rec) == {"ts", "code", "check", "entry", "expected_min_free_mib",
+                        "observed_free_mib", "worktree"}, sorted(rec)
+    assert "/" not in rec["worktree"] and rec["entry"] in ("ci-check.sh", "rust-check.sh", "site-build.sh", "unknown")
 last = json.loads(lines[-1])
-assert set(last) == {"ts", "code", "check", "entry", "expected_min_free_mib",
-                     "observed_free_mib", "worktree"}, sorted(last)
 assert last["code"] == "infra.disk.low_space" and last["ts"].endswith("Z")
-assert "/" not in last["worktree"], last["worktree"]' "$base/failures.jsonl" "$1"
+assert last["entry"] == sys.argv[3], last["entry"]' "$journal" "$1" "${2:-ci-check.sh}"
 }
-rm -f "$base/failures.jsonl"
-run "default writes nothing" AIP_DISK_GUARD_MIN_KIB=$huge -- scripts/disk-guard.sh log-test
-check "default blocked run exits 1" test "$rc" -eq 1
-check "default (key unset) writes no journal" test ! -e "$base/failures.jsonl"
-run "enabled success" "${ENABLE[@]}" AIP_DISK_GUARD_MIN_KIB=1 -- scripts/disk-guard.sh log-test
-check "enabled success writes nothing" test ! -e "$base/failures.jsonl"
-run "enabled blocked" "${ENABLE[@]}" AIP_DISK_GUARD_MIN_KIB=$huge -- scripts/disk-guard.sh log-test
-check "enabled blocked exits 1" test "$rc" -eq 1
-check "enabled blocked writes exactly one allowlisted entry" journal_ok 1
-run "enabled blocked again" "${ENABLE[@]}" AIP_DISK_GUARD_MIN_KIB=$huge -- scripts/disk-guard.sh log-test
-check "a second blocked run appends one more" journal_ok 2
-python3 -I -c '
-import json, sys
-old = [json.dumps({"ts": "2020-01-01T00:00:00Z", "code": "old"})] * 10
-new = [json.dumps({"ts": "2099-01-01T00:00:00Z", "code": "keep", "i": i}) for i in range(250)]
-open(sys.argv[1], "w").write("\n".join(old + new) + "\n")' "$base/failures.jsonl"
-run "retention" "${ENABLE[@]}" AIP_DISK_GUARD_MIN_KIB=$huge -- scripts/disk-guard.sh log-test
-check "retention keeps 200 entries and drops ones older than 14 days" journal_ok 200
 # shellcheck disable=SC2329  # called indirectly, through check
-no_old_entries() { ! grep -q "2020-01-01" "$base/failures.jsonl"; }
-check "retention dropped the old entries" no_old_entries
-mkdir -p "$base/not-a-file.jsonl"
-run "unwritable journal" "${ENABLE[@]}" AIP_DISK_GUARD_MIN_KIB=$huge AIP_FAILURE_LOG="$base/not-a-file.jsonl" -- scripts/disk-guard.sh log-test
-check "unwritable journal keeps exit status 1" test "$rc" -eq 1
-check "unwritable journal keeps the summary" grep -q '^aip-failure: ' "$base/err"
-check "unwritable journal adds one short note" test "$(grep -c 'failure journal could not be written' "$base/err")" -eq 1
+no_journal() { test ! -e "$journal"; }
+RUN_DIR="$repo"
+
+local_key ""
+run "key unset" "${G_OFF[@]}" AIP_DISK_GUARD_MIN_KIB=$huge -- scripts/disk-guard.sh ci-check.sh
+check "key unset: blocked run exits 1" test "$rc" -eq 1
+check "key unset: no journal" no_journal
+run "global-only true" "${G_ON[@]}" AIP_DISK_GUARD_MIN_KIB=$huge -- scripts/disk-guard.sh ci-check.sh
+check "global-only true: no journal" no_journal
+local_key false
+run "local false, global true" "${G_ON[@]}" AIP_DISK_GUARD_MIN_KIB=$huge -- scripts/disk-guard.sh ci-check.sh
+check "local false: no journal" no_journal
+local_key true
+run "local true, success" "${G_OFF[@]}" AIP_DISK_GUARD_MIN_KIB=1 -- scripts/disk-guard.sh ci-check.sh
+check "local true, success: no journal" no_journal
+run "local true, blocked" "${G_OFF[@]}" AIP_DISK_GUARD_MIN_KIB=$huge -- scripts/disk-guard.sh ci-check.sh
+check "local true, blocked: exits 1" test "$rc" -eq 1
+check "local true, blocked: exactly one allowlisted entry" journal_ok 1
+canary="aip-canary-entry; echo injected"
+run "raw entry text" "${G_OFF[@]}" AIP_DISK_GUARD_MIN_KIB=$huge -- scripts/disk-guard.sh "$canary"
+check "raw entry: journal stores 'unknown'" journal_ok 2 unknown
+# shellcheck disable=SC2329  # called indirectly, through check
+no_canary() { ! grep -q 'aip-canary-entry' "$base/err" "$journal"; }
+check "raw entry: text appears nowhere" no_canary
+
+# Retention on write: 200 entries, nothing older than 14 days, schema enforced on old lines.
+python3 -I -c '
+import datetime, json, sys
+now = datetime.datetime.now(datetime.timezone.utc)
+fmt = lambda d: d.strftime("%Y-%m-%dT%H:%M:%SZ")
+def rec(ts, **extra):
+    r = {"ts": fmt(ts), "code": "infra.disk.low_space", "check": "disk-guard", "entry": "ci-check.sh",
+         "expected_min_free_mib": 3072, "observed_free_mib": 100, "worktree": "w"}
+    r.update(extra); return json.dumps(r)
+old = [rec(now - datetime.timedelta(days=20))] * 10
+bad = [rec(now - datetime.timedelta(hours=2), extra_field="x"), rec(now - datetime.timedelta(hours=2), worktree="/abs/path"),
+       rec(now - datetime.timedelta(hours=2), entry="rm -rf /"), "not json"]
+new = [rec(now - datetime.timedelta(hours=1)) for _ in range(250)]
+open(sys.argv[1], "w").write("\n".join(old + bad + new) + "\n")' "$journal"
+run "retention" "${G_OFF[@]}" AIP_DISK_GUARD_MIN_KIB=$huge -- scripts/disk-guard.sh ci-check.sh
+check "retention: 200 entries, all allowlisted" journal_ok 200
+# shellcheck disable=SC2329  # called indirectly, through check
+no_old_or_bad() { ! grep -qE 'extra_field|/abs/path|rm -rf|not json' "$journal" && python3 -I -c '
+import datetime, json, sys
+cut = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=14)
+for l in open(sys.argv[1]):
+    ts = datetime.datetime.strptime(json.loads(l)["ts"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc)
+    assert ts >= cut' "$journal"; }
+check "retention: old and malformed lines dropped" no_old_or_bad
+
+# Only a regular, singly linked file is written; links are never followed.
+outside="$base/outside.jsonl"
+printf 'keep\n' > "$outside"
+rm -f "$journal"; ln -s "$outside" "$journal"
+run "symlinked journal" "${G_OFF[@]}" AIP_DISK_GUARD_MIN_KIB=$huge -- scripts/disk-guard.sh ci-check.sh
+check "symlinked journal: exit 1" test "$rc" -eq 1
+check "symlinked journal: one note" test "$(grep -c 'failure journal could not be written' "$base/err")" -eq 1
+check "symlinked journal: target untouched" test "$(cat "$outside")" = "keep"
+rm -f "$journal"; ln "$outside" "$journal"
+run "hard-linked journal" "${G_OFF[@]}" AIP_DISK_GUARD_MIN_KIB=$huge -- scripts/disk-guard.sh ci-check.sh
+check "hard-linked journal: other name untouched" test "$(cat "$outside")" = "keep"
+rm -f "$journal"; mkdir "$journal"
+run "directory journal" "${G_OFF[@]}" AIP_DISK_GUARD_MIN_KIB=$huge -- scripts/disk-guard.sh ci-check.sh
+check "directory journal: exit 1 and summary kept" grep -q '^aip-failure: ' "$base/err"
+check "directory journal: exit status 1" test "$rc" -eq 1
+rmdir "$journal"
+
+# A scan target that is a symlink out of the worktree is never listed.
+mkdir -p "$base/elsewhere"
+ln -s "$base/elsewhere" "$repo/target"
+local_key ""
+run "symlinked target" "${G_OFF[@]}" AIP_DISK_GUARD_MIN_KIB=$huge -- scripts/disk-guard.sh ci-check.sh
+# shellcheck disable=SC2329  # called indirectly, through check
+target_not_listed() { ! grep -q "$base/elsewhere\|$repo/target" "$base/err"; }
+check "symlinked target is not listed" target_not_listed
+unset RUN_DIR
 
 # 3. Unreadable free space: its own code.
 mkdir "$base/fakedf"
 printf '#!/bin/sh\necho "Filesystem 1024-blocks Used Available Capacity Mounted on"\necho "broken - - - - /"\n' > "$base/fakedf/df"
 chmod +x "$base/fakedf/df"
-run "unreadable" PATH="$base/fakedf:$base/stubs:/usr/bin:/bin" -- scripts/disk-guard.sh check-test
+run "unreadable" PATH="$base/fakedf:$base/stubs:/usr/bin:/bin" -- scripts/disk-guard.sh rust-check.sh
 check "unreadable exits 1" test "$rc" -eq 1
-check "unreadable code" grep -q 'disk-guard \[infra.disk.free_space_unreadable\]: check-test' "$base/err"
+check "unreadable code" grep -q 'disk-guard \[infra.disk.free_space_unreadable\]: rust-check.sh' "$base/err"
 json > "$base/fields" 2>/dev/null || true
 check "unreadable JSON code" grep -qx 'code="infra.disk.free_space_unreadable"' "$base/fields"
 check "unreadable JSON observed is null" grep -qx 'observed_free_mib=null' "$base/fields"
