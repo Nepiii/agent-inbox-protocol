@@ -2,7 +2,8 @@
 
 Status: **proposed**. Provisional until the Product Lead and the owner accept it and the
 reviewer has checked its claims. Sources retrieved 2026-11-28; section 5a and the SDK
-row of section 3 updated 2026-11-29. Synthetic data only.
+row of section 3 updated 2026-11-29; section 5b (test relay) and section 8 (the
+re-examination before any release, #44) added 2026-11-29. Synthetic data only.
 
 This record is a merge condition for the transport implementation (issue #4). It
 compares three realistic options. It is not a defence of the option already in the spec:
@@ -243,6 +244,10 @@ exact-head review hold the result.
 
 ## 6. When to reopen
 
+The triggers for the next release are in section 8.4; this list is kept as it was
+written for the pilot.
+
+
 - XMTP's self-hosted SDK and backend reach a stable release, or an audit of them is
   published.
 - The #4 tests show the pinned Matrix SDK does not meet T7.
@@ -270,3 +275,76 @@ rules.
 
 [Recommendation 001](../recommendations/001-acp-a2a-review.md) explains why A2A's own
 transport was not used. It does not by itself justify Matrix; this record does that.
+
+## 8. Re-examination before any release (2026-11-29, #44)
+
+Section 1 required XMTP to be re-examined before any release. This is that
+re-examination, from primary sources only, as of 2026-11-29. Nothing was installed or
+run for it: every item was read from a specification, an official repository, release
+or registry metadata, or an audit report. XMTP's documentation was read at the source
+of xmtp.org, `apps/docs` and `docs/specs` in
+[xmtp/libxmtp](https://github.com/xmtp/libxmtp) at `main` commit `18955abd48`
+(2026-11-23, the newest on `main`); its code at tag `backend-8.0.0-rc5` (commit
+`690af7ce11`). Each row says what was verified; what is inferred is marked as such.
+
+### 8.1 Outcome
+
+**Keep Matrix, with named reopen triggers for the next release (8.4).** XMTP's
+self-hosted stack is still published only as pre-releases; has no published Rust SDK,
+so a Rust agent would need git dependencies, which the dependency gate refuses; builds
+in its own workspace with a modified MPL-2.0 fork that the policy refuses as well; has
+no audit of the version that would be used; and, as documented, adds a peer's new
+installation to a conversation automatically. Pairing needs more than learning of that:
+no key may reach a device the owner did not approve, even one the agent has not
+noticed yet (P5, B7), and nothing documented holds the change for the agent to decide. Matrix's position is
+unchanged on every criterion below, except that its test relay had to move to a
+supported release (section 5b, #54). The reasons in section 4 for treating Matrix's
+costs as costs still hold.
+
+### 8.2 Comparison as of 2026-11-29
+
+| Criterion | Matrix (pinned SDK, Tuwunel test relay) | XMTP (self-hosted, v8) |
+|---|---|---|
+| Stable self-hosted availability | Stable. Tuwunel 2.1.0 (2026-11-26, not a pre-release), Apache-2.0; 1.9.4 gets no fixes ([SECURITY.md](https://github.com/matrix-construct/tuwunel/blob/v2.1.0/SECURITY.md)), so the test relay moved (5b). Specification v1.19 is current (2026-07-08; `spec.matrix.org/v1.20/` answers 404). | Pre-release only. The only backend releases are `backend-8.0.0-rc1` to `rc5` (2026-10-07 to 2026-11-16), all marked pre-release, plus two `1.12.0-dev` builds; no non-rc 8.x tag. `rc5` is not on `main` (diverged: 6 ahead, 16 behind). The docs recommend **rc4** ("Use 8.0.0-rc4 for Browser, Node, React Native, Kotlin, Swift, Agent, and the backend", `migrate-to-self-hosted.mdx`), and say "There is no supported in-place upgrade path yet, so a schema change can require a fresh database" (`deploy/overview.md`). |
+| Published Rust SDK | `matrix-sdk-crypto`, `-common`, `-sqlite` 0.20.0 and `vodozemac` 0.11.2 are the newest on crates.io (none newer, none of these yanked). | None. `xmtp_mls`, `xmtp_id` and `xmtp_sdk` do not exist on crates.io; the workspace sets `publish = false` at rc5; `xmtp_sdk` is described as a "UniFFI facade". The docs name five platform SDKs ("All five platform SDKs use `conversations.syncAll`", `sdk/sync.mdx`), none in Rust. npm `@xmtp/node-sdk`: `latest` 6.1.1 (the previous network), `prerelease` 8.0.0-rc5. A Rust agent would therefore depend on the v8 crates by git revision, which the dependency gate refuses: it admits crates.io sources only (`scripts/dependency_audit.py`). |
+| Audits | Unchanged: the only public audit found is Least Authority's vodozemac report, final 30 March 2022 (it resolves; the vodozemac README at 0.11.2 still cites it). None found for `matrix-sdk-crypto` (its README does not mention one). | Unchanged: NCC Group's review of the MLS implementation, report of 9 December 2024 (it resolves). The XMTP site itself says "The 2024 audit does not certify every subsequent change or deployment." None found for v8 or the self-hosted backend. |
+| What the relay sees | Unchanged (section 9 of the protocol; threat model 3.1): sender, room, event ID, timestamps, sizes and device keys in cleartext. No released specification hides this metadata. | Unchanged: "The backend operator can observe topic identifiers, request timing, request size, and client connection metadata." MLS PrivateMessage framing hides the sender of group messages; the backend "does not verify MLS group membership or MLS signatures on group messages", sees Welcome recipients ("how many groups a user was invited to") and can analyse "query patterns per IP address" (`protocol/security.md`). It is also trusted for the order of the identity log: "A client trusts the backend for the order of an association log it first reads." (IDENT). |
+| Store and forward, both ends offline | Unchanged: room events are stored; to-device messages are kept until delivered; retention is server configuration (no specification rule). | Retention per envelope kind, default `group_message_seconds = 7776000` (90 days) (CONF); identity updates, commits and proposals are exempt: "An exempt envelope is never deleted" (OPS). Deletion at expiry is not implemented: "Deletion of an envelope after its expiry is not performed today", and "a row past its expiry stays readable for as long as the database keeps it" (OPS). |
+| Identity and device changes | The pinned SDK reports a changed identity at 0.20.0 (`IdentityState::PinViolation`, `VerificationViolation` on docs.rs); the agent halts the pairing on a change and sends room keys only to the pinned device (sections 5, 5a). | A new installation of a peer is added to the group by **any member**, by rule: GMOD-029 "the client MUST publish a membership change that raises the entry to that sequence id and makes the expected additions and removals", and "No bound applies while all members are offline" (GMOD). Apps get events for their **own** installations (`identity.own_installation_added`, `_revoked`) and for inbox membership (`conversation.membership_changed`), not for another inbox's installations (EVENT). The group permission policies govern inboxes (`insert_policy`, `delete_policy` of the membership component), not a member's installations (PERM). *Inferred:* the most an agent could do from the documented interfaces is notice the change by reading the identity state and then stop the conversation itself. That is not the pairing guarantee: P5 and B7 also mean that no key reaches a device the owner did not approve, including one the agent has not noticed yet. Under the documented behaviour, a membership refresh admits the new installation without waiting for the app. Whether XMTP can be used so that the agent holds such a change, or the sending of keys, until it has verified the pin was not examined. |
+| Multi-device | One device per agent (decision Q4); a second device of the peer gets no room key. | "Each installation has independent keys and local state. The default limit is 10 installations per inbox." (`protocol/identity.md`); the limit is a "client-side ceiling" and "No validator rejects an update for exceeding it" (IDENT). History moves only by an archive the app exports: "Import does not grant MLS membership or provide group secrets." (`sdk/backups.mdx`). |
+| Licence and dependency fit | Apache-2.0 crates; the same seven MPL-2.0 crates as in section 5a, all unmodified crates.io crates, which the policy admits (`scripts/dependency-policy.json`). The dependency gate passes on `main`. | libxmtp is MIT. Its workspace replaces `hpke-rs` from crates.io with a **modified fork**: `[patch.crates-io]` points `hpke-rs`, `hpke-rs-crypto`, `hpke-rs-libcrux` and `hpke-rs-rust-crypto` at `github.com/xmtp/hpke-rs` rev `78103b0286` ("xmtp/hpke-rs fork of v0.6.1 with the patched libcrux KEM"), whose manifest says `license = "MPL-2.0"` and which is a fork of `celabshq/hpke-rs`, 4 commits ahead. The policy admits MPL-2.0 for unmodified crates.io crates only, so that fork is refused today, whatever else is decided about MPL-2.0. This concerns builds rooted in XMTP's own workspace (its bindings and backend). A Rust agent depending on the v8 crates would **not** inherit the patch: "Cargo only looks at the patch settings in the `Cargo.toml` manifest at the root of the workspace. Patch settings defined in dependencies will be ignored." ([Cargo Reference, Overriding Dependencies](https://doc.rust-lang.org/cargo/reference/overriding-dependencies.html)). It would build against crates.io `hpke-rs` unless it repeated the patch, and the dependency gate refuses a `[patch]` as it refuses a git source. Whether the v8 crates work against unpatched crates.io `hpke-rs` was not examined. |
+| Migration cost for this code | None. | Spec sections 5 to 8 and the code that implements them do not depend on Matrix: `envelope`, `inbox`, `owner`, `release`, `requester`, `endpoint`, `bridge` and `storedir`, about 8,500 lines, and about 6,100 lines of their tests would stay. Replaced: the Matrix binding, `agent.rs` (about 2,950 lines of identity, pairing, binding and encryption), `transport.rs` (the client-API calls) and `pairing.rs`; the stored-event shape in `queue.rs` (its ordering and deadline rules would carry over); the relay-facing parts of `cli.rs`; spec sections 3, 4, 4.1 and 9 and threat model 3.1; about 5,600 lines of relay-bound tests, including every T7 and SDK-behaviour test; the test relay (a backend plus PostgreSQL 17 instead of one binary). New identity material per agent: an Ethereum key or a passkey as recovery identifier. |
+
+### 8.3 What stays true from section 1
+
+Matrix is chosen for maturity and operability, not for having the stronger security
+properties: XMTP's MLS design is still the one built for post-compromise security and
+hides the per-message sender from the relay (section 3). Section 4's costs of Matrix
+stay costs, and the documentation must not present the stack as audited.
+
+### 8.4 Reopen triggers for the next release
+
+Reopen this decision when any of these is true:
+
+1. **XMTP self-hosted becomes stable**: a backend release and the SDK a Rust agent
+   would use that are not pre-releases, with a supported upgrade path.
+2. **A Rust client for it is published**, or can be built from unmodified crates.io
+   dependencies, so that it passes the dependency policy without an exception.
+3. **A public audit covers what would be run**: XMTP v8 and its self-hosted backend, or,
+   for Matrix, `matrix-sdk-crypto`.
+4. **XMTP can hold a peer's new installation for the agent's decision**: a documented
+   way for the agent to keep a new installation of the peer out of the conversation, and
+   out of any key material, until it has verified the pin, so that P5 and B7 hold for a
+   device the agent has not seen as well as for one it has. A prompt notification alone
+   is a reason to look again, not this; the capability must be shown working before
+   adoption.
+5. **The pilot needs a hosted or shared relay, or multi-device agents** (as in section
+   6): both weigh against Matrix's metadata exposure and its single-device pin.
+6. **The pinned Matrix stack loses support**: an advisory without a fix the pinned SDK
+   accepts, the pinned SDK or the test relay no longer maintained, or a specification
+   change that the pinned SDK does not follow.
+7. **MLS ships for Matrix** in a released specification and in the SDK
+   (MSC2883, MSC4038, MSC4244 and MSC4256 are all open, unmerged, as of 2026-11-29).
+
+Related: the test relay's move to Tuwunel 2.1.0 is section 5b (#54); enforced egress
+control for a relay across machines is a requirement of #47.
