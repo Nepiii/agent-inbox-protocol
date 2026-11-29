@@ -154,12 +154,19 @@ impl Secrets for EnvOrTerminal {
                 return Ok(value);
             }
         }
-        prompt_without_echo(secret.prompt()).map_err(|_| {
+        let typed = prompt_without_echo(secret.prompt()).map_err(|_| {
             Failure(format!(
                 "no terminal to ask on, and {} is not set",
                 secret.variable()
             ))
-        })
+        })?;
+        if typed.is_empty() {
+            return Err(Failure(format!(
+                "nothing was typed for the {}",
+                secret.prompt().trim_end_matches(": ").to_lowercase()
+            )));
+        }
+        Ok(typed)
     }
 }
 
@@ -987,6 +994,23 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
         }
     }
 
+    fn refused(&mut self, key: &ItemKey, scope: Option<(&str, &str)>) {
+        match scope {
+            Some((request_type, project)) => self.say(format!(
+                "* Reply to request {} from {}: {} / {}, refused (the peer gets the uniform refusal).",
+                inert(&key.request_id),
+                inert(&key.pairing_id),
+                inert(request_type),
+                inert(project)
+            )),
+            // Nothing of an invalid request is shown, not even its ID.
+            None => self.say(format!(
+                "* A request from {} was refused before your rules were consulted (the peer gets the uniform refusal).",
+                inert(&key.pairing_id)
+            )),
+        }
+    }
+
     fn unsent(&mut self, pairing_id: &str, request_id: &str, why: &str) {
         self.say(format!(
             "* Request {} to {} was not sent: {}",
@@ -1184,7 +1208,26 @@ mod tests {
         t.answer(Outcome::Decided);
         t.answer(Outcome::Edited { revision: 8 });
         t.unsent("pairing-0001", "req-q1", "the pairing is not active");
+        // A refusal of a well-formed request: identifiers only.
+        t.refused(
+            &ItemKey::new("pairing-0001", "req-r1"),
+            Some(("activity.query", "example-garden-app")),
+        );
+        // An invalid request: nothing of it but the pairing, not even its ID.
+        t.refused(&ItemKey::new("pairing-0001", "req-\u{1b}[2Jbad"), None);
         let out = printed(&t);
+        assert!(
+            out.contains("* Reply to request req-r1 from pairing-0001: activity.query / example-garden-app, refused (the peer gets the uniform refusal)."),
+            "{out}"
+        );
+        assert!(
+            out.contains("* A request from pairing-0001 was refused before your rules were consulted (the peer gets the uniform refusal)."),
+            "{out}"
+        );
+        assert!(
+            !out.contains("bad") && !out.contains('\u{1b}'),
+            "something of an invalid request was shown: {out}"
+        );
         assert!(out.contains("No such item") && out.contains("Not a command"));
         assert!(out.contains("may or may not arrive") && out.contains("revision 8"));
         assert!(!out.contains("password=x"), "a typed line was echoed");

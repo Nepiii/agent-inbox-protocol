@@ -352,6 +352,7 @@ struct Script {
     answers: Vec<(OffsetDateTime, Outcome)>,
     arrived: Vec<agent_inbox::owner::Arrival>,
     settled: Vec<(OffsetDateTime, ItemKey, Released)>,
+    refused: Vec<(ItemKey, Option<(String, String)>)>,
     clock: Clock,
 }
 
@@ -361,6 +362,12 @@ impl Console for Script {
     }
     fn settled(&mut self, key: &ItemKey, released: Released) {
         self.settled.push((self.clock.now(), key.clone(), released));
+    }
+    fn refused(&mut self, key: &ItemKey, scope: Option<(&str, &str)>) {
+        self.refused.push((
+            key.clone(),
+            scope.map(|(t, p)| (t.to_owned(), p.to_owned())),
+        ));
     }
     async fn next(&mut self) -> Option<Command> {
         let when = self.todo.front()?.0;
@@ -382,6 +389,8 @@ struct Bench {
     settled: Vec<(OffsetDateTime, ItemKey, Released)>,
     /// Answers the loop passed to the console, in the last run.
     arrived: Vec<agent_inbox::owner::Arrival>,
+    /// Refusals the loop reported to the console, in the last run.
+    refused: Vec<(ItemKey, Option<(String, String)>)>,
 }
 
 fn bench(name: &str) -> Bench {
@@ -417,6 +426,7 @@ fn bench(name: &str) -> Bench {
         read,
         settled: Vec::new(),
         arrived: Vec::new(),
+        refused: Vec::new(),
     }
 }
 
@@ -461,6 +471,7 @@ impl Bench {
             answers: Vec::new(),
             arrived: Vec::new(),
             settled: Vec::new(),
+            refused: Vec::new(),
             clock,
         };
         self.owner
@@ -468,6 +479,7 @@ impl Bench {
             .await;
         self.settled = script.settled;
         self.arrived = script.arrived;
+        self.refused = script.refused;
         script.answers
     }
 }
@@ -1526,5 +1538,44 @@ async fn handling_a_request_settles_other_held_replies() {
         b.owner.alerts().0,
         1,
         "one alert, for the one reply that was held"
+    );
+}
+
+/// What the owner is shown of a refusal follows how far the request got. One that the
+/// rules refuse reached the rule table: its type and project are reported. One that is
+/// well formed but outside its validity (R3) was refused before that: nothing of it is
+/// reported but the pairing, although its type and project parse.
+#[tokio::test(start_paused = true)]
+async fn a_refusal_shows_type_and_project_only_for_a_request_that_reached_the_rules() {
+    let mut b = bench("refusal-display");
+    let mut denied = example("request")["content"]["body"]["message"].clone();
+    denied["messageId"] = json!("req-a1");
+    denied["parts"] = json!([{ "text": "What did the owner work on?" }]);
+    denied["metadata"]["urn:agent-inbox:v0:request"]["type"] = json!("activity.query");
+    let mut expired = billing("req-x1");
+    expired["metadata"]["urn:agent-inbox:v0:request"]["createdAt"] = json!("2030-02-12T09:00:00Z");
+    expired["metadata"]["urn:agent-inbox:v0:request"]["expiresAt"] = json!("2030-02-12T09:30:00Z");
+    b.wire
+        .borrow_mut()
+        .news
+        .push_back((vec![denied, expired], false));
+    b.run(vec![("2030-02-12T10:02:00Z", Command::Stop)]).await;
+    let mut refused = b.refused.clone();
+    refused.sort_by_key(|(k, _)| k.request_id.clone());
+    assert_eq!(
+        refused,
+        [
+            (
+                key("req-a1"),
+                Some(("activity.query".to_owned(), "example-garden-app".to_owned()))
+            ),
+            (key("req-x1"), None),
+        ],
+        "{:?}",
+        b.refused
+    );
+    assert!(
+        b.read.lock().unwrap().is_empty(),
+        "a fact was read for a refused request"
     );
 }

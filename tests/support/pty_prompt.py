@@ -5,6 +5,8 @@ Modes:
   both-prompted      no secret in the environment; both are typed
   password-injected  the account password is in the environment; the passphrase is typed
   invalid-passphrase the passphrase variable holds bytes that are not valid text
+  empty-passphrase   only Enter is typed at the passphrase prompt
+  pair-accept        `pair accept`: the line to paste is asked for by name, first
 Prints one JSON object. Synthetic values only. Test helper; not part of the program.
 """
 import json
@@ -28,6 +30,8 @@ elif mode == "invalid-passphrase":
 
 pid, fd = pty.fork()
 if pid == 0:
+    if mode == "pair-accept":
+        os.execve(binary, [binary, "--dir", directory, "pair", "accept"], env)
     os.execve(binary, [binary, "--dir", directory, "init", "--relay", relay, "--user", "synthetic"], env)
 
 seen = b""
@@ -57,7 +61,19 @@ def echo_on():
 
 
 result = {"mode": mode}
-if mode == "invalid-passphrase":
+if mode == "pair-accept":
+    result["asked"] = read_until(b"Paste the invite, then press Enter:")
+    result["secret_prompt_first"] = b"passphrase: " in seen or b"password: " in seen
+    os.write(fd, b"not an invite\n")
+    result["refused"] = read_until(b"that is not an invite")
+elif mode == "empty-passphrase":
+    result["prompt1"] = read_until(b"Store passphrase: ")
+    os.write(fd, b"\n")
+    result["refused"] = read_until(b"nothing was typed for the store passphrase")
+    read_until(b"\x00", 1)
+    result["prompt2"] = b"Relay account password: " in seen
+    result["echo_after"] = echo_on()
+elif mode == "invalid-passphrase":
     read_until(b"\x00", 5)
     result["prompted"] = b"passphrase: " in seen or b"password: " in seen
     result["named"] = b"AGENT_INBOX_STORE_PASSPHRASE" in seen

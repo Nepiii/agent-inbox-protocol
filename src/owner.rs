@@ -243,7 +243,15 @@ pub trait Console {
     fn arrived(&mut self, _arrival: Arrival) {}
     /// A request this owner asked to send will not be sent.
     fn unsent(&mut self, _pairing_id: &str, _request_id: &str, _why: &str) {}
+    /// A request was refused without anything being composed: the uniform refusal is
+    /// owed to the peer. `scope` is the type and project of a well-formed request (for
+    /// example one the rules refuse), and `None` for an invalid one, of which nothing is
+    /// to be shown but the pairing.
+    fn refused(&mut self, _key: &ItemKey, _scope: Option<(&str, &str)>) {}
 }
+
+/// The most refusals kept for [`Console::refused`] between two turns of the loop.
+const MAX_REFUSALS_KEPT: usize = 64;
 
 /// The most of the owner's own questions that may be open at one time, waiting to be
 /// committed or waiting for an answer.
@@ -268,6 +276,7 @@ pub struct Owner<A: AlertSurface, C: Channel> {
     asked: std::collections::BTreeMap<(String, String), OffsetDateTime>,
     /// Requests that will not be sent, until the console is told.
     unsent: Vec<(String, String, String)>,
+    refused: Vec<(ItemKey, Option<(String, String)>)>,
     clock: Box<dyn Fn() -> OffsetDateTime>,
     task_ids: Box<dyn FnMut() -> String>,
 }
@@ -298,6 +307,7 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
             asks: Vec::new(),
             asked: std::collections::BTreeMap::new(),
             unsent: Vec::new(),
+            refused: Vec::new(),
             channel,
             clock: Box::new(clock),
             task_ids: Box::new(task_ids),
@@ -525,6 +535,9 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
             for (pairing_id, request_id, why) in std::mem::take(&mut self.unsent) {
                 console.unsent(&pairing_id, &request_id, &why);
             }
+            for (key, scope) in std::mem::take(&mut self.refused) {
+                console.refused(&key, scope.as_ref().map(|(t, p)| (t.as_str(), p.as_str())));
+            }
             let now = (self.clock)();
             listen_after = listen_after.filter(|t| now < *t);
             deliver_after = deliver_after.filter(|t| now < *t);
@@ -620,6 +633,10 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
                 Woke::Command(None | Some(Command::Stop)) => {
                     for (key, released) in self.desk.take_finished() {
                         console.settled(&key, released);
+                    }
+                    for (key, scope) in std::mem::take(&mut self.refused) {
+                        console
+                            .refused(&key, scope.as_ref().map(|(t, p)| (t.as_str(), p.as_str())));
                     }
                     return;
                 }
@@ -746,8 +763,16 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
                 {
                     return Outcome::Failed("a question with this ID is already open".into());
                 }
-                let (Some(until), false) = (until, self.line.gone(&pairing_id)) else {
-                    return Outcome::Failed("the question has no valid deadline or pairing".into());
+                if self.line.gone(&pairing_id) {
+                    return Outcome::Failed(
+                        "that pairing is not active (unknown, revoked or halted); nothing was sent"
+                            .into(),
+                    );
+                }
+                let Some(until) = until else {
+                    return Outcome::Failed(
+                        "the question has no valid deadline; nothing was sent".into(),
+                    );
                 };
                 // Asked from this moment: an answer can come as soon as a commit has
                 // gone through, also before this loop has noted that it did.
@@ -850,13 +875,13 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
         }
         let now = (self.clock)();
         let task_id = (self.task_ids)();
-        let handled = {
+        let (handled, admitted) = {
             let mut responder = Responder {
                 facts: &self.facts,
                 rules: &self.rules,
                 markers: &mut self.markers,
             };
-            responder.handle(pairing_id, message, now, &task_id)?
+            responder.handle_admitted(pairing_id, message, now, &task_id)?
         };
         Ok(match handled {
             Handled::NoResponse => Admitted::NoResponse,
@@ -870,7 +895,16 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
                     .unwrap_or_default();
                 // The request's own deadline only if R3 accepted it; otherwise short.
                 let not_after = crate::inbox::answer_deadline(message, now);
-                self.desk.refuse(pairing_id, request_id, not_after);
+                if self.desk.refuse(pairing_id, request_id, not_after) {
+                    // For the owner's screen: type and project only of a request that
+                    // passed step 2 and reached the rule table; nothing of one refused
+                    // before that (malformed, outside its validity, behind the barrier).
+                    if self.refused.len() >= MAX_REFUSALS_KEPT {
+                        self.refused.remove(0);
+                    }
+                    self.refused
+                        .push((ItemKey::new(pairing_id, request_id), admitted));
+                }
                 Admitted::Refused
             }
             Handled::Release(item) => {

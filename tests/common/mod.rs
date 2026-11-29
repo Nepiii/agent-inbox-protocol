@@ -3,6 +3,8 @@
 //! Everything here is synthetic: accounts, passwords and content are made up per run.
 #![allow(dead_code)]
 
+pub mod process;
+
 use std::{
     net::TcpListener,
     path::{Path, PathBuf},
