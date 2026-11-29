@@ -75,8 +75,12 @@ Matrix references are to
      are stored with the pairing they belong to; they are never cleared while the
      pairing exists.
   6. If the marks of a pairing are missing, unreadable or cannot be written, the agent
-     accepts nothing for that pairing and halts it. A new pairing uses a new room, so
-     the old sessions are not accepted for it (B4). A store restored from an older copy
+     accepts nothing for that pairing and halts it. A new pairing uses a new room (P9),
+     so the old sessions are not accepted for it (B4). The store has one writer at a
+     time: a second agent instance on the same store is refused. If the pairing state is
+     gone while the key store survives, the agent does not start as if it were new. If
+     a mark cannot be written, the agent stops admitting and sending altogether until
+     it is restarted. A store restored from an older copy
      cannot be detected by the agent; that is a compromise of the owner's machine
      (threat model R-5).
 
@@ -104,7 +108,26 @@ An agent identity is one Matrix account with exactly one device and a
 [cross-signing](https://spec.matrix.org/v1.19/client-server-api/#cross-signing) identity. When an agent is set up it creates that
 identity once, signs its device with it, and publishes the public parts; the private keys
 stay in the library's encrypted local store. The relay may require the account password
-for that one upload; the agent uses it once and does not keep it.
+for that one upload; the agent uses it once and does not keep it. On every start the
+agent establishes from the relay's answer, not from the presence of local keys, that the
+identity is published and has signed its device. A first setup that was cut off is
+finished with the same identity. The local store is the authority for the agent's own
+identity: its public fingerprints are recorded when the identity is created, before
+anything is uploaded. An identity is created only in a store that never had one, and only
+if the relay holds none for the account. If the relay shows a different identity for the
+agent's own account, that answer is not passed to the library (which would otherwise
+discard the private keys that no longer match), nothing is uploaded, and the agent stops.
+"Different" is judged on all three keys of the identity (master, self-signing and
+user-signing): account, usage and a key map with exactly one key, compared with the
+library's own equality against the identity the library holds locally. An answer in
+which some of the three are missing, or that does not parse, is an error and never
+counts as "no identity published". That conclusion is drawn only from a well-formed,
+successful answer to the agent's own query: a JSON object, no failure reported, every key
+section an object, nothing about other accounts, and the agent's own device in it.
+Anything else is unknown rather than absent, and nothing is published.
+If a store that had an identity has lost its keys, the agent stops and does not create
+another. The same boundary applies to key queries the library starts on its own, and an
+answer containing accounts that were not asked about is refused.
 
 The **pin** of a peer is what the owner received out of band, four public values:
 
@@ -125,9 +148,10 @@ unchanged: pass one invite and one acceptance.
    pin and an expiry. Alice gives it to Bob out of band.
 2. **Acceptance.** Bob's agent binds Alice from the invite (4.1 B1), creates the pairing
    room, invites Alice's user ID, and produces an [acceptance](examples/acceptance.json):
-   the same `inviteId` and Bob's pin. Bob gives it to Alice out of band.
+   the same `inviteId`, Bob's pin, and the `roomId` of the room it created. Bob gives it
+   to Alice out of band.
 3. **Confirmation.** Alice's agent binds Bob from the acceptance (4.1 B1), joins the
-   room, and the pairing becomes active.
+   room named in the acceptance, and the pairing becomes active.
 
 A pairing becomes active for an agent only when 4.1 B1 has succeeded for the peer. On
 any failure pairing fails and the owner is told.
@@ -160,6 +184,25 @@ Rules:
   from or released to that peer, including replies already held or approved (8.5).
 - P8. Losing the local store loses the device and identity keys. There is no key backup
   (T5); the agent gets a new identity and every pairing is made again.
+- P9. **The pairing room is named out of band, and is new.** The inviter joins exactly
+  the room named in the acceptance and no room the relay offers. Neither agent uses a
+  room that belongs, or ever belonged, to one of its pairings: the invitee refuses such a
+  room when the relay returns it at creation, and the inviter refuses an acceptance that
+  names one. Old Megolm sessions can therefore never be presented to a pairing whose
+  replay marks are empty (T4).
+- P10. **Before publishing anything about a peer**, the agent checks the whole
+  candidate against the pin: identity, exactly one device, its ID and key, and the
+  identity's signature on it. Only then does it sign the peer's identity (B1).
+- P11. **The relay's answer must be complete.** When the agent re-checks a peer, the
+  relay's key answer itself MUST contain the account's cross-signing keys and exactly the
+  pinned device. A missing or partial answer is a failed check, never a reason to fall
+  back on what the library remembers. The answer must also be valid in itself: the
+  library's signature checks are applied to the device keys and to the identity's
+  signature over them as the relay just sent them, and what the library holds afterwards
+  must be exactly that answer. A library that keeps its earlier copy after rejecting an
+  update does not thereby show that the current answer was acceptable, and equal key
+  material is not proof of a valid signature: the self-signing key is compared as a whole
+  signed object, signatures included, with the one the library verified.
 
 ### 4.1 Session binding
 
