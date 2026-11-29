@@ -467,23 +467,34 @@ state, in this order, and yields exactly one result:
   plaintext replies: anything waiting to be sent is either a release item that has not
   yet passed the gate, or ciphertext.
 - G10a. **After the hand-over.** From the moment the library has taken the snapshot the
-  agent keeps no plaintext of that reply and no approval record for it, whatever happens
-  next: the ciphertext may be stored and delivered later, or it may turn out that it
-  could not be stored. In neither case is the reply encrypted or released a second
-  time. If the ciphertext could not be stored, the owner is told that the outcome is
-  uncertain. A hand-over that fails or is abandoned before the library has taken the
-  snapshot leaves the item and its approval record as they were. Delivery of the
+  agent retains no plaintext of that reply and no approval record for it, whatever
+  happens next: the ciphertext may be stored and delivered later, or it may turn out
+  that it could not be stored. In neither case is the reply encrypted or released a
+  second time. If the ciphertext could not be stored, or the hand-over was abandoned
+  after the library had taken the snapshot, the owner is told that the outcome is
+  uncertain, never that nothing was handed over. "Retains" is about what the agent
+  keeps and could use again: the item on the desk, its record, anything a retry would
+  read. It does not describe the library's own working memory during the encryption.
+  Before the library has taken the snapshot, there are two cases. A transient failure
+  (the relay cannot be reached) or an abandoned attempt leaves the item and its
+  approval record as they were, to be put through the gate again. If the attempt finds
+  that `expiresAt` has passed or that the pairing or its session binding no longer
+  holds, the item is destroyed under G1 or G2 and nothing is sent. Delivery of the
   ciphertext to the relay is not part of the critical section and MUST NOT be waited
   for inside it.
 - G10b. **Undelivered ciphertext.** Encrypted events that the relay has not yet accepted
-  are kept only in the agent's encrypted local store (section 4). An entry holds the
+  are kept at rest only in the agent's encrypted local store (section 4): no other
+  file holds the queue or any part of it. An entry holds the
   encrypted event for the paired device and what is needed to route it (pairing, room,
   transaction ID, deadline); it never holds plaintext, keys or fact text. An entry is
-  deleted when the relay confirms delivery, when the `expiresAt` of the request it
-  answers is reached, and when its pairing is revoked or halted. An encrypted event
-  that is not a reply or refusal from the gate (the agent's own request, `received`,
-  `unsupported`) is deleted 5 minutes after it was encrypted, whatever its own
-  validity. A deleted entry is never delivered. The number of entries is bounded
+  deleted when the relay confirms delivery, when its deadline is reached, and when its
+  pairing is revoked or halted. The deadline of a reply or refusal is the `expiresAt`
+  of the request it answers. The deadline of the agent's own request is that request's
+  `expiresAt`; a request is not encrypted at or after it. An event with no usable
+  request deadline (`received`, `unsupported`) has a deadline 5 minutes after it was
+  encrypted. An entry is deleted from the store before the agent forgets it, so that an
+  interrupted deletion is made again and a deleted entry cannot reappear after a
+  restart. A deleted entry is never delivered. The number of entries is bounded
   (64 in the reference implementation); at the bound nothing further is handed over,
   and replies stay held under G6 to G8. An entry that cannot be delivered MUST NOT stop
   the agent from receiving.
@@ -498,13 +509,15 @@ state, in this order, and yields exactly one result:
     items and undelivered ciphertext (G10b). When a held item's `expiresAt` is reached,
     or its pairing is revoked or halted, the item and its approval record are destroyed
     at that moment, with no action by the owner and whether or not the relay can be
-    reached. This is the way an agent is meant to be run; deletion at the deadline
+    reached. Undelivered ciphertext is deleted from the store by the same timer at its
+    deadline, also while the agent is waiting for the relay in any other step. This is the way an agent is meant to be run; deletion at the deadline
     depends on it.
   - G12b. **Not running.** An agent that is not running can do nothing at a deadline.
     This states a limit; it does not permit running without the timer. When the agent
     next starts, and before any held item is shown, approved, edited or otherwise used,
     it MUST destroy every held item whose `expiresAt` has passed or whose pairing is no
-    longer active, and delete undelivered ciphertext under G10b. Such an item can never
+    longer active, and delete undelivered ciphertext under G10b; both before it asks
+    the relay anything, so that they happen with the relay unreachable. Such an item can never
     be sent (G1, G2). Until that start, its text remains in the encrypted local store.
 
 Once a reply is released it cannot be recalled; revocation stops everything after the
