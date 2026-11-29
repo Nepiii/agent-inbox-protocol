@@ -46,9 +46,11 @@ It prints a warning that open registration is enabled, which is expected for thi
 relay, then `local relay ready: http://127.0.0.1:8008 ...`. Ctrl-C stops it.
 `scripts/dev-relay.sh reset`, while it is stopped, deletes its accounts and data.
 
-If it refuses to start because of its install, follow the read-only check and the choices
-its message gives. Do not change permissions on the install to make it start, and never
-use a relay binary whose checksum does not match.
+If it refuses to start because of its install, it changes nothing and prints a read-only
+`stat` check of the paths involved and your choices: if those files are yours and
+unchanged, remove group and other write from every path it lists; otherwise set the
+install aside and run `scripts/test-relay.sh` for a fresh, checksum-verified install. A
+binary whose checksum differs is not a permissions problem: reinstall, and never run it.
 
 ## 3. Create each owner's agent
 
