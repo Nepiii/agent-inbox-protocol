@@ -70,8 +70,10 @@ With no manifests at all the gate says so explicitly and passes.
   name the validated package or path, never a rejected URL, source
   specification or redirect destination, and npm's own output is withheld.
 - **Advisories.** The gate downloads the OSV archive for each ecosystem from the
-  official bucket on every run and checks it against the bucket's object
-  metadata (size, MD5, generation), then a pinned OSV-Scanner matches every graph
+  official bucket on every run, by the exact generation the bucket's object
+  metadata reports (the plain object URL is edge-cached for up to an hour and can
+  serve the previous archive after upstream republishes). It checks the archive
+  against that metadata (size, MD5, generation), then a pinned OSV-Scanner matches every graph
   against it offline, so package names never leave the runner. Any matching
   advisory fails, at any severity. The scanner's package inventory must equal the
   lock contents, compared by source file, ecosystem, name and version. An archive that is altered, truncated, older than 30 days,
