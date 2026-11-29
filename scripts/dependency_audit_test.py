@@ -446,17 +446,27 @@ class GateTest(unittest.TestCase):
         self.expect(2, "OSV-Scanner failed", self.PY, db=partial)
 
     def test_partial_scan_inventory_is_tool_failure(self):
-        expected = {"/x/Cargo.lock": {("itoa", "1.0.11"), ("left-out", "1.0.0")}}
+        expected = {"/x/Cargo.lock": {("crates.io", "itoa", "1.0.11"), ("crates.io", "left-out", "1.0.0")}}
         report = {"results": [{"source": {"path": "/x/Cargo.lock"}, "packages": [
             {"package": {"name": "itoa", "version": "1.0.11", "ecosystem": "crates.io"}}]}]}
         with self.assertRaisesRegex(da.ToolFailure, "does not match the lockfile"):
             da.verify_scan(report, expected, 0)
         with self.assertRaisesRegex(da.ToolFailure, "does not match the lockfile"):
             da.verify_scan({"results": []}, expected, 0)
-        ok = {"/x/Cargo.lock": {("itoa", "1.0.11")}}
+        ok = {"/x/Cargo.lock": {("crates.io", "itoa", "1.0.11")}}
         with self.assertRaisesRegex(da.ToolFailure, "inconsistent"):
             da.verify_scan(report, ok, 1)
         self.assertEqual(da.verify_scan(report, ok, 0), [])
+        # The ecosystem is part of the identity: the right name and version under the wrong
+        # or a missing ecosystem label is a mismatch, not a clean result.
+        for label in ("npm", "PyPI", None):
+            wrong = json.loads(json.dumps(report))
+            if label is None:
+                del wrong["results"][0]["packages"][0]["package"]["ecosystem"]
+            else:
+                wrong["results"][0]["packages"][0]["package"]["ecosystem"] = label
+            with self.subTest(ecosystem=label), self.assertRaisesRegex(da.ToolFailure, "does not match"):
+                da.verify_scan(wrong, ok, 0)
 
     def feed(self, count=None, modified="2026-01-01T00:00:00Z", updated="2026-01-09T00:00:00.000Z"):
         import base64, hashlib, io
@@ -675,12 +685,36 @@ class NpmGateTest(unittest.TestCase):
 
     def test_stale_or_incomplete_graph(self):
         manifest, lock = self.graph()
+        # The child entry is gone; parents still declare it in the lock.
         missing = json.loads(json.dumps(lock))
         del missing["packages"]["node_modules/aip-c"]
-        self.expect(1, "not a complete, consistent graph", self.files(manifest, missing))
+        self.expect(1, "omits declared dependencies: aip-c", self.files(manifest, missing))
+        # Both declaring edges and the child are gone from the lock, but the verified
+        # parent tarballs still declare aip-c: the lock no longer matches the artifacts.
+        erased = json.loads(json.dumps(missing))
+        for key in ("node_modules/aip-a", "node_modules/@aip/b"):
+            del erased["packages"][key]["dependencies"]
+        self.expect(1, "differ from the verified tarball", self.files(manifest, erased))
+        # The root-declared optional platform entry is dropped; manifest and lock root intact.
+        no_optional = json.loads(json.dumps(lock))
+        del no_optional["packages"]["node_modules/aip-native-linux"]
+        self.expect(1, "omits declared dependencies: aip-native-linux", self.files(manifest, no_optional))
+        # A lock edit that changes a declared range is caught against the tarball...
         drift = json.loads(json.dumps(lock))
         drift["packages"]["node_modules/aip-a"]["dependencies"] = {"aip-c": "^2.0.0"}
-        self.expect(1, "not a complete, consistent graph", self.files(manifest, drift))
+        self.expect(1, "differ from the verified tarball", self.files(manifest, drift))
+        # ...and a range the published package really declares but the locked version
+        # does not satisfy is caught by the pinned npm.
+        manifest2, lock2 = self.graph(tarballs={"aip-a": npm_tarball("aip-a", "1.0.0", extra={"dependencies": {"aip-c": "^2.0.0"}})})
+        lock2["packages"]["node_modules/aip-a"]["dependencies"] = {"aip-c": "^2.0.0"}
+        self.expect(1, "not a complete, consistent graph", self.files(manifest2, lock2))
+        # A required peer that is missing from the lock fails; an optional peer may be absent.
+        peer = npm_tarball("aip-c", "1.2.3", extra={"peerDependencies": {"aip-peer": "^1.0.0", "aip-opt": "^1.0.0"},
+                                                    "peerDependenciesMeta": {"aip-opt": {"optional": True}}})
+        manifest3, lock3 = self.graph(tarballs={"aip-c": peer})
+        lock3["packages"]["node_modules/aip-c"].update(peerDependencies={"aip-peer": "^1.0.0", "aip-opt": "^1.0.0"},
+                                                        peerDependenciesMeta={"aip-opt": {"optional": True}})
+        self.expect(1, "omits declared dependencies: aip-peer", self.files(manifest3, lock3))
 
     def test_alternative_sources_refused(self):
         manifest, lock = self.graph()
@@ -699,7 +733,7 @@ class NpmGateTest(unittest.TestCase):
                 self.expect(1, needle.strip(), self.files(manifest, changed))
         workspace = json.loads(json.dumps(lock))
         workspace["packages"]["packages/local"] = {"version": "1.0.0"}
-        self.expect(1, "unsupported entry", self.files(manifest, workspace))
+        self.expect(1, "not a node_modules chain", self.files(manifest, workspace))
 
     def test_redirect_is_refused(self):
         manifest, lock = self.graph()
@@ -757,12 +791,65 @@ class NpmGateTest(unittest.TestCase):
         report = {"results": [{"source": {"path": "/x/package-lock.json"},
                                "packages": [{"package": {"name": "aip-a", "version": "1.0.0", "ecosystem": "npm"}}]}]}
         with self.assertRaisesRegex(da.ToolFailure, "does not match the lockfile"):
-            da.verify_scan(report, {"/x/package-lock.json": {("aip-a", "1.0.0"), ("aip-c", "1.2.3")}}, 0)
+            da.verify_scan(report, {"/x/package-lock.json": {("npm", "aip-a", "1.0.0"), ("npm", "aip-c", "1.2.3")}}, 0)
+        crates_label = {"results": [{"source": {"path": "/x/package-lock.json"},
+                                     "packages": [{"package": {"name": "aip-a", "version": "1.0.0", "ecosystem": "crates.io"}}]}]}
+        with self.assertRaisesRegex(da.ToolFailure, "does not match the lockfile"):
+            da.verify_scan(crates_label, {"/x/package-lock.json": {("npm", "aip-a", "1.0.0")}}, 0)
 
     def test_missing_npm_feed_is_tool_failure(self):
         empty = self.base / "db-empty"
         (empty / "osv-scalibr").mkdir(parents=True, exist_ok=True)
         self.expect(2, "OSV-Scanner failed", self.files(*self.graph()), db=empty)
+
+    def test_rejected_values_are_not_echoed(self):
+        canary = "aip-canary-" + "5e1f0c"
+        manifest, lock = self.graph()
+        for mutate in (lambda e: e.update(resolved=f"https://{canary}.invalid/x.tgz"),
+                       lambda e: e.update(dependencies={"aip-c": f"https://{canary}.invalid/c.tgz"}),
+                       lambda e: e.update(name=canary)):
+            changed = json.loads(json.dumps(lock))
+            mutate(changed["packages"]["node_modules/aip-a"])
+            code, message = self.gate(self.files(manifest, changed))
+            self.assertEqual(code, 1, message)
+            self.assertNotIn(canary, message)
+        weird = json.loads(json.dumps(lock))
+        weird["packages"][f"packages/{canary}"] = {"version": "1.0.0"}
+        code, message = self.gate(self.files(manifest, weird))
+        self.assertEqual(code, 1)
+        self.assertNotIn(canary, message)
+        bad_manifest = {**manifest, "dependencies": {"aip-a": f"git+https://{canary}.invalid/a.git"}}
+        code, message = self.gate(self.files(bad_manifest, lock))
+        self.assertEqual(code, 1)
+        self.assertNotIn(canary, message)
+        path = "/" + lock["packages"]["node_modules/aip-c"]["resolved"][len(self.registry):]
+        _Registry.redirects[path] = f"http://{canary}.invalid/aip-c.tgz"
+        try:
+            code, message = self.gate(self.files(manifest, lock))
+            self.assertEqual(code, 2, message)
+            self.assertNotIn(canary, message)
+        finally:
+            del _Registry.redirects[path]
+
+    def test_install_flow_runs_no_package_code_and_matches_the_lock(self):
+        marker = self.base / "dependency-script-ran"
+        scripts = {k: f"touch {marker}" for k in ("preinstall", "install", "postinstall", "prepare")}
+        noisy = npm_tarball("aip-a", "1.0.0", extra={"dependencies": {"aip-c": "^1.0.0"}, "scripts": scripts})
+        manifest, lock = self.graph(tarballs={"aip-a": noisy})
+        manifest["scripts"] = dict(scripts)
+        root = GateTest.repo(self, self.files(manifest, lock))
+        opts = da.Options(root, self.tools, osv_offline_db=self.db_clean, npm_registry=self.registry)
+        da.install_npm(opts)
+        self.assertFalse(marker.exists())
+        installed = sorted(p.parent.relative_to(root / "site").as_posix()
+                           for p in (root / "site" / "node_modules").rglob("package.json")
+                           if p.parent.parent.name in ("node_modules", "@aip"))
+        self.assertIn("node_modules/aip-a", installed)
+        self.assertIn("node_modules/@aip/b", installed)
+        self.assertIn("node_modules/aip-c", installed)
+        (root / "site" / ".npmrc").write_text("registry=http://127.0.0.1:1/\n")
+        with self.assertRaisesRegex(da.Finding, "configuration files"):
+            da.install_npm(opts)
 
     def test_npm_runs_no_lifecycle_script(self):
         manifest, lock = self.graph()

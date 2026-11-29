@@ -45,24 +45,33 @@ With no manifests at all the gate says so explicitly and passes.
   an exact version whose `resolved` is the canonical `registry.npmjs.org`
   tarball URL for that name and version, with exactly one SHA-512 integrity
   digest. Links, aliases, bundled entries and dependency declarations that name
-  a file, link, git, URL, GitHub or `npm:` source are refused. The pinned npm
-  (from the pinned Node.js) then runs `npm ls --all --package-lock-only`
-  offline, with empty user and global configuration and scripts disabled; any
-  missing or invalid dependency means the lock is not a complete graph. The
-  gate downloads each tarball without following redirects, checks its SHA-512,
-  and reads name, version, bundled dependencies and licence from the tarball's
-  own top-level `package.json`, without extracting or running anything. The
-  `license` field in the lock is never used as evidence. Dev, optional and
-  other-platform packages get exactly the same checks as runtime packages.
-  After `npm ci`, `dependency_audit.py --check-installed` confirms that
-  `site/node_modules` holds only audited lock entries at their locked paths and
-  versions.
+  a file, link, git, URL, GitHub or `npm:` source are refused. The gate
+  downloads each tarball without following redirects, checks its SHA-512, and
+  reads name, version, bundled dependencies, licence and dependency
+  declarations from the tarball's own top-level `package.json`, without
+  extracting or running anything. Each lock entry's `dependencies`,
+  `optionalDependencies`, `peerDependencies`, `peerDependenciesMeta`, `os` and
+  `cpu` must equal the verified tarball's, so the lock cannot drop or change an
+  edge the published package declares; the lock's `license` field is never
+  used. Every declared dependency, including optional and other-platform ones
+  and required peers, must resolve to a lock entry by Node's lookup. The pinned
+  npm (from the pinned Node.js) then runs `npm ls --all --package-lock-only`
+  offline, with empty user and global configuration and scripts disabled, to
+  check every locked version against the ranges declared for it. Dev, optional
+  and other-platform packages get exactly the same checks as runtime packages.
+  `dependency_audit.py --install-npm` is the site's install path: it runs the
+  audit, then the pinned npm's `npm ci --ignore-scripts` with isolated
+  configuration (refusing any npm configuration file in `site/`), then
+  `--check-installed`, which confirms that `site/node_modules` holds only
+  audited lock entries at their locked paths and versions. Failure messages
+  name the validated package or path, never a rejected URL, source
+  specification or redirect destination.
 - **Advisories.** The gate downloads the OSV archive for each ecosystem from the
   official bucket on every run and checks it against the bucket's object
   metadata (size, MD5, generation), then a pinned OSV-Scanner matches every graph
   against it offline, so package names never leave the runner. Any matching
   advisory fails, at any severity. The scanner's package inventory must equal the
-  lock contents. An archive that is altered, truncated, older than 30 days,
+  lock contents, compared by source file, ecosystem, name and version. An archive that is altered, truncated, older than 30 days,
   dated in the future or unreadable is a failure, not a pass.
 - **Licences.** Every registry package must carry an SPDX expression that the
   policy in `scripts/dependency-policy.json` fully understands and allows. `OR`
@@ -160,11 +169,14 @@ synthetic advisory database), missing, invalid and stale locks, unsupported
 manifests, unpinned Python input, unexpected sources, denied and unknown
 licences, and scanner or feed failures. The npm cases use synthetic packages
 served by a local registry on 127.0.0.1: a scoped dev dependency, an optional
-platform package and a shared transitive dependency, plus stale and incomplete
-graphs, alternative sources, a refused redirect, digest and tarball mismatches,
-bundled dependencies, missing, unknown and forged licences, an advisory match,
-a missing feed, lifecycle scripts that must not run, and the installed-tree
-check. The tests need network access to crates.io, PyPI, nodejs.org and the OSV
+platform package and a shared transitive dependency, plus omitted children,
+erased edges, a dropped optional platform entry, a missing required peer,
+unsatisfied ranges, alternative sources, a refused redirect, digest and tarball
+mismatches, bundled dependencies, missing, unknown and forged licences, an
+advisory match, a wrong-ecosystem scanner report, a missing feed, rejected
+values that must not be echoed, a real pinned `npm ci --ignore-scripts` of the
+fixture in which no package or root lifecycle script runs, and the
+installed-tree check. The tests need network access to crates.io, PyPI, nodejs.org and the OSV
 database bucket.
 
 ## Known limits
