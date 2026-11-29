@@ -52,7 +52,10 @@ The `<n>` of `show`, `approve`, `refuse` and `edit` is the number in the latest 
 listing: after a new alert, type `held` again before using it.
 
 What becomes of each reply is printed when it happens: sent, refused, destroyed
-(expired, or its pairing is gone), or "handed over, but not confirmed" (see Limits).
+(expired, or its pairing is gone), or "handed over, but not confirmed" (see Limits). A
+request that your rules refuse (or that is refused as invalid) gets the uniform refusal
+without being held, and is shown as one line with its request ID, peer, type and
+project only.
 
 ## Secrets
 

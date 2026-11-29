@@ -243,7 +243,14 @@ pub trait Console {
     fn arrived(&mut self, _arrival: Arrival) {}
     /// A request this owner asked to send will not be sent.
     fn unsent(&mut self, _pairing_id: &str, _request_id: &str, _why: &str) {}
+    /// A request was refused without anything being composed (by the rules, or as
+    /// invalid): the uniform refusal is owed to the peer. Identifiers only; type and
+    /// project are the request's own, empty where it gave no usable ones.
+    fn refused(&mut self, _key: &ItemKey, _request_type: &str, _project: &str) {}
 }
+
+/// The most refusals kept for [`Console::refused`] between two turns of the loop.
+const MAX_REFUSALS_KEPT: usize = 64;
 
 /// The most of the owner's own questions that may be open at one time, waiting to be
 /// committed or waiting for an answer.
@@ -268,6 +275,7 @@ pub struct Owner<A: AlertSurface, C: Channel> {
     asked: std::collections::BTreeMap<(String, String), OffsetDateTime>,
     /// Requests that will not be sent, until the console is told.
     unsent: Vec<(String, String, String)>,
+    refused: Vec<(ItemKey, String, String)>,
     clock: Box<dyn Fn() -> OffsetDateTime>,
     task_ids: Box<dyn FnMut() -> String>,
 }
@@ -298,6 +306,7 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
             asks: Vec::new(),
             asked: std::collections::BTreeMap::new(),
             unsent: Vec::new(),
+            refused: Vec::new(),
             channel,
             clock: Box::new(clock),
             task_ids: Box::new(task_ids),
@@ -525,6 +534,9 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
             for (pairing_id, request_id, why) in std::mem::take(&mut self.unsent) {
                 console.unsent(&pairing_id, &request_id, &why);
             }
+            for (key, request_type, project) in std::mem::take(&mut self.refused) {
+                console.refused(&key, &request_type, &project);
+            }
             let now = (self.clock)();
             listen_after = listen_after.filter(|t| now < *t);
             deliver_after = deliver_after.filter(|t| now < *t);
@@ -620,6 +632,9 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
                 Woke::Command(None | Some(Command::Stop)) => {
                     for (key, released) in self.desk.take_finished() {
                         console.settled(&key, released);
+                    }
+                    for (key, request_type, project) in std::mem::take(&mut self.refused) {
+                        console.refused(&key, &request_type, &project);
                     }
                     return;
                 }
@@ -878,7 +893,24 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
                     .unwrap_or_default();
                 // The request's own deadline only if R3 accepted it; otherwise short.
                 let not_after = crate::inbox::answer_deadline(message, now);
-                self.desk.refuse(pairing_id, request_id, not_after);
+                if self.desk.refuse(pairing_id, request_id, not_after) {
+                    // For the owner's screen: identifiers only, and only short ones.
+                    let meta = &message["metadata"][crate::envelope::REQUEST_EXT];
+                    let short = |v: &Value| {
+                        v.as_str()
+                            .filter(|s| s.chars().count() <= 64)
+                            .unwrap_or_default()
+                            .to_owned()
+                    };
+                    if self.refused.len() >= MAX_REFUSALS_KEPT {
+                        self.refused.remove(0);
+                    }
+                    self.refused.push((
+                        ItemKey::new(pairing_id, request_id),
+                        short(&meta["type"]),
+                        short(&meta["project"]),
+                    ));
+                }
                 Admitted::Refused
             }
             Handled::Release(item) => {

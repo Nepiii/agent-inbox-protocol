@@ -12,7 +12,7 @@
 mod common;
 
 use std::{
-    io::{BufRead, BufReader, Write},
+    io::{BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
     process::{Child, ChildStdin, Command, Stdio},
     sync::{Arc, Mutex},
@@ -105,11 +105,27 @@ impl Running {
             }
             assert!(
                 start.elapsed() < WAIT,
-                "no line with {needle:?} within {WAIT:?}; the output is:\n{}",
+                "no line with {needle:?} after {:?} of waiting; the output is:\n{}",
+                start.elapsed(),
                 self.text()
             );
             std::thread::sleep(Duration::from_millis(50));
         }
+    }
+}
+
+/// Waits for a process to end, with a bound: a hang fails the test instead of the job.
+fn wait_exit(child: &mut Child, what: &str) -> std::process::ExitStatus {
+    let start = Instant::now();
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            return status;
+        }
+        if start.elapsed() > WAIT {
+            let _ = child.kill();
+            panic!("{what} did not end after {:?}", start.elapsed());
+        }
+        std::thread::sleep(Duration::from_millis(50));
     }
 }
 
@@ -147,7 +163,7 @@ impl DevRelay {
             .status()
             .unwrap()
             .success());
-        let status = self.script.child.wait().unwrap();
+        let status = wait_exit(&mut self.script.child, "the relay script");
         assert!(status.success(), "the relay script ended with {status}");
         self.script.wait_for(0, "local relay stopped");
     }
@@ -209,15 +225,20 @@ impl Owner {
             .unwrap()
             .write_all(input.as_bytes())
             .unwrap();
-        let output = child.wait_with_output().unwrap();
-        let (out, err) = (
-            String::from_utf8(output.stdout).unwrap(),
-            String::from_utf8(output.stderr).unwrap(),
-        );
-        assert!(
-            output.status.success(),
-            "agent-inbox {args:?} failed: {err}"
-        );
+        // The output is read while the command runs, so that a full pipe cannot block
+        // it; its end is waited for with a bound.
+        let read = |stream: Box<dyn Read + Send>| {
+            std::thread::spawn(move || {
+                let mut text = String::new();
+                BufReader::new(stream).read_to_string(&mut text).unwrap();
+                text
+            })
+        };
+        let out = read(Box::new(child.stdout.take().unwrap()));
+        let err = read(Box::new(child.stderr.take().unwrap()));
+        let status = wait_exit(&mut child, &format!("agent-inbox {args:?}"));
+        let (out, err) = (out.join().unwrap(), err.join().unwrap());
+        assert!(status.success(), "agent-inbox {args:?} failed: {err}");
         (out, err)
     }
 
@@ -386,6 +407,13 @@ fn the_built_program_pairs_asks_holds_and_releases_only_what_was_approved() {
             &format!("Reply to {denied} from pairing-0001: refused"),
         )
         .1;
+    // Bob's screen says so, with identifiers only.
+    bt = b
+        .wait_for(
+            bt,
+            &format!("* Reply to request {denied} from pairing-0001: activity.query / example-garden-app, refused by your rules or as invalid"),
+        )
+        .1;
 
     // 4. Bob refuses a held reply: Alice gets the same uniform refusal.
     a.type_line("ask pairing-0001 billing.question example-garden-app");
@@ -430,7 +458,7 @@ fn the_built_program_pairs_asks_holds_and_releases_only_what_was_approved() {
     for (owner, mut running) in [("alice", a), ("bob", b)] {
         running.type_line("quit");
         drop(running.stdin.take());
-        let status = running.child.wait().unwrap();
+        let status = wait_exit(&mut running.child, &format!("{owner}'s run"));
         assert!(status.success(), "{owner}'s run ended with {status}");
         let text = running.text();
         assert!(

@@ -994,6 +994,23 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
         }
     }
 
+    fn refused(&mut self, key: &ItemKey, request_type: &str, project: &str) {
+        let or_dash = |s: &str| {
+            if s.is_empty() {
+                "-".to_owned()
+            } else {
+                inert(s)
+            }
+        };
+        self.say(format!(
+            "* Reply to request {} from {}: {} / {}, refused by your rules or as invalid (the peer gets the uniform refusal).",
+            inert(&key.request_id),
+            inert(&key.pairing_id),
+            or_dash(request_type),
+            or_dash(project)
+        ));
+    }
+
     fn unsent(&mut self, pairing_id: &str, request_id: &str, why: &str) {
         self.say(format!(
             "* Request {} to {} was not sent: {}",
@@ -1191,7 +1208,21 @@ mod tests {
         t.answer(Outcome::Decided);
         t.answer(Outcome::Edited { revision: 8 });
         t.unsent("pairing-0001", "req-q1", "the pairing is not active");
+        // A refusal by the rules: identifiers only, and the peer's type shown inert.
+        t.refused(
+            &ItemKey::new("pairing-0001", "req-r1"),
+            "activity.query\u{1b}[2J",
+            "",
+        );
         let out = printed(&t);
+        assert!(
+            out.contains("* Reply to request req-r1 from pairing-0001: activity.query\\u{1b}[2J / -, refused by your rules or as invalid (the peer gets the uniform refusal)."),
+            "{out}"
+        );
+        assert!(
+            !out.contains('\u{1b}'),
+            "a peer's control character reached the screen"
+        );
         assert!(out.contains("No such item") && out.contains("Not a command"));
         assert!(out.contains("may or may not arrive") && out.contains("revision 8"));
         assert!(!out.contains("password=x"), "a typed line was echoed");

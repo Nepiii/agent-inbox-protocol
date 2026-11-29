@@ -93,7 +93,7 @@ trap 'stop; exit 0' INT TERM HUP
 trap 'rm -f "$dir/relay.pid"' EXIT
 
 url="http://127.0.0.1:$port"
-for _ in $(seq 1 120); do
+for _ in $(seq 1 240); do
   if curl -fsS -o /dev/null "$url/_matrix/client/versions" 2>/dev/null; then
     echo "local relay ready: $url (Tuwunel $("$binary" --version | awk '{print $2}'), data in $dir). Ctrl-C stops it."
     wait "$pid"
