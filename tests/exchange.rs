@@ -2425,6 +2425,19 @@ async fn a_reply_committed_but_not_delivered_waits_as_ciphertext() {
     );
     let held = ItemKey::new(&pb, "req-b1");
     let shown = owner.review(&held).unwrap();
+    // While the reply is held, it is in memory only: no file of the agent has its text.
+    // (Positive control for the search: the same text is found in what the owner is
+    // shown.)
+    assert!(shown.statements.iter().any(|t| t.contains("Invoice 7")));
+    for file in common::files_under(&dir) {
+        let bytes = std::fs::read(&file).unwrap();
+        for text in ["Invoice 7", "120 euros"] {
+            assert!(
+                !common::contains(&bytes, text),
+                "held reply text {text:?} is readable in {file:?}"
+            );
+        }
+    }
 
     // The room event cannot be delivered; everything before encryption still works.
     tap.interrupt(Some("/send/m.room.encrypted/"));
