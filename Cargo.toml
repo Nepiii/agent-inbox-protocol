@@ -8,6 +8,14 @@ description = "Agent Inbox Protocol: paired agents exchanging end-to-end encrypt
 repository = "https://github.com/Nepiii/agent-inbox-protocol"
 publish = false
 
+[features]
+# Exposes `Agent::send_unguarded` to the transport tests. Never enabled in a normal build.
+test-support = []
+
+[[test]]
+name = "exchange"
+required-features = ["test-support"]
+
 [dependencies]
 # Encryption is done only by the matrix-sdk crates (spec T6). Exact pins; evidence and
 # limits are in docs/decisions/001-transport.md.
@@ -19,8 +27,14 @@ http = "1"
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "json"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# Approval digest (spec 8.4 A2): RFC 8785 canonical JSON and SHA-256, both from libraries.
+serde_json_canonicalizer = "=0.4.1"
+sha2 = "0.11"
 thiserror = "2"
 time = { version = "0.3", features = ["formatting", "parsing", "serde"] }
+# The one task that writes the ciphertext queue, and the channels to it. Already in the
+# tree through the matrix-sdk crates, whose SQLite store needs the same runtime.
+tokio = { version = "1", default-features = false, features = ["sync", "rt"] }
 
 # Only `geteuid`, to tell whose store directory it is (src/storedir.rs).
 [target.'cfg(unix)'.dependencies]
@@ -30,4 +44,4 @@ libc = "0.2"
 # Only to ask the SQLite that the store links for its version (tests/sqlite_version.rs).
 # The same locked version the store uses, already in the tree.
 rusqlite = { version = "=0.41.1", default-features = false }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "test-util"] }

@@ -79,6 +79,12 @@ pub struct Pairing {
     /// B7: the outbound Megolm session whose key this agent itself sent to the pinned
     /// device, if any.
     pub shared_session: Option<String>,
+    /// Set (and written) before a room key is offered to the peer, cleared once a
+    /// message was encrypted in that session. If it is still set when the next message
+    /// is prepared, the earlier attempt did not finish, and the session is discarded
+    /// rather than guessed about.
+    #[serde(default)]
+    pub key_share_open: bool,
 }
 
 /// An invite this agent issued and has not yet consumed (P1: single use, expires).

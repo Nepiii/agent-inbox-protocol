@@ -28,7 +28,29 @@ fn repo() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 }
 
+/// Removes what earlier runs of the relay tests left behind: directories named for a
+/// process that no longer exists. Each run's relay database and stores would otherwise
+/// stay for ever.
+fn sweep_old_runs() {
+    static SWEPT: OnceLock<()> = OnceLock::new();
+    SWEPT.get_or_init(|| {
+        let Ok(entries) = std::fs::read_dir(env!("CARGO_TARGET_TMPDIR")) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let Some(pid) = name.rsplit('-').next().and_then(|p| p.parse::<u32>().ok()) else {
+                continue;
+            };
+            if pid != std::process::id() && !Path::new(&format!("/proc/{pid}")).exists() {
+                let _ = std::fs::remove_dir_all(entry.path());
+            }
+        }
+    });
+}
+
 pub fn scratch(name: &str) -> PathBuf {
+    sweep_old_runs();
     let dir =
         PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -285,6 +307,7 @@ pub struct Call {
 }
 
 type Rewrite = Box<dyn FnMut(&str, &mut Value) + Send>;
+type HangWhen = Box<dyn Fn(&str, Option<&Value>) -> bool + Send>;
 
 /// Wraps the real transport. Records every call; an installed rewrite alters what the
 /// agent receives, which is how the tests play a hostile relay.
@@ -295,6 +318,16 @@ pub struct Tap {
     rewrite: Arc<Mutex<Option<Rewrite>>>,
     /// Path fragment of requests that are cut off before they reach the relay.
     interrupt: Arc<Mutex<Option<String>>>,
+    /// Paths of the requests that were cut off.
+    pub cut_off: Arc<Mutex<Vec<String>>>,
+    /// Path fragment of requests that never get an answer.
+    hang: Arc<Mutex<Option<String>>>,
+    /// Paths of the requests that were left hanging.
+    pub hung: Arc<Mutex<Vec<String>>>,
+    /// Decides from path and body which requests are never answered.
+    hang_when: Arc<Mutex<Option<HangWhen>>>,
+    /// Requests whose path contains the fragment wait this long before they are sent.
+    delay: Arc<Mutex<Option<(String, Duration)>>>,
 }
 
 impl Tap {
@@ -306,6 +339,11 @@ impl Tap {
             calls: Arc::default(),
             rewrite: Arc::default(),
             interrupt: Arc::default(),
+            cut_off: Arc::default(),
+            hang: Arc::default(),
+            hung: Arc::default(),
+            hang_when: Arc::default(),
+            delay: Arc::default(),
         }
     }
 
@@ -318,6 +356,23 @@ impl Tap {
     /// relay, as if the connection had dropped. `None` restores normal service.
     pub fn interrupt(&self, fragment: Option<&str>) {
         *self.interrupt.lock().unwrap() = fragment.map(str::to_owned);
+    }
+
+    /// Every later request whose path contains `fragment` is never answered, as with a
+    /// relay that has stopped responding. `None` restores normal service.
+    pub fn hang(&self, fragment: Option<&str>) {
+        *self.hang.lock().unwrap() = fragment.map(str::to_owned);
+    }
+
+    /// Like [`Tap::hang`], decided by path and request body.
+    pub fn hang_when(&self, f: impl Fn(&str, Option<&Value>) -> bool + Send + 'static) {
+        *self.hang_when.lock().unwrap() = Some(Box::new(f));
+    }
+
+    /// Every later request whose path contains `fragment` waits `by` before it is sent,
+    /// as over a slow relay. `None` restores normal service.
+    pub fn delay(&self, slow: Option<(&str, Duration)>) {
+        *self.delay.lock().unwrap() = slow.map(|(f, d)| (f.to_owned(), d));
     }
 
     pub fn clear_rewrite(&self) {
@@ -352,9 +407,35 @@ impl Transport for Tap {
             .as_deref()
             .is_some_and(|fragment| path.contains(fragment))
         {
+            self.cut_off.lock().unwrap().push(path.to_owned());
             return Err(TransportError::Unreachable(
                 "interrupted by the test".into(),
             ));
+        }
+        let hangs = self
+            .hang
+            .lock()
+            .unwrap()
+            .as_deref()
+            .is_some_and(|fragment| path.contains(fragment))
+            || self
+                .hang_when
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|f| f(path, body.as_ref()));
+        if hangs {
+            self.hung.lock().unwrap().push(path.to_owned());
+            std::future::pending::<()>().await;
+        }
+        let slow = self
+            .delay
+            .lock()
+            .unwrap()
+            .clone()
+            .filter(|(fragment, _)| path.contains(fragment.as_str()));
+        if let Some((_, by)) = slow {
+            tokio::time::sleep(by).await;
         }
         let mut response = self.inner.call(method, path, body.clone()).await?;
         self.calls.lock().unwrap().push(Call {
@@ -454,7 +535,7 @@ pub async fn deliver(
     to: &mut Party,
     envelope: &agent_inbox::Envelope,
 ) -> Vec<agent_inbox::Received> {
-    from.agent.send(pairing, envelope).await.unwrap();
+    from.agent.send_unguarded(pairing, envelope).await.unwrap();
     to.agent.sync_once(500).await.unwrap()
 }
 
