@@ -417,6 +417,79 @@ struct OwnIdentity {
     user_signing_key: String,
 }
 
+/// A store directory that passed the checks of [`crate::storedir`] and is locked for
+/// this process: one writer per store. Nothing in it has been read yet, and no relay
+/// has been asked anything. The files of an owner that live beside the store (its
+/// configuration, rules and facts) are read only under a claim, from [`Claimed::dir`].
+pub struct Claimed {
+    dir: PathBuf,
+    had_keys: bool,
+    lock: std::fs::File,
+}
+
+impl Claimed {
+    /// Checks and locks the store directory `dir`. With `create`, a directory that does
+    /// not exist yet is made for its owner only; without, it must exist.
+    pub fn new(dir: &Path, create: bool) -> Result<Self, AgentError> {
+        // The store's files are read before the passphrase can protect anything, so
+        // the directory must be one nobody else could have written to or can swap.
+        // From here on only the checked path is used, for every file of the store.
+        let exists = std::path::absolute(dir)
+            .map_err(state_err)?
+            .symlink_metadata()
+            .is_ok();
+        if !create && !exists {
+            return Err(AgentError::State(
+                "there is no agent in this directory".into(),
+            ));
+        }
+        let crate::storedir::Prepared { dir, had_keys } =
+            crate::storedir::prepare(dir).map_err(AgentError::State)?;
+        // One writer per store: a second agent on the same directory could admit a
+        // message the first already admitted (T4), so it is refused outright.
+        let lock = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(dir.join("agent.lock"))
+            .map_err(state_err)?;
+        lock.try_lock().map_err(|_| {
+            AgentError::State("this agent's store is already open elsewhere".into())
+        })?;
+        Ok(Self {
+            dir,
+            had_keys,
+            lock,
+        })
+    }
+
+    /// The checked path of the store directory.
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+}
+
+/// An agent whose store is open and cleaned up but that has not been started: its own
+/// identity has not been checked yet. It offers nothing but [`Loaded::start`], so no
+/// method that talks to the relay can be reached before that check.
+///
+/// ```compile_fail
+/// async fn too_early<T: agent_inbox::Transport>(loaded: agent_inbox::agent::Loaded<T>) {
+///     let _ = loaded.sync_once(0).await;
+/// }
+/// ```
+pub struct Loaded<T: Transport>(Agent<T>);
+
+impl<T: Transport> Loaded<T> {
+    /// Checks the store's own identity (and publishes it if it is not published yet);
+    /// only then is the agent handed out.
+    pub async fn start(self, setup_password: Option<&str>) -> Result<Agent<T>, AgentError> {
+        let mut agent = self.0;
+        agent.start_inner(setup_password).await?;
+        Ok(agent)
+    }
+}
+
 pub struct Agent<T: Transport> {
     transport: Arc<T>,
     machine: OlmMachine,
@@ -453,29 +526,54 @@ impl<T: Transport> Agent<T> {
         passphrase: &str,
         setup_password: Option<&str>,
     ) -> Result<Self, AgentError> {
+        let claimed = Claimed::new(dir, true)?;
+        Self::open_claimed(
+            claimed,
+            transport,
+            user_id,
+            device_id,
+            passphrase,
+            setup_password,
+        )
+        .await
+    }
+
+    /// [`Agent::open`] on a store directory that was already checked and locked with
+    /// [`Claimed::new`]. Nothing is asked of the relay before ciphertext that is due,
+    /// or that belongs to no active pairing, has been deleted.
+    pub async fn open_claimed(
+        claimed: Claimed,
+        transport: T,
+        user_id: &str,
+        device_id: &str,
+        passphrase: &str,
+        setup_password: Option<&str>,
+    ) -> Result<Self, AgentError> {
+        Self::load_claimed(claimed, transport, user_id, device_id, passphrase)
+            .await?
+            .start(setup_password)
+            .await
+    }
+
+    /// The local half of [`Agent::open_claimed`]: opens the encrypted store, loads the
+    /// state and deletes ciphertext that is due or belongs to no active pairing. The
+    /// transport is not used. What comes back can do nothing but [`Loaded::start`].
+    pub async fn load_claimed(
+        claimed: Claimed,
+        transport: T,
+        user_id: &str,
+        device_id: &str,
+        passphrase: &str,
+    ) -> Result<Loaded<T>, AgentError> {
         let user_id =
             UserId::parse(user_id).map_err(|_| AgentError::State("invalid user ID".into()))?;
         let device_id: OwnedDeviceId = device_id.into();
-        // The store's files are read before the passphrase can protect anything, so
-        // the directory must be one nobody else could have written to or can swap.
-        // From here on only the checked path is used, for every file of the store.
-        // Nothing is looked at under the given path before it was checked.
-        // `had_keys`: whether a key store was there before this call, for the check
-        // further down.
-        let crate::storedir::Prepared { dir, had_keys } =
-            crate::storedir::prepare(dir).map_err(AgentError::State)?;
+        let Claimed {
+            dir,
+            had_keys,
+            lock,
+        } = claimed;
         let dir = dir.as_path();
-        // One writer per store: a second agent on the same directory could admit a
-        // message the first already admitted (T4), so it is refused outright.
-        let lock = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(dir.join("agent.lock"))
-            .map_err(state_err)?;
-        lock.try_lock().map_err(|_| {
-            AgentError::State("this agent's store is already open elsewhere".into())
-        })?;
 
         let store = SqliteCryptoStore::open(dir.join("crypto"), Some(passphrase))
             .await
@@ -534,11 +632,16 @@ impl<T: Transport> Agent<T> {
         agent.prune_outgoing().await?;
         // The state file exists from the first moment the key store does.
         agent.save()?;
+        Ok(Loaded(agent))
+    }
+
+    /// The relay half of [`Agent::open_claimed`]: checks the identity this store holds,
+    /// and publishes it if it is not published yet.
+    async fn start_inner(&mut self, setup_password: Option<&str>) -> Result<(), AgentError> {
         // Before any relay answer can reach the library: what identity does this store hold?
-        agent.check_local_identity().await?;
-        agent.process_outgoing().await?;
-        agent.publish_identity(setup_password).await?;
-        Ok(agent)
+        self.check_local_identity().await?;
+        self.process_outgoing().await?;
+        self.publish_identity(setup_password).await
     }
 
     /// Separates a new store from one that was set up before. A store with a recorded
@@ -2372,6 +2475,69 @@ impl<T: Transport> crate::owner::Channel for Agent<T> {
         Agent::revoke(self, pairing_id)
             .await
             .map_err(|e| e.to_string())
+    }
+
+    async fn request(
+        &mut self,
+        pairing_id: &str,
+        message: &Value,
+    ) -> Result<(), crate::owner::Unsent> {
+        use crate::owner::Unsent;
+        // Committed only; delivery is the line's. Not encrypted at or after the
+        // request's own deadline, and not kept in the queue beyond it.
+        let envelope = Envelope::request(message.clone());
+        let content =
+            serde_json::to_string(envelope.content()).map_err(|e| Unsent::Never(e.to_string()))?;
+        let deadline = crate::inbox::expiry_of(message);
+        let sent = match self.commit(pairing_id, || content, deadline).await {
+            Ok(Queued::Stored) => Ok(()),
+            Ok(Queued::Uncertain(why)) => Err(AgentError::State(why)),
+            Err(NotQueued::Agent(e)) => Err(e),
+            Err(NotQueued::Expired) => Err(AgentError::Protocol("the request has expired")),
+        };
+        match sent {
+            Ok(()) => Ok(()),
+            Err(AgentError::Protocol(why)) => Err(Unsent::Never(why.into())),
+            Err(e) if self.pairing_state(pairing_id) != Some(&PairingState::Active) => {
+                Err(Unsent::Never(e.to_string()))
+            }
+            Err(e) => Err(Unsent::NotNow(e.to_string())),
+        }
+    }
+
+    fn arrived(&mut self) -> Vec<crate::owner::Arrival> {
+        std::mem::take(&mut self.arrived)
+            .into_iter()
+            .filter_map(|item| {
+                let (in_reply_to, task) = match item.parsed {
+                    Parsed::Reply { in_reply_to, task } => (in_reply_to, Some(task)),
+                    Parsed::Received { in_reply_to } => (in_reply_to, None),
+                    _ => return None,
+                };
+                Some(crate::owner::Arrival {
+                    pairing_id: item.pairing_id,
+                    in_reply_to,
+                    task,
+                })
+            })
+            .collect()
+    }
+
+    fn peers(&self) -> Vec<crate::owner::Peer> {
+        self.state
+            .pairings
+            .values()
+            .map(|p| crate::owner::Peer {
+                pairing_id: p.id.clone(),
+                user_id: p.pin.user_id.clone(),
+                state: match p.state {
+                    PairingState::Active => "active",
+                    PairingState::AwaitingRoom => "awaiting-room",
+                    PairingState::Suspended(_) => "suspended",
+                    PairingState::Revoked => "revoked",
+                },
+            })
+            .collect()
     }
 }
 

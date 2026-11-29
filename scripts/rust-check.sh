@@ -83,6 +83,29 @@ echo "== linked SQLite"
 scripts/cargo.sh test --locked --features test-support --test sqlite_version -- --nocapture 2>/dev/null \
   | grep -E '^linked SQLite ' || { echo "the linked SQLite version was not reported" >&2; exit 1; }
 
+# In the acceptance run: the program as shipped (release build, default features) has
+# none of the test-only entry points; the test build that uses one does (control).
+if [ -n "${EXPECTED_HEAD:-}" ]; then
+  echo "== release build"
+  scripts/cargo.sh build --locked --release --bin agent-inbox
+  test_only='run_observed|send_unguarded|stage_unsupported|plant_stored_ciphertext|stored_ciphertext_in'
+  found="$(nm -C "$CARGO_TARGET_DIR/release/agent-inbox" | grep -cE "$test_only" || true)"
+  echo "test-only symbols in the release binary: $found"
+  control="$(scripts/cargo.sh test --locked --features test-support --test cli --no-run --message-format=json 2>/dev/null \
+    | python3 -I -c 'import json, sys
+for line in sys.stdin:
+    try:
+        m = json.loads(line)
+    except ValueError:
+        continue
+    if m.get("reason") == "compiler-artifact" and m.get("executable") and m["target"]["name"] == "cli":
+        print(m["executable"])')"
+  in_test="$(nm -C "$control" | grep -cE "$test_only" || true)"
+  echo "test-only symbols in the test build of tests/cli.rs (control): $in_test"
+  [ "$found" = 0 ] || { echo "the release binary contains test-only code" >&2; exit 1; }
+  [ "$in_test" -gt 0 ] || { echo "the control found no test-only symbol: the check cannot see them" >&2; exit 1; }
+fi
+
 echo "== summary"
 python3 -I - "$log" <<'PY'
 import pathlib, re, sys

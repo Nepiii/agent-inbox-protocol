@@ -1,0 +1,635 @@
+//! The command-line program end to end, on the local test relay, with two synthetic
+//! owners: `init`, `pair invite / accept / confirm`, and `run` with typed commands.
+//! The program's functions are called as the binary calls them; only the terminal is
+//! replaced (lines written into a pipe, output collected) and the two secrets come from
+//! the test instead of a prompt.
+//!
+//! Shown here, as the pilot's acceptance asks:
+//! - an authorised project question gets a reply with its source;
+//! - a billing answer needs the owner's approval, an edit makes the shown revision
+//!   void, and the edited text is what arrives;
+//! - a denied activity query gets the uniform refusal, and no fact is shown for it;
+//! - the owner's listing and the owner's other output carry no reply or fact text
+//!   until the owner asks to see a reply.
+
+mod common;
+
+use std::{
+    io::Write,
+    path::Path,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use agent_inbox::cli::{self, Failure, Secret, Secrets};
+use common::*;
+use serde_json::json;
+use tokio::io::AsyncWriteExt;
+
+/// The two secrets of one synthetic owner, made up for this run.
+struct Fixed {
+    passphrase: String,
+    password: String,
+}
+
+impl Fixed {
+    fn new(name: &str) -> Self {
+        Self {
+            passphrase: format!("synthetic-store-{name}-{}", std::process::id()),
+            password: format!("synthetic-account-{name}-{}", std::process::id()),
+        }
+    }
+}
+
+impl Secrets for &Fixed {
+    fn get(&mut self, secret: Secret) -> Result<String, Failure> {
+        Ok(match secret {
+            Secret::StorePassphrase => self.passphrase.clone(),
+            Secret::AccountPassword => self.password.clone(),
+        })
+    }
+}
+
+/// What a terminal shows, shared between the program and the test.
+#[derive(Clone, Default)]
+struct Screen(Arc<Mutex<Vec<u8>>>);
+
+impl Write for Screen {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Screen {
+    fn text(&self) -> String {
+        String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+    }
+    /// Waits until the screen shows `needle`, at most `seconds`.
+    async fn wait_for(&self, needle: &str, seconds: u64) -> String {
+        for _ in 0..seconds * 10 {
+            let text = self.text();
+            if text.contains(needle) {
+                return text;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!(
+            "the screen never showed {needle:?}; it shows:\n{}",
+            self.text()
+        );
+    }
+}
+
+const BILLING: &str = "Invoice 7 for the seed order is 120 euros.";
+const EDITED: &str = "Invoice 7 for the seed order is 120 euros, payable on delivery.";
+const DEADLINE: &str = "Seed order is due on 2030-03-01.";
+const ACTIVITY: &str = "The owner worked on the seed order on Tuesday evening.";
+
+/// Bob's own rules and facts, for the pairing he will have with Alice.
+fn bob_records(dir: &Path, pairing: &str) {
+    let mut rules: Vec<serde_json::Value> = serde_json::from_value(example("rules")).unwrap();
+    for rule in &mut rules {
+        rule["peer"] = json!(pairing);
+    }
+    std::fs::write(dir.join("rules.json"), serde_json::to_vec(&rules).unwrap()).unwrap();
+    let facts = json!([
+        example("fact"),
+        {
+            "id": "fact-billing", "project": "example-garden-app", "answers": ["billing.question"],
+            "statement": BILLING,
+            "provenance": { "source": "note:example-003", "recordedAt": "2026-11-01T12:00:00Z" },
+            "synonyms": ["invoice"], "reviewed": true
+        },
+        {
+            "id": "fact-activity", "project": "example-garden-app", "answers": ["activity.query"],
+            "statement": ACTIVITY,
+            "provenance": { "source": "note:example-002", "recordedAt": "2026-11-01T20:00:00Z" },
+            "synonyms": ["seed order"], "reviewed": true
+        }
+    ]);
+    std::fs::write(dir.join("facts.json"), serde_json::to_vec(&facts).unwrap()).unwrap();
+}
+
+/// The request ID that the program printed for the n-th question asked.
+fn asked(screen: &str, n: usize) -> String {
+    let line = screen
+        .lines()
+        .filter(|l| l.starts_with("Asked as "))
+        .nth(n)
+        .unwrap_or_else(|| panic!("question {n} was not asked:\n{screen}"));
+    line.trim_start_matches("Asked as ")
+        .trim_end_matches('.')
+        .to_owned()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn two_owners_pair_ask_and_approve_through_the_program() {
+    // A relay for this run alone, so that what it stores can be searched afterwards.
+    let private_relay = start_relay("cli-acceptance");
+    let relay = &private_relay.base;
+    let root = scratch("cli");
+    let (dir_a, dir_b) = (root.join("alice"), root.join("bob"));
+    let user = |name: &str| format!("cli-{name}-{}", std::process::id());
+    let (alice, bob) = (Fixed::new("alice"), Fixed::new("bob"));
+
+    cli::init(&dir_a, relay, &user("alice"), "ALICEDEVICE", &mut &alice)
+        .await
+        .unwrap();
+    cli::init(&dir_b, relay, &user("bob"), "BOBDEVICE", &mut &bob)
+        .await
+        .unwrap();
+    // The store directories are for their owners only.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&dir_b).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
+    }
+
+    let invite = cli::pair_invite(&dir_a, 10, &mut &alice).await.unwrap();
+    let (pb, acceptance) = cli::pair_accept(&dir_b, &invite, &mut &bob).await.unwrap();
+    let pa = cli::pair_confirm(&dir_a, &acceptance, &mut &alice)
+        .await
+        .unwrap();
+    bob_records(&dir_b, &pb);
+
+    let (screen_a, screen_b) = (Screen::default(), Screen::default());
+    let (mut keys_a, input_a) = tokio::io::duplex(4096);
+    let (mut keys_b, input_b) = tokio::io::duplex(4096);
+    let (mut alice_secrets, mut bob_secrets) = (&alice, &bob);
+    let run_a = cli::run(
+        &dir_a,
+        &mut alice_secrets,
+        tokio::io::BufReader::new(input_a),
+        screen_a.clone(),
+    );
+    // Every fact Bob's runtime reads is recorded (test-only entry point).
+    let read: agent_inbox::inbox::ReadLog = Default::default();
+    let run_b = cli::run_observed(
+        &dir_b,
+        &mut bob_secrets,
+        tokio::io::BufReader::new(input_b),
+        screen_b.clone(),
+        read.clone(),
+    );
+
+    let script = async {
+        screen_a.wait_for("Type: help", 30).await;
+        screen_b.wait_for("Type: help", 30).await;
+        // Alice's agent joins the pairing room on its first rounds with the relay.
+        tokio::time::sleep(Duration::from_secs(3)).await;
+
+        // 1. An authorised project question.
+        let lines = format!(
+            "ask {pa} fact.lookup example-garden-app 30\nWhat deadline did we agree for the seed order?\n"
+        );
+        keys_a.write_all(lines.as_bytes()).await.unwrap();
+        let first = asked(&screen_a.wait_for("Asked as ", 10).await, 0);
+        let shown = screen_a
+            .wait_for(&format!("* Reply to {first} from {pa}: answer"), 30)
+            .await;
+        assert!(shown.contains(DEADLINE) && shown.contains("source note:example-001"));
+
+        // 2. A billing question: held for Bob, who is told only that something waits.
+        let lines = format!(
+            "ask {pa} billing.question example-garden-app 30\nWhat is the invoice amount for the seed order?\n"
+        );
+        keys_a.write_all(lines.as_bytes()).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let second = asked(&screen_a.text(), 1);
+        let alert = screen_b
+            .wait_for("A reply is waiting for your review", 30)
+            .await;
+        assert!(!alert.contains(BILLING) && !alert.contains("note:example-003"));
+
+        // Bob lists (no text), shows (text), edits (a new revision), and tries to
+        // approve the revision he was shown before the edit: refused. Then approves
+        // the new one.
+        keys_b.write_all(b"held\n").await.unwrap();
+        let listing = screen_b
+            .wait_for(&format!("request {second} from {pb}"), 10)
+            .await;
+        let line = listing
+            .lines()
+            .find(|l| l.contains(&second) && l.contains("revision "))
+            .unwrap()
+            .to_owned();
+        let shown_revision: u64 = line
+            .split("revision ")
+            .nth(1)
+            .and_then(|rest| rest.split(',').next())
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(listing.contains(&second) && listing.contains("billing.question"));
+        assert!(!listing.contains(BILLING), "the listing shows reply text");
+        keys_b.write_all(b"show 1\n").await.unwrap();
+        screen_b.wait_for(BILLING, 10).await;
+        keys_b
+            .write_all(format!("edit 1 1\n{EDITED}\n").as_bytes())
+            .await
+            .unwrap();
+        let edited = shown_revision + 1;
+        screen_b
+            .wait_for(&format!("This is now revision {edited}"), 10)
+            .await;
+        // The revision Bob was shown before the edit no longer counts.
+        keys_b
+            .write_all(format!("approve 1 {shown_revision}\n").as_bytes())
+            .await
+            .unwrap();
+        screen_b.wait_for("Show it first", 10).await;
+        // Nor can the new one be approved before it was shown.
+        keys_b
+            .write_all(format!("approve 1 {edited}\n").as_bytes())
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(
+            screen_b.text().matches("Show it first").count(),
+            2,
+            "an unshown revision was decided"
+        );
+        // Shown, then approved: this is what goes out.
+        keys_b.write_all(b"show 1\n").await.unwrap();
+        screen_b.wait_for(&format!("Revision {edited}."), 10).await;
+        keys_b
+            .write_all(format!("approve 1 {edited}\n").as_bytes())
+            .await
+            .unwrap();
+        screen_b
+            .wait_for(&format!("* Reply to request {second} from {pb}: sent."), 30)
+            .await;
+        let shown = screen_a
+            .wait_for(&format!("* Reply to {second} from {pa}: answer"), 30)
+            .await;
+        assert!(shown.contains(EDITED), "the edited text did not arrive");
+
+        // 3. A denied activity query: the uniform refusal, no fact.
+        let lines = format!(
+            "ask {pa} activity.query example-garden-app 30\nWhat did the owner work on for the seed order?\n"
+        );
+        keys_a.write_all(lines.as_bytes()).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let third = asked(&screen_a.text(), 2);
+        let needle = format!("* Reply to {third} from {pa}: ");
+        for _ in 0..300 {
+            if screen_a.text().contains(&needle) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let shown = screen_a.wait_for(&needle, 1).await;
+        let refusal_line = shown
+            .lines()
+            .find(|l| l.starts_with(&format!("* Reply to {third}")))
+            .unwrap();
+        assert!(!refusal_line.ends_with(": answer"), "{refusal_line}");
+        assert!(!shown.contains(ACTIVITY), "an activity fact was shown");
+
+        keys_a.write_all(b"quit\n").await.unwrap();
+        keys_b.write_all(b"quit\n").await.unwrap();
+    };
+
+    let (a, b, ()) = tokio::time::timeout(Duration::from_secs(180), async {
+        tokio::join!(run_a, run_b, script)
+    })
+    .await
+    .expect("the run did not finish");
+    a.unwrap();
+    b.unwrap();
+
+    // Over the whole run, Bob's screen shows reply text only after he asked to see it,
+    // and never the activity fact.
+    let bob_screen = screen_b.text();
+    let before_show = bob_screen.split("Request ").next().unwrap();
+    assert!(!before_show.contains(BILLING), "reply text before show");
+    assert!(!bob_screen.contains(ACTIVITY) && !bob_screen.contains(DEADLINE));
+    // No secret appears on either screen.
+    for screen in [&bob_screen, &screen_a.text()] {
+        for secret in [
+            &alice.passphrase,
+            &alice.password,
+            &bob.passphrase,
+            &bob.password,
+        ] {
+            assert!(!screen.contains(secret.as_str()));
+        }
+    }
+    // And no access token was written into either directory.
+    for dir in [&dir_a, &dir_b] {
+        let config = std::fs::read_to_string(dir.join("config.json")).unwrap();
+        assert!(!config.contains("token"), "{config}");
+    }
+
+    // (3) The denied activity query touched no private source: Bob's runtime read the
+    // facts for the two allowed questions, and never the activity fact.
+    let read = read.lock().unwrap().clone();
+    assert!(
+        read.contains(&"fact-0001".to_owned()),
+        "positive control: {read:?}"
+    );
+    assert!(
+        read.contains(&"fact-billing".to_owned()),
+        "positive control: {read:?}"
+    );
+    assert!(
+        !read.contains(&"fact-activity".to_owned()),
+        "the activity fact was read"
+    );
+
+    // (4) The relay this run used cannot read the contents: none of the session's
+    // plaintext is in anything it stored. Positive control on the same relay: an
+    // unencrypted message, sent outside the protocol by a third synthetic account, is
+    // found by the same search.
+    let canary = format!("CANARY-cli-unencrypted-{}", std::process::id());
+    let third = register(&private_relay, "cli-canary", "CANARYDEVICE").await;
+    let tap = Tap::new(&third);
+    let room = tap
+        .raw(
+            agent_inbox::transport::Method::Post,
+            "/_matrix/client/v3/createRoom",
+            Some(json!({})),
+        )
+        .await
+        .unwrap()["room_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    tap.raw(
+        agent_inbox::transport::Method::Put,
+        &format!("/_matrix/client/v3/rooms/{room}/send/m.room.message/canary"),
+        Some(json!({ "msgtype": "m.text", "body": canary })),
+    )
+    .await
+    .unwrap();
+    let needles = [
+        "What deadline did we agree for the seed order?",
+        "What is the invoice amount for the seed order?",
+        "What did the owner work on for the seed order?",
+        DEADLINE,
+        BILLING,
+        EDITED,
+        ACTIVITY,
+        "note:example-001",
+        "note:example-003",
+        "example-garden-app",
+        "billing.question",
+        "activity.query",
+    ];
+    let files = files_under(&private_relay.dir);
+    let mut canary_seen = false;
+    let mut unreadable = Vec::new();
+    for path in &files {
+        let Ok(bytes) = std::fs::read(path) else {
+            unreadable.push(path.clone());
+            continue;
+        };
+        canary_seen |= contains(&bytes, &canary);
+        for needle in needles {
+            assert!(
+                !contains(&bytes, needle),
+                "{needle:?} is readable in the relay's {}",
+                path.display()
+            );
+        }
+    }
+    // A file that could not be read is not evidence of anything.
+    assert!(
+        unreadable.is_empty(),
+        "relay files not searched: {unreadable:?}"
+    );
+    assert!(
+        canary_seen,
+        "the unencrypted canary was not found in {} relay files: the search cannot see stored content",
+        files.len()
+    );
+}
+
+/// A listener that accepts connections and never answers: if the program contacts
+/// this "relay", the test sees the connection.
+fn silent_relay() -> (std::net::TcpListener, String) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    (listener, url)
+}
+
+fn contacted(listener: &std::net::TcpListener) -> bool {
+    std::thread::sleep(Duration::from_millis(300));
+    listener.accept().is_ok()
+}
+
+/// Point an initialised owner directory at another relay (config.json is not secret).
+fn point_at(dir: &Path, relay: &str) {
+    let path = dir.join("config.json");
+    let mut config: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    config["relay"] = json!(relay);
+    std::fs::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();
+}
+
+/// The program refuses a directory it must not use before it reads its files or asks
+/// any relay anything: a directory others can enter, and one that another process has
+/// open. And at start it deletes due ciphertext before it logs in, so that this
+/// happens even when the login fails.
+#[tokio::test(flavor = "multi_thread")]
+async fn nothing_is_asked_of_the_relay_before_the_store_is_checked_locked_and_cleaned() {
+    let relay = &relay().base;
+    let root = scratch("cli-startup");
+    let dir = root.join("owner");
+    let owner = Fixed::new("startup");
+    cli::init(
+        &dir,
+        relay,
+        &format!("cli-startup-{}", std::process::id()),
+        "STARTDEVICE",
+        &mut &owner,
+    )
+    .await
+    .unwrap();
+    let (listener, silent) = silent_relay();
+    point_at(&dir, &silent);
+
+    // Positive control: a usable directory does contact the relay. The local phase
+    // before that takes CPU-bound time of its own (opening the store derives its key
+    // from the passphrase: about 1.4 s in this debug build on an idle machine, more on
+    // a busy or slower one), so this waits for the connection itself rather than for a
+    // fixed time. Then the attempt is dropped and any further connection it opened is
+    // cleared, so the checks below start clean.
+    let started = std::time::Instant::now();
+    let reached = {
+        let mut usable = &owner;
+        let attempt = cli::pair_invite(&dir, 10, &mut usable);
+        tokio::pin!(attempt);
+        loop {
+            tokio::select! {
+                ended = &mut attempt => panic!(
+                    "the attempt ended (ok: {}) before the relay was contacted",
+                    ended.is_ok()
+                ),
+                () = tokio::time::sleep(Duration::from_millis(50)) => {}
+            }
+            if listener.accept().is_ok() {
+                break true;
+            }
+            if started.elapsed() > Duration::from_secs(60) {
+                break false;
+            }
+        }
+    };
+    assert!(
+        reached,
+        "positive control: the relay was not contacted within {:?}",
+        started.elapsed()
+    );
+    std::thread::sleep(Duration::from_millis(300));
+    while listener.accept().is_ok() {}
+
+    // A directory others can enter.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o770)).unwrap();
+        let refused = cli::pair_invite(&dir, 10, &mut &owner).await;
+        assert!(matches!(&refused, Err(Failure(why)) if why.contains("must be mode 700")));
+        assert!(!contacted(&listener), "an unsafe store led to a relay call");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    // A directory in use.
+    let holder = agent_inbox::agent::Claimed::new(&dir, false).unwrap();
+    for refused in [
+        cli::pair_invite(&dir, 10, &mut &owner).await.map(drop),
+        cli::run(&dir, &mut &owner, &b""[..], Screen::default()).await,
+    ] {
+        assert!(matches!(&refused, Err(Failure(why)) if why.contains("already open")));
+    }
+    assert!(!contacted(&listener), "a store in use led to a relay call");
+    drop(holder);
+
+    // Due ciphertext is deleted before the login, which here fails.
+    point_at(&dir, relay);
+    let past = time::OffsetDateTime::now_utc() - time::Duration::minutes(1);
+    agent_inbox::agent::plant_stored_ciphertext(&dir, &owner.passphrase, "pairing-0001", past)
+        .await
+        .unwrap();
+    let stored = || agent_inbox::agent::stored_ciphertext_in(&dir, &owner.passphrase);
+    assert_eq!(stored().await.unwrap(), 1, "positive control");
+    let wrong = Fixed {
+        passphrase: owner.passphrase.clone(),
+        password: "not-the-password".into(),
+    };
+    assert!(
+        cli::pair_invite(&dir, 10, &mut &wrong).await.is_err(),
+        "logged in with a wrong password"
+    );
+    assert_eq!(stored().await.unwrap(), 0, "not deleted before the login");
+}
+
+/// At start the program deletes due ciphertext even when the owner's other files are
+/// broken: with a malformed rules.json, and with the marker file missing, `run` fails,
+/// but the expired entry is gone from the store, and no relay was contacted.
+#[tokio::test(flavor = "multi_thread")]
+async fn due_ciphertext_is_deleted_even_when_the_owner_files_are_broken() {
+    let relay = &relay().base;
+    let root = scratch("cli-broken-files");
+    let owner = Fixed::new("broken");
+    for (n, breakage) in ["malformed rules", "missing markers"]
+        .into_iter()
+        .enumerate()
+    {
+        let dir = root.join(format!("owner-{n}"));
+        cli::init(
+            &dir,
+            relay,
+            &format!("cli-broken-{n}-{}", std::process::id()),
+            "BROKENDEVICE",
+            &mut &owner,
+        )
+        .await
+        .unwrap();
+        let past = time::OffsetDateTime::now_utc() - time::Duration::minutes(1);
+        agent_inbox::agent::plant_stored_ciphertext(&dir, &owner.passphrase, "pairing-0001", past)
+            .await
+            .unwrap();
+        let stored = || agent_inbox::agent::stored_ciphertext_in(&dir, &owner.passphrase);
+        assert_eq!(stored().await.unwrap(), 1, "positive control");
+        match breakage {
+            "malformed rules" => std::fs::write(dir.join("rules.json"), b"{ not json").unwrap(),
+            _ => std::fs::remove_file(dir.join("markers.json")).unwrap(),
+        }
+        let (listener, silent) = silent_relay();
+        point_at(&dir, &silent);
+        let ran = cli::run(&dir, &mut &owner, &b""[..], Screen::default()).await;
+        assert!(ran.is_err(), "{breakage}: ran with broken files");
+        assert_eq!(
+            stored().await.unwrap(),
+            0,
+            "{breakage}: due ciphertext kept"
+        );
+        assert!(!contacted(&listener), "{breakage}: the relay was contacted");
+    }
+}
+
+/// Secrets where the relay password cannot be had (for example an unattended start
+/// with only the passphrase injected).
+struct PassphraseOnly(String);
+
+impl Secrets for &PassphraseOnly {
+    fn get(&mut self, secret: Secret) -> Result<String, Failure> {
+        match secret {
+            Secret::StorePassphrase => Ok(self.0.clone()),
+            Secret::AccountPassword => Err(Failure("no relay password available".into())),
+        }
+    }
+}
+
+/// Deleting due ciphertext needs the store passphrase only: with the relay password
+/// unavailable, the command fails, but the expired entry is gone from the store, and
+/// no relay was contacted.
+#[tokio::test(flavor = "multi_thread")]
+async fn due_ciphertext_is_deleted_with_the_passphrase_alone() {
+    let relay = &relay().base;
+    let root = scratch("cli-passphrase-only");
+    let dir = root.join("owner");
+    let owner = Fixed::new("passphrase-only");
+    cli::init(
+        &dir,
+        relay,
+        &format!("cli-ponly-{}", std::process::id()),
+        "PONLYDEVICE",
+        &mut &owner,
+    )
+    .await
+    .unwrap();
+    let past = time::OffsetDateTime::now_utc() - time::Duration::minutes(1);
+    agent_inbox::agent::plant_stored_ciphertext(&dir, &owner.passphrase, "pairing-0001", past)
+        .await
+        .unwrap();
+    let stored = || agent_inbox::agent::stored_ciphertext_in(&dir, &owner.passphrase);
+    assert_eq!(stored().await.unwrap(), 1, "positive control");
+    let (listener, silent) = silent_relay();
+    point_at(&dir, &silent);
+    let only = PassphraseOnly(owner.passphrase.clone());
+    for attempt in ["run", "pair invite"] {
+        let failed = match attempt {
+            "run" => cli::run(&dir, &mut &only, &b""[..], Screen::default()).await,
+            _ => cli::pair_invite(&dir, 10, &mut &only).await.map(drop),
+        };
+        assert!(
+            failed.is_err(),
+            "{attempt}: went ahead without the relay password"
+        );
+    }
+    assert_eq!(
+        stored().await.unwrap(),
+        0,
+        "due ciphertext kept without the relay password"
+    );
+    assert!(!contacted(&listener), "the relay was contacted");
+}
