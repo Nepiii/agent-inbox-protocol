@@ -5,6 +5,7 @@ Version: **0.1 (draft)**. Status: draft. Implemented for the local pilot on the 
 local test relay; length padding
 (Q5) is open and not implemented. Not released. Tracks issue #2.
 Companion documents: [threat model](threat-model.md), [examples](examples/),
+[agent requester interface](agent-requester.md) (local, milestone 2; not implemented),
 [Recommendation 001: ACP and A2A review](../../recommendations/001-acp-a2a-review.md).
 
 The key words MUST, MUST NOT, SHOULD, MAY are used as in RFC 2119. All names, keys and
@@ -43,6 +44,7 @@ attachments, streaming, public discovery, and federation between unrelated relay
 | Peer | The other owner's agent, once paired. |
 | Relay | The Matrix homeserver(s) that route events. Untrusted for content and for identity. |
 | Alert surface | Any notification channel off the owner's machine (push, email, chat). Untrusted for content. |
+| Agent harness | An AI agent on the owner's machine that asks questions through the owner's running agent, within the owner's grants ([agent requester interface](agent-requester.md)). Untrusted by the inbox. Not a party on the wire: its questions are the owner agent's requests. |
 
 ## 3. Transport profile
 
@@ -656,3 +658,4 @@ the invite carries what a card would.
 | Q3 | Who runs the relay for the pilot | Decided (Product Lead, PR #10): a local homeserver run by the pilot with synthetic accounts. A hosted relay is a new metadata recipient and an owner decision. |
 | Q4 | Multi-device and cross-signing | Decided (Product Lead, on review-security's independent recommendation, 2026-11-28): cross-signing is used from 0.1, because the pinned library gives its per-event verdict only for cross-signed identities ([decision 001](../../decisions/001-transport.md), section 5). One device per agent stays; multi-device is a later version. |
 | Q5 | Length padding of payloads | Open; needs an established scheme, not a new one. |
+| Q6 | How an AI agent asks through the inbox | Decided (Product Lead, 2026-11-29, on review-security's constraints): requester-only first, through owner templates under in-process grants of at most 24 hours, over a credentialless local bridge to the one owner process; the purpose label stays local; the agent receives only its own answers, as untrusted text. A separate Unix account for the harness is required before anything but synthetic data ([agent requester interface](agent-requester.md)). |

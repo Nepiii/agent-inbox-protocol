@@ -1,0 +1,72 @@
+{
+  "inbox_grants": {
+    "result": {
+      "isolation": "none",
+      "grants": [
+        {
+          "grant": "g-7f3a9c1e5b2d4f60a8e1c3b5d7f9a2c4",
+          "peer": "pairing-0001",
+          "type": "fact.lookup",
+          "project": "example-garden-app",
+          "purpose": "Plan the planting week",
+          "templates": [
+            {
+              "id": "delivery-date",
+              "text": "What delivery date did we agree for the {item} order?",
+              "inputs": {
+                "item": {
+                  "kind": "choice",
+                  "values": [
+                    "seed",
+                    "soil",
+                    "tool"
+                  ]
+                }
+              }
+            }
+          ],
+          "asksLeft": 3,
+          "expiresAt": "2030-02-12T18:00:00Z"
+        }
+      ]
+    },
+    "grantCreatedAt": "2030-02-12T09:00:00Z",
+    "maxAsks": 3
+  },
+  "inbox_ask": {
+    "input": {
+      "grant": "g-7f3a9c1e5b2d4f60a8e1c3b5d7f9a2c4",
+      "template": "delivery-date",
+      "inputs": {
+        "item": "seed"
+      }
+    },
+    "result": {
+      "isolation": "none",
+      "handle": "h-2b8e4d6f0a1c3e5b7d9f1a3c5e7b9d0f",
+      "expiresAt": "2030-02-13T10:00:00Z"
+    },
+    "questionSentToPeer": "What delivery date did we agree for the seed order?",
+    "askedAt": "2030-02-12T10:00:00Z"
+  },
+  "inbox_answer": {
+    "input": {
+      "handle": "h-2b8e4d6f0a1c3e5b7d9f1a3c5e7b9d0f"
+    },
+    "result": {
+      "isolation": "none",
+      "status": "answered",
+      "untrusted": true,
+      "statements": [
+        {
+          "text": "The seed order is due on 2030-03-01.",
+          "provenance": {
+            "source": "order-log-2030-02",
+            "project": "example-garden-app",
+            "recordedAt": "2030-02-10T09:30:00Z"
+          }
+        }
+      ]
+    }
+  }
+}

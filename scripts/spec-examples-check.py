@@ -93,6 +93,83 @@ for v in versions:
     check(answers_ok and ext["type"] in answers,
           "fact: example fact does not answer the example request's type")
 
+    # Agent requester interface (agent-requester.md): templates, grants, tool results.
+    if "templates" in ex or "agent-tools" in ex:
+        check({"templates", "agent-tools"} <= set(ex),
+              "agent requester: templates.json and agent-tools.json come together")
+    if {"templates", "agent-tools"} <= set(ex):
+        kinds = {"choice", "date", "integer", "reference"}
+        templates = {}
+        for t in ex["templates"]:
+            tid = t.get("id", "")
+            templates[tid] = t
+            check(re.fullmatch(r"[A-Za-z0-9_-]{1,64}", tid), f"template {tid!r}: unusable ID")
+            check(set(t) == {"id", "type", "project", "text", "inputs", "validMinutes"},
+                  f"template {tid}: unexpected fields")
+            check(t.get("type") in registered, f"template {tid}: unregistered type")
+            check(1 <= t.get("validMinutes", 0) <= 10080, f"template {tid}: validity out of bounds")
+            placeholders = re.findall(r"\{([^{}]*)\}", t.get("text", ""))
+            check(sorted(placeholders) == sorted(set(placeholders)) == sorted(t.get("inputs", {})),
+                  f"template {tid}: placeholders and inputs differ (T2)")
+            for name, spec in t.get("inputs", {}).items():
+                check(spec.get("kind") in kinds, f"template {tid}: input {name} has no allowed kind (T1)")
+                if spec.get("kind") == "reference":
+                    check(1 <= spec.get("maxLength", 0) <= 64, f"template {tid}: reference too long")
+
+        tools = ex["agent-tools"]
+        for tool in ("inbox_grants", "inbox_ask", "inbox_answer"):
+            check(tools[tool]["result"].get("isolation") in ("isolated", "none"),
+                  f"{tool}: result does not state the isolation")
+        check(set(tools) == {"inbox_grants", "inbox_ask", "inbox_answer"},
+              "agent tools: exactly three tools")
+
+        when = lambda s: datetime.fromisoformat(s.replace("Z", "+00:00"))
+        grant = tools["inbox_grants"]["result"]["grants"][0]
+        check(set(grant) == {"grant", "peer", "type", "project", "purpose", "templates",
+                             "asksLeft", "expiresAt"}, "grant: unexpected fields")
+        check(timedelta(0) < when(grant["expiresAt"]) - when(tools["inbox_grants"]["grantCreatedAt"])
+              <= timedelta(hours=24), "grant: longer than 24 hours (G2)")
+        check(0 <= grant["asksLeft"] <= tools["inbox_grants"]["maxAsks"] <= 50, "grant: asks out of bounds")
+        for gt in grant["templates"]:
+            t = templates.get(gt["id"])
+            check(t is not None, f"grant: unknown template {gt['id']}")
+            if t:
+                check((t["type"], t["project"]) == (grant["type"], grant["project"]),
+                      f"grant: template {gt['id']} has another type or project")
+                check(gt["text"] == t["text"] and gt["inputs"] == t["inputs"],
+                      f"grant: template {gt['id']} differs from templates.json")
+
+        ask = tools["inbox_ask"]
+        t = templates.get(ask["input"]["template"])
+        check(ask["input"]["grant"] == grant["grant"], "ask: not under the listed grant")
+        check(t is not None and t["id"] in [g["id"] for g in grant["templates"]],
+              "ask: template not in the grant")
+        if t:
+            for name, value in ask["input"]["inputs"].items():
+                spec = t["inputs"].get(name, {})
+                check(spec.get("kind") != "choice" or value in spec.get("values", []),
+                      f"ask: input {name} is not one of its choices")
+            rendered = re.sub(r"\{([^{}]*)\}", lambda m: ask["input"]["inputs"][m.group(1)], t["text"])
+            check(rendered == ask["questionSentToPeer"], "ask: question is not the filled-in template")
+            check(when(ask["result"]["expiresAt"]) - when(ask["askedAt"])
+                  == timedelta(minutes=t["validMinutes"]), "ask: expiry is not the template's validity")
+        check(grant["purpose"] not in ask["questionSentToPeer"], "ask: purpose reaches the peer")
+        check(set(ask["result"]) == {"isolation", "handle", "expiresAt"},
+              "ask: result reveals more than the handle")
+        check(ask["input"]["grant"] != ask["result"]["handle"], "ask: handle equals the grant ID")
+
+        ans = tools["inbox_answer"]
+        check(ans["input"]["handle"] == ask["result"]["handle"], "answer: not the ask's handle")
+        res = ans["result"]
+        check(set(res) == {"isolation", "status", "untrusted", "statements"} and res["untrusted"] is True,
+              "answer: fields beyond text and provenance, or not marked untrusted (H4)")
+        for s in res["statements"]:
+            check(set(s) == {"text", "provenance"} and isinstance(s["text"], str)
+                  and set(s["provenance"]) == {"source", "project", "recordedAt"}
+                  and all(isinstance(v, str) for v in s["provenance"].values()),
+                  "answer: a statement is not plain text and provenance (H4)")
+            check(s["provenance"]["project"] == grant["project"], "answer: provenance outside the project")
+
 for e in errors:
     print(f"spec examples: {e}", file=sys.stderr)
 if not errors:

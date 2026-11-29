@@ -1,0 +1,23 @@
+[
+  {
+    "id": "delivery-date",
+    "type": "fact.lookup",
+    "project": "example-garden-app",
+    "text": "What delivery date did we agree for the {item} order?",
+    "inputs": {
+      "item": { "kind": "choice", "values": ["seed", "soil", "tool"] }
+    },
+    "validMinutes": 1440
+  },
+  {
+    "id": "invoice-status",
+    "type": "billing.question",
+    "project": "example-garden-app",
+    "text": "Has invoice {invoice} from {date} been paid?",
+    "inputs": {
+      "invoice": { "kind": "reference", "maxLength": 16 },
+      "date": { "kind": "date" }
+    },
+    "validMinutes": 60
+  }
+]
