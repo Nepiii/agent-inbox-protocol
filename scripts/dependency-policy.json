@@ -1,6 +1,7 @@
 {
   "allowed_licences": ["Apache-2.0", "MIT", "BSD-2-Clause", "BSD-3-Clause", "ISC", "Unicode-3.0", "Zlib", "BSL-1.0", "CDLA-Permissive-2.0"],
-  "recognised_not_allowed": ["0BSD", "AGPL-3.0-only", "AGPL-3.0-or-later", "CC0-1.0", "EPL-2.0", "GPL-2.0-only", "GPL-2.0-or-later", "GPL-3.0-only", "GPL-3.0-or-later", "LGPL-2.1-only", "LGPL-2.1-or-later", "LGPL-3.0-only", "LGPL-3.0-or-later", "MIT-0", "MPL-2.0", "PSF-2.0", "Unicode-DFS-2016", "Unlicense"],
+  "allowed_unmodified_crates_io_only": ["MPL-2.0", "MPL-2.0+"],
+  "recognised_not_allowed": ["0BSD", "AGPL-3.0-only", "AGPL-3.0-or-later", "BSD-1-Clause", "CC0-1.0", "EPL-2.0", "GPL-2.0-only", "GPL-2.0-or-later", "GPL-3.0-only", "GPL-3.0-or-later", "LGPL-2.1-only", "LGPL-2.1-or-later", "LGPL-3.0-only", "LGPL-3.0-or-later", "MIT-0", "PSF-2.0", "Unicode-DFS-2016", "Unlicense"],
   "recognised_exceptions": ["Autoconf-exception-3.0", "Bison-exception-2.2", "Classpath-exception-2.0", "GCC-exception-2.0", "GCC-exception-3.1", "LGPL-3.0-linking-exception", "LLVM-exception", "Libtool-exception", "OCaml-LGPL-linking-exception", "OpenJDK-assembly-exception-1.0", "Swift-exception", "Universal-FOSS-exception-1.0"],
   "python_licence_overrides": {}
 }
