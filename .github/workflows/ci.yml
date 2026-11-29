@@ -32,6 +32,7 @@ jobs:
         run: scripts/ci-check.sh
 
       - name: Secret scan (files and full history, redacted)
+        if: ${{ !cancelled() }} # also when an earlier check failed; the job still fails
         run: scripts/secret-scan.sh --full-directory
 
       - name: Dependency audit (Rust and Python locks, advisories, sources, licences; fails closed)
