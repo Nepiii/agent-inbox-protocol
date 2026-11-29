@@ -66,11 +66,37 @@ With no manifests at all the gate says so explicitly and passes.
 | Unicode-3.0 | Unicode data tables in the ICU crates (reached through `url` and `idna`), `unicode-ident` and `unicode-normalization` |
 | Zlib | `const_panic`, `konst`, `typewit`, `foldhash` |
 | BSL-1.0 | Boost Software License 1.0, used by `xxhash-rust` |
-| CDLA-Permissive-2.0 | Root certificate data in `webpki-root-certs`. A permissive data licence; it is not OSI-approved because it covers data, not software |
+| CDLA-Permissive-2.0 | Root certificate data in `webpki-root-certs`. A permissive data licence |
 
 All four additions are current SPDX identifiers for permissive terms without
-copyleft conditions. MPL-2.0 is recognised but not allowed. Adding a licence is a
-reviewed change to `scripts/dependency-policy.json`, this table and the tests.
+copyleft conditions. Adding a licence is a reviewed change to
+`scripts/dependency-policy.json`, this table and the tests.
+
+### MPL-2.0: unmodified dependencies only
+
+`MPL-2.0` and `MPL-2.0+` are accepted for **unmodified third-party dependencies only**.
+They are listed separately in the policy file, under
+`allowed_unmodified_dependencies_only`, and this is the only copyleft licence accepted.
+
+- **Why.** Seven crates that the Matrix Rust SDK depends on are under it: `as_variant`,
+  `eyeball`, `eyeball-im`, `readlock`, `readlock-tokio` (`MPL-2.0`), and `imbl`,
+  `imbl-sized-chunks` (`MPL-2.0+`).
+- **The rule.** MPL-licensed files are never patched, vendored or copied into this
+  repository. They are used only as published by their authors.
+- **How the gate holds it.** A dependency reaches a build only as a crates.io package
+  whose checksum matches the lock, or as a hashed PyPI wheel; source overrides, git and
+  path sources are refused. A registry package is therefore unmodified by construction.
+  A package of this repository's own workspace that declares one of these licences is
+  refused. `scripts/no-vendored-copyleft.sh` refuses any tracked file that carries an
+  MPL notice.
+- **What is not accepted.** Any other copyleft licence, any other `+` ("or later")
+  form, and MPL-2.0 for code in this repository. Adding any copyleft licence is the
+  project owner's decision, not a routine policy change.
+
+Limits: the file check looks for the licence's standard notices, so it cannot detect
+copied code whose notice was removed. Redistributing an artifact that contains these
+crates carries its own notice and source-availability duties; those belong to release
+packaging and are not covered by this gate.
 
 ## Exceptions
 

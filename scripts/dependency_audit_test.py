@@ -227,21 +227,52 @@ class GateTest(unittest.TestCase):
         policy = da.load_policy(da.Options(self.base, self.tools))
         self.assertIn("MIT", policy["allowed"])
         self.assertFalse(policy["allowed"] & policy["recognised"])
-        self.assertEqual(policy["allowed"], {"Apache-2.0", "MIT", "BSD-2-Clause", "BSD-3-Clause", "ISC",
-                                             "Unicode-3.0", "Zlib", "BSL-1.0", "CDLA-Permissive-2.0"})
-        self.assertIn("MPL-2.0", policy["recognised"])  # recognised, deliberately not allowed
+        self.assertEqual(policy["unmodified_only"], {"MPL-2.0", "MPL-2.0+"})
+        self.assertEqual(policy["allowed"] - policy["unmodified_only"],
+                         {"Apache-2.0", "MIT", "BSD-2-Clause", "BSD-3-Clause", "ISC",
+                          "Unicode-3.0", "Zlib", "BSL-1.0", "CDLA-Permissive-2.0"})
         self.assertIn("LLVM-exception", policy["exceptions"])
         self.assertFalse(policy["exceptions"] & (policy["allowed"] | policy["recognised"]))
         check = lambda e: da.licence_allowed(e, policy["allowed"], policy["recognised"], policy["exceptions"])
         self.assertTrue(check("Apache-2.0 WITH LLVM-exception OR MIT"))
-        for ok in ("(MIT OR Apache-2.0) AND Unicode-3.0", "Unicode-3.0", "Zlib", "BSL-1.0", "CDLA-Permissive-2.0"):
+        for ok in ("(MIT OR Apache-2.0) AND Unicode-3.0", "Unicode-3.0", "Zlib", "BSL-1.0", "CDLA-Permissive-2.0",
+                   # registry dependencies are unmodified by construction
+                   "MPL-2.0", "MPL-2.0+", "MIT AND MPL-2.0", "MPL-2.0 OR GPL-3.0-only"):
             self.assertTrue(check(ok), ok)
-        for bad in ("MPL-2.0", "MIT AND MPL-2.0", "Unicode-DFS-2016", "CDLA-Permissive-1.0", "CDLA-Sharing-1.0",
-                    "Zlib AND GPL-3.0-only", "BSL-1.1", "BUSL-1.1"):
+        for bad in ("Unicode-DFS-2016", "CDLA-Permissive-1.0", "CDLA-Sharing-1.0",
+                    "Zlib AND GPL-3.0-only", "BSL-1.1", "BUSL-1.1",
+                    # no other copyleft licence, no general "or later", no MPL variants
+                    "MPL-1.1", "MPL-2.0-no-copyleft-exception", "MPL-2.0 AND GPL-3.0-only", "GPL-3.0+",
+                    "LGPL-3.0-only", "LGPL-2.1-or-later", "EPL-2.0", "AGPL-3.0-only", "MIT+", "Apache-2.0+",
+                    "MPL-2.0 WITH LLVM-exception", "mpl-2.0"):
             self.assertFalse(check(bad), bad)
         for bad in ("Apache-2.0 WITH LLVM-exception", "Apache-2.0 WITH Unknown-exception OR MIT",
                     "Apache-2.0 WITH LicenseRef-private OR MIT", "Apache-2.0 WITH MIT OR MIT"):
             self.assertFalse(check(bad), bad)
+
+    def test_unmodified_only_licence_is_refused_for_workspace_code(self):
+        own = CARGO_TOML.replace('publish = false', 'publish = false\nlicense = "MPL-2.0"')
+        self.expect(1, "unmodified third-party dependencies only", {**self.RUST, "Cargo.toml": own})
+        own = CARGO_TOML.replace('publish = false', 'publish = false\nlicense = "MIT OR MPL-2.0+"')
+        self.expect(1, "unmodified third-party dependencies only", {**self.RUST, "Cargo.toml": own})
+        own = CARGO_TOML.replace('publish = false', 'publish = false\nlicense = "Apache-2.0"')
+        self.expect(0, "", {**self.RUST, "Cargo.toml": own})
+
+    def test_vendored_copyleft_file_check(self):
+        script = str(da.SCRIPTS / "no-vendored-copyleft.sh")
+        run = lambda root: subprocess.run([script], cwd=root, capture_output=True, text=True)
+        self.assertEqual(run(self.repo({"src/lib.rs": "// ordinary file\n"})).returncode, 0)
+        headers = ("// This Source Code Form is subject to the terms of the Mozilla Public\n"
+                   "// License, v. 2.0. If a copy of the MPL was not distributed with this\n"
+                   "// file, You can obtain one at http://mozilla.org/" + "MPL/2.0/.\n",
+                   "// SPDX-License-" + "Identifier: MPL-2.0\n",
+                   "Mozilla Public " + "License Version 2.0\n")
+        for name, text in zip(("vendor/x/src/lib.rs", "src/copied.rs", "third_party/LICENSE"), headers):
+            with self.subTest(name=name):
+                res = run(self.repo({"src/lib.rs": "", name: text}))
+                self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+                self.assertIn(name, res.stderr)
+        self.assertEqual(run(self.repo({"docs/note.md": "The policy mentions MPL-2.0 by name.\n"})).returncode, 0)
 
     def test_wheel_licence_comes_from_the_wheel(self):
         import io

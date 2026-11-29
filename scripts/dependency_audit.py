@@ -141,20 +141,26 @@ def load_policy(opts):
     try:
         policy = json.loads(path.read_text())
         allowed = policy["allowed_licences"]
+        unmodified_only = policy["allowed_unmodified_dependencies_only"]
         recognised = policy["recognised_not_allowed"]
         exceptions = policy["recognised_exceptions"]
         overrides = policy["python_licence_overrides"]
-        for group in (allowed, recognised, exceptions):
+        for group in (allowed, unmodified_only, recognised, exceptions):
             assert isinstance(group, list) and all(isinstance(x, str) for x in group)
-        assert allowed and isinstance(overrides, dict) and not set(allowed) & set(recognised)
-        assert not set(exceptions) & (set(allowed) | set(recognised))
+        assert allowed and isinstance(overrides, dict)
+        groups = [set(allowed), set(unmodified_only), set(recognised), set(exceptions)]
+        assert sum(len(g) for g in groups) == len(set().union(*groups)), "lists must not overlap"
     except Exception as exc:  # noqa: BLE001 - any defect in the policy file fails closed
         raise ToolFailure(f"licence policy {POLICY_FILE} is missing or invalid: {exc}") from exc
+    # Registry packages are verified by checksum, so they are unmodified by construction:
+    # for them the "unmodified dependencies only" licences count as allowed. The same
+    # list is refused for the project's own workspace packages (audit_rust).
+    effective = set(allowed) | set(unmodified_only)
     if opts.allowed_licences is not None:
-        recognised = sorted((set(allowed) | set(recognised)) - set(opts.allowed_licences))
-        allowed = opts.allowed_licences
-    return {"allowed": set(allowed), "recognised": set(recognised), "exceptions": set(exceptions),
-            "overrides": overrides}
+        recognised = sorted((effective | set(recognised)) - set(opts.allowed_licences))
+        effective = set(opts.allowed_licences)
+    return {"allowed": effective, "unmodified_only": set(unmodified_only), "recognised": set(recognised),
+            "exceptions": set(exceptions), "overrides": overrides}
 
 
 def licence_allowed(expression, allowed, recognised=frozenset(), exceptions=frozenset()):
@@ -368,6 +374,11 @@ def audit_rust(opts, files, cargo_tomls, cargo_locks, policy):
                 if rel.startswith("..") or rel not in cargo_tomls or pkg["id"] not in members:
                     raise Finding(f"{lock}: local package {key[0]} is not a tracked workspace member "
                                   f"(path dependencies outside the workspace are not allowed)")
+                declared = set(re.findall(r"[^\s()/]+", str(pkg.get("license") or "")))
+                if declared & policy["unmodified_only"]:
+                    raise Finding(f"{lock}: workspace package {key[0]} declares {sorted(declared & policy['unmodified_only'])}; "
+                                  "that licence is accepted for unmodified third-party dependencies only, "
+                                  "not for code in this repository")
                 covered.add(rel)
                 seen_local.add(key)
             elif pkg["source"] != CRATES_IO:
