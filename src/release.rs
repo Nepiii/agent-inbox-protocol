@@ -342,6 +342,8 @@ pub struct Desk {
     in_hand: Option<OffsetDateTime>,
     /// Deadline of the refusal that is in the middle of a hand-over, if any.
     refusal_in_hand: Option<OffsetDateTime>,
+    /// The count behind [`MAX_OWED`], shared with a transport's staging.
+    owed_count: std::sync::Arc<OwedCount>,
     /// Uniform refusals that are owed and not yet handed over. No reply or fact text.
     refusals: Vec<Owed>,
     /// What became of replies, in the order it happened, until someone asks.
@@ -363,9 +365,36 @@ struct Owed {
     kind: Answer,
 }
 
-/// The most content-free answers that may be owed at one time. A request refused while
-/// the list is full gets no answer.
+/// The most content-free answers that may be owed at one time, counting those owed on
+/// the desk, the one being handed over and those a transport has staged but not yet
+/// passed to the desk ([`OwedCount`]). A request refused while the bound is reached
+/// gets no answer.
 pub const MAX_OWED: usize = 64;
+
+/// The one count behind [`MAX_OWED`], shared by the desk and a transport's staging.
+#[derive(Debug, Default)]
+pub struct OwedCount {
+    desk: std::sync::atomic::AtomicUsize,
+    staged: std::sync::atomic::AtomicUsize,
+}
+
+impl OwedCount {
+    /// Everything owed now, wherever it waits.
+    pub fn total(&self) -> usize {
+        self.desk.load(Ordering::SeqCst) + self.staged.load(Ordering::SeqCst)
+    }
+    /// Owed on the desk, including the one being handed over.
+    pub fn on_desk(&self) -> usize {
+        self.desk.load(Ordering::SeqCst)
+    }
+    /// Staged by the transport.
+    pub fn staged(&self) -> usize {
+        self.staged.load(Ordering::SeqCst)
+    }
+    pub(crate) fn set_staged(&self, n: usize) {
+        self.staged.store(n, Ordering::SeqCst);
+    }
+}
 
 /// The most outcomes kept for [`Desk::take_finished`].
 const FINISHED_KEPT: usize = 256;
@@ -379,6 +408,7 @@ impl Default for Desk {
             deadline: tokio::sync::watch::Sender::new(None),
             in_hand: None,
             refusal_in_hand: None,
+            owed_count: std::sync::Arc::default(),
             refusals: Vec::new(),
             finished: Vec::new(),
             last_tried: None,
@@ -639,8 +669,7 @@ impl Desk {
     }
 
     fn owe(&mut self, key: ItemKey, not_after: OffsetDateTime, kind: Answer) -> bool {
-        let pending = self.refusals.len() + usize::from(self.refusal_in_hand.is_some());
-        if pending >= MAX_OWED {
+        if self.owed_count.total() >= MAX_OWED {
             return false;
         }
         self.refusals.push(Owed {
@@ -696,6 +725,7 @@ impl Desk {
                 continue;
             }
             self.refusal_in_hand = Some(owed.not_after);
+            self.announce();
             let in_hand = RefusalInHand {
                 desk: self,
                 owed: Some(owed),
@@ -734,7 +764,16 @@ impl Desk {
         self.deadline.subscribe()
     }
 
+    /// Shares the count behind [`MAX_OWED`] with a transport's staging, so that both
+    /// draw on the one bound.
+    pub fn share_owed_count(&mut self, count: std::sync::Arc<OwedCount>) {
+        self.owed_count = count;
+        self.announce();
+    }
+
     fn announce(&self) {
+        let on_desk = self.refusals.len() + usize::from(self.refusal_in_hand.is_some());
+        self.owed_count.desk.store(on_desk, Ordering::SeqCst);
         let next = self
             .held
             .values()

@@ -231,30 +231,38 @@ pub async fn plant_stored_ciphertext(
 /// each with a deadline fixed when the request was seen: an entry is never kept, or
 /// handed on, past it.
 #[derive(Default)]
-pub(crate) struct Staged(Vec<(String, String, OffsetDateTime)>);
+pub(crate) struct Staged {
+    entries: Vec<(String, String, OffsetDateTime)>,
+    /// Shared with the owner's desk: staged and owed answers draw on one bound.
+    count: Arc<crate::release::OwedCount>,
+}
 
 impl Staged {
-    /// Stages one; `false` if the bound is reached (the request gets no answer).
+    /// Stages one; `false` if the bound is reached, counting what the desk owes (the
+    /// request then gets no answer).
     fn push(&mut self, pairing_id: &str, request_id: &str, now: OffsetDateTime) -> bool {
-        self.0.retain(|(_, _, until)| now < *until);
-        if self.0.len() >= crate::release::MAX_OWED {
-            return false;
+        self.entries.retain(|(_, _, until)| now < *until);
+        let owed = self.entries.len() + self.count.on_desk();
+        let added = owed < crate::release::MAX_OWED;
+        if added {
+            let until = now + crate::inbox::NO_DEADLINE_GRACE;
+            self.entries
+                .push((pairing_id.to_owned(), request_id.to_owned(), until));
         }
-        let until = now + crate::inbox::NO_DEADLINE_GRACE;
-        self.0
-            .push((pairing_id.to_owned(), request_id.to_owned(), until));
-        true
+        self.count.set_staged(self.entries.len());
+        added
     }
 
     /// All that are not expired at `now`, once.
     fn take(&mut self, now: OffsetDateTime) -> Vec<(String, String, OffsetDateTime)> {
-        let mut taken = std::mem::take(&mut self.0);
+        let mut taken = std::mem::take(&mut self.entries);
+        self.count.set_staged(0);
         taken.retain(|(_, _, until)| now < *until);
         taken
     }
 
     fn next_deadline(&self) -> Option<OffsetDateTime> {
-        self.0.iter().map(|(_, _, until)| *until).min()
+        self.entries.iter().map(|(_, _, until)| *until).min()
     }
 }
 
@@ -352,6 +360,9 @@ impl<T: Transport> crate::owner::Line for RelayLine<T> {
             .into_iter()
             .flatten()
             .min()
+    }
+    fn owed_count(&self) -> Arc<crate::release::OwedCount> {
+        lock(&self.staged).count.clone()
     }
     fn take_unsupported(&self) -> Vec<(String, String, OffsetDateTime)> {
         lock(&self.staged).take(OffsetDateTime::now_utc())
@@ -1382,17 +1393,6 @@ impl<T: Transport> Agent<T> {
         std::mem::take(&mut self.arrived)
     }
 
-    /// Commits an envelope without trying to deliver it.
-    async fn enqueue(&mut self, pairing_id: &str, envelope: &Envelope) -> Result<(), AgentError> {
-        let content = serde_json::to_string(envelope.content()).map_err(crypto_err)?;
-        match self.commit(pairing_id, || content, None).await {
-            Ok(Queued::Stored) => Ok(()),
-            Ok(Queued::Uncertain(why)) => Err(AgentError::State(why)),
-            Err(NotQueued::Agent(e)) => Err(e),
-            Err(NotQueued::Expired) => Err(AgentError::Protocol("deadline passed")),
-        }
-    }
-
     /// Commits an envelope and tries to deliver it. An error after the commit means the
     /// event is queued and will be delivered by a later [`Agent::flush_outgoing`] or sync.
     /// A request is not encrypted at or after its own `expiresAt`, and is not kept in
@@ -1446,6 +1446,18 @@ impl<T: Transport> Agent<T> {
         self.ensure_running()?;
         self.prune_outgoing().await?;
         self.line().flush().await
+    }
+
+    /// For tests: stages an `unsupported` answer as if its request had just been seen,
+    /// but with the given deadline.
+    #[cfg(feature = "test-support")]
+    pub fn stage_unsupported(&self, pairing_id: &str, request_id: &str, until: OffsetDateTime) {
+        let mut staged = lock(&self.staged);
+        staged
+            .entries
+            .push((pairing_id.to_owned(), request_id.to_owned(), until));
+        let n = staged.entries.len();
+        staged.count.set_staged(n);
     }
 
     /// The line to the relay that an owner's loop uses beside the agent.
@@ -1764,11 +1776,17 @@ impl<T: Transport> Agent<T> {
         let _ = self.flush_outgoing().await;
         let news = self.sync_wait(timeout_ms).await?;
         let received = self.sync_apply(news).await;
-        // Without an owner, `unsupported` is answered here, after taking in.
+        // Without an owner, `unsupported` is answered here, after taking in, each under
+        // the deadline it got when its request was seen: one that cannot be handed over
+        // before that is not answered. A failure for one does not stop the others, and
+        // what was taken in is returned in any case.
         let staged = lock(&self.staged).take(OffsetDateTime::now_utc());
-        for (pairing_id, request_id, _) in staged {
+        for (pairing_id, request_id, until) in staged {
             let reply = Envelope::unsupported(TransactionId::new().as_str(), &request_id);
-            self.enqueue(&pairing_id, &reply).await?;
+            let Ok(content) = serde_json::to_string(reply.content()) else {
+                continue;
+            };
+            let _ = self.commit(&pairing_id, || content, Some(until)).await;
         }
         // What this round committed (an `unsupported` answer) is offered at once.
         let _ = self.flush_outgoing().await;
@@ -2462,6 +2480,7 @@ mod tests {
         for n in 0..crate::release::MAX_OWED {
             assert!(staged.push("pairing-0001", &format!("req-{n}"), t0), "{n}");
         }
+        assert_eq!(staged.count.staged(), crate::release::MAX_OWED);
         assert!(!staged.push("pairing-0001", "req-overflow", t0));
         assert_eq!(staged.next_deadline(), Some(t0 + grace));
         // Taken just before the deadline: all there, with the first deadline.
@@ -2478,6 +2497,43 @@ mod tests {
             assert!(staged.push("pairing-0001", &format!("old-{n}"), t0));
         }
         assert!(staged.push("pairing-0001", "after-expiry", t0 + grace));
+    }
+
+    /// Staged and owed answers share one bound: with the desk holding all but one
+    /// owed answer, staging takes one more and then refuses; the desk refuses while
+    /// staging holds the rest.
+    #[test]
+    fn staging_and_the_desk_share_one_bound() {
+        use super::Staged;
+        use crate::release::{Desk, MAX_OWED};
+        let t0 = OffsetDateTime::UNIX_EPOCH + time::Duration::days(20_000);
+        let until = t0 + time::Duration::hours(1);
+        let mut staged = Staged::default();
+        let mut desk = Desk::default();
+        desk.share_owed_count(staged.count.clone());
+        for n in 0..MAX_OWED - 1 {
+            assert!(
+                desk.refuse("pairing-0001", &format!("req-{n}"), until),
+                "{n}"
+            );
+        }
+        assert!(staged.push("pairing-0001", "staged-1", t0));
+        assert!(
+            !staged.push("pairing-0001", "staged-2", t0),
+            "beyond the bound"
+        );
+        assert!(
+            !desk.refuse("pairing-0001", "one-more", until),
+            "beyond the bound"
+        );
+        assert_eq!(staged.count.total(), MAX_OWED);
+        // Moving the staged one to the desk keeps the total.
+        let taken = staged.take(t0);
+        assert_eq!(staged.count.total(), MAX_OWED - 1);
+        for (pairing, request, until) in taken {
+            assert!(desk.unsupported(&pairing, &request, until));
+        }
+        assert_eq!(staged.count.total(), MAX_OWED);
     }
 
     use ruma::{events::ToDeviceEventType, user_id, OwnedUserId};

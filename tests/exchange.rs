@@ -2992,6 +2992,71 @@ async fn a_running_owner_deletes_ciphertext_stored_mid_step_and_keeps_listening(
     assert!(alice.agent.sync_once(500).await.unwrap().is_empty());
 }
 
+/// Without an owner, `sync_once` answers `unsupported` under the deadline each answer
+/// got when its request was seen. Two are staged: one with two seconds to go, one with
+/// an hour. Taking in is quick, so both are taken before their deadlines; then the
+/// relay is slow to take the room key that the first hand-over must send, and the
+/// first deadline passes during that preparation. The first is not sent, the second
+/// is, and what `sync_once` took in is returned all the same. Positive control: with a
+/// relay that is not slow, both are sent.
+#[tokio::test(flavor = "multi_thread")]
+async fn sync_once_keeps_the_staged_deadline_through_the_hand_over() {
+    for slow in [false, true] {
+        let test = if slow {
+            "unsup-cut"
+        } else {
+            "unsup-cut-control"
+        };
+        let mut alice = party(test, "alice").await;
+        let mut bob = party(test, "bob").await;
+        let (pa, pb) = pair(&mut alice, &mut bob).await;
+        alice
+            .agent
+            .send_unguarded(&pa, &Envelope::request(request()))
+            .await
+            .unwrap();
+        let now = time::OffsetDateTime::now_utc;
+        bob.agent
+            .stage_unsupported(&pb, "req-soon", now() + time::Duration::seconds(2));
+        bob.agent
+            .stage_unsupported(&pb, "req-later", now() + time::Duration::hours(1));
+        // Only a hand-over sends a room key; taking in does not.
+        if slow {
+            bob.tap
+                .delay(Some(("/sendToDevice/", Duration::from_secs(3))));
+        }
+        let got = bob.agent.sync_once(0).await.unwrap();
+        bob.tap.delay(None);
+        assert_eq!(
+            got.len(),
+            1,
+            "the intake result was lost: {:?}",
+            bob.agent.dropped()
+        );
+        bob.agent.flush_outgoing().await.unwrap();
+
+        let mut answered = Vec::new();
+        for _ in 0..3 {
+            for r in alice.agent.sync_once(500).await.unwrap() {
+                if let Parsed::Reply { in_reply_to, task } = &r.parsed {
+                    assert_eq!(
+                        task["metadata"]["urn:agent-inbox:v0:reply"]["outcome"],
+                        "unsupported"
+                    );
+                    answered.push(in_reply_to.clone());
+                }
+            }
+        }
+        answered.sort();
+        let expected: &[&str] = if slow {
+            &["req-later"]
+        } else {
+            &["req-later", "req-soon"]
+        };
+        assert_eq!(answered, expected, "slow relay: {slow}");
+    }
+}
+
 /// The running owner answers a request in an unsupported version with exactly the
 /// content-free `unsupported` answer for that request, not with the uniform refusal.
 #[tokio::test(flavor = "multi_thread")]

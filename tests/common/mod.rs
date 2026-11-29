@@ -326,6 +326,8 @@ pub struct Tap {
     pub hung: Arc<Mutex<Vec<String>>>,
     /// Decides from path and body which requests are never answered.
     hang_when: Arc<Mutex<Option<HangWhen>>>,
+    /// Requests whose path contains the fragment wait this long before they are sent.
+    delay: Arc<Mutex<Option<(String, Duration)>>>,
 }
 
 impl Tap {
@@ -341,6 +343,7 @@ impl Tap {
             hang: Arc::default(),
             hung: Arc::default(),
             hang_when: Arc::default(),
+            delay: Arc::default(),
         }
     }
 
@@ -364,6 +367,12 @@ impl Tap {
     /// Like [`Tap::hang`], decided by path and request body.
     pub fn hang_when(&self, f: impl Fn(&str, Option<&Value>) -> bool + Send + 'static) {
         *self.hang_when.lock().unwrap() = Some(Box::new(f));
+    }
+
+    /// Every later request whose path contains `fragment` waits `by` before it is sent,
+    /// as over a slow relay. `None` restores normal service.
+    pub fn delay(&self, slow: Option<(&str, Duration)>) {
+        *self.delay.lock().unwrap() = slow.map(|(f, d)| (f.to_owned(), d));
     }
 
     pub fn clear_rewrite(&self) {
@@ -418,6 +427,15 @@ impl Transport for Tap {
         if hangs {
             self.hung.lock().unwrap().push(path.to_owned());
             std::future::pending::<()>().await;
+        }
+        let slow = self
+            .delay
+            .lock()
+            .unwrap()
+            .clone()
+            .filter(|(fragment, _)| path.contains(fragment.as_str()));
+        if let Some((_, by)) = slow {
+            tokio::time::sleep(by).await;
         }
         let mut response = self.inner.call(method, path, body.clone()).await?;
         self.calls.lock().unwrap().push(Call {

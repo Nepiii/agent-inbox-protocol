@@ -265,6 +265,9 @@ impl Line for Kept {
         let staged = wire.staged.iter().map(|(_, _, until)| *until).min();
         [stored, staged].into_iter().flatten().min()
     }
+    fn owed_count(&self) -> std::sync::Arc<agent_inbox::release::OwedCount> {
+        std::sync::Arc::default()
+    }
     fn take_unsupported(&self) -> Vec<(String, String, OffsetDateTime)> {
         let now = self.clock.now();
         let mut staged = std::mem::take(&mut self.wire.borrow_mut().staged);

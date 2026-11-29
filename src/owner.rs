@@ -67,6 +67,10 @@ pub trait Line: Clone {
     /// The earliest time at which something stored is due for deletion (at once, if
     /// its pairing is gone), or at which a staged `unsupported` answer expires.
     fn next_deadline(&self) -> Option<OffsetDateTime>;
+    /// The count behind [`crate::release::MAX_OWED`] that the line's staging draws on.
+    /// The owner gives the same count to its desk, so that staged and owed answers
+    /// together stay within the bound.
+    fn owed_count(&self) -> std::sync::Arc<crate::release::OwedCount>;
     /// Requests seen while taking in that have a usable ID but a version or extension
     /// this agent does not support, as (pairing, request ID, deadline). Each is owed an
     /// `unsupported` answer until its deadline, which was fixed when the request was
@@ -210,13 +214,16 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
         clock: impl Fn() -> OffsetDateTime + 'static,
         task_ids: impl FnMut() -> String + 'static,
     ) -> Self {
+        let line = channel.line();
+        let mut desk = Desk::default();
+        desk.share_owed_count(line.owed_count());
         Self {
             rules,
             facts,
             markers,
-            desk: Desk::default(),
+            desk,
             alerts,
-            line: channel.line(),
+            line,
             channel,
             clock: Box::new(clock),
             task_ids: Box::new(task_ids),
