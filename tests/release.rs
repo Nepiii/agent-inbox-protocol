@@ -15,7 +15,7 @@ use agent_inbox::{
     },
     release::{
         alert, reply_digest, AlertSurface, ApprovalRecord, Approved, Desk, Handoff, ItemKey,
-        NotCommitted, Outbox, OwnerDecision, ReleaseError, Released, World,
+        NotCommitted, Outbox, OwnerDecision, Refusal, ReleaseError, Released, World,
     },
 };
 use serde_json::{json, Value};
@@ -102,25 +102,24 @@ impl Outbox for Recorder {
         if let Some(why) = self.refuse_commit(reply.request_id(), reply.not_after()) {
             return Err(why);
         }
-        self.committed_bytes.push(reply.task_json().to_owned());
+        let pairing = reply.pairing_id().to_owned();
+        let bytes = reply.take();
         self.out.push(Out::Reply {
-            pairing: reply.pairing_id().into(),
-            task: serde_json::from_str(reply.task_json()).unwrap(),
+            pairing,
+            task: serde_json::from_str(&bytes).unwrap(),
         });
+        self.committed_bytes.push(bytes);
         Ok(Handoff::Committed)
     }
 
-    async fn commit_refusal(
-        &mut self,
-        pairing_id: &str,
-        request_id: &str,
-        not_after: OffsetDateTime,
-    ) -> Result<Handoff, NotCommitted> {
-        if let Some(why) = self.refuse_commit(request_id, not_after) {
+    async fn commit_refusal(&mut self, refusal: Refusal<'_>) -> Result<Handoff, NotCommitted> {
+        if let Some(why) = self.refuse_commit(refusal.request_id(), refusal.not_after()) {
             return Err(why);
         }
+        let pairing_id = refusal.pairing_id().to_owned();
+        let request_id = refusal.take();
         self.out.push(Out::Refusal {
-            pairing: pairing_id.into(),
+            pairing: pairing_id,
             request: request_id.into(),
         });
         Ok(Handoff::Committed)
@@ -741,12 +740,7 @@ async fn a_failed_handover_keeps_the_reply_unless_the_pairing_is_gone() {
             self.0 = false;
             Err(NotCommitted::PairingGone)
         }
-        async fn commit_refusal(
-            &mut self,
-            _: &str,
-            _: &str,
-            _: OffsetDateTime,
-        ) -> Result<Handoff, NotCommitted> {
+        async fn commit_refusal(&mut self, _: Refusal<'_>) -> Result<Handoff, NotCommitted> {
             panic!("a refusal was sent on a pairing that is gone")
         }
     }
@@ -1255,6 +1249,10 @@ struct SlowMotion {
     report: Report,
     /// Ciphertext queued: one entry for each time the bytes were read.
     queued: Vec<String>,
+    /// Whether the desk still had its copy of the reply and approval: looked at just
+    /// before the bytes were taken, and at every pause after.
+    desk_copy_before: Vec<bool>,
+    desk_copy_after: Vec<bool>,
 }
 
 /// Not ready the first time it is asked, ready the second time.
@@ -1282,18 +1280,17 @@ impl Outbox for SlowMotion {
         for _ in 0..self.before {
             GiveWay(false).await;
         }
-        self.queued.push(reply.task_json().to_owned());
+        let witness = reply.witness();
+        self.desk_copy_before.push(witness.desk_copy_exists());
+        self.queued.push(reply.take());
+        self.desk_copy_after.push(witness.desk_copy_exists());
         for _ in 0..self.after {
             GiveWay(false).await;
+            self.desk_copy_after.push(witness.desk_copy_exists());
         }
         (self.report)()
     }
-    async fn commit_refusal(
-        &mut self,
-        _: &str,
-        _: &str,
-        _: OffsetDateTime,
-    ) -> Result<Handoff, NotCommitted> {
+    async fn commit_refusal(&mut self, _: Refusal<'_>) -> Result<Handoff, NotCommitted> {
         panic!("no refusal is expected here")
     }
 }
@@ -1347,6 +1344,8 @@ async fn a_dropped_hand_over_never_leaves_the_reply_in_two_places() {
             after,
             report: || Ok(Handoff::Committed),
             queued: Vec::new(),
+            desk_copy_before: Vec::new(),
+            desk_copy_after: Vec::new(),
         };
         let finished = run_for(
             steps,
@@ -1381,6 +1380,14 @@ async fn a_dropped_hand_over_never_leaves_the_reply_in_two_places() {
             other => panic!("after {steps} steps: {other:?}"),
         }
         assert_eq!(transport.queued.len(), 1, "sent twice or lost");
+        // The desk's own copy of the reply and approval exists up to the moment the
+        // transport takes the bytes (positive control) and at no pause after it, also
+        // while the transport is still at work and has not reported anything.
+        assert!(transport.desk_copy_before.iter().all(|&exists| exists));
+        assert!(
+            transport.desk_copy_after.iter().all(|&exists| !exists),
+            "after {steps} steps: the desk kept its copy after the hand-over"
+        );
         assert_eq!(owner.desk.held().count(), 0);
     }
     assert_eq!(
@@ -1415,6 +1422,8 @@ async fn an_uncertain_hand_over_destroys_the_reply_and_is_not_repeated() {
             after: 0,
             report,
             queued: Vec::new(),
+            desk_copy_before: Vec::new(),
+            desk_copy_after: Vec::new(),
         };
         let released = owner
             .desk
@@ -1446,4 +1455,61 @@ async fn an_uncertain_hand_over_destroys_the_reply_and_is_not_repeated() {
     assert!(matches!(failed, Err(ReleaseError::Unavailable(_))));
     assert_eq!(owner.desk.held().count(), 1);
     assert!(owner.desk.record(&key("req-b1")).is_some());
+}
+
+/// A refusal that the transport cannot take is still owed: the reply is destroyed at
+/// once, and the refusal is handed over when the transport can take it, once. If the
+/// attempt is dropped before the transport took it, it is still owed; dropped after,
+/// it is not offered again.
+#[tokio::test]
+async fn an_owed_refusal_is_handed_over_once_when_the_transport_can_take_it() {
+    let mut owner = Owner::new("owed-refusal");
+    owner.outbox.fail = true;
+    assert_eq!(
+        owner
+            .receive_from(PEER, "req-b1", "billing.question", BILLING_QUESTION)
+            .await,
+        Released::Held
+    );
+    let revision = owner.desk.review(&key("req-b1")).unwrap().revision;
+    let world = World {
+        time: now(),
+        rules: &owner.rules,
+        facts: &owner.facts,
+    };
+    // Declined while the transport is down: destroyed, refusal owed, nothing sent.
+    assert_eq!(
+        owner
+            .desk
+            .decline(&key("req-b1"), revision, &world, &mut owner.outbox)
+            .await
+            .unwrap(),
+        Released::Refused
+    );
+    assert_eq!(owner.desk.held().count(), 0);
+    assert!(
+        owner.outbox.out.is_empty(),
+        "positive control: not sent yet"
+    );
+
+    // The transport is back: the refusal goes out, once.
+    owner.outbox.fail = false;
+    for _ in 0..3 {
+        assert!(owner
+            .desk
+            .reevaluate(&world, &mut owner.outbox)
+            .await
+            .is_empty());
+    }
+    assert_eq!(
+        owner.outbox.out,
+        [Out::Refusal {
+            pairing: PEER.into(),
+            request: "req-b1".into()
+        }]
+    );
+    assert_eq!(
+        owner.desk.take_finished(),
+        [(key("req-b1"), Released::Refused)]
+    );
 }

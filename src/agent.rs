@@ -50,7 +50,7 @@ use crate::{
     pairing::{
         Acceptance, AcceptanceKind, Invite, InviteKind, IssuedInvite, Pairing, PairingState, Pin,
     },
-    queue::{Outgoing, Queue, QueueStore, MAX_QUEUED},
+    queue::{Outgoing, Queue, QueueStore, Undelivered, MAX_QUEUED},
     transport::{Method, Transport, TransportError},
 };
 
@@ -193,6 +193,39 @@ pub async fn stored_ciphertext_in(dir: &Path, passphrase: &str) -> Result<usize,
     Ok(stored.len())
 }
 
+/// For tests: adds one synthetic undelivered event for `pairing_id` to the encrypted
+/// store in `dir`, as an earlier run of an agent would have left it.
+#[cfg(feature = "test-support")]
+pub async fn plant_stored_ciphertext(
+    dir: &Path,
+    passphrase: &str,
+    pairing_id: &str,
+    keep_until: OffsetDateTime,
+) -> Result<(), AgentError> {
+    use matrix_sdk_crypto::store::IntoCryptoStore;
+    let store = SqliteCryptoStore::open(dir.join("crypto"), Some(passphrase))
+        .await
+        .map_err(crypto_err)?
+        .into_crypto_store();
+    let mut stored: Vec<Outgoing> =
+        match store.get_custom_value(OUTGOING).await.map_err(crypto_err)? {
+            Some(bytes) => serde_json::from_slice(&bytes).map_err(state_err)?,
+            None => Vec::new(),
+        };
+    stored.push(Outgoing {
+        pairing_id: pairing_id.to_owned(),
+        room_id: "!synthetic:relay.test".into(),
+        txn_id: format!("synthetic-{}", stored.len()),
+        content: "{}".into(),
+        keep_until,
+    });
+    let bytes = serde_json::to_vec(&stored).map_err(state_err)?;
+    store
+        .set_custom_value(OUTGOING, bytes)
+        .await
+        .map_err(crypto_err)
+}
+
 /// The agent's line to the relay, for an owner's loop: everything that can be done
 /// with the relay and the stored ciphertext while the agent itself is busy. It shares
 /// the agent's transport and queue and none of its keys or pairing state.
@@ -242,15 +275,9 @@ impl<T: Transport> RelayLine<T> {
     /// gone. May be dropped at any point: an event the relay already took is offered
     /// again under the same transaction ID.
     async fn flush(&self) -> Result<(), AgentError> {
-        loop {
+        self.running()?;
+        let send = |next: Outgoing| async move {
             self.running()?;
-            self.queue
-                .prune(OffsetDateTime::now_utc())
-                .await
-                .map_err(AgentError::State)?;
-            let Some(next) = self.queue.first() else {
-                return Ok(());
-            };
             let path = format!(
                 "{CS}/rooms/{}/send/m.room.encrypted/{}",
                 enc(&next.room_id),
@@ -260,10 +287,12 @@ impl<T: Transport> RelayLine<T> {
             self.transport
                 .call(Method::Put, &path, Some(content))
                 .await?;
-            self.queue
-                .remove(&next.txn_id)
-                .await
-                .map_err(AgentError::State)?;
+            Ok::<(), AgentError>(())
+        };
+        match self.queue.deliver(OffsetDateTime::now_utc, send).await {
+            Ok(()) => Ok(()),
+            Err(Undelivered::Store(why)) => Err(AgentError::State(why)),
+            Err(Undelivered::Send(e)) => Err(e),
         }
     }
 }
@@ -1335,16 +1364,22 @@ impl<T: Transport> Agent<T> {
     /// Deletes queued ciphertext whose deadline is reached or whose pairing is no longer
     /// active: from the encrypted store first, then from memory. Local only.
     pub async fn prune_outgoing(&mut self) -> Result<(), AgentError> {
+        let mut active = std::collections::BTreeSet::new();
         for pairing in self.state.pairings.values() {
-            if matches!(
-                pairing.state,
-                PairingState::Suspended(_) | PairingState::Revoked
-            ) {
-                self.outgoing.mark_gone(&pairing.id);
+            match pairing.state {
+                PairingState::Active => {
+                    active.insert(pairing.id.clone());
+                }
+                PairingState::Suspended(_) | PairingState::Revoked => {
+                    self.outgoing.mark_gone(&pairing.id);
+                }
+                PairingState::AwaitingRoom => {}
             }
         }
+        // Also what belongs to no active pairing at all: a pairing this store does not
+        // know, or one that never became active.
         self.outgoing
-            .prune(OffsetDateTime::now_utc())
+            .prune_except(OffsetDateTime::now_utc(), &active)
             .await
             .map_err(AgentError::State)
     }
@@ -2147,13 +2182,13 @@ impl<T: Transport> crate::release::Outbox for Agent<T> {
     ) -> Result<crate::release::Handoff, crate::release::NotCommitted> {
         let pairing_id = reply.pairing_id().to_owned();
         let not_after = reply.not_after();
-        // The permit's bytes are read only at the moment of encryption (that reading is
-        // the hand-over). Only the outer object is built around them; the task is used
-        // as it is.
+        // The permit's bytes are taken only at the moment of encryption (that is the
+        // hand-over). Only the outer object is built around them; the task is used as
+        // it is.
         let content = || {
             format!(
                 r#"{{"aip":"{AIP_VERSION}","body":{{"task":{}}},"kind":"reply"}}"#,
-                reply.task_json()
+                reply.take()
             )
         };
         self.commit_for_release(&pairing_id, content, not_after)
@@ -2162,14 +2197,16 @@ impl<T: Transport> crate::release::Outbox for Agent<T> {
 
     async fn commit_refusal(
         &mut self,
-        pairing_id: &str,
-        request_id: &str,
-        not_after: OffsetDateTime,
+        refusal: crate::release::Refusal<'_>,
     ) -> Result<crate::release::Handoff, crate::release::NotCommitted> {
-        let refusal = Envelope::refusal(TransactionId::new().as_str(), request_id);
-        let content = serde_json::to_string(refusal.content())
-            .map_err(|e| crate::release::NotCommitted::Unavailable(e.to_string()))?;
-        self.commit_for_release(pairing_id, || content, not_after)
+        let pairing_id = refusal.pairing_id().to_owned();
+        let not_after = refusal.not_after();
+        // Taken only at the moment of encryption, like a reply.
+        let content = || {
+            let envelope = Envelope::refusal(TransactionId::new().as_str(), refusal.take());
+            envelope.content().to_string()
+        };
+        self.commit_for_release(&pairing_id, content, not_after)
             .await
     }
 }

@@ -34,7 +34,6 @@
 //! let permit = agent_inbox::release::Approved {
 //!     pairing_id: "pairing-0001",
 //!     request_id: "req-0001",
-//!     task_json: "{}",
 //!     not_after: time::OffsetDateTime::UNIX_EPOCH,
 //! };
 //! ```

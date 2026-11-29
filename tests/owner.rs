@@ -11,7 +11,7 @@ use std::{cell::RefCell, collections::VecDeque, path::PathBuf, rc::Rc};
 use agent_inbox::{
     inbox::{load_facts, Decision, MarkerStore, MemoryFacts, ReadLog, Rule, RuleTable, ValidFact},
     owner::{Answer, Channel, Command, Console, Incoming, Line, Outcome, Owner},
-    release::{AlertSurface, Approved, Handoff, ItemKey, NotCommitted, Outbox, Released},
+    release::{AlertSurface, Approved, Handoff, ItemKey, NotCommitted, Outbox, Refusal, Released},
 };
 use serde_json::{json, Value};
 use time::{format_description::well_known::Rfc3339, Duration, OffsetDateTime};
@@ -92,6 +92,8 @@ struct Wire {
     down: bool,
     /// While set: commits and deliveries do not finish.
     stalled: bool,
+    /// While set: the hand-over for this one request does not finish; others do.
+    stalled_for: Option<String>,
     /// While set: taking in news does not finish.
     take_in_stalled: bool,
     /// While set: a hand-over reads the reply's bytes and then does not finish.
@@ -141,21 +143,17 @@ impl Outbox for Recorder {
         !self.wire.borrow().revoked
     }
     async fn commit_reply(&mut self, reply: Approved<'_>) -> Result<Handoff, NotCommitted> {
+        let request_id = reply.request_id().to_owned();
+        while_stalled(|| self.wire.borrow().stalled_for.as_deref() == Some(&request_id)).await;
         self.check(reply.not_after()).await?;
-        let _bytes = reply.task_json();
+        let _bytes = reply.take();
         while_stalled(|| self.wire.borrow().stalled_after_reading).await;
-        let sent = Out::Reply(reply.request_id().into());
-        self.wire.borrow_mut().out.push(sent);
+        self.wire.borrow_mut().out.push(Out::Reply(request_id));
         Ok(Handoff::Committed)
     }
-    async fn commit_refusal(
-        &mut self,
-        _: &str,
-        request_id: &str,
-        not_after: OffsetDateTime,
-    ) -> Result<Handoff, NotCommitted> {
-        self.check(not_after).await?;
-        let sent = Out::Refusal(request_id.into());
+    async fn commit_refusal(&mut self, refusal: Refusal<'_>) -> Result<Handoff, NotCommitted> {
+        self.check(refusal.not_after()).await?;
+        let sent = Out::Refusal(refusal.take().into());
         let mut wire = self.wire.borrow_mut();
         wire.out.push(sent);
         if let Some(until) = wire.refusals_stored_until {
@@ -283,10 +281,14 @@ impl Line for Kept {
 struct Script {
     todo: VecDeque<(OffsetDateTime, Command)>,
     answers: Vec<(OffsetDateTime, Outcome)>,
+    settled: Vec<(OffsetDateTime, ItemKey, Released)>,
     clock: Clock,
 }
 
 impl Console for Script {
+    fn settled(&mut self, key: &ItemKey, released: Released) {
+        self.settled.push((self.clock.now(), key.clone(), released));
+    }
     async fn next(&mut self) -> Option<Command> {
         let when = self.todo.front()?.0;
         self.clock.sleep_until(when).await;
@@ -303,6 +305,8 @@ struct Bench {
     clock: Clock,
     /// The IDs of the facts that were read.
     read: ReadLog,
+    /// What the loop told the console about replies, in the last run.
+    settled: Vec<(OffsetDateTime, ItemKey, Released)>,
 }
 
 fn bench(name: &str) -> Bench {
@@ -336,6 +340,7 @@ fn bench(name: &str) -> Bench {
         wire,
         clock,
         read,
+        settled: Vec::new(),
     }
 }
 
@@ -378,11 +383,13 @@ impl Bench {
         let mut script = Script {
             todo: commands.into_iter().map(|(t, c)| (at(t), c)).collect(),
             answers: Vec::new(),
+            settled: Vec::new(),
             clock,
         };
         self.owner
             .run(&mut script, |when| clock.sleep_until(when))
             .await;
+        self.settled = script.settled;
         script.answers
     }
 }
@@ -496,7 +503,16 @@ async fn a_running_owner_serves_commands_and_destroys_at_the_deadline() {
     assert_eq!(shown.statements, [BILLING_TEXT]);
     // Served when given, not at some later wake-up.
     assert_eq!(answers[1].0, at("2030-02-12T11:00:05Z"));
-    assert!(matches!(answers[1].1, Outcome::Released(Released::Sent)));
+    assert!(matches!(answers[1].1, Outcome::Decided));
+    // The reply went out at the moment it was approved, and the other one was
+    // destroyed at its deadline; the console was told both.
+    assert_eq!(
+        b.settled,
+        [
+            (at("2030-02-12T11:00:05Z"), key("req-b1"), Released::Sent),
+            (at(DEADLINE), key("req-b2"), Released::Discarded),
+        ]
+    );
     let Outcome::Held(before) = &answers[2].1 else {
         panic!("{answers:?}")
     };
@@ -561,11 +577,19 @@ async fn deadlines_are_kept_while_the_relay_stalls() {
             ("2030-02-13T11:00:00Z", Command::Stop),
         ])
         .await;
-    // The command is given up at the first thing that falls due, here the stored
-    // ciphertext at 12:00; the reply it concerned stays held until its own deadline.
+    // The command itself does not wait for the relay: the decision is recorded at
+    // once. The hand-over that follows never finishes, and the reply is destroyed at
+    // its deadline like the one nobody touched.
     assert!(
-        matches!(answers[0], (when, Outcome::Interrupted) if when == at("2030-02-12T12:00:00Z")),
+        matches!(answers[0], (when, Outcome::Decided) if when == at("2030-02-12T11:00:00Z")),
         "{answers:?}"
+    );
+    assert_eq!(
+        b.settled,
+        [
+            (at(DEADLINE), key("req-b1"), Released::Discarded),
+            (at(DEADLINE), key("req-b2"), Released::Discarded),
+        ]
     );
     assert!(matches!(&answers[1].1, Outcome::Held(held) if held.is_empty()));
     assert!(b.out().is_empty());
@@ -727,11 +751,62 @@ async fn a_command_cut_off_after_the_hand_over_is_not_reported_as_nothing_sent()
             ("2030-02-13T11:00:00Z", Command::Stop),
         ])
         .await;
+    assert!(matches!(answers[0].1, Outcome::Decided), "{answers:?}");
+    // The hand-over was cut off at the deadline after the transport had taken the
+    // reply. The console is told the outcome is uncertain, not that it was discarded.
     assert!(
-        matches!(answers[0], (when, Outcome::Unknown) if when == at(DEADLINE)),
+        b.settled
+            .contains(&(at(DEADLINE), key("req-b1"), Released::Uncertain)),
+        "{:?}",
+        b.settled
+    );
+    assert!(!b
+        .settled
+        .iter()
+        .any(|(_, k, r)| k == &key("req-b1") && *r != Released::Uncertain));
+    assert!(b.owner.review(&key("req-b1")).is_err(), "offered again");
+}
+
+/// The hand-over of one approved reply never finishes (the relay does not answer for
+/// that pairing's preparation), while the relay otherwise works. The owner's loop goes
+/// on receiving: a request that arrives later is taken in, answered and sent while the
+/// first hand-over is still stuck; and a command is served at once.
+#[tokio::test(start_paused = true)]
+async fn receiving_goes_on_while_a_hand_over_is_stuck() {
+    let mut b = bench("stuck-hand-over");
+    let revision = b.hold("req-b1").await;
+    let mut ordinary = example("request")["content"]["body"]["message"].clone();
+    ordinary["messageId"] = json!("req-f1");
+    {
+        let mut wire = b.wire.borrow_mut();
+        wire.stalled_for = Some("req-b1".into());
+        wire.later
+            .push_back((at("2030-02-12T11:30:00Z"), vec![ordinary], false));
+    }
+    let answers = b
+        .run(vec![
+            (
+                "2030-02-12T11:00:00Z",
+                Command::Approve {
+                    key: key("req-b1"),
+                    revision,
+                },
+            ),
+            ("2030-02-12T11:30:05Z", Command::Held),
+            ("2030-02-12T12:00:00Z", Command::Stop),
+        ])
+        .await;
+    assert!(matches!(answers[0].1, Outcome::Decided));
+    assert!(
+        matches!(&answers[1], (when, Outcome::Held(held)) if *when == at("2030-02-12T11:30:05Z") && held == &[key("req-b1")]),
         "{answers:?}"
     );
-    assert!(b.owner.review(&key("req-b1")).is_err(), "offered again");
+    // Positive control: the stuck reply did not go out. The later one did, when it came.
+    assert_eq!(b.out(), [Out::Reply("req-f1".into())]);
+    assert_eq!(
+        b.settled,
+        [(at("2030-02-12T11:30:00Z"), key("req-f1"), Released::Sent)]
+    );
 }
 
 /// A request that was received, and is waiting to be handled, when its pairing is
@@ -796,14 +871,24 @@ async fn a_hand_over_cut_off_by_another_deadline_is_made_later() {
                     ("2030-02-12T13:00:00Z", Command::Stop),
                 ])
                 .await;
-            assert!(
-                matches!(answers[0], (when, Outcome::Interrupted) if when == at("2030-02-12T11:01:00Z")),
-                "{answers:?}"
-            );
+            assert!(matches!(answers[0].1, Outcome::Decided), "{answers:?}");
         })
         .await;
     assert_eq!(b.out(), [Out::Reply("req-b1".into())]);
     assert_eq!(b.owner.held().count(), 0);
+    assert_eq!(
+        b.settled[0],
+        (
+            at("2030-02-12T11:01:00Z"),
+            key("req-b0"),
+            Released::Discarded
+        )
+    );
+    // Sent when the relay answered again (the stand-in looks once a second).
+    let (when, sent, outcome) = &b.settled[1];
+    assert_eq!((sent, outcome), (&key("req-b1"), &Released::Sent));
+    assert!(*when >= at("2030-02-12T12:00:00Z") && *when <= at("2030-02-12T12:00:01Z"));
+    assert_eq!(b.settled.len(), 2);
 }
 
 /// What expired while no program was running is destroyed when the next one starts,

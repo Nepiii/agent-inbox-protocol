@@ -19,7 +19,10 @@
 
 use std::collections::BTreeMap;
 use std::future::Future;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Mutex,
+};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -51,36 +54,95 @@ pub trait AlertSurface {
 /// inside this module, by the gate, so holding one is the only way to call
 /// [`Outbox::commit_reply`]: no other code can ask a transport to send a reply.
 ///
-/// Reading the reply's bytes with [`Approved::task_json`] **is the hand-over**: from that
-/// moment the desk treats the reply as gone, whatever the transport reports afterwards
-/// and even if the transport's future is dropped. A transport therefore reads the bytes
-/// only when it is about to encrypt them, after its own checks.
+/// [`Approved::take`] **is the hand-over**. It gives the reply's bytes to the caller,
+/// once, and at that moment the desk's own copy of the reply and of its approval is
+/// destroyed: nothing of them is kept for the time the transport then needs, and
+/// nothing can bring them back, whatever the transport reports afterwards and even if
+/// its future is dropped. A transport therefore takes the bytes only when it is about
+/// to encrypt them, after its own checks.
 pub struct Approved<'a> {
     pairing_id: &'a str,
     request_id: &'a str,
-    task_json: &'a str,
     not_after: OffsetDateTime,
-    taken: &'a AtomicBool,
+    parcel: &'a Parcel,
 }
 
-impl Approved<'_> {
+/// The desk's copy of a reply and its approval during a hand-over; empty once taken.
+type Parcel = Mutex<Option<(Held, Option<ApprovalRecord>)>>;
+
+/// Lets a transport's caller check that the desk's copy is gone after the hand-over.
+pub struct Witness<'a>(&'a Parcel);
+
+impl Witness<'_> {
+    /// True while the desk still has the reply and its approval.
+    pub fn desk_copy_exists(&self) -> bool {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+    }
+}
+
+impl<'a> Approved<'a> {
     pub fn pairing_id(&self) -> &str {
         self.pairing_id
     }
     pub fn request_id(&self) -> &str {
         self.request_id
     }
-    /// The reply `task` as the exact bytes that were digested for approval (RFC 8785
-    /// canonical JSON). The transport encrypts these bytes; it does not re-serialise them.
-    /// Calling this is the hand-over (see the type's description): it cannot be undone.
-    pub fn task_json(&self) -> &str {
-        self.taken.store(true, Ordering::SeqCst);
-        self.task_json
-    }
     /// The request's `expiresAt`. The transport must not commit at or after this time,
     /// judged on its own clock at the moment of encryption (G2).
     pub fn not_after(&self) -> OffsetDateTime {
         self.not_after
+    }
+    pub fn witness(&self) -> Witness<'a> {
+        Witness(self.parcel)
+    }
+    /// The hand-over (see the type's description). Returns the reply `task` as the exact
+    /// bytes that were digested for approval (RFC 8785 canonical JSON); the transport
+    /// encrypts these bytes and does not re-serialise them.
+    pub fn take(self) -> String {
+        let taken = self.parcel.lock().unwrap_or_else(|e| e.into_inner()).take();
+        // The item and the approval record are dropped here; only the bytes go on.
+        taken.map(|(held, _record)| held.frozen).unwrap_or_default()
+    }
+}
+
+/// A uniform refusal on its way into encryption. [`Refusal::take`] is its hand-over:
+/// once the request ID was taken, the refusal is not offered again.
+pub struct Refusal<'a> {
+    pairing_id: &'a str,
+    request_id: &'a str,
+    not_after: OffsetDateTime,
+    taken: &'a AtomicBool,
+}
+
+impl<'a> Refusal<'a> {
+    pub fn new(
+        pairing_id: &'a str,
+        request_id: &'a str,
+        not_after: OffsetDateTime,
+        taken: &'a AtomicBool,
+    ) -> Self {
+        Self {
+            pairing_id,
+            request_id,
+            not_after,
+            taken,
+        }
+    }
+    pub fn pairing_id(&self) -> &str {
+        self.pairing_id
+    }
+    pub fn not_after(&self) -> OffsetDateTime {
+        self.not_after
+    }
+    /// For the transport's own checks before the hand-over. Not for building the
+    /// refusal: that is [`Refusal::take`].
+    pub fn request_id(&self) -> &str {
+        self.request_id
+    }
+    /// The hand-over: the ID of the request to refuse.
+    pub fn take(self) -> &'a str {
+        self.taken.store(true, Ordering::SeqCst);
+        self.request_id
     }
 }
 
@@ -128,9 +190,7 @@ pub trait Outbox {
     /// Commits the uniform refusal for a request (D1), under the same deadline rule.
     fn commit_refusal(
         &mut self,
-        pairing_id: &str,
-        request_id: &str,
-        not_after: OffsetDateTime,
+        refusal: Refusal<'_>,
     ) -> impl Future<Output = Result<Handoff, NotCommitted>>;
 }
 
@@ -220,7 +280,8 @@ pub struct Review {
 pub enum Released {
     /// G8: the snapshot was handed to the transport.
     Sent,
-    /// G3, G3a, G4, G5: destroyed; the uniform refusal was handed to the transport.
+    /// G3, G3a, G4, G5: destroyed; the uniform refusal is owed and is handed to the
+    /// transport at once or, if the transport cannot take it now, when it next can.
     Refused,
     /// G6, G7: kept for the owner; nothing was sent.
     Held,
@@ -264,7 +325,28 @@ pub struct Desk {
     deadline: tokio::sync::watch::Sender<Option<OffsetDateTime>>,
     /// Deadline of the reply that is in the middle of a hand-over, if any.
     in_hand: Option<OffsetDateTime>,
+    /// Uniform refusals that are owed and not yet handed over. No reply or fact text.
+    refusals: Vec<Owed>,
+    /// What became of replies, in the order it happened, until someone asks.
+    finished: Vec<(ItemKey, Released)>,
+    /// The reply whose hand-over was tried last. The next pass over the desk starts
+    /// after it, so that one hand-over that does not finish cannot keep the others
+    /// waiting behind it for ever.
+    last_tried: Option<ItemKey>,
+    /// Counts passes; refusals and replies take turns in going first.
+    passes: u64,
+    /// Counts recorded outcomes, for whoever reports them.
+    outcomes: tokio::sync::watch::Sender<u64>,
 }
+
+/// A uniform refusal that is owed for a request.
+struct Owed {
+    key: ItemKey,
+    not_after: OffsetDateTime,
+}
+
+/// The most outcomes kept for [`Desk::take_finished`].
+const FINISHED_KEPT: usize = 256;
 
 impl Default for Desk {
     fn default() -> Self {
@@ -274,34 +356,62 @@ impl Default for Desk {
             last_revision: 0,
             deadline: tokio::sync::watch::Sender::new(None),
             in_hand: None,
+            refusals: Vec::new(),
+            finished: Vec::new(),
+            last_tried: None,
+            passes: 0,
+            outcomes: tokio::sync::watch::Sender::new(0),
         }
     }
 }
 
-/// A reply taken off the desk for the length of one hand-over. If it is dropped before
-/// the transport read the reply's bytes (the commit failed early, or its future was
-/// dropped), the reply and its decision go back on the desk unchanged. Once the bytes
-/// were read, they do not go back, however the hand-over ends.
+/// A reply taken off the desk for the length of one hand-over. Until the transport
+/// takes the bytes, the reply and its decision are in the parcel, and go back on the
+/// desk unchanged if the attempt ends or is dropped. Once the bytes were taken, the
+/// parcel is empty: there is nothing left to put back.
 struct Handover<'d> {
     desk: &'d mut Desk,
     key: ItemKey,
-    held: Option<Held>,
-    record: Option<ApprovalRecord>,
-    taken: AtomicBool,
+    parcel: Parcel,
+    /// The outcome was recorded by the gate. Otherwise, if the bytes were taken, the
+    /// attempt was dropped after the hand-over and the outcome is uncertain.
+    reported: bool,
 }
 
 impl Drop for Handover<'_> {
     fn drop(&mut self) {
         self.desk.in_hand = None;
-        if !self.taken.load(Ordering::SeqCst) {
-            if let Some(held) = self.held.take() {
+        let left = self.parcel.lock().unwrap_or_else(|e| e.into_inner()).take();
+        match left {
+            Some((held, record)) => {
                 self.desk.held.insert(self.key.clone(), held);
-                if let Some(record) = self.record.take() {
+                if let Some(record) = record {
                     self.desk.records.insert(self.key.clone(), record);
                 }
             }
+            None if !self.reported => self.desk.finish(&self.key, Released::Uncertain),
+            None => {}
         }
         self.desk.announce();
+    }
+}
+
+/// An owed refusal taken off the list for one attempt; it goes back if the attempt
+/// ends or is dropped before the transport took it.
+struct RefusalInHand<'d> {
+    desk: &'d mut Desk,
+    owed: Option<Owed>,
+    taken: AtomicBool,
+}
+
+impl Drop for RefusalInHand<'_> {
+    fn drop(&mut self) {
+        if !self.taken.load(Ordering::SeqCst) {
+            if let Some(owed) = self.owed.take() {
+                // To the back: the next attempt starts with another one.
+                self.desk.refusals.push(owed);
+            }
+        }
     }
 }
 
@@ -439,26 +549,115 @@ impl Desk {
         outbox: &mut O,
         alerts: &mut dyn AlertSurface,
     ) -> Result<Released, ReleaseError> {
+        let key = self.place(item, world, alerts)?;
+        self.release(&key, world, outbox).await
+    }
+
+    /// Puts a composed reply on the desk without handing anything over, and raises the
+    /// generic alert if it has to wait for the owner. Local: no transport is involved.
+    /// The reply goes through the gate at the next [`Desk::release`] or
+    /// [`Desk::reevaluate`].
+    pub fn place<R: Rules, F: FactScopes>(
+        &mut self,
+        item: ReleaseItem,
+        world: &World<'_, R, F>,
+        alerts: &mut dyn AlertSurface,
+    ) -> Result<ItemKey, ReleaseError> {
         let key = ItemKey::of(&item);
         if self.held.contains_key(&key) {
             return Err(ReleaseError::AlreadyHeld);
         }
         let frozen = freeze(&item.snapshot)?;
         let revision = self.next_revision();
-        self.held.insert(
-            key.clone(),
-            Held {
-                item,
-                revision,
-                frozen,
-            },
-        );
-        self.announce();
-        let released = self.release(&key, world, outbox).await?;
-        if released == Released::Held {
+        let held = Held {
+            item,
+            revision,
+            frozen,
+        };
+        if matches!(verdict(&held, None, world), Verdict::Hold) {
             alerts.notify(alert().to_string().as_bytes());
         }
-        Ok(released)
+        self.held.insert(key.clone(), held);
+        self.announce();
+        Ok(key)
+    }
+
+    /// A uniform refusal is owed for a request that was refused before anything was
+    /// composed. It is handed over at the next [`Desk::reevaluate`].
+    pub fn refuse(&mut self, pairing_id: &str, request_id: &str, not_after: OffsetDateTime) {
+        self.refusals.push(Owed {
+            key: ItemKey::new(pairing_id, request_id),
+            not_after,
+        });
+    }
+
+    /// What became of replies since this was last asked: sent, refused, discarded or
+    /// uncertain, in the order it happened. Nothing is lost when a hand-over is dropped
+    /// half-way: its outcome is recorded all the same.
+    pub fn take_finished(&mut self) -> Vec<(ItemKey, Released)> {
+        std::mem::take(&mut self.finished)
+    }
+
+    /// Changes whenever an outcome is recorded, also in the middle of a pass over the
+    /// desk, so that it can be reported without waiting for the pass to end.
+    pub fn outcomes(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.outcomes.subscribe()
+    }
+
+    /// The outcome recorded for this reply and not yet taken, if any.
+    pub fn finished(&self, key: &ItemKey) -> Option<Released> {
+        self.finished
+            .iter()
+            .rev()
+            .find(|(k, _)| k == key)
+            .map(|(_, released)| *released)
+    }
+
+    fn finish(&mut self, key: &ItemKey, released: Released) {
+        if self.finished.len() >= FINISHED_KEPT {
+            self.finished.remove(0);
+        }
+        self.finished.push((key.clone(), released));
+        self.outcomes.send_modify(|n| *n += 1);
+    }
+
+    /// Hands over the refusals that are owed, oldest first. One whose deadline has
+    /// passed or whose pairing is gone is dropped (G1, G2). Stops at the first that the
+    /// transport cannot take now; that one stays owed.
+    async fn send_refusals<O: Outbox>(&mut self, now: OffsetDateTime, outbox: &mut O) {
+        for _ in 0..self.refusals.len() {
+            if self.refusals.is_empty() {
+                return;
+            }
+            let owed = self.refusals.remove(0);
+            if now >= owed.not_after || !outbox.pairing_active(&owed.key.pairing_id) {
+                continue;
+            }
+            let in_hand = RefusalInHand {
+                desk: self,
+                owed: Some(owed),
+                taken: AtomicBool::new(false),
+            };
+            let committed = {
+                let Some(owed) = in_hand.owed.as_ref() else {
+                    return;
+                };
+                let refusal = Refusal {
+                    pairing_id: &owed.key.pairing_id,
+                    request_id: &owed.key.request_id,
+                    not_after: owed.not_after,
+                    taken: &in_hand.taken,
+                };
+                outbox.commit_refusal(refusal).await
+            };
+            let taken = in_hand.taken.load(Ordering::SeqCst);
+            if matches!(committed, Err(NotCommitted::Unavailable(_))) && !taken {
+                // Still owed: it goes to the back of the list when `in_hand` is dropped.
+                continue;
+            }
+            // Handed over, or never to be: expired or the pairing is gone.
+            in_hand.taken.store(true, Ordering::SeqCst);
+        }
     }
 
     pub fn held(&self) -> impl Iterator<Item = &ItemKey> {
@@ -496,8 +695,16 @@ impl Desk {
             .collect();
         for key in &lost {
             self.forget(key);
+            self.finish(key, Released::Discarded);
         }
+        self.refusals.retain(|owed| !gone(&owed.key.pairing_id));
         lost
+    }
+
+    /// True if the reply is on the desk and no decision of the owner is recorded for
+    /// its current revision.
+    pub fn waits_for_owner(&self, key: &ItemKey) -> bool {
+        self.held.contains_key(key) && !self.records.contains_key(key)
     }
 
     /// True while a reply for this pairing and request is on the desk.
@@ -523,7 +730,9 @@ impl Desk {
             .collect();
         for key in &due {
             self.forget(key);
+            self.finish(key, Released::Discarded);
         }
+        self.refusals.retain(|owed| now < owed.not_after);
         due
     }
 
@@ -580,7 +789,7 @@ impl Desk {
         self.release(key, world, outbox).await
     }
 
-    fn decide(
+    pub(crate) fn decide(
         &mut self,
         key: &ItemKey,
         shown_revision: u64,
@@ -630,9 +839,9 @@ impl Desk {
     /// borrowed mutably, the rules and facts immutably and the outbox mutably, so no
     /// approval, decline, edit, rule change, fact change or other send can come between
     /// the checks and the commit. What is committed is the frozen text stored with the
-    /// item; nothing that passed the gate is copied out or returned. Once the transport
-    /// has committed, the item and its record are destroyed: from then on only the
-    /// transport's ciphertext exists.
+    /// item; nothing that passed the gate is copied out or returned. At the moment the
+    /// transport takes that text, the item and its record are destroyed: from then on
+    /// the desk has nothing of the reply, also while the transport is still at work.
     pub async fn release<R: Rules, F: FactScopes, O: Outbox>(
         &mut self,
         key: &ItemKey,
@@ -643,6 +852,7 @@ impl Desk {
         // G1 first: for a revoked or halted pairing nothing is sent, not even a refusal.
         if !outbox.pairing_active(&key.pairing_id) {
             self.forget(key);
+            self.finish(key, Released::Discarded);
             return Ok(Released::Discarded);
         }
         let not_after = held.item.expires_at;
@@ -650,70 +860,70 @@ impl Desk {
             Verdict::Hold => return Ok(Released::Held),
             Verdict::Discard => {
                 self.forget(key);
+                self.finish(key, Released::Discarded);
                 return Ok(Released::Discarded);
             }
             Verdict::Refuse => {
-                // The reply is destroyed whatever becomes of the refusal.
+                // The reply is destroyed now. The refusal is owed from here on and is
+                // handed over at once if the transport can take it, otherwise later.
                 self.forget(key);
-                return match outbox
-                    .commit_refusal(&key.pairing_id, &key.request_id, not_after)
-                    .await
-                {
-                    Ok(_) => Ok(Released::Refused),
-                    Err(NotCommitted::Expired | NotCommitted::PairingGone) => {
-                        Ok(Released::Discarded)
-                    }
-                    Err(NotCommitted::Unavailable(why)) => Err(ReleaseError::Unavailable(why)),
-                };
+                self.finish(key, Released::Refused);
+                self.refusals.push(Owed {
+                    key: key.clone(),
+                    not_after,
+                });
+                self.send_refusals(world.time, outbox).await;
+                return Ok(Released::Refused);
             }
             Verdict::Send => {}
         }
         // The reply leaves the desk for the hand-over. It comes back only if the
-        // transport never read its bytes.
-        let held = self.held.remove(key);
+        // transport never took its bytes.
+        let Some(held) = self.held.remove(key) else {
+            return Err(ReleaseError::NotHeld);
+        };
         let record = self.records.remove(key);
         self.in_hand = Some(not_after);
         let mut handover = Handover {
             desk: self,
             key: key.clone(),
-            held,
-            record,
-            taken: AtomicBool::new(false),
+            parcel: Mutex::new(Some((held, record))),
+            reported: false,
         };
         let committed = {
-            let Some(held) = handover.held.as_ref() else {
-                return Err(ReleaseError::NotHeld);
-            };
             let reply = Approved {
                 pairing_id: &key.pairing_id,
                 request_id: &key.request_id,
-                task_json: &held.frozen,
                 not_after,
-                taken: &handover.taken,
+                parcel: &handover.parcel,
             };
             outbox.commit_reply(reply).await
         };
-        let taken = handover.taken.load(Ordering::SeqCst);
-        match committed {
-            Ok(Handoff::Committed) => {
-                handover.held = None;
-                Ok(Released::Sent)
-            }
-            Ok(Handoff::Uncertain(_)) => {
-                handover.held = None;
-                Ok(Released::Uncertain)
-            }
-            // The transport read the bytes and then reported a failure. Whether anything
-            // was encrypted is not known here, so the reply is not offered again.
-            Err(_) if taken => Ok(Released::Uncertain),
-            // The deadline passed, or the binding failed, before anything was read.
-            Err(NotCommitted::Expired | NotCommitted::PairingGone) => {
-                handover.held = None;
-                Ok(Released::Discarded)
-            }
-            // Nothing was read; the reply goes back on the desk and can be tried again.
-            Err(NotCommitted::Unavailable(why)) => Err(ReleaseError::Unavailable(why)),
-        }
+        let taken = handover
+            .parcel
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_none();
+        let released = match committed {
+            Ok(Handoff::Committed) => Released::Sent,
+            Ok(Handoff::Uncertain(_)) => Released::Uncertain,
+            // The transport took the bytes and then reported a failure. Whether anything
+            // was encrypted is not known here, and the reply no longer exists.
+            Err(_) if taken => Released::Uncertain,
+            // The deadline passed, or the binding failed, before anything was taken.
+            Err(NotCommitted::Expired | NotCommitted::PairingGone) => Released::Discarded,
+            // Nothing was taken; the reply goes back on the desk and can be tried again.
+            Err(NotCommitted::Unavailable(why)) => return Err(ReleaseError::Unavailable(why)),
+        };
+        // Whatever the transport left in the parcel is destroyed with the outcome.
+        handover
+            .parcel
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        handover.reported = true;
+        handover.desk.finish(key, released);
+        Ok(released)
     }
 
     /// G12: puts every held reply through the gate again, each on its own: a failure for
@@ -724,11 +934,25 @@ impl Desk {
         world: &World<'_, R, F>,
         outbox: &mut O,
     ) -> Vec<(ItemKey, Result<Released, ReleaseError>)> {
-        let keys: Vec<ItemKey> = self.held.keys().cloned().collect();
+        self.passes += 1;
+        let refusals_first = self.passes % 2 == 1;
+        if refusals_first {
+            self.send_refusals(world.time, outbox).await;
+        }
+        // In key order, beginning after the reply that was tried last.
+        let mut keys: Vec<ItemKey> = self.held.keys().cloned().collect();
+        if let Some(last) = &self.last_tried {
+            let after = keys.iter().position(|k| k > last).unwrap_or(0);
+            keys.rotate_left(after);
+        }
         let mut results = Vec::new();
         for key in keys {
+            self.last_tried = Some(key.clone());
             let released = self.release(&key, world, outbox).await;
             results.push((key, released));
+        }
+        if !refusals_first {
+            self.send_refusals(world.time, outbox).await;
         }
         results
     }

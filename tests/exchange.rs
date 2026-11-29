@@ -2597,7 +2597,7 @@ fn request_now(id: &str, request_type: &str, valid_for: time::Duration) -> Value
 /// pairing. What was deleted is never delivered.
 #[tokio::test(flavor = "multi_thread")]
 async fn undelivered_ciphertext_is_bounded_by_its_deadline_and_its_pairing() {
-    use agent_inbox::release::{Handoff, Outbox};
+    use agent_inbox::release::Handoff;
     let mut alice = party("queue", "alice").await;
     let mut bob = party("queue", "bob").await;
     let (pa, pb) = pair(&mut alice, &mut bob).await;
@@ -2612,7 +2612,7 @@ async fn undelivered_ciphertext_is_bounded_by_its_deadline_and_its_pairing() {
 
     tap.interrupt(Some("/send/m.room.encrypted/"));
     assert_eq!(
-        agent.commit_refusal(&pb, "req-soon", soon).await.unwrap(),
+        refuse(&mut agent, &pb, "req-soon", soon).await.unwrap(),
         Handoff::Committed
     );
     assert_eq!(agent.pending_outgoing(), 1);
@@ -2725,6 +2725,71 @@ async fn in_store(dir: &std::path::Path) -> usize {
     agent_inbox::agent::stored_ciphertext_in(dir, &common::passphrase())
         .await
         .unwrap()
+}
+
+/// Commits one uniform refusal through the agent, as the release gate would.
+async fn refuse(
+    agent: &mut Agent<Tap>,
+    pairing: &str,
+    request: &str,
+    not_after: time::OffsetDateTime,
+) -> Result<agent_inbox::release::Handoff, agent_inbox::release::NotCommitted> {
+    use agent_inbox::release::{Outbox, Refusal};
+    let taken = std::sync::atomic::AtomicBool::new(false);
+    agent
+        .commit_refusal(Refusal::new(pairing, request, not_after, &taken))
+        .await
+}
+
+/// A stored entry that is not due, but belongs to no active pairing of this agent (the
+/// store names a pairing the agent does not know), is not something a starting agent
+/// may deliver. It is deleted before the agent asks the relay anything: the relay
+/// answers nothing here, the start stops at its first relay call, and the store, read
+/// directly, is already empty.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_start_discards_stored_ciphertext_that_has_no_active_pairing() {
+    let Party {
+        account,
+        tap,
+        agent,
+        dir,
+    } = party("orphan", "bob").await;
+    drop(agent);
+    let in_an_hour = time::OffsetDateTime::now_utc() + time::Duration::hours(1);
+    agent_inbox::agent::plant_stored_ciphertext(
+        &dir,
+        &common::passphrase(),
+        "pairing-9999",
+        in_an_hour,
+    )
+    .await
+    .unwrap();
+    assert_eq!(in_store(&dir).await, 1, "positive control: it is stored");
+
+    tap.hang(Some("/_matrix/"));
+    let passphrase = common::passphrase();
+    let starting = Agent::open(
+        tap.clone(),
+        &account.user_id,
+        &account.device_id,
+        &dir,
+        &passphrase,
+        Some(&account.password),
+    );
+    assert!(tokio::time::timeout(Duration::from_secs(3), starting)
+        .await
+        .is_err());
+    let attempted = tap.hung.lock().unwrap().clone();
+    assert_eq!(attempted.len(), 1, "{attempted:?}");
+    assert!(
+        !attempted[0].contains("/send/"),
+        "a delivery was begun: {attempted:?}"
+    );
+    assert_eq!(
+        in_store(&dir).await,
+        0,
+        "still stored at the first relay call"
+    );
 }
 
 /// An owner whose console says nothing.
@@ -2931,14 +2996,14 @@ async fn a_halt_during_taking_in_clears_desk_and_store_while_the_relay_hangs() {
 /// usable: the next message is encrypted in a fresh session and arrives.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_deadline_passing_during_preparation_leaves_the_pairing_usable() {
-    use agent_inbox::release::{NotCommitted, Outbox};
+    use agent_inbox::release::NotCommitted;
     let mut alice = party("prep", "alice").await;
     let mut bob = party("prep", "bob").await;
     let (_pa, pb) = pair(&mut alice, &mut bob).await;
     let past = time::OffsetDateTime::now_utc() - time::Duration::seconds(1);
     let before = common::to_device_recipients(&bob.tap.calls()).len();
     assert_eq!(
-        bob.agent.commit_refusal(&pb, "req-late", past).await,
+        refuse(&mut bob.agent, &pb, "req-late", past).await,
         Err(NotCommitted::Expired)
     );
     assert!(

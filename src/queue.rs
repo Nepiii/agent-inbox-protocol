@@ -43,6 +43,15 @@ pub(crate) struct Outgoing {
     pub keep_until: OffsetDateTime,
 }
 
+/// Why [`Queue::deliver`] stopped.
+#[derive(Debug)]
+pub(crate) enum Undelivered<E> {
+    /// The store could not be written; the queue has stopped.
+    Store(String),
+    /// `send` failed for an entry, which stays queued.
+    Send(E),
+}
+
 /// Where the queue is kept at rest. A write replaces everything stored before.
 pub(crate) trait QueueStore: Send + 'static {
     fn write(&self, entries: Vec<Outgoing>) -> impl Future<Output = Result<(), String>> + Send;
@@ -50,9 +59,10 @@ pub(crate) trait QueueStore: Send + 'static {
 
 struct Entry {
     event: Outgoing,
-    /// Its removal has been sent to the store. It is no longer delivered, and it leaves
-    /// memory when the store confirms.
-    leaving: bool,
+    /// Set when its removal has been sent to the store: the number of the first write
+    /// that no longer contains it. It is no longer delivered, and it leaves memory when
+    /// the store has confirmed that write or a later one.
+    leaving: Option<u64>,
 }
 
 /// What is kept alive for as long as a write is on its way.
@@ -75,6 +85,9 @@ struct Inner {
     failed: Arc<AtomicBool>,
     /// Counts every change of the entries or of `gone`.
     version: tokio::sync::watch::Sender<u64>,
+    /// The number of the last write sent to the writing task. Only changed with the
+    /// entries locked, so the numbers are in the order of the writes.
+    writes: std::sync::atomic::AtomicU64,
     held_open: HeldOpen,
 }
 
@@ -116,13 +129,14 @@ impl Queue {
                     .into_iter()
                     .map(|event| Entry {
                         event,
-                        leaving: false,
+                        leaving: None,
                     })
                     .collect(),
             ),
             gone: Mutex::default(),
             failed,
             version: tokio::sync::watch::Sender::new(0),
+            writes: std::sync::atomic::AtomicU64::new(0),
             held_open: Arc::new(held_open),
         }))
     }
@@ -131,13 +145,40 @@ impl Queue {
         self.entries().len()
     }
 
-    /// The oldest entry that may still be delivered.
-    pub fn first(&self) -> Option<Outgoing> {
+    /// The oldest entry for which a delivery may be begun at `now`: not due, not being
+    /// removed, and of a pairing that is not gone. To be asked immediately before the
+    /// delivery is begun, with the time as it then is.
+    pub fn first(&self, now: OffsetDateTime) -> Option<Outgoing> {
         let gone = self.gone();
         self.entries()
             .iter()
-            .find(|e| !e.leaving && !gone.contains(&e.event.pairing_id))
+            .find(|e| {
+                e.leaving.is_none()
+                    && now < e.event.keep_until
+                    && !gone.contains(&e.event.pairing_id)
+            })
             .map(|e| e.event.clone())
+    }
+
+    /// Deletes what is due, then hands the remaining entries to `send`, oldest first,
+    /// and deletes each one that `send` accepted. Stops at the first failure. Which
+    /// entry may be sent is decided anew, on a fresh reading of `clock`, immediately
+    /// before every single `send`: an entry that fell due, or whose pairing went, while
+    /// an earlier step was waiting is not begun.
+    pub async fn deliver<E, F: Future<Output = Result<(), E>>>(
+        &self,
+        clock: impl Fn() -> OffsetDateTime,
+        send: impl Fn(Outgoing) -> F,
+    ) -> Result<(), Undelivered<E>> {
+        loop {
+            self.prune(clock()).await.map_err(Undelivered::Store)?;
+            let Some(next) = self.first(clock()) else {
+                return Ok(());
+            };
+            let txn_id = next.txn_id.clone();
+            send(next).await.map_err(Undelivered::Send)?;
+            self.remove(&txn_id).await.map_err(Undelivered::Store)?;
+        }
     }
 
     /// True once a write failed. Nothing more is queued or delivered then.
@@ -174,7 +215,7 @@ impl Queue {
         self.entries()
             .iter()
             .map(|e| {
-                if e.leaving || gone.contains(&e.event.pairing_id) {
+                if e.leaving.is_some() || gone.contains(&e.event.pairing_id) {
                     OffsetDateTime::UNIX_EPOCH
                 } else {
                     e.event.keep_until
@@ -201,9 +242,9 @@ impl Queue {
             let mut entries = self.entries();
             entries.push(Entry {
                 event: entry,
-                leaving: false,
+                leaving: None,
             });
-            self.submit(&entries)
+            self.submit(&entries).1
         };
         self.changed();
         Self::confirmed(written).await
@@ -223,20 +264,36 @@ impl Queue {
             .await
     }
 
+    /// Deletes every entry of a pairing that is not in `active`, besides what
+    /// [`Queue::prune`] deletes. For the start of an agent: an entry whose pairing is
+    /// unknown, or known but not active, must not be delivered.
+    pub async fn prune_except(
+        &self,
+        now: OffsetDateTime,
+        active: &BTreeSet<String>,
+    ) -> Result<(), String> {
+        let gone = self.gone();
+        self.remove_where(|e| {
+            now >= e.keep_until || gone.contains(&e.pairing_id) || !active.contains(&e.pairing_id)
+        })
+        .await
+    }
+
     async fn remove_where(&self, goes: impl Fn(&Outgoing) -> bool) -> Result<(), String> {
         if self.failed() {
             return Err("the queue of undelivered events is not usable".into());
         }
         // Marked and sent to the store in one step. From here the entries are not
         // delivered any more, and no later write of the queue contains them.
-        let written = {
+        let (number, written) = {
             let mut entries = self.entries();
+            let number = self.0.writes.load(Ordering::SeqCst) + 1;
             for entry in entries.iter_mut() {
-                if goes(&entry.event) {
-                    entry.leaving = true;
+                if entry.leaving.is_none() && goes(&entry.event) {
+                    entry.leaving = Some(number);
                 }
             }
-            if !entries.iter().any(|e| e.leaving) {
+            if !entries.iter().any(|e| e.leaving.is_some()) {
                 return Ok(());
             }
             self.submit(&entries)
@@ -245,7 +302,12 @@ impl Queue {
         // If this wait is dropped, the write still happens; the entries stay in memory,
         // marked, and are due at once, so the removal is finished by the next prune.
         Self::confirmed(written).await?;
-        self.entries().retain(|e| !e.leaving);
+        // This write is in the store, and so is every earlier one (they are written in
+        // order). Exactly the entries those writes left out are forgotten. An entry
+        // that a later removal marked meanwhile is still in the store, in this very
+        // write, and stays in memory until its own write is confirmed.
+        self.entries()
+            .retain(|e| e.leaving.is_none_or(|left_out_by| left_out_by > number));
         self.changed();
         Ok(())
     }
@@ -253,10 +315,14 @@ impl Queue {
     /// Sends what the store should hold now to the writing task: every entry that is
     /// not leaving. Called with the entries locked, so writes are sent in the order of
     /// the changes they record.
-    fn submit(&self, entries: &[Entry]) -> tokio::sync::oneshot::Receiver<Result<(), String>> {
+    fn submit(
+        &self,
+        entries: &[Entry],
+    ) -> (u64, tokio::sync::oneshot::Receiver<Result<(), String>>) {
+        let number = self.0.writes.fetch_add(1, Ordering::SeqCst) + 1;
         let snapshot = entries
             .iter()
-            .filter(|e| !e.leaving)
+            .filter(|e| e.leaving.is_none())
             .map(|e| e.event.clone())
             .collect();
         let (done, written) = tokio::sync::oneshot::channel();
@@ -268,7 +334,7 @@ impl Queue {
         {
             self.0.failed.store(true, Ordering::SeqCst);
         }
-        written
+        (number, written)
     }
 
     async fn confirmed(
@@ -310,6 +376,8 @@ mod tests {
         disk: Arc<Mutex<Vec<Outgoing>>>,
         started: Arc<Mutex<usize>>,
         gate: Arc<tokio::sync::Semaphore>,
+        /// The write with this number (counted from 1) fails.
+        fails: Arc<Mutex<Option<usize>>>,
     }
 
     impl Disk {
@@ -318,6 +386,7 @@ mod tests {
                 disk: Arc::new(Mutex::new(entries.to_vec())),
                 started: Arc::default(),
                 gate: Arc::new(tokio::sync::Semaphore::new(0)),
+                fails: Arc::default(),
             }
         }
         fn ids(&self) -> Vec<String> {
@@ -331,8 +400,15 @@ mod tests {
 
     impl QueueStore for Disk {
         async fn write(&self, entries: Vec<Outgoing>) -> Result<(), String> {
-            *self.started.lock().unwrap() += 1;
+            let number = {
+                let mut started = self.started.lock().unwrap();
+                *started += 1;
+                *started
+            };
             self.gate.acquire().await.unwrap().forget();
+            if *self.fails.lock().unwrap() == Some(number) {
+                return Err("disk full".into());
+            }
             *self.disk.lock().unwrap() = entries;
             Ok(())
         }
@@ -413,7 +489,10 @@ mod tests {
             // offered for delivery, and they are due at once.
             assert_eq!(in_memory(&queue).len(), 3);
             assert_eq!(queue.next_deadline(), Some(OffsetDateTime::UNIX_EPOCH));
-            assert_ne!(queue.first().map(|e| e.txn_id), Some("overdue".into()));
+            assert_ne!(
+                queue.first(at(50)).map(|e| e.txn_id),
+                Some("overdue".into())
+            );
 
             // Something is added while the abandoned write is still on its way.
             let adding = queue.push(entry("new", "pairing-0001", 900));
@@ -481,8 +560,112 @@ mod tests {
         queue.mark_gone("pairing-0001");
         queue.changed_since(seen).await;
         assert_eq!(queue.next_deadline(), Some(OffsetDateTime::UNIX_EPOCH));
-        assert_eq!(queue.first(), None, "a gone pairing's entry was offered");
+        assert_eq!(
+            queue.first(at(0)),
+            None,
+            "a gone pairing's entry was offered"
+        );
         queue.prune(at(0)).await.unwrap();
+        assert!(disk.ids().is_empty() && queue.len() == 0);
+    }
+
+    /// Two removals overlap: the second marks its entry while the first is still being
+    /// written. The acknowledgement of the first write forgets only what that write
+    /// left out. The second entry is still in the store then, and still in memory; it
+    /// is forgotten when its own write is confirmed. If that second write fails, the
+    /// entry stays in memory (the store still has it), is not offered for delivery,
+    /// and the queue stops.
+    #[tokio::test]
+    async fn an_acknowledgement_forgets_only_what_its_own_write_removed() {
+        for second_write_fails in [false, true] {
+            let all = [
+                entry("first", "pairing-0001", 900),
+                entry("second", "pairing-0001", 900),
+                entry("stays", "pairing-0001", 900),
+            ];
+            let disk = Disk::holding(&all);
+            if second_write_fails {
+                *disk.fails.lock().unwrap() = Some(2);
+            }
+            let queue = Queue::new(disk.clone(), all.to_vec(), ());
+            let (one, two) = (queue.clone(), queue.clone());
+            let removing_first = tokio::spawn(async move { one.remove("first").await });
+            settle().await;
+            let removing_second = tokio::spawn(async move { two.remove("second").await });
+            settle().await;
+            assert_eq!(disk.ids().len(), 3, "positive control: nothing written yet");
+
+            // The first write is confirmed.
+            disk.let_through(1);
+            removing_first.await.unwrap().unwrap();
+            assert_eq!(disk.ids(), ["second", "stays"]);
+            assert_eq!(
+                in_memory(&queue),
+                ["second", "stays"],
+                "forgotten before its deletion reached the store"
+            );
+            assert_eq!(queue.first(at(0)).unwrap().txn_id, "stays");
+
+            // The second write.
+            disk.let_through(1);
+            let second = removing_second.await.unwrap();
+            if second_write_fails {
+                assert!(second.is_err() && queue.failed());
+                assert_eq!(disk.ids(), ["second", "stays"]);
+                assert_eq!(in_memory(&queue), ["second", "stays"]);
+                assert_eq!(queue.first(at(0)).unwrap().txn_id, "stays");
+            } else {
+                second.unwrap();
+                assert_eq!(disk.ids(), ["stays"]);
+                assert_eq!(in_memory(&queue), ["stays"]);
+            }
+        }
+    }
+
+    /// Which entry may be sent is decided at the moment of sending. While the deletion
+    /// of one entry is held up at the store, a second entry reaches its deadline: no
+    /// delivery of it is begun. Delivery then works again for what is still valid.
+    #[tokio::test]
+    async fn no_delivery_is_begun_for_an_entry_that_fell_due_while_waiting() {
+        let all = [
+            entry("overdue", "pairing-0001", 100),
+            entry("falls-due", "pairing-0001", 500),
+            entry("valid", "pairing-0001", 900),
+        ];
+        let disk = Disk::holding(&all);
+        let queue = Queue::new(disk.clone(), all.to_vec(), ());
+        let now = Arc::new(Mutex::new(at(100)));
+        let sent = Arc::new(Mutex::new(Vec::<String>::new()));
+        let (clock, log) = (now.clone(), sent.clone());
+        let delivering = {
+            let queue = queue.clone();
+            tokio::spawn(async move {
+                queue
+                    .deliver(
+                        || *clock.lock().unwrap(),
+                        |e| {
+                            log.lock().unwrap().push(e.txn_id);
+                            async { Ok::<(), ()>(()) }
+                        },
+                    )
+                    .await
+            })
+        };
+        settle().await;
+        // The first deletion is at the store and held there. Positive control: at this
+        // moment the second entry is still valid and would be sent.
+        assert_eq!(*disk.started.lock().unwrap(), 1);
+        assert!(sent.lock().unwrap().is_empty());
+        assert_eq!(queue.first(at(100)).unwrap().txn_id, "falls-due");
+        // Time passes its deadline while the store is busy.
+        *now.lock().unwrap() = at(600);
+        disk.let_through(100);
+        delivering.await.unwrap().unwrap();
+        assert_eq!(
+            *sent.lock().unwrap(),
+            ["valid"],
+            "a delivery was begun for an entry that was due"
+        );
         assert!(disk.ids().is_empty() && queue.len() == 0);
     }
 }
