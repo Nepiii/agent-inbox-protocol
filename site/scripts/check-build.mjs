@@ -4,7 +4,7 @@
 //   frames): the site sends visitors' data nowhere
 // - every internal link and asset reference resolves to a built file
 // - drafts never reach the sitemap, RSS, llms.txt or the blog index
-// - with REQUIRE_SITE_URL=1 (deploy builds), canonical URLs use a real https origin
+// - canonical URLs use the site's https origin (site-origin.mjs)
 import fs from 'node:fs';
 import path from 'node:path';
 
@@ -22,10 +22,11 @@ const files = walk(dist);
 const html = files.filter(f => f.endsWith('.html'));
 if (html.length === 0) errors.push('no HTML pages were built');
 
-const site = process.env.SITE_URL || 'http://localhost:4321';
+import { SITE_ORIGIN } from '../site-origin.mjs';
+const site = SITE_ORIGIN;
 const origin = new URL(site).origin;
-if (process.env.REQUIRE_SITE_URL === '1' && !/^https:\/\/[^/]+$/.test(origin)) {
-  errors.push(`SITE_URL must be the real https origin for a deploy build (got ${origin})`);
+if (!/^https:\/\/[^/]+$/.test(origin) && process.env.SITE_URL === undefined) {
+  errors.push(`the site origin must be an https origin (got ${origin})`);
 }
 
 function resolves(urlPath) {

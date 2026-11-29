@@ -2,9 +2,9 @@
 import { defineConfig, passthroughImageService } from 'astro/config';
 import sitemap from '@astrojs/sitemap';
 
-// The public URL is set at deploy time. Local builds use localhost, and
-// scripts/check-build.mjs refuses a production build without a real URL.
-const site = process.env.SITE_URL || 'http://localhost:4321';
+import { SITE_ORIGIN } from './site-origin.mjs';
+
+const site = SITE_ORIGIN;
 
 export default defineConfig({
   site,

@@ -20,8 +20,7 @@ trap 'rm -rf "$TOOLS_DIR"' EXIT
 python3 -I scripts/dependency_audit.py --root . --tools-dir "$TOOLS_DIR" --install-npm
 cd site
 env -i PATH="$TOOLS_DIR:/usr/bin:/bin" HOME="$TOOLS_DIR/home" LANG=C.UTF-8 \
-  ASTRO_TELEMETRY_DISABLED=1 SITE_URL="${SITE_URL:-}" REQUIRE_SITE_URL="${REQUIRE_SITE_URL:-}" \
+  ASTRO_TELEMETRY_DISABLED=1 \
   "$TOOLS_DIR/node" --import ./scripts/forbid-sharp.mjs node_modules/astro/bin/astro.mjs build
 env -i PATH="$TOOLS_DIR:/usr/bin:/bin" HOME="$TOOLS_DIR/home" LANG=C.UTF-8 \
-  SITE_URL="${SITE_URL:-}" REQUIRE_SITE_URL="${REQUIRE_SITE_URL:-}" \
   "$TOOLS_DIR/node" scripts/check-build.mjs
