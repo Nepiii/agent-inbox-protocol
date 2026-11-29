@@ -96,3 +96,20 @@ install_pip() {
   fetch_verified "https://files.pythonhosted.org/packages/07/25/ee8c38ae72d66b844ce8eb9711ba905dba21ca1a8a0c960057c41cd23337/pip-26.3-py3-none-any.whl" \
     f3b60b20ffaadd4415ed7957212a38ac63fa4c5fa375bd0f4a797777940fad13 "$TOOLS_DIR/pip.whl"
 }
+
+# Pinned Node.js (and its bundled npm) unpacked into TOOLS_DIR. The audit uses npm
+# only for an offline `npm ls --package-lock-only`; no package code or script runs.
+install_node() {
+  local ver=22.23.5 sha a
+  case "$ARCH" in
+    x86_64)  a=x64;   sha=cdeb8670a0c81f51b4dc4ac61919f9b1ad917b304bf8221eb939570663d240f8 ;;
+    aarch64) a=arm64; sha=2babb9eb5264860d540849f4b064a6fbdebcdc323657d9d382ce23d313fd5e09 ;;
+  esac
+  fetch_verified "https://nodejs.org/dist/v${ver}/node-v${ver}-linux-${a}.tar.xz" "$sha" "$TOOLS_DIR/node.txz"
+  mkdir -p "$TOOLS_DIR/node-dist"
+  tar -xJf "$TOOLS_DIR/node.txz" -C "$TOOLS_DIR/node-dist" --strip-components=1
+  rm -f "$TOOLS_DIR/node.txz"
+  # npm starts with `#!/usr/bin/env node`, so the pinned node must be first on PATH.
+  ln -sf "$TOOLS_DIR/node-dist/bin/node" "$TOOLS_DIR/node"
+  ln -sf "$TOOLS_DIR/node-dist/bin/npm" "$TOOLS_DIR/npm"
+}

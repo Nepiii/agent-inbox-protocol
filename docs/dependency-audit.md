@@ -13,6 +13,7 @@ This gate checks dependency inputs. It proves nothing about protocol behaviour.
 |-----------|----------------|-----------------|
 | Rust | `Cargo.toml` with a tracked `Cargo.lock` that covers it | fails |
 | Python | `requirements*.txt` containing only `name==version --hash=sha256:<digest>` entries | fails |
+| npm | exactly `site/package.json` with `site/package-lock.json` (lockfile version 3), tracked together | any other `package.json`, npm lock, `.npmrc` or tracked `node_modules` fails |
 | Any other manifest or lockfile type | none | fails until an audit is added by a reviewed change |
 
 With no manifests at all the gate says so explicitly and passes.
@@ -38,9 +39,27 @@ With no manifests at all the gate says so explicitly and passes.
   wheel from `files.pythonhosted.org`, checks its SHA-256 against the lock and
   reads name, version and licence from the wheel's own metadata. Nothing is
   installed by the gate.
+- **npm.** The manifest must be `private`, pin every direct dependency to an
+  exact version and use no workspaces, overrides, resolutions or bundled
+  dependencies; the lock's root entry must match it. Every lock entry must be
+  an exact version whose `resolved` is the canonical `registry.npmjs.org`
+  tarball URL for that name and version, with exactly one SHA-512 integrity
+  digest. Links, aliases, bundled entries and dependency declarations that name
+  a file, link, git, URL, GitHub or `npm:` source are refused. The pinned npm
+  (from the pinned Node.js) then runs `npm ls --all --package-lock-only`
+  offline, with empty user and global configuration and scripts disabled; any
+  missing or invalid dependency means the lock is not a complete graph. The
+  gate downloads each tarball without following redirects, checks its SHA-512,
+  and reads name, version, bundled dependencies and licence from the tarball's
+  own top-level `package.json`, without extracting or running anything. The
+  `license` field in the lock is never used as evidence. Dev, optional and
+  other-platform packages get exactly the same checks as runtime packages.
+  After `npm ci`, `dependency_audit.py --check-installed` confirms that
+  `site/node_modules` holds only audited lock entries at their locked paths and
+  versions.
 - **Advisories.** The gate downloads the OSV archive for each ecosystem from the
   official bucket on every run and checks it against the bucket's object
-  metadata (size, MD5, generation), then a pinned OSV-Scanner matches both graphs
+  metadata (size, MD5, generation), then a pinned OSV-Scanner matches every graph
   against it offline, so package names never leave the runner. Any matching
   advisory fails, at any severity. The scanner's package inventory must equal the
   lock contents. An archive that is altered, truncated, older than 30 days,
@@ -118,8 +137,9 @@ scope, a rationale, an owner and an expiry.
 ## Tools
 
 All tools are pinned by version and SHA-256 in `scripts/tools.sh` and unpacked
-into a temporary directory: OSV-Scanner, Cargo and rustc, and pip (run from its
-wheel). No owner toolchain, cache or configuration is read or modified.
+into a temporary directory: OSV-Scanner, Cargo and rustc, pip (run from its
+wheel) and Node.js with its bundled npm. No owner toolchain, cache or
+configuration is read or modified.
 
 ## Installing the Python test lock
 
@@ -138,8 +158,14 @@ gate does.
 clean tree, valid inputs for both ecosystems, an advisory match in each (from a
 synthetic advisory database), missing, invalid and stale locks, unsupported
 manifests, unpinned Python input, unexpected sources, denied and unknown
-licences, and scanner or feed failures. It needs network access to crates.io,
-PyPI and the OSV database bucket.
+licences, and scanner or feed failures. The npm cases use synthetic packages
+served by a local registry on 127.0.0.1: a scoped dev dependency, an optional
+platform package and a shared transitive dependency, plus stale and incomplete
+graphs, alternative sources, a refused redirect, digest and tarball mismatches,
+bundled dependencies, missing, unknown and forged licences, an advisory match,
+a missing feed, lifecycle scripts that must not run, and the installed-tree
+check. The tests need network access to crates.io, PyPI, nodejs.org and the OSV
+database bucket.
 
 ## Known limits
 
@@ -154,5 +180,6 @@ PyPI and the OSV database bucket.
   that it is recent and well formed. They cannot prove upstream published every
   advisory; the minimum record count is a sanity floor, not a completeness proof.
   MD5 is the only content hash the bucket publishes.
+- npm tarballs are read whole into memory, up to 96 MiB each.
 - The tests print two expected `dependency audit FAILED` lines while checking the
   command's exit codes.
