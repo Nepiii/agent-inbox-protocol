@@ -366,6 +366,7 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
         let line = self.line.clone();
         let mut held = self.desk.deadlines();
         let mut outcomes = self.desk.outcomes();
+        let committing = self.desk.committing();
         // The relay is left alone until these times after it failed to answer.
         let mut listen_after: Option<OffsetDateTime> = None;
         let mut deliver_after: Option<OffsetDateTime> = None;
@@ -421,6 +422,17 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
                 std::future::poll_fn(|cx| {
                     if due.as_mut().poll(cx).is_ready() {
                         return Poll::Ready(Woke::Due);
+                    }
+                    // Once the transport has taken a reply's bytes, what remains of
+                    // that hand-over is local work. It is not given up for a command,
+                    // news or anything else but a deadline: a reply dropped then
+                    // would be lost as uncertain.
+                    if !settled && committing.load(std::sync::atomic::Ordering::SeqCst) {
+                        if settling.as_mut().poll(cx).is_ready() {
+                            settled = true;
+                        } else if committing.load(std::sync::atomic::Ordering::SeqCst) {
+                            return Poll::Pending;
+                        }
                     }
                     if pause.as_mut().poll(cx).is_ready() {
                         return Poll::Ready(Woke::Pause);

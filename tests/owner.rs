@@ -99,6 +99,9 @@ struct Wire {
     take_in_stalled: bool,
     /// While set: a hand-over reads the reply's bytes and then does not finish.
     stalled_after_reading: bool,
+    /// If set: after reading the reply's bytes, the hand-over's local work takes this
+    /// long (encryption and storing, on a slow machine).
+    slow_after_reading: Option<std::time::Duration>,
     /// Deadline of the one piece of stored ciphertext, while there is one.
     stored_until: Option<OffsetDateTime>,
     /// While set: deleting stored ciphertext takes this long (a slow disk).
@@ -154,6 +157,10 @@ impl Outbox for Recorder {
         self.check(reply.not_after()).await?;
         let _bytes = reply.take();
         while_stalled(|| self.wire.borrow().stalled_after_reading).await;
+        let slow = self.wire.borrow().slow_after_reading;
+        if let Some(slow) = slow {
+            tokio::time::sleep(slow).await;
+        }
         self.wire.borrow_mut().out.push(Out::Reply(request_id));
         Ok(Handoff::Committed)
     }
@@ -834,6 +841,53 @@ async fn receiving_goes_on_while_a_hand_over_is_stuck() {
         b.settled,
         [(at("2030-02-12T11:30:00Z"), key("req-f1"), Released::Sent)]
     );
+}
+
+/// Once the transport has taken an approved reply's bytes, the rest of the hand-over
+/// is local and is finished even though news and a command arrive meanwhile: the reply
+/// is sent, not lost as uncertain. Here that local work takes two seconds, news comes
+/// one second in and a command half a second later.
+#[tokio::test(start_paused = true)]
+async fn a_hand_over_past_the_take_is_not_dropped_for_news_or_commands() {
+    let mut b = bench("past-the-take");
+    let revision = b.hold("req-b1").await;
+    let mut ordinary = example("request")["content"]["body"]["message"].clone();
+    ordinary["messageId"] = json!("req-f1");
+    {
+        let mut wire = b.wire.borrow_mut();
+        wire.slow_after_reading = Some(std::time::Duration::from_secs(2));
+        wire.later
+            .push_back((at("2030-02-12T11:00:01Z"), vec![ordinary], false));
+    }
+    let answers = b
+        .run(vec![
+            (
+                "2030-02-12T11:00:00Z",
+                Command::Approve {
+                    key: key("req-b1"),
+                    revision,
+                },
+            ),
+            ("2030-02-12T11:00:01.500Z", Command::Held),
+            ("2030-02-12T11:01:00Z", Command::Stop),
+        ])
+        .await;
+    assert!(matches!(answers[0].1, Outcome::Decided));
+    let first = b
+        .settled
+        .iter()
+        .find(|(_, k, _)| k == &key("req-b1"))
+        .cloned()
+        .expect("nothing was reported for the approved reply");
+    assert_eq!(first.2, Released::Sent, "{:?}", b.settled);
+    assert!(b.out().contains(&Out::Reply("req-b1".into())));
+    // The news and the command were served after it, not lost.
+    assert!(
+        b.out().contains(&Out::Reply("req-f1".into())),
+        "{:?}",
+        b.out()
+    );
+    assert!(answers.iter().any(|(_, o)| matches!(o, Outcome::Held(_))));
 }
 
 /// A request that was received, and is waiting to be handled, when its pairing is

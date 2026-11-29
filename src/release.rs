@@ -65,6 +65,7 @@ pub struct Approved<'a> {
     request_id: &'a str,
     not_after: OffsetDateTime,
     parcel: &'a Parcel,
+    committing: &'a AtomicBool,
 }
 
 /// The desk's copy of a reply and its approval during a hand-over; empty once taken.
@@ -99,6 +100,7 @@ impl<'a> Approved<'a> {
     /// bytes that were digested for approval (RFC 8785 canonical JSON); the transport
     /// encrypts these bytes and does not re-serialise them.
     pub fn take(self) -> String {
+        self.committing.store(true, Ordering::SeqCst);
         let taken = self.parcel.lock().unwrap_or_else(|e| e.into_inner()).take();
         // The item and the approval record are dropped here; only the bytes go on.
         taken.map(|(held, _record)| held.frozen).unwrap_or_default()
@@ -113,6 +115,7 @@ pub struct Refusal<'a> {
     not_after: OffsetDateTime,
     kind: Answer,
     taken: &'a AtomicBool,
+    committing: Option<&'a AtomicBool>,
 }
 
 /// Which content-free answer is owed for a request.
@@ -137,6 +140,7 @@ impl<'a> Refusal<'a> {
             not_after,
             kind: Answer::Refusal,
             taken,
+            committing: None,
         }
     }
     /// Which answer this is.
@@ -157,6 +161,9 @@ impl<'a> Refusal<'a> {
     /// The hand-over: the ID of the request to refuse.
     pub fn take(self) -> &'a str {
         self.taken.store(true, Ordering::SeqCst);
+        if let Some(committing) = self.committing {
+            committing.store(true, Ordering::SeqCst);
+        }
         self.request_id
     }
 }
@@ -344,6 +351,9 @@ pub struct Desk {
     refusal_in_hand: Option<OffsetDateTime>,
     /// The count behind [`MAX_OWED`], shared with a transport's staging.
     owed_count: std::sync::Arc<OwedCount>,
+    /// Set from the moment a transport takes a reply's or an answer's bytes until
+    /// that hand-over ends (see [`Desk::committing`]).
+    committing: std::sync::Arc<AtomicBool>,
     /// Uniform refusals that are owed and not yet handed over. No reply or fact text.
     refusals: Vec<Owed>,
     /// What became of replies, in the order it happened, until someone asks.
@@ -409,6 +419,7 @@ impl Default for Desk {
             in_hand: None,
             refusal_in_hand: None,
             owed_count: std::sync::Arc::default(),
+            committing: std::sync::Arc::default(),
             refusals: Vec::new(),
             finished: Vec::new(),
             last_tried: None,
@@ -433,6 +444,7 @@ struct Handover<'d> {
 
 impl Drop for Handover<'_> {
     fn drop(&mut self) {
+        self.desk.committing.store(false, Ordering::SeqCst);
         self.desk.in_hand = None;
         let left = self.parcel.lock().unwrap_or_else(|e| e.into_inner()).take();
         match left {
@@ -459,6 +471,7 @@ struct RefusalInHand<'d> {
 
 impl Drop for RefusalInHand<'_> {
     fn drop(&mut self) {
+        self.desk.committing.store(false, Ordering::SeqCst);
         self.desk.refusal_in_hand = None;
         if !self.taken.load(Ordering::SeqCst) {
             if let Some(owed) = self.owed.take() {
@@ -726,6 +739,7 @@ impl Desk {
             }
             self.refusal_in_hand = Some(owed.not_after);
             self.announce();
+            let committing = self.committing.clone();
             let in_hand = RefusalInHand {
                 desk: self,
                 owed: Some(owed),
@@ -741,6 +755,7 @@ impl Desk {
                     not_after: owed.not_after,
                     kind: owed.kind,
                     taken: &in_hand.taken,
+                    committing: Some(&committing),
                 };
                 outbox.commit_refusal(refusal).await
             };
@@ -762,6 +777,14 @@ impl Desk {
     /// every change, so a timer armed on an older value can be armed again.
     pub fn deadlines(&self) -> tokio::sync::watch::Receiver<Option<OffsetDateTime>> {
         self.deadline.subscribe()
+    }
+
+    /// True from the moment a transport has taken a reply's or an answer's bytes until
+    /// that hand-over has ended. What remains of a hand-over then is the transport's
+    /// own local work (encryption, its store); a caller that can choose should let it
+    /// finish rather than drop it, since a reply dropped then is lost as uncertain.
+    pub fn committing(&self) -> std::sync::Arc<AtomicBool> {
+        self.committing.clone()
     }
 
     /// Shares the count behind [`MAX_OWED`] with a transport's staging, so that both
@@ -1002,6 +1025,7 @@ impl Desk {
         };
         let record = self.records.remove(key);
         self.in_hand = Some(not_after);
+        let committing = self.committing.clone();
         let mut handover = Handover {
             desk: self,
             key: key.clone(),
@@ -1014,6 +1038,7 @@ impl Desk {
                 request_id: &key.request_id,
                 not_after,
                 parcel: &handover.parcel,
+                committing: &committing,
             };
             outbox.commit_reply(reply).await
         };
