@@ -41,8 +41,8 @@ It prints a warning that open registration is enabled, which is expected for thi
 relay, then `local relay ready: http://127.0.0.1:8008 ...`. Ctrl-C stops it.
 `scripts/dev-relay.sh reset`, while it is stopped, deletes its accounts and data.
 
-If it says `.relay can be written by group or others`, run `chmod go-w .relay` and start
-it again. This happens when your umask is `002`, common on desktop Ubuntu.
+Troubleshooting: a `.relay` directory created before the relay permission fix may be
+refused as writable by group or others; `chmod go-w .relay` fixes it.
 
 ## 3. Create each owner's agent
 
