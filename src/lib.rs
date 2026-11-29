@@ -47,6 +47,7 @@ pub mod owner;
 pub mod pairing;
 mod queue;
 pub mod release;
+pub mod requester;
 mod storedir;
 pub mod transport;
 
