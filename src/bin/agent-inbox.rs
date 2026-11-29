@@ -6,10 +6,17 @@ use std::process::ExitCode;
 use agent_inbox::cli::{self, EnvOrTerminal, Failure, Invocation};
 
 fn main() -> ExitCode {
-    // First thing: the secret variables leave the environment, so that nothing this
-    // process starts (the terminal's stty included) inherits them.
-    let secrets = EnvOrTerminal::from_environment();
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // The bridge for an agent harness (docs/spec/v0.1/agent-requester.md, section 4) is
+    // its own path, taken before anything of the owner's, and before any credential is
+    // looked at: it reads no secret variable, opens no owner directory or store, and
+    // starts no process.
+    if args.first().map(String::as_str) == Some("bridge") {
+        return bridge(&args[1..]);
+    }
+    // For every other command, first: the secret variables leave the environment, so
+    // that nothing this process starts (the terminal's stty included) inherits them.
+    let secrets = EnvOrTerminal::from_environment();
     if args.is_empty() || args.iter().any(|a| a == "--help" || a == "-h") {
         println!("{}", cli::USAGE);
         return ExitCode::SUCCESS;
@@ -32,6 +39,30 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+#[cfg(target_os = "linux")]
+fn bridge(args: &[String]) -> ExitCode {
+    let (socket, owner_uid) = match cli::parse_bridge(args) {
+        Ok(parsed) => parsed,
+        Err(Failure(message)) => {
+            eprintln!("agent-inbox bridge: {message}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let mut upstream = agent_inbox::bridge::Socket::new(socket, owner_uid);
+    agent_inbox::bridge::run(
+        std::io::stdin().lock(),
+        std::io::stdout().lock(),
+        &mut upstream,
+    );
+    ExitCode::SUCCESS
+}
+
+#[cfg(not(target_os = "linux"))]
+fn bridge(_args: &[String]) -> ExitCode {
+    eprintln!("agent-inbox bridge: available on Linux only");
+    ExitCode::FAILURE
 }
 
 /// One line from standard input, for an invite or an acceptance. Neither is a secret.
@@ -77,9 +108,14 @@ async fn command(args: &[String], mut secrets: EnvOrTerminal) -> Result<(), Fail
             let pairing = cli::pair_confirm(&dir, &acceptance, &mut secrets).await?;
             println!("Paired as {pairing}. The pairing becomes active when 'run' is started.");
         }
-        Invocation::Run => {
+        Invocation::Run { agent_endpoint } => {
             let input = tokio::io::BufReader::new(tokio::io::stdin());
-            cli::run(&dir, &mut secrets, input, Stdout).await?;
+            match agent_endpoint {
+                Some(endpoint) => {
+                    cli::run_with_agents(&dir, &mut secrets, input, Stdout, &endpoint).await?
+                }
+                None => cli::run(&dir, &mut secrets, input, Stdout).await?,
+            }
         }
     }
     Ok(())

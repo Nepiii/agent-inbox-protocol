@@ -33,8 +33,9 @@ use crate::{
     agent::Claimed,
     envelope::{REPLY_EXT, REQUEST_EXT},
     inbox::{load_facts, MarkerStore, MemoryFacts, Rule, RuleTable},
-    owner::{Arrival, Command, Console, Outcome, Owner},
+    owner::{AgentEvent, Arrival, Command, Console, Outcome, Owner},
     release::{AlertSurface, HeldSummary, ItemKey, Released},
+    requester::{GrantEnd, GrantSpec},
     transport::Method,
     Acceptance, Agent, HttpTransport, Invite, Transport, TransportError,
 };
@@ -518,7 +519,20 @@ pub async fn run<R: AsyncBufRead + Unpin, W: Write + Clone + 'static>(
     input: R,
     output: W,
 ) -> Result<(), Failure> {
-    run_with(dir, secrets, input, output, None).await
+    run_with(dir, secrets, input, output, None, None).await
+}
+
+/// `run --agent-endpoint <dir>`: [`run`], also serving the agent requester interface
+/// (docs/spec/v0.1/agent-requester.md) on a socket in `endpoint`, in configuration C:
+/// the harness runs as the owner, with no isolation.
+pub async fn run_with_agents<R: AsyncBufRead + Unpin, W: Write + Clone + 'static>(
+    dir: &Path,
+    secrets: &mut impl Secrets,
+    input: R,
+    output: W,
+    endpoint: &Path,
+) -> Result<(), Failure> {
+    run_with(dir, secrets, input, output, None, Some(endpoint)).await
 }
 
 /// For tests only, and absent from a normal build: [`run`], with every fact the owner's
@@ -531,7 +545,7 @@ pub async fn run_observed<R: AsyncBufRead + Unpin, W: Write + Clone + 'static>(
     output: W,
     read: crate::inbox::ReadLog,
 ) -> Result<(), Failure> {
-    run_with(dir, secrets, input, output, Some(read)).await
+    run_with(dir, secrets, input, output, Some(read), None).await
 }
 
 async fn run_with<R: AsyncBufRead + Unpin, W: Write + Clone + 'static>(
@@ -540,6 +554,7 @@ async fn run_with<R: AsyncBufRead + Unpin, W: Write + Clone + 'static>(
     input: R,
     mut output: W,
     read: Option<crate::inbox::ReadLog>,
+    endpoint: Option<&Path>,
 ) -> Result<(), Failure> {
     // The directory is checked and locked before any of its files is read.
     let claimed = Claimed::new(dir, false)?;
@@ -552,6 +567,19 @@ async fn run_with<R: AsyncBufRead + Unpin, W: Write + Clone + 'static>(
     let records: Value = read_json(&dir.join("facts.json"))?;
     let (facts, rejected) = load_facts(&records);
     let markers = MarkerStore::open(&dir.join("markers.json"))?;
+    // The agent's templates are the owner's file, read once (agent requester 5.1).
+    let templates = match endpoint {
+        Some(_) => {
+            let path = dir.join("templates.json");
+            let records: Value = if path.exists() {
+                read_json(&path)?
+            } else {
+                Value::Array(Vec::new())
+            };
+            Some(crate::requester::Templates::load(&records))
+        }
+        None => None,
+    };
     // Only now is the relay password asked for, and the relay contacted.
     let mut agent = local.start(secrets).await?;
     agent.set_wait_ms(20_000);
@@ -586,6 +614,46 @@ async fn run_with<R: AsyncBufRead + Unpin, W: Write + Clone + 'static>(
         OffsetDateTime::now_utc,
         || format!("task-{}", ruma::TransactionId::new()),
     );
+    // The endpoint is served only once everything else has started; it ends with `run`.
+    let _endpoint = match (endpoint, templates) {
+        (Some(endpoint), Some((templates, rejected))) => {
+            #[cfg(target_os = "linux")]
+            {
+                // SAFETY: `geteuid` has no preconditions and cannot fail.
+                let me = unsafe { libc::geteuid() };
+                let (served, calls) = crate::endpoint::Endpoint::serve(endpoint, me)
+                    .map_err(|e| Failure(format!("the agent endpoint was not started: {e}")))?;
+                let _ = writeln!(output, "{}", crate::endpoint::NO_ISOLATION);
+                let _ = writeln!(
+                    output,
+                    "Agent endpoint: {} ({} template(s), {} template record(s) rejected). Grant with: grant",
+                    served.socket().display(),
+                    templates.len(),
+                    rejected.len()
+                );
+                for bad in &rejected {
+                    let _ = writeln!(
+                        output,
+                        "  template record {} rejected: {}",
+                        bad.index + 1,
+                        bad.reason
+                    );
+                }
+                owner.serve_agents(
+                    crate::requester::Requester::new(templates, crate::requester::os_random),
+                    me,
+                    calls,
+                );
+                Some(served)
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = (endpoint, templates, rejected);
+                return fail("the agent endpoint is available on Linux only");
+            }
+        }
+        _ => None,
+    };
     owner.start().await;
     let mut terminal = Terminal::new(input, output);
     owner
@@ -609,6 +677,8 @@ pub struct Terminal<R, W> {
     shown: std::collections::BTreeSet<(ItemKey, u64)>,
     /// A command that still needs a line of text.
     waiting: Option<Waiting>,
+    /// The grant whose preview was asked for, until it is shown.
+    previewing: Option<GrantSpec>,
 }
 
 enum Waiting {
@@ -622,6 +692,10 @@ enum Waiting {
         project: String,
         minutes: i64,
     },
+    /// `grant` asked for the purpose.
+    GrantPurpose(GrantSpec),
+    /// The preview was shown; `yes` makes exactly this grant.
+    GrantConfirm(GrantSpec),
 }
 
 const HELP: &str = "\
@@ -636,6 +710,11 @@ Commands:
   rules                         list the rules
   peers                         list the pairings
   revoke <peer>                 revoke a pairing, now
+  grant <peer> <minutes> <asks> <template>[,<template>...]
+                                let your agent ask with these templates; the
+                                purpose is asked for, then confirmed
+  grants                        list your agent's grants
+  ungrant <grant>               end a grant, now
   quit                          stop (held replies are destroyed)";
 
 impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
@@ -646,6 +725,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
             listed: Vec::new(),
             shown: std::collections::BTreeSet::new(),
             waiting: None,
+            previewing: None,
         }
     }
 
@@ -703,6 +783,18 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                     message,
                 });
             }
+            Some(Waiting::GrantPurpose(mut spec)) => {
+                spec.purpose = line.to_owned();
+                self.previewing = Some(spec.clone());
+                return Some(Command::PreviewGrant(spec));
+            }
+            Some(Waiting::GrantConfirm(spec)) => {
+                if line.trim() == "yes" {
+                    return Some(Command::Grant(spec));
+                }
+                self.say("Nothing was granted.");
+                return None;
+            }
             None => {}
         }
         let words: Vec<&str> = line.split_whitespace().collect();
@@ -718,6 +810,24 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
             ["rules"] => Some(Command::Rules),
             ["peers"] => Some(Command::Peers),
             ["revoke", peer] => Some(Command::Revoke((*peer).to_owned())),
+            ["grants"] => Some(Command::Grants),
+            ["ungrant", grant] => Some(Command::EndGrant((*grant).to_owned())),
+            ["grant", peer, minutes, asks, templates] => {
+                let (Ok(minutes), Ok(max_asks)) = (minutes.parse::<i64>(), asks.parse::<u32>())
+                else {
+                    self.say("grant <peer> <minutes> <asks> <template>[,<template>...]");
+                    return None;
+                };
+                self.waiting = Some(Waiting::GrantPurpose(GrantSpec {
+                    peer: (*peer).to_owned(),
+                    templates: templates.split(',').map(str::to_owned).collect(),
+                    purpose: String::new(),
+                    max_asks,
+                    minutes,
+                }));
+                self.say("Purpose of this grant, for you (one line, never sent):");
+                None
+            }
             ["show", n] => match self.listed(n) {
                 Some(key) => Some(Command::Review(key)),
                 None => {
@@ -811,6 +921,40 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
     }
 }
 
+/// The owner's message on ending a grant (agent requester G7): exactly how many of its
+/// questions are still queued, until when, and how to stop them.
+fn grant_end_line(end: &GrantEnd) -> String {
+    let mut line = match (end.queued, end.latest) {
+        (0, _) | (_, None) => "Grant ended. No question asked under it is waiting for delivery.".to_owned(),
+        (n, Some(latest)) => format!(
+            "Grant ended. {n} question(s) asked under it are already encrypted and queued for {peer} and may still be delivered until {until}; revoke {peer} to stop them.",
+            peer = inert(&end.peer),
+            until = latest.format(&Rfc3339).unwrap_or_default()
+        ),
+    };
+    if end.handing > 0 {
+        line.push_str(&format!(
+            " {} answer(s) from {} were already being written to your agent; whether each reached it follows in its own line.",
+            end.handing,
+            inert(&end.peer)
+        ));
+    }
+    if end.pending > 0 {
+        line.push_str(&format!(
+            " The storage of {} question(s) is still being confirmed; a final report for {} follows.",
+            end.pending,
+            inert(&end.grant)
+        ));
+    }
+    if end.uncertain > 0 {
+        line.push_str(&format!(
+            " {} question(s)' outcome is not known: it may or may not have been encrypted, and it will not be sent again by this inbox.",
+            end.uncertain
+        ));
+    }
+    line
+}
+
 fn outcome_word(released: Released) -> &'static str {
     match released {
         Released::Sent => "sent",
@@ -826,7 +970,7 @@ fn outcome_word(released: Released) -> &'static str {
 /// formatting character is shown as a `\u{..}` escape instead of reaching the terminal.
 /// A backslash is shown doubled, so that an escape and the same characters typed
 /// literally never look alike.
-fn inert(text: &str) -> String {
+pub(crate) fn inert(text: &str) -> String {
     let mut shown = String::with_capacity(text.len());
     for c in text.chars() {
         let bidi = matches!(
@@ -937,8 +1081,50 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
                 }
             }
             Outcome::Released(released) => self.say(outcome_word(released)),
+            Outcome::GrantPreview(lines) => {
+                for line in &lines {
+                    self.say(inert(line));
+                }
+                // Only what was shown, in full, can be confirmed.
+                if let Some(spec) = self.previewing.take() {
+                    self.waiting = Some(Waiting::GrantConfirm(spec));
+                    self.say("Type yes to grant exactly this, anything else to cancel:");
+                }
+            }
+            Outcome::Granted(grant) => self.say(format!(
+                "Granted {}: {} / {} with {}, {} ask(s), until {}.",
+                grant.id,
+                inert(&grant.peer),
+                inert(&grant.project),
+                inert(&grant.templates.join(",")),
+                grant.max_asks,
+                grant.expires_at.format(&Rfc3339).unwrap_or_default()
+            )),
+            Outcome::Grants(grants) => {
+                if grants.is_empty() {
+                    self.say("No grants: your agent cannot ask anything.");
+                }
+                for g in grants {
+                    self.say(format!(
+                        "{}: {} / {} / {} with {}, {} of {} ask(s) left, until {} ({})",
+                        g.id,
+                        inert(&g.peer),
+                        inert(&g.request_type),
+                        inert(&g.project),
+                        inert(&g.templates.join(",")),
+                        g.asks_left(),
+                        g.max_asks,
+                        g.expires_at.format(&Rfc3339).unwrap_or_default(),
+                        inert(&g.purpose)
+                    ));
+                }
+            }
+            Outcome::GrantEnded(end) => self.say(grant_end_line(&end)),
             Outcome::Done => self.say("Done."),
-            Outcome::Failed(why) => self.say(format!("Not done: {}", inert(&why))),
+            Outcome::Failed(why) => {
+                self.previewing = None;
+                self.say(format!("Not done: {}", inert(&why)))
+            }
         }
     }
 
@@ -1011,6 +1197,47 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
         }
     }
 
+    /// Identifiers only, never question or answer text (agent requester H5, AR8).
+    fn agent_event(&mut self, event: AgentEvent) {
+        let line = match event {
+            AgentEvent::Asked {
+                grant,
+                pairing_id,
+                request_type,
+                project,
+                request_id,
+            } => format!(
+                "* Your agent asked {} ({} / {}) under {}, request {}.",
+                inert(&pairing_id),
+                inert(&request_type),
+                inert(&project),
+                inert(&grant),
+                inert(&request_id)
+            ),
+            AgentEvent::HandedOff { request_id } => {
+                format!("* The answer to request {} was handed to your agent.", inert(&request_id))
+            }
+            AgentEvent::GrantReport(end) => format!(
+                "* Final report for {}: {}",
+                inert(&end.grant),
+                grant_end_line(&end).trim_start_matches("Grant ended. ")
+            ),
+            AgentEvent::NotHandedOff { request_id } => format!(
+                "* The answer to request {} could not be handed to your agent (its session ended); it was discarded.",
+                inert(&request_id)
+            ),
+            AgentEvent::LateAnswerDiscarded { request_id } => format!(
+                "* An answer to request {} arrived after your agent's handle ended; it was discarded.",
+                inert(&request_id)
+            ),
+            AgentEvent::Uncertain { request_id } => format!(
+                "* Request {} of your agent: the outcome is not known. It may or may not have been encrypted, and it will not be sent again.",
+                inert(&request_id)
+            ),
+        };
+        self.say(line);
+    }
+
     fn unsent(&mut self, pairing_id: &str, request_id: &str, why: &str) {
         self.say(format!(
             "* Request {} to {} was not sent: {}",
@@ -1025,17 +1252,60 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
 
 pub const USAGE: &str = "\
 Usage: agent-inbox --dir <directory> <command>
+       agent-inbox bridge --socket <path> --owner-uid <n>
 
   init --relay <http://127.0.0.1:port> --user <name> [--device <ID>]
   pair invite [--minutes <n>]     prints an invite to give to the other owner
   pair accept                     reads the invite from standard input
   pair confirm                    reads the acceptance from standard input
-  run                             the live agent; type 'help' in it
+  bridge --socket <path> --owner-uid <n>
+                                  the MCP bridge an agent harness starts (no --dir;
+                                  synthetic data only, no isolation)
+  run [--agent-endpoint <dir>]    the live agent; type 'help' in it. With
+                                  --agent-endpoint, an AI agent on this machine may
+                                  ask through grants you give (no isolation: it runs
+                                  as you); see docs/spec/v0.1/agent-requester.md
 
 The store passphrase and the relay account password are asked for on the terminal.
 A secret manager may instead put them into this process's environment as
 AGENT_INBOX_STORE_PASSPHRASE and AGENT_INBOX_ACCOUNT_PASSWORD. They are not accepted
 as arguments and are not read from files.";
+
+/// `agent-inbox bridge --socket <path> --owner-uid <n>`: the agent harness's MCP
+/// bridge (agent requester section 4). It takes nothing else: no `--dir`, no secret.
+pub fn parse_bridge(args: &[String]) -> Result<(PathBuf, u32), Failure> {
+    let mut socket = None;
+    let mut owner = None;
+    let mut rest = args.iter();
+    while let Some(arg) = rest.next() {
+        match arg.as_str() {
+            "--socket" | "--owner-uid" => {
+                let Some(value) = rest.next() else {
+                    return fail(format!("{arg} needs a value"));
+                };
+                if arg == "--socket" {
+                    socket = Some(PathBuf::from(value));
+                } else {
+                    owner = Some(
+                        value
+                            .parse::<u32>()
+                            .map_err(|_| Failure("--owner-uid is a number".into()))?,
+                    );
+                }
+            }
+            other => {
+                return fail(format!(
+                    "{} is not an option of bridge",
+                    other.split('=').next().unwrap_or_default()
+                ))
+            }
+        }
+    }
+    match (socket, owner) {
+        (Some(socket), Some(owner)) => Ok((socket, owner)),
+        _ => fail("bridge needs --socket and --owner-uid"),
+    }
+}
 
 /// The parsed command line.
 #[derive(Debug, PartialEq, Eq)]
@@ -1050,7 +1320,9 @@ pub enum Invocation {
     },
     PairAccept,
     PairConfirm,
-    Run,
+    Run {
+        agent_endpoint: Option<PathBuf>,
+    },
 }
 
 /// Parses the arguments after the program name. Anything that looks like a secret on
@@ -1062,7 +1334,7 @@ pub fn parse(args: &[String]) -> Result<(PathBuf, Invocation), Failure> {
     let mut rest = args.iter();
     while let Some(arg) = rest.next() {
         match arg.as_str() {
-            "--dir" | "--relay" | "--user" | "--device" | "--minutes" => {
+            "--dir" | "--relay" | "--user" | "--device" | "--minutes" | "--agent-endpoint" => {
                 let Some(value) = rest.next() else {
                     return fail(format!("{arg} needs a value"));
                 };
@@ -1106,7 +1378,9 @@ pub fn parse(args: &[String]) -> Result<(PathBuf, Invocation), Failure> {
         },
         ["pair", "accept"] => Invocation::PairAccept,
         ["pair", "confirm"] => Invocation::PairConfirm,
-        ["run"] => Invocation::Run,
+        ["run"] => Invocation::Run {
+            agent_endpoint: take("--agent-endpoint").map(PathBuf::from),
+        },
         _ => return fail("unknown command"),
     };
     if !options.is_empty() {
@@ -1438,13 +1712,63 @@ mod tests {
         line.split_whitespace().map(str::to_owned).collect()
     }
 
+    /// The owner's message on ending a grant says an answer being written is in progress,
+    /// never that it was handed off; a final report says nothing of it.
+    #[test]
+    fn the_grant_end_message_tells_writes_in_progress_as_such() {
+        let end = GrantEnd {
+            grant: "g-1".into(),
+            peer: "pairing-0001".into(),
+            queued: 0,
+            latest: None,
+            uncertain: 0,
+            pending: 0,
+            handing: 1,
+        };
+        let line = grant_end_line(&end);
+        assert!(
+            line.contains("1 answer(s) from pairing-0001 were already being written"),
+            "{line}"
+        );
+        assert!(!line.contains("handed off"), "{line}");
+        let report = GrantEnd { handing: 0, ..end };
+        assert!(!grant_end_line(&report).contains("being written"));
+    }
+
+    /// The bridge takes its socket and the expected owner UID, and nothing else: no
+    /// owner directory, no secret.
+    #[test]
+    fn the_bridge_takes_no_directory_and_no_secret() {
+        assert_eq!(
+            parse_bridge(&args("--socket /run/x/inbox.sock --owner-uid 1000")).unwrap(),
+            (PathBuf::from("/run/x/inbox.sock"), 1000)
+        );
+        for refused in [
+            "--socket s --owner-uid 1000 --dir a",
+            "--socket s --owner-uid 1000 --passphrase=SYNTHETIC-SECRET",
+            "--socket s",
+            "--owner-uid 1000",
+            "--socket s --owner-uid root",
+        ] {
+            let Err(Failure(why)) = parse_bridge(&args(refused)) else {
+                panic!("{refused} was accepted");
+            };
+            assert!(!why.contains("SYNTHETIC-SECRET"), "{why}");
+        }
+    }
+
     /// The command line has no place for a secret: unknown options are refused, and
     /// the refusal does not repeat a value given with one.
     #[test]
     fn the_command_line_takes_no_secrets() {
         assert_eq!(
             parse(&args("--dir a run")).unwrap(),
-            (PathBuf::from("a"), Invocation::Run)
+            (
+                PathBuf::from("a"),
+                Invocation::Run {
+                    agent_endpoint: None
+                }
+            )
         );
         assert_eq!(
             parse(&args("--dir a pair invite --minutes 5")).unwrap().1,

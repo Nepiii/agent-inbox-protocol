@@ -1,7 +1,9 @@
 # Agent Inbox 0.1: the agent requester interface
 
-Version: **0.1 (draft)**. Status: contract for milestone 2 (issue #45); **not
-implemented**. The bridge that implements it is #46. Companion to the
+Version: **0.1 (draft)**. Status: contract for milestone 2 (issue #45). Implemented
+for synthetic data in configuration C only by #46 (`run --agent-endpoint`,
+`agent-inbox bridge`; see [the command](../../cli.md)); configuration A is not
+implemented (#48). Companion to the
 [protocol](protocol.md) and the [threat model](threat-model.md) (section 3.4). All
 names, keys and content in the examples are synthetic.
 

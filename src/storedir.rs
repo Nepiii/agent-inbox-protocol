@@ -133,6 +133,100 @@ fn prepare_as(dir: &Path, me: u32, owner_of: OwnerOf<'_>) -> Result<Prepared, St
     })
 }
 
+/// The directory of the agent endpoint's socket (agent requester AR2): made by this
+/// process for its owner only (mode 0700) if it is missing, on an alias-free path whose
+/// existing part and parents pass the same rule as a store's. It must belong to the
+/// current user, give group and others no access, and hold nothing but `socket_name`,
+/// which, if present, must be a socket of the current user (left by an earlier run) and
+/// is removed. Before anything in it is looked at, the directory is locked (`flock`),
+/// so that one endpoint at a time uses it and a live socket is never replaced. Returns
+/// the checked path and the lock, which is held for as long as the file is open.
+#[cfg(target_os = "linux")]
+pub(crate) fn prepare_socket_dir(
+    dir: &Path,
+    socket_name: &str,
+) -> Result<(PathBuf, std::fs::File), String> {
+    use std::os::unix::fs::FileTypeExt;
+    // SAFETY: `geteuid` has no preconditions and cannot fail.
+    let me = unsafe { libc::geteuid() };
+    let owner_of: OwnerOf<'_> = &|_, meta| meta.uid();
+    let shown = |path: &Path, e: std::io::Error| format!("{}: {e}", path.display());
+    let absolute = std::path::absolute(dir).map_err(|e| shown(dir, e))?;
+    if absolute
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(format!("{}: the path must not contain ..", dir.display()));
+    }
+    let existing = absolute
+        .ancestors()
+        .find(|p| std::fs::symlink_metadata(p).is_ok())
+        .ok_or_else(|| format!("{}: nothing of this path exists", dir.display()))?
+        .to_owned();
+    if existing.canonicalize().map_err(|e| shown(&existing, e))? != existing {
+        return Err(format!(
+            "{} is reached through a link; give the real path",
+            existing.display()
+        ));
+    }
+    if existing != absolute {
+        let meta = std::fs::symlink_metadata(&existing).map_err(|e| shown(&existing, e))?;
+        if !meta.is_dir() {
+            return Err(format!("{} is not a directory", existing.display()));
+        }
+        let mut chain = vec![(existing.clone(), owner_of(&existing, &meta), meta.mode())];
+        chain.extend(above(&existing, owner_of)?);
+        check_above(&chain, me)?;
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&absolute)
+            .map_err(|e| shown(&absolute, e))?;
+    }
+    let own = std::fs::symlink_metadata(&absolute).map_err(|e| shown(&absolute, e))?;
+    if !own.is_dir() || own.uid() != me {
+        return Err(format!(
+            "{} is not a directory of the current user",
+            absolute.display()
+        ));
+    }
+    if own.mode() & 0o077 != 0 {
+        return Err(format!(
+            "{} is accessible to group or others (mode {:o}); the endpoint directory must be mode 700",
+            absolute.display(),
+            own.mode() & 0o7777
+        ));
+    }
+    let lock = std::fs::File::open(&absolute).map_err(|e| shown(&absolute, e))?;
+    {
+        use std::os::fd::AsRawFd;
+        // SAFETY: the descriptor belongs to `lock` for the duration of the call.
+        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            return Err(format!(
+                "{} is in use by another agent endpoint",
+                absolute.display()
+            ));
+        }
+    }
+    for entry in std::fs::read_dir(&absolute).map_err(|e| shown(&absolute, e))? {
+        let path = entry.map_err(|e| e.to_string())?.path();
+        let meta = std::fs::symlink_metadata(&path).map_err(|e| shown(&path, e))?;
+        let stale_socket = path.file_name().is_some_and(|n| n == socket_name)
+            && meta.file_type().is_socket()
+            && meta.uid() == me;
+        if !stale_socket {
+            return Err(format!(
+                "{} holds something other than its own socket: {}",
+                absolute.display(),
+                path.display()
+            ));
+        }
+        std::fs::remove_file(&path).map_err(|e| shown(&path, e))?;
+    }
+    check_above(&above(&absolute, owner_of)?, me)?;
+    Ok((absolute, lock))
+}
+
 /// The directories above `path`, nearest first, as (path, owner, mode).
 #[cfg(unix)]
 fn above(path: &Path, owner_of: OwnerOf<'_>) -> Result<Vec<(PathBuf, u32, u32)>, String> {

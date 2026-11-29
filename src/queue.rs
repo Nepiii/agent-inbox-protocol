@@ -59,6 +59,10 @@ pub(crate) trait QueueStore: Send + 'static {
 
 struct Entry {
     event: Outgoing,
+    /// The number of the first write that contains it (0 for what the store held when
+    /// the queue was opened). It may be delivered only once the store has confirmed
+    /// that write: nothing is dispatched that is not stored (agent requester G6).
+    added_in: u64,
     /// Set when its removal has been sent to the store: the number of the first write
     /// that no longer contains it. It is no longer delivered, and it leaves memory when
     /// the store has confirmed that write or a later one.
@@ -69,6 +73,7 @@ struct Entry {
 type HeldOpen = Arc<dyn std::any::Any + Send + Sync>;
 
 type Job = (
+    u64,
     Vec<Outgoing>,
     tokio::sync::oneshot::Sender<Result<(), String>>,
     HeldOpen,
@@ -83,8 +88,10 @@ struct Inner {
     gone: Mutex<BTreeSet<String>>,
     /// Set when a write failed: memory and store may differ.
     failed: Arc<AtomicBool>,
-    /// Counts every change of the entries or of `gone`.
-    version: tokio::sync::watch::Sender<u64>,
+    /// Counts every change of the entries or of `gone`, and every confirmed write.
+    version: Arc<tokio::sync::watch::Sender<u64>>,
+    /// The number of the last write the store confirmed. Writes are confirmed in order.
+    confirmed: Arc<std::sync::atomic::AtomicU64>,
     /// The number of the last write sent to the writing task. Only changed with the
     /// entries locked, so the numbers are in the order of the writes.
     writes: std::sync::atomic::AtomicU64,
@@ -109,14 +116,25 @@ impl Queue {
         let (writer, mut jobs) = tokio::sync::mpsc::unbounded_channel::<Job>();
         let failed = Arc::new(AtomicBool::new(false));
         let write_failed = failed.clone();
+        let version = Arc::new(tokio::sync::watch::Sender::new(0));
+        let confirmed = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let (announce, confirm) = (version.clone(), confirmed.clone());
         // The only place the store is written. A write is never abandoned half-way:
         // dropping the future of whoever asked for it does not reach this task, and
         // the next write is not started before this one has finished.
         tokio::spawn(async move {
-            while let Some((snapshot, done, held_open)) = jobs.recv().await {
+            while let Some((number, snapshot, done, held_open)) = jobs.recv().await {
                 let written = store.write(snapshot).await;
                 if written.is_err() {
                     write_failed.store(true, Ordering::SeqCst);
+                    // Announced too: whoever waits for this entry's fate (a grant's
+                    // report) learns of it even if no caller waits for the write.
+                    announce.send_modify(|v| *v += 1);
+                } else if !write_failed.load(Ordering::SeqCst) {
+                    // What this write holds is stored from now on; a delivery waiting
+                    // for it is woken.
+                    confirm.store(number, Ordering::SeqCst);
+                    announce.send_modify(|v| *v += 1);
                 }
                 drop(held_open);
                 let _ = done.send(written);
@@ -129,13 +147,15 @@ impl Queue {
                     .into_iter()
                     .map(|event| Entry {
                         event,
+                        added_in: 0,
                         leaving: None,
                     })
                     .collect(),
             ),
             gone: Mutex::default(),
             failed,
-            version: tokio::sync::watch::Sender::new(0),
+            version,
+            confirmed,
             writes: std::sync::atomic::AtomicU64::new(0),
             held_open: Arc::new(held_open),
         }))
@@ -143,6 +163,33 @@ impl Queue {
 
     pub fn len(&self) -> usize {
         self.entries().len()
+    }
+
+    /// What became of the entry with this transaction ID, as far as this process knows.
+    pub fn settlement(&self, txn_id: &str) -> crate::owner::Settlement {
+        use crate::owner::Settlement;
+        let entries = self.entries();
+        match entries.iter().find(|e| e.event.txn_id == txn_id) {
+            None => Settlement::Gone,
+            Some(e) if e.leaving.is_some() => Settlement::Gone,
+            Some(e) if self.stored(e) => Settlement::Queued,
+            Some(_) if self.failed() => Settlement::Failed,
+            Some(_) => Settlement::Pending,
+        }
+    }
+
+    /// True once the store has confirmed a write that contains the entry. A write that
+    /// failed is never confirmed, and no later write is either.
+    fn stored(&self, entry: &Entry) -> bool {
+        self.0.confirmed.load(Ordering::SeqCst) >= entry.added_in
+    }
+
+    /// True while the entry with this transaction ID is stored and not being removed:
+    /// it may still be delivered.
+    pub fn holds(&self, txn_id: &str) -> bool {
+        self.entries()
+            .iter()
+            .any(|e| e.event.txn_id == txn_id && e.leaving.is_none())
     }
 
     /// The oldest entry for which a delivery may be begun at `now`: not due, not being
@@ -154,6 +201,7 @@ impl Queue {
             .iter()
             .find(|e| {
                 e.leaving.is_none()
+                    && self.stored(e)
                     && now < e.event.keep_until
                     && !gone.contains(&e.event.pairing_id)
             })
@@ -240,11 +288,16 @@ impl Queue {
     pub async fn push(&self, entry: Outgoing) -> Result<(), String> {
         let written = {
             let mut entries = self.entries();
+            // The number of the write about to be sent, which is the first to hold it.
+            let number = self.0.writes.load(Ordering::SeqCst) + 1;
             entries.push(Entry {
                 event: entry,
+                added_in: number,
                 leaving: None,
             });
-            self.submit(&entries).1
+            let (sent, written) = self.submit(&entries);
+            debug_assert_eq!(sent, number);
+            written
         };
         self.changed();
         Self::confirmed(written).await
@@ -329,7 +382,7 @@ impl Queue {
         if self
             .0
             .writer
-            .send((snapshot, done, self.0.held_open.clone()))
+            .send((number, snapshot, done, self.0.held_open.clone()))
             .is_err()
         {
             self.0.failed.store(true, Ordering::SeqCst);
@@ -672,5 +725,128 @@ mod tests {
             "a delivery was begun for an entry that was due"
         );
         assert!(disk.ids().is_empty() && queue.len() == 0);
+    }
+
+    /// An entry is not delivered before the store has confirmed it, whatever the order
+    /// in which the queue is polled (agent requester G6). Its write held at the store:
+    /// no delivery begins. Confirmed: it is delivered. A failed write: never delivered,
+    /// also after a restart, where the store does not have it.
+    #[tokio::test]
+    async fn no_delivery_is_begun_before_the_store_has_the_entry() {
+        let disk = Disk::holding(&[]);
+        let queue = Queue::new(disk.clone(), Vec::new(), ());
+        let pushing = {
+            let queue = queue.clone();
+            tokio::spawn(async move { queue.push(entry("new", "pairing-0001", 900)).await })
+        };
+        settle().await;
+        assert_eq!(
+            *disk.started.lock().unwrap(),
+            1,
+            "the write is at the store"
+        );
+        assert_eq!(in_memory(&queue), ["new"], "in memory at once");
+        assert!(queue.first(at(100)).is_none(), "but not deliverable");
+        let sent = Arc::new(Mutex::new(Vec::<String>::new()));
+        let log = sent.clone();
+        // A delivery while the write is held finds nothing to send.
+        queue
+            .deliver(
+                || at(100),
+                |e| {
+                    log.lock().unwrap().push(e.txn_id);
+                    async { Ok::<(), ()>(()) }
+                },
+            )
+            .await
+            .unwrap();
+        assert!(
+            sent.lock().unwrap().is_empty(),
+            "dispatched before it was stored"
+        );
+        // Positive control: once the store confirms, it is delivered.
+        let seen = queue.version();
+        disk.let_through(1);
+        pushing.await.unwrap().unwrap();
+        queue.changed_since(seen).await;
+        assert_eq!(queue.first(at(100)).unwrap().txn_id, "new");
+        disk.let_through(100);
+        let log = sent.clone();
+        queue
+            .deliver(
+                || at(100),
+                |e| {
+                    log.lock().unwrap().push(e.txn_id);
+                    async { Ok::<(), ()>(()) }
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(*sent.lock().unwrap(), ["new"]);
+
+        // A write that fails: the entry is never delivered, and a restart does not have it.
+        let disk = Disk::holding(&[]);
+        *disk.fails.lock().unwrap() = Some(1);
+        let queue = Queue::new(disk.clone(), Vec::new(), ());
+        disk.let_through(100);
+        assert!(queue
+            .push(entry("lost", "pairing-0001", 900))
+            .await
+            .is_err());
+        assert!(queue.first(at(100)).is_none());
+        let restarted = Queue::new(disk.clone(), disk.disk.lock().unwrap().clone(), ());
+        assert!(restarted.first(at(100)).is_none() && disk.ids().is_empty());
+    }
+
+    /// What the queue says of an entry: pending while its write is held, queued once
+    /// confirmed, gone once removed; failed if its write failed.
+    #[tokio::test]
+    async fn the_settlement_of_an_entry_follows_its_writes() {
+        use crate::owner::Settlement;
+        let disk = Disk::holding(&[]);
+        let queue = Queue::new(disk.clone(), Vec::new(), ());
+        let pushing = {
+            let queue = queue.clone();
+            tokio::spawn(async move { queue.push(entry("e", "pairing-0001", 900)).await })
+        };
+        settle().await;
+        assert_eq!(queue.settlement("e"), Settlement::Pending);
+        assert_eq!(queue.settlement("never"), Settlement::Gone);
+        disk.let_through(1);
+        pushing.await.unwrap().unwrap();
+        assert_eq!(queue.settlement("e"), Settlement::Queued);
+        disk.let_through(1);
+        queue.remove("e").await.unwrap();
+        assert_eq!(queue.settlement("e"), Settlement::Gone);
+
+        let disk = Disk::holding(&[]);
+        *disk.fails.lock().unwrap() = Some(1);
+        let queue = Queue::new(disk.clone(), Vec::new(), ());
+        disk.let_through(1);
+        assert!(queue.push(entry("f", "pairing-0001", 900)).await.is_err());
+        assert_eq!(queue.settlement("f"), Settlement::Failed);
+    }
+
+    /// A failed write is announced as a change, also when nobody waits for it (its
+    /// caller went away), so that a watcher of the queue learns of it with no other
+    /// activity.
+    #[tokio::test]
+    async fn a_failed_write_is_announced_with_no_caller_waiting() {
+        let disk = Disk::holding(&[]);
+        *disk.fails.lock().unwrap() = Some(1);
+        let queue = Queue::new(disk.clone(), Vec::new(), ());
+        let pushing = {
+            let queue = queue.clone();
+            tokio::spawn(async move { queue.push(entry("f", "pairing-0001", 900)).await })
+        };
+        settle().await;
+        pushing.abort(); // the caller goes away while the write is held at the store
+        let seen = queue.version();
+        assert_eq!(queue.settlement("f"), crate::owner::Settlement::Pending);
+        disk.let_through(1);
+        tokio::time::timeout(Duration::from_secs(5), queue.changed_since(seen))
+            .await
+            .expect("the failure was not announced");
+        assert_eq!(queue.settlement("f"), crate::owner::Settlement::Failed);
     }
 }

@@ -39,14 +39,18 @@
 //! ```
 
 pub mod agent;
+pub mod bridge;
 pub mod cli;
 pub mod digest;
+#[cfg(target_os = "linux")]
+pub mod endpoint;
 pub mod envelope;
 pub mod inbox;
 pub mod owner;
 pub mod pairing;
 mod queue;
 pub mod release;
+pub mod requester;
 mod storedir;
 pub mod transport;
 
@@ -54,3 +58,9 @@ pub use agent::{Agent, AgentError, DropReason, Received};
 pub use envelope::{Envelope, Parsed, AIP_VERSION, EVENT_TYPE};
 pub use pairing::{Acceptance, Invite, PairingState, Pin};
 pub use transport::{HttpTransport, Transport, TransportError};
+
+/// The isolation every tool result states. Only configuration C is served (agent
+/// requester section 3): the harness runs as the owner, with no isolation.
+pub(crate) fn endpoint_isolation() -> &'static str {
+    "none"
+}

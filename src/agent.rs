@@ -382,11 +382,18 @@ impl<T: Transport> crate::owner::Line for RelayLine<T> {
     fn gone(&self, pairing_id: &str) -> bool {
         self.queue.is_gone(pairing_id)
     }
+    fn holds(&self, queue_id: &str) -> bool {
+        self.queue.holds(queue_id)
+    }
+    fn settlement(&self, queue_id: &str) -> crate::owner::Settlement {
+        self.queue.settlement(queue_id)
+    }
 }
 
 /// The content was encrypted; what is left to say is whether its ciphertext is stored.
 enum Queued {
-    Stored,
+    /// Stored, under this transaction ID.
+    Stored(String),
     /// Not stored. The agent has halted; the content must still not be sent again.
     Uncertain(String),
 }
@@ -395,6 +402,8 @@ enum Queued {
 enum NotQueued {
     /// The deadline passed before encryption.
     Expired,
+    /// The caller's check at the take refused it; nothing was encrypted.
+    Declined,
     Agent(AgentError),
 }
 
@@ -1512,11 +1521,13 @@ impl<T: Transport> Agent<T> {
             .content()
             .pointer("/body/message")
             .and_then(crate::inbox::expiry_of);
-        match self.commit(pairing_id, || content, deadline).await {
-            Ok(Queued::Stored) => self.flush_outgoing().await,
+        match self.commit(pairing_id, || Some(content), deadline).await {
+            Ok(Queued::Stored(_)) => self.flush_outgoing().await,
             Ok(Queued::Uncertain(why)) => Err(AgentError::State(why)),
             Err(NotQueued::Agent(e)) => Err(e),
-            Err(NotQueued::Expired) => Err(AgentError::Protocol("deadline passed")),
+            Err(NotQueued::Expired | NotQueued::Declined) => {
+                Err(AgentError::Protocol("deadline passed"))
+            }
         }
     }
 
@@ -1587,14 +1598,35 @@ impl<T: Transport> Agent<T> {
     /// is `content` called for the bytes, which are encrypted exactly as given and stored
     /// as ciphertext. Nothing here waits for the relay to take the event.
     ///
+    /// `content` may refuse, by returning `None`: then nothing is encrypted and
+    /// `NotQueued::Declined` is returned. That call is the take (agent requester G5).
+    ///
     /// `Err` before `content` was called means nothing was encrypted and nothing queued.
-    /// After `content` was called there is no retry, whatever is returned. Dropping this
-    /// future is allowed at any point; the next call cleans up after it.
+    /// After `content` gave the bytes there is no retry, whatever is returned. Dropping
+    /// this future is allowed at any point; the next call cleans up after it.
     async fn commit(
         &mut self,
         pairing_id: &str,
-        content: impl FnOnce() -> String,
+        content: impl FnOnce() -> Option<String>,
         not_after: Option<OffsetDateTime>,
+    ) -> Result<Queued, NotQueued> {
+        self.commit_as(
+            pairing_id,
+            content,
+            not_after,
+            TransactionId::new().to_string(),
+        )
+        .await
+    }
+
+    /// [`Agent::commit`], storing the event under `txn_id`, which the caller fixed
+    /// before the take, so that it can ask the queue about it whatever happens later.
+    async fn commit_as(
+        &mut self,
+        pairing_id: &str,
+        content: impl FnOnce() -> Option<String>,
+        not_after: Option<OffsetDateTime>,
+        txn_id: String,
     ) -> Result<Queued, NotQueued> {
         self.ensure_running()?;
         if self.outgoing.len() >= MAX_QUEUED {
@@ -1705,8 +1737,12 @@ impl<T: Transport> Agent<T> {
         // The plaintext exists only inside this block: it is dropped when the library
         // returns the ciphertext, before anything else is awaited.
         let encrypted = {
-            let plaintext =
-                serde_json::value::RawValue::from_string(content()).map_err(crypto_err)?;
+            let Some(bytes) = content() else {
+                // Refused at the take. The room key prepared above stays unused and is
+                // discarded by the next commit (`key_share_open`).
+                return Err(NotQueued::Declined);
+            };
+            let plaintext = serde_json::value::RawValue::from_string(bytes).map_err(crypto_err)?;
             let plaintext = Raw::<Value>::from_json(plaintext).cast_unchecked();
             self.machine
                 .encrypt_room_event_raw(&room, EVENT_TYPE, &plaintext)
@@ -1748,7 +1784,7 @@ impl<T: Transport> Agent<T> {
         let entry = Outgoing {
             pairing_id: pairing_id.to_owned(),
             room_id: room.to_string(),
-            txn_id: TransactionId::new().to_string(),
+            txn_id: txn_id.clone(),
             content: ciphertext,
             keep_until: not_after.unwrap_or_else(|| OffsetDateTime::now_utc() + UNDELIVERED_GRACE),
         };
@@ -1759,7 +1795,7 @@ impl<T: Transport> Agent<T> {
             Err(e) => Err(e),
         };
         Ok(match stored {
-            Ok(()) => Queued::Stored,
+            Ok(()) => Queued::Stored(txn_id),
             Err(e) => Queued::Uncertain(e),
         })
     }
@@ -1895,7 +1931,9 @@ impl<T: Transport> Agent<T> {
             let Ok(content) = serde_json::to_string(reply.content()) else {
                 continue;
             };
-            let _ = self.commit(&pairing_id, || content, Some(until)).await;
+            let _ = self
+                .commit(&pairing_id, || Some(content), Some(until))
+                .await;
         }
         // What this round committed (an `unsupported` answer) is offered at once.
         let _ = self.flush_outgoing().await;
@@ -2430,10 +2468,13 @@ impl<T: Transport> Agent<T> {
         not_after: OffsetDateTime,
     ) -> Result<crate::release::Handoff, crate::release::NotCommitted> {
         use crate::release::{Handoff, NotCommitted};
-        match self.commit(pairing_id, content, Some(not_after)).await {
-            Ok(Queued::Stored) => Ok(Handoff::Committed),
+        match self
+            .commit(pairing_id, || Some(content()), Some(not_after))
+            .await
+        {
+            Ok(Queued::Stored(_)) => Ok(Handoff::Committed),
             Ok(Queued::Uncertain(why)) => Ok(Handoff::Uncertain(why)),
-            Err(NotQueued::Expired) => Err(NotCommitted::Expired),
+            Err(NotQueued::Expired | NotQueued::Declined) => Err(NotCommitted::Expired),
             Err(NotQueued::Agent(_))
                 if self.pairing_state(pairing_id) != Some(&PairingState::Active) =>
             {
@@ -2495,11 +2536,13 @@ impl<T: Transport> crate::owner::Channel for Agent<T> {
         let content =
             serde_json::to_string(envelope.content()).map_err(|e| Unsent::Never(e.to_string()))?;
         let deadline = crate::inbox::expiry_of(message);
-        let sent = match self.commit(pairing_id, || content, deadline).await {
-            Ok(Queued::Stored) => Ok(()),
+        let sent = match self.commit(pairing_id, || Some(content), deadline).await {
+            Ok(Queued::Stored(_)) => Ok(()),
             Ok(Queued::Uncertain(why)) => Err(AgentError::State(why)),
             Err(NotQueued::Agent(e)) => Err(e),
-            Err(NotQueued::Expired) => Err(AgentError::Protocol("the request has expired")),
+            Err(NotQueued::Expired | NotQueued::Declined) => {
+                Err(AgentError::Protocol("the request has expired"))
+            }
         };
         match sent {
             Ok(()) => Ok(()),
@@ -2508,6 +2551,65 @@ impl<T: Transport> crate::owner::Channel for Agent<T> {
                 Err(Unsent::Never(e.to_string()))
             }
             Err(e) => Err(Unsent::NotNow(e.to_string())),
+        }
+    }
+
+    async fn request_once(
+        &mut self,
+        pairing_id: &str,
+        message: &Value,
+        take: impl FnOnce(&str) -> bool,
+    ) -> crate::owner::TakeResult {
+        use crate::owner::{TakeResult, Unsent};
+        let txn_id = TransactionId::new().to_string();
+        let envelope = Envelope::request(message.clone());
+        let Ok(content) = serde_json::to_string(envelope.content()) else {
+            return TakeResult::NotTaken(Unsent::Never("the request could not be encoded".into()));
+        };
+        let deadline = crate::inbox::expiry_of(message);
+        // Whether the take was allowed, and so whether the bytes reached encryption.
+        let taken = std::cell::Cell::new(false);
+        let result = self
+            .commit_as(
+                pairing_id,
+                || {
+                    if take(&txn_id) {
+                        taken.set(true);
+                        Some(content)
+                    } else {
+                        None
+                    }
+                },
+                deadline,
+                txn_id.clone(),
+            )
+            .await;
+        if taken.get() {
+            // After the take nothing is retried (G6): an error now leaves the outcome
+            // unknown.
+            return match result {
+                Ok(Queued::Stored(txn_id)) => TakeResult::Stored(Some(txn_id)),
+                Ok(Queued::Uncertain(_))
+                | Err(NotQueued::Agent(_))
+                | Err(NotQueued::Expired | NotQueued::Declined) => TakeResult::Failed(txn_id),
+            };
+        }
+        match result {
+            Err(NotQueued::Declined) => TakeResult::Declined,
+            Err(NotQueued::Expired) => {
+                TakeResult::NotTaken(Unsent::Never("the request has expired".into()))
+            }
+            Err(NotQueued::Agent(AgentError::Protocol(why))) => {
+                TakeResult::NotTaken(Unsent::Never(why.into()))
+            }
+            Err(NotQueued::Agent(e))
+                if self.pairing_state(pairing_id) != Some(&PairingState::Active) =>
+            {
+                TakeResult::NotTaken(Unsent::Never(e.to_string()))
+            }
+            Err(NotQueued::Agent(e)) => TakeResult::NotTaken(Unsent::NotNow(e.to_string())),
+            // Stored without a take cannot happen: the content comes only from the take.
+            Ok(_) => TakeResult::Failed("stored without a take".into()),
         }
     }
 
