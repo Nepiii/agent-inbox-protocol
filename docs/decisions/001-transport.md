@@ -144,9 +144,11 @@ relay or by anyone who can reset an account.
 **Why.** [RUSTSEC-2026-0459](https://rustsec.org/advisories/RUSTSEC-2026-0459.html)
 (CVE-2026-119375): SQLite before 3.54.0 can return uninitialised page-cache memory when
 a database is opened together with a crafted write-ahead log whose page size differs.
-The vector is local. `matrix-sdk-sqlite` 0.19.1 builds SQLite from the source bundled in
-`libsqlite3-sys` 0.38.2 (SQLite 3.53.x), and the store uses a write-ahead log, so a
-store directory someone else could write was a way in. A lock-file-only fix does not
+The vector is local; per the advisory, it applies when a less trusted party can write
+the database and its write-ahead log before the process opens them. `matrix-sdk-sqlite`
+0.19.1 builds SQLite from the source bundled in `libsqlite3-sys` 0.38.2 (SQLite 3.53.x),
+and the store uses a write-ahead log. Whether that condition could be met on a pilot
+machine was not established; the advisory fails the dependency gate either way. A lock-file-only fix does not
 exist: 0.19.1 requires `rusqlite` ^0.40.2, which requires `libsqlite3-sys` ^0.38.1.
 `matrix-sdk-sqlite` 0.20.0 requires `rusqlite` ^0.41.1, hence `libsqlite3-sys` 0.39.1
 with SQLite 3.54.1. Other options (another store backend, linking a system SQLite,
@@ -164,7 +166,7 @@ accounts on Tuwunel 1.9.4):
 | F2 (finding 2) | The `CrossSigned` requirement admits a device of an identity nobody verified (`Unverified(UnverifiedIdentity)`); a session started after the identity was verified gives `Verified`. |
 | F3 (finding 3) | A replayed room event, unchanged or under a new event ID, decrypts again. |
 | F4 | A key answer in which the device's key fails its owner's signature is not taken; the library keeps its earlier copy. |
-| F5 | `OnlyTrustedDevices` sends the room key only to the owner-signed device of a verified user; its unsigned second device gets a withheld notice. `AllDevices` sends to both. |
+| F5 | `OnlyTrustedDevices` sends the room key only to the owner-signed device of a verified user, not to its unsigned second device. `AllDevices` sends it to both. (What else, if anything, reaches the unsigned device is not asserted.) |
 
 Also seen, not asserted by a test: a session received *before* the sender's identity
 was verified still decrypts as `Unverified(UnverifiedIdentity)` afterwards. The agent
@@ -179,15 +181,17 @@ changes in the SQLite crate, which the crypto store does not use. No change to t
 crypto store's format is listed.
 
 **Stores.** Pilot stores are created fresh on 0.20.0. Opening a store made by 0.19.1 is
-not tested and not claimed. Independently of the version, the store directory is now
-created for its owner only, and the agent refuses, before anything is opened or asked
-of the relay, a store path that goes through a link, a store directory that group or
-others can enter, a file in it that another user made, and a directory above it that
-someone else could use to swap the store.
+not tested and not claimed. Independently of the version, on Linux (the pilot
+platform; the checks need Unix ownership and modes and are not made on other
+platforms), the store directory is now created for its owner only, and the agent
+refuses, before anything is opened or asked of the relay, a store path that goes
+through a link, a store directory that group or others can enter, a file in it that
+another user made or that has a second name (a hard link), and a directory above it
+that someone else could use to swap the store.
 
 | Evidence (0.20.0) | Status |
 |---|---|
-| T7, store and SDK findings on the new pin | **Author's report; under independent review** on pull request #17 at `a2663675`: 19 unit, 35 relay, 4 library-behaviour (F1 to F5) and the SQLite version test pass. |
+| T7, store and SDK findings on the new pin | **Author's report; under independent review** on pull request #17 at `cc8d7118`, run on the author's machine against Tuwunel 1.9.4: 20 unit, 35 relay, 4 library-behaviour (F1 to F5) and the SQLite version test pass. |
 | Linked SQLite | 3.54.1, read from the library at run time; a test fails below 3.54.0. |
 | Dependency gate | The audit of draft #27 at `501b91f` passes on the 0.20.0 tree: 323 crates.io packages verified, no advisories. The MPL-2.0 set is unchanged by the move (the same seven crates, same versions); its admission is still the owner's decision. |
 
