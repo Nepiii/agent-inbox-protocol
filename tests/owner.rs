@@ -102,6 +102,8 @@ struct Wire {
     /// If set: after reading the reply's bytes, the hand-over's local work takes this
     /// long (encryption and storing, on a slow machine).
     slow_after_reading: Option<std::time::Duration>,
+    /// The same, for one request only.
+    slow_for: Option<(String, std::time::Duration)>,
     /// Deadline of the one piece of stored ciphertext, while there is one.
     stored_until: Option<OffsetDateTime>,
     /// While set: deleting stored ciphertext takes this long (a slow disk).
@@ -159,6 +161,15 @@ impl Outbox for Recorder {
         while_stalled(|| self.wire.borrow().stalled_after_reading).await;
         let slow = self.wire.borrow().slow_after_reading;
         if let Some(slow) = slow {
+            tokio::time::sleep(slow).await;
+        }
+        let slow = self
+            .wire
+            .borrow()
+            .slow_for
+            .clone()
+            .filter(|(id, _)| *id == request_id);
+        if let Some((_, slow)) = slow {
             tokio::time::sleep(slow).await;
         }
         self.wire.borrow_mut().out.push(Out::Reply(request_id));
@@ -888,6 +899,45 @@ async fn a_hand_over_past_the_take_is_not_dropped_for_news_or_commands() {
         b.out()
     );
     assert!(answers.iter().any(|(_, o)| matches!(o, Outcome::Held(_))));
+}
+
+/// The same, with the competitor already there in the very poll in which the take
+/// happens: news waiting at the relay, and an earlier outcome of the same pass over
+/// the desk (a first approved reply that was just sent). Neither may drop the second
+/// hand-over once its bytes are taken.
+#[tokio::test(start_paused = true)]
+async fn a_hand_over_taken_in_the_same_poll_as_a_ready_event_is_finished() {
+    let mut b = bench("same-poll");
+    let first = b.hold("req-b1").await;
+    let second = b.hold("req-b2").await;
+    let mut ordinary = example("request")["content"]["body"]["message"].clone();
+    ordinary["messageId"] = json!("req-f1");
+    // Both are approved before the loop runs; the relay cannot take commits yet.
+    b.wire.borrow_mut().down = true;
+    assert!(b.owner.approve(&key("req-b1"), first).await.is_err());
+    assert!(b.owner.approve(&key("req-b2"), second).await.is_err());
+    {
+        let mut wire = b.wire.borrow_mut();
+        wire.down = false;
+        // The second hand-over takes its bytes and then needs a second of local work.
+        wire.slow_for = Some(("req-b2".into(), std::time::Duration::from_secs(1)));
+        // News is already waiting when the loop starts.
+        wire.news.push_back((vec![ordinary], false));
+    }
+    b.run(vec![("2030-02-12T10:05:00Z", Command::Stop)]).await;
+    for id in ["req-b1", "req-b2"] {
+        let outcome = b.settled.iter().find(|(_, k, _)| k == &key(id)).cloned();
+        assert_eq!(
+            outcome.map(|(_, _, r)| r),
+            Some(Released::Sent),
+            "{id}: {:?}",
+            b.settled
+        );
+    }
+    assert!(
+        b.out().contains(&Out::Reply("req-f1".into())),
+        "the news was lost"
+    );
 }
 
 /// A request that was received, and is waiting to be handled, when its pairing is

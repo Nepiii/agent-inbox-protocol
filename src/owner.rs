@@ -423,25 +423,24 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
                     if due.as_mut().poll(cx).is_ready() {
                         return Poll::Ready(Woke::Due);
                     }
-                    // Once the transport has taken a reply's bytes, what remains of
-                    // that hand-over is local work. It is not given up for a command,
-                    // news or anything else but a deadline: a reply dropped then
-                    // would be lost as uncertain.
+                    // The settle step goes first. Once the transport has taken a
+                    // reply's or an answer's bytes, what remains of that hand-over is
+                    // local work, and from that moment until it ends nothing but a
+                    // deadline may stop it: not a command, news, a pause or an outcome
+                    // reported earlier in the same pass. A reply dropped then would be
+                    // lost as uncertain. This holds whether the take happened in an
+                    // earlier poll or in this one.
+                    if !settled && settling.as_mut().poll(cx).is_ready() {
+                        settled = true;
+                    }
                     if !settled && committing.load(std::sync::atomic::Ordering::SeqCst) {
-                        if settling.as_mut().poll(cx).is_ready() {
-                            settled = true;
-                        } else if committing.load(std::sync::atomic::Ordering::SeqCst) {
-                            return Poll::Pending;
-                        }
+                        return Poll::Pending;
                     }
                     if pause.as_mut().poll(cx).is_ready() {
                         return Poll::Ready(Woke::Pause);
                     }
                     if let Poll::Ready(c) = command.as_mut().poll(cx) {
                         return Poll::Ready(Woke::Command(c));
-                    }
-                    if !settled && settling.as_mut().poll(cx).is_ready() {
-                        settled = true;
                     }
                     // Something was sent, refused or destroyed, perhaps while the rest
                     // of the pass is still waiting: the console is told at the start
