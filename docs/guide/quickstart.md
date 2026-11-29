@@ -19,8 +19,10 @@ scripts/cargo.sh build --locked --release --bin agent-inbox
 ```
 
 The first command installs the pinned Rust toolchain inside the project folder
-(`.toolchain/`); nothing is written to your home directory. The second builds
-`target/release/agent-inbox`. This exact build runs in the project's acceptance job.
+(`.toolchain/`); nothing is written to your home directory (the checksum-verified
+installer is downloaded to a temporary directory first). The second builds
+`target/release/agent-inbox`. This exact build is made, and checked to contain no
+test-only code, in the project's acceptance job; it is not run there.
 
 ## 2. A local relay
 
@@ -76,12 +78,12 @@ Inside `run`, `help` lists the commands. The main ones:
 
 | Command | What it does |
 |---|---|
-| `ask <peer> <type> <project>` | Sends a question; its text is asked for on the next line |
+| `ask <peer> <type> <project>` | Sends a question; its text is asked for on the next line. `<peer>` is the pairing ID |
 | `held` | Lists replies waiting for your approval, without their text |
 | `show <n>` | Shows a held reply in full, each statement with its source |
 | `approve <n> <revision>` / `refuse <n> <revision>` | Decides exactly the revision you were shown |
 | `edit <n> <statement>` | Changes a statement; this voids earlier approvals |
-| `revoke <peer>` | Revokes a pairing at once |
+| `revoke <peer>` | Revokes the pairing with that pairing ID at once |
 | `quit` | Stops; held replies are destroyed |
 
 Held replies live only in the running program: stopping it destroys them. The full list
