@@ -15,7 +15,8 @@ agent-inbox --dir <directory> init --relay http://127.0.0.1:<port> --user <name>
 agent-inbox --dir <directory> pair invite [--minutes <n>]   # prints an invite
 agent-inbox --dir <directory> pair accept                   # reads an invite on standard input
 agent-inbox --dir <directory> pair confirm                  # reads an acceptance on standard input
-agent-inbox --dir <directory> run                           # the live agent
+agent-inbox --dir <directory> run [--agent-endpoint <dir>]  # the live agent
+agent-inbox bridge --socket <dir>/inbox.sock --owner-uid <n>  # for an AI agent (below)
 ```
 
 - `init` creates the account on the local relay, the encrypted store, and the agent's
@@ -46,6 +47,8 @@ Inside `run`, type `help`. The commands are:
 | `ask <peer> <type> <project> [minutes]` | Sends a question; its text is asked for on the next line. Valid for 60 minutes unless you say otherwise (at most seven days). At most 64 questions can be open at once. |
 | `rules`, `peers` | Lists the rules and the pairings. |
 | `revoke <peer>` | Revokes a pairing at once, on your side: from then on nothing more is handed over for it or accepted from it. It cannot take back a reply already handed over to encryption before it. The other owner's agent is not told and still lists the pairing as active. |
+| `grant <peer> <minutes> <asks> <template>[,<template>...]` | Lets your AI agent ask that peer with these templates (see "An AI agent asking through the inbox"). The purpose is asked for next, then everything the grant allows is shown, and only `yes` makes it. At most 24 hours and 50 asks. |
+| `grants`, `ungrant <grant>` | Lists your agent's grants; ends one at once. Ending a grant says exactly how many of its questions are already encrypted and may still be delivered, until when, and that revoking the pairing stops them. |
 | `quit` | Stops. Held replies are destroyed (see Limits). |
 
 The `<n>` of `show`, `approve`, `refuse` and `edit` is the number in the latest `held`
@@ -58,6 +61,38 @@ composed) gets the uniform refusal without being held, and is shown as one line 
 its request ID, peer, type and project only. A request refused before your rules were
 consulted (malformed, outside its validity, or older than the replay barrier) is shown
 with its peer alone: nothing it contains is shown.
+
+## An AI agent asking through the inbox
+
+**Synthetic data only, and no isolation.** The AI agent runs as you, so it can read
+everything you can, including this directory; nothing here protects your private work
+from it. The contract is [`docs/spec/v0.1/agent-requester.md`](spec/v0.1/agent-requester.md);
+this is its configuration C. A separate account for the agent (configuration A) is not
+supported yet (#48), and a harness account other than yours is refused.
+
+- `run --agent-endpoint <dir>` serves a local socket, `<dir>/inbox.sock`, beside the
+  terminal. The directory is made for you only (mode 700) and locked while `run` runs; a
+  second `run` on the same directory is refused. `run` prints
+  `no isolation: the agent runs as you and can read everything you can`, and the number
+  of templates it read from `templates.json` in your store directory
+  ([example](spec/v0.1/examples/templates.json)). Templates are your own words; the agent
+  only fills in their inputs, each of a fixed kind (a choice, a date, a whole number in
+  a range, or a short reference). There is no free text.
+- Nothing is allowed until you `grant`. Every input value your agent chooses is sent to
+  the peer, encrypted; an input's form limits its format, not its meaning.
+- The agent harness starts `agent-inbox bridge --socket <dir>/inbox.sock --owner-uid
+  <your UID>` as an MCP server over its standard input and output (MCP 2026-07-28, and
+  the 2025-11-25 `initialize` handshake). The bridge needs no `--dir` and no secret, and
+  starts nothing. It offers exactly three tools: `inbox_grants`, `inbox_ask`,
+  `inbox_answer`. It checks that the socket's process runs as `--owner-uid`, and `run`
+  checks that the bridge runs as you.
+- The agent gets the answer to its own question only, once, as text and provenance
+  marked untrusted. The answer comes from the peer and may try to instruct the agent; the
+  inbox cannot control what the agent does with it. Your terminal shows one line per
+  question and per answer handed over, with identifiers only.
+- When `run` stops, the socket is removed, grants and handles are gone, and every tool
+  answers `inbox-unavailable`. A question already encrypted is delivered until its
+  deadline, which is never later than its grant's end, unless you revoke the pairing.
 
 ## Secrets
 

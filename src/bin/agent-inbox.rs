@@ -10,6 +10,14 @@ fn main() -> ExitCode {
     // process starts (the terminal's stty included) inherits them.
     let secrets = EnvOrTerminal::from_environment();
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // The bridge for an agent harness (docs/spec/v0.1/agent-requester.md, section 4) is
+    // its own path, taken before anything of the owner's: it holds no secret (the ones
+    // just taken out of the environment are dropped unread), opens no owner directory
+    // or store, and starts no process.
+    if args.first().map(String::as_str) == Some("bridge") {
+        drop(secrets);
+        return bridge(&args[1..]);
+    }
     if args.is_empty() || args.iter().any(|a| a == "--help" || a == "-h") {
         println!("{}", cli::USAGE);
         return ExitCode::SUCCESS;
@@ -32,6 +40,30 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+#[cfg(target_os = "linux")]
+fn bridge(args: &[String]) -> ExitCode {
+    let (socket, owner_uid) = match cli::parse_bridge(args) {
+        Ok(parsed) => parsed,
+        Err(Failure(message)) => {
+            eprintln!("agent-inbox bridge: {message}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let mut upstream = agent_inbox::bridge::Socket::new(socket, owner_uid);
+    agent_inbox::bridge::run(
+        std::io::stdin().lock(),
+        std::io::stdout().lock(),
+        &mut upstream,
+    );
+    ExitCode::SUCCESS
+}
+
+#[cfg(not(target_os = "linux"))]
+fn bridge(_args: &[String]) -> ExitCode {
+    eprintln!("agent-inbox bridge: available on Linux only");
+    ExitCode::FAILURE
 }
 
 /// One line from standard input, for an invite or an acceptance. Neither is a secret.

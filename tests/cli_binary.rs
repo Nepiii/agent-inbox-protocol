@@ -328,3 +328,315 @@ fn the_built_program_pairs_asks_holds_and_releases_only_what_was_approved() {
     }
     relay.stop();
 }
+
+// ---- an AI agent asks through the inbox (docs/spec/v0.1/agent-requester.md) ------------
+
+/// The bridge as an MCP client sees it: one JSON-RPC message per line.
+struct Mcp {
+    process: Running,
+    seen: usize,
+    next: u32,
+}
+
+impl Mcp {
+    /// The bridge, started as an agent harness starts it: no `--dir`, no secret, and an
+    /// environment with nothing but `PATH`.
+    fn start(socket: &Path, owner_uid: u32) -> Self {
+        let mut command = Command::new(program());
+        command
+            .arg("bridge")
+            .arg("--socket")
+            .arg(socket)
+            .arg("--owner-uid")
+            .arg(owner_uid.to_string())
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default());
+        Mcp {
+            process: Running::start(command),
+            seen: 0,
+            next: 0,
+        }
+    }
+
+    fn request(&mut self, method: &str, params: serde_json::Value) -> serde_json::Value {
+        self.next += 1;
+        let id = format!("c{}", self.next);
+        let message =
+            serde_json::json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
+        self.process.type_line(&message.to_string());
+        let (line, next) = self
+            .process
+            .wait_for(self.seen, &format!("\"id\":\"{id}\""));
+        self.seen = next;
+        serde_json::from_str(&line).unwrap()
+    }
+
+    fn notify(&mut self, method: &str) {
+        let message = serde_json::json!({ "jsonrpc": "2.0", "method": method });
+        self.process.type_line(&message.to_string());
+    }
+
+    /// A modern tools/call (2026-07-28: version and capabilities on every request).
+    fn tool(&mut self, name: &str, arguments: serde_json::Value) -> serde_json::Value {
+        let reply = self.request(
+            "tools/call",
+            serde_json::json!({ "name": name, "arguments": arguments, "_meta": modern() }),
+        );
+        reply["result"]["structuredContent"].clone()
+    }
+
+    fn children(&self) -> String {
+        let pid = self.process.child.id();
+        std::fs::read_to_string(format!("/proc/{pid}/task/{pid}/children")).unwrap_or_default()
+    }
+}
+
+fn modern() -> serde_json::Value {
+    serde_json::json!({
+        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+        "io.modelcontextprotocol/clientCapabilities": {},
+        "io.modelcontextprotocol/clientInfo": { "name": "synthetic-test-client", "version": "0" }
+    })
+}
+
+fn my_uid() -> u32 {
+    std::os::unix::fs::MetadataExt::uid(&std::fs::metadata("/proc/self").unwrap())
+}
+
+/// The whole agent path through the built program: Alice's `run` serves an endpoint and
+/// grants her agent one template; an MCP client starts the bridge, lists the grant, asks
+/// Bob through it, and receives the reply over the local relay. Around it: the bridge
+/// runs with no directory or secret and starts no process; inputs outside the template
+/// and made-up input names are refused without echo; the purpose never reaches Bob; a
+/// bridge expecting another owner gets nothing through; a second bridge (a new session,
+/// legacy MCP) gets nothing of the first's handles; and with Alice's `run` gone, every
+/// tool fails closed.
+#[test]
+fn an_agent_asks_a_peer_through_a_grant_with_the_built_program() {
+    assert!(program().is_file(), "no program at {}", program().display());
+    let root = scratch("cli-binary-agent");
+    let relay = DevRelay::start(&format!("t-{}-agent", std::process::id()));
+    let (alice, bob) = (Owner::new(&root, "alice"), Owner::new(&root, "bob"));
+    for (owner, name) in [(&alice, "alice"), (&bob, "bob")] {
+        owner.once(&["init", "--relay", &relay.url, "--user", name], "");
+    }
+    let (invite, _) = alice.once(&["pair", "invite"], "");
+    let (acceptance, _) = bob.once(&["pair", "accept"], &invite);
+    alice.once(&["pair", "confirm"], &acceptance);
+    bob_records(&bob.dir, "pairing-0001");
+    std::fs::write(
+        alice.dir.join("templates.json"),
+        serde_json::to_vec(&example("templates")).unwrap(),
+    )
+    .unwrap();
+    let endpoint = root.join("alice-agent");
+    let socket = endpoint.join("inbox.sock");
+
+    let mut b = bob.run();
+    b.wait_for(0, "3 rule(s), 3 fact(s) loaded");
+    let mut a =
+        Running::start(alice.command(&["run", "--agent-endpoint", endpoint.to_str().unwrap()]));
+    let mut at = a.wait_for(0, "agent-inbox is running.").1;
+    at = a
+        .wait_for(
+            at,
+            "no isolation: the agent runs as you and can read everything you can",
+        )
+        .1;
+    at = a
+        .wait_for(at, "(2 template(s), 0 template record(s) rejected)")
+        .1;
+
+    // Alice grants her agent one template for Bob, after seeing what it allows.
+    const PURPOSE: &str = "Plan the planting week (synthetic purpose marker)";
+    a.type_line("grant pairing-0001 60 2 delivery-date");
+    at = a.wait_for(at, "Purpose of this grant").1;
+    a.type_line(PURPOSE);
+    at = a
+        .wait_for(
+            at,
+            "Template delivery-date: \"What delivery date did we agree for the <item> order?\"",
+        )
+        .1;
+    at = a.wait_for(at, "<item>: one of: seed, soil, tool").1;
+    at = a
+        .wait_for(
+            at,
+            "Every input value your agent chooses is sent to the peer",
+        )
+        .1;
+    at = a.wait_for(at, "Type yes to grant exactly this").1;
+    a.type_line("yes");
+    let (granted, next) = a.wait_for(at, "Granted g-");
+    at = next;
+    let grant = granted
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .trim_end_matches(':')
+        .to_owned();
+
+    // A bridge that expects another owner: nothing is sent, nothing comes back.
+    let mut wrong = Mcp::start(&socket, my_uid() + 1);
+    let r = wrong.tool("inbox_grants", serde_json::json!({}));
+    assert_eq!(r["error"], "inbox-unavailable", "{r}");
+    drop(wrong);
+
+    // The agent's bridge, as an MCP client starts it: modern era first.
+    let mut mcp = Mcp::start(&socket, my_uid());
+    let discover = mcp.request("server/discover", serde_json::json!({ "_meta": modern() }));
+    assert_eq!(
+        discover["result"]["supportedVersions"],
+        serde_json::json!(["2026-07-28", "2025-11-25"])
+    );
+    let tools = mcp.request("tools/list", serde_json::json!({ "_meta": modern() }));
+    let names: Vec<&str> = tools["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["inbox_grants", "inbox_ask", "inbox_answer"]);
+    let unknown = mcp.request(
+        "tools/call",
+        serde_json::json!({ "name": "approve", "arguments": {}, "_meta": modern() }),
+    );
+    assert_eq!(
+        unknown["error"]["code"], -32602,
+        "only the three tools exist"
+    );
+    let grants = mcp.tool("inbox_grants", serde_json::json!({}));
+    assert_eq!(grants["isolation"], "none");
+    assert_eq!(grants["grants"][0]["grant"], grant.as_str());
+    assert_eq!(grants["grants"][0]["asksLeft"], 2);
+
+    // Inputs outside the template are refused, without repeating them.
+    const MARKER_VALUE: &str = "MARKERVALUE-synthetic-9f3";
+    const MARKER_NAME: &str = "MARKERNAME-synthetic-4c1";
+    let bad = mcp.tool(
+        "inbox_ask",
+        serde_json::json!({ "grant": grant, "template": "delivery-date", "inputs": { "item": MARKER_VALUE } }),
+    );
+    assert_eq!(
+        (bad["error"].as_str(), bad["input"].as_str()),
+        (Some("invalid-input"), Some("item"))
+    );
+    let extra = mcp.tool(
+        "inbox_ask",
+        serde_json::json!({ "grant": grant, "template": "delivery-date", "inputs": { "item": "seed", MARKER_NAME: "x" } }),
+    );
+    assert_eq!(extra["error"], "invalid-input");
+    assert!(extra.get("input").is_none(), "a made-up name is not echoed");
+
+    // The ask, and its answer from Bob over the relay.
+    let asked = mcp.tool(
+        "inbox_ask",
+        serde_json::json!({ "grant": grant, "template": "delivery-date", "inputs": { "item": "seed" } }),
+    );
+    assert_eq!(asked["isolation"], "none");
+    let handle = asked["handle"].as_str().expect("a handle").to_owned();
+    at = a
+        .wait_for(
+            at,
+            "* Your agent asked pairing-0001 (fact.lookup / example-garden-app) under g-",
+        )
+        .1;
+    let started = std::time::Instant::now();
+    let answer = loop {
+        let r = mcp.tool("inbox_answer", serde_json::json!({ "handle": handle }));
+        if r["status"] != "pending" {
+            break r;
+        }
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(120),
+            "no answer after {:?}",
+            started.elapsed()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    };
+    eprintln!("the answer reached the agent after {:?}", started.elapsed());
+    assert_eq!(answer["status"], "answered", "{answer}");
+    assert_eq!(answer["untrusted"], true);
+    assert_eq!(answer["statements"][0]["text"], DEADLINE);
+    assert_eq!(
+        answer["statements"][0]["provenance"]["source"],
+        "note:example-001"
+    );
+    let keys: Vec<&String> = answer.as_object().unwrap().keys().collect();
+    assert_eq!(
+        keys.len(),
+        4,
+        "only isolation, status, untrusted, statements: {keys:?}"
+    );
+    at = a.wait_for(at, "was handed to your agent.").1;
+    let spent = mcp.tool("inbox_answer", serde_json::json!({ "handle": handle }));
+    assert_eq!(spent["error"], "unknown-handle", "handed off once");
+    assert!(
+        mcp.children().trim().is_empty(),
+        "the bridge started a process: {}",
+        mcp.children()
+    );
+
+    // A second bridge is a new session, here a legacy client: it has none of the handles.
+    let mut legacy = Mcp::start(&socket, my_uid());
+    let init = legacy.request(
+        "initialize",
+        serde_json::json!({ "protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": { "name": "synthetic-legacy", "version": "0" } }),
+    );
+    assert_eq!(init["result"]["protocolVersion"], "2025-11-25");
+    legacy.notify("notifications/initialized");
+    let listed = legacy.request("tools/list", serde_json::json!({}));
+    assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 3);
+    let other = legacy.request(
+        "tools/call",
+        serde_json::json!({ "name": "inbox_answer", "arguments": { "handle": handle } }),
+    );
+    assert_eq!(
+        other["result"]["structuredContent"]["error"],
+        "unknown-handle"
+    );
+
+    // Alice stops: the endpoint is gone and every tool fails closed.
+    a.type_line("quit");
+    drop(a.stdin.take());
+    assert!(wait_exit(&mut a.child, "alice's run").success());
+    assert!(!socket.exists(), "the socket is removed when run ends");
+    for tool in ["inbox_grants", "inbox_answer"] {
+        let r = mcp.tool(tool, serde_json::json!({ "handle": handle }));
+        assert_eq!(r["error"], "inbox-unavailable", "{tool}: {r}");
+    }
+    for bridge in [&mut mcp, &mut legacy] {
+        drop(bridge.process.stdin.take());
+        assert!(
+            wait_exit(&mut bridge.process.child, "the bridge").success(),
+            "exits at the end of its input"
+        );
+    }
+
+    // Nothing of the agent's inputs, Bob's answer or the purpose leaks where it must not.
+    let alice_text = a.text();
+    assert!(
+        !alice_text.contains(DEADLINE),
+        "Alice's terminal shows the agent's answer"
+    );
+    for (what, text) in [
+        ("alice's terminal", &alice_text),
+        ("the bridge's output", &mcp.process.text()),
+    ] {
+        assert!(
+            !text.contains(MARKER_VALUE) && !text.contains(MARKER_NAME),
+            "{what} repeats an input"
+        );
+    }
+    // Positive control of that search: the markers were sent, so the search can find them.
+    assert!(format!("{}", serde_json::json!({ "item": MARKER_VALUE })).contains(MARKER_VALUE));
+    b.type_line("quit");
+    drop(b.stdin.take());
+    assert!(wait_exit(&mut b.child, "bob's run").success());
+    assert!(!b.text().contains(PURPOSE), "the purpose reached Bob");
+    for secret in alice.secrets().into_iter().chain(bob.secrets()) {
+        assert!(!alice_text.contains(secret) && !mcp.process.text().contains(secret));
+    }
+    let _ = at;
+    relay.stop();
+}

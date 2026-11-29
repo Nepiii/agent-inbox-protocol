@@ -1233,11 +1233,15 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
 
 pub const USAGE: &str = "\
 Usage: agent-inbox --dir <directory> <command>
+       agent-inbox bridge --socket <path> --owner-uid <n>
 
   init --relay <http://127.0.0.1:port> --user <name> [--device <ID>]
   pair invite [--minutes <n>]     prints an invite to give to the other owner
   pair accept                     reads the invite from standard input
   pair confirm                    reads the acceptance from standard input
+  bridge --socket <path> --owner-uid <n>
+                                  the MCP bridge an agent harness starts (no --dir;
+                                  synthetic data only, no isolation)
   run [--agent-endpoint <dir>]    the live agent; type 'help' in it. With
                                   --agent-endpoint, an AI agent on this machine may
                                   ask through grants you give (no isolation: it runs
@@ -1247,6 +1251,42 @@ The store passphrase and the relay account password are asked for on the termina
 A secret manager may instead put them into this process's environment as
 AGENT_INBOX_STORE_PASSPHRASE and AGENT_INBOX_ACCOUNT_PASSWORD. They are not accepted
 as arguments and are not read from files.";
+
+/// `agent-inbox bridge --socket <path> --owner-uid <n>`: the agent harness's MCP
+/// bridge (agent requester section 4). It takes nothing else: no `--dir`, no secret.
+pub fn parse_bridge(args: &[String]) -> Result<(PathBuf, u32), Failure> {
+    let mut socket = None;
+    let mut owner = None;
+    let mut rest = args.iter();
+    while let Some(arg) = rest.next() {
+        match arg.as_str() {
+            "--socket" | "--owner-uid" => {
+                let Some(value) = rest.next() else {
+                    return fail(format!("{arg} needs a value"));
+                };
+                if arg == "--socket" {
+                    socket = Some(PathBuf::from(value));
+                } else {
+                    owner = Some(
+                        value
+                            .parse::<u32>()
+                            .map_err(|_| Failure("--owner-uid is a number".into()))?,
+                    );
+                }
+            }
+            other => {
+                return fail(format!(
+                    "{} is not an option of bridge",
+                    other.split('=').next().unwrap_or_default()
+                ))
+            }
+        }
+    }
+    match (socket, owner) {
+        (Some(socket), Some(owner)) => Ok((socket, owner)),
+        _ => fail("bridge needs --socket and --owner-uid"),
+    }
+}
 
 /// The parsed command line.
 #[derive(Debug, PartialEq, Eq)]
@@ -1651,6 +1691,28 @@ mod tests {
 
     fn args(line: &str) -> Vec<String> {
         line.split_whitespace().map(str::to_owned).collect()
+    }
+
+    /// The bridge takes its socket and the expected owner UID, and nothing else: no
+    /// owner directory, no secret.
+    #[test]
+    fn the_bridge_takes_no_directory_and_no_secret() {
+        assert_eq!(
+            parse_bridge(&args("--socket /run/x/inbox.sock --owner-uid 1000")).unwrap(),
+            (PathBuf::from("/run/x/inbox.sock"), 1000)
+        );
+        for refused in [
+            "--socket s --owner-uid 1000 --dir a",
+            "--socket s --owner-uid 1000 --passphrase=SYNTHETIC-SECRET",
+            "--socket s",
+            "--owner-uid 1000",
+            "--socket s --owner-uid root",
+        ] {
+            let Err(Failure(why)) = parse_bridge(&args(refused)) else {
+                panic!("{refused} was accepted");
+            };
+            assert!(!why.contains("SYNTHETIC-SECRET"), "{why}");
+        }
     }
 
     /// The command line has no place for a secret: unknown options are refused, and
