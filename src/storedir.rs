@@ -149,6 +149,26 @@ fn above(path: &Path, owner_of: OwnerOf<'_>) -> Result<Vec<(PathBuf, u32, u32)>,
 /// `dir` must be an alias-free absolute path.
 #[cfg(unix)]
 fn check(dir: &Path, me: u32, owner_of: OwnerOf<'_>) -> Result<(), String> {
+    check_listed(dir, me, owner_of, &|folder: &Path| {
+        std::fs::read_dir(folder)
+            .map_err(|e| format!("{}: {e}", folder.display()))?
+            .map(|entry| entry.map(|e| e.path()).map_err(|e| e.to_string()))
+            .collect()
+    })
+}
+
+/// What a directory lists, as paths. Always `read_dir`, except in tests, which use it
+/// to list an entry that is gone by the time it is looked at.
+#[cfg(unix)]
+type Listing<'a> = &'a dyn Fn(&Path) -> Result<Vec<PathBuf>, String>;
+
+#[cfg(unix)]
+fn check_listed(
+    dir: &Path,
+    me: u32,
+    owner_of: OwnerOf<'_>,
+    list: Listing<'_>,
+) -> Result<(), String> {
     let stat = |path: &Path| {
         std::fs::symlink_metadata(path).map_err(|e| format!("{}: {e}", path.display()))
     };
@@ -171,11 +191,19 @@ fn check(dir: &Path, me: u32, owner_of: OwnerOf<'_>) -> Result<(), String> {
     // What is in it: the agent's own files and the library's directory with its files.
     let mut inside = vec![dir.to_owned()];
     while let Some(folder) = inside.pop() {
-        let entries =
-            std::fs::read_dir(&folder).map_err(|e| format!("{}: {e}", folder.display()))?;
-        for entry in entries {
-            let path = entry.map_err(|e| e.to_string())?.path();
-            let meta = stat(&path)?;
+        for path in list(&folder)? {
+            // A file can disappear between the listing and this look at it: SQLite
+            // removes its write-ahead log when a connection closes, possibly a
+            // connection of an earlier attempt that is still closing. A file that is
+            // gone (or is being removed, with no name left) cannot be opened, and
+            // nobody but the owner can put one back in this private directory (checked
+            // above), so it is skipped. Everything that is there is checked in full.
+            let meta = match std::fs::symlink_metadata(&path) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(format!("{}: {e}", path.display())),
+                Ok(meta) if meta.is_file() && meta.nlink() == 0 => continue,
+                Ok(meta) => meta,
+            };
             if owner_of(&path, &meta) != me || !(meta.is_file() || meta.is_dir()) {
                 return Err(format!(
                     "{} was not made by the current user, or is not a plain file or directory",
@@ -186,7 +214,7 @@ fn check(dir: &Path, me: u32, owner_of: OwnerOf<'_>) -> Result<(), String> {
             // the checked tree, and whoever reaches it there can change the file. A
             // store has no reason to link its files, so any file with another name is
             // refused.
-            if meta.is_file() && meta.nlink() != 1 {
+            if meta.is_file() && meta.nlink() > 1 {
                 return Err(format!(
                     "{} has another name elsewhere (a hard link); a store's files must not",
                     path.display()
@@ -370,6 +398,90 @@ mod tests {
             let made = prepare(&store).unwrap();
             assert!(made.dir.join("crypto").exists() && !made.had_keys);
         }
+    }
+
+    /// Deterministically: the listing names SQLite's write-ahead log, which is gone by
+    /// the time it is looked at (as when a closing connection removes it). The store is
+    /// accepted. The same listing with the log present but belonging to another user is
+    /// refused (control), and so is one where the log has a second name.
+    #[test]
+    fn a_listed_file_that_is_gone_when_looked_at_is_skipped() {
+        let root = private("listed-gone");
+        let store = root.join("store");
+        prepare(&store).unwrap();
+        let wal = store.join("crypto").join("matrix-sdk-crypto.sqlite3-wal");
+        let with_wal = |folder: &Path| -> Result<Vec<PathBuf>, String> {
+            let mut listed: Vec<PathBuf> = std::fs::read_dir(folder)
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .collect();
+            if folder.ends_with("crypto") && !listed.contains(&wal) {
+                listed.push(wal.clone());
+            }
+            Ok(listed)
+        };
+        assert!(!wal.exists());
+        check_listed(&store, me(), &real_owner, &with_wal).unwrap();
+
+        std::fs::write(&wal, b"synthetic").unwrap();
+        let foreign = |path: &Path, meta: &std::fs::Metadata| {
+            if path == wal.as_path() {
+                me() + 1
+            } else {
+                meta.uid()
+            }
+        };
+        assert!(check_listed(&store, me(), &foreign, &with_wal).is_err());
+        std::fs::hard_link(&wal, root.join("elsewhere")).unwrap();
+        assert!(check_listed(&store, me(), &real_owner, &with_wal)
+            .unwrap_err()
+            .contains("another name"));
+    }
+
+    /// A file that disappears while the store is being checked (as SQLite's
+    /// write-ahead log does when a connection closes) is not a reason to refuse the
+    /// store: here a second thread keeps creating and removing such a file while the
+    /// check runs again and again. A file that is there is still checked in full.
+    #[test]
+    fn a_file_that_vanishes_during_the_check_does_not_fail_it() {
+        let root = private("vanishing");
+        let store = root.join("store");
+        prepare(&store).unwrap();
+        let wal = store.join("crypto").join("db.sqlite3-wal");
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let churn = {
+            let (wal, stop) = (wal.clone(), stop.clone());
+            std::thread::spawn(move || {
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    let _ = std::fs::write(&wal, b"synthetic");
+                    let _ = std::fs::remove_file(&wal);
+                }
+            })
+        };
+        let mut failures = Vec::new();
+        for _ in 0..3000 {
+            if let Err(why) = check(&store, me(), &real_owner) {
+                failures.push(why);
+            }
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        churn.join().unwrap();
+        assert!(
+            failures.is_empty(),
+            "{} of 3000 checks failed: {:?}",
+            failures.len(),
+            failures.first()
+        );
+        // Positive control: a file of another user is still refused.
+        std::fs::write(&wal, b"synthetic").unwrap();
+        let owner_of = |path: &Path, meta: &std::fs::Metadata| {
+            if path == wal.as_path() {
+                me() + 1
+            } else {
+                meta.uid()
+            }
+        };
+        assert!(check(&store, me(), &owner_of).is_err());
     }
 
     /// The directories above a store, as the rule sees them. With no private

@@ -12,6 +12,10 @@ requests, logs, screenshots) is public from the moment you push it.
   reviewer on the exact head commit, never by the author.
 - Claims about privacy, security or compatibility need evidence: the test or
   review on the exact revision.
+- Before writing code against a new dependency, run `scripts/dependency-audit.sh`
+  on a candidate lockfile and send any refused licence, advisory or unsupported
+  manifest to the Product Lead first. Building on a dependency the gate refuses
+  blocks the work until a policy decision is made.
 - Run `scripts/ci-check.sh` and `scripts/secret-scan.sh` locally before pushing.
   The local secret scan covers what can be pushed: staged content, tracked files
   as they are in the working tree, untracked files that git does not ignore, and

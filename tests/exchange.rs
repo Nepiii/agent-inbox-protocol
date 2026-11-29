@@ -2993,12 +2993,13 @@ async fn a_running_owner_deletes_ciphertext_stored_mid_step_and_keeps_listening(
 }
 
 /// Without an owner, `sync_once` answers `unsupported` under the deadline each answer
-/// got when its request was seen. Two are staged: one with two seconds to go, one with
+/// got when its request was seen. Two are staged: one with six seconds to go, one with
 /// an hour. Taking in is quick, so both are taken before their deadlines; then the
 /// relay is slow to take the room key that the first hand-over must send, and the
-/// first deadline passes during that preparation. The first is not sent, the second
-/// is, and what `sync_once` took in is returned all the same. Positive control: with a
-/// relay that is not slow, both are sent.
+/// first deadline passes during that ten-second preparation. The first is not sent, the
+/// second is, and what `sync_once` took in is returned all the same. Positive control:
+/// with a relay that is not slow, and a deadline that no loaded machine can miss, both
+/// are sent.
 #[tokio::test(flavor = "multi_thread")]
 async fn sync_once_keeps_the_staged_deadline_through_the_hand_over() {
     for slow in [false, true] {
@@ -3016,14 +3017,18 @@ async fn sync_once_keeps_the_staged_deadline_through_the_hand_over() {
             .await
             .unwrap();
         let now = time::OffsetDateTime::now_utc;
-        bob.agent
-            .stage_unsupported(&pb, "req-soon", now() + time::Duration::seconds(2));
+        let soon = if slow {
+            time::Duration::seconds(6)
+        } else {
+            time::Duration::seconds(60)
+        };
+        bob.agent.stage_unsupported(&pb, "req-soon", now() + soon);
         bob.agent
             .stage_unsupported(&pb, "req-later", now() + time::Duration::hours(1));
         // Only a hand-over sends a room key; taking in does not.
         if slow {
             bob.tap
-                .delay(Some(("/sendToDevice/", Duration::from_secs(3))));
+                .delay(Some(("/sendToDevice/", Duration::from_secs(10))));
         }
         let got = bob.agent.sync_once(0).await.unwrap();
         bob.tap.delay(None);

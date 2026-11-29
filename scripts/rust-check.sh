@@ -17,6 +17,8 @@
 # tracked file modified.
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
+# No local build or test run on a nearly full shared disk (skipped in CI).
+scripts/disk-guard.sh
 
 echo "== checkout"
 head="$(git rev-parse HEAD)"
