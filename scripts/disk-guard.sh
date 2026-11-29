@@ -4,11 +4,12 @@
 # disk. AIP_DISK_GUARD_MIN_KIB overrides the threshold, for testing this script.
 #
 # On failure it prints an actionable summary to stderr: a stable code, the entry
-# point that ran the check, expected and observed space, the filesystem, the largest
-# build directories inside this worktree with their sizes, and the exact cleanup
-# command for them. The same summary follows as one JSON line prefixed
-# "aip-failure: " (fields: docs/failure-summaries.md). It lists and suggests nothing
-# outside the worktree, and it deletes nothing itself.
+# point that ran the check, expected and observed space, the filesystem, and the
+# largest project-local directories in this worktree with their sizes and the tool
+# that owns each. The next step it gives is a read-only inspection command: it never
+# prints a deletion command, and the person or seat decides what to remove. The same
+# summary follows as one JSON line prefixed "aip-failure: " (fields:
+# docs/failure-summaries.md). It lists nothing outside the worktree and deletes nothing.
 #
 # Usage: scripts/disk-guard.sh [ENTRY]   (ENTRY defaults to the calling script's name)
 set -euo pipefail
@@ -42,8 +43,8 @@ filesystem="$(awk '{ print $6 }' <<< "$df_line")"
 summary() {
   local code="$1" observed_kib="$2" sizes="" path kib
   # Project-local build directories only, largest first. `du` is bounded in time.
-  for path in target .toolchain .relay .venv-test site/node_modules site/.toolchain \
-              site/.npm-cache site/dist site/.astro; do
+  for path in target target/tmp .toolchain .relay .venv-test site/node_modules \
+              site/.toolchain site/.npm-cache site/dist site/.astro; do
     [ -d "$worktree/$path" ] || continue
     kib="$(timeout 20 du -sk "$worktree/$path" 2>/dev/null | awk '{ print $1 }' || true)"
     sizes+="${kib:-0} $worktree/$path"$'\n'
@@ -53,12 +54,30 @@ summary() {
       "$observed_kib" "$sizes" <<'PY' >&2
 import json, shlex, sys
 code, entry, cwd, worktree, fs, min_kib, source, observed, sizes = sys.argv[1:]
+# Which tool owns each project-local directory. Toolchains and relay data are not
+# build output: the summary says so and never suggests removing anything.
+OWNERS = {
+    "target": "cargo build output (scripts/cargo.sh, scripts/rust-check.sh)",
+    "target/tmp": "test scratch inside the cargo build output (the Rust tests)",
+    ".toolchain": "pinned Rust toolchain (scripts/dev-toolchain.sh); not build output",
+    ".relay": "test relay binary and its data (scripts/test-relay.sh); not build output",
+    ".venv-test": "Python test environment (scripts/python-locked-install.sh)",
+    "site/node_modules": "site npm install (scripts/site-build.sh)",
+    "site/.toolchain": "pinned Node.js for local site builds; not build output",
+    "site/.npm-cache": "npm cache for local site builds",
+    "site/dist": "site build output (scripts/site-build.sh)",
+    "site/.astro": "Astro build cache",
+}
+root = worktree.rstrip("/") + "/"
 dirs = []
 for line in sizes.splitlines():
     kib, _, path = line.partition(" ")
-    if path.startswith(worktree.rstrip("/") + "/"):  # never anything outside the worktree
-        dirs.append({"path": path, "size_mib": int(kib or 0) // 1024})
-cleanup = "rm -rf " + " ".join(shlex.quote(d["path"]) for d in dirs) if dirs else None
+    rel = path[len(root):] if path.startswith(root) else None
+    if rel in OWNERS:  # never anything outside the worktree, never an unknown path
+        dirs.append({"path": path, "size_mib": int(kib or 0) // 1024, "owner": OWNERS[rel]})
+inspect = "df -h ."
+if dirs:
+    inspect = "du -sh " + " ".join(shlex.quote(d["path"]) for d in dirs) + " && df -h ."
 need_mib = int(min_kib) // 1024
 free_mib = int(observed) // 1024 if observed.isdigit() else None
 if code == "infra.disk.low_space":
@@ -68,19 +87,17 @@ else:
     print(f"disk-guard [{code}]: {entry} stopped before building: could not read free space "
           f"for {cwd} (df gave no usable figure).")
 if dirs:
-    print("  largest build directories in this worktree:")
+    print("  largest project-local directories in this worktree, and what owns them:")
     for d in dirs:
-        print(f"    {d['size_mib']:>8} MiB  {d['path']}")
-    print(f"  next step: free space in this worktree, e.g.  {cleanup}")
-    print("  (they are rebuilt on the next run; nothing outside this worktree is listed)")
-else:
-    print("  next step: no build directories found in this worktree; free space elsewhere "
-          "on this filesystem is outside this check")
+        print(f"    {d['size_mib']:>8} MiB  {d['path']}  ({d['owner']})")
+print(f"  next step (read-only): inspect with  {inspect}")
+print("  then decide what to free yourself; this check deletes nothing and lists nothing "
+      "outside this worktree")
 print("  testing only: AIP_DISK_GUARD_MIN_KIB=<KiB> overrides the threshold")
 record = {
     "code": code, "check": "disk-guard", "entry": entry, "cwd": cwd, "worktree": worktree,
     "filesystem": fs or None, "expected_min_free_mib": need_mib, "threshold_source": source,
-    "observed_free_mib": free_mib, "largest_build_dirs": dirs, "cleanup_command": cleanup,
+    "observed_free_mib": free_mib, "largest_build_dirs": dirs, "inspect_command": inspect,
     "threshold_override": "AIP_DISK_GUARD_MIN_KIB", "exit_status": 1,
 }
 print("aip-failure: " + json.dumps(record, sort_keys=True, separators=(",", ":")))

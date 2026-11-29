@@ -43,14 +43,24 @@ for k, v in json.loads(lines[0]).items():
     print(f"{k}={json.dumps(v)}")'
 }
 
+# shellcheck disable=SC2329  # called indirectly, through check
+json_quiet() { json > /dev/null; }
+
+# The summary and its JSON line must never contain a deleting command.
+# shellcheck disable=SC2329  # called indirectly, through check
+no_deletion() {
+  ! grep -qiE '(^|[^a-z_-])(rm|rmdir|unlink|shred|truncate)([[:space:]]|$)|cargo[[:space:]]+clean|git[[:space:]]+clean|-delete|--force|cleanup_command' "$1"
+}
+
 # 1. Low space on both real entry points: summary, JSON line, exit 1, nothing started.
 for entry in rust-check.sh ci-check.sh; do
   run "low space via $entry" AIP_DISK_GUARD_MIN_KIB=$huge -- "scripts/$entry"
   check "$entry exits 1" test "$rc" -eq 1
   check "$entry prints the code" grep -q 'disk-guard \[infra.disk.low_space\]: '"$entry"' stopped before building' "$base/err"
-  check "$entry prints a next step" grep -q 'next step:' "$base/err"
+  check "$entry prints a read-only next step" grep -q 'next step (read-only): inspect with' "$base/err"
+  check "$entry suggests no deletion" no_deletion "$base/err"
   check "$entry names the override" grep -q 'AIP_DISK_GUARD_MIN_KIB' "$base/err"
-  check "$entry JSON line" eval "json > /dev/null"
+  check "$entry JSON line" json_quiet
   json > "$base/fields" 2>/dev/null || true
   check "$entry JSON code" grep -qx 'code="infra.disk.low_space"' "$base/fields"
   check "$entry JSON entry" grep -qx "entry=\"$entry\"" "$base/fields"
@@ -61,7 +71,8 @@ for entry in rust-check.sh ci-check.sh; do
 import json, sys
 rec = json.loads(open(sys.argv[1]).read().split("aip-failure: ", 1)[1].splitlines()[0])
 assert all(d["path"].startswith(rec["worktree"].rstrip("/") + "/") for d in rec["largest_build_dirs"])
-assert rec["cleanup_command"] is None or rec["worktree"] in rec["cleanup_command"]' "$base/err"
+assert all(d["owner"] for d in rec["largest_build_dirs"])
+assert rec["inspect_command"].endswith("df -h .")' "$base/err"
   check "$entry started nothing" test ! -s "$base/calls"
   check "$entry did no work after the guard" test ! -s "$base/out"
 done
@@ -81,6 +92,17 @@ check "unreadable code" grep -q 'disk-guard \[infra.disk.free_space_unreadable\]
 json > "$base/fields" 2>/dev/null || true
 check "unreadable JSON code" grep -qx 'code="infra.disk.free_space_unreadable"' "$base/fields"
 check "unreadable JSON observed is null" grep -qx 'observed_free_mib=null' "$base/fields"
+check "unreadable suggests no deletion" no_deletion "$base/err"
+
+# 5. The deletion check itself: it must catch a summary that suggests removing files.
+printf '  next step: rm -rf /x\n' > "$base/bad1"
+printf '{"cleanup_command":"cargo clean"}\n' > "$base/bad2"
+printf '  next step (read-only): inspect with  du -sh /w/target && df -h .\n' > "$base/ok1"
+# shellcheck disable=SC2329  # called indirectly, through check
+catches() { ! no_deletion "$1"; }
+check "deletion check catches rm" catches "$base/bad1"
+check "deletion check catches cargo clean" catches "$base/bad2"
+check "deletion check accepts the inspect line" no_deletion "$base/ok1"
 
 # 4. CI skip and a malformed override.
 run "CI skip" CI=true AIP_DISK_GUARD_MIN_KIB=$huge -- scripts/disk-guard.sh

@@ -4,8 +4,9 @@ Some checks stop a local run before anything expensive starts. When they do, the
 print a short summary for the person or agent that ran them, and the same summary as
 one JSON line that starts with `aip-failure: `, so it can be found with
 `grep '^aip-failure: '` and parsed. Both go to standard error; the exit status is
-nonzero. Summaries list and suggest only paths inside the worktree, and the check
-deletes nothing itself.
+nonzero. Summaries list only paths inside the worktree. The next step they give is a
+read-only inspection command: a summary never prints a deletion command, and the person
+or seat decides what to free. The check deletes nothing.
 
 ## `scripts/disk-guard.sh`
 
@@ -31,7 +32,7 @@ JSON fields:
 | `expected_min_free_mib` | Threshold in MiB |
 | `threshold_source` | `default` or `AIP_DISK_GUARD_MIN_KIB` |
 | `observed_free_mib` | Free space in MiB, or `null` if unreadable |
-| `largest_build_dirs` | Project-local build directories that exist in this worktree (`target`, `.toolchain`, `.relay`, `.venv-test`, `site/node_modules`, `site/.toolchain`, `site/.npm-cache`, `site/dist`, `site/.astro`), largest first, as `{path, size_mib}` |
-| `cleanup_command` | `rm -rf` of exactly those paths, or `null` if there are none; they are rebuilt on the next run |
+| `largest_build_dirs` | Project-local directories that exist in this worktree (`target`, `target/tmp`, `.toolchain`, `.relay`, `.venv-test`, `site/node_modules`, `site/.toolchain`, `site/.npm-cache`, `site/dist`, `site/.astro`), largest first, as `{path, size_mib, owner}`. `owner` names the tool that creates the directory; toolchains and relay data are marked as not build output |
+| `inspect_command` | A read-only command to look before deciding: `du -sh` on those paths, then `df -h .` (only `df -h .` if none exist) |
 | `threshold_override` | `AIP_DISK_GUARD_MIN_KIB`, the variable that overrides the threshold for testing |
 | `exit_status` | The exit status of the check |
