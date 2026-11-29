@@ -414,7 +414,8 @@ fn my_uid() -> u32 {
 #[test]
 fn an_agent_asks_a_peer_through_a_grant_with_the_built_program() {
     assert!(program().is_file(), "no program at {}", program().display());
-    let root = scratch("cli-binary-agent");
+    // Short: a socket path has at most 107 bytes, and CI checkouts are deep.
+    let root = scratch("ag");
     let relay = DevRelay::start(&format!("t-{}-agent", std::process::id()));
     let (alice, bob) = (Owner::new(&root, "alice"), Owner::new(&root, "bob"));
     for (owner, name) in [(&alice, "alice"), (&bob, "bob")] {
@@ -429,7 +430,7 @@ fn an_agent_asks_a_peer_through_a_grant_with_the_built_program() {
         serde_json::to_vec(&example("templates")).unwrap(),
     )
     .unwrap();
-    let endpoint = root.join("alice-agent");
+    let endpoint = root.join("ep");
     let socket = endpoint.join("inbox.sock");
 
     let mut b = bob.run();

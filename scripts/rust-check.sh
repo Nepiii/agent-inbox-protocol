@@ -88,7 +88,7 @@ scripts/cargo.sh test --locked --features test-support --test sqlite_version -- 
 if [ -n "${EXPECTED_HEAD:-}" ]; then
   echo "== release build"
   scripts/cargo.sh build --locked --release --bin agent-inbox
-  test_only='run_observed|send_unguarded|stage_unsupported|plant_stored_ciphertext|stored_ciphertext_in'
+  test_only='run_observed|send_unguarded|stage_unsupported|plant_stored_ciphertext|stored_ciphertext_in|serve_with_write_barrier'
   found="$(nm -C "$CARGO_TARGET_DIR/release/agent-inbox" | grep -cE "$test_only" || true)"
   echo "test-only symbols in the release binary: $found"
   control="$(scripts/cargo.sh test --locked --features test-support --test cli --no-run --message-format=json 2>/dev/null \
@@ -113,10 +113,11 @@ for line in sys.stdin:
   AGENT_INBOX_BIN="$release" scripts/cargo.sh test --locked --features test-support --test cli_binary 2>&1 \
     | tee "$log.release" | grep -E '^test |^test result' \
     || { cat "$log.release" >&2; echo "the release binary failed the pilot path" >&2; exit 1; }
-  # Every test of the file ran and passed: the pilot path and the agent path.
+  # Every test of the file ran and passed (the pilot path and the agent path), and
+  # none was ignored or filtered out.
   expected="$(grep -c '^#\[test\]' tests/cli_binary.rs)"
   [ "$expected" -ge 2 ] || { echo "tests/cli_binary.rs lost a test" >&2; exit 1; }
-  grep -qE "^test result: ok\. $expected passed; 0 failed; 0 ignored" "$log.release" \
+  scripts/release-summary-check.sh "$log.release" "$expected" \
     || { cat "$log.release" >&2; echo "the release binary failed the pilot path" >&2; exit 1; }
 fi
 

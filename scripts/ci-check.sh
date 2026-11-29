@@ -27,6 +27,8 @@ grep -q 'pull_request_target' .github/workflows/*.yml && { echo "lint: pull_requ
 # Spec examples agree with the written contract (docs only; no implementation yet).
 python3 -I "$here/spec-examples-check.py" || fail=1
 "$here/spec-examples-check-test.sh" || fail=1
+# The acceptance run's check of the release test summary refuses every other shape.
+"$here/release-summary-check-test.sh" || fail=1
 
 # Disk guard tests: failure summary, JSON line, entry points, nothing started.
 "$here/disk-guard-test.sh" || fail=1

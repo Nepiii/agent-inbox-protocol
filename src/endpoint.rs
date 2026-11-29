@@ -43,8 +43,12 @@ use time::format_description::well_known::Rfc3339;
 
 use crate::{
     owner::{AgentCall, AgentReply, AgentRequest},
-    requester::{AgentError, AnswerStatus, Final},
+    requester::{AgentError, AnswerStatus, Final, WriteGate},
 };
+
+/// Called after a final status is authorized and before the gate is tried: only a test
+/// build can set it ([`Endpoint::serve_with_write_barrier`]).
+type BeforeWrite = Option<Arc<dyn Fn() + Send + Sync>>;
 
 /// The socket's name inside the endpoint directory.
 pub const SOCKET_NAME: &str = "inbox.sock";
@@ -75,6 +79,25 @@ impl Endpoint {
         dir: &Path,
         harness_uid: u32,
     ) -> Result<(Endpoint, tokio::sync::mpsc::UnboundedReceiver<AgentCall>), String> {
+        Self::serve_inner(dir, harness_uid, None)
+    }
+
+    /// For tests only, and absent from a normal build: [`Endpoint::serve`], with
+    /// `barrier` called after a final status is authorized and before its write begins.
+    #[cfg(feature = "test-support")]
+    pub fn serve_with_write_barrier(
+        dir: &Path,
+        harness_uid: u32,
+        barrier: Arc<dyn Fn() + Send + Sync>,
+    ) -> Result<(Endpoint, tokio::sync::mpsc::UnboundedReceiver<AgentCall>), String> {
+        Self::serve_inner(dir, harness_uid, Some(barrier))
+    }
+
+    fn serve_inner(
+        dir: &Path,
+        harness_uid: u32,
+        before_write: BeforeWrite,
+    ) -> Result<(Endpoint, tokio::sync::mpsc::UnboundedReceiver<AgentCall>), String> {
         // SAFETY: `geteuid` has no preconditions and cannot fail.
         let me = unsafe { libc::geteuid() };
         if harness_uid != me {
@@ -99,7 +122,7 @@ impl Endpoint {
         let (calls, received) = tokio::sync::mpsc::unbounded_channel();
         let stop = Arc::new(AtomicBool::new(false));
         let stopped = stop.clone();
-        std::thread::spawn(move || accept(listener, harness_uid, calls, stopped));
+        std::thread::spawn(move || accept(listener, harness_uid, calls, stopped, before_write));
         Ok((
             Endpoint {
                 socket,
@@ -159,6 +182,7 @@ fn accept(
     harness_uid: u32,
     calls: tokio::sync::mpsc::UnboundedSender<AgentCall>,
     stop: Arc<AtomicBool>,
+    before_write: BeforeWrite,
 ) {
     let sessions = AtomicU64::new(0);
     let open = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -226,8 +250,17 @@ fn accept(
         });
         let calls = calls.clone();
         let stop = stop.clone();
+        let before_write = before_write.clone();
         std::thread::spawn(move || {
-            serve_session(&stream, session, harness_uid, &calls, &stop, &live);
+            serve_session(
+                &stream,
+                session,
+                harness_uid,
+                &calls,
+                &stop,
+                &live,
+                &before_write,
+            );
             let _ = stream.shutdown(std::net::Shutdown::Both);
             end();
         });
@@ -261,6 +294,7 @@ fn serve_session(
     calls: &tokio::sync::mpsc::UnboundedSender<AgentCall>,
     stop: &AtomicBool,
     live: &AtomicBool,
+    before_write: &BeforeWrite,
 ) {
     let Ok(mut out) = stream.try_clone() else {
         return;
@@ -273,43 +307,73 @@ fn serve_session(
         let Some(line) = read_line(&mut lines) else {
             return;
         };
-        let (id, result, handed) = match parse_call(&line) {
+        let (id, result, gate) = match parse_call(&line) {
             Ok((id, request)) => {
                 let handle = match &request {
                     AgentRequest::Answer { handle } => Some(handle.clone()),
                     _ => None,
                 };
-                let result = if stop.load(Ordering::SeqCst) {
-                    error(Failure::Unavailable)
+                let (result, gate) = if stop.load(Ordering::SeqCst) {
+                    (error(Failure::Unavailable), None)
                 } else {
                     call(calls, session, caller_uid, request)
                 };
-                // A final status (not pending, not an error) is handed off once written.
-                let final_status = result
-                    .get("status")
-                    .and_then(Value::as_str)
-                    .is_some_and(|s| s != "pending");
-                (id, result, handle.filter(|_| final_status))
+                (id, result, gate.zip(handle))
             }
             Err(id) => (id, error(Failure::InvalidCall), None),
         };
-        // The session may have ended while the call waited: then nothing is written,
-        // and nothing is handed off.
+        // The session may have ended while the call waited: then nothing is written. Its
+        // end revoked every gate of the session that had not begun.
         if !live.load(Ordering::SeqCst) {
             return;
         }
-        let mut text = json!({ "id": id, "result": result }).to_string();
-        text.push('\n');
-        if out.write_all(text.as_bytes()).is_err() || out.flush().is_err() {
-            return;
-        }
-        if let Some(handle) = handed {
+        let undelivered = |handle: String| {
             let _ = calls.send(AgentCall {
                 session,
                 caller_uid,
-                request: AgentRequest::Delivered { handle },
+                request: AgentRequest::Undelivered { handle },
                 reply: None,
             });
+        };
+        // H3: a final status is written only if its write begins through its gate, after
+        // anything that could have ended it; otherwise the agent gets `unknown-handle`
+        // and no content.
+        let result = match &gate {
+            Some((gate, handle)) => {
+                if let Some(barrier) = before_write {
+                    barrier();
+                }
+                if gate.begin(time::OffsetDateTime::now_utc()) {
+                    result
+                } else {
+                    undelivered(handle.clone());
+                    error(Failure::Agent(AgentError::UnknownHandle))
+                }
+            }
+            None => result,
+        };
+        let began = gate
+            .as_ref()
+            .is_some_and(|_| result.get("status").is_some());
+        let mut text = json!({ "id": id, "result": result }).to_string();
+        text.push('\n');
+        let written = out.write_all(text.as_bytes()).is_ok() && out.flush().is_ok();
+        // Handed off only once the whole frame was written; a write that began and
+        // failed is not.
+        if let (true, Some((_, handle))) = (began, gate) {
+            if written {
+                let _ = calls.send(AgentCall {
+                    session,
+                    caller_uid,
+                    request: AgentRequest::Delivered { handle },
+                    reply: None,
+                });
+            } else {
+                undelivered(handle);
+            }
+        }
+        if !written {
+            return;
         }
     }
 }
@@ -394,7 +458,7 @@ fn call(
     session: u64,
     caller_uid: u32,
     request: AgentRequest,
-) -> Value {
+) -> (Value, Option<WriteGate>) {
     let (reply, answer) = tokio::sync::oneshot::channel();
     let sent = calls.send(AgentCall {
         session,
@@ -403,11 +467,12 @@ fn call(
         reply: Some(reply),
     });
     if sent.is_err() {
-        return error(Failure::Unavailable);
+        return (error(Failure::Unavailable), None);
     }
     match answer.blocking_recv() {
-        Ok(reply) => result(reply),
-        Err(_) => error(Failure::Unavailable),
+        Ok(AgentReply::Final { status, gate }) => (result(AgentReply::Answer(status)), Some(gate)),
+        Ok(reply) => (result(reply), None),
+        Err(_) => (error(Failure::Unavailable), None),
     }
 }
 
@@ -477,6 +542,7 @@ fn result(reply: AgentReply) -> Value {
             out
         }
         AgentReply::Error(e) => error(Failure::Agent(e)),
+        AgentReply::Final { status, .. } => result(AgentReply::Answer(status)),
     }
 }
 

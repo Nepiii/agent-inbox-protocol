@@ -71,7 +71,8 @@ this is its configuration C. A separate account for the agent (configuration A) 
 supported yet (#48), and a harness account other than yours is refused.
 
 - `run --agent-endpoint <dir>` serves a local socket, `<dir>/inbox.sock`, beside the
-  terminal. The directory is made for you only (mode 700) and locked while `run` runs; a
+  terminal. Choose a short path: a socket's full path has at most 107 bytes, and a
+  longer one is refused. The directory is made for you only (mode 700) and locked while `run` runs; a
   second `run` on the same directory is refused. `run` prints
   `no isolation: the agent runs as you and can read everything you can`, and the number
   of templates it read from `templates.json` in your store directory
@@ -87,7 +88,10 @@ supported yet (#48), and a harness account other than yours is refused.
   `inbox_answer`. It checks that the socket's process runs as `--owner-uid`, and `run`
   checks that the bridge runs as you.
 - The agent gets the answer to its own question only, once, as text and provenance
-  marked untrusted. The answer comes from the peer and may try to instruct the agent; the
+  marked untrusted. It is handed over only if its write to the bridge begins while the
+  grant, the pairing and the bridge's connection are all still live, and counts as
+  handed over only once it was written completely; ending the grant, revoking the
+  pairing or the grant's end before that leaves the agent with `unknown-handle`. The answer comes from the peer and may try to instruct the agent; the
   inbox cannot control what the agent does with it. Your terminal shows one line per
   question and per answer handed over, with identifiers only.
 - When `run` stops, the socket is removed, grants and handles are gone, and every tool

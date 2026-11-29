@@ -437,9 +437,70 @@ enum Stage {
     Failed,
     /// The answer, or another final status, ready to be handed off once.
     Done(Final),
-    /// Given to the endpoint, which has not yet confirmed that it reached the agent.
+    /// Given to the endpoint, which may begin to write it only through its gate.
     /// Spent for the agent: asking again gives `unknown-handle`.
-    Handing(Final),
+    Handing(Final, WriteGate),
+}
+
+const AUTHORIZED: u8 = 0;
+const WRITING: u8 = 1;
+const REVOKED: u8 = 2;
+
+/// The one place where the start of a content-bearing write is ordered against the end of
+/// its permission (H3): the endpoint moves the gate from authorized to writing
+/// immediately before the first byte, and only before `not_after`; the owner moves it
+/// from authorized to revoked when the grant ends, expires, its pairing goes or its
+/// session ends. Whichever comes first wins. A write that began completes; none begins
+/// after the revocation. Neither side waits for the other.
+#[derive(Clone, Debug)]
+pub struct WriteGate {
+    state: std::sync::Arc<std::sync::atomic::AtomicU8>,
+    not_after: OffsetDateTime,
+}
+
+impl PartialEq for WriteGate {
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.state, &other.state)
+    }
+}
+
+impl Eq for WriteGate {}
+
+impl WriteGate {
+    pub fn new(not_after: OffsetDateTime) -> Self {
+        WriteGate {
+            state: std::sync::Arc::new(std::sync::atomic::AtomicU8::new(AUTHORIZED)),
+            not_after,
+        }
+    }
+
+    /// The endpoint's side: true if the write may begin now, and from now on it counts as
+    /// begun.
+    pub fn begin(&self, now: OffsetDateTime) -> bool {
+        use std::sync::atomic::Ordering::SeqCst;
+        // A deadline that has passed revokes, whether or not the owner loop has seen it.
+        if now >= self.not_after {
+            let _ = self
+                .state
+                .compare_exchange(AUTHORIZED, REVOKED, SeqCst, SeqCst);
+            return false;
+        }
+        self.state
+            .compare_exchange(AUTHORIZED, WRITING, SeqCst, SeqCst)
+            .is_ok()
+    }
+
+    /// The owner's side: true if no write had begun, and none will.
+    fn revoke(&self) -> bool {
+        use std::sync::atomic::Ordering::SeqCst;
+        match self
+            .state
+            .compare_exchange(AUTHORIZED, REVOKED, SeqCst, SeqCst)
+        {
+            Ok(_) => true,
+            Err(now) => now == REVOKED,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -512,6 +573,11 @@ pub struct Requester {
     /// Agent asks of this process whose handle ended while their request may still be
     /// answered: (pairing, request ID) with its deadline. In memory only (G7).
     ended: BTreeMap<(String, String), OffsetDateTime>,
+    /// Final statuses whose write had begun when their handle ended: (caller, session,
+    /// request ID, from the peer), until the endpoint reports the write's outcome.
+    writing: BTreeMap<String, (u32, u64, String, bool)>,
+    /// Request IDs whose final status was not handed off, for the owner's lines.
+    notices: Vec<String>,
     /// For each live grant, what its takes left behind, independent of any handle
     /// (G7): the queue identifiers of stored questions with their deadlines, and the
     /// number of takes whose outcome is not known. Bounded by the grant's asks; gone
@@ -529,6 +595,8 @@ impl Requester {
             handles: BTreeMap::new(),
             order: VecDeque::new(),
             ended: BTreeMap::new(),
+            writing: BTreeMap::new(),
+            notices: Vec::new(),
             outcomes: BTreeMap::new(),
             random: Box::new(random),
         }
@@ -543,7 +611,7 @@ impl Requester {
     pub fn open(&self) -> usize {
         self.handles
             .values()
-            .filter(|h| !matches!(h.stage, Stage::Done(_) | Stage::Failed | Stage::Handing(_)))
+            .filter(|h| !matches!(h.stage, Stage::Done(_) | Stage::Failed | Stage::Handing(..)))
             .count()
     }
 
@@ -748,10 +816,26 @@ impl Requester {
     }
 
     fn drop_handles(&mut self, ends: impl Fn(&HandleRecord) -> bool) {
-        let ended = &mut self.ended;
-        self.handles.retain(|_, h| {
+        let (ended, writing, notices) = (&mut self.ended, &mut self.writing, &mut self.notices);
+        self.handles.retain(|id, h| {
             if !ends(h) {
                 return true;
+            }
+            // A final status given to the endpoint: revoked if its write has not begun
+            // (never handed off); otherwise the write completes and its outcome decides.
+            if let Stage::Handing(done, gate) = &h.stage {
+                let from_peer = from_peer(done);
+                if gate.revoke() {
+                    if from_peer {
+                        notices.push(h.request_id.clone());
+                    }
+                } else {
+                    writing.insert(
+                        id.clone(),
+                        (h.caller_uid, h.session, h.request_id.clone(), from_peer),
+                    );
+                }
+                return false;
             }
             // A stored question may still be answered: its answer is then discarded with
             // an ids-only line (G7).
@@ -1031,28 +1115,33 @@ impl Requester {
         Some((h.grant.clone(), h.pairing.clone(), h.request_id.clone()))
     }
 
-    /// `inbox_answer` (H2, H2a, H3). Checked here, at the hand-off: the handle is live,
-    /// belongs to this caller and session, and its grant has not ended. A final status is
-    /// returned once; after that the handle is spent.
+    /// `inbox_answer` (H2, H2a, H3). Checked here: the handle is live, belongs to this
+    /// caller and session, and its grant has not ended. A final status is returned once,
+    /// with the gate through which alone the endpoint may begin to write it; after that
+    /// the handle is spent for the agent.
     pub fn answer(
         &mut self,
         caller_uid: u32,
         session: u64,
         handle: &str,
         now: OffsetDateTime,
-    ) -> Result<AnswerStatus, AgentError> {
+    ) -> Result<(AnswerStatus, Option<WriteGate>), AgentError> {
         let Some(h) = self.handles.get(handle) else {
             return Err(AgentError::UnknownHandle);
         };
-        let grant_live = self
+        let Some(grant_end) = self
             .grants
             .get(&h.grant)
-            .is_some_and(|g| now < g.expires_at);
-        if h.caller_uid != caller_uid || h.session != session || !grant_live {
+            .map(|g| g.expires_at)
+            .filter(|end| now < *end)
+        else {
+            return Err(AgentError::UnknownHandle);
+        };
+        if h.caller_uid != caller_uid || h.session != session {
             return Err(AgentError::UnknownHandle);
         }
         let status = match &h.stage {
-            Stage::Handing(_) => return Err(AgentError::UnknownHandle),
+            Stage::Handing(..) => return Err(AgentError::UnknownHandle),
             Stage::Done(done) => Some(done.clone()),
             Stage::Failed => Some(Final::Uncertain),
             Stage::Stored(_) | Stage::Accepted(_) if now >= h.expires_at => Some(Final::Expired),
@@ -1060,51 +1149,75 @@ impl Requester {
         };
         match status {
             Some(done) => {
+                let gate = WriteGate::new(grant_end);
                 if let Some(h) = self.handles.get_mut(handle) {
-                    h.stage = Stage::Handing(done.clone());
+                    h.stage = Stage::Handing(done.clone(), gate.clone());
                 }
-                Ok(AnswerStatus::Final(done))
+                Ok((AnswerStatus::Final(done), Some(gate)))
             }
-            None => Ok(AnswerStatus::Pending),
+            None => Ok((AnswerStatus::Pending, None)),
         }
     }
 
-    /// The endpoint wrote the final status to the agent: the handle is spent. Returns the
-    /// request ID and whether it was an answer from the peer, for the owner's line (H5).
+    /// The endpoint wrote the whole final status to the agent: handed off. Returns the
+    /// request ID and whether it was the peer's reply, for the owner's line (H5).
     pub fn delivered(
         &mut self,
         caller_uid: u32,
         session: u64,
         handle: &str,
     ) -> Option<(String, bool)> {
+        if let Some((caller, s, request_id, peer)) = self.writing.get(handle).cloned() {
+            if caller == caller_uid && s == session {
+                self.writing.remove(handle);
+                return Some((request_id, peer));
+            }
+            return None;
+        }
         let h = self.handles.get(handle)?;
         if h.caller_uid != caller_uid || h.session != session {
             return None;
         }
-        let Stage::Handing(done) = &h.stage else {
+        let Stage::Handing(done, _) = &h.stage else {
             return None;
         };
-        let from_peer = matches!(done, Final::Answered(_) | Final::NoFacts | Final::Refused);
+        let peer = from_peer(done);
         let request_id = h.request_id.clone();
         self.handles.remove(handle);
-        Some((request_id, from_peer))
+        Some((request_id, peer))
     }
 
-    /// Final statuses given to the endpoint for this session and never confirmed as
-    /// written: the request IDs of those that carried the peer's reply.
-    pub fn undelivered(&self, session: u64) -> Vec<String> {
-        self.handles
-            .values()
-            .filter(|h| h.session == session)
-            .filter(|h| {
-                matches!(
-                    h.stage,
-                    Stage::Handing(Final::Answered(_) | Final::NoFacts | Final::Refused)
-                )
-            })
-            .map(|h| h.request_id.clone())
-            .collect()
+    /// The endpoint did not write the final status, or not completely (its gate was
+    /// closed, or the write failed): not handed off.
+    pub fn undelivered(&mut self, caller_uid: u32, session: u64, handle: &str) {
+        let found = match self.writing.get(handle) {
+            Some((caller, s, request_id, peer)) if *caller == caller_uid && *s == session => {
+                Some((request_id.clone(), *peer))
+            }
+            Some(_) => return,
+            None => match self.handles.get(handle) {
+                Some(h) if h.caller_uid == caller_uid && h.session == session => match &h.stage {
+                    Stage::Handing(done, _) => Some((h.request_id.clone(), from_peer(done))),
+                    _ => return,
+                },
+                _ => return,
+            },
+        };
+        self.writing.remove(handle);
+        self.handles.remove(handle);
+        if let Some((request_id, true)) = found {
+            self.notices.push(request_id);
+        }
     }
+
+    /// Request IDs of the peer's replies that were not handed off, since last asked.
+    pub fn take_notices(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.notices)
+    }
+}
+
+fn from_peer(done: &Final) -> bool {
+    matches!(done, Final::Answered(_) | Final::NoFacts | Final::Refused)
 }
 
 /// The answer of a reply task, as plain strings only (H4).
@@ -1217,6 +1330,16 @@ mod tests {
 
     fn inputs(v: Value) -> Map<String, Value> {
         v.as_object().unwrap().clone()
+    }
+
+    fn ans(
+        r: &mut Requester,
+        uid: u32,
+        session: u64,
+        h: &str,
+        now: OffsetDateTime,
+    ) -> Result<AnswerStatus, AgentError> {
+        r.answer(uid, session, h, now).map(|(status, _)| status)
     }
 
     fn active(_: &str) -> bool {
@@ -1586,13 +1709,13 @@ mod tests {
         let t = r.take_for(&h).unwrap();
         r.taken(&h);
         r.stored(&t, Some("txn-1".into()));
-        assert_eq!(r.answer(UID, 1, &h, at(1)), Ok(AnswerStatus::Pending));
+        assert_eq!(ans(&mut r, UID, 1, &h, at(1)), Ok(AnswerStatus::Pending));
         assert_eq!(
-            r.answer(UID, 1, &h, at(5)),
+            ans(&mut r, UID, 1, &h, at(5)),
             Ok(AnswerStatus::Final(Final::Expired))
         );
         assert_eq!(
-            r.answer(UID, 1, &h, at(5)),
+            ans(&mut r, UID, 1, &h, at(5)),
             Err(AgentError::UnknownHandle),
             "spent"
         );
@@ -1608,7 +1731,10 @@ mod tests {
         let t = r.take_for(&h).unwrap();
         r.taken(&h);
         r.stored(&t, Some("txn-2".into()));
-        assert_eq!(r.answer(UID, 1, &h, at(60)), Err(AgentError::UnknownHandle));
+        assert_eq!(
+            ans(&mut r, UID, 1, &h, at(60)),
+            Err(AgentError::UnknownHandle)
+        );
         // Another session, another account, a made-up handle: all the same.
         let g = r
             .create_grant(&spec(&["delivery-date"], 60, 9), UID, now, true)
@@ -1621,18 +1747,18 @@ mod tests {
             now,
         )
         .unwrap();
-        assert_eq!(r.answer(UID, 2, &h, now), Err(AgentError::UnknownHandle));
+        assert_eq!(ans(&mut r, UID, 2, &h, now), Err(AgentError::UnknownHandle));
         assert_eq!(
-            r.answer(OTHER_UID, 1, &h, now),
+            ans(&mut r, OTHER_UID, 1, &h, now),
             Err(AgentError::UnknownHandle)
         );
         assert_eq!(
-            r.answer(UID, 1, "h-made-up", now),
+            ans(&mut r, UID, 1, "h-made-up", now),
             Err(AgentError::UnknownHandle)
         );
         // A session end takes its handles, and they never revive.
         r.end_session(1);
-        assert_eq!(r.answer(UID, 1, &h, now), Err(AgentError::UnknownHandle));
+        assert_eq!(ans(&mut r, UID, 1, &h, now), Err(AgentError::UnknownHandle));
         assert_eq!(
             r.next_take(),
             None,
@@ -1659,7 +1785,7 @@ mod tests {
         r.taken(&h);
         r.failed(&t);
         assert_eq!(
-            r.answer(UID, 1, &h, now),
+            ans(&mut r, UID, 1, &h, now),
             Ok(AnswerStatus::Final(Final::Uncertain))
         );
         let (h, _) = ask(
@@ -1678,7 +1804,7 @@ mod tests {
             end.uncertain, 2,
             "both takes of the grant, whatever became of their handles, reported apart"
         );
-        assert_eq!(r.answer(UID, 1, &h, now), Err(AgentError::UnknownHandle));
+        assert_eq!(ans(&mut r, UID, 1, &h, now), Err(AgentError::UnknownHandle));
     }
 
     #[test]
@@ -1709,7 +1835,7 @@ mod tests {
             "the accepted ask is dropped before its take"
         );
         assert_eq!(
-            r.answer(UID, 1, &accepted, now),
+            ans(&mut r, UID, 1, &accepted, now),
             Err(AgentError::UnknownHandle)
         );
         let empty = r
@@ -1811,7 +1937,8 @@ mod tests {
             ),
             ArrivalFate::Kept { .. }
         ));
-        let Ok(AnswerStatus::Final(Final::Answered(statements))) = r.answer(UID, 1, &h, now) else {
+        let Ok(AnswerStatus::Final(Final::Answered(statements))) = ans(&mut r, UID, 1, &h, now)
+        else {
             panic!("an answer was expected");
         };
         assert_eq!(statements.len(), 1);
@@ -1892,12 +2019,60 @@ mod tests {
         r.expire(at(5));
         assert_eq!(r.next_take(), None);
         assert_eq!(
-            r.answer(UID, 1, &h, at(5)),
+            ans(&mut r, UID, 1, &h, at(5)),
             Ok(AnswerStatus::Final(Final::Expired))
         );
         r.expire(at(60));
         assert!(r.grants(at(60)).is_empty());
         assert!(r.grants_for(UID, at(60)).is_empty());
+    }
+
+    /// The gate orders the start of the write against the end of its permission.
+    #[test]
+    fn a_write_begins_only_through_its_gate() {
+        for case in ["ended-first", "written-first", "deadline", "failed"] {
+            let mut r = requester();
+            let now = at(0);
+            let g = r
+                .create_grant(&spec(&["delivery-date"], 60, 9), UID, now, true)
+                .unwrap();
+            let (h, _) = ask(
+                &mut r,
+                &g.id,
+                "delivery-date",
+                json!({ "item": "seed" }),
+                now,
+            )
+            .unwrap();
+            let t = r.take_for(&h).unwrap();
+            r.taken(&h);
+            r.stored(&t, Some("txn".into()));
+            r.arrival("pairing-0001", &t.request_id, Some(&reply("no-facts")), now);
+            let (status, gate) = r.answer(UID, 1, &h, now).unwrap();
+            assert_eq!(status, AnswerStatus::Final(Final::NoFacts));
+            let gate = gate.unwrap();
+            match case {
+                "ended-first" => {
+                    r.end_grant(&g.id, |_| true, now);
+                    assert!(!gate.begin(now), "no write begins after the end");
+                    assert_eq!(r.take_notices(), vec![t.request_id.clone()]);
+                    assert_eq!(r.delivered(UID, 1, &h), None);
+                }
+                "written-first" => {
+                    assert!(gate.begin(now));
+                    r.end_grant(&g.id, |_| true, now);
+                    assert!(r.take_notices().is_empty(), "begun before the end");
+                    assert_eq!(r.delivered(UID, 1, &h), Some((t.request_id.clone(), true)));
+                }
+                "deadline" => assert!(!gate.begin(at(60)), "the grant's end closes the gate"),
+                _ => {
+                    assert!(gate.begin(now));
+                    r.undelivered(UID, 1, &h);
+                    assert_eq!(r.take_notices(), vec![t.request_id.clone()]);
+                    assert_eq!(r.delivered(UID, 1, &h), None);
+                }
+            }
+        }
     }
 
     #[test]
@@ -1917,7 +2092,7 @@ mod tests {
         .unwrap();
         r.pairing_gone("pairing-0001");
         assert!(r.grants(now).is_empty());
-        assert_eq!(r.answer(UID, 1, &h, now), Err(AgentError::UnknownHandle));
+        assert_eq!(ans(&mut r, UID, 1, &h, now), Err(AgentError::UnknownHandle));
     }
 
     #[test]

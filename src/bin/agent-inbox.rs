@@ -6,18 +6,17 @@ use std::process::ExitCode;
 use agent_inbox::cli::{self, EnvOrTerminal, Failure, Invocation};
 
 fn main() -> ExitCode {
-    // First thing: the secret variables leave the environment, so that nothing this
-    // process starts (the terminal's stty included) inherits them.
-    let secrets = EnvOrTerminal::from_environment();
     let args: Vec<String> = std::env::args().skip(1).collect();
     // The bridge for an agent harness (docs/spec/v0.1/agent-requester.md, section 4) is
-    // its own path, taken before anything of the owner's: it holds no secret (the ones
-    // just taken out of the environment are dropped unread), opens no owner directory
-    // or store, and starts no process.
+    // its own path, taken before anything of the owner's, and before any credential is
+    // looked at: it reads no secret variable, opens no owner directory or store, and
+    // starts no process.
     if args.first().map(String::as_str) == Some("bridge") {
-        drop(secrets);
         return bridge(&args[1..]);
     }
+    // For every other command, first: the secret variables leave the environment, so
+    // that nothing this process starts (the terminal's stty included) inherits them.
+    let secrets = EnvOrTerminal::from_environment();
     if args.is_empty() || args.iter().any(|a| a == "--help" || a == "-h") {
         println!("{}", cli::USAGE);
         return ExitCode::SUCCESS;

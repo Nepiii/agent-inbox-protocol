@@ -1692,7 +1692,11 @@ fn agent_call(
 fn call(b: &mut Bench, session: u64, caller_uid: u32, request: AgentRequest) -> AgentReply {
     let (c, mut rx) = agent_call(session, caller_uid, request);
     b.owner.agent(c);
-    rx.try_recv().expect("an agent call is answered at once")
+    // A final status comes with its write gate; the tests compare the status.
+    match rx.try_recv().expect("an agent call is answered at once") {
+        AgentReply::Final { status, .. } => AgentReply::Answer(status),
+        other => other,
+    }
 }
 
 fn ask_seed(grant: &str) -> AgentRequest {
@@ -2283,12 +2287,20 @@ mod over_the_socket {
     use std::os::unix::{fs::PermissionsExt, net::UnixStream};
 
     fn endpoint_dir(name: &str) -> PathBuf {
+        // Short: a socket path has at most 107 bytes, and CI checkouts are deep.
+        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let label: String = name
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .take(4)
+            .collect();
         let base = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
-            .join(format!("owner-ep-{name}-{}", std::process::id()));
+            .join(format!("o{n}{label}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(&base).unwrap();
         std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).unwrap();
-        base.join("agent")
+        base.join("a")
     }
 
     fn me() -> u32 {
@@ -2394,6 +2406,165 @@ mod over_the_socket {
                 assert!(b.wire.borrow().taken.is_empty());
             } else {
                 assert_eq!(takes, 1, "control: with the session live it is taken");
+            }
+            drop(endpoint);
+        }
+    }
+
+    /// The owner ends the permission while a final status is authorized and its write
+    /// has not begun (a barrier in the endpoint): ungrant, pairing revocation, or the
+    /// grant's expiry. No content reaches the bridge and nothing is reported as handed
+    /// off. Control: with the permission kept, it is written and handed off.
+    #[tokio::test(start_paused = true)]
+    async fn an_end_before_the_write_begins_sends_no_content() {
+        use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+        use std::sync::Arc;
+        for case in ["kept", "ungrant", "revoke", "expire"] {
+            let mut b = bench(&format!("write-barrier-{case}"));
+            let (templates, _) = Templates::load(&example("templates"));
+            let mut n = 0u32;
+            let requester = Requester::new(templates, move || {
+                n += 1;
+                format!("{n:032x}")
+            });
+            let (reached, release) = (
+                Arc::new(AtomicBool::new(false)),
+                Arc::new(AtomicBool::new(false)),
+            );
+            let (r1, r2) = (reached.clone(), release.clone());
+            let (endpoint, calls) = agent_inbox::endpoint::Endpoint::serve_with_write_barrier(
+                &endpoint_dir(case),
+                me(),
+                Arc::new(move || {
+                    r1.store(true, SeqCst);
+                    while !r2.load(SeqCst) {
+                        std::thread::sleep(std::time::Duration::from_millis(2));
+                    }
+                }),
+            )
+            .unwrap();
+            b.owner.serve_agents(requester, me(), calls);
+            // In the expiry case the grant ends at 10:16, while the write waits.
+            let minutes = if case == "expire" { 15 } else { 60 };
+            let answers = b
+                .run(vec![
+                    (
+                        START,
+                        Command::Grant(GrantSpec {
+                            peer: PEER.into(),
+                            templates: vec!["delivery-date".into()],
+                            purpose: "Plan the planting week".into(),
+                            max_asks: 5,
+                            minutes,
+                        }),
+                    ),
+                    (START, Command::Stop),
+                ])
+                .await;
+            let Outcome::Granted(grant) = &answers[0].1 else {
+                panic!("{:?}", answers[0].1)
+            };
+            let grant = grant.id.clone();
+            let socket = endpoint.socket().to_owned();
+            let (ask_tx, ask_rx) = std::sync::mpsc::channel::<Value>();
+            let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+            let g2 = grant.clone();
+            // The bridge: asks, then (when told) asks for the answer and reads the result.
+            let client = std::thread::spawn(move || {
+                let mut c = UnixStream::connect(&socket).unwrap();
+                let r = send(
+                    &mut c,
+                    &format!(
+                        r#"{{"id":1,"tool":"inbox_ask","arguments":{{"grant":"{g2}","template":"delivery-date","inputs":{{"item":"seed"}}}}}}"#
+                    ),
+                );
+                ask_tx.send(r.clone()).unwrap();
+                go_rx.recv().unwrap();
+                let handle = r["result"]["handle"].as_str().unwrap().to_owned();
+                send(
+                    &mut c,
+                    &format!(
+                        r#"{{"id":2,"tool":"inbox_answer","arguments":{{"handle":"{handle}"}}}}"#
+                    ),
+                )
+            });
+            let wire = b.wire.clone();
+            let clock = b.clock;
+            let (reached2, release2) = (reached.clone(), release.clone());
+            let mut commands = vec![];
+            match case {
+                "ungrant" => {
+                    commands.push(("2030-02-12T10:20:00Z", Command::EndGrant(grant.clone())))
+                }
+                "revoke" => commands.push(("2030-02-12T10:20:00Z", Command::Revoke(PEER.into()))),
+                _ => {}
+            }
+            commands.push(("2030-02-12T10:40:00Z", Command::Stop));
+            // Waits in real time, letting the owner loop run, until `done` holds.
+            async fn until(clock: Clock, done: impl Fn() -> bool) {
+                while !done() {
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                    tokio::task::yield_now().await;
+                    let _ = clock;
+                }
+            }
+            tokio::task::LocalSet::new()
+                .run_until(async {
+                    tokio::task::spawn_local(async move {
+                        let asked = loop {
+                            if let Ok(r) = ask_rx.try_recv() {
+                                break r;
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(2));
+                            tokio::task::yield_now().await;
+                        };
+                        assert!(asked["result"]["handle"].is_string(), "{asked}");
+                        clock.go_to("2030-02-12T10:05:00Z").await;
+                        let id = wire.borrow().taken[0]["messageId"]
+                            .as_str()
+                            .unwrap()
+                            .to_owned();
+                        wire.borrow_mut().arrivals.push(reply_to(&id, "answer"));
+                        wire.borrow_mut().news.push_back((vec![], false));
+                        clock.go_to("2030-02-12T10:10:00Z").await;
+                        go_tx.send(()).unwrap();
+                        // The final status is authorized; the endpoint waits before the write.
+                        until(clock, || reached2.load(SeqCst)).await;
+                        // The owner's end (10:16 expiry, or the 10:20 command) is served
+                        // while the write waits.
+                        clock.go_to("2030-02-12T10:30:00Z").await;
+                        release2.store(true, SeqCst);
+                    });
+                    b.run(commands).await
+                })
+                .await;
+            let reply = client.join().unwrap();
+            let text = reply.to_string();
+            if case == "kept" {
+                assert_eq!(reply["result"]["status"], "answered", "control: {reply}");
+                assert!(text.contains("Due on 2030-03-01."));
+            } else {
+                assert!(
+                    !text.contains("Due on 2030-03-01."),
+                    "{case}: content after the end: {reply}"
+                );
+                assert_eq!(reply["result"]["error"], "unknown-handle", "{case}");
+            }
+            // The endpoint's confirmation, served by a further turn.
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            let mut all: Vec<AgentEvent> = b.events.iter().map(|(_, e)| e.clone()).collect();
+            b.run(vec![("2030-02-12T10:41:00Z", Command::Stop)]).await;
+            all.extend(b.events.iter().map(|(_, e)| e.clone()));
+            let handed = all
+                .iter()
+                .any(|e| matches!(e, AgentEvent::HandedOff { .. }));
+            let not_handed = all
+                .iter()
+                .any(|e| matches!(e, AgentEvent::NotHandedOff { .. }));
+            if case == "kept" {
+                assert!(handed && !not_handed, "{all:?}");
+            } else {
+                assert!(!handed && not_handed, "{case}: {all:?}");
             }
             drop(endpoint);
         }

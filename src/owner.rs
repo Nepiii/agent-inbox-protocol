@@ -302,9 +302,13 @@ pub enum AgentRequest {
     Answer {
         handle: String,
     },
-    /// The endpoint wrote this handle's final status to the agent (H3): only now is it
-    /// handed off. Sent with no reply.
+    /// The endpoint wrote this handle's whole final status to the agent (H3): only now
+    /// is it handed off. Sent with no reply.
     Delivered {
+        handle: String,
+    },
+    /// The endpoint did not write it, or not completely: not handed off.
+    Undelivered {
         handle: String,
     },
     /// The session ended (AR6).
@@ -318,7 +322,13 @@ pub enum AgentReply {
         handle: String,
         expires_at: OffsetDateTime,
     },
+    /// `pending` (a final status comes as [`AgentReply::Final`]).
     Answer(AnswerStatus),
+    /// A final status, which the endpoint may write only through the gate.
+    Final {
+        status: AnswerStatus,
+        gate: crate::requester::WriteGate,
+    },
     Error(AgentError),
 }
 
@@ -544,6 +554,15 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
             self.requester.pairing_gone(&pairing);
         }
         self.requester.expire(now);
+        self.agent_notices();
+    }
+
+    /// Final statuses that were not handed off become owner lines (H5).
+    fn agent_notices(&mut self) {
+        for request_id in self.requester.take_notices() {
+            self.agent_events
+                .push(AgentEvent::NotHandedOff { request_id });
+        }
     }
 
     /// The owner's questions not yet committed (their text is held in memory).
@@ -714,11 +733,13 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
             }
             AgentRequest::Ended => {
                 self.sessions.remove(&session);
-                for request_id in self.requester.undelivered(session) {
-                    self.agent_events
-                        .push(AgentEvent::NotHandedOff { request_id });
-                }
                 self.requester.end_session(session);
+                self.agent_notices();
+                return;
+            }
+            AgentRequest::Undelivered { handle } => {
+                self.requester.undelivered(caller_uid, session, &handle);
+                self.agent_notices();
                 return;
             }
             AgentRequest::Delivered { handle } => {
@@ -779,7 +800,8 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
             // Handed off only when the endpoint confirms the write (Delivered).
             AgentRequest::Answer { handle } => {
                 match self.requester.answer(caller_uid, session, &handle, now) {
-                    Ok(status) => AgentReply::Answer(status),
+                    Ok((status, Some(gate))) => AgentReply::Final { status, gate },
+                    Ok((status, None)) => AgentReply::Answer(status),
                     Err(e) => AgentReply::Error(e),
                 }
             }
@@ -1278,7 +1300,9 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
             Command::Grants => Outcome::Grants(self.requester.grants(now)),
             Command::EndGrant(id) => {
                 let line = &self.line;
-                match self.requester.end_grant(&id, |q| line.holds(q), now) {
+                let ended = self.requester.end_grant(&id, |q| line.holds(q), now);
+                self.agent_notices();
+                match ended {
                     Some(end) => Outcome::GrantEnded(end),
                     None => Outcome::Failed("no such grant".into()),
                 }

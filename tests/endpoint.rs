@@ -25,12 +25,21 @@ fn me() -> u32 {
 }
 
 fn dir(name: &str) -> PathBuf {
+    // Short: a socket path has at most 107 bytes, and CI checkouts are deep. The name
+    // only labels the directory for whoever looks at it.
+    static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let label: String = name
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .take(4)
+        .collect();
     let base = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
-        .join(format!("ep-{name}-{}", std::process::id()));
+        .join(format!("e{n}{label}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
     std::fs::create_dir_all(&base).unwrap();
     std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).unwrap();
-    base.join("agent")
+    base.join("a")
 }
 
 struct Client {
@@ -73,6 +82,7 @@ fn owner_thread(
                 AgentRequest::Ask { .. } => "ask",
                 AgentRequest::Answer { .. } => "answer",
                 AgentRequest::Delivered { .. } => "delivered",
+                AgentRequest::Undelivered { .. } => "undelivered",
             };
             seen.push(format!("{what}:{}:{}", call.session, call.caller_uid));
             if let Some(reply) = call.reply {
@@ -277,12 +287,10 @@ fn a_close_while_a_call_waits_is_seen_and_nothing_is_handed_off() {
     );
     assert!(!flag.load(Ordering::SeqCst));
     // Now the owner loop answers with a final status: it is not written, not handed off.
-    let _ = waiting
-        .reply
-        .unwrap()
-        .send(AgentReply::Answer(AnswerStatus::Final(
-            agent_inbox::requester::Final::Refused,
-        )));
+    let _ = waiting.reply.unwrap().send(final_status(
+        agent_inbox::requester::Final::Refused,
+        &gate(),
+    ));
     std::thread::sleep(std::time::Duration::from_millis(200));
     while let Ok(after) = calls.try_recv() {
         assert!(
@@ -302,12 +310,10 @@ fn a_written_final_status_is_confirmed() {
     let _opened = calls.blocking_recv().unwrap();
     let answering = std::thread::spawn(move || {
         let call = calls.blocking_recv().unwrap();
-        let _ = call
-            .reply
-            .unwrap()
-            .send(AgentReply::Answer(AnswerStatus::Final(
-                agent_inbox::requester::Final::NoFacts,
-            )));
+        let _ = call.reply.unwrap().send(final_status(
+            agent_inbox::requester::Final::NoFacts,
+            &gate(),
+        ));
         let next = calls.blocking_recv().unwrap();
         matches!(next.request, AgentRequest::Delivered { ref handle } if handle == "h-7")
     });
@@ -322,4 +328,117 @@ fn another_harness_account_is_not_served_yet() {
     let refused = Endpoint::serve(&d, me() + 1).err().unwrap();
     assert!(refused.contains("#48"), "{refused}");
     assert!(!d.exists(), "nothing was created");
+}
+
+fn gate() -> agent_inbox::requester::WriteGate {
+    agent_inbox::requester::WriteGate::new(
+        time::OffsetDateTime::now_utc() + time::Duration::hours(1),
+    )
+}
+
+fn final_status(
+    done: agent_inbox::requester::Final,
+    gate: &agent_inbox::requester::WriteGate,
+) -> AgentReply {
+    AgentReply::Final {
+        status: AnswerStatus::Final(done),
+        gate: gate.clone(),
+    }
+}
+
+/// After a final status is authorized and before its write begins (a barrier): the
+/// owner ends its permission (the gate is revoked, as ending, expiring or revoking does),
+/// or the bridge closes. No content is written and nothing is reported as handed off.
+/// Control: with the permission kept, the content is written and confirmed.
+#[test]
+fn nothing_is_written_once_the_permission_ends_before_the_write() {
+    use std::sync::{Arc, Barrier};
+    for case in ["kept", "revoked", "closed"] {
+        let d = dir(&format!("barrier-{case}"));
+        let (reached, release) = (Arc::new(Barrier::new(2)), Arc::new(Barrier::new(2)));
+        let (r1, r2) = (reached.clone(), release.clone());
+        let (endpoint, mut calls) = Endpoint::serve_with_write_barrier(
+            &d,
+            me(),
+            Arc::new(move || {
+                r1.wait();
+                r2.wait();
+            }),
+        )
+        .unwrap();
+        let mut c = Client::connect(&endpoint);
+        let _opened = calls.blocking_recv().unwrap();
+        c.out
+            .write_all(b"{\"id\":1,\"tool\":\"inbox_answer\",\"arguments\":{\"handle\":\"h-9\"}}\n")
+            .unwrap();
+        let waiting = calls.blocking_recv().unwrap();
+        let g = gate();
+        let _ = waiting.reply.unwrap().send(final_status(
+            agent_inbox::requester::Final::Answered(vec![agent_inbox::requester::Statement {
+                text: "SYNTHETIC-ANSWER-MARKER".into(),
+                source: "s".into(),
+                project: "p".into(),
+                recorded_at: "2030-02-10T09:30:00Z".into(),
+            }]),
+            &g,
+        ));
+        reached.wait(); // authorized, not yet begun
+        match case {
+            "revoked" => {
+                // The owner's side of the gate, as a grant end does it.
+                let owner_side = agent_inbox::requester::WriteGate::clone(&g);
+                assert!(
+                    !owner_side.begin(time::OffsetDateTime::now_utc() + time::Duration::hours(2))
+                );
+            }
+            "closed" => drop(
+                c.out
+                    .try_clone()
+                    .map(|s| s.shutdown(std::net::Shutdown::Both)),
+            ),
+            _ => {}
+        }
+        release.wait();
+        let mut reply = String::new();
+        let _ = c.lines.read_line(&mut reply);
+        let later: Vec<AgentRequest> = std::iter::from_fn(|| {
+            calls
+                .blocking_recv()
+                .filter(|c| !matches!(c.request, AgentRequest::Ended))
+                .map(|c| c.request)
+        })
+        .take(1)
+        .collect();
+        match case {
+            "kept" => {
+                assert!(
+                    reply.contains("SYNTHETIC-ANSWER-MARKER"),
+                    "control: {reply}"
+                );
+                assert!(matches!(
+                    later.first(),
+                    Some(AgentRequest::Delivered { .. })
+                ));
+            }
+            "revoked" => {
+                assert!(
+                    !reply.contains("SYNTHETIC-ANSWER-MARKER"),
+                    "content after the end: {reply}"
+                );
+                assert!(reply.contains("unknown-handle"), "{reply}");
+                assert!(matches!(
+                    later.first(),
+                    Some(AgentRequest::Undelivered { .. })
+                ));
+            }
+            _ => {
+                assert!(!reply.contains("SYNTHETIC-ANSWER-MARKER"));
+                assert!(
+                    !matches!(later.first(), Some(AgentRequest::Delivered { .. })),
+                    "a closed bridge was reported as handed off"
+                );
+            }
+        }
+        drop(endpoint);
+    }
 }
