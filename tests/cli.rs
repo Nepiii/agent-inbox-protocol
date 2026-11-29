@@ -455,17 +455,40 @@ async fn nothing_is_asked_of_the_relay_before_the_store_is_checked_locked_and_cl
     let (listener, silent) = silent_relay();
     point_at(&dir, &silent);
 
-    // Positive control: a usable directory does contact the relay.
-    let attempt = tokio::time::timeout(
-        Duration::from_secs(2),
-        cli::pair_invite(&dir, 10, &mut &owner),
-    )
-    .await;
-    assert!(attempt.is_err(), "the silent relay answered");
+    // Positive control: a usable directory does contact the relay. The local phase
+    // before that takes CPU-bound time of its own (opening the store derives its key
+    // from the passphrase: about 1.4 s in this debug build on an idle machine, more on
+    // a busy or slower one), so this waits for the connection itself rather than for a
+    // fixed time. Then the attempt is dropped and any further connection it opened is
+    // cleared, so the checks below start clean.
+    let started = std::time::Instant::now();
+    let reached = {
+        let mut usable = &owner;
+        let attempt = cli::pair_invite(&dir, 10, &mut usable);
+        tokio::pin!(attempt);
+        loop {
+            tokio::select! {
+                ended = &mut attempt => panic!(
+                    "the attempt ended (ok: {}) before the relay was contacted",
+                    ended.is_ok()
+                ),
+                () = tokio::time::sleep(Duration::from_millis(50)) => {}
+            }
+            if listener.accept().is_ok() {
+                break true;
+            }
+            if started.elapsed() > Duration::from_secs(60) {
+                break false;
+            }
+        }
+    };
     assert!(
-        contacted(&listener),
-        "positive control: the relay was not contacted"
+        reached,
+        "positive control: the relay was not contacted within {:?}",
+        started.elapsed()
     );
+    std::thread::sleep(Duration::from_millis(300));
+    while listener.accept().is_ok() {}
 
     // A directory others can enter.
     #[cfg(unix)]
