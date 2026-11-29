@@ -70,7 +70,7 @@ scripts/cargo.sh clippy --locked --all-targets --features test-support -- -D war
 
 echo "== tests"
 log="$(mktemp)"
-trap 'rm -f "$log"' EXIT
+trap 'rm -f "$log" "$log.release"' EXIT
 set +e
 scripts/cargo.sh test --locked --doc 2>&1 | tee "$log"
 doc_status="${PIPESTATUS[0]}"
@@ -104,6 +104,17 @@ for line in sys.stdin:
   echo "test-only symbols in the test build of tests/cli.rs (control): $in_test"
   [ "$found" = 0 ] || { echo "the release binary contains test-only code" >&2; exit 1; }
   [ "$in_test" -gt 0 ] || { echo "the control found no test-only symbol: the check cannot see them" >&2; exit 1; }
+
+  # The pilot path through that same release binary, as separate processes, with the
+  # relay started by scripts/dev-relay.sh (tests/cli_binary.rs).
+  echo "== the release binary through the pilot path"
+  release="$CARGO_TARGET_DIR/release/agent-inbox"
+  echo "binary: $release, sha256 $(sha256sum "$release" | cut -d' ' -f1)"
+  AGENT_INBOX_BIN="$release" scripts/cargo.sh test --locked --features test-support --test cli_binary 2>&1 \
+    | tee "$log.release" | grep -E '^test |^test result' \
+    || { cat "$log.release" >&2; echo "the release binary failed the pilot path" >&2; exit 1; }
+  grep -qE '^test result: ok\. 1 passed; 0 failed; 0 ignored' "$log.release" \
+    || { cat "$log.release" >&2; echo "the release binary failed the pilot path" >&2; exit 1; }
 fi
 
 echo "== summary"
