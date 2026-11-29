@@ -130,6 +130,8 @@ struct Wire {
     declined: usize,
     /// Takes the check allowed.
     takes: usize,
+    /// What became of each taken event's write, by queue identifier (the line's view).
+    writes: std::collections::BTreeMap<String, agent_inbox::owner::Settlement>,
     /// Answers taken in, waiting for the owner.
     arrivals: Vec<agent_inbox::owner::Arrival>,
     /// `unsupported` answers staged on the line, as (pairing, request ID, deadline).
@@ -276,7 +278,7 @@ impl Channel for Recorder {
         &mut self,
         pairing: &str,
         message: &Value,
-        take: impl FnOnce() -> bool,
+        take: impl FnOnce(&str) -> bool,
     ) -> agent_inbox::owner::TakeResult {
         use agent_inbox::owner::{TakeResult, Unsent};
         let _ = pairing;
@@ -284,17 +286,25 @@ impl Channel for Recorder {
             return TakeResult::NotTaken(Unsent::NotNow("relay down".into()));
         }
         while_stalled(|| self.wire.borrow().before_take_stalled).await;
-        if !take() {
+        let id = message["messageId"].as_str().unwrap_or_default().to_owned();
+        if !take(&id) {
             self.wire.borrow_mut().declined += 1;
             return TakeResult::Declined;
         }
         self.wire.borrow_mut().takes += 1;
+        // The event's write is on its way to the store from the take on.
+        self.wire
+            .borrow_mut()
+            .writes
+            .insert(id.clone(), agent_inbox::owner::Settlement::Pending);
         while_stalled(|| self.wire.borrow().after_take_stalled).await;
         if self.wire.borrow().after_take_fails {
-            return TakeResult::Failed("the store write failed".into());
+            return TakeResult::Failed(id);
         }
-        let id = message["messageId"].as_str().unwrap_or_default().to_owned();
-        self.wire.borrow_mut().taken.push(message.clone());
+        let mut wire = self.wire.borrow_mut();
+        wire.taken.push(message.clone());
+        wire.writes
+            .insert(id.clone(), agent_inbox::owner::Settlement::Queued);
         TakeResult::Stored(Some(id))
     }
     fn arrived(&mut self) -> Vec<agent_inbox::owner::Arrival> {
@@ -393,6 +403,20 @@ impl Line for Kept {
     }
     fn gone(&self, _: &str) -> bool {
         self.wire.borrow().revoked
+    }
+    fn holds(&self, queue_id: &str) -> bool {
+        matches!(
+            self.settlement(queue_id),
+            agent_inbox::owner::Settlement::Queued | agent_inbox::owner::Settlement::Pending
+        )
+    }
+    fn settlement(&self, queue_id: &str) -> agent_inbox::owner::Settlement {
+        self.wire
+            .borrow()
+            .writes
+            .get(queue_id)
+            .copied()
+            .unwrap_or(agent_inbox::owner::Settlement::Gone)
     }
 }
 
@@ -2599,5 +2623,74 @@ mod over_the_socket {
             .any(|(t, _, r)| *r == Released::Discarded && *t == at("2030-02-12T10:05:00Z")));
         drop(idle);
         drop(endpoint);
+    }
+}
+
+/// A commit dropped after its take (an unrelated deadline won) while its write is at the
+/// store; the owner ends the grant. The end is answered at once with the write pending,
+/// and the final report follows when the write settles: counted as queued, with its
+/// deadline, if confirmed; apart, as not known, if it failed. Never taken twice.
+#[tokio::test(start_paused = true)]
+async fn a_grant_end_waits_for_an_unconfirmed_write_to_report_it() {
+    use agent_inbox::owner::Settlement;
+    for confirmed in [true, false] {
+        let (mut b, _tx) = agent_bench(&format!("agent-unconfirmed-{confirmed}"));
+        open(&mut b, 1);
+        let g = grant(&mut b, 60, 5).await;
+        let mut held = billing("req-held");
+        held["metadata"]["urn:agent-inbox:v0:request"]["expiresAt"] = json!("2030-02-12T10:03:00Z");
+        b.owner.on_request(PEER, &held).await.unwrap();
+        asked(call(&mut b, 1, HARNESS, ask_seed(&g)));
+        b.wire.borrow_mut().after_take_stalled = true;
+        let wire = b.wire.clone();
+        let clock = b.clock;
+        let answers = tokio::task::LocalSet::new()
+            .run_until(async {
+                tokio::task::spawn_local(async move {
+                    // The write settles at 10:15, after the grant ended at 10:10.
+                    clock.go_to("2030-02-12T10:15:00Z").await;
+                    let mut w = wire.borrow_mut();
+                    let id = w.writes.keys().next().cloned().unwrap();
+                    w.writes.insert(
+                        id,
+                        if confirmed {
+                            Settlement::Queued
+                        } else {
+                            Settlement::Failed
+                        },
+                    );
+                    w.version.send_modify(|v| *v += 1);
+                });
+                b.run(vec![
+                    ("2030-02-12T10:10:00Z", Command::EndGrant(g.clone())),
+                    ("2030-02-12T10:20:00Z", Command::Stop),
+                ])
+                .await
+            })
+            .await;
+        assert_eq!(b.wire.borrow().takes, 1, "one take only");
+        let Outcome::GrantEnded(end) = &answers[0].1 else {
+            panic!("{:?}", answers[0].1)
+        };
+        assert_eq!(
+            (end.queued, end.uncertain, end.pending),
+            (0, 0, 1),
+            "answered at once"
+        );
+        let reports: Vec<&agent_inbox::requester::GrantEnd> = b
+            .events
+            .iter()
+            .filter_map(|(_, e)| match e {
+                AgentEvent::GrantReport(r) => Some(r),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(reports.len(), 1, "{:?}", b.events);
+        if confirmed {
+            assert_eq!((reports[0].queued, reports[0].uncertain), (1, 0));
+            assert_eq!(reports[0].latest, Some(at(START) + Duration::minutes(60)));
+        } else {
+            assert_eq!((reports[0].queued, reports[0].uncertain), (0, 1));
+        }
     }
 }

@@ -65,13 +65,14 @@ pub trait Channel: Outbox {
     ) -> impl Future<Output = Result<(), Unsent>>;
     /// Commits an agent's request (agent requester G5, G6). `take` is called once, at
     /// the take, immediately before encryption and after every relay round-trip of the
-    /// commit; if it returns `false`, nothing is encrypted. After a take that was
-    /// allowed, nothing is retried, whatever happens.
+    /// commit, with the queue identifier the stored event will have; if it returns
+    /// `false`, nothing is encrypted. After a take that was allowed, nothing is retried,
+    /// whatever happens.
     fn request_once(
         &mut self,
         pairing_id: &str,
         message: &Value,
-        take: impl FnOnce() -> bool,
+        take: impl FnOnce(&str) -> bool,
     ) -> impl Future<Output = TakeResult>;
     /// Replies and acknowledgements that were taken in since this was last called.
     fn arrived(&mut self) -> Vec<Arrival>;
@@ -97,8 +98,23 @@ pub enum TakeResult {
     NotTaken(Unsent),
     /// Taken and stored as undelivered ciphertext, under this queue identifier.
     Stored(Option<String>),
-    /// Taken, then encryption or storage failed: the outcome is not known.
+    /// Taken, then encryption or storage failed, or was not confirmed: the outcome is not
+    /// known. Carries the queue identifier, which the line can still be asked about.
     Failed(String),
+}
+
+/// What became of a stored event, as far as the running process knows (agent requester
+/// G6, G7).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Settlement {
+    /// Stored, confirmed, and still waiting for delivery.
+    Queued,
+    /// Its write has not been confirmed or refused yet.
+    Pending,
+    /// Its write failed: it is not stored and is never delivered.
+    Failed,
+    /// Not in the queue (delivered, deleted, or never stored).
+    Gone,
 }
 
 /// An authenticated answer to a request this owner sent.
@@ -160,6 +176,11 @@ pub trait Line: Clone {
     /// longer waiting when it might be.
     fn holds(&self, _queue_id: &str) -> bool {
         true
+    }
+    /// What became of the stored event with this identifier. A line that cannot tell
+    /// says `Gone`, which an owner is told as "outcome not known", never as waiting.
+    fn settlement(&self, _queue_id: &str) -> Settlement {
+        Settlement::Gone
     }
 }
 
@@ -352,6 +373,9 @@ pub enum AgentEvent {
     LateAnswerDiscarded { request_id: String },
     /// Encryption or storage failed after the take: the outcome is not known (G6).
     Uncertain { request_id: String },
+    /// The final report of a grant that ended while a write of one of its questions was
+    /// still unconfirmed (G7).
+    GrantReport(GrantEnd),
 }
 
 /// Where the owner's commands come from and where the answers go.
@@ -418,7 +442,7 @@ pub struct Owner<A: AlertSurface, C: Channel> {
     /// The take whose commit has not returned yet. Set inside the take itself, so that
     /// if the commit is dropped after the take (a deadline won), the next turn knows the
     /// ask was taken and must never be taken again (G6).
-    in_take: std::cell::RefCell<Option<crate::requester::Take>>,
+    in_take: std::cell::RefCell<Option<(crate::requester::Take, String)>>,
     agent_events: Vec<AgentEvent>,
     /// The endpoint's calls, until the loop takes them.
     agent_calls: Option<tokio::sync::mpsc::UnboundedReceiver<AgentCall>>,
@@ -555,6 +579,12 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
         }
         self.requester.expire(now);
         self.agent_notices();
+        // Grants that ended while a write of theirs was unconfirmed get their final
+        // report once every such write has settled.
+        let line = &self.line;
+        for end in self.requester.settled_reports(|q| line.settlement(q), now) {
+            self.agent_events.push(AgentEvent::GrantReport(end));
+        }
     }
 
     /// Final statuses that were not handed off become owner lines (H5).
@@ -644,7 +674,7 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
                     &self.in_take,
                 );
                 let taking = self.agent_taking.clone();
-                let check = || {
+                let check = |queue_id: &str| {
                     let ok = requester.may_take(
                         &take.handle,
                         clock(),
@@ -653,8 +683,9 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
                     );
                     if ok {
                         // From this moment the ask is taken, whatever becomes of the
-                        // commit: recorded before any of its later work can be dropped.
-                        *in_take.borrow_mut() = Some(take.clone());
+                        // commit: recorded before any of its later work can be dropped,
+                        // with the queue identifier its event will have.
+                        *in_take.borrow_mut() = Some((take.clone(), queue_id.to_owned()));
                         taking.store(true, std::sync::atomic::Ordering::SeqCst);
                     }
                     ok
@@ -673,8 +704,9 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
             }
             match result {
                 TakeResult::Stored(queue_id) => self.requester.stored(&take, queue_id),
-                TakeResult::Failed(_) => {
-                    self.requester.failed(&take);
+                TakeResult::Failed(queue_id) => {
+                    // The write may still be confirmed: the queue decides, not this.
+                    self.requester.unsettled(&take, queue_id);
                     self.agent_events.push(AgentEvent::Uncertain {
                         request_id: take.request_id.clone(),
                     });
@@ -694,13 +726,15 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
     /// then) left its take behind. The ask is never taken again: its outcome is not
     /// known, and the owner is told (G6).
     fn recover_dropped_take(&mut self) {
-        let Some(take) = self.in_take.borrow_mut().take() else {
+        let Some((take, queue_id)) = self.in_take.borrow_mut().take() else {
             return;
         };
         self.agent_taking
             .store(false, std::sync::atomic::Ordering::SeqCst);
         self.requester.taken(&take.handle);
-        self.requester.failed(&take);
+        // Its write may have been sent to the store before the commit was dropped, and
+        // may yet be confirmed: the queue identifier is kept for the grant's report.
+        self.requester.unsettled(&take, queue_id);
         self.agent_events.push(AgentEvent::Uncertain {
             request_id: take.request_id,
         });
@@ -955,6 +989,7 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
             listen_after = listen_after.filter(|t| now < *t);
             deliver_after = deliver_after.filter(|t| now < *t);
             let asks_due = self.asks_due();
+            let reporting = self.requester.reports_pending();
             let woke = {
                 let due = reached(&mut held, &line, asks_due, &sleep_until);
                 let pause = async {
@@ -986,6 +1021,16 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
                 // that could not be handed over before is handed over now.
                 let settling = self.settle();
                 let reported = outcomes.changed();
+                // While a grant's final report waits for a write, a change of what is
+                // stored is a reason for a turn (G7).
+                let stored_seen = line.version();
+                let stored_changed = async {
+                    if reporting {
+                        line.changed_since(stored_seen).await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                };
                 // `recv` may be dropped and called again without losing a call.
                 let call = async {
                     match calls.as_mut() {
@@ -993,8 +1038,13 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
                         None => std::future::pending().await,
                     }
                 };
-                let (mut due, mut pause, mut command, mut call) =
-                    (pin!(due), pin!(pause), pin!(console.next()), pin!(call));
+                let (mut due, mut pause, mut command, mut call, mut stored_changed) = (
+                    pin!(due),
+                    pin!(pause),
+                    pin!(console.next()),
+                    pin!(call),
+                    pin!(stored_changed),
+                );
                 let (mut news, mut delivering, mut settling, mut reported) =
                     (pin!(news), pin!(delivering), pin!(settling), pin!(reported));
                 let mut settled = false;
@@ -1029,6 +1079,9 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
                     }
                     if let Poll::Ready(c) = call.as_mut().poll(cx) {
                         return Poll::Ready(Woke::Agent(c));
+                    }
+                    if stored_changed.as_mut().poll(cx).is_ready() {
+                        return Poll::Ready(Woke::Settled);
                     }
                     if !settled && settling.as_mut().poll(cx).is_ready() {
                         settled = true;
@@ -1300,7 +1353,7 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
             Command::Grants => Outcome::Grants(self.requester.grants(now)),
             Command::EndGrant(id) => {
                 let line = &self.line;
-                let ended = self.requester.end_grant(&id, |q| line.holds(q), now);
+                let ended = self.requester.end_grant(&id, |q| line.settlement(q), now);
                 self.agent_notices();
                 match ended {
                     Some(end) => Outcome::GrantEnded(end),

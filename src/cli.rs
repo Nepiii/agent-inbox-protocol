@@ -932,6 +932,13 @@ fn grant_end_line(end: &GrantEnd) -> String {
             until = latest.format(&Rfc3339).unwrap_or_default()
         ),
     };
+    if end.pending > 0 {
+        line.push_str(&format!(
+            " The storage of {} question(s) is still being confirmed; a final report for {} follows.",
+            end.pending,
+            inert(&end.grant)
+        ));
+    }
     if end.uncertain > 0 {
         line.push_str(&format!(
             " {} question(s)' outcome is not known: it may or may not have been encrypted, and it will not be sent again by this inbox.",
@@ -1203,6 +1210,11 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
             AgentEvent::HandedOff { request_id } => {
                 format!("* The answer to request {} was handed to your agent.", inert(&request_id))
             }
+            AgentEvent::GrantReport(end) => format!(
+                "* Final report for {}: {}",
+                inert(&end.grant),
+                grant_end_line(&end).trim_start_matches("Grant ended. ")
+            ),
             AgentEvent::NotHandedOff { request_id } => format!(
                 "* The answer to request {} could not be handed to your agent (its session ended); it was discarded.",
                 inert(&request_id)

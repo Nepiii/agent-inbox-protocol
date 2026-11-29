@@ -385,6 +385,9 @@ impl<T: Transport> crate::owner::Line for RelayLine<T> {
     fn holds(&self, queue_id: &str) -> bool {
         self.queue.holds(queue_id)
     }
+    fn settlement(&self, queue_id: &str) -> crate::owner::Settlement {
+        self.queue.settlement(queue_id)
+    }
 }
 
 /// The content was encrypted; what is left to say is whether its ciphertext is stored.
@@ -1607,6 +1610,24 @@ impl<T: Transport> Agent<T> {
         content: impl FnOnce() -> Option<String>,
         not_after: Option<OffsetDateTime>,
     ) -> Result<Queued, NotQueued> {
+        self.commit_as(
+            pairing_id,
+            content,
+            not_after,
+            TransactionId::new().to_string(),
+        )
+        .await
+    }
+
+    /// [`Agent::commit`], storing the event under `txn_id`, which the caller fixed
+    /// before the take, so that it can ask the queue about it whatever happens later.
+    async fn commit_as(
+        &mut self,
+        pairing_id: &str,
+        content: impl FnOnce() -> Option<String>,
+        not_after: Option<OffsetDateTime>,
+        txn_id: String,
+    ) -> Result<Queued, NotQueued> {
         self.ensure_running()?;
         if self.outgoing.len() >= MAX_QUEUED {
             self.prune_outgoing().await?;
@@ -1760,7 +1781,6 @@ impl<T: Transport> Agent<T> {
             }
             p.key_share_open = false;
         }
-        let txn_id = TransactionId::new().to_string();
         let entry = Outgoing {
             pairing_id: pairing_id.to_owned(),
             room_id: room.to_string(),
@@ -2538,9 +2558,10 @@ impl<T: Transport> crate::owner::Channel for Agent<T> {
         &mut self,
         pairing_id: &str,
         message: &Value,
-        take: impl FnOnce() -> bool,
+        take: impl FnOnce(&str) -> bool,
     ) -> crate::owner::TakeResult {
         use crate::owner::{TakeResult, Unsent};
+        let txn_id = TransactionId::new().to_string();
         let envelope = Envelope::request(message.clone());
         let Ok(content) = serde_json::to_string(envelope.content()) else {
             return TakeResult::NotTaken(Unsent::Never("the request could not be encoded".into()));
@@ -2549,10 +2570,10 @@ impl<T: Transport> crate::owner::Channel for Agent<T> {
         // Whether the take was allowed, and so whether the bytes reached encryption.
         let taken = std::cell::Cell::new(false);
         let result = self
-            .commit(
+            .commit_as(
                 pairing_id,
                 || {
-                    if take() {
+                    if take(&txn_id) {
                         taken.set(true);
                         Some(content)
                     } else {
@@ -2560,6 +2581,7 @@ impl<T: Transport> crate::owner::Channel for Agent<T> {
                     }
                 },
                 deadline,
+                txn_id.clone(),
             )
             .await;
         if taken.get() {
@@ -2567,11 +2589,9 @@ impl<T: Transport> crate::owner::Channel for Agent<T> {
             // unknown.
             return match result {
                 Ok(Queued::Stored(txn_id)) => TakeResult::Stored(Some(txn_id)),
-                Ok(Queued::Uncertain(why)) => TakeResult::Failed(why),
-                Err(NotQueued::Agent(e)) => TakeResult::Failed(e.to_string()),
-                Err(NotQueued::Expired | NotQueued::Declined) => {
-                    TakeResult::Failed("not stored".into())
-                }
+                Ok(Queued::Uncertain(_))
+                | Err(NotQueued::Agent(_))
+                | Err(NotQueued::Expired | NotQueued::Declined) => TakeResult::Failed(txn_id),
             };
         }
         match result {

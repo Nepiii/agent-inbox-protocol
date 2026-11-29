@@ -392,9 +392,12 @@ pub struct GrantEnd {
     /// with the latest deadline among them.
     pub queued: usize,
     pub latest: Option<OffsetDateTime>,
-    /// Questions under it whose storage failed after their take: their outcome is not
-    /// known (G6).
+    /// Questions under it whose storage failed after their take, or whose outcome
+    /// cannot be told: their outcome is not known (G6).
     pub uncertain: usize,
+    /// Questions whose write was still unconfirmed when the grant ended: its final
+    /// report ([`Requester::settled_reports`]) follows once they settle (G7).
+    pub pending: usize,
 }
 
 // ---- handles -----------------------------------------------------------------------------
@@ -561,6 +564,16 @@ pub struct Take {
 struct GrantOutcomes {
     stored: Vec<(Option<String>, OffsetDateTime)>,
     uncertain: usize,
+    /// Takes whose write may or may not have been confirmed: queue identifier and
+    /// deadline. The queue decides (G6).
+    unsettled: Vec<(String, OffsetDateTime)>,
+}
+
+/// A grant's end whose final report waits for unconfirmed writes.
+#[derive(Clone, Debug)]
+struct PendingReport {
+    end: GrantEnd,
+    waiting: Vec<(String, OffsetDateTime)>,
 }
 
 /// The requester side of the agent interface, owned by the owner's runtime.
@@ -583,6 +596,8 @@ pub struct Requester {
     /// number of takes whose outcome is not known. Bounded by the grant's asks; gone
     /// with the grant. In memory only.
     outcomes: BTreeMap<String, GrantOutcomes>,
+    /// Ended grants whose final report waits (bounded by the grants' asks).
+    reports: Vec<PendingReport>,
     random: Box<dyn FnMut() -> String>,
 }
 
@@ -598,6 +613,7 @@ impl Requester {
             writing: BTreeMap::new(),
             notices: Vec::new(),
             outcomes: BTreeMap::new(),
+            reports: Vec::new(),
             random: Box::new(random),
         }
     }
@@ -728,9 +744,10 @@ impl Requester {
     pub fn end_grant(
         &mut self,
         grant: &str,
-        is_queued: impl Fn(&str) -> bool,
+        settle: impl Fn(&str) -> crate::owner::Settlement,
         now: OffsetDateTime,
     ) -> Option<GrantEnd> {
+        use crate::owner::Settlement;
         let g = self.grants.remove(grant)?;
         let mut end = GrantEnd {
             grant: g.id.clone(),
@@ -738,20 +755,69 @@ impl Requester {
             queued: 0,
             latest: None,
             uncertain: 0,
+            pending: 0,
         };
         let outcomes = self.outcomes.remove(&g.id).unwrap_or_default();
         for (queue_id, until) in &outcomes.stored {
             // A question with no queue identifier cannot be looked up: it is counted as
             // waiting until its deadline, never as gone.
-            let waiting = queue_id.as_deref().is_none_or(&is_queued);
+            let waiting = queue_id
+                .as_deref()
+                .is_none_or(|q| matches!(settle(q), Settlement::Queued | Settlement::Pending));
             if waiting && now < *until {
                 end.queued += 1;
                 end.latest = end.latest.max(Some(*until));
             }
         }
         end.uncertain = outcomes.uncertain;
+        let mut waiting = Vec::new();
+        for (queue_id, until) in outcomes.unsettled {
+            match settle(&queue_id) {
+                Settlement::Pending => waiting.push((queue_id, until)),
+                settled => count_settled(&mut end, settled, until, now),
+            }
+        }
+        end.pending = waiting.len();
         self.drop_handles(|h| h.grant == g.id);
+        if !waiting.is_empty() {
+            self.reports.push(PendingReport {
+                end: end.clone(),
+                waiting,
+            });
+        }
         Some(end)
+    }
+
+    /// True while an ended grant's final report waits for a write to settle.
+    pub fn reports_pending(&self) -> bool {
+        !self.reports.is_empty()
+    }
+
+    /// The final reports of ended grants whose unconfirmed writes have all settled since
+    /// last asked (G7).
+    pub fn settled_reports(
+        &mut self,
+        settle: impl Fn(&str) -> crate::owner::Settlement,
+        now: OffsetDateTime,
+    ) -> Vec<GrantEnd> {
+        use crate::owner::Settlement;
+        let mut done = Vec::new();
+        self.reports.retain_mut(|report| {
+            let waiting = std::mem::take(&mut report.waiting);
+            for (queue_id, until) in waiting {
+                match settle(&queue_id) {
+                    Settlement::Pending => report.waiting.push((queue_id, until)),
+                    settled => count_settled(&mut report.end, settled, until, now),
+                }
+            }
+            report.end.pending = report.waiting.len();
+            if report.waiting.is_empty() {
+                done.push(report.end.clone());
+                return false;
+            }
+            true
+        });
+        done
     }
 
     /// The grants of a pairing that is revoked or halted end with it.
@@ -952,6 +1018,18 @@ impl Requester {
     pub fn failed(&mut self, take: &Take) {
         if let Some(o) = self.outcomes_of(&take.grant) {
             o.uncertain += 1;
+        }
+        if let Some(h) = self.handles.get_mut(&take.handle) {
+            h.stage = Stage::Failed;
+        }
+    }
+
+    /// The take was followed by a failure, or its commit was dropped, while its write may
+    /// still be confirmed: `uncertain` for the agent (G6), and for the grant's report
+    /// the queue decides later what became of it (G7).
+    pub fn unsettled(&mut self, take: &Take, queue_id: String) {
+        if let Some(o) = self.outcomes_of(&take.grant) {
+            o.unsettled.push((queue_id, take.expires_at));
         }
         if let Some(h) = self.handles.get_mut(&take.handle) {
             h.stage = Stage::Failed;
@@ -1216,6 +1294,26 @@ impl Requester {
     }
 }
 
+/// Counts one question whose write has settled into a grant's report.
+fn count_settled(
+    end: &mut GrantEnd,
+    settled: crate::owner::Settlement,
+    until: OffsetDateTime,
+    now: OffsetDateTime,
+) {
+    match settled {
+        crate::owner::Settlement::Queued if now < until => {
+            end.queued += 1;
+            end.latest = end.latest.max(Some(until));
+        }
+        // Stored and already past its deadline: it will not be delivered.
+        crate::owner::Settlement::Queued => {}
+        // Failed: never delivered. Gone: delivered or never stored, which this process
+        // cannot tell. Either way the outcome of the question is not known.
+        _ => end.uncertain += 1,
+    }
+}
+
 fn from_peer(done: &Final) -> bool {
     matches!(done, Final::Answered(_) | Final::NoFacts | Final::Refused)
 }
@@ -1273,6 +1371,15 @@ pub fn os_random() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::owner::Settlement;
+
+    fn q(waiting: bool) -> Settlement {
+        if waiting {
+            Settlement::Queued
+        } else {
+            Settlement::Gone
+        }
+    }
 
     const UID: u32 = 1000;
     const OTHER_UID: u32 = 1001;
@@ -1586,7 +1693,7 @@ mod tests {
         let g3 = r
             .create_grant(&spec(&["delivery-date"], 10, 5), UID, now, true)
             .unwrap();
-        r.end_grant(&g3.id, |_| false, now);
+        r.end_grant(&g3.id, |_| q(false), now);
         assert_eq!(
             ask(&mut r, &g3.id, "delivery-date", i, now),
             Err(AgentError::NotPermitted)
@@ -1799,7 +1906,7 @@ mod tests {
         let t = r.take_for(&h).unwrap();
         r.taken(&h);
         r.failed(&t);
-        let end = r.end_grant(&g.id, |_| true, now).unwrap();
+        let end = r.end_grant(&g.id, |_| q(true), now).unwrap();
         assert_eq!(
             end.uncertain, 2,
             "both takes of the grant, whatever became of their handles, reported apart"
@@ -1826,7 +1933,7 @@ mod tests {
         stored(&mut r, "short", "txn-delivered");
         let (accepted, _) = ask(&mut r, &g.id, "short", json!({ "item": "seed" }), now).unwrap();
         let end = r
-            .end_grant(&g.id, |txn| txn != "txn-delivered", now)
+            .end_grant(&g.id, |txn| q(txn != "txn-delivered"), now)
             .unwrap();
         assert_eq!((end.queued, end.latest, end.uncertain), (2, Some(long), 0));
         assert_eq!(
@@ -1841,8 +1948,65 @@ mod tests {
         let empty = r
             .create_grant(&spec(&["short"], 60, 1), UID, now, true)
             .unwrap();
-        let end = r.end_grant(&empty.id, |_| true, now).unwrap();
+        let end = r.end_grant(&empty.id, |_| q(true), now).unwrap();
         assert_eq!((end.queued, end.latest), (0, None));
+    }
+
+    /// A take whose write was unconfirmed (the commit was dropped, or failed after the
+    /// take): the grant's end waits for the queue's word, and its final report counts a
+    /// confirmed write as queued, with its deadline, and a failed one apart.
+    #[test]
+    fn an_unconfirmed_write_is_reported_once_it_settles() {
+        for confirmed in [true, false] {
+            let mut r = requester();
+            let now = at(0);
+            let g = r
+                .create_grant(&spec(&["delivery-date"], 60, 9), UID, now, true)
+                .unwrap();
+            let (h, until) = ask(
+                &mut r,
+                &g.id,
+                "delivery-date",
+                json!({ "item": "seed" }),
+                now,
+            )
+            .unwrap();
+            let t = r.take_for(&h).unwrap();
+            r.taken(&h);
+            r.unsettled(&t, "txn-u".into());
+            assert_eq!(
+                ans(&mut r, UID, 1, &h, now),
+                Ok(AnswerStatus::Final(Final::Uncertain))
+            );
+            let state = std::cell::Cell::new(Settlement::Pending);
+            let end = r.end_grant(&g.id, |_| state.get(), now).unwrap();
+            assert_eq!((end.queued, end.uncertain, end.pending), (0, 0, 1));
+            assert!(
+                r.settled_reports(|_| state.get(), now).is_empty(),
+                "still pending"
+            );
+            state.set(if confirmed {
+                Settlement::Queued
+            } else {
+                Settlement::Failed
+            });
+            let reports = r.settled_reports(|_| state.get(), now);
+            assert_eq!(reports.len(), 1);
+            let report = &reports[0];
+            if confirmed {
+                assert_eq!(
+                    (report.queued, report.latest, report.uncertain),
+                    (1, Some(until), 0)
+                );
+            } else {
+                assert_eq!((report.queued, report.uncertain), (0, 1));
+            }
+            assert_eq!(report.pending, 0);
+            assert!(
+                r.settled_reports(|_| state.get(), now).is_empty(),
+                "reported once"
+            );
+        }
     }
 
     #[test]
@@ -1875,7 +2039,7 @@ mod tests {
         r.taken(&h2);
         r.failed(&t2);
         r.end_session(1);
-        let end = r.end_grant(&g.id, |txn| txn == "txn-q", now).unwrap();
+        let end = r.end_grant(&g.id, |txn| q(txn == "txn-q"), now).unwrap();
         assert_eq!((end.queued, end.latest, end.uncertain), (1, Some(until), 1));
     }
 
@@ -2053,14 +2217,14 @@ mod tests {
             let gate = gate.unwrap();
             match case {
                 "ended-first" => {
-                    r.end_grant(&g.id, |_| true, now);
+                    r.end_grant(&g.id, |_| q(true), now);
                     assert!(!gate.begin(now), "no write begins after the end");
                     assert_eq!(r.take_notices(), vec![t.request_id.clone()]);
                     assert_eq!(r.delivered(UID, 1, &h), None);
                 }
                 "written-first" => {
                     assert!(gate.begin(now));
-                    r.end_grant(&g.id, |_| true, now);
+                    r.end_grant(&g.id, |_| q(true), now);
                     assert!(r.take_notices().is_empty(), "begun before the end");
                     assert_eq!(r.delivered(UID, 1, &h), Some((t.request_id.clone(), true)));
                 }

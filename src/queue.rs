@@ -162,6 +162,19 @@ impl Queue {
         self.entries().len()
     }
 
+    /// What became of the entry with this transaction ID, as far as this process knows.
+    pub fn settlement(&self, txn_id: &str) -> crate::owner::Settlement {
+        use crate::owner::Settlement;
+        let entries = self.entries();
+        match entries.iter().find(|e| e.event.txn_id == txn_id) {
+            None => Settlement::Gone,
+            Some(e) if e.leaving.is_some() => Settlement::Gone,
+            Some(e) if self.stored(e) => Settlement::Queued,
+            Some(_) if self.failed() => Settlement::Failed,
+            Some(_) => Settlement::Pending,
+        }
+    }
+
     /// True once the store has confirmed a write that contains the entry. A write that
     /// failed is never confirmed, and no later write is either.
     fn stored(&self, entry: &Entry) -> bool {
@@ -780,5 +793,34 @@ mod tests {
         assert!(queue.first(at(100)).is_none());
         let restarted = Queue::new(disk.clone(), disk.disk.lock().unwrap().clone(), ());
         assert!(restarted.first(at(100)).is_none() && disk.ids().is_empty());
+    }
+
+    /// What the queue says of an entry: pending while its write is held, queued once
+    /// confirmed, gone once removed; failed if its write failed.
+    #[tokio::test]
+    async fn the_settlement_of_an_entry_follows_its_writes() {
+        use crate::owner::Settlement;
+        let disk = Disk::holding(&[]);
+        let queue = Queue::new(disk.clone(), Vec::new(), ());
+        let pushing = {
+            let queue = queue.clone();
+            tokio::spawn(async move { queue.push(entry("e", "pairing-0001", 900)).await })
+        };
+        settle().await;
+        assert_eq!(queue.settlement("e"), Settlement::Pending);
+        assert_eq!(queue.settlement("never"), Settlement::Gone);
+        disk.let_through(1);
+        pushing.await.unwrap().unwrap();
+        assert_eq!(queue.settlement("e"), Settlement::Queued);
+        disk.let_through(1);
+        queue.remove("e").await.unwrap();
+        assert_eq!(queue.settlement("e"), Settlement::Gone);
+
+        let disk = Disk::holding(&[]);
+        *disk.fails.lock().unwrap() = Some(1);
+        let queue = Queue::new(disk.clone(), Vec::new(), ());
+        disk.let_through(1);
+        assert!(queue.push(entry("f", "pairing-0001", 900)).await.is_err());
+        assert_eq!(queue.settlement("f"), Settlement::Failed);
     }
 }
