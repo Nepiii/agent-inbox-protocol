@@ -52,8 +52,9 @@ fail() { echo "$*" >&2; exit 1; }
 # Made here if absent; an existing one is checked and never changed.
 own_dir() {
   local d="$1"
+  # Another start may make it at the same moment; what exists is checked below.
   if [ ! -e "$d" ] && [ ! -L "$d" ]; then
-    mkdir -m 700 "$d" || fail "cannot create $d"
+    mkdir -m 700 "$d" 2>/dev/null || [ -d "$d" ] || fail "cannot create $d"
   fi
   [ ! -L "$d" ] && [ -d "$d" ] || fail "$d is a link or not a directory; nothing done"
   [ "$(stat -c %u "$d")" = "$(id -u)" ] || fail "$d is not yours; nothing done"
@@ -68,7 +69,7 @@ leaf="$root/$name"
 marker="$leaf/.dev-relay"
 lock="$root/$name.lock"
 
-[ -e .relay ] || mkdir -m 700 .relay
+[ -e .relay ] || mkdir -m 700 .relay 2>/dev/null || [ -d .relay ] || fail "cannot create .relay"
 [ ! -L .relay ] && [ -d .relay ] && [ "$(stat -c %u .relay)" = "$(id -u)" ] \
   || fail ".relay is a link, not a directory or not yours; nothing done"
 own_dir "$root"
