@@ -13,17 +13,20 @@ right.
 | Encrypted pairing, request and reply | **Merged** (#17), independently reviewed at `664a8e0` |
 | Rule check before retrieval; scoped facts | **Merged** (#21), independently reviewed at `69d585b` |
 | Approval of the exact reply, release gate, alerts | **Merged** (#23), independently reviewed at `ffb3a15` |
-| Command-line tool | **Not on main** (pull request #29) |
-| Independently verified end-to-end pilot | **Not run** |
+| Command-line tool (`agent-inbox`) | **Merged** (#29), independently reviewed at `0efd9f7` |
+| End-to-end pilot acceptance (issue #7) | **Independently verified** at `0efd9f7`, through the program, with synthetic data on the local test relay |
 | Release | **None.** There is nothing to install |
 
 The merged code has been run only by its tests, with synthetic accounts and content,
-against a local test relay bound to 127.0.0.1.
+against a local test relay bound to 127.0.0.1. That includes the pilot acceptance: a test
+drives two owners' programs through pairing, a question, approval and a refusal. No
+person has used it with real data, and nothing has been released.
 
 Sources: the `independent-review` status and the hosted `ci` and `acceptance` runs on
 each reviewed revision (#17: run 46247828166; #21: run 46249057633; #23: run
-46251392741); [decision 001](../decisions/001-transport.md) status line;
-[roadmap](../ROADMAP.md).
+46251392741; #29: run 46254395336); the
+[pilot acceptance on issue #7](https://github.com/Nepiii/agent-inbox-protocol/issues/7#issuecomment-7254958446);
+[decision 001](../decisions/001-transport.md) status line; [roadmap](../ROADMAP.md).
 
 ## What 0.1 is limited to
 
@@ -82,9 +85,8 @@ model R-4.
 
 What follows is shown by the test suites on the main branch. Each implementation was
 independently reviewed at the revision named above, and its hosted `acceptance` job ran
-every suite on that exact revision with no test skipped (147 tests in the run for #23:
-144 unit and integration tests and 3 documentation tests; it includes the suites of #17
-and #21). All of it uses `matrix-sdk-crypto` 0.20.0,
+every suite on that exact revision with no test skipped. The latest such run, for #29 at
+`0efd9f7`, ran 170 tests including every suite named below. All of it uses `matrix-sdk-crypto` 0.20.0,
 synthetic accounts and content, and Tuwunel 1.9.4 on 127.0.0.1. A test shows behaviour
 in that setting; it is not an assurance about other setups, a hosted relay or a release.
 
@@ -160,18 +162,41 @@ in that setting; it is not an assurance about other setups, a hosted relay or a 
   (`held_reply_is_released_exactly_as_approved_and_not_after_revocation`).
 - **Alerts carry no content** (`alerts_carry_no_content`).
 
+### The program and the pilot acceptance (#29)
+
+- **The four acceptance points through the program.** One test drives two owners'
+  `agent-inbox` programs on the local test relay: they pair, ask, and the answering
+  owner approves or refuses (`two_owners_pair_ask_and_approve_through_the_program`).
+  The independent reviewer verified with it, on `0efd9f7`, that an authorised project
+  question gets a sourced reply, that a billing answer needs approval and an edit
+  invalidates it, that a denied activity query never touches private sources, and that
+  the relay stores and logs only ciphertext and the listed metadata
+  ([issue #7](https://github.com/Nepiii/agent-inbox-protocol/issues/7#issuecomment-7254958446)).
+- **Secrets.** The store passphrase and the relay account password are asked with echo
+  off and the terminal restored; a secret injected through the environment is removed
+  from it before the other is asked, and one that is not valid text is refused by name
+  (`secrets_are_asked_with_echo_off_and_the_terminal_is_restored`,
+  `an_injected_secret_is_out_of_the_environment_before_the_other_is_asked`,
+  `an_injected_secret_that_is_not_text_is_refused_by_name`). On Linux the original
+  environment stays readable to the same user and to root while the program runs
+  (`the_secret_variables_stay_readable_in_proc_after_removal`): the environment route
+  does not protect against those.
+- **Start-up order.** Nothing is asked of the relay before the store directory is
+  checked, locked and cleaned of due undelivered messages, also when the owner's rules
+  or facts files are broken
+  (`nothing_is_asked_of_the_relay_before_the_store_is_checked_locked_and_cleaned`,
+  `due_ciphertext_is_deleted_even_when_the_owner_files_are_broken`).
+
 The test names are those in the hosted acceptance logs; the tests themselves are in
 `tests/` on the main branch. The threat model lists the tests each claim needs
 ([section 5](../spec/v0.1/threat-model.md)).
 
 ## What has not been shown
 
-- **The independently verified end-to-end pilot** (issue #7): nobody has yet run the
-  whole pilot, as an owner would, and had it verified.
-- **A command-line tool on the main branch.** Pull request #29 is not merged.
-- **Anything beyond the test setup:** another relay, a relay reached over a network, more
-  than one machine, or real data.
-- **Any release.**
+- **Anything beyond the test setup:** another relay, a relay reached over a network,
+  more than one machine, use by a person, or real data.
+- **Any release.** There is nothing to install. A release would also need the
+  third-party licence notices required on issue #7.
 - That the fields a relay sees are exactly those listed in the specification in every
   situation, beyond the bounded capture above.
 

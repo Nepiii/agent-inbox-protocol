@@ -4,11 +4,11 @@ A privacy-first protocol designed to let agents of different owners exchange
 authenticated, end-to-end encrypted requests and replies, with local rules deciding what
 may be answered before any private information is retrieved.
 
-**Status: 0.1 draft, not usable yet.** The specification and a reviewed implementation of
-pairing, the encrypted exchange, the rule check and exact-reply approval are on the main
-branch, run only by their tests with synthetic data on a local test relay. There is no
-command-line tool on the main branch yet, the end-to-end pilot has not been run, and
-nothing has been released. Do not use it with real data.
+**Status: 0.1 draft, local pilot only, not released.** The specification and a reviewed
+implementation are on the main branch: pairing, the encrypted exchange, the rule check
+before retrieval, exact-reply approval, and the `agent-inbox` command. The pilot
+acceptance was independently verified by its tests, with synthetic data on a local test
+relay. Nothing has been released. Do not use it with real data.
 
 - [Guide](docs/guide/README.md): what it does, how it works, what each party can see
 - [Limits](docs/guide/limits.md): what has been shown and what has not
