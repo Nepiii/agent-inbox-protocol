@@ -191,7 +191,11 @@ impl<T: Transport> Agent<T> {
         let user_id =
             UserId::parse(user_id).map_err(|_| AgentError::State("invalid user ID".into()))?;
         let device_id: OwnedDeviceId = device_id.into();
-        std::fs::create_dir_all(dir).map_err(state_err)?;
+        // Whether a key store was here before this call, for the check further down.
+        let had_keys = dir.join("crypto").exists();
+        // The store's files are read before the passphrase can protect anything, so
+        // the directory must be one nobody else could have written to or can swap.
+        crate::storedir::prepare(dir).map_err(AgentError::State)?;
         // One writer per store: a second agent on the same directory could admit a
         // message the first already admitted (T4), so it is refused outright.
         let lock = std::fs::OpenOptions::new()
@@ -204,7 +208,6 @@ impl<T: Transport> Agent<T> {
             AgentError::State("this agent's store is already open elsewhere".into())
         })?;
 
-        let had_keys = dir.join("crypto").exists();
         let store = SqliteCryptoStore::open(dir.join("crypto"), Some(passphrase))
             .await
             .map_err(crypto_err)?;

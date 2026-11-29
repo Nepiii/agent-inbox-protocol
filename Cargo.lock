@@ -29,6 +29,7 @@ name = "agent-inbox"
 version = "0.1.0"
 dependencies = [
  "http",
+ "libc",
  "matrix-sdk-common",
  "matrix-sdk-crypto",
  "matrix-sdk-sqlite",

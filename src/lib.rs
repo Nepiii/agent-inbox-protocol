@@ -7,6 +7,7 @@
 pub mod agent;
 pub mod envelope;
 pub mod pairing;
+mod storedir;
 pub mod transport;
 
 pub use agent::{Agent, AgentError, DropReason, Received};
