@@ -655,14 +655,14 @@ class NpmGateTest(unittest.TestCase):
         _Registry.files[path] = data
         return da.npm_tarball_url(self.registry, name, version)
 
-    def graph(self, licences=None, tarballs=None, native="aip-native-linux"):
+    def graph(self, licences=None, tarballs=None, native="aip-native-linux", cpu="x64"):
         """Synthetic graph: unscoped runtime dep, scoped dev dep, optional platform binary, shared transitive."""
         licences = licences or {}
         tarballs = tarballs or {}
         specs = {
             "aip-a": ("1.0.0", {"dependencies": {"aip-c": "^1.0.0"}}, {}),
             "@aip/b": ("2.0.0", {"dependencies": {"aip-c": "~1.2.0"}}, {"dev": True}),
-            native: ("1.0.0", {"os": ["linux"], "cpu": ["x64"]}, {"optional": True, "os": ["linux"], "cpu": ["x64"]}),
+            native: ("1.0.0", {"os": ["linux"], "cpu": [cpu]}, {"optional": True, "os": ["linux"], "cpu": [cpu]}),
             "aip-c": ("1.2.3", {}, {}),
         }
         packages = {"": {"name": "aip-site-fixture", "version": "0.0.0",
@@ -872,7 +872,11 @@ class NpmGateTest(unittest.TestCase):
                        lambda p: p["npm_build_only_packages"]["MPL-2.0"].append("lightningcss"),
                        lambda p: p["npm_build_only_packages"].update({"Made-Up-1.0": ["aip-c"]}),
                        lambda p: p["npm_build_only_packages"].update({"MIT": ["aip-c"]}),
-                       lambda p: p["npm_build_only_packages"].update({"LGPL-3.0-only": []})):
+                       lambda p: p["npm_build_only_packages"].update({"LGPL-3.0-only": []}),
+                       lambda p: p["npm_not_installed"].append("sharp*"),
+                       lambda p: p["npm_not_installed"].append("sharp"),
+                       lambda p: p.update({"npm_not_installed": "sharp"}),
+                       lambda p: p.pop("npm_not_installed")):
             policy = copy.deepcopy(good)
             mutate(policy)
             bad_cases.append(json.dumps(policy))
@@ -981,6 +985,30 @@ class NpmGateTest(unittest.TestCase):
                 if stdout.startswith("{"):
                     self.assertIn("2 missing or invalid", str(caught.exception))
 
+    def test_never_installed_package_is_audited_but_not_installed(self):
+        # "@img/sharp-linux-x64" is on the real policy's never-installed list; "aip-native-linux"
+        # is the same optional platform package under a name that is not, as the control.
+        import platform
+        cpu = {"x86_64": "x64", "aarch64": "arm64", "arm64": "arm64"}.get(platform.machine(), platform.machine())
+        for native, expect_installed in (("aip-native-linux", True), ("@img/sharp-linux-x64", False)):
+            with self.subTest(native=native):
+                manifest, lock = self.graph(native=native, cpu=cpu)  # installable on this machine
+                root = GateTest.repo(self, self.files(manifest, lock))
+                opts = da.Options(root, self.tools, osv_offline_db=self.db_clean, npm_registry=self.registry)
+                _Registry.requests.clear()
+                da.install_npm(opts)
+                # audited either way: its tarball was downloaded and verified
+                self.assertIn("/" + lock["packages"][f"node_modules/{native}"]["resolved"][len(self.registry):],
+                              _Registry.requests)
+                self.assertEqual((root / "site" / "node_modules" / native / "package.json").exists(), expect_installed)
+                self.assertTrue((root / "site" / "node_modules" / "aip-a" / "package.json").exists())
+
+    def test_never_installed_package_must_be_optional(self):
+        manifest, lock = self.graph(native="@img/sharp-linux-x64")
+        del lock["packages"]["node_modules/@img/sharp-linux-x64"]["optional"]
+        self.expect(1, "never-installed package(s) are not optional: node_modules/@img/sharp-linux-x64",
+                    self.files(manifest, lock))
+
     def test_npm_runs_no_lifecycle_script(self):
         manifest, lock = self.graph()
         marker = self.base / "lifecycle-ran"
@@ -1008,6 +1036,10 @@ class NpmGateTest(unittest.TestCase):
         with self.assertRaisesRegex(da.Finding, "aip-extra"):
             da.check_installed(opts)
         shutil.rmtree(nm / "aip-extra")
+        install("node_modules/@img/sharp-linux-x64", "@img/sharp-linux-x64", "1.0.0")
+        with self.assertRaisesRegex(da.Finding, "installed although the policy says it never is"):
+            da.check_installed(opts)
+        shutil.rmtree(nm / "@img")
         install("node_modules/aip-c", "aip-c", "1.2.4")
         with self.assertRaisesRegex(da.Finding, "aip-c@1.2.4"):
             da.check_installed(opts)

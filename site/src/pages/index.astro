@@ -1,0 +1,243 @@
+---
+import Base from '../layouts/Base.astro';
+import InkField from '../components/InkField.astro';
+import { SITE } from '../lib/site';
+import { publishedPosts } from '../lib/blog';
+
+const posts = (await publishedPosts()).slice(0, 3);
+
+// Every statement below restates docs/guide on the main branch, which cites the
+// specification section and, on its limits page, the tests behind it. Statements about
+// what a party can or cannot see describe the 0.1 design for the local pilot.
+const steps = [
+  { n: '01', title: 'Confirm the sender', body: 'Decrypt the message and check it comes from the pinned peer. If not, drop it silently.' },
+  { n: '02', title: 'Check the request', body: 'Well formed, not expired, not a repeat of a request already recorded.' },
+  { n: '03', title: 'Look up the rule', body: 'Peer, request type and project, matched exactly. No rule means refuse.' },
+  { n: '04', title: 'Only now, read', body: 'Facts in the requested project that the owner marked as usable for this request type. Nothing else.' },
+  { n: '05', title: 'Compose', body: 'Every statement in the reply says where it came from.' },
+  { n: '06', title: 'Release gate', body: 'Re-check the current state just before sending. Held replies wait for the owner.' },
+];
+---
+<Base title={SITE.name} headerTone="ink">
+  <section class="hero">
+    <div class="sky">
+      <div class="wrap hero-copy">
+        <p class="pill">{SITE.status}</p>
+        <h1 class="serif">Your agent asks.<br />Their rules answer first.</h1>
+        <p class="lede">
+          A protocol, in draft, for agents that work for different people. Requests are end-to-end
+          encrypted, and the receiving owner's local rules decide what may be
+          answered <em>before</em> anything private is read.
+        </p>
+        <div class="ctas">
+          <a class="btn btn-ink" href="/docs/how-it-works/">How it is designed to work</a>
+          <a class="btn btn-paper" href="/docs/limits/">What exists today</a>
+        </div>
+      </div>
+    </div>
+    <div class="field">
+      <InkField />
+    </div>
+  </section>
+
+  <section class="wrap intro" aria-labelledby="what">
+    <p class="eyebrow">What it is</p>
+    <h2 id="what" class="serif">Two owners, two agents, one narrow channel.</h2>
+    <div class="cols">
+      <p>
+        For people who each run their own agent and want those agents to exchange specific,
+        project-scoped answers, without handing either agent, or a server in the middle, open
+        access to the other side's records. Alice's agent asks one question about one project;
+        Bob's agent answers only what Bob's own rules allow.
+      </p>
+      <ul class="facts">
+        <li><strong>Pair once.</strong> The owners exchange an invite and an acceptance over a channel they already trust.</li>
+        <li><strong>Encrypted end to end.</strong> The relay that carries messages is treated as untrusted.</li>
+        <li><strong>Rules before retrieval.</strong> To answer a request, who is asking, what kind of question and which project are checked before any private information is looked at.</li>
+        <li><strong>Exact-reply approval.</strong> Sensitive answers wait until the owner approves that exact text.</li>
+        <li><strong>Provenance.</strong> Every fact in a reply says where it came from and which project it belongs to.</li>
+      </ul>
+    </div>
+    <p class="more"><a href="/docs/">Read the plain-language guide</a></p>
+  </section>
+
+  <section class="request" aria-labelledby="path">
+    <div class="wrap">
+      <p class="eyebrow light">The path of one request</p>
+      <h2 id="path" class="serif">Nothing private is read until the rule says so.</h2>
+      <div class="board">
+        <ul class="asks" aria-label="Example questions, synthetic">
+          <li class="chip ghost">fact.lookup · Project Lighthouse</li>
+          <li class="chip ghost">billing.question · Project Lighthouse</li>
+          <li class="chip ghost">activity.query · Project Lighthouse</li>
+        </ul>
+        <div class="card">
+          <p class="card-head"><span class="dot"></span> Bob's agent <span class="tag">local</span></p>
+          <ol>
+            {steps.map(s => (
+              <li><span class="n">{s.n}</span><span><strong>{s.title}</strong> {s.body}</span></li>
+            ))}
+          </ol>
+        </div>
+        <ul class="outcomes" aria-label="Possible outcomes">
+          <li class="chip">Answer, with its source</li>
+          <li class="chip">Held for Bob's approval</li>
+          <li class="chip">The same refusal every time</li>
+        </ul>
+      </div>
+      <p class="note">
+        Example with synthetic names. Every refusal has the same content, and no field of it shows
+        whether a project or fact exists; how long a reply takes is not hidden.{' '}
+        <a href="/docs/how-it-works/">The full sequence and the release gate</a>.
+      </p>
+    </div>
+  </section>
+
+  <section class="wrap sees" aria-labelledby="sees">
+    <p class="eyebrow">Who sees what, by design</p>
+    <h2 id="sees" class="serif">The relay routes encrypted payloads.</h2>
+    <div class="three">
+      <article>
+        <h3>The relay</h3>
+        <p class="can">Sees, among other things, who talks to whom, when and how often, how long each encrypted message is, network addresses, and public identity keys and room data.</p>
+        <p class="cannot">No field it receives carries question or reply text, the project, the request type or the outcome. Timing and message length can still hint at the outcome.</p>
+      </article>
+      <article>
+        <h3>The other owner's agent</h3>
+        <p class="can">Sees replies released to it, with their sources, and that a request was refused.</p>
+        <p class="cannot">No reply field says why, gives the rules, or shows whether a refused project or fact exists. Response time is not hidden.</p>
+      </article>
+      <article>
+        <h3>A notification service</h3>
+        <p class="can">None is provided. The design allows an optional alert; if one were used, it would see that something is waiting for review, and when.</p>
+        <p class="cannot">The alert carries no question, reply, peer or project.</p>
+      </article>
+    </div>
+    <p class="note">This is the 0.1 design for the local pilot. A capture of the local test relay with synthetic data matched it; that is not proof for every relay or deployment.</p>
+    <p class="more"><a href="/docs/visibility/">What each party can see, and what is not hidden</a></p>
+  </section>
+
+  <section class="wrap status" aria-labelledby="status">
+    <div class="status-box">
+      <div>
+        <p class="eyebrow">Where it stands</p>
+        <h2 id="status" class="serif">Implemented and tested. Not released.</h2>
+        <p>
+          Version 0.1 is a draft for a local pilot. Pairing, the encrypted exchange, the rule check
+          before retrieval, exact-reply approval and the <code>agent-inbox</code> command are
+          implemented and independently reviewed. The pilot acceptance was verified by tests, with
+          synthetic data on a local relay. No use with real data has been verified and nothing has
+          been released: the program is built from source for the local pilot only. The limits page
+          lists what the tests show, by name, and what has not been shown.
+        </p>
+        <p>
+          It is not A2A-compatible, and it is unrelated to the earlier Agent Communication Protocol (ACP).
+        </p>
+      </div>
+      <div class="status-links">
+        <a class="btn btn-ink" href="/docs/limits/">Limits and evidence</a>
+        <a class="btn btn-line" href={SITE.repo} rel="noopener">Follow on GitHub</a>
+      </div>
+    </div>
+  </section>
+
+  {posts.length > 0 && (
+    <section class="wrap posts" aria-labelledby="journal">
+      <p class="eyebrow">From the blog</p>
+      <h2 id="journal" class="serif">Notes from building it</h2>
+      <ul>
+        {posts.map(post => (
+          <li>
+            <a href={`/blog/${post.id}/`}>
+              <img src={post.data.cover} alt={post.data.coverAlt} width="640" height="360" loading="lazy" decoding="async" />
+              <span class="t">{post.data.title}</span>
+            </a>
+          </li>
+        ))}
+      </ul>
+    </section>
+  )}
+</Base>
+
+<style>
+  .hero { position: relative; margin-top: -69px; background: var(--paper); }
+  .sky {
+    background: linear-gradient(180deg, var(--ink-2) 0%, var(--ink) 100%);
+    color: var(--on-ink);
+    padding: 140px 0 120px;
+    border-bottom-left-radius: 50% 64px; border-bottom-right-radius: 50% 64px;
+    position: relative; z-index: 2;
+  }
+  .hero-copy { text-align: center; }
+  .pill {
+    display: inline-block; margin: 0 0 22px; padding: 7px 14px; border-radius: 999px;
+    border: 1px solid rgba(246, 239, 224, .45); font-size: 13px; letter-spacing: .02em;
+  }
+  h1 { font-size: clamp(2.6rem, 7.2vw, 5.6rem); line-height: .98; margin: 0 auto 22px; max-width: 14ch; color: var(--on-ink); }
+  .lede { max-width: 56ch; margin: 0 auto 32px; font-size: 1.08rem; opacity: .92; }
+  .ctas { display: flex; gap: 12px; justify-content: center; flex-wrap: wrap; }
+  .field { position: relative; height: clamp(300px, 40vw, 520px); margin-top: -64px; }
+
+  section h2 { font-size: clamp(2rem, 4.6vw, 3.4rem); line-height: 1.04; color: var(--ink-3); margin: 14px 0 28px; max-width: 20ch; }
+  .intro { padding-top: 40px; }
+  .cols { display: grid; grid-template-columns: 1fr 1fr; gap: 48px; align-items: start; }
+  .cols > p { font-size: 1.12rem; margin: 0; }
+  .facts { list-style: none; margin: 0; padding: 0; display: grid; gap: 14px; }
+  .facts li { padding-left: 22px; position: relative; }
+  .facts li::before { content: ''; position: absolute; left: 0; top: .62em; width: 9px; height: 9px; border-radius: 50%; border: 2px solid var(--ink); }
+  .more { margin-top: 28px; font-weight: 600; }
+
+  .request { background: var(--ink); color: var(--on-ink); margin-top: 112px; padding: 88px 0; }
+  .request h2 { color: var(--on-ink); }
+  .eyebrow.light { color: var(--on-ink); }
+  .board { display: grid; grid-template-columns: 1fr minmax(320px, 1.2fr) 1fr; gap: 28px; align-items: center; margin-top: 12px; }
+  .asks, .outcomes { list-style: none; margin: 0; padding: 0; display: grid; gap: 14px; }
+  .asks { justify-items: end; } .outcomes { justify-items: start; }
+  .asks .chip { background: rgba(246, 239, 224, .14); color: var(--on-ink); }
+  .outcomes .chip { background: var(--on-ink); color: var(--ink-3); }
+  .card { background: var(--on-ink); color: var(--text); border-radius: 10px; padding: 18px 20px; box-shadow: 0 30px 60px -30px rgba(5, 12, 50, .6); }
+  .card-head { display: flex; align-items: center; gap: 8px; margin: 0 0 12px; font-weight: 650; color: var(--ink-3); }
+  .card-head .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--ink); }
+  .card-head .tag { margin-left: auto; font: 500 12px var(--mono); color: var(--muted); }
+  .card ol { list-style: none; margin: 0; padding: 0; display: grid; gap: 10px; }
+  .card li { display: grid; grid-template-columns: 30px 1fr; gap: 8px; font-size: .95rem; line-height: 1.45; }
+  .card .n { font: 600 12px/1.9 var(--mono); color: var(--ink); }
+  .card li:nth-child(4) { background: rgba(23, 57, 184, .08); margin: 0 -10px; padding: 6px 10px; border-radius: 6px; }
+  .note { margin-top: 32px; max-width: 70ch; opacity: .85; font-size: .95rem; }
+  .note a { color: var(--on-ink); }
+
+  .sees { padding-top: 104px; }
+  .three { display: grid; grid-template-columns: repeat(3, 1fr); gap: 24px; }
+  .three article { border-top: 2px solid var(--ink); padding-top: 18px; }
+  .three h3 { margin: 0 0 10px; font-size: 1.1rem; color: var(--ink-3); }
+  .can, .cannot { margin: 0 0 10px; padding-left: 20px; position: relative; }
+  .can::before, .cannot::before { position: absolute; left: 0; font-weight: 700; }
+  .can::before { content: '+'; color: var(--ink); }
+  .cannot::before { content: '–'; color: var(--muted); }
+
+  .status { padding-top: 104px; }
+  .status-box { display: grid; grid-template-columns: 1.6fr 1fr; gap: 40px; align-items: end; background: var(--paper-2); border-radius: 12px; padding: 44px; }
+  .status-box h2 { margin-bottom: 18px; }
+  .status-box p { max-width: 62ch; }
+  .status-links { display: grid; gap: 12px; justify-items: start; }
+
+  .posts { padding-top: 104px; }
+  .posts ul { list-style: none; padding: 0; margin: 0; display: grid; grid-template-columns: repeat(3, 1fr); gap: 24px; }
+  .posts a { text-decoration: none; color: var(--ink-3); display: grid; gap: 12px; }
+  .posts img { border-radius: 8px; aspect-ratio: 16 / 9; object-fit: cover; }
+  .posts .t { font: 400 1.35rem/1.2 var(--serif); }
+
+  @media (max-width: 900px) {
+    .cols, .status-box { grid-template-columns: 1fr; }
+    .board { grid-template-columns: 1fr; }
+    .asks, .outcomes { justify-items: start; }
+    .three, .posts ul { grid-template-columns: 1fr; }
+    .status-box { padding: 28px; }
+  }
+  @media (max-width: 720px) {
+    .hero { margin-top: -110px; }
+    .sky { padding: 160px 0 90px; border-bottom-left-radius: 50% 32px; border-bottom-right-radius: 50% 32px; }
+    .field { margin-top: -30px; height: 340px; }
+    .request { padding: 64px 0; margin-top: 80px; }
+  }
+</style>

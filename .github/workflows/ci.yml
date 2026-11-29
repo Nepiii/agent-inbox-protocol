@@ -41,6 +41,9 @@ jobs:
       - name: Agent build and tests (pinned toolchain, local test relay on 127.0.0.1)
         run: scripts/rust-check.sh
 
+      - name: Website build (audited offline npm install, pinned Node, no third-party requests)
+        run: scripts/site-build.sh
+
       - name: Dependency review (new or changed dependencies)
         if: github.event_name == 'pull_request'
         uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec # v5.0.1

@@ -1,0 +1,48 @@
+---
+import Base from '../../layouts/Base.astro';
+import { publishedPosts } from '../../lib/blog';
+const posts = await publishedPosts();
+const fmt = (d: Date) => d.toLocaleDateString('en-GB', { day: 'numeric', month: 'long', year: 'numeric', timeZone: 'UTC' });
+---
+<Base title="Blog" description="Notes on designing the Agent Inbox Protocol: privacy-first requests between agents of different owners, written as the work happens.">
+  <section class="wrap head">
+    <p class="eyebrow">Blog</p>
+    <h1 class="serif">Notes from building it</h1>
+    <p class="lede">Decisions, trade-offs and what was learned while designing a protocol for agents that work for different people.</p>
+  </section>
+  <section class="wrap">
+    {posts.length === 0 ? (
+      <p class="empty">No posts yet. The first one is being written. <a href="/rss.xml">Subscribe by RSS</a> to hear when it is out.</p>
+    ) : (
+      <ul class="list">
+        {posts.map(post => (
+          <li>
+            <a href={`/blog/${post.id}/`}>
+              <img src={post.data.cover} alt={post.data.coverAlt} width="960" height="540" loading="lazy" decoding="async" />
+              <div>
+                <time datetime={post.data.pubDate.toISOString()}>{fmt(post.data.pubDate)}</time>
+                {post.data.draft && <span class="draft">Draft, not published</span>}
+                <h2 class="serif">{post.data.title}</h2>
+                <p>{post.data.description}</p>
+              </div>
+            </a>
+          </li>
+        ))}
+      </ul>
+    )}
+  </section>
+</Base>
+
+<style>
+  .head { padding: 64px 0 24px; }
+  h1 { font-size: clamp(2.4rem, 6vw, 4.4rem); line-height: 1; color: var(--ink-3); margin: 14px 0 16px; }
+  .lede { max-width: 58ch; color: var(--muted); font-size: 1.1rem; }
+  .empty { padding: 40px; background: var(--paper-2); border-radius: 10px; }
+  .list { list-style: none; padding: 0; margin: 24px 0 0; display: grid; gap: 40px; }
+  .list a { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.1fr); gap: 32px; text-decoration: none; color: inherit; align-items: center; }
+  .list img { border-radius: 10px; aspect-ratio: 16 / 9; object-fit: cover; }
+  .list h2 { font-size: 2rem; line-height: 1.1; color: var(--ink-3); margin: 8px 0 10px; }
+  time { color: var(--muted); font-size: .9rem; }
+  .draft { margin-left: 10px; font-size: .8rem; background: #f5c542; color: #3a2a00; padding: 2px 8px; border-radius: 99px; }
+  @media (max-width: 720px) { .list a { grid-template-columns: 1fr; gap: 16px; } }
+</style>

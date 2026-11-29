@@ -148,12 +148,27 @@ it. No other ecosystem gets this admission.
 | MPL-2.0 | `lightningcss` and its 11 platform binaries | CSS tooling that Vite 8, and so Astro 7, requires at build time |
 | LGPL-3.0-or-later | `@img/sharp-libvips-*` (10 platforms), `@img/sharp-wasm32`, `@img/sharp-win32-{arm64,ia32,x64}` | Native image library of `sharp`, an optional Astro dependency that npm always records in the lock |
 
-Conditions, checked by the website's build rather than by this gate:
+Conditions:
 
-- **Build-only.** Nothing under a copyleft licence is shipped to visitors. The
-  site build fails if any file from these packages appears in the built output.
-- **Never executed (LGPL).** The site uses Astro's passthrough image service, and
-  its build fails if anything loads `sharp`.
+- **Build-only (MPL).** Nothing under a copyleft licence is shipped to visitors.
+  The website build records which source modules and asset sources went into each
+  output of the browser bundle and of the page-rendering build, and fails if any
+  comes from these packages. It also fails on a file in the output whose name is
+  not an output of the bundler, a copy of a file in `site/public/` or a rendered
+  route. Those two checks cover what the bundler emitted; build tooling that runs
+  without contributing to an output is not observed by them.
+- **Never installed (LGPL).** `sharp` and every `@img/*` package are listed in
+  `npm_not_installed`. They stay in the lock, because npm records every optional
+  dependency there, and the audit verifies their tarballs and licences like any
+  other. The audited install does not hand their bytes to npm, so npm skips them
+  as unavailable optional packages. A listed package must be optional wherever it
+  appears in the lock, and the install fails if one is present afterwards. Nothing
+  in the build can execute a package that is not on disk. The site uses Astro's
+  passthrough image service, which does not need `sharp`, and a guard on the build
+  also refuses `sharp` by name.
+- **Exact output.** The build fails unless the output matches
+  `site/dist-manifest.json` byte for byte: the SHA-256 of every file, reviewed with
+  the change that produced it. A deploy uses that reviewed output.
 
 ### Recognised but not allowed
 

@@ -1,0 +1,256 @@
+#!/usr/bin/env python3
+"""Load every built page of the website in headless Chrome, inside a network namespace that
+has only loopback, and fail on any request a page makes to another origin or any cookie.
+
+Run it through scripts/loopback-only.sh. It first checks the boundary itself: the only
+network interface is loopback and a connection to an outside address fails as unreachable,
+so a request to another host is attempted at most, never sent. Chrome's network log
+records each attempted request with the origin that initiated it. Requests initiated by a
+page (its scripts, styles, images, fetches, including code loaded late, such as the home
+page's ink field) must all go to the local server. Chrome's own background traffic is
+initiated by no origin and is not the page's. Each page gets a virtual time budget so idle
+callbacks and timers run.
+
+Each page load must positively succeed: Chrome exits 0 with a complete network log, the
+local server answered the page itself with 200 and every request the page made with 200,
+and the rendered DOM carries the page's own <title> and the result of a probe. The probe is
+one inline script that the test server appends to HTML responses; near the end of the load
+it reads document.cookie and writes it, with the page address, into the DOM.
+
+Cookies, three ways: no Cookie or Set-Cookie header in the network log; an empty
+document.cookie at the end of the load (cookies set by script, session cookies included);
+and no row in the profile's cookie database after Chrome exits (persistent cookies).
+Other browser storage (localStorage, IndexedDB) is not checked.
+
+Before the site, the same instrument runs on a synthetic control page that requests an
+image by host name, an image by IP address, makes a delayed fetch, and sets a session and a
+persistent cookie; if the check does not catch all of them, it fails as an instrument
+failure, so a broken instrument cannot pass the site.
+
+Usage: loopback-only.sh site-browser-check.py DIST_DIR   (CHROME overrides the browser)
+Exit 0 clean, 1 findings, 2 the instrument could not run or failed its control.
+"""
+import errno
+import functools
+import html
+import http.server
+import io
+import json
+import os
+import re
+import shutil
+import socket
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import threading
+from pathlib import Path
+
+CHROME_FLAGS = [
+    "--headless=new", "--no-sandbox", "--disable-gpu", "--use-angle=swiftshader",
+    "--enable-unsafe-swiftshader", "--no-first-run", "--no-default-browser-check",
+    "--disable-background-networking", "--disable-component-update", "--disable-sync",
+    "--disable-default-apps", "--disable-extensions",
+    "--disable-features=Translate,OptimizationHints,MediaRouter,DialMediaRouteProvider,"
+    "AutofillServerCommunication,CertificateTransparencyComponentUpdater",
+    "--virtual-time-budget=15000",
+]
+PROBE = (b"<script>setTimeout(function(){document.documentElement.setAttribute('data-aip-probe',"
+         b"JSON.stringify({cookie:document.cookie,href:location.href}))},12000)</script>")
+PROBE_RE = re.compile(r'data-aip-probe="([^"]*)"')
+TITLE_RE = re.compile(r"<title>(.*?)</title>", re.S)
+
+
+class InstrumentFailure(Exception):
+    pass
+
+
+def check_boundary():
+    """The process must be in a network namespace with loopback only."""
+    names = sorted(name for _, name in socket.if_nameindex())
+    if names != ["lo"]:
+        raise InstrumentFailure(f"not in a loopback-only network namespace (interfaces: {', '.join(names)}); "
+                                "run through scripts/loopback-only.sh")
+    probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    probe.settimeout(3)
+    try:
+        probe.connect(("192.0.2.10", 80))  # TEST-NET-1: never a real host
+        raise InstrumentFailure("an outside address is reachable from the check")
+    except OSError as exc:
+        if exc.errno != errno.ENETUNREACH:
+            raise InstrumentFailure(f"outside connection failed other than as unreachable ({exc})") from None
+    finally:
+        probe.close()
+
+
+class Handler(http.server.SimpleHTTPRequestHandler):
+    """Static files from the served directory; HTML gets the probe appended; every answer is recorded."""
+    served = []
+
+    def log_message(self, *args):
+        pass
+
+    def log_request(self, code="-", size="-"):
+        Handler.served.append((self.path.split("?", 1)[0], int(code) if str(code).isdigit() else 0))
+
+    def send_head(self):
+        path = Path(self.translate_path(self.path))
+        if path.is_dir():
+            path = path / "index.html"
+        if path.suffix != ".html" or not path.is_file():
+            return super().send_head()
+        body = path.read_bytes()
+        body = body.replace(b"</body>", PROBE + b"</body>", 1) if b"</body>" in body else body + PROBE
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        return io.BytesIO(body)
+
+
+def serve(directory):
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(Handler, directory=str(directory)))
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server, f"http://127.0.0.1:{server.server_address[1]}"
+
+
+def chrome_binary():
+    for candidate in (os.environ.get("CHROME"), "google-chrome", "google-chrome-stable", "chromium", "chromium-browser"):
+        if candidate and shutil.which(candidate):
+            return shutil.which(candidate)
+    return None
+
+
+def load(chrome, url, work):
+    """Load one page. Returns a dict: page-initiated requests, cookie headers, probe, title, cookie rows, served."""
+    log, profile = work / "net.json", work / "profile"
+    shutil.rmtree(profile, ignore_errors=True)
+    log.unlink(missing_ok=True)
+    Handler.served = []
+    run = subprocess.run([chrome, *CHROME_FLAGS, f"--user-data-dir={profile}", f"--log-net-log={log}",
+                          "--dump-dom", url], capture_output=True, text=True, timeout=120, check=False)
+    if run.returncode != 0:
+        raise InstrumentFailure(f"{url}: Chrome exited with status {run.returncode}")
+    try:
+        data = json.loads(log.read_text())
+        start_job = data["constants"]["logEventTypes"]["URL_REQUEST_START_JOB"]
+    except (OSError, ValueError, KeyError) as exc:
+        raise InstrumentFailure(f"{url}: Chrome's network log is missing or incomplete ({exc.__class__.__name__})") from None
+    requests, cookie_headers = [], []
+    for event in data.get("events", []):
+        params = event.get("params") or {}
+        if event.get("type") == start_job and isinstance(params.get("url"), str):
+            initiator = params.get("initiator")
+            if initiator and initiator != "not an origin":
+                requests.append(params["url"])
+        for header in params.get("headers", []) if isinstance(params.get("headers"), list) else []:
+            if isinstance(header, str) and header.lower().startswith(("set-cookie:", "cookie:")):
+                cookie_headers.append(header.split(":", 1)[0])
+    probe = PROBE_RE.search(run.stdout)
+    title = TITLE_RE.search(run.stdout)
+    rows = []
+    db = profile / "Default" / "Cookies"
+    if db.exists():
+        with sqlite3.connect(f"file:{db}?mode=ro", uri=True) as con:
+            rows = [name for (name,) in con.execute("SELECT name FROM cookies")]
+    return {"requests": requests, "cookie_headers": cookie_headers,
+            "probe": json.loads(html.unescape(probe.group(1))) if probe else None,
+            "title": html.unescape(title.group(1)).strip() if title else None,
+            "cookie_rows": rows, "served": list(Handler.served)}
+
+
+def foreign(requests, origin):
+    return sorted({url for url in requests if not url.startswith(origin + "/") and url != origin})
+
+
+def run_control(chrome, work):
+    control = work / "control"
+    control.mkdir()
+    (control / "index.html").write_text(
+        "<!doctype html><html><head><title>aip control</title></head><body>"
+        '<img src="https://example.com/control.png"><img src="http://192.0.2.10/control-ip.png">'
+        "<script>document.cookie = 'aip_session=1; path=/'; document.cookie = 'aip_persist=1; max-age=3600; path=/';"
+        "setTimeout(() => fetch('https://example.org/control').catch(() => {}), 800)</script>"
+        "</body></html>")
+    server, origin = serve(control)
+    try:
+        got = load(chrome, origin + "/index.html", work)
+    finally:
+        server.shutdown()
+    expected = {"https://example.com/control.png", "http://192.0.2.10/control-ip.png", "https://example.org/control"}
+    missing = []
+    if not expected <= set(foreign(got["requests"], origin)):
+        missing.append(f"outside requests ({foreign(got['requests'], origin)})")
+    if not got["probe"] or "aip_session=1" not in got["probe"]["cookie"]:
+        missing.append("script-set cookies in document.cookie")
+    if "aip_persist" not in got["cookie_rows"]:
+        missing.append("the persistent cookie in the profile's cookie database")
+    if got["title"] != "aip control" or ("/index.html", 200) not in got["served"]:
+        missing.append("a successful load of the control page")
+    if missing:
+        raise InstrumentFailure("the control page's " + "; ".join(missing) + " were not observed")
+    print("site browser check: control page: 3 outside requests attempted (host names and an IP address) "
+          "and observed, session and persistent cookies observed")
+
+
+def main():
+    if len(sys.argv) != 2:
+        print("usage: site-browser-check.py DIST_DIR", file=sys.stderr)
+        return 2
+    dist = Path(sys.argv[1]).resolve()
+    chrome = chrome_binary()
+    pages = sorted(p.relative_to(dist).as_posix() for p in dist.rglob("*.html")) if dist.is_dir() else []
+    problems, total = [], 0
+    try:
+        if not chrome:
+            raise InstrumentFailure("no Chrome or Chromium found (set CHROME)")
+        if not pages:
+            raise InstrumentFailure(f"no pages in {dist}")
+        check_boundary()
+        print("site browser check: running in a network namespace with loopback only; outside addresses unreachable")
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            run_control(chrome, work)
+            server, origin = serve(dist)
+            try:
+                for page in pages:
+                    path = "/" + page
+                    expected_title = TITLE_RE.search((dist / page).read_text())
+                    got = load(chrome, origin + path, work)
+                    total += len(got["requests"])
+                    if (path, 200) not in got["served"]:
+                        problems.append(f"{page}: the page itself was not served with 200")
+                    if not expected_title or got["title"] != html.unescape(expected_title.group(1)).strip():
+                        problems.append(f"{page}: the rendered page does not carry its own title")
+                    if not got["probe"] or got["probe"].get("href") != origin + path:
+                        problems.append(f"{page}: the probe did not run on this page, so the load is not proven")
+                    elif got["probe"]["cookie"]:
+                        problems.append(f"{page}: document.cookie is not empty")
+                    for outside in foreign(got["requests"], origin):
+                        problems.append(f"{page}: requested {outside}")
+                    for served, code in got["served"]:
+                        if code != 200 and served != "/favicon.ico":
+                            problems.append(f"{page}: {served} answered {code}")
+                    if got["cookie_headers"]:
+                        problems.append(f"{page}: cookie header(s) seen: {', '.join(sorted(set(got['cookie_headers'])))}")
+                    if got["cookie_rows"]:
+                        problems.append(f"{page}: {len(got['cookie_rows'])} cookie(s) in the browser's cookie database")
+                    if page == "index.html" and not any("/_astro/ink-field" in u for u in got["requests"]):
+                        problems.append("index.html: the deferred ink-field code was not loaded, so late requests were not observed")
+            finally:
+                server.shutdown()
+    except InstrumentFailure as exc:
+        print(f"site browser check FAILED (instrument): {exc}", file=sys.stderr)
+        return 2
+    if problems:
+        print("site browser check FAILED:\n- " + "\n- ".join(problems), file=sys.stderr)
+        return 1
+    print(f"site browser check: {len(pages)} page(s), each served with 200 and rendered with its own title; "
+          f"{total} request(s) initiated by pages, all to the local server and answered 200; deferred home page "
+          f"code loaded; no cookie headers, empty document.cookie and no stored cookie on every page")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

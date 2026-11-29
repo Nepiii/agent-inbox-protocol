@@ -1,0 +1,64 @@
+#!/usr/bin/env python3
+"""Negative controls for scripts/site-browser-check.py: each synthetic site breaks one
+condition and must fail with exit 1; a clean one must pass. Run inside the boundary:
+    scripts/loopback-only.sh python3 -I scripts/site-browser-check-test.py
+"""
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+CHECK = Path(__file__).resolve().parent / "site-browser-check.py"
+HOME = ('<!doctype html><html><head><title>Home</title></head><body>{body}'
+        '<script type="module" src="/_astro/ink-field.js"></script></body></html>')
+CASES = {
+    "clean": ({}, 0, None),
+    "outside image": ({"index.html": HOME.format(body='<img src="https://example.com/x.png">')}, 1, "requested https://example.com/x.png"),
+    "late outside fetch": ({"docs/index.html": '<!doctype html><html><head><title>Docs</title></head><body>'
+                            "<script>setTimeout(() => fetch('http://192.0.2.20/late').catch(() => {}), 5000)</script></body></html>"},
+                           1, "requested http://192.0.2.20/late"),
+    "session cookie": ({"docs/index.html": '<!doctype html><html><head><title>Docs</title></head><body>'
+                        "<script>document.cookie = 'a=1; path=/'</script></body></html>"}, 1, "document.cookie is not empty"),
+    "persistent cookie": ({"docs/index.html": '<!doctype html><html><head><title>Docs</title></head><body>'
+                           "<script>document.cookie = 'a=1; max-age=600; path=/'</script></body></html>"},
+                          1, "cookie(s) in the browser's cookie database"),
+    "missing asset": ({"docs/index.html": '<!doctype html><html><head><title>Docs</title></head><body>'
+                       '<img src="/missing.png"></body></html>'}, 1, "/missing.png answered 404"),
+    "page that ends elsewhere": ({"docs/index.html": '<!doctype html><html><head><title>Docs</title></head><body>'
+                                  "<script>location.replace('/')</script></body></html>"},
+                                 1, "docs/index.html: the rendered page does not carry its own title"),
+    "deferred code not loaded": ({"index.html": '<!doctype html><html><head><title>Home</title></head><body></body></html>'},
+                                 1, "deferred ink-field code was not loaded"),
+}
+
+
+def site(root, overrides):
+    files = {"index.html": HOME.format(body="<p>home</p>"), "_astro/ink-field.js": "export {};\n",
+             "docs/index.html": '<!doctype html><html><head><title>Docs</title></head><body><p>docs</p></body></html>'}
+    files.update(overrides)
+    for rel, text in files.items():
+        path = root / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+
+
+def main():
+    failures = []
+    for name, (overrides, code, needle) in CASES.items():
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            site(root, overrides)
+            run = subprocess.run([sys.executable, "-I", str(CHECK), str(root)], capture_output=True, text=True, timeout=600)
+            ok = run.returncode == code and (needle is None or needle in run.stderr)
+            print(f"{'ok' if ok else 'FAIL'}: {name}: exit {run.returncode}")
+            if not ok:
+                failures.append(f"{name}: expected exit {code} with {needle!r}, got {run.returncode}: {run.stderr[-400:]}")
+    if failures:
+        print("site browser check controls FAILED:\n- " + "\n- ".join(failures), file=sys.stderr)
+        return 1
+    print(f"site browser check controls: {len(CASES)} synthetic site(s), each condition caught")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
