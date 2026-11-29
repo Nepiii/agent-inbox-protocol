@@ -2,10 +2,13 @@
 //!
 //! This crate implements pairing and the encrypted exchange of sections 3 to 5. All
 //! cryptography is done by `matrix-sdk-crypto`; this crate contains none.
-//! Rules, facts and approval (sections 6 to 8) are not implemented here.
+//! [`inbox`] decides what to do with an authenticated request (sections 6 to 8, up to the
+//! composed reply) and is independent of the transport. Approval and the release gate
+//! (8.4, 8.5) are not implemented yet.
 
 pub mod agent;
 pub mod envelope;
+pub mod inbox;
 pub mod pairing;
 mod storedir;
 pub mod transport;
