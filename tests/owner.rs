@@ -57,6 +57,7 @@ impl AlertSurface for Alerts {
 enum Out {
     Reply(String),
     Refusal(String),
+    Unsupported(String),
 }
 
 /// The test's clock: a fixed start plus tokio's (paused) time.
@@ -104,8 +105,11 @@ struct Wire {
     slow_disk: Option<std::time::Duration>,
     /// When stored ciphertext was deleted.
     pruned_at: Vec<OffsetDateTime>,
-    /// Requests that taking in found unsupported, as (pairing, request ID).
-    unsupported: Vec<(String, String)>,
+    /// `unsupported` answers staged on the line, as (pairing, request ID, deadline).
+    staged: Vec<(String, String, OffsetDateTime)>,
+    /// If set: taking in stages this `unsupported` answer, with this deadline, before
+    /// it does anything else (as the agent does when it sees such a request).
+    take_in_stages: Option<(String, OffsetDateTime)>,
     /// News that the relay has only from a certain time on.
     later: VecDeque<(OffsetDateTime, Vec<Value>, bool)>,
     /// While set: delivering stored ciphertext does not finish. Listening still works.
@@ -155,7 +159,13 @@ impl Outbox for Recorder {
     }
     async fn commit_refusal(&mut self, refusal: Refusal<'_>) -> Result<Handoff, NotCommitted> {
         self.check(refusal.not_after()).await?;
-        let sent = Out::Refusal(refusal.take().into());
+        let unsupported = refusal.kind() == agent_inbox::release::Answer::Unsupported;
+        let id: String = refusal.take().into();
+        let sent = if unsupported {
+            Out::Unsupported(id)
+        } else {
+            Out::Refusal(id)
+        };
         let mut wire = self.wire.borrow_mut();
         wire.out.push(sent);
         if let Some(until) = wire.refusals_stored_until {
@@ -190,6 +200,10 @@ impl Channel for Recorder {
                 wire.stored_until = Some(until);
                 wire.version.send_modify(|v| *v += 1);
             }
+            if let Some((id, until)) = wire.take_in_stages.take() {
+                wire.staged.push((PEER.into(), id, until));
+                wire.version.send_modify(|v| *v += 1);
+            }
         }
         while_stalled(|| self.wire.borrow().take_in_stalled).await;
         Ok(requests
@@ -199,9 +213,6 @@ impl Channel for Recorder {
                 message,
             })
             .collect())
-    }
-    fn unsupported(&mut self) -> Vec<(String, String)> {
-        std::mem::take(&mut self.wire.borrow_mut().unsupported)
     }
     async fn revoke(&mut self, _: &str) -> Result<(), String> {
         let mut wire = self.wire.borrow_mut();
@@ -247,10 +258,18 @@ impl Line for Kept {
     }
     fn next_deadline(&self) -> Option<OffsetDateTime> {
         let wire = self.wire.borrow();
-        match wire.stored_until {
+        let stored = match wire.stored_until {
             Some(_) if wire.revoked => Some(OffsetDateTime::UNIX_EPOCH),
             until => until,
-        }
+        };
+        let staged = wire.staged.iter().map(|(_, _, until)| *until).min();
+        [stored, staged].into_iter().flatten().min()
+    }
+    fn take_unsupported(&self) -> Vec<(String, String, OffsetDateTime)> {
+        let now = self.clock.now();
+        let mut staged = std::mem::take(&mut self.wire.borrow_mut().staged);
+        staged.retain(|(_, _, until)| now < *until);
+        staged
     }
     async fn prune(&self) {
         let due = {
@@ -901,7 +920,8 @@ async fn owed_answers_are_dropped_when_their_pairing_is_halted() {
         {
             let mut wire = b.wire.borrow_mut();
             wire.stalled = true;
-            wire.unsupported.push((PEER.into(), "req-u1".into()));
+            wire.staged
+                .push((PEER.into(), "req-u1".into(), at("2030-02-12T10:35:00Z")));
             wire.later
                 .push_back((at("2030-02-12T10:30:00Z"), vec![refused.clone()], false));
             wire.later
@@ -915,6 +935,52 @@ async fn owed_answers_are_dropped_when_their_pairing_is_halted() {
         assert_eq!(count, owed, "at {stop}: {:?}", b.owner.owed());
         assert!(b.out().is_empty());
     }
+}
+
+/// Taking in stages an `unsupported` answer whose deadline was fixed earlier (10:32,
+/// for a request seen before this taking-in began at 10:30), and then waits for the
+/// relay for ever. The answer is owed meanwhile and gone at 10:32, not at the 10:35 a
+/// fresh deadline would give, while taking in is still stuck; when taking in finishes later, it is
+/// not owed again with a new deadline, and nothing is sent for it. With the relay
+/// healthy, the same staged answer goes out as `unsupported`, not as a refusal
+/// (positive control).
+#[tokio::test(start_paused = true)]
+async fn a_staged_unsupported_answer_keeps_its_first_deadline() {
+    let mut b = bench("staged-deadline");
+    {
+        let mut wire = b.wire.borrow_mut();
+        wire.stalled = true;
+        wire.take_in_stalled = true;
+        wire.take_in_stages = Some(("req-u1".into(), at("2030-02-12T10:32:00Z")));
+        wire.later
+            .push_back((at("2030-02-12T10:30:00Z"), Vec::new(), false));
+    }
+    let owed = |b: &Bench| b.owner.owed().len() + usize::from(b.owner.answer_in_hand());
+    assert!(run_until(&mut b, "2030-02-12T10:31:59Z").await);
+    assert_eq!(
+        owed(&b),
+        1,
+        "positive control: owed while taking in is stuck"
+    );
+    assert!(run_until(&mut b, "2030-02-12T10:32:01Z").await);
+    assert_eq!(owed(&b), 0, "kept past its deadline");
+    {
+        let mut wire = b.wire.borrow_mut();
+        wire.take_in_stalled = false;
+        wire.stalled = false;
+    }
+    assert!(run_until(&mut b, "2030-02-12T11:00:00Z").await);
+    assert_eq!(owed(&b), 0, "owed again after taking in finished");
+    assert!(b.out().is_empty(), "{:?}", b.out());
+
+    let mut b = bench("staged-healthy");
+    b.wire.borrow_mut().take_in_stages = Some(("req-u2".into(), at("2030-02-12T10:35:00Z")));
+    b.wire
+        .borrow_mut()
+        .later
+        .push_back((at("2030-02-12T10:30:00Z"), Vec::new(), false));
+    assert!(run_until(&mut b, "2030-02-12T10:31:00Z").await);
+    assert_eq!(b.out(), [Out::Unsupported("req-u2".into())]);
 }
 
 /// A hand-over that was cut off at a deadline leaves the approved reply as it was: when

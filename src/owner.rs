@@ -51,11 +51,6 @@ pub trait Channel: Outbox {
     ) -> impl Future<Output = Result<Vec<Incoming>, String>>;
     /// Revokes a pairing locally, at once.
     fn revoke(&mut self, pairing_id: &str) -> impl Future<Output = Result<(), String>>;
-    /// Requests taken in since this was last called that have a usable ID but a
-    /// version or extension this agent does not support, as (pairing, request ID).
-    /// They are owed an `unsupported` answer, which the owner hands over like a
-    /// refusal.
-    fn unsupported(&mut self) -> Vec<(String, String)>;
 }
 
 /// What can be done with the relay and with the ciphertext stored for it (G10b) while
@@ -69,9 +64,15 @@ pub trait Line: Clone {
     /// Deletes stored ciphertext that is due, then offers the rest to the relay. No
     /// delivery is begun for an entry that is due or whose pairing is gone.
     fn deliver(&self) -> impl Future<Output = Result<(), String>>;
-    /// The earliest time at which something stored is due for deletion. At once, if
-    /// its pairing is gone.
+    /// The earliest time at which something stored is due for deletion (at once, if
+    /// its pairing is gone), or at which a staged `unsupported` answer expires.
     fn next_deadline(&self) -> Option<OffsetDateTime>;
+    /// Requests seen while taking in that have a usable ID but a version or extension
+    /// this agent does not support, as (pairing, request ID, deadline). Each is owed an
+    /// `unsupported` answer until its deadline, which was fixed when the request was
+    /// seen. Only those not yet expired are returned; each is returned once. Works
+    /// while the channel is taking in.
+    fn take_unsupported(&self) -> Vec<(String, String, OffsetDateTime)>;
     /// Deletes what is due: overdue, or for a pairing that is revoked or halted. Local:
     /// it does not wait for the relay. When it returns, the deletion is on stable
     /// storage; if it is dropped before, what it had not deleted is still reported by
@@ -364,6 +365,7 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
         loop {
             // What is due is destroyed first: held replies, then stored ciphertext.
             // Neither needs the relay.
+            self.owe_unsupported();
             self.expire();
             line.prune().await;
             outcomes.borrow_and_update();
@@ -485,7 +487,9 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
                             if let Some(taken) = woken {
                                 break taken;
                             }
-                            self.desk.expire((self.clock)());
+                            let now = (self.clock)();
+                            owe_staged(&mut self.desk, &line, now);
+                            self.desk.expire(now);
                             self.desk.discard(|pairing| line.gone(pairing));
                             let mut pruning = pin!(line.prune());
                             let finished = std::future::poll_fn(|cx| {
@@ -500,6 +504,9 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
                             }
                         }
                     };
+                    // Whatever became of the taking-in, `unsupported` answers it staged
+                    // are owed now, with the deadline fixed when they were seen.
+                    self.owe_unsupported();
                     let Ok(requests) = taken else {
                         listen_after = Some((self.clock)() + RELAY_PAUSE);
                         continue;
@@ -654,18 +661,11 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
         })
     }
 
-    /// Notes an `unsupported` answer as owed for each such request the channel took in.
+    /// Notes an `unsupported` answer as owed for each such request the line staged.
     /// Local; handed over by [`Owner::settle`] like a refusal, within the same bound.
     fn owe_unsupported(&mut self) {
         let now = (self.clock)();
-        for (pairing_id, request_id) in self.channel.unsupported() {
-            if self.channel.pairing_active(&pairing_id) && !self.line.gone(&pairing_id) {
-                // The request was not parsed far enough to have a deadline that R3
-                // checked, so the short fallback applies.
-                let until = now + crate::inbox::NO_DEADLINE_GRACE;
-                self.desk.unsupported(&pairing_id, &request_id, until);
-            }
-        }
+        owe_staged(&mut self.desk, &self.line, now);
     }
 
     /// What became of replies since this was last asked (see [`Console::settled`]).
@@ -764,6 +764,18 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
             .set_reviewed(fact_id, reviewed)
             .map_err(OwnerError::Fact)?;
         Ok(self.settle().await)
+    }
+}
+
+/// Moves the `unsupported` answers the line staged onto the desk, each with the
+/// deadline it was given when its request was seen. One whose deadline has passed, or
+/// whose pairing is gone, is not owed. Needs only the desk and the line, so it can be
+/// done while the channel is taking in.
+fn owe_staged<L: Line>(desk: &mut Desk, line: &L, now: OffsetDateTime) {
+    for (pairing_id, request_id, until) in line.take_unsupported() {
+        if now < until && !line.gone(&pairing_id) {
+            desk.unsupported(&pairing_id, &request_id, until);
+        }
     }
 }
 

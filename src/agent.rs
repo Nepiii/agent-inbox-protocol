@@ -226,12 +226,49 @@ pub async fn plant_stored_ciphertext(
         .map_err(crypto_err)
 }
 
+/// Requests seen while taking in that are owed an `unsupported` answer, until an owner
+/// (or [`Agent::sync_once`]) takes them. Bounded like the owed answers themselves, and
+/// each with a deadline fixed when the request was seen: an entry is never kept, or
+/// handed on, past it.
+#[derive(Default)]
+pub(crate) struct Staged(Vec<(String, String, OffsetDateTime)>);
+
+impl Staged {
+    /// Stages one; `false` if the bound is reached (the request gets no answer).
+    fn push(&mut self, pairing_id: &str, request_id: &str, now: OffsetDateTime) -> bool {
+        self.0.retain(|(_, _, until)| now < *until);
+        if self.0.len() >= crate::release::MAX_OWED {
+            return false;
+        }
+        let until = now + crate::inbox::NO_DEADLINE_GRACE;
+        self.0
+            .push((pairing_id.to_owned(), request_id.to_owned(), until));
+        true
+    }
+
+    /// All that are not expired at `now`, once.
+    fn take(&mut self, now: OffsetDateTime) -> Vec<(String, String, OffsetDateTime)> {
+        let mut taken = std::mem::take(&mut self.0);
+        taken.retain(|(_, _, until)| now < *until);
+        taken
+    }
+
+    fn next_deadline(&self) -> Option<OffsetDateTime> {
+        self.0.iter().map(|(_, _, until)| *until).min()
+    }
+}
+
+fn lock<V>(m: &Mutex<V>) -> std::sync::MutexGuard<'_, V> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// The agent's line to the relay, for an owner's loop: everything that can be done
 /// with the relay and the stored ciphertext while the agent itself is busy. It shares
 /// the agent's transport and queue and none of its keys or pairing state.
 pub struct RelayLine<T> {
     transport: Arc<T>,
     queue: Queue,
+    staged: Arc<Mutex<Staged>>,
     since: Arc<Mutex<Option<String>>>,
     wait_ms: Arc<AtomicU32>,
     halted: Arc<AtomicBool>,
@@ -242,6 +279,7 @@ impl<T> Clone for RelayLine<T> {
         Self {
             transport: self.transport.clone(),
             queue: self.queue.clone(),
+            staged: self.staged.clone(),
             since: self.since.clone(),
             wait_ms: self.wait_ms.clone(),
             halted: self.halted.clone(),
@@ -309,7 +347,14 @@ impl<T: Transport> crate::owner::Line for RelayLine<T> {
         self.flush().await.map_err(|e| e.to_string())
     }
     fn next_deadline(&self) -> Option<OffsetDateTime> {
-        self.queue.next_deadline()
+        let staged = lock(&self.staged).next_deadline();
+        [self.queue.next_deadline(), staged]
+            .into_iter()
+            .flatten()
+            .min()
+    }
+    fn take_unsupported(&self) -> Vec<(String, String, OffsetDateTime)> {
+        lock(&self.staged).take(OffsetDateTime::now_utc())
     }
     async fn prune(&self) {
         // A failure stops the queue and with it the agent; nothing is delivered then.
@@ -379,9 +424,8 @@ pub struct Agent<T: Transport> {
     /// Authenticated replies and acknowledgements that arrived while an owner's loop
     /// was taking in requests ([`crate::owner::Channel`]).
     arrived: Vec<Received>,
-    /// Requests owed an `unsupported` answer, as (pairing, request ID), until the
-    /// caller of [`Agent::sync_apply`] takes them.
-    unsupported: Vec<(String, String)>,
+    /// Requests owed an `unsupported` answer, staged for the owner (see [`Staged`]).
+    staged: Arc<Mutex<Staged>>,
     /// How long one [`crate::owner::Channel::wait`] asks the relay to wait for news.
     wait_ms: Arc<AtomicU32>,
     refused_outgoing: AtomicUsize,
@@ -470,7 +514,7 @@ impl<T: Transport> Agent<T> {
             halted: Arc::new(AtomicBool::new(false)),
             outgoing,
             arrived: Vec::new(),
-            unsupported: Vec::new(),
+            staged: Arc::default(),
             wait_ms: Arc::new(AtomicU32::new(30_000)),
             refused_outgoing: AtomicUsize::new(0),
         };
@@ -1409,6 +1453,7 @@ impl<T: Transport> Agent<T> {
         RelayLine {
             transport: self.transport.clone(),
             queue: self.outgoing.clone(),
+            staged: self.staged.clone(),
             since: self.since.clone(),
             wait_ms: self.wait_ms.clone(),
             halted: self.halted.clone(),
@@ -1720,7 +1765,8 @@ impl<T: Transport> Agent<T> {
         let news = self.sync_wait(timeout_ms).await?;
         let received = self.sync_apply(news).await;
         // Without an owner, `unsupported` is answered here, after taking in.
-        for (pairing_id, request_id) in std::mem::take(&mut self.unsupported) {
+        let staged = lock(&self.staged).take(OffsetDateTime::now_utc());
+        for (pairing_id, request_id, _) in staged {
             let reply = Envelope::unsupported(TransactionId::new().as_str(), &request_id);
             self.enqueue(&pairing_id, &reply).await?;
         }
@@ -1827,7 +1873,15 @@ impl<T: Transport> Agent<T> {
                         // Owed an `unsupported` answer. Nothing is prepared or sent here:
                         // that could wait for the relay and hold up what else arrived.
                         Parsed::Unsupported { request_id } => {
-                            self.unsupported.push((pairing_id.clone(), request_id));
+                            let staged = lock(&self.staged).push(
+                                &pairing_id,
+                                &request_id,
+                                OffsetDateTime::now_utc(),
+                            );
+                            if staged {
+                                // Wakes an owner's timer to the new deadline.
+                                self.outgoing.touch();
+                            }
                         }
                         Parsed::Drop(why) => self.dropped.push(DropReason::Envelope(why)),
                         parsed => received.push(Received {
@@ -2221,9 +2275,17 @@ impl<T: Transport> crate::release::Outbox for Agent<T> {
     ) -> Result<crate::release::Handoff, crate::release::NotCommitted> {
         let pairing_id = refusal.pairing_id().to_owned();
         let not_after = refusal.not_after();
-        // Taken only at the moment of encryption, like a reply.
+        let kind = refusal.kind();
+        // Taken only at the moment of encryption, like a reply. The answer on the wire
+        // is the one the permit names.
         let content = || {
-            let envelope = Envelope::refusal(TransactionId::new().as_str(), refusal.take());
+            let id = TransactionId::new();
+            let envelope = match kind {
+                crate::release::Answer::Refusal => Envelope::refusal(id.as_str(), refusal.take()),
+                crate::release::Answer::Unsupported => {
+                    Envelope::unsupported(id.as_str(), refusal.take())
+                }
+            };
             envelope.content().to_string()
         };
         self.commit_for_release(&pairing_id, content, not_after)
@@ -2292,10 +2354,6 @@ impl<T: Transport> crate::owner::Channel for Agent<T> {
         Agent::revoke(self, pairing_id)
             .await
             .map_err(|e| e.to_string())
-    }
-
-    fn unsupported(&mut self) -> Vec<(String, String)> {
-        std::mem::take(&mut self.unsupported)
     }
 }
 
@@ -2392,6 +2450,36 @@ fn state_err(e: impl std::fmt::Display) -> AgentError {
 
 #[cfg(test)]
 mod tests {
+    /// Staging of `unsupported` answers is bounded where it starts, and each keeps the
+    /// deadline it got when its request was seen: taken late, an expired one is gone,
+    /// not given a new deadline.
+    #[test]
+    fn staged_unsupported_answers_are_bounded_and_keep_their_first_deadline() {
+        use super::Staged;
+        let t0 = OffsetDateTime::UNIX_EPOCH + time::Duration::days(20_000);
+        let grace = crate::inbox::NO_DEADLINE_GRACE;
+        let mut staged = Staged::default();
+        for n in 0..crate::release::MAX_OWED {
+            assert!(staged.push("pairing-0001", &format!("req-{n}"), t0), "{n}");
+        }
+        assert!(!staged.push("pairing-0001", "req-overflow", t0));
+        assert_eq!(staged.next_deadline(), Some(t0 + grace));
+        // Taken just before the deadline: all there, with the first deadline.
+        let taken = staged.take(t0 + grace - time::Duration::seconds(1));
+        assert_eq!(taken.len(), crate::release::MAX_OWED);
+        assert!(taken.iter().all(|(_, _, until)| *until == t0 + grace));
+        assert!(staged.take(t0).is_empty(), "taken twice");
+        // Staged, then taken late: nothing.
+        assert!(staged.push("pairing-0001", "req-late", t0));
+        assert!(staged.take(t0 + grace).is_empty());
+        assert_eq!(staged.next_deadline(), None);
+        // Room again once expired entries are gone.
+        for n in 0..crate::release::MAX_OWED {
+            assert!(staged.push("pairing-0001", &format!("old-{n}"), t0));
+        }
+        assert!(staged.push("pairing-0001", "after-expiry", t0 + grace));
+    }
+
     use ruma::{events::ToDeviceEventType, user_id, OwnedUserId};
 
     use super::*;

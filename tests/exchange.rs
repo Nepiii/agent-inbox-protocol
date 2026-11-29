@@ -2992,6 +2992,41 @@ async fn a_running_owner_deletes_ciphertext_stored_mid_step_and_keeps_listening(
     assert!(alice.agent.sync_once(500).await.unwrap().is_empty());
 }
 
+/// The running owner answers a request in an unsupported version with exactly the
+/// content-free `unsupported` answer for that request, not with the uniform refusal.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_running_owner_answers_an_unsupported_request_with_unsupported() {
+    let mut alice = party("unsup-ok", "alice").await;
+    let mut bob = party("unsup-ok", "bob").await;
+    let (pa, pb) = pair(&mut alice, &mut bob).await;
+    let Desked { mut owner, .. } = desked_live(bob, &pb);
+    let mut future = Envelope::request(request_now(
+        "req-v1",
+        "fact.lookup",
+        time::Duration::hours(1),
+    ))
+    .content()
+    .clone();
+    future["aip"] = json!("9.9");
+    alice
+        .agent
+        .send_unguarded(&pa, &Envelope::raw(future))
+        .await
+        .unwrap();
+    let mut quiet = Quiet;
+    let running = tokio::time::timeout(Duration::from_secs(4), owner.run(&mut quiet, real_sleep));
+    assert!(running.await.is_err(), "the loop ended by itself");
+    let (in_reply_to, task) = one_reply(&mut alice).await;
+    assert_eq!(in_reply_to, "req-v1");
+    let mut expected = Envelope::unsupported("any", "req-v1").content()["body"]["task"].clone();
+    expected["id"] = task["id"].clone();
+    assert_eq!(task, expected, "not exactly the unsupported answer");
+    assert!(
+        alice.agent.sync_once(300).await.unwrap().is_empty(),
+        "answered twice"
+    );
+}
+
 /// Carol's request is in a version Bob does not support, so it is owed an `unsupported`
 /// answer; preparing that answer waits for the relay to take the room key for Carol's
 /// device, which it never does. (Receiving Carol's request is not stalled: the agent

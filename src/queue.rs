@@ -345,6 +345,11 @@ impl Queue {
             .unwrap_or_else(|_| Err("the store was not written".into()))
     }
 
+    /// Wakes whoever waits for a change of the queue, without changing it.
+    pub fn touch(&self) {
+        self.changed();
+    }
+
     fn changed(&self) {
         self.0.version.send_modify(|v| *v += 1);
     }
