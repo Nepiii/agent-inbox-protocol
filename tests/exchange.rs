@@ -2713,7 +2713,9 @@ async fn undelivered_ciphertext_is_bounded_by_its_deadline_and_its_pairing() {
         dir,
     } = bob;
     let now = time::OffsetDateTime::now_utc;
-    let soon = now() + time::Duration::seconds(3);
+    // Far enough off that the positive controls below (a sync, a restart with a login)
+    // finish before it on a slow runner; the test then waits for the deadline itself.
+    let soon = now() + time::Duration::seconds(30);
 
     tap.interrupt(Some("/send/m.room.encrypted/"));
     assert_eq!(
@@ -2739,6 +2741,10 @@ async fn undelivered_ciphertext_is_bounded_by_its_deadline_and_its_pairing() {
     // The queue is in the store: it is there again after a restart.
     drop(agent);
     let agent = open(&account, &tap, &dir).await;
+    assert!(
+        now() < soon,
+        "the controls ran past the deadline: the runner is too slow for them"
+    );
     assert_eq!(agent.pending_outgoing(), 1);
     drop(agent);
     assert_eq!(in_store(&dir).await, 1, "positive control for the reader");
@@ -2747,7 +2753,9 @@ async fn undelivered_ciphertext_is_bounded_by_its_deadline_and_its_pairing() {
     // entry before it asks the relay anything. To show the order, the relay answers
     // nothing: the start gets as far as its first relay call and stays there. At that
     // point the entry is already gone from the store, read from the store itself.
-    tokio::time::sleep(Duration::from_secs(4)).await;
+    let past = (soon - now() + time::Duration::seconds(1)).max(time::Duration::ZERO);
+    tokio::time::sleep(Duration::from_secs_f64(past.as_seconds_f64())).await;
+    assert!(now() > soon);
     tap.hang(Some("/_matrix/"));
     let passphrase = common::passphrase();
     let starting = Agent::open(
