@@ -466,12 +466,45 @@ state, in this order, and yields exactly one result:
   the library has taken the snapshot inside that section. There is no queue of gated
   plaintext replies: anything waiting to be sent is either a release item that has not
   yet passed the gate, or ciphertext.
+- G10a. **After the hand-over.** From the moment the library has taken the snapshot the
+  agent keeps no plaintext of that reply and no approval record for it, whatever happens
+  next: the ciphertext may be stored and delivered later, or it may turn out that it
+  could not be stored. In neither case is the reply encrypted or released a second
+  time. If the ciphertext could not be stored, the owner is told that the outcome is
+  uncertain. A hand-over that fails or is abandoned before the library has taken the
+  snapshot leaves the item and its approval record as they were. Delivery of the
+  ciphertext to the relay is not part of the critical section and MUST NOT be waited
+  for inside it.
+- G10b. **Undelivered ciphertext.** Encrypted events that the relay has not yet accepted
+  are kept only in the agent's encrypted local store (section 4). An entry holds the
+  encrypted event for the paired device and what is needed to route it (pairing, room,
+  transaction ID, deadline); it never holds plaintext, keys or fact text. An entry is
+  deleted when the relay confirms delivery, when the `expiresAt` of the request it
+  answers is reached, and when its pairing is revoked or halted; an encrypted event
+  that answers no request with a deadline (`received`, `unsupported`) is deleted after
+  5 minutes. A deleted entry is never delivered. The number of entries is bounded
+  (64 in the reference implementation); at the bound nothing further is handed over,
+  and replies stay held under G6 to G8. An entry that cannot be delivered MUST NOT stop
+  the agent from receiving.
 - G11. The bytes encrypted are the snapshot that was checked, for the pairing G1
   checked. The reply is not re-serialised, re-composed or re-read from an editable
   store between the check and the hand-over.
-- G12. A held item is re-evaluated whenever the owner approves or declines, when a rule
-  or the pairing changes, and at `expiresAt`. A uniform refusal sent by the gate is
-  itself subject to G1 and G2.
+- G12. A held item is re-evaluated whenever the owner approves or declines, when a rule,
+  a fact it uses or the pairing changes, and at `expiresAt`. A uniform refusal sent by
+  the gate is itself subject to G1 and G2. What "at `expiresAt`" means depends on
+  whether the owner's agent is running:
+  - G12a. **Running.** The agent keeps a timer for the earliest deadline among held
+    items and undelivered ciphertext (G10b). When a held item's `expiresAt` is reached,
+    or its pairing is revoked or halted, the item and its approval record are destroyed
+    at that moment, with no action by the owner and whether or not the relay can be
+    reached. This is the way an agent is meant to be run; deletion at the deadline
+    depends on it.
+  - G12b. **Not running.** An agent that is not running can do nothing at a deadline.
+    This states a limit; it does not permit running without the timer. When the agent
+    next starts, and before any held item is shown, approved, edited or otherwise used,
+    it MUST destroy every held item whose `expiresAt` has passed or whose pairing is no
+    longer active, and delete undelivered ciphertext under G10b. Such an item can never
+    be sent (G1, G2). Until that start, its text remains in the encrypted local store.
 
 Once a reply is released it cannot be recalled; revocation stops everything after the
 commit point of the last release.
