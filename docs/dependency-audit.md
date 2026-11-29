@@ -98,9 +98,12 @@ With no manifests at all the gate says so explicitly and passes.
 | Zlib | `const_panic`, `konst`, `typewit`, `foldhash` |
 | BSL-1.0 | Boost Software License 1.0, used by `xxhash-rust` |
 | CDLA-Permissive-2.0 | Root certificate data in `webpki-root-certs`. A permissive data licence |
+| BlueOak-1.0.0 | `lru-cache`, `sax`, `common-ancestor-path` in the website's build tooling |
+| CC0-1.0 | `mdn-data` in the website's build tooling (a public-domain dedication) |
+| 0BSD | `tslib` in the website's build tooling |
 
-All four additions are current SPDX identifiers for permissive terms without
-copyleft conditions. Adding a licence is a reviewed change to
+All of these are current SPDX identifiers for permissive terms without copyleft
+conditions. Adding a licence is a reviewed change to
 `scripts/dependency-policy.json`, this table and the tests.
 
 ### MPL-2.0: unmodified crates.io dependencies only
@@ -129,6 +132,26 @@ Limits: the notice check looks for the licence's standard notices, so it cannot 
 copied code whose notice was removed. Redistributing an artifact that contains these
 crates carries its own notice and source-availability duties; those belong to release
 packaging and are not covered by this gate.
+
+### MPL-2.0 and LGPL-3.0-or-later: exactly named, build-only npm packages
+
+Decided by the project owner (option A, 2026-11-29). `npm_build_only_packages` in
+the policy file lists **exact package names**, never patterns, that may carry one
+additional licence. Any other npm package under these licences, any new platform
+variant and any look-alike name is refused until a reviewed policy change adds
+it. No other ecosystem gets this admission.
+
+| Licence | Packages | Why |
+|---------|----------|-----|
+| MPL-2.0 | `lightningcss` and its 11 platform binaries | CSS tooling that Vite 8, and so Astro 7, requires at build time |
+| LGPL-3.0-or-later | `@img/sharp-libvips-*` (10 platforms), `@img/sharp-wasm32`, `@img/sharp-win32-{arm64,ia32,x64}` | Native image library of `sharp`, an optional Astro dependency that npm always records in the lock |
+
+Conditions, checked by the website's build rather than by this gate:
+
+- **Build-only.** Nothing under a copyleft licence is shipped to visitors. The
+  site build fails if any file from these packages appears in the built output.
+- **Never executed (LGPL).** The site uses Astro's passthrough image service, and
+  its build fails if anything loads `sharp`.
 
 ### Recognised but not allowed
 
