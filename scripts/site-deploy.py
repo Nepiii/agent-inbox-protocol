@@ -75,6 +75,7 @@ TEST_API_RE = re.compile(r"http://127\.0\.0\.1:\d{1,5}/client/v4")
 REVIEWED_PATHS = ("scripts/site-deploy.py", "scripts/site-worker.mjs", "site/dist-manifest.json")
 PATH_RE = re.compile(r"[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)*")
 SHA256_RE = re.compile(r"[0-9a-f]{64}")
+BEARER_RE = re.compile(r"[A-Za-z0-9._-]{8,8192}")  # API tokens and upload JWTs: one plain word
 
 
 class Refused(Exception):
@@ -161,6 +162,9 @@ class Client:
     def call(self, step, method, path, *, bearer=None, json_body=None, form=None, expect=(200,)):
         """One request, never retried. Returns the parsed `result` and the status."""
         bearer = bearer or self._token
+        if not isinstance(bearer, str) or not BEARER_RE.fullmatch(bearer):
+            # checked before any header is formed, so a malformed value never reaches an error message
+            raise RequestFailed(f"{step}: the credential or upload token is malformed")
         url = self.api_base + path.replace("{account_id}", self._account)
         headers = {"Authorization": f"Bearer {bearer}", "Accept": "application/json"}
         data = None
@@ -190,7 +194,8 @@ class Client:
         return payload.get("result"), status
 
 
-def deploy(client, files):
+def deploy(client, files, worker=None):
+    """`worker`: the Worker module's bytes, already verified by the caller; read from the checkout if None."""
     manifest = {f"/{rel}": {"hash": asset_hash(data, rel), "size": len(data)} for rel, data in files.items()}
     by_hash = {entry["hash"]: rel for rel, entry in zip(files, manifest.values())}
     if len(by_hash) != len(files):
@@ -228,7 +233,8 @@ def deploy(client, files):
     metadata = {"main_module": WORKER_MODULE, "compatibility_date": COMPATIBILITY_DATE,
                 "assets": {"jwt": completion, "config": ASSETS_CONFIG},
                 "bindings": [{"name": "ASSETS", "type": "assets"}]}
-    worker = (REPO / "scripts" / "site-worker.mjs").read_bytes()
+    if worker is None:
+        worker = (REPO / "scripts" / "site-worker.mjs").read_bytes()
     client.call("script and assets", "PUT", f"/accounts/{{account_id}}/workers/scripts/{SCRIPT_NAME}",
                 form=[("metadata", None, "application/json", json.dumps(metadata).encode()),
                       (WORKER_MODULE, WORKER_MODULE, "application/javascript+module", worker)])

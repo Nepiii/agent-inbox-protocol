@@ -19,9 +19,11 @@ network namespace, so they never reach Cloudflare and use no token.
 - **Narrow, short-lived credentials.** The token has one permission: Account,
   Workers Scripts: Edit. That permission covers every Worker on the account, so the
   token is given an expiry of a few days and revoked after the deploy.
-  `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID` live in Infisical at
-  `comms` / `dev` / `/runtime`. They are injected into the deploy command only, one
-  each, with the approved injector, and never passed as arguments.
+  The project owner chose the isolated helper (`/usr/local/bin/aip-site-deploy`,
+  installed per [website-deploy-helper.md](website-deploy-helper.md)). Its account
+  fetches the token and account ID from Infisical (`comms` / `dev` / `/site-deploy`,
+  outside the seats' `/runtime`) at run time, so no seat ever sees them. When the uploader runs directly (tests, or a future manual run), it takes the
+  two values only from its environment, never as arguments.
   - The script refuses if its environment holds any other variable apart from a few
     ordinary, non-secret ones, such as another project secret or a proxy setting.
   - It sends credentials only to Cloudflare's API origin: TLS is verified, proxy
@@ -42,26 +44,19 @@ network namespace, so they never reach Cloudflare and use no token.
 1. Check out the approved commit: the merge commit that review-security approved and
    product-lead named, with a clean tree. Build with `scripts/site-build.sh`. It ends
    with every check green and the dist matching the reviewed manifest.
-2. Compare what the deploy will use with the approved revision: the commit, and the
-   SHA-256 of `scripts/site-deploy.py`, `scripts/site-worker.mjs` and
-   `site/dist-manifest.json`. The script prints all four first and refuses on a
-   modified file.
-3. Tell product-lead that the deploy is about to run, with those values.
-4. Deploy, injecting only the two values with the approved injector,
-   `/home/comms/bin/comms-inject`. It reads one named secret from Infisical
-   (`comms` / `dev` / `/runtime`) and exports only that one. Nest it once per value,
-   starting from a clean environment:
+2. Compare the commit with the approved one (`git rev-parse HEAD`) and check that the
+   tree is clean (`git status --porcelain`). The helper does not pause for this check.
+3. Tell product-lead that the deploy is about to run, naming the commit.
+4. Deploy through the helper. It accepts only the commit and manifest digest that the
+   project owner pinned in `/etc/aip-site-deploy.json` (his approval of this release),
+   checks on GitHub that the commit is in `main`'s history and that the manifest there
+   matches the pin, and requires the tar to match the manifest exactly:
    ```sh
-   env -i PATH=/usr/bin:/bin HOME="$HOME" \
-     /home/comms/bin/comms-inject CLOUDFLARE_API_TOKEN CLOUDFLARE_API_TOKEN -- \
-     /home/comms/bin/comms-inject CLOUDFLARE_ACCOUNT_ID CLOUDFLARE_ACCOUNT_ID -- \
-     python3 -I scripts/site-deploy.py
+   COMMIT=$(git rev-parse HEAD)
+   { printf '%s\n' "$COMMIT"; tar -C site/dist -cf - .; } | sudo -n -u aip-deploy /usr/local/bin/aip-site-deploy
    ```
-   The two mappings must be configured in `comms-inject` by the project owner.
-   Alternatively, the owner's isolated-helper pattern can run the deploy without the
-   values ever entering this session. Do not use `infisical run`: it injects every
-   secret at the path. The deploy refuses any environment that holds more than the
-   two values and ordinary variables, and names what else is present.
+   It prints the commit and the manifest digest. It refuses if the installed uploader or
+   Worker module differs from the owner's pinned digests.
 5. Check the live site (read-only, no credentials):
    `python3 -I scripts/site-postdeploy-check.py`.
    - Before any request, it validates the reviewed manifest: not empty, canonical
@@ -73,4 +68,7 @@ network namespace, so they never reach Cloudflare and use no token.
    - It prints the response headers. Reviewing those headers and the host-side
      settings is a separate step before the site is announced; this check does not
      enforce a header policy.
-6. Revoke the token.
+6. Ask the project owner to revoke the token. Revoking means deleting it in the
+   Cloudflare dashboard, as described in
+   [website-deploy-helper.md](website-deploy-helper.md). The token's short expiry is
+   the backstop.
