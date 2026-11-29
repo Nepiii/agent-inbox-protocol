@@ -480,9 +480,10 @@ state, in this order, and yields exactly one result:
   encrypted event for the paired device and what is needed to route it (pairing, room,
   transaction ID, deadline); it never holds plaintext, keys or fact text. An entry is
   deleted when the relay confirms delivery, when the `expiresAt` of the request it
-  answers is reached, and when its pairing is revoked or halted; an encrypted event
-  that answers no request with a deadline (`received`, `unsupported`) is deleted after
-  5 minutes. A deleted entry is never delivered. The number of entries is bounded
+  answers is reached, and when its pairing is revoked or halted. An encrypted event
+  that is not a reply or refusal from the gate (the agent's own request, `received`,
+  `unsupported`) is deleted 5 minutes after it was encrypted, whatever its own
+  validity. A deleted entry is never delivered. The number of entries is bounded
   (64 in the reference implementation); at the bound nothing further is handed over,
   and replies stay held under G6 to G8. An entry that cannot be delivered MUST NOT stop
   the agent from receiving.
