@@ -1551,6 +1551,36 @@ async fn a_store_directory_open_to_others_is_not_opened() {
     }
     chmod(&fresh, 0o700);
     drop(open(&account, &tap, &fresh).await);
+
+    // The same store reached through a link that lies in a directory others can
+    // write; and a new store behind that link. Both are refused before the relay is
+    // asked anything, and nothing is created behind the link.
+    let open_dir = parent.join("open-to-all");
+    std::fs::create_dir(&open_dir).unwrap();
+    chmod(&open_dir, 0o777);
+    std::os::unix::fs::symlink(&parent, open_dir.join("link")).unwrap();
+    for alias in [
+        open_dir.join("link").join("made-by-the-agent"),
+        open_dir.join("link").join("new-store"),
+    ] {
+        let asked = tap.calls().len();
+        let refused = Agent::open(
+            tap.clone(),
+            &account.user_id,
+            &account.device_id,
+            &alias,
+            &common::passphrase(),
+            Some(&account.password),
+        )
+        .await;
+        assert!(
+            matches!(&refused, Err(AgentError::State(why)) if why.contains("link")),
+            "{}: opened, or refused for another reason",
+            alias.display()
+        );
+        assert_eq!(tap.calls().len(), asked, "the relay was asked");
+    }
+    assert!(!parent.join("new-store").exists(), "created behind a link");
 }
 
 /// If the replay mark cannot be written, the message is not handed on and the agent

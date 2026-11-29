@@ -3,72 +3,157 @@
 //! The encryption library reads its database files before the passphrase is of any
 //! use, so the files themselves have to be trustworthy: a database or write-ahead log
 //! prepared by someone else must never be opened (RUSTSEC-2026-0459 is one way such a
-//! pair can hurt; the rule does not depend on that one defect). Before the store is
-//! opened, therefore:
+//! pair can hurt; the rule does not depend on that one defect).
 //!
-//! - a new store directory is created for its owner only (mode 0700);
-//! - an existing one is refused unless it belongs to the current user and gives group
-//!   and others no access at all;
-//! - everything in it must belong to the current user and be a plain file or
-//!   directory (no links);
-//! - no directory above it may be one that somebody else could use to swap the store
-//!   for another. Going up from the store, the directories below the first one that
-//!   belongs to the current user and gives group and others no access (the highest
-//!   one, if there are several) are not looked
-//!   at: nobody else can reach them. That directory and every one above it, or all of
-//!   them if there is none, must be owned by the current user or by root and must not
-//!   be writable by group or others (a sticky directory such as `/tmp` is accepted,
-//!   since others cannot rename entries there).
+//! [`prepare`] is the only way to the store directory. It returns the path that was
+//! checked, and the agent uses that path, and nothing else, for every file of the
+//! store. In this order:
+//!
+//! 1. The path must be free of aliases: made absolute, it must already be the path the
+//!    file system resolves it to. A symbolic link anywhere in it, or a `..`, is
+//!    refused, so that nothing is checked under one name and opened under another.
+//! 2. The nearest directory of the path that exists, and everything above it, must be
+//!    safe (rule below). Nothing is created before that.
+//! 3. Missing directories of the path are created for the owner only (mode 0700).
+//! 4. The store directory must belong to the current user and give group and others no
+//!    access at all; everything in it must belong to the current user and be a plain
+//!    file or directory (no links).
+//! 5. Only then is the library's own directory created, also mode 0700.
+//!
+//! The rule for the directories above the store: going up from the store, the
+//! directories below the first one that belongs to the current user and gives group and
+//! others no access (the highest one, if there are several) are not looked at, since
+//! nobody else can reach them. That directory and every one above it, or all of them if
+//! there is none, must be owned by the current user or by root and must not be writable
+//! by group or others (a sticky directory such as `/tmp` is accepted, since others
+//! cannot rename entries there).
 //!
 //! This cannot tell a store the owner made from one the owner copied in from
 //! elsewhere. Importing a store is not supported and must not be done.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 
-/// Makes sure `dir` exists and may be used as a store, or says why not. The text names
-/// paths and modes only.
+/// A store directory that passed every check.
+pub(crate) struct Prepared {
+    /// The checked path. Every file of the store is opened under this path only.
+    pub dir: PathBuf,
+    /// The library's directory was there before: the store has held keys.
+    pub had_keys: bool,
+}
+
+/// Makes sure `dir` may be used as a store and exists. The error text names paths and
+/// modes only.
 #[cfg(unix)]
-pub(crate) fn prepare(dir: &Path) -> Result<(), String> {
+pub(crate) fn prepare(dir: &Path) -> Result<Prepared, String> {
     // SAFETY: `geteuid` has no preconditions and cannot fail.
     let me = unsafe { libc::geteuid() };
-    if !dir.exists() {
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(dir)
-            .map_err(|e| format!("{}: {e}", dir.display()))?;
-    }
-    // The library would create this one with the process's default mode.
-    let crypto = dir.join("crypto");
-    if !crypto.exists() {
-        std::fs::DirBuilder::new()
-            .mode(0o700)
-            .create(&crypto)
-            .map_err(|e| format!("{}: {e}", crypto.display()))?;
-    }
-    check(dir, me)
+    prepare_as(dir, me, &|_, meta| meta.uid())
 }
 
 #[cfg(not(unix))]
-pub(crate) fn prepare(dir: &Path) -> Result<(), String> {
+pub(crate) fn prepare(dir: &Path) -> Result<Prepared, String> {
     // No ownership or mode to check on this platform. The pilot runs on Linux.
-    std::fs::create_dir_all(dir.join("crypto")).map_err(|e| e.to_string())
+    let had_keys = dir.join("crypto").exists();
+    std::fs::create_dir_all(dir.join("crypto")).map_err(|e| e.to_string())?;
+    Ok(Prepared {
+        dir: dir.to_owned(),
+        had_keys,
+    })
 }
 
+/// Who owns a file, as the check sees it. Always the real owner, except in tests.
 #[cfg(unix)]
-fn check(dir: &Path, me: u32) -> Result<(), String> {
-    let dir = dir
-        .canonicalize()
-        .map_err(|e| format!("{}: {e}", dir.display()))?;
+type OwnerOf<'a> = &'a dyn Fn(&Path, &std::fs::Metadata) -> u32;
+
+#[cfg(unix)]
+fn prepare_as(dir: &Path, me: u32, owner_of: OwnerOf<'_>) -> Result<Prepared, String> {
+    let shown = |path: &Path, e: std::io::Error| format!("{}: {e}", path.display());
+
+    // 1. No aliases.
+    let absolute = std::path::absolute(dir).map_err(|e| shown(dir, e))?;
+    if absolute
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(format!(
+            "{}: a store path must not contain ..",
+            dir.display()
+        ));
+    }
+    let existing = absolute
+        .ancestors()
+        .find(|p| std::fs::symlink_metadata(p).is_ok())
+        .ok_or_else(|| format!("{}: nothing of this path exists", dir.display()))?
+        .to_owned();
+    let resolved = existing.canonicalize().map_err(|e| shown(&existing, e))?;
+    if resolved != existing {
+        return Err(format!(
+            "{} is reached through a link; give the store's real path",
+            existing.display()
+        ));
+    }
+
+    // 2. What exists of the path, and what is above it, before anything is created.
+    if existing != absolute {
+        let meta = std::fs::symlink_metadata(&existing).map_err(|e| shown(&existing, e))?;
+        if !meta.is_dir() {
+            return Err(format!("{} is not a directory", existing.display()));
+        }
+        let mut chain = vec![(existing.clone(), owner_of(&existing, &meta), meta.mode())];
+        chain.extend(above(&existing, owner_of)?);
+        check_above(&chain, me)?;
+        // 3. Created for the owner only. Each new directory is the owner's, so the
+        // chain stays safe as it grows.
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&absolute)
+            .map_err(|e| shown(&absolute, e))?;
+    }
+
+    // 4. The store directory and what is in it, and what is above it.
+    check(&absolute, me, owner_of)?;
+
+    // 5. The library's directory, last.
+    let crypto = absolute.join("crypto");
+    let had_keys = std::fs::symlink_metadata(&crypto).is_ok();
+    if !had_keys {
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&crypto)
+            .map_err(|e| shown(&crypto, e))?;
+    }
+    Ok(Prepared {
+        dir: absolute,
+        had_keys,
+    })
+}
+
+/// The directories above `path`, nearest first, as (path, owner, mode).
+#[cfg(unix)]
+fn above(path: &Path, owner_of: OwnerOf<'_>) -> Result<Vec<(PathBuf, u32, u32)>, String> {
+    let mut chain = Vec::new();
+    let mut folder = path.parent();
+    while let Some(p) = folder {
+        let meta = std::fs::symlink_metadata(p).map_err(|e| format!("{}: {e}", p.display()))?;
+        chain.push((p.to_owned(), owner_of(p, &meta), meta.mode()));
+        folder = p.parent();
+    }
+    Ok(chain)
+}
+
+/// `dir` must be an alias-free absolute path.
+#[cfg(unix)]
+fn check(dir: &Path, me: u32, owner_of: OwnerOf<'_>) -> Result<(), String> {
     let stat = |path: &Path| {
         std::fs::symlink_metadata(path).map_err(|e| format!("{}: {e}", path.display()))
     };
 
-    let own = stat(&dir)?;
-    if !own.is_dir() || own.uid() != me {
+    let own = stat(dir)?;
+    if !own.is_dir() || owner_of(dir, &own) != me {
         return Err(format!(
             "{} is not a directory of the current user",
             dir.display()
@@ -83,14 +168,14 @@ fn check(dir: &Path, me: u32) -> Result<(), String> {
     }
 
     // What is in it: the agent's own files and the library's directory with its files.
-    let mut inside = vec![dir.clone()];
+    let mut inside = vec![dir.to_owned()];
     while let Some(folder) = inside.pop() {
         let entries =
             std::fs::read_dir(&folder).map_err(|e| format!("{}: {e}", folder.display()))?;
         for entry in entries {
             let path = entry.map_err(|e| e.to_string())?.path();
             let meta = stat(&path)?;
-            if meta.uid() != me || !(meta.is_file() || meta.is_dir()) {
+            if owner_of(&path, &meta) != me || !(meta.is_file() || meta.is_dir()) {
                 return Err(format!(
                     "{} was not made by the current user, or is not a plain file or directory",
                     path.display()
@@ -102,29 +187,20 @@ fn check(dir: &Path, me: u32) -> Result<(), String> {
         }
     }
 
-    // What is above it, from the store's parent up to the root.
-    let mut above = Vec::new();
-    let mut folder = dir.parent();
-    while let Some(path) = folder {
-        let meta = stat(path)?;
-        above.push((path.to_owned(), meta.uid(), meta.mode()));
-        folder = path.parent();
-    }
-    check_above(&above, me)
+    check_above(&above(dir, owner_of)?, me)
 }
 
-/// `above` lists the directories above a store, nearest first, as (path, owner, mode).
+/// `chain` lists directories nearest first, as (path, owner, mode).
 #[cfg(unix)]
-fn check_above(above: &[(std::path::PathBuf, u32, u32)], me: u32) -> Result<(), String> {
+fn check_above(chain: &[(PathBuf, u32, u32)], me: u32) -> Result<(), String> {
     const STICKY: u32 = 0o1000;
     // Below a directory that only the current user can enter, nobody else can reach
     // anything. From that directory upwards, each one counts.
-    let private =
-        |(_, owner, mode): &(std::path::PathBuf, u32, u32)| *owner == me && mode & 0o077 == 0;
+    let private = |(_, owner, mode): &(PathBuf, u32, u32)| *owner == me && mode & 0o077 == 0;
     // The highest such directory is the one to use: the fewer directories above it,
     // the fewer need to be safe, and every directory below it is shielded by it.
-    let from = above.iter().rposition(private).unwrap_or(0);
-    for (path, owner, mode) in &above[from..] {
+    let from = chain.iter().rposition(private).unwrap_or(0);
+    for (path, owner, mode) in &chain[from..] {
         if *owner != me && *owner != 0 {
             return Err(format!(
                 "{} belongs to another user, who could replace the store",
@@ -153,6 +229,10 @@ mod tests {
         unsafe { libc::geteuid() }
     }
 
+    fn real_owner(_: &Path, meta: &std::fs::Metadata) -> u32 {
+        meta.uid()
+    }
+
     fn mode(path: &Path) -> u32 {
         std::fs::metadata(path).unwrap().mode() & 0o7777
     }
@@ -161,9 +241,8 @@ mod tests {
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
     }
 
-    /// A private place for one test: a directory of the current user with mode 0700,
-    /// so that whatever the test arranges beneath it is all that matters.
-    fn private(name: &str) -> std::path::PathBuf {
+    /// A private place for one test: a directory of the current user with mode 0700.
+    fn private(name: &str) -> PathBuf {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("target")
             .join("tmp")
@@ -176,18 +255,23 @@ mod tests {
 
     /// A new store is made for its owner only, whatever the process's default mode is,
     /// and is then accepted. Files in it with the default mode do not matter: nobody
-    /// else can enter the directory.
+    /// else can enter the directory. The returned path is the one checked, and the
+    /// second preparation knows that the library's directory was there before.
     #[test]
     fn a_new_store_directory_is_for_its_owner_only() {
         let root = private("new");
         let store = root.join("a").join("store");
-        prepare(&store).unwrap();
+        let first = prepare(&store).unwrap();
+        assert_eq!(
+            (first.dir.as_path(), first.had_keys),
+            (store.as_path(), false)
+        );
         assert_eq!(mode(&store), 0o700);
         assert_eq!(mode(&store.join("crypto")), 0o700);
         assert_eq!(mode(&root.join("a")), 0o700);
         std::fs::write(store.join("state.json"), "{}").unwrap();
         chmod(&store.join("state.json"), 0o664);
-        prepare(&store).unwrap();
+        assert!(prepare(&store).unwrap().had_keys);
     }
 
     /// An existing store directory that group or others can get into is refused, for
@@ -199,12 +283,82 @@ mod tests {
         prepare(&store).unwrap();
         for loose in [0o770, 0o750, 0o705, 0o701, 0o777, 0o720] {
             chmod(&store, loose);
-            let refused = check(&store, me()).unwrap_err();
+            let refused = prepare(&store).err().unwrap();
             assert!(refused.contains("must be mode 700"), "{loose:o}: {refused}");
         }
         chmod(&store.join("crypto"), 0o777);
         chmod(&store, 0o700);
-        check(&store, me()).unwrap();
+        prepare(&store).unwrap();
+    }
+
+    /// A path that reaches the store through a link is refused, wherever the link is
+    /// and even though the store it leads to is safe: the store is opened only under
+    /// the path that was checked. Here one link lies in a directory others can write,
+    /// so following it would have skipped exactly the check that matters. Nothing is
+    /// created behind a link. The real path is accepted (positive control), and so is
+    /// the same path written with `.`.
+    #[test]
+    fn a_store_reached_through_a_link_is_refused() {
+        let root = private("alias");
+        let store = root.join("store");
+        prepare(&store).unwrap();
+        let open = root.join("open");
+        std::fs::create_dir(&open).unwrap();
+        chmod(&open, 0o777);
+        std::os::unix::fs::symlink(&store, open.join("store")).unwrap();
+        std::os::unix::fs::symlink(&root, root.join("again")).unwrap();
+        for alias in [
+            open.join("store"),
+            root.join("again").join("store"),
+            root.join("again").join("fresh"),
+            root.join("open").join("..").join("store"),
+        ] {
+            let refused = prepare(&alias).err().unwrap();
+            assert!(
+                refused.contains("link") || refused.contains(".."),
+                "{}: {refused}",
+                alias.display()
+            );
+        }
+        assert!(!root.join("fresh").exists(), "created behind a link");
+        assert_eq!(prepare(&store).unwrap().dir, store);
+        assert_eq!(prepare(&root.join(".").join("store")).unwrap().dir, store);
+    }
+
+    /// A new store under a directory others can write is refused before anything is
+    /// made: no store directory and no crypto directory are left behind, so a later
+    /// start cannot take leftovers for a store that once held keys.
+    #[test]
+    fn a_refused_new_store_leaves_nothing_behind() {
+        let root = private("refused-fresh");
+        let open = root.join("open");
+        std::fs::create_dir(&open).unwrap();
+        chmod(&open, 0o777);
+        // Whatever is above `root` on this machine may shield it (a private home
+        // directory does). So that `open` decides, the directories above `root` are
+        // reported as root's: then none of them shields anything.
+        let owner_of = |path: &Path, meta: &std::fs::Metadata| {
+            if root.starts_with(path) && path != root {
+                0
+            } else {
+                meta.uid()
+            }
+        };
+        chmod(&root, 0o755);
+        let store = open.join("deep").join("store");
+        let refused = prepare_as(&store, me(), &owner_of).err();
+        chmod(&root, 0o700);
+        let refused = refused.expect("a new store under a world-writable directory was made");
+        assert!(refused.contains("could replace the store"), "{refused}");
+        assert!(!open.join("deep").exists(), "made before the check");
+        // Positive control: with the real owners, the private directories above
+        // `root` on this machine shield `open`, and the same new store is made.
+        let shielded = check_above(&above(&open, &real_owner).unwrap(), me()).is_ok();
+        if shielded {
+            chmod(&root, 0o700);
+            let made = prepare(&store).unwrap();
+            assert!(made.dir.join("crypto").exists() && !made.had_keys);
+        }
     }
 
     /// The directories above a store, as the rule sees them. With no private
@@ -215,7 +369,7 @@ mod tests {
     #[test]
     fn a_directory_above_the_store_that_others_could_use_is_refused() {
         let (me, root, other) = (1000, 0, 1001);
-        let chain = |entries: &[(&str, u32, u32)]| -> Vec<(std::path::PathBuf, u32, u32)> {
+        let chain = |entries: &[(&str, u32, u32)]| -> Vec<(PathBuf, u32, u32)> {
             entries
                 .iter()
                 .map(|(path, owner, mode)| (path.into(), *owner, *mode))
@@ -269,28 +423,52 @@ mod tests {
         assert!(check_above(&chain(&theirs), me).is_err());
     }
 
-    /// A store, or a file in it, that another user made is refused, and so is a link
-    /// in it. (Another user is played by checking as a different user ID.)
+    /// A store of the current user with one file in it that another user owns is
+    /// refused, whichever file it is: the database, its write-ahead log, or the agent's
+    /// state. Another user is played by reporting a different owner for that one file;
+    /// with every file reported as the user's, the store is accepted (positive
+    /// control). A link inside the store is refused as well.
     #[test]
-    fn a_store_someone_else_made_is_refused() {
+    fn a_store_with_a_file_someone_else_made_is_refused() {
         let root = private("foreign");
         let store = root.join("store");
         prepare(&store).unwrap();
-        std::fs::write(store.join("crypto").join("db.sqlite3"), "x").unwrap();
-        std::fs::write(store.join("crypto").join("db.sqlite3-wal"), "x").unwrap();
-        check(&store, me()).unwrap();
-        let refused = check(&store, me() + 1).unwrap_err();
-        assert!(
-            refused.contains("not a directory of the current user"),
-            "{refused}"
-        );
+        let db = store.join("crypto").join("db.sqlite3");
+        let wal = store.join("crypto").join("db.sqlite3-wal");
+        let state = store.join("state.json");
+        for file in [&db, &wal, &state] {
+            std::fs::write(file, "synthetic").unwrap();
+        }
+        check(&store, me(), &real_owner).unwrap();
+        for foreign in [&db, &wal, &state] {
+            let owner_of = |path: &Path, meta: &std::fs::Metadata| {
+                if path == foreign.as_path() {
+                    me() + 1
+                } else {
+                    meta.uid()
+                }
+            };
+            let refused = check(&store, me(), &owner_of).unwrap_err();
+            assert!(
+                refused.contains("not made by the current user"),
+                "{}: {refused}",
+                foreign.display()
+            );
+        }
+        // The store directory itself of another user.
+        let owner_of = |path: &Path, meta: &std::fs::Metadata| {
+            if path == store.as_path() {
+                me() + 1
+            } else {
+                meta.uid()
+            }
+        };
+        assert!(check(&store, me(), &owner_of)
+            .unwrap_err()
+            .contains("not a directory of the current user"));
 
-        std::os::unix::fs::symlink(
-            store.join("crypto").join("db.sqlite3"),
-            store.join("crypto").join("linked.sqlite3-wal"),
-        )
-        .unwrap();
-        let refused = check(&store, me()).unwrap_err();
+        std::os::unix::fs::symlink(&db, store.join("crypto").join("linked.sqlite3-wal")).unwrap();
+        let refused = check(&store, me(), &real_owner).unwrap_err();
         assert!(
             refused.contains("not a plain file or directory"),
             "{refused}"
