@@ -60,9 +60,12 @@ waits for your input, echo can stay off; `stty sane` restores it.
   above is refused, without repeating its value) and are never read from, or written
   to, a file.
 - **With a secret manager**, put them into the environment of the one process you
-  start, as `AGENT_INBOX_STORE_PASSPHRASE` and `AGENT_INBOX_ACCOUNT_PASSWORD`. The
-  program reads them and removes them from its own environment, so that no process it
-  starts inherits them. That is all the removal does. On Linux the environment a
+  start, as `AGENT_INBOX_STORE_PASSPHRASE` and `AGENT_INBOX_ACCOUNT_PASSWORD` (one or
+  both; a secret that is not in the environment is asked for). The program takes both
+  out of its own environment when it starts, before it asks anything or starts any
+  other process, so that no process it starts inherits either of them (tested with
+  one injected and one typed). A value that is empty or is not valid text is refused,
+  by the variable's name only. That is all the removal does. On Linux the environment a
   process was started with stays readable in `/proc/<pid>/environ`, to the same user
   and to root, for as long as the process runs (tested: `tests/cli_environment.rs`).
   The environment route protects the secrets from being typed, stored in a shell
@@ -78,8 +81,10 @@ waits for your input, echo can stay off; `stty sane` restores it.
   the local pilot relay, not a recommendation for any other relay.
 - Each command first checks and locks the store directory, and refuses it if it is not
   private to you or is in use, before it reads any file in it or contacts the relay.
-  It then deletes undelivered messages that are due, and only then logs in, with the
-  agent's own device ID, when the agent first needs the relay. The access token is
+  It then opens the store and deletes undelivered messages that are due (before it
+  reads your rules, facts or replay markers, so this happens even if one of them is
+  broken), and only then logs in, with the agent's own device ID, when the agent first
+  needs the relay. The access token is
   kept in memory only; it is never written to disk.
 - The program **never logs out**. In Matrix, logging out deletes the device together
   with its keys ([Client-Server API v1.19, `POST /logout`](https://spec.matrix.org/v1.19/client-server-api/#post_matrixclientv3logout)),
@@ -100,7 +105,9 @@ waits for your input, echo can stay off; `stty sane` restores it.
   not expired, and only once. Anything else a peer sends is not shown.
 - Everything a peer supplied, and every reply shown for approval, is shown as inert
   text: control characters (line breaks, terminal escape sequences) and bidirectional
-  overrides appear as `\u{..}` escapes instead of acting on your terminal.
+  formatting characters appear as `\u{..}` escapes instead of acting on your terminal,
+  and a backslash appears doubled, so an escape and the same characters typed literally
+  never look alike.
 - The alert for a held reply is one fixed line, the same for every reply.
 - There is no log file. Lines are read from the terminal as they come; no history file
   is written.

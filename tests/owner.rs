@@ -1205,6 +1205,48 @@ async fn an_unsent_question_is_dropped_at_its_deadline_and_open_questions_are_bo
     assert_eq!(b.owner.pending_questions(), max);
 }
 
+/// One open question per (pairing, request ID): asking again under an ID that is still
+/// open, or with no usable ID at all, is refused, so repeated input cannot grow the
+/// questions held in memory past the bound, here while the relay takes nothing.
+#[tokio::test(start_paused = true)]
+async fn a_question_needs_a_new_usable_id() {
+    let mut b = bench("question-ids");
+    b.wire.borrow_mut().requests_down = true;
+    let mut no_id = question("req-x", "2030-02-12T11:00:00Z");
+    no_id.as_object_mut().unwrap().remove("messageId");
+    let ask = |message: Value| Command::Ask {
+        pairing_id: PEER.into(),
+        message,
+    };
+    let answers = b
+        .run(vec![
+            (
+                "2030-02-12T10:01:00Z",
+                ask(question("req-dup", "2030-02-12T11:00:00Z")),
+            ),
+            (
+                "2030-02-12T10:01:00Z",
+                ask(question("req-dup", "2030-02-12T11:00:00Z")),
+            ),
+            (
+                "2030-02-12T10:01:00Z",
+                ask(question("req-dup", "2030-02-12T11:30:00Z")),
+            ),
+            ("2030-02-12T10:01:00Z", ask(no_id)),
+            (
+                "2030-02-12T10:01:00Z",
+                ask(question("not a usable id", "2030-02-12T11:00:00Z")),
+            ),
+            ("2030-02-12T10:02:00Z", Command::Stop),
+        ])
+        .await;
+    assert!(matches!(answers[0].1, Outcome::Done), "{answers:?}");
+    for (_, outcome) in &answers[1..] {
+        assert!(matches!(outcome, Outcome::Failed(_)), "{answers:?}");
+    }
+    assert_eq!(b.owner.pending_questions(), 1);
+}
+
 fn clone_ask(command: &Command) -> Command {
     match command {
         Command::Ask {

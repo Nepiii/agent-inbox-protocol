@@ -91,21 +91,67 @@ pub trait Secrets {
 
 /// The real source: the environment variable if it is set, otherwise the terminal.
 ///
-/// A variable that was read is removed from this process's environment, so that
-/// nothing this process starts inherits it. That is all the removal does: on Linux the
+/// Both variables are taken out of this process's environment together, when it starts
+/// ([`EnvOrTerminal::from_environment`]), so that nothing it starts inherits either of
+/// them, not even while it asks for the other. That is all the removal does: on Linux the
 /// environment a process was started with stays readable in `/proc/<pid>/environ` to
 /// the same user and to root for as long as the process lives. The variables are meant
 /// for a secret manager that injects them into this one process.
-pub struct EnvOrTerminal;
+pub struct EnvOrTerminal {
+    /// What the environment held for each secret, taken out of it at once.
+    injected: [(Secret, Option<Result<String, Failure>>); 2],
+}
+
+impl EnvOrTerminal {
+    /// Takes both secret variables out of this process's environment, at once and
+    /// before anything else can start a process or ask on the terminal, and keeps what
+    /// they held. A value that is not valid text is kept as a refusal that names the
+    /// variable and not the value. To be called first thing, while the process has no
+    /// other threads.
+    pub fn from_environment() -> Self {
+        let take = |secret: Secret| {
+            let value = std::env::var_os(secret.variable());
+            if value.is_some() {
+                // SAFETY of the call: made at start-up, before other threads exist.
+                std::env::remove_var(secret.variable());
+            }
+            value.map(|value| match value.into_string() {
+                Ok(text) if text.is_empty() => {
+                    Err(Failure(format!("{} is set but empty", secret.variable())))
+                }
+                Ok(text) => Ok(text),
+                Err(_) => Err(Failure(format!(
+                    "{} is set but is not valid text",
+                    secret.variable()
+                ))),
+            })
+        };
+        Self {
+            injected: [
+                (Secret::StorePassphrase, take(Secret::StorePassphrase)),
+                (Secret::AccountPassword, take(Secret::AccountPassword)),
+            ],
+        }
+    }
+}
 
 impl Secrets for EnvOrTerminal {
     fn get(&mut self, secret: Secret) -> Result<String, Failure> {
-        if let Ok(value) = std::env::var(secret.variable()) {
-            std::env::remove_var(secret.variable());
-            if value.is_empty() {
-                return fail(format!("{} is set but empty", secret.variable()));
+        // A malformed injected value is refused before anything is asked.
+        let malformed = self
+            .injected
+            .iter()
+            .find_map(|(_, injected)| match injected {
+                Some(Err(Failure(why))) => Some(why.clone()),
+                _ => None,
+            });
+        if let Some(why) = malformed {
+            return Err(Failure(why));
+        }
+        if let Some((_, slot)) = self.injected.iter_mut().find(|(kind, _)| *kind == secret) {
+            if let Some(Ok(value)) = slot.take() {
+                return Ok(value);
             }
-            return Ok(value);
         }
         prompt_without_echo(secret.prompt()).map_err(|_| {
             Failure(format!(
@@ -268,19 +314,29 @@ impl Session {
     }
 
     async fn open_claimed(claimed: Claimed, secrets: &mut impl Secrets) -> Result<Self, Failure> {
+        let (mut agent, password) = Self::load(claimed, secrets).await?;
+        agent.start(Some(&password)).await?;
+        Ok(Self { agent })
+    }
+
+    /// The local part: the store opened and cleaned up (due ciphertext deleted), no
+    /// relay contact yet. Returns the agent and the account password for its start.
+    async fn load(
+        claimed: Claimed,
+        secrets: &mut impl Secrets,
+    ) -> Result<(Agent<LoginOnUse>, String), Failure> {
         let config: Config = read_json(&claimed.dir().join("config.json"))?;
         let passphrase = secrets.get(Secret::StorePassphrase)?;
         let password = secrets.get(Secret::AccountPassword)?;
-        let agent = Agent::open_claimed(
+        let agent = Agent::load_claimed(
             claimed,
             LoginOnUse::new(&config, password.clone()),
             &config.user_id,
             &config.device_id,
             &passphrase,
-            Some(&password),
         )
         .await?;
-        Ok(Self { agent })
+        Ok((agent, password))
     }
 
     /// Ends the command. The token is not sent anywhere; it is invalidated by the
@@ -455,12 +511,17 @@ async fn run_with<R: AsyncBufRead + Unpin, W: Write + Clone + 'static>(
     // The directory is checked and locked before any of its files is read.
     let claimed = Claimed::new(dir, false)?;
     let dir = claimed.dir().to_owned();
+    // The store is opened and cleaned up first, before the owner's other files are
+    // read: due ciphertext is deleted even if one of them is broken.
+    let (mut agent, password) = Session::load(claimed, secrets).await?;
     let rules: Vec<Rule> = read_json(&dir.join("rules.json"))?;
     let rules = RuleTable::new(rules).map_err(|_| Failure("rules.json has a rule twice".into()))?;
     let records: Value = read_json(&dir.join("facts.json"))?;
     let (facts, rejected) = load_facts(&records);
     let markers = MarkerStore::open(&dir.join("markers.json"))?;
-    let Session { mut agent } = Session::open_claimed(claimed, secrets).await?;
+    // Only now is the relay contacted.
+    agent.start(Some(&password)).await?;
+    drop(password);
     agent.set_wait_ms(20_000);
 
     let _ = writeln!(
@@ -730,12 +791,19 @@ fn outcome_word(released: Released) -> &'static str {
 
 /// Text from a peer (or from a reply composed for one) as inert text: every control
 /// character, including line breaks and escape sequences, and every bidirectional
-/// override is shown as a `\u{..}` escape instead of reaching the terminal.
+/// formatting character is shown as a `\u{..}` escape instead of reaching the terminal.
+/// A backslash is shown doubled, so that an escape and the same characters typed
+/// literally never look alike.
 fn inert(text: &str) -> String {
     let mut shown = String::with_capacity(text.len());
     for c in text.chars() {
-        let bidi = matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{200e}' | '\u{200f}');
-        if c.is_control() || bidi {
+        let bidi = matches!(
+            c,
+            '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{200e}' | '\u{200f}' | '\u{61c}'
+        );
+        if c == '\\' {
+            shown.push_str("\\\\");
+        } else if c.is_control() || bidi {
             shown.push_str(&format!("\\u{{{:x}}}", c as u32));
         } else {
             shown.push(c);
@@ -830,13 +898,15 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
                 for peer in peers {
                     self.say(format!(
                         "{}: {} ({})",
-                        peer.pairing_id, peer.user_id, peer.state
+                        inert(&peer.pairing_id),
+                        inert(&peer.user_id),
+                        peer.state
                     ));
                 }
             }
             Outcome::Released(released) => self.say(outcome_word(released)),
             Outcome::Done => self.say("Done."),
-            Outcome::Failed(why) => self.say(format!("Not done: {why}")),
+            Outcome::Failed(why) => self.say(format!("Not done: {}", inert(&why))),
         }
     }
 
@@ -1236,6 +1306,33 @@ mod tests {
             out.contains("\\u{1b}") && out.contains("\\u{202e}"),
             "{out}"
         );
+    }
+
+    /// The inert form is unambiguous: a real line break and the literal text `\u{a}`
+    /// look different, because a literal backslash is shown doubled. The Arabic letter
+    /// mark (U+061C) is escaped like the other bidirectional controls. A peer's user ID
+    /// in the list of pairings and the text of a failure are inert as well.
+    #[tokio::test]
+    async fn inert_text_is_unambiguous_on_every_path() {
+        let real = "line\nbreak";
+        let literal = "line\\u{a}break";
+        assert_ne!(
+            inert(real),
+            inert(literal),
+            "{} == {}",
+            inert(real),
+            inert(literal)
+        );
+        assert!(!inert("mark\u{61c}here").contains('\u{61c}'));
+        let mut t = terminal("");
+        t.answer(Outcome::Peers(vec![crate::owner::Peer {
+            pairing_id: "pairing-0001".into(),
+            user_id: "@x\u{1b}[2J:relay.test".into(),
+            state: "active",
+        }]));
+        t.answer(Outcome::Failed("bad\u{1b}]0;x\u{7}".into()));
+        let out = printed(&t);
+        assert!(!out.contains('\u{1b}') && !out.contains('\u{7}'), "{out:?}");
     }
 
     fn args(line: &str) -> Vec<String> {

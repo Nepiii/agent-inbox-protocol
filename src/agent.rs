@@ -528,6 +528,22 @@ impl<T: Transport> Agent<T> {
         passphrase: &str,
         setup_password: Option<&str>,
     ) -> Result<Self, AgentError> {
+        let mut agent =
+            Self::load_claimed(claimed, transport, user_id, device_id, passphrase).await?;
+        agent.start(setup_password).await?;
+        Ok(agent)
+    }
+
+    /// The local half of [`Agent::open_claimed`]: opens the encrypted store, loads the
+    /// state and deletes ciphertext that is due or belongs to no active pairing. The
+    /// transport is not used. Call [`Agent::start`] before anything else.
+    pub async fn load_claimed(
+        claimed: Claimed,
+        transport: T,
+        user_id: &str,
+        device_id: &str,
+        passphrase: &str,
+    ) -> Result<Self, AgentError> {
         let user_id =
             UserId::parse(user_id).map_err(|_| AgentError::State("invalid user ID".into()))?;
         let device_id: OwnedDeviceId = device_id.into();
@@ -595,11 +611,16 @@ impl<T: Transport> Agent<T> {
         agent.prune_outgoing().await?;
         // The state file exists from the first moment the key store does.
         agent.save()?;
-        // Before any relay answer can reach the library: what identity does this store hold?
-        agent.check_local_identity().await?;
-        agent.process_outgoing().await?;
-        agent.publish_identity(setup_password).await?;
         Ok(agent)
+    }
+
+    /// The relay half of [`Agent::open_claimed`], after [`Agent::load_claimed`]: checks
+    /// the identity this store holds, and publishes it if it is not published yet.
+    pub async fn start(&mut self, setup_password: Option<&str>) -> Result<(), AgentError> {
+        // Before any relay answer can reach the library: what identity does this store hold?
+        self.check_local_identity().await?;
+        self.process_outgoing().await?;
+        self.publish_identity(setup_password).await
     }
 
     /// Separates a new store from one that was set up before. A store with a recorded

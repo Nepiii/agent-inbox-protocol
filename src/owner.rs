@@ -735,6 +735,17 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
                 }
                 let until = crate::inbox::expiry_of(&message).filter(|t| now < *t);
                 let request_id = message["messageId"].as_str().unwrap_or_default().to_owned();
+                // One open question per pairing and ID, and only a usable ID: repeated
+                // input cannot grow what waits in memory.
+                if !crate::envelope::usable_id(&request_id) {
+                    return Outcome::Failed("the question has no usable ID".into());
+                }
+                if self
+                    .asked
+                    .contains_key(&(pairing_id.clone(), request_id.clone()))
+                {
+                    return Outcome::Failed("a question with this ID is already open".into());
+                }
                 let (Some(until), false) = (until, self.line.gone(&pairing_id)) else {
                     return Outcome::Failed("the question has no valid deadline or pairing".into());
                 };

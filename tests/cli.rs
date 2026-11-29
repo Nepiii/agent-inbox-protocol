@@ -383,8 +383,10 @@ async fn two_owners_pair_ask_and_approve_through_the_program() {
     ];
     let files = files_under(&private_relay.dir);
     let mut canary_seen = false;
+    let mut unreadable = Vec::new();
     for path in &files {
         let Ok(bytes) = std::fs::read(path) else {
+            unreadable.push(path.clone());
             continue;
         };
         canary_seen |= contains(&bytes, &canary);
@@ -396,6 +398,11 @@ async fn two_owners_pair_ask_and_approve_through_the_program() {
             );
         }
     }
+    // A file that could not be read is not evidence of anything.
+    assert!(
+        unreadable.is_empty(),
+        "relay files not searched: {unreadable:?}"
+    );
     assert!(
         canary_seen,
         "the unencrypted canary was not found in {} relay files: the search cannot see stored content",
@@ -499,4 +506,49 @@ async fn nothing_is_asked_of_the_relay_before_the_store_is_checked_locked_and_cl
         "logged in with a wrong password"
     );
     assert_eq!(stored().await.unwrap(), 0, "not deleted before the login");
+}
+
+/// At start the program deletes due ciphertext even when the owner's other files are
+/// broken: with a malformed rules.json, and with the marker file missing, `run` fails,
+/// but the expired entry is gone from the store, and no relay was contacted.
+#[tokio::test(flavor = "multi_thread")]
+async fn due_ciphertext_is_deleted_even_when_the_owner_files_are_broken() {
+    let relay = &relay().base;
+    let root = scratch("cli-broken-files");
+    let owner = Fixed::new("broken");
+    for (n, breakage) in ["malformed rules", "missing markers"]
+        .into_iter()
+        .enumerate()
+    {
+        let dir = root.join(format!("owner-{n}"));
+        cli::init(
+            &dir,
+            relay,
+            &format!("cli-broken-{n}-{}", std::process::id()),
+            "BROKENDEVICE",
+            &mut &owner,
+        )
+        .await
+        .unwrap();
+        let past = time::OffsetDateTime::now_utc() - time::Duration::minutes(1);
+        agent_inbox::agent::plant_stored_ciphertext(&dir, &owner.passphrase, "pairing-0001", past)
+            .await
+            .unwrap();
+        let stored = || agent_inbox::agent::stored_ciphertext_in(&dir, &owner.passphrase);
+        assert_eq!(stored().await.unwrap(), 1, "positive control");
+        match breakage {
+            "malformed rules" => std::fs::write(dir.join("rules.json"), b"{ not json").unwrap(),
+            _ => std::fs::remove_file(dir.join("markers.json")).unwrap(),
+        }
+        let (listener, silent) = silent_relay();
+        point_at(&dir, &silent);
+        let ran = cli::run(&dir, &mut &owner, &b""[..], Screen::default()).await;
+        assert!(ran.is_err(), "{breakage}: ran with broken files");
+        assert_eq!(
+            stored().await.unwrap(),
+            0,
+            "{breakage}: due ciphertext kept"
+        );
+        assert!(!contacted(&listener), "{breakage}: the relay was contacted");
+    }
 }

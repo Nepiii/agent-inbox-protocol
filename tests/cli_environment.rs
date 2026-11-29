@@ -36,8 +36,25 @@ fn the_secret_variables_stay_readable_in_proc_after_removal() {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    // The program has read both secrets once it contacts the relay.
-    let (_connection, _) = silent.accept().unwrap();
+    // The program has taken both secrets once it contacts the relay. The wait is
+    // bounded, and an early exit is reported with what the program said.
+    silent.set_nonblocking(true).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    let _connection = loop {
+        if let Ok((connection, _)) = silent.accept() {
+            break connection;
+        }
+        if let Some(status) = child.try_wait().unwrap() {
+            let mut said = String::new();
+            let _ = child.stderr.take().unwrap().read_to_string(&mut said);
+            panic!("the program exited ({status}) before contacting the relay: {said}");
+        }
+        if std::time::Instant::now() > deadline {
+            let _ = child.kill();
+            panic!("the program did not contact the relay within 20 seconds");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
     std::thread::sleep(Duration::from_millis(200));
     let environ = std::fs::read(format!("/proc/{}/environ", child.id())).unwrap();
     let _ = child.kill();

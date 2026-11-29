@@ -1,9 +1,11 @@
 """Drives the agent-inbox binary under a pseudo-terminal with synthetic input.
 
-Usage: pty_prompt.py <binary> <dir> <relay-url>
-Prints one JSON object: whether echo was off when each prompt appeared, whether a
-typed secret came back on the terminal, and whether echo was on again afterwards.
-Synthetic values only. Test helper; not part of the program.
+Usage: pty_prompt.py <binary> <dir> <relay-url> <mode> <stty-wrapper-dir>
+Modes:
+  both-prompted      no secret in the environment; both are typed
+  password-injected  the account password is in the environment; the passphrase is typed
+  invalid-passphrase the passphrase variable holds bytes that are not valid text
+Prints one JSON object. Synthetic values only. Test helper; not part of the program.
 """
 import json
 import os
@@ -13,10 +15,16 @@ import sys
 import termios
 import time
 
-binary, directory, relay = sys.argv[1:4]
+binary, directory, relay, mode, wrapper = sys.argv[1:6]
 passphrase = b"synthetic-typed-passphrase"
 password = b"synthetic-typed-password"
-env = {k: v for k, v in os.environ.items() if not k.startswith("AGENT_INBOX_")}
+injected_password = b"synthetic-injected-password"
+env = {k: v for k, v in os.environb.items() if not k.startswith(b"AGENT_INBOX_")}
+env[b"PATH"] = wrapper.encode() + b":" + env.get(b"PATH", b"/usr/bin:/bin")
+if mode == "password-injected":
+    env[b"AGENT_INBOX_ACCOUNT_PASSWORD"] = injected_password
+elif mode == "invalid-passphrase":
+    env[b"AGENT_INBOX_STORE_PASSPHRASE"] = b"synthetic-\xff\xfe-not-text"
 
 pid, fd = pty.fork()
 if pid == 0:
@@ -32,28 +40,45 @@ def read_until(marker, seconds=20):
         ready, _, _ = select.select([fd], [], [], 0.1)
         if ready:
             try:
-                seen += os.read(fd, 4096)
+                chunk = os.read(fd, 4096)
             except OSError:
                 break
+            if not chunk:
+                break
+            seen += chunk
     return marker in seen
 
 
 def echo_on():
-    return bool(termios.tcgetattr(fd)[3] & termios.ECHO)
+    try:
+        return bool(termios.tcgetattr(fd)[3] & termios.ECHO)
+    except termios.error:
+        return None
 
 
-result = {}
-result["prompt1"] = read_until(b"Store passphrase: ")
-result["echo_at_prompt1"] = echo_on()
-os.write(fd, passphrase + b"\n")
-result["prompt2"] = read_until(b"Relay account password: ")
-result["echo_at_prompt2"] = echo_on()
-os.write(fd, password + b"\n")
-# The program now contacts the relay, which never answers; give it a moment.
-time.sleep(1.0)
-read_until(b"\x00", 1)
-result["echo_after"] = echo_on()
-result["secret_shown"] = passphrase in seen or password in seen
-os.kill(pid, 9)
+result = {"mode": mode}
+if mode == "invalid-passphrase":
+    read_until(b"\x00", 5)
+    result["prompted"] = b"passphrase: " in seen or b"password: " in seen
+    result["named"] = b"AGENT_INBOX_STORE_PASSPHRASE" in seen
+    result["value_shown"] = b"\xff\xfe" in seen or b"not-text" in seen
+else:
+    result["prompt1"] = read_until(b"Store passphrase: ")
+    result["echo_at_prompt1"] = echo_on()
+    os.write(fd, passphrase + b"\n")
+    if mode == "both-prompted":
+        result["prompt2"] = read_until(b"Relay account password: ")
+        result["echo_at_prompt2"] = echo_on()
+        os.write(fd, password + b"\n")
+    else:
+        result["prompt2"] = read_until(b"Relay account password: ", 2)
+    time.sleep(1.0)
+    read_until(b"\x00", 1)
+    result["echo_after"] = echo_on()
+    result["secret_shown"] = any(s in seen for s in (passphrase, password, injected_password))
+try:
+    os.kill(pid, 9)
+except ProcessLookupError:
+    pass
 os.waitpid(pid, 0)
 print(json.dumps(result))

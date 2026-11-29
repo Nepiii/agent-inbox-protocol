@@ -6,6 +6,9 @@ use std::process::ExitCode;
 use agent_inbox::cli::{self, EnvOrTerminal, Failure, Invocation};
 
 fn main() -> ExitCode {
+    // First thing: the secret variables leave the environment, so that nothing this
+    // process starts (the terminal's stty included) inherits them.
+    let secrets = EnvOrTerminal::from_environment();
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() || args.iter().any(|a| a == "--help" || a == "-h") {
         println!("{}", cli::USAGE);
@@ -21,7 +24,7 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    match runtime.block_on(command(&args)) {
+    match runtime.block_on(command(&args, secrets)) {
         Ok(()) => ExitCode::SUCCESS,
         // A `Failure` never carries reply, fact or question text, or a secret.
         Err(Failure(message)) => {
@@ -38,9 +41,8 @@ fn line_from_stdin() -> Result<String, Failure> {
     Ok(line)
 }
 
-async fn command(args: &[String]) -> Result<(), Failure> {
+async fn command(args: &[String], mut secrets: EnvOrTerminal) -> Result<(), Failure> {
     let (dir, invocation) = cli::parse(args)?;
-    let mut secrets = EnvOrTerminal;
     match invocation {
         Invocation::Init {
             relay,
