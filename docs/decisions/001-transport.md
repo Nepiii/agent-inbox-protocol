@@ -233,7 +233,8 @@ by configuration (federation, policy servers, Sentry), nothing inherited can cha
 that configuration, and the relay listens on 127.0.0.1 only. Not shown: that the relay
 cannot make outbound connections. A loopback bind limits where it listens, not where it
 connects; no network namespace or firewall confines it, and no test captures its own
-outbound traffic.
+outbound traffic. The Product Lead accepted this scope for #54 (2026-11-29) and made
+enforced egress control a requirement of #47.
 
 **Evidence produced on 1.9.4 stays as it was recorded** (sections 5 and 5a, and the
 review of #17): it names the server it was produced on. On 2.1.0, every relay, store,
