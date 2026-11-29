@@ -1,0 +1,38 @@
+---
+import Logo from './Logo.astro';
+import { SITE } from '../lib/site';
+const year = new Date().getUTCFullYear();
+---
+<footer class="site-footer">
+  <div class="wrap grid">
+    <div>
+      <a class="brand" href="/"><Logo size={22} /> {SITE.name}</a>
+      <p class="status">{SITE.status}</p>
+    </div>
+    <ul>
+      <li><a href="/docs/">Guide</a></li>
+      <li><a href="/docs/limits/">Limits</a></li>
+      <li><a href="/blog/">Blog</a></li>
+      <li><a href="/rss.xml">RSS</a></li>
+    </ul>
+    <ul>
+      <li><a href={SITE.repo} rel="noopener">Source on GitHub</a></li>
+      <li><a href={`${SITE.repo}/blob/main/docs/spec/v0.1/protocol.md`} rel="noopener">Specification 0.1</a></li>
+      <li><a href={`${SITE.repo}/blob/main/SECURITY.md`} rel="noopener">Report a vulnerability</a></li>
+    </ul>
+  </div>
+  <div class="wrap fine">
+    <p>Apache License 2.0 · {year}. This site sets no cookies, runs no analytics and loads nothing from third parties.</p>
+  </div>
+</footer>
+
+<style>
+  .site-footer { background: var(--ink-3); color: var(--on-ink); padding: 56px 0 28px; margin-top: 96px; }
+  .grid { display: grid; grid-template-columns: 2fr 1fr 1fr; gap: 32px; }
+  .brand { display: inline-flex; gap: 10px; align-items: center; color: inherit; text-decoration: none; font-weight: 600; }
+  .status { opacity: .75; font-size: 14px; margin: 12px 0 0; }
+  ul { list-style: none; margin: 0; padding: 0; display: grid; gap: 10px; }
+  a { color: var(--on-ink); }
+  .fine { border-top: 1px solid rgba(246, 239, 224, .18); margin-top: 40px; padding-top: 20px; font-size: 13px; opacity: .7; }
+  @media (max-width: 720px) { .grid { grid-template-columns: 1fr; } }
+</style>

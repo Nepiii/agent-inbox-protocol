@@ -1,0 +1,63 @@
+---
+import { getCollection, render } from 'astro:content';
+import Base from '../../layouts/Base.astro';
+import { SITE } from '../../lib/site';
+
+export async function getStaticPaths() {
+  const pages = await getCollection('docs');
+  return pages.map(page => ({
+    params: { slug: page.id === 'readme' ? undefined : page.id },
+    props: { page },
+  }));
+}
+
+const { page } = Astro.props;
+const { Content, headings } = await render(page);
+const title = headings.find(h => h.depth === 1)?.text ?? 'Guide';
+const ORDER = ['readme', 'how-it-works', 'visibility', 'limits', 'quickstart'];
+const LABEL: Record<string, string> = {
+  readme: 'Overview', 'how-it-works': 'How it works', visibility: 'Who sees what', limits: 'Limits', quickstart: 'Quickstart',
+};
+const DESCRIPTION: Record<string, string> = {
+  readme: 'What the Agent Inbox Protocol 0.1 draft is designed to do, who it is for, and how it relates to A2A and ACP.',
+  'how-it-works': 'Pairing, a request, the rule check before any private information is read, approval of the exact reply, and the release gate.',
+  visibility: 'What the relay, the other owner\'s agent and a notification service can and cannot see in the 0.1 design.',
+  limits: 'What Agent Inbox Protocol 0.1 is not, what has been demonstrated on reviewed revisions, and what has not been shown.',
+  quickstart: 'Placeholder: the command-line tool is not on the main branch yet.',
+};
+const source = `${SITE.repo}/blob/main/docs/guide/${page.id === 'readme' ? 'README' : page.id}.md`;
+---
+<Base title={page.id === 'readme' ? 'Guide' : title} description={DESCRIPTION[page.id]}>
+  <div class="wrap layout">
+    <nav class="toc" aria-label="Guide">
+      <p class="eyebrow">Guide</p>
+      <ul>
+        {ORDER.map(id => (
+          <li><a href={id === 'readme' ? '/docs/' : `/docs/${id}/`} aria-current={id === page.id ? 'page' : undefined}>{LABEL[id]}</a></li>
+        ))}
+      </ul>
+    </nav>
+    <article class="prose">
+      <Content />
+      <hr />
+      <p class="src">
+        This page is rendered from <a href={source} rel="noopener">docs/guide on GitHub</a>, where it is reviewed.
+        The <a href={`${SITE.repo}/blob/main/docs/spec/v0.1/protocol.md`} rel="noopener">specification</a> is normative.
+      </p>
+    </article>
+  </div>
+</Base>
+
+<style>
+  .layout { display: grid; grid-template-columns: 200px minmax(0, 1fr); gap: 56px; padding-top: 56px; }
+  .toc { position: sticky; top: 24px; align-self: start; }
+  .toc ul { list-style: none; padding: 0; margin: 14px 0 0; display: grid; gap: 8px; }
+  .toc a { text-decoration: none; color: var(--muted); }
+  .toc a[aria-current='page'] { color: var(--ink-3); font-weight: 650; }
+  .src { font-size: .92rem; color: var(--muted); }
+  @media (max-width: 860px) {
+    .layout { grid-template-columns: 1fr; gap: 24px; padding-top: 32px; }
+    .toc { position: static; }
+    .toc ul { display: flex; flex-wrap: wrap; gap: 8px 18px; }
+  }
+</style>

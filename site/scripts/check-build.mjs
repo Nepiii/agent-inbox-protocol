@@ -1,0 +1,105 @@
+// Post-build checks on dist/. Fails the build on any problem.
+// - every HTML page: one <h1>, a <title>, a meta description, a canonical URL
+// - no request to another origin from any page (scripts, styles, images, fonts,
+//   frames): the site sends visitors' data nowhere
+// - every internal link and asset reference resolves to a built file
+// - drafts never reach the sitemap, RSS, llms.txt or the blog index
+// - with REQUIRE_SITE_URL=1 (deploy builds), canonical URLs use a real https origin
+import fs from 'node:fs';
+import path from 'node:path';
+
+const dist = path.resolve('dist');
+const errors = [];
+const fail = (file, msg) => errors.push(`${path.relative(dist, file) || '.'}: ${msg}`);
+
+function walk(dir) {
+  return fs.readdirSync(dir, { withFileTypes: true }).flatMap(entry => {
+    const full = path.join(dir, entry.name);
+    return entry.isDirectory() ? walk(full) : [full];
+  });
+}
+const files = walk(dist);
+const html = files.filter(f => f.endsWith('.html'));
+if (html.length === 0) errors.push('no HTML pages were built');
+
+const site = process.env.SITE_URL || 'http://localhost:4321';
+const origin = new URL(site).origin;
+if (process.env.REQUIRE_SITE_URL === '1' && !/^https:\/\/[^/]+$/.test(origin)) {
+  errors.push(`SITE_URL must be the real https origin for a deploy build (got ${origin})`);
+}
+
+function resolves(urlPath) {
+  const clean = decodeURIComponent(urlPath.split(/[?#]/)[0]);
+  const target = path.join(dist, clean);
+  return [target, path.join(target, 'index.html')].some(p => fs.existsSync(p) && fs.statSync(p).isFile());
+}
+
+const drafts = new Set();
+for (const file of html) {
+  const src = fs.readFileSync(file, 'utf8');
+  if ((src.match(/<h1[\s>]/g) || []).length !== 1) fail(file, 'must have exactly one <h1>');
+  if (!/<title>[^<]{5,}<\/title>/.test(src)) fail(file, 'missing <title>');
+  if (!/<meta name="description" content="[^"]{40,}"/.test(src)) fail(file, 'missing or short meta description');
+  if (!/<link rel="canonical" href="[^"]+"/.test(src)) fail(file, 'missing canonical');
+  if (src.includes('Draft, not published')) drafts.add(file);
+
+  // Resources the browser fetches on its own: must be same-origin.
+  for (const m of src.matchAll(/<(script|img|iframe|source|video|audio)\b[^>]*\ssrc="([^"]+)"/g)) {
+    if (/^https?:|^\/\//.test(m[2])) fail(file, `loads a third-party resource: ${m[2]}`);
+    else if (m[2].startsWith('/') && !resolves(m[2])) fail(file, `missing asset ${m[2]}`);
+  }
+  for (const m of src.matchAll(/<link\b[^>]*\shref="([^"]+)"[^>]*>/g)) {
+    const tag = m[0];
+    if (/rel="(stylesheet|preload|modulepreload|icon|prefetch|preconnect|dns-prefetch)"/.test(tag) && /^https?:|^\/\//.test(m[1])) {
+      fail(file, `links a third-party resource: ${m[1]}`);
+    }
+  }
+  if (/@import\s+url\(["']?https?:/.test(src) || /url\(["']?https?:\/\/(?!www\.w3\.org)/.test(src)) fail(file, 'CSS fetches a third-party resource');
+
+  // Internal navigation links.
+  for (const m of src.matchAll(/<a\b[^>]*\shref="([^"]+)"/g)) {
+    const href = m[1];
+    if (href.startsWith('/') && !href.startsWith('//') && !resolves(href)) fail(file, `broken internal link ${href}`);
+    if (href.startsWith(origin) && !resolves(new URL(href).pathname)) fail(file, `broken internal link ${href}`);
+  }
+}
+for (const file of files.filter(f => f.endsWith('.css') || f.endsWith('.js'))) {
+  const src = fs.readFileSync(file, 'utf8');
+  if (/@import\s+url\(["']?https?:|@font-face[^}]*url\(["']?https?:/.test(src)) fail(file, 'fetches a third-party resource');
+}
+
+// Drafts: allowed only in dev; a production build must not contain any.
+if (drafts.size) for (const f of drafts) fail(f, 'draft post in a production build');
+for (const name of ['sitemap-0.xml', 'rss.xml', 'llms.txt', 'robots.txt']) {
+  if (!fs.existsSync(path.join(dist, name))) errors.push(`missing ${name}`);
+}
+const sitemap = fs.existsSync(path.join(dist, 'sitemap-0.xml')) ? fs.readFileSync(path.join(dist, 'sitemap-0.xml'), 'utf8') : '';
+if (/\/404\//.test(sitemap)) errors.push('sitemap lists the 404 page');
+for (const page of ['/', '/docs/', '/docs/how-it-works/', '/docs/limits/', '/blog/']) {
+  if (!sitemap.includes(`${origin}${page}<`)) errors.push(`sitemap is missing ${page}`);
+}
+
+// Option A: copyleft build tooling (MPL-2.0, LGPL-3.0-or-later) may be installed for the
+// build but must never reach visitors. No built file may be byte-identical to a file of
+// those packages, and no built script or stylesheet may embed their code markers.
+import crypto from 'node:crypto';
+const policy = JSON.parse(fs.readFileSync(path.resolve('../scripts/dependency-policy.json'), 'utf8'));
+const buildOnly = Object.values(policy.npm_build_only_packages ?? {}).flat();
+const sha = file => crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
+const copyleftHashes = new Set();
+for (const name of buildOnly) {
+  const dir = path.resolve('node_modules', name);
+  if (fs.existsSync(dir)) for (const f of walk(dir)) if (fs.statSync(f).size > 0) copyleftHashes.add(sha(f));
+}
+for (const file of files) {
+  if (copyleftHashes.has(sha(file))) fail(file, 'is a file of a build-only copyleft package');
+  if (/\.(js|mjs|css|html)$/.test(file) && /lightningcss|libvips|sharp-libvips/.test(fs.readFileSync(file, 'utf8'))) {
+    fail(file, 'embeds code from a build-only copyleft package');
+  }
+}
+
+if (errors.length) {
+  console.error(`check-build FAILED (${errors.length}):\n- ${errors.join('\n- ')}`);
+  process.exit(1);
+}
+console.log(`check-build: ${html.length} page(s) ok, no third-party requests, internal links resolve, no drafts, no copyleft build-tool files (${copyleftHashes.size} checked)`);

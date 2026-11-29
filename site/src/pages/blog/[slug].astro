@@ -1,0 +1,48 @@
+---
+import { render } from 'astro:content';
+import Base from '../../layouts/Base.astro';
+import { publishedPosts } from '../../lib/blog';
+
+export async function getStaticPaths() {
+  const posts = await publishedPosts();
+  return posts.map(post => ({ params: { slug: post.id }, props: { post } }));
+}
+const { post } = Astro.props;
+const { Content } = await render(post);
+const fmt = (d: Date) => d.toLocaleDateString('en-GB', { day: 'numeric', month: 'long', year: 'numeric', timeZone: 'UTC' });
+---
+<Base
+  title={post.data.title}
+  description={post.data.description}
+  image={post.data.cover}
+  imageAlt={post.data.coverAlt}
+  type="article"
+  published={post.data.pubDate}
+  modified={post.data.updatedDate}
+  noindex={post.data.draft}
+>
+  <article class="wrap post">
+    <header>
+      <p class="eyebrow"><a href="/blog/">Blog</a></p>
+      <h1 class="serif">{post.data.title}</h1>
+      <p class="meta">
+        <time datetime={post.data.pubDate.toISOString()}>{fmt(post.data.pubDate)}</time>
+        {post.data.updatedDate && <> · updated <time datetime={post.data.updatedDate.toISOString()}>{fmt(post.data.updatedDate)}</time></>}
+        {post.data.draft && <strong class="draft"> · Draft, not published</strong>}
+      </p>
+      <img class="cover" src={post.data.cover} alt={post.data.coverAlt} width="1600" height="900" fetchpriority="high" />
+    </header>
+    <div class="prose body"><Content /></div>
+  </article>
+</Base>
+
+<style>
+  .post { padding-top: 56px; }
+  header { max-width: 900px; }
+  h1 { font-size: clamp(2.3rem, 5.6vw, 4rem); line-height: 1.02; color: var(--ink-3); margin: 14px 0 14px; }
+  .meta { color: var(--muted); margin: 0 0 28px; }
+  .draft { color: #8a5a00; }
+  .cover { border-radius: 12px; aspect-ratio: 16 / 9; object-fit: cover; width: 100%; }
+  .body { margin: 48px auto 0; font-size: 1.08rem; }
+  .eyebrow a { color: inherit; text-decoration: none; }
+</style>

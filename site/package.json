@@ -1,0 +1,20 @@
+{
+  "name": "agent-inbox-protocol-site",
+  "private": true,
+  "type": "module",
+  "version": "0.0.0",
+  "engines": {
+    "node": "22.22.1"
+  },
+  "scripts": {
+    "dev": "ASTRO_TELEMETRY_DISABLED=1 astro dev",
+    "build": "../scripts/disk-guard.sh && ASTRO_TELEMETRY_DISABLED=1 node --import ./scripts/forbid-sharp.mjs node_modules/astro/bin/astro.mjs build && node scripts/check-build.mjs",
+    "preview": "ASTRO_TELEMETRY_DISABLED=1 astro preview"
+  },
+  "dependencies": {
+    "@astrojs/rss": "4.0.19",
+    "@astrojs/sitemap": "3.7.6",
+    "astro": "7.4.13",
+    "three": "0.187.0"
+  }
+}
