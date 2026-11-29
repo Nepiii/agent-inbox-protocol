@@ -13,7 +13,7 @@ right.
 | Encrypted pairing, request and reply | **Merged** (#17), independently reviewed at `664a8e0` |
 | Rule check before retrieval; scoped facts | **Merged** (#21), independently reviewed at `69d585b` |
 | Approval of the exact reply, release gate, alerts | **Merged** (#23), independently reviewed at `ffb3a15` |
-| Command-line tool (`agent-inbox`) | **Merged** (#29), independently reviewed at `0efd9f7` |
+| Command-line tool (`agent-inbox`) | **Merged** (#29, independently reviewed at `0efd9f7`; local relay start and end-to-end test of the built program in #35, reviewed at `5353e6d`) |
 | End-to-end pilot acceptance (issue #7) | **Independently verified** at `0efd9f7`, through the program, with synthetic data on the local test relay |
 | Release | **None.** There is nothing to install |
 
@@ -25,7 +25,7 @@ nothing has been released.
 
 Sources: the `independent-review` status and the hosted `ci` and `acceptance` runs on
 each reviewed revision (#17: run 46247828166; #21: run 46249057633; #23: run
-46251392741; #29: run 46254395336); the
+46251392741; #29: run 46254395336; #35: run 46261908798); the
 [pilot acceptance on issue #7](https://github.com/Nepiii/agent-inbox-protocol/issues/7#issuecomment-7254958446);
 [decision 001](../decisions/001-transport.md) status line; [roadmap](../ROADMAP.md).
 
@@ -174,9 +174,15 @@ in that setting; it is not an assurance about other setups, a hosted relay or a 
   test relay rather than as the built binary: they pair and ask, the answering owner
   approves (an approval of the revision shown before an edit is refused, the edited one
   is approved), and a denied question gets the uniform refusal
-  (`two_owners_pair_ask_and_approve_through_the_program`). The built `agent-inbox` binary
-  is run only by the tests of secret prompts and environment handling; no test yet runs
-  the binary's full flow.
+  (`two_owners_pair_ask_and_approve_through_the_program`).
+- **The built program, end to end.** A second test runs the built `agent-inbox` program
+  as separate processes, with the local relay started by `scripts/dev-relay.sh`: two
+  owners pair, ask, hold, approve the edited revision, refuse, and only what was approved
+  is released (`the_built_program_pairs_asks_holds_and_releases_only_what_was_approved`).
+  In the acceptance job it runs against the release build as well. It gives the secrets
+  through the environment; typing them at the prompts is covered by the prompt tests
+  below, and the same path was also run by hand once (see the
+  [quickstart](quickstart.md)).
   The independent reviewer verified with it, on `0efd9f7`, that an authorised project
   question gets a sourced reply, that a billing answer needs approval and an edit
   invalidates it, that a denied activity query never touches private sources, and the
