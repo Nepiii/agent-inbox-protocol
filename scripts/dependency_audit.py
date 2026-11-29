@@ -1045,7 +1045,8 @@ def verify_feed_archive(data, meta, generation, ecosystem, now=None):
     except (KeyError, TypeError, ValueError) as exc:
         raise ToolFailure(f"{name}: upstream object metadata is unusable: {exc}") from exc
     if generation != meta_generation:
-        raise ToolFailure(f"{name}: archive generation does not match upstream metadata (changed mid-run; rerun)")
+        raise ToolFailure(f"{name}: the downloaded archive is generation {generation}, but the upstream metadata "
+                          f"reports generation {meta_generation} (a cached or replaced copy was served)")
     if len(data) != size or base64.b64encode(hashlib.md5(data, usedforsecurity=False).digest()).decode() != md5:
         raise ToolFailure(f"{name}: archive does not match upstream size/MD5 (truncated or altered download)")
     stamp = parse_time(updated, name)
@@ -1071,14 +1072,27 @@ def verify_feed_archive(data, meta, generation, ecosystem, now=None):
 
 
 def fetch_feed(db_dir, ecosystem):
-    """Download one ecosystem archive from the official OSV bucket and verify it."""
-    obj = urllib.parse.quote(f"{ecosystem}/all.zip", safe="")
-    meta_raw, _ = http_get(f"https://storage.googleapis.com/storage/v1/b/{OSV_BUCKET}/o/{obj}", limit=1 << 20)
-    data, headers = http_get(f"https://{OSV_BUCKET}.storage.googleapis.com/{ecosystem}/all.zip")
+    """Download one ecosystem archive from the official OSV bucket and verify it.
+
+    The archive is fetched by the exact generation that the storage API's metadata reports,
+    not by its plain object URL: the plain URL is edge-cached for up to an hour, so after
+    upstream republishes it can serve the previous generation while the metadata already
+    names the new one. A generation-qualified URL can only ever return that object (or fail
+    once upstream has replaced it)."""
+    meta_url = f"https://storage.googleapis.com/storage/v1/b/{OSV_BUCKET}/o/" + urllib.parse.quote(f"{ecosystem}/all.zip", safe="")
+    meta_raw, _ = http_get(meta_url, limit=1 << 20)
     try:
         meta = json.loads(meta_raw)
-    except ValueError as exc:
+        generation = str(meta["generation"])
+    except (ValueError, KeyError, TypeError) as exc:
         raise ToolFailure(f"{ecosystem} advisory feed: unreadable upstream metadata") from exc
+    if not generation.isdigit():
+        raise ToolFailure(f"{ecosystem} advisory feed: upstream metadata has no usable generation")
+    try:
+        data, headers = http_get(f"{meta_url}?alt=media&generation={generation}")
+    except ToolFailure as exc:
+        raise ToolFailure(f"{ecosystem} advisory feed: generation {generation}, which the upstream metadata "
+                          f"reports, could not be downloaded (replaced upstream since, or unavailable; rerun): {exc}") from exc
     verify_feed_archive(data, meta, headers.get("x-goog-generation"), ecosystem)
     target = Path(db_dir) / "osv-scalibr" / ecosystem
     target.mkdir(parents=True)

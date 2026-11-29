@@ -506,6 +506,50 @@ class GateTest(unittest.TestCase):
             check(garbage, {**meta, "size": str(len(garbage)),
                             "md5Hash": base64.b64encode(hashlib.md5(garbage).digest()).decode()})
 
+    def stale_edge(self, data, meta, stale, exact=None):
+        """A storage stand-in: the metadata API reports `meta`; the plain object URL serves the
+        previous generation `stale` from an edge cache; the generation-qualified URL serves
+        `exact` (default: the current object)."""
+        exact = exact if exact is not None else (data, meta.get("generation"))
+        calls = []
+
+        def fake(url, limit=None):
+            calls.append(url)
+            if url.endswith("/o/crates.io%2Fall.zip"):
+                return json.dumps(meta).encode(), {}
+            if url.endswith(f"/o/crates.io%2Fall.zip?alt=media&generation={meta.get('generation')}"):
+                if exact == "gone":
+                    raise da.ToolFailure(f"download failed: {url}: HTTP Error 404: Not Found")
+                return exact[0], {"x-goog-generation": exact[1]}
+            if url.endswith("/crates.io/all.zip"):  # plain object URL, edge-cached
+                return stale[0], {"x-goog-generation": stale[1]}
+            raise AssertionError(url)
+        return fake, calls
+
+    def test_feed_is_fetched_by_the_generation_the_metadata_reports(self):
+        from unittest import mock
+        data, meta = self.feed(updated=dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z"))
+        old, _ = self.feed(count=da.FEED_MIN_ENTRIES["crates.io"] + 1)
+        # The edge still serves generation 41 after upstream published 42: the fetch must get 42.
+        fake, calls = self.stale_edge(data, meta, stale=(old, "41"))
+        db = Path(tempfile.mkdtemp(dir=self.base))
+        with mock.patch.object(da, "http_get", side_effect=fake):
+            da.fetch_feed(db, "crates.io")
+        self.assertEqual((db / "osv-scalibr" / "crates.io" / "all.zip").read_bytes(), data)
+        self.assertTrue(any(c.endswith("alt=media&generation=42") for c in calls), calls)
+        # Fail closed: that generation no longer downloadable, its bytes altered, or another generation served.
+        for exact, needle in (("gone", "generation 42, which the upstream metadata reports, could not be downloaded"),
+                              ((data[:-1] + b"x", "42"), "does not match upstream size/MD5"),
+                              ((old, "41"), "archive is generation 41, but the upstream metadata reports generation 42")):
+            fake, _ = self.stale_edge(data, meta, stale=(old, "41"), exact=exact)
+            with self.subTest(needle=needle), mock.patch.object(da, "http_get", side_effect=fake), \
+                    self.assertRaisesRegex(da.ToolFailure, needle):
+                da.fetch_feed(Path(tempfile.mkdtemp(dir=self.base)), "crates.io")
+        for bad in ({**meta, "generation": "42&alt=json"}, {k: v for k, v in meta.items() if k != "generation"}):
+            fake, _ = self.stale_edge(data, bad, stale=(old, "41"))
+            with mock.patch.object(da, "http_get", side_effect=fake), self.assertRaisesRegex(da.ToolFailure, "generation|metadata"):
+                da.fetch_feed(Path(tempfile.mkdtemp(dir=self.base)), "crates.io")
+
     def test_bad_tool_checksum_is_refused(self):
         script = (f'source "{da.SCRIPTS}/tools.sh"; printf x > "$TOOLS_DIR/src"; '
                   'fetch_verified "file://$TOOLS_DIR/src" ' + "0" * 64 + ' "$TOOLS_DIR/out"')
