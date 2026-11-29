@@ -168,7 +168,9 @@ enable = false
         ),
     )
     .unwrap();
-    format!("'{}' -c '{d}/tuwunel.toml'", binary.display())
+    // An empty environment: no inherited TUWUNEL_*, CONDUWUIT_* or CONDUIT_* variable
+    // overrides the file, or names another one (#54).
+    format!("env -i '{}' -c '{d}/tuwunel.toml'", binary.display())
 }
 
 /// Synapse from a local virtual environment. Not installed by any script in this

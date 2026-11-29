@@ -15,7 +15,7 @@ use std::{
     },
 };
 
-use common::process::{dev_relay_once, repo, DevRelay};
+use common::process::{dev_relay_once, environ_of, listener_pid, repo, DevRelay};
 
 fn leaf(name: &str) -> PathBuf {
     repo().join(".relay/dev").join(name)
@@ -517,4 +517,72 @@ fn a_verified_relay_install_starts() {
     let status = common::process::wait_exit(&mut relay.child, "the relay script");
     assert!(status.success(), "{status}");
     relay.wait_for(0, "local relay stopped");
+}
+
+/// Synthetic values that would undo the relay's file settings if it inherited them: an
+/// override of a setting the file turns off, and a variable naming another config file.
+const INHERITED: [(&str, &str); 3] = [
+    ("TUWUNEL_ROOMS__POLICY_SERVER__ENABLE", "true"),
+    ("TUWUNEL_TELEMETRY__SENTRY__ENABLE", "true"),
+    ("TUWUNEL_CONFIG", "/nonexistent/synthetic-inherited.toml"),
+];
+
+fn assert_contained(relay_env: &[String], what: &str) {
+    let prefixed: Vec<&String> = relay_env
+        .iter()
+        .filter(|e| {
+            ["TUWUNEL_", "CONDUWUIT_", "CONDUIT_"]
+                .iter()
+                .any(|p| e.starts_with(p))
+        })
+        .collect();
+    assert!(
+        prefixed.is_empty(),
+        "{what}: the relay inherited {prefixed:?}"
+    );
+    assert!(
+        relay_env.is_empty(),
+        "{what}: the relay's environment is not empty: {relay_env:?}"
+    );
+}
+
+/// The relay `scripts/dev-relay.sh` starts inherits nothing from the script's
+/// environment (#54). Control: the script itself has the synthetic values.
+#[test]
+fn the_dev_relay_starts_with_an_empty_environment() {
+    let n = name("environment");
+    let relay = DevRelay::start_with_env(&n, &INHERITED);
+    let port: u16 = relay.url.rsplit(':').next().unwrap().parse().unwrap();
+    let pid = listener_pid(port).expect("the relay's listener");
+    let script_env = environ_of(relay.script.child.id());
+    for (k, v) in INHERITED {
+        assert!(
+            script_env.contains(&format!("{k}={v}")),
+            "control: the script lacks {k}"
+        );
+    }
+    assert_contained(&environ_of(pid), "dev-relay.sh");
+    relay.stop();
+}
+
+/// The same for the relay the tests start (tests/common), with the values in the test
+/// process's own environment. Control: this process has them.
+#[test]
+fn the_test_relay_starts_with_an_empty_environment() {
+    for (k, v) in INHERITED {
+        std::env::set_var(k, v);
+    }
+    let relay = common::start_relay("env-contained");
+    let port: u16 = relay.base.rsplit(':').next().unwrap().parse().unwrap();
+    let pid = listener_pid(port).expect("the relay's listener");
+    // Control: the values are in this process's environment, which the relay's
+    // launcher inherits (/proc shows only the environment a process started with).
+    for (k, v) in INHERITED {
+        assert_eq!(
+            std::env::var(k).as_deref(),
+            Ok(v),
+            "control: {k} is not set here"
+        );
+    }
+    assert_contained(&environ_of(pid), "tests/common");
 }

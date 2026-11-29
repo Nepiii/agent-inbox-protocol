@@ -221,9 +221,19 @@ left as it is, as for any binary that is not the pinned one.
 | Sentry reporting is built into default builds; off unless enabled. | Turned off explicitly in both configurations (`telemetry.sentry.enable = false`). |
 | The configuration is organized into tables; every flat setting name keeps working throughout 2.x. | The existing flat settings are kept; the two new ones are tables. |
 
-What this establishes is configuration and documentation only: no test here captures
-the relay's own outbound traffic. The relay still listens on 127.0.0.1 only, with
-federation off.
+**Inherited configuration is contained.** Tuwunel reads `TUWUNEL_*`, `CONDUWUIT_*` and
+`CONDUIT_*` variables over its file, and a variable can name another configuration file
+([`src/core/config/mod.rs` at v2.1.0](https://github.com/matrix-construct/tuwunel/blob/v2.1.0/src/core/config/mod.rs)).
+Both launch paths therefore start the relay with an empty environment (`env -i`); a test
+for each sets synthetic overrides upstream and finds none in the running relay's
+environment (`tests/dev_relay.rs`), and fails without `env -i`.
+
+**What this shows, and what it does not.** Shown: the known outbound features are off
+by configuration (federation, policy servers, Sentry), nothing inherited can change
+that configuration, and the relay listens on 127.0.0.1 only. Not shown: that the relay
+cannot make outbound connections. A loopback bind limits where it listens, not where it
+connects; no network namespace or firewall confines it, and no test captures its own
+outbound traffic.
 
 **Evidence produced on 1.9.4 stays as it was recorded** (sections 5 and 5a, and the
 review of #17): it names the server it was produced on. On 2.1.0, every relay, store,

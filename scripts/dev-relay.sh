@@ -168,7 +168,11 @@ EOF
 # The binary is run as you: checked again (owner, modes up to .relay, its pinned
 # SHA-256) immediately before it is started.
 relay_check_install || fail "the relay is not installed"
-setsid "$binary" -c "$config" </dev/null &
+# With an empty environment: Tuwunel reads TUWUNEL_*, CONDUWUIT_* and CONDUIT_* variables
+# over its file (and a config file named by one of them), so an inherited variable could
+# undo what the file above sets (#54). `env` replaces itself with the relay: $! is the
+# relay's own pid.
+setsid env -i "$binary" -c "$config" </dev/null &
 pid=$!
 stop() {
   kill -TERM "$pid" 2>/dev/null || true
