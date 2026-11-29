@@ -19,8 +19,8 @@ right.
 
 The merged code has been run only by its tests, with synthetic accounts and content,
 against a local test relay bound to 127.0.0.1. That includes the pilot acceptance: a test
-drives two owners' programs through pairing, a question, approval and a refusal. No
-person has used it with real data, and nothing has been released.
+runs two owners through the program's code for pairing, a question, approval and a
+refusal. No person has used it with real data, and nothing has been released.
 
 Sources: the `independent-review` status and the hosted `ci` and `acceptance` runs on
 each reviewed revision (#17: run 46247828166; #21: run 46249057633; #23: run
@@ -164,9 +164,12 @@ in that setting; it is not an assurance about other setups, a hosted relay or a 
 
 ### The program and the pilot acceptance (#29)
 
-- **The four acceptance points through the program.** One test drives two owners'
-  `agent-inbox` programs on the local test relay: they pair, ask, and the answering
-  owner approves or refuses (`two_owners_pair_ask_and_approve_through_the_program`).
+- **The four acceptance points through the program's code.** One test runs two owners
+  through the program's own `init`, `pair` and `run` code on the local test relay,
+  inside the test process rather than as the built binary: they pair, ask, and the
+  answering owner approves or refuses
+  (`two_owners_pair_ask_and_approve_through_the_program`). The built `agent-inbox` binary
+  is run only by the tests of secret prompts and environment handling.
   The independent reviewer verified with it, on `0efd9f7`, that an authorised project
   question gets a sourced reply, that a billing answer needs approval and an edit
   invalidates it, that a denied activity query never touches private sources, and that

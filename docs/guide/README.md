@@ -49,7 +49,7 @@ device per agent, and text only (protocol section 1, "Out of scope").
 | [How it works](how-it-works.md) | Pairing, a request, the rule check before retrieval, approval of the exact reply, alerts |
 | [What each party can see](visibility.md) | The relay, the other owner's agent, and a notification service |
 | [Limits](limits.md) | What 0.1 is not, what has been shown, what has not |
-| [Quickstart](quickstart.md) | Placeholder: the command-line tool does not exist yet |
+| [Quickstart](quickstart.md) | The `agent-inbox` command in order: build, set up, pair, rules and facts, run |
 
 ## How it relates to A2A and ACP
 
