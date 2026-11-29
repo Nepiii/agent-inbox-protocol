@@ -1,17 +1,31 @@
 # Quickstart
 
-The `agent-inbox` command is the pilot's program for one owner: a single foreground
-process that runs your agent and takes your commands. Its full reference is
-[docs/cli.md](../cli.md); this page puts the pieces in order. Read the
-[limits page](limits.md) first: 0.1 is a local pilot with synthetic data, not a release.
+Two owners, alice and bob, each run the `agent-inbox` program on one Linux machine, with
+a local relay. alice asks, bob answers under his own rules. This is the **local pilot
+only**: synthetic accounts and content, and a relay on the loopback address
+(`127.0.0.1`). It is not a release; read the [limits page](limits.md) first.
 
-> **Not a verified walkthrough yet.** The steps below are what the code and its tests
-> establish. Nobody has yet followed them by hand from a fresh clone, and there is **no
-> supported way to start the local relay by hand**: the tests start their own relay with
-> a configuration that lives in the test code. Until a manual walkthrough has been run
-> and checked, use this page to understand the flow, not as instructions you can rely on.
+The steps below were run by hand once during #35 (2026-11-29, Linux, release build of
+an earlier revision). The final revision's path runs automatically in
+`tests/cli_binary.rs`, which the project's acceptance job runs against the release
+build; the final relay start and stop were also checked by hand. The records and
+questions below are the ones that test uses. The full reference is
+[docs/cli.md](../cli.md).
 
-## 1. Build the program (Linux)
+You need three terminals in the project folder: one for the relay, one for alice and one
+for bob. `<dir-a>` and `<dir-b>` are each owner's own new directory.
+
+## Secrets
+
+Unless they were given through the environment by a secret manager
+([docs/cli.md, Secrets](../cli.md#secrets)), each command that needs them asks for two
+secrets, in this order: `Store passphrase:` and then `Relay account password:`. Echo is
+switched off at those two prompts (not at the prompts that ask you to paste an invite or
+an acceptance), and nothing secret is printed. If the program is killed while it waits at
+a secret prompt, see [docs/cli.md, Secrets](../cli.md#secrets) for restoring the
+terminal. Never put a secret on a command line or in a file.
+
+## 1. Build (once)
 
 ```
 scripts/dev-toolchain.sh
@@ -19,73 +33,125 @@ scripts/cargo.sh build --locked --release --bin agent-inbox
 ```
 
 The first command installs the pinned Rust toolchain inside the project folder
-(`.toolchain/`); nothing is written to your home directory (the checksum-verified
-installer is downloaded to a temporary directory first). The second builds
-`target/release/agent-inbox`. This exact build is made, and checked to contain no
-test-only code, in the project's acceptance job; it is not run there.
+(`.toolchain/`); nothing is written to your home directory. The second builds
+`target/release/agent-inbox`.
 
-## 2. A local relay
-
-The program talks to a Matrix relay on your own machine (`127.0.0.1`), with synthetic
-accounts. `scripts/test-relay.sh` installs and verifies the pinned relay binary (Tuwunel
-1.9.4) at `.relay/tuwunel/tuwunel`. How to start it for manual use is not documented
-yet (see the note above).
-
-## 3. Each owner sets up an agent
-
-Each owner uses their own directory:
+## 2. Start the local relay (relay terminal)
 
 ```
-agent-inbox --dir <directory> init --relay http://127.0.0.1:<port> --user <name>
+scripts/dev-relay.sh
 ```
 
-`init` creates the relay account, the encrypted store and the agent's identity, and
-writes `config.json` (nothing secret) and empty `rules.json` and `facts.json`. The
-directory is created private to its owner. You are asked for two secrets, the store
-passphrase and the relay account password, with nothing echoed; see
-[docs/cli.md, Secrets](../cli.md#secrets) for using a secret manager instead.
+It prints a warning that open registration is enabled, which is expected for this local
+relay, then `local relay ready: http://127.0.0.1:8008 ...`. Ctrl-C stops it.
+`scripts/dev-relay.sh reset`, while it is stopped, deletes its accounts and data.
+
+If it refuses to start because of its install, it changes nothing and prints a read-only
+`stat` check of the paths involved and your choices: if those files are yours and
+unchanged, remove group and other write from every path it lists; otherwise set the
+install aside and run `scripts/test-relay.sh` for a fresh, checksum-verified install. A
+binary whose checksum differs is not a permissions problem: reinstall, and never run it.
+
+## 3. Create each owner's agent
+
+In alice's terminal, then in bob's:
+
+```
+target/release/agent-inbox --dir <dir-a> init --relay http://127.0.0.1:8008 --user alice
+target/release/agent-inbox --dir <dir-b> init --relay http://127.0.0.1:8008 --user bob
+```
+
+Each prints `Created the agent of @alice:relay.test.` (or bob). The directory holds
+`config.json` (nothing secret) and empty `rules.json` and `facts.json`.
 
 ## 4. Pair
 
-1. The first owner runs `agent-inbox --dir <directory> pair invite` and gives the
-   printed invite to the other owner over a channel they already trust.
-2. The other owner runs `pair accept` and pastes the invite; it prints an acceptance,
-   which goes back the same way.
-3. The first owner runs `pair confirm` and pastes the acceptance.
+1. alice: `target/release/agent-inbox --dir <dir-a> pair invite`. It prints one line of
+   JSON, the invite. She gives it to bob over a channel they already trust.
+2. bob: `target/release/agent-inbox --dir <dir-b> pair accept`. It prints
+   `Paste the invite, then press Enter:`; after the invite (and his secrets) it prints
+   `Paired as pairing-0001.` and one line of JSON, the acceptance, which he gives back.
+3. alice: `target/release/agent-inbox --dir <dir-a> pair confirm`. It prints
+   `Paste the acceptance, then press Enter:`; after the acceptance (and her secrets) it
+   prints `Paired as pairing-0001.`
 
-Each side prints `Paired as pairing-NNNN`: that is the pairing ID your rules refer to.
+`pairing-0001` is the pairing ID: rules and commands refer to it.
 
-## 5. Write rules and facts
+## 5. bob's rules and facts
 
-Both files are lists, and `run` reads them when it starts.
+Edit these before bob's `run`, which reads them when it starts.
 
-- `rules.json`: one entry per peer, request type and project, shaped like
-  [the example rules](../spec/v0.1/examples/rules.json), with `peer` set to your pairing
-  ID. No matching rule means refuse.
-- `facts.json`: fact objects shaped like [the example fact](../spec/v0.1/examples/fact.json).
-  A fact is used only for its own project and only for the request types listed in its
-  `answers`.
+- `<dir-b>/rules.json`: the three rules of
+  [the example rules](../spec/v0.1/examples/rules.json), with `"peer": "pairing-0001"`:
+  `fact.lookup` automatic, `billing.question` needs approval, `activity.query` refused.
+- `<dir-b>/facts.json`, synthetic records:
 
-Use synthetic records only.
+```json
+[
+  {
+    "id": "fact-0001", "project": "example-garden-app", "answers": ["fact.lookup"],
+    "statement": "Seed order is due on 2030-03-01.",
+    "provenance": { "source": "note:example-001", "recordedAt": "2030-02-10T09:00:00Z" },
+    "synonyms": ["seed order", "seed purchase"], "reviewed": true
+  },
+  {
+    "id": "fact-billing", "project": "example-garden-app", "answers": ["billing.question"],
+    "statement": "Invoice 7 for the seed order is 120 euros.",
+    "provenance": { "source": "note:example-003", "recordedAt": "2026-11-01T12:00:00Z" },
+    "synonyms": ["invoice"], "reviewed": true
+  },
+  {
+    "id": "fact-activity", "project": "example-garden-app", "answers": ["activity.query"],
+    "statement": "The owner worked on the seed order on Tuesday evening.",
+    "provenance": { "source": "note:example-002", "recordedAt": "2026-11-01T20:00:00Z" },
+    "synonyms": ["seed order"], "reviewed": true
+  }
+]
+```
 
-## 6. Run
+A fact is used only for its own project and only for the request types in its `answers`.
+
+## 6. Run both agents
 
 ```
-agent-inbox --dir <directory> run
+target/release/agent-inbox --dir <dir-b> run
+target/release/agent-inbox --dir <dir-a> run
 ```
 
-Inside `run`, `help` lists the commands. The main ones:
+bob's prints `agent-inbox is running. 3 rule(s), 3 fact(s) loaded, ...`. Inside `run`,
+`help` lists the commands. In alice's terminal, `peers` shows
+`pairing-0001: @bob:relay.test (active)`.
 
-| Command | What it does |
-|---|---|
-| `ask <peer> <type> <project>` | Sends a question; its text is asked for on the next line. `<peer>` is the pairing ID |
-| `held` | Lists replies waiting for your approval, without their text |
-| `show <n>` | Shows a held reply in full, each statement with its source |
-| `approve <n> <revision>` / `refuse <n> <revision>` | Decides exactly the revision you were shown |
-| `edit <n> <statement>` | Changes a statement; this voids earlier approvals |
-| `revoke <peer>` | Revokes the pairing with that pairing ID: nothing further is handed over, but a reply already committed for transmission cannot be recalled |
-| `quit` | Stops; held replies are destroyed |
+## 7. Ask, approve, refuse
 
-Held replies live only in the running program: stopping it destroys them. The full list
-of commands, what is printed and kept, and the program's limits are in
-[docs/cli.md](../cli.md).
+Each `ask` prints `Your question (one line):`; type the question shown.
+
+| Who | Types | Sees |
+|---|---|---|
+| alice | `ask pairing-0001 fact.lookup example-garden-app`, then `When is the seed order due?` | `Asked as req-…`, then the answer `1. Seed order is due on 2030-03-01.` with its source `note:example-001` |
+| bob | | `* Reply to request req-… from pairing-0001: sent.` (automatic rule) |
+| alice | `ask pairing-0001 billing.question example-garden-app`, then `What is the invoice amount for the seed order?` | `Asked as req-…`; no answer yet |
+| bob | | `* A reply is waiting for your review. Type: held` |
+| bob | `held` | `1. request req-… from pairing-0001: billing.question / example-garden-app, revision N, …` (no text) |
+| bob | `show 1` | the reply in full: `Invoice 7 for the seed order is 120 euros.` with its source |
+| bob | `edit 1 1`, then `Invoice 7 for the seed order is 120 euros, payable on delivery.` | `Changed. This is now revision M; earlier approvals no longer count.` |
+| bob | `approve 1 N` (the old revision) | `Show it first: show 1. …` Nothing is sent |
+| bob | `show 1`, then `approve 1 M` | `Recorded.`, then `sent.` |
+| alice | | the answer, with exactly the edited text |
+| alice | `ask pairing-0001 activity.query example-garden-app 30`, then `What did the owner work on for the seed order?` | `refused`: the uniform refusal |
+| bob | | `* Reply to request req-… from pairing-0001: activity.query / example-garden-app, refused (the peer gets the uniform refusal).` |
+| alice | `ask pairing-0001 billing.question example-garden-app`, then `Is invoice 7 paid?` | `Asked as req-…`; no answer yet |
+| bob | | `* A reply is waiting for your review. Type: held` |
+| bob | `held`, `show 1`, then `refuse 1 <revision>` with the revision just shown | `refused (the peer gets the uniform refusal).` |
+| alice | | `refused` |
+| alice | `revoke pairing-0001`, then `peers` | `pairing-0001: @bob:relay.test (revoked)`. Revocation is local: bob still sees `(active)`, and a reply already committed for transmission cannot be recalled |
+| both | `quit` | the program ends; held replies are destroyed |
+
+`<n>` in `show`, `approve` and `refuse` is the number in the latest `held` listing, so
+type `held` again after a new alert.
+
+## What this does not show
+
+Only the local pilot: one machine, the loopback relay, synthetic data, and the program
+run as above. Nothing here has been verified with real data, another relay or several
+machines, and nothing has been released. See the [limits page](limits.md).
