@@ -185,10 +185,14 @@ number of times, for a bounded time. **No grant means no ask (default deny).**
     also by a later `run` after a restart, until the request's `expiresAt`, when it is
     deleted; revocation or halt of the pairing deletes it at once. Ending the grant,
     its expiry, disconnecting and exiting stop new commits; **they do not stop delivery
-    of a request already committed.** The owner process says so when the owner ends a
-    grant that has committed requests waiting for delivery ("N questions already
-    encrypted for pairing-NNNN may still be delivered until their deadline; revoke the
-    pairing to stop them").
+    of a request already committed.** When the owner ends a grant, the owner process
+    says exactly how many of its questions are already encrypted and still queued for
+    delivery, the latest time until which any of them can still be delivered (the
+    latest `expiresAt` among them, never later than the grant's own end, G3), and that
+    revoking the pairing stops them: "Grant ended. 2 questions asked under it are
+    already encrypted and queued for pairing-0001 and may still be delivered until
+    2030-02-12T18:00:00Z; revoke pairing-0001 to stop them." With none queued, it says
+    so ("No question asked under it is waiting for delivery").
   - The handle ends with its grant or session either way, and **never revives**: not by
     reconnection, not after a restart, not for an answer that arrives later. An answer
     to a request whose handle has ended is accepted by the requester side as usual
@@ -279,7 +283,7 @@ deliberate call.
 | Default deny | With no grant, `inbox_ask` returns `not-permitted`, nothing is handed to encryption and the relay records no request. Control: the same ask under a grant reaches the peer. |
 | The grant bounds every ask | Each refused with `not-permitted` and nothing sent: another peer, a template outside the grant, an expired grant, an ended grant, a grant with no ask left, a revoked or halted pairing. The ask count is not given back after a failure. |
 | Commit boundary, before | After an ask is accepted and before it is committed, each of these drops it with nothing encrypted or sent and the use still counted: the grant ends, the grant expires, the pairing is revoked, the session ends, the owner process exits (then a restart: nothing about the ask exists and nothing is sent). Run with each racing the commit, as the commit-point test does. |
-| Commit boundary, after | A committed request whose grant then ends, expires or whose session ends is still delivered when the relay accepts events, and the owner is told so when ending the grant; the same after a restart with the relay unreachable at first. Revoking the pairing deletes it (read from the store). Its later answer is discarded with an ids-only owner line, and no handle, old or new, returns it. |
+| Commit boundary, after | A committed request whose grant then ends, expires or whose session ends is still delivered when the relay accepts events, and the owner's message on ending the grant gives the exact number of queued questions, the latest `expiresAt` among them and the revoke instruction (also with none queued); the same after a restart with the relay unreachable at first. Revoking the pairing deletes it (read from the store). Its later answer is discarded with an ids-only owner line, and no handle, old or new, returns it. |
 | Templates only | An input outside its kind (a choice not listed, a malformed date, an integer out of range, a reference with a space or longer than allowed) gives `invalid-input` and sends nothing. The request the peer receives has exactly the template's text with the inputs, and the template's type and project. A template file with a free-text kind, an unused input or an unregistered type rejects that template at load. |
 | No owner controls | The bridge's tool list is exactly the three tools. Calls that name owner commands, raw sends, pairing, rules, facts or approvals are not tools. Over the endpoint, no message can reach the owner command set (shown with a spy on it: zero calls). |
 | Responder untouched | While the agent asks, the rule table, fact source and held replies record zero calls from agent calls, and the responder answers the peer exactly as before. |
