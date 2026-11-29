@@ -229,7 +229,8 @@ class GateTest(unittest.TestCase):
         self.assertFalse(policy["allowed"] & policy["recognised"])
         self.assertEqual(policy["unmodified_only"], {"MPL-2.0", "MPL-2.0+"})
         self.assertEqual(policy["allowed"], {"Apache-2.0", "MIT", "BSD-2-Clause", "BSD-3-Clause", "ISC",
-                                             "Unicode-3.0", "Zlib", "BSL-1.0", "CDLA-Permissive-2.0"})
+                                             "Unicode-3.0", "Zlib", "BSL-1.0", "CDLA-Permissive-2.0",
+                                             "BlueOak-1.0.0", "CC0-1.0", "0BSD"})
         self.assertEqual(policy["crates_allowed"], policy["allowed"] | {"MPL-2.0", "MPL-2.0+"})
         self.assertIn("BSD-1-Clause", policy["recognised"])  # recognised, never allowed on its own
         self.assertIn("BSD-1-Clause", policy["crates_recognised"])
@@ -610,20 +611,20 @@ class NpmGateTest(unittest.TestCase):
         _Registry.files[path] = data
         return da.npm_tarball_url(self.registry, name, version)
 
-    def graph(self, licences=None, tarballs=None):
+    def graph(self, licences=None, tarballs=None, native="aip-native-linux"):
         """Synthetic graph: unscoped runtime dep, scoped dev dep, optional platform binary, shared transitive."""
         licences = licences or {}
         tarballs = tarballs or {}
         specs = {
             "aip-a": ("1.0.0", {"dependencies": {"aip-c": "^1.0.0"}}, {}),
             "@aip/b": ("2.0.0", {"dependencies": {"aip-c": "~1.2.0"}}, {"dev": True}),
-            "aip-native-linux": ("1.0.0", {"os": ["linux"], "cpu": ["x64"]}, {"optional": True, "os": ["linux"], "cpu": ["x64"]}),
+            native: ("1.0.0", {"os": ["linux"], "cpu": ["x64"]}, {"optional": True, "os": ["linux"], "cpu": ["x64"]}),
             "aip-c": ("1.2.3", {}, {}),
         }
         packages = {"": {"name": "aip-site-fixture", "version": "0.0.0",
                          "dependencies": {"aip-a": "1.0.0"},
                          "devDependencies": {"@aip/b": "2.0.0"},
-                         "optionalDependencies": {"aip-native-linux": "1.0.0"}}}
+                         "optionalDependencies": {native: "1.0.0"}}}
         for name, (version, extra, flags) in specs.items():
             data = tarballs.get(name) or npm_tarball(name, version, licences.get(name, "MIT"), extra)
             url = self.publish(name, version, data)
@@ -632,7 +633,7 @@ class NpmGateTest(unittest.TestCase):
             packages[f"node_modules/{name}"] = entry
         manifest = {"name": "aip-site-fixture", "version": "0.0.0", "private": True,
                     "dependencies": {"aip-a": "1.0.0"}, "devDependencies": {"@aip/b": "2.0.0"},
-                    "optionalDependencies": {"aip-native-linux": "1.0.0"}}
+                    "optionalDependencies": {native: "1.0.0"}}
         lock = {"name": "aip-site-fixture", "version": "0.0.0", "lockfileVersion": 3, "requires": True,
                 "packages": packages}
         return manifest, lock
@@ -787,6 +788,57 @@ class NpmGateTest(unittest.TestCase):
         self.expect(1, "@aip/b@2.0.0 ('AGPL-3.0-only')", self.files(manifest, lock))
         legacy = npm_tarball("aip-c", "1.2.3", licence=None, extra={"licenses": [{"type": "MIT"}]})
         self.expect(1, "aip-c@1.2.3 (None)", self.files(*self.graph(tarballs={"aip-c": legacy})))
+
+    def test_build_only_licences_are_scoped_to_exact_names(self):
+        policy = da.load_policy(da.Options(self.base, self.tools))
+        ok = lambda name, lic: da.npm_licence_allowed(name, lic, policy)
+        self.assertTrue(ok("lightningcss-linux-x64-gnu", "MPL-2.0"))
+        self.assertTrue(ok("@img/sharp-libvips-linux-x64", "LGPL-3.0-or-later"))
+        self.assertTrue(ok("@img/sharp-win32-x64", "Apache-2.0 AND LGPL-3.0-or-later"))
+        self.assertTrue(ok("@img/sharp-wasm32", "Apache-2.0 AND LGPL-3.0-or-later AND MIT"))
+        for name, lic in (("lightningcss-linux-x64-gnu-evil", "MPL-2.0"),   # look-alike
+                          ("lightningcss-new-platform", "MPL-2.0"),          # unlisted variant
+                          ("aip-c", "MPL-2.0"), ("aip-c", "LGPL-3.0-or-later"),
+                          ("lightningcss", "LGPL-3.0-or-later"),             # only its own licence
+                          ("@img/sharp-libvips-linux-x64", "MPL-2.0"),
+                          ("lightningcss", "MPL-2.0+"), ("lightningcss", "GPL-3.0-only"),
+                          ("@img/sharp-libvips-linux-x64", "LGPL-3.0-only"),
+                          ("@img/sharp-win32-x64", "GPL-3.0-only AND LGPL-3.0-or-later")):
+            self.assertFalse(ok(name, lic), (name, lic))
+        for lic in ("BlueOak-1.0.0", "CC0-1.0", "0BSD"):  # generally allowed permissive licences
+            self.assertTrue(ok("aip-c", lic), lic)
+        # npm-only: no other ecosystem gets the build-only admission.
+        self.assertFalse(da.licence_allowed("LGPL-3.0-or-later", policy["allowed"], policy["recognised"]))
+        self.assertFalse(da.licence_allowed("LGPL-3.0-or-later", policy["crates_allowed"], policy["crates_recognised"]))
+
+    def test_build_only_admission_end_to_end(self):
+        name = "lightningcss-linux-x64-gnu"
+        self.expect(0, "", self.files(*self.graph(native=name, licences={name: "MPL-2.0"})))
+        self.expect(1, "aip-c@1.2.3 ('MPL-2.0')", self.files(*self.graph(licences={"aip-c": "MPL-2.0"})))
+        self.expect(1, "aip-native-linux@1.0.0 ('MPL-2.0')",
+                    self.files(*self.graph(licences={"aip-native-linux": "MPL-2.0"})))
+
+    def test_policy_rejects_patterns_and_duplicates(self):
+        import copy
+        path = da.SCRIPTS.parent / da.POLICY_FILE
+        original = path.read_text()
+        good = json.loads(original)
+        bad_cases = []
+        for mutate in (lambda p: p["npm_build_only_packages"]["MPL-2.0"].append("lightningcss*"),
+                       lambda p: p["npm_build_only_packages"]["MPL-2.0"].append("lightningcss"),
+                       lambda p: p["npm_build_only_packages"].update({"Made-Up-1.0": ["aip-c"]}),
+                       lambda p: p["npm_build_only_packages"].update({"MIT": ["aip-c"]}),
+                       lambda p: p["npm_build_only_packages"].update({"LGPL-3.0-only": []})):
+            policy = copy.deepcopy(good)
+            mutate(policy)
+            bad_cases.append(json.dumps(policy))
+        try:
+            for text in bad_cases:
+                path.write_text(text)
+                with self.subTest(policy=text[-120:]), self.assertRaises(da.ToolFailure):
+                    da.load_policy(da.Options(self.base, self.tools))
+        finally:
+            path.write_text(original)
 
     def test_advisory_match_and_inventory(self):
         self.expect(1, "aip-c 1.2.3: AIP-SYNTHETIC-0003", self.files(*self.graph()), db=self.db_match)
