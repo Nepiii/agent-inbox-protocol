@@ -254,12 +254,28 @@ fn freeze(snapshot: &Value) -> Result<String, ReleaseError> {
 
 /// The owner's local desk: replies waiting for a decision, and the decisions. Every
 /// composed reply goes through it, automatic ones included. Everything here is local.
-#[derive(Default)]
 pub struct Desk {
     held: BTreeMap<ItemKey, Held>,
     records: BTreeMap<ItemKey, ApprovalRecord>,
     /// The last revision number given out. Never reused, also after items are gone.
     last_revision: u64,
+    /// The earliest deadline among held replies, for whoever keeps the timer. A reply
+    /// that is in the middle of a hand-over still counts.
+    deadline: tokio::sync::watch::Sender<Option<OffsetDateTime>>,
+    /// Deadline of the reply that is in the middle of a hand-over, if any.
+    in_hand: Option<OffsetDateTime>,
+}
+
+impl Default for Desk {
+    fn default() -> Self {
+        Self {
+            held: BTreeMap::new(),
+            records: BTreeMap::new(),
+            last_revision: 0,
+            deadline: tokio::sync::watch::Sender::new(None),
+            in_hand: None,
+        }
+    }
 }
 
 /// A reply taken off the desk for the length of one hand-over. If it is dropped before
@@ -276,15 +292,16 @@ struct Handover<'d> {
 
 impl Drop for Handover<'_> {
     fn drop(&mut self) {
-        if self.taken.load(Ordering::SeqCst) {
-            return;
-        }
-        if let Some(held) = self.held.take() {
-            self.desk.held.insert(self.key.clone(), held);
-            if let Some(record) = self.record.take() {
-                self.desk.records.insert(self.key.clone(), record);
+        self.desk.in_hand = None;
+        if !self.taken.load(Ordering::SeqCst) {
+            if let Some(held) = self.held.take() {
+                self.desk.held.insert(self.key.clone(), held);
+                if let Some(record) = self.record.take() {
+                    self.desk.records.insert(self.key.clone(), record);
+                }
             }
         }
+        self.desk.announce();
     }
 }
 
@@ -436,6 +453,7 @@ impl Desk {
                 frozen,
             },
         );
+        self.announce();
         let released = self.release(&key, world, outbox).await?;
         if released == Released::Held {
             alerts.notify(alert().to_string().as_bytes());
@@ -445,6 +463,41 @@ impl Desk {
 
     pub fn held(&self) -> impl Iterator<Item = &ItemKey> {
         self.held.keys()
+    }
+
+    /// The earliest deadline among held replies, kept current: the receiver is told of
+    /// every change, so a timer armed on an older value can be armed again.
+    pub fn deadlines(&self) -> tokio::sync::watch::Receiver<Option<OffsetDateTime>> {
+        self.deadline.subscribe()
+    }
+
+    fn announce(&self) {
+        let next = self
+            .held
+            .values()
+            .map(|h| h.item.expires_at)
+            .chain(self.in_hand)
+            .min();
+        self.deadline.send_if_modified(|current| {
+            let changed = *current != next;
+            *current = next;
+            changed
+        });
+    }
+
+    /// G1: destroys every held reply of a pairing that `gone` names, with its decision.
+    /// Nothing is sent. Needs nothing but the desk.
+    pub fn discard(&mut self, gone: impl Fn(&str) -> bool) -> Vec<ItemKey> {
+        let lost: Vec<ItemKey> = self
+            .held
+            .keys()
+            .filter(|key| gone(&key.pairing_id))
+            .cloned()
+            .collect();
+        for key in &lost {
+            self.forget(key);
+        }
+        lost
     }
 
     /// True while a reply for this pairing and request is on the desk.
@@ -619,6 +672,7 @@ impl Desk {
         // transport never read its bytes.
         let held = self.held.remove(key);
         let record = self.records.remove(key);
+        self.in_hand = Some(not_after);
         let mut handover = Handover {
             desk: self,
             key: key.clone(),
@@ -682,6 +736,7 @@ impl Desk {
     fn forget(&mut self, key: &ItemKey) {
         self.held.remove(key);
         self.records.remove(key);
+        self.announce();
     }
 }
 

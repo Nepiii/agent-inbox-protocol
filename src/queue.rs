@@ -8,8 +8,11 @@
 //! a removal that was cut short is still visible and is made again, and nothing that
 //! was deleted from memory can come back from the store after a restart.
 //!
-//! Writes are made one at a time. A handle to the queue ([`Queue`] is cheap to clone)
-//! can prune it while the agent itself is busy with the relay.
+//! Writes are made by one task, one at a time and each to its end, in the order of the
+//! changes they record. Dropping the future of whoever asked for a write does not stop
+//! or delay it, so an older state of the queue can never be written after a newer one.
+//! A handle to the queue ([`Queue`] is cheap to clone) can prune it while the agent
+//! itself is busy with the relay.
 
 use std::{
     collections::BTreeSet,
@@ -41,44 +44,86 @@ pub(crate) struct Outgoing {
 }
 
 /// Where the queue is kept at rest. A write replaces everything stored before.
-pub(crate) trait QueueStore {
-    fn write(&self, entries: &[Outgoing]) -> impl Future<Output = Result<(), String>>;
+pub(crate) trait QueueStore: Send + 'static {
+    fn write(&self, entries: Vec<Outgoing>) -> impl Future<Output = Result<(), String>> + Send;
 }
 
-struct Inner<S> {
-    store: S,
-    /// Held for the length of every write, so that writes cannot overtake each other.
-    writer: Arc<tokio::sync::Mutex<()>>,
-    entries: Mutex<Vec<Outgoing>>,
+struct Entry {
+    event: Outgoing,
+    /// Its removal has been sent to the store. It is no longer delivered, and it leaves
+    /// memory when the store confirms.
+    leaving: bool,
+}
+
+/// What is kept alive for as long as a write is on its way.
+type HeldOpen = Arc<dyn std::any::Any + Send + Sync>;
+
+type Job = (
+    Vec<Outgoing>,
+    tokio::sync::oneshot::Sender<Result<(), String>>,
+    HeldOpen,
+);
+
+struct Inner {
+    /// To the one task that writes the store. A snapshot sent here is written in the
+    /// order it was sent, to the end, whether or not its sender is still waiting.
+    writer: tokio::sync::mpsc::UnboundedSender<Job>,
+    entries: Mutex<Vec<Entry>>,
     /// Pairings that are revoked or halted. Their entries are due at once.
     gone: Mutex<BTreeSet<String>>,
     /// Set when a write failed: memory and store may differ.
-    failed: AtomicBool,
+    failed: Arc<AtomicBool>,
+    /// Counts every change of the entries or of `gone`.
+    version: tokio::sync::watch::Sender<u64>,
+    held_open: HeldOpen,
 }
 
-pub(crate) struct Queue<S>(Arc<Inner<S>>);
+/// The queue. Cheap to clone; all clones are the same queue.
+#[derive(Clone)]
+pub(crate) struct Queue(Arc<Inner>);
 
-impl<S> Clone for Queue<S> {
-    fn clone(&self) -> Self {
-        Self(self.0.clone())
-    }
-}
-
-/// The right to write next. Taken before an event is encrypted, so that nothing waits
-/// between the encryption and the event's place in the queue.
-pub(crate) struct Slot {
-    _turn: tokio::sync::OwnedMutexGuard<()>,
-}
-
-impl<S: QueueStore> Queue<S> {
-    /// `stored` is what the store held when it was opened.
-    pub fn new(store: S, stored: Vec<Outgoing>) -> Self {
+impl Queue {
+    /// `stored` is what the store held when it was opened. `held_open` is kept for as
+    /// long as the queue exists and, beyond that, until the last write that was asked
+    /// for has finished (the agent passes its store lock, so that the store is not
+    /// opened again while a write is still on its way). Must be called inside a tokio
+    /// runtime: the writing task is started here.
+    pub fn new<S: QueueStore>(
+        store: S,
+        stored: Vec<Outgoing>,
+        held_open: impl Send + Sync + 'static,
+    ) -> Self {
+        let (writer, mut jobs) = tokio::sync::mpsc::unbounded_channel::<Job>();
+        let failed = Arc::new(AtomicBool::new(false));
+        let write_failed = failed.clone();
+        // The only place the store is written. A write is never abandoned half-way:
+        // dropping the future of whoever asked for it does not reach this task, and
+        // the next write is not started before this one has finished.
+        tokio::spawn(async move {
+            while let Some((snapshot, done, held_open)) = jobs.recv().await {
+                let written = store.write(snapshot).await;
+                if written.is_err() {
+                    write_failed.store(true, Ordering::SeqCst);
+                }
+                drop(held_open);
+                let _ = done.send(written);
+            }
+        });
         Self(Arc::new(Inner {
-            store,
-            writer: Arc::default(),
-            entries: Mutex::new(stored),
+            writer,
+            entries: Mutex::new(
+                stored
+                    .into_iter()
+                    .map(|event| Entry {
+                        event,
+                        leaving: false,
+                    })
+                    .collect(),
+            ),
             gone: Mutex::default(),
-            failed: AtomicBool::new(false),
+            failed,
+            version: tokio::sync::watch::Sender::new(0),
+            held_open: Arc::new(held_open),
         }))
     }
 
@@ -86,8 +131,13 @@ impl<S: QueueStore> Queue<S> {
         self.entries().len()
     }
 
+    /// The oldest entry that may still be delivered.
     pub fn first(&self) -> Option<Outgoing> {
-        self.entries().first().cloned()
+        let gone = self.gone();
+        self.entries()
+            .iter()
+            .find(|e| !e.leaving && !gone.contains(&e.event.pairing_id))
+            .map(|e| e.event.clone())
     }
 
     /// True once a write failed. Nothing more is queued or delivered then.
@@ -95,13 +145,27 @@ impl<S: QueueStore> Queue<S> {
         self.0.failed.load(Ordering::SeqCst)
     }
 
-    /// The pairings whose entries must go, replacing what was said before.
-    pub fn set_gone(&self, pairings: BTreeSet<String>) {
-        *self.0.gone.lock().unwrap_or_else(|e| e.into_inner()) = pairings;
+    /// A pairing was revoked or halted: from this moment its entries are not delivered
+    /// and are due for deletion.
+    pub fn mark_gone(&self, pairing_id: &str) {
+        let added = self
+            .0
+            .gone
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(pairing_id.to_owned());
+        if added {
+            self.changed();
+        }
+    }
+
+    pub fn is_gone(&self, pairing_id: &str) -> bool {
+        self.gone().contains(pairing_id)
     }
 
     /// The earliest time at which an entry is due for deletion: its own deadline, or at
-    /// once if its pairing is gone. `None` if nothing is queued, or after a failed write.
+    /// once if its pairing is gone or its removal is under way. `None` if nothing is
+    /// queued, or after a failed write.
     pub fn next_deadline(&self) -> Option<OffsetDateTime> {
         if self.failed() {
             return None;
@@ -110,31 +174,39 @@ impl<S: QueueStore> Queue<S> {
         self.entries()
             .iter()
             .map(|e| {
-                if gone.contains(&e.pairing_id) {
+                if e.leaving || gone.contains(&e.event.pairing_id) {
                     OffsetDateTime::UNIX_EPOCH
                 } else {
-                    e.keep_until
+                    e.event.keep_until
                 }
             })
             .min()
     }
 
-    pub async fn reserve(&self) -> Slot {
-        Slot {
-            _turn: self.0.writer.clone().lock_owned().await,
-        }
+    /// A number that changes whenever the entries or the gone pairings change.
+    pub fn version(&self) -> u64 {
+        *self.0.version.borrow()
     }
 
-    /// Adds an entry: to memory at once, then to the store.
-    pub async fn push(&self, slot: Slot, entry: Outgoing) -> Result<(), String> {
-        let all = {
+    /// Returns once [`Queue::version`] is no longer `seen`.
+    pub async fn changed_since(&self, seen: u64) {
+        let mut version = self.0.version.subscribe();
+        let _ = version.wait_for(|now| *now != seen).await;
+    }
+
+    /// Adds an entry: to memory at once, then to the store. Nothing is awaited before
+    /// the entry is in memory and its write is on its way.
+    pub async fn push(&self, entry: Outgoing) -> Result<(), String> {
+        let written = {
             let mut entries = self.entries();
-            entries.push(entry);
-            entries.clone()
+            entries.push(Entry {
+                event: entry,
+                leaving: false,
+            });
+            self.submit(&entries)
         };
-        let written = self.write(&all).await;
-        drop(slot);
-        written
+        self.changed();
+        Self::confirmed(written).await
     }
 
     /// Deletes the entry with this transaction ID: from the store, then from memory.
@@ -142,8 +214,9 @@ impl<S: QueueStore> Queue<S> {
         self.remove_where(|e| e.txn_id == txn_id).await
     }
 
-    /// Deletes every entry whose deadline is reached at `now` or whose pairing is gone:
-    /// from the store, then from memory. Needs nothing but the store.
+    /// Deletes every entry whose deadline is reached at `now`, whose pairing is gone,
+    /// or whose removal was started and not finished: from the store, then from memory.
+    /// Needs nothing but the store.
     pub async fn prune(&self, now: OffsetDateTime) -> Result<(), String> {
         let gone = self.gone();
         self.remove_where(|e| now >= e.keep_until || gone.contains(&e.pairing_id))
@@ -154,30 +227,63 @@ impl<S: QueueStore> Queue<S> {
         if self.failed() {
             return Err("the queue of undelivered events is not usable".into());
         }
-        let _slot = self.reserve().await;
-        let kept: Vec<Outgoing> = {
-            let entries = self.entries();
-            if !entries.iter().any(&goes) {
+        // Marked and sent to the store in one step. From here the entries are not
+        // delivered any more, and no later write of the queue contains them.
+        let written = {
+            let mut entries = self.entries();
+            for entry in entries.iter_mut() {
+                if goes(&entry.event) {
+                    entry.leaving = true;
+                }
+            }
+            if !entries.iter().any(|e| e.leaving) {
                 return Ok(());
             }
-            entries.iter().filter(|e| !goes(e)).cloned().collect()
+            self.submit(&entries)
         };
-        // The store first. If this is cut short, memory still shows the entries and
-        // the removal is made again; if it fails, the queue stops.
-        self.write(&kept).await?;
-        *self.entries() = kept;
+        self.changed();
+        // If this wait is dropped, the write still happens; the entries stay in memory,
+        // marked, and are due at once, so the removal is finished by the next prune.
+        Self::confirmed(written).await?;
+        self.entries().retain(|e| !e.leaving);
+        self.changed();
         Ok(())
     }
 
-    async fn write(&self, entries: &[Outgoing]) -> Result<(), String> {
-        let written = self.0.store.write(entries).await;
-        if written.is_err() {
+    /// Sends what the store should hold now to the writing task: every entry that is
+    /// not leaving. Called with the entries locked, so writes are sent in the order of
+    /// the changes they record.
+    fn submit(&self, entries: &[Entry]) -> tokio::sync::oneshot::Receiver<Result<(), String>> {
+        let snapshot = entries
+            .iter()
+            .filter(|e| !e.leaving)
+            .map(|e| e.event.clone())
+            .collect();
+        let (done, written) = tokio::sync::oneshot::channel();
+        if self
+            .0
+            .writer
+            .send((snapshot, done, self.0.held_open.clone()))
+            .is_err()
+        {
             self.0.failed.store(true, Ordering::SeqCst);
         }
         written
     }
 
-    fn entries(&self) -> std::sync::MutexGuard<'_, Vec<Outgoing>> {
+    async fn confirmed(
+        written: tokio::sync::oneshot::Receiver<Result<(), String>>,
+    ) -> Result<(), String> {
+        written
+            .await
+            .unwrap_or_else(|_| Err("the store was not written".into()))
+    }
+
+    fn changed(&self) {
+        self.0.version.send_modify(|v| *v += 1);
+    }
+
+    fn entries(&self) -> std::sync::MutexGuard<'_, Vec<Entry>> {
         self.0.entries.lock().unwrap_or_else(|e| e.into_inner())
     }
 
@@ -192,57 +298,44 @@ impl<S: QueueStore> Queue<S> {
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        pin::{pin, Pin},
-        task::{Context, Poll, Waker},
-    };
+    use std::time::Duration;
 
     use super::*;
 
-    /// A store that needs several attempts for each write, so that a write can be cut
-    /// short at any of them. `disk` is what a restart would find.
-    #[derive(Clone, Default)]
-    struct SlowDisk {
+    /// A store like the real one in the way that matters here: a write that was started
+    /// goes on by itself. Each write waits for a permit from the test and then replaces
+    /// `disk`, which is what a restart would find.
+    #[derive(Clone)]
+    struct Disk {
         disk: Arc<Mutex<Vec<Outgoing>>>,
-        writes: Arc<Mutex<usize>>,
+        started: Arc<Mutex<usize>>,
+        gate: Arc<tokio::sync::Semaphore>,
     }
 
-    struct GiveWay(bool);
-
-    impl Future for GiveWay {
-        type Output = ();
-        fn poll(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<()> {
-            if std::mem::replace(&mut self.0, true) {
-                Poll::Ready(())
-            } else {
-                Poll::Pending
+    impl Disk {
+        fn holding(entries: &[Outgoing]) -> Self {
+            Self {
+                disk: Arc::new(Mutex::new(entries.to_vec())),
+                started: Arc::default(),
+                gate: Arc::new(tokio::sync::Semaphore::new(0)),
             }
+        }
+        fn ids(&self) -> Vec<String> {
+            ids(&self.disk.lock().unwrap())
+        }
+        /// Lets this many writes finish.
+        fn let_through(&self, writes: usize) {
+            self.gate.add_permits(writes);
         }
     }
 
-    const ATTEMPTS: usize = 3;
-
-    impl QueueStore for SlowDisk {
-        async fn write(&self, entries: &[Outgoing]) -> Result<(), String> {
-            for _ in 0..ATTEMPTS {
-                GiveWay(false).await;
-            }
-            *self.disk.lock().unwrap() = entries.to_vec();
-            *self.writes.lock().unwrap() += 1;
+    impl QueueStore for Disk {
+        async fn write(&self, entries: Vec<Outgoing>) -> Result<(), String> {
+            *self.started.lock().unwrap() += 1;
+            self.gate.acquire().await.unwrap().forget();
+            *self.disk.lock().unwrap() = entries;
             Ok(())
         }
-    }
-
-    /// Runs `work` for at most `steps` attempts, then drops it.
-    fn run_for<T>(steps: usize, work: impl Future<Output = T>) -> Option<T> {
-        let mut work = pin!(work);
-        let mut cx = Context::from_waker(Waker::noop());
-        for _ in 0..steps {
-            if let Poll::Ready(done) = work.as_mut().poll(&mut cx) {
-                return Some(done);
-            }
-        }
-        None
     }
 
     fn entry(txn: &str, pairing: &str, keep_until: i64) -> Outgoing {
@@ -251,7 +344,7 @@ mod tests {
             room_id: "!room:relay.example".into(),
             txn_id: txn.into(),
             content: "{}".into(),
-            keep_until: OffsetDateTime::from_unix_timestamp(keep_until).unwrap(),
+            keep_until: at(keep_until),
         }
     }
 
@@ -259,100 +352,137 @@ mod tests {
         OffsetDateTime::from_unix_timestamp(seconds).unwrap()
     }
 
-    /// Three entries on disk and in memory: one overdue at time 100, one for a pairing
-    /// that is gone, one that stays.
-    fn stocked() -> (Queue<SlowDisk>, SlowDisk, Vec<Outgoing>) {
-        let all = vec![
-            entry("overdue", "pairing-0001", 100),
-            entry("revoked", "pairing-0002", 900),
-            entry("stays", "pairing-0001", 900),
-        ];
-        let disk = SlowDisk::default();
-        *disk.disk.lock().unwrap() = all.clone();
-        let queue = Queue::new(disk.clone(), all.clone());
-        queue.set_gone(["pairing-0002".to_owned()].into());
-        (queue, disk, all)
-    }
-
     fn ids(entries: &[Outgoing]) -> Vec<String> {
         entries.iter().map(|e| e.txn_id.clone()).collect()
     }
 
-    /// A removal (by pruning, and after a confirmed delivery) is cut short at every point.
-    /// Whatever the store then holds, memory holds too, so nothing deleted from memory
-    /// is left for a restart to bring back; and the same removal, made again, finishes
-    /// the job in both places.
-    #[test]
-    fn a_removal_cut_short_leaves_nothing_in_the_store_that_memory_forgot() {
+    fn in_memory(queue: &Queue) -> Vec<String> {
+        queue
+            .entries()
+            .iter()
+            .map(|e| e.event.txn_id.clone())
+            .collect()
+    }
+
+    /// Three entries on disk and in memory: one overdue at time 100, one for a pairing
+    /// that is gone, one that stays.
+    fn stocked() -> (Queue, Disk) {
+        let all = [
+            entry("overdue", "pairing-0001", 100),
+            entry("revoked", "pairing-0002", 900),
+            entry("stays", "pairing-0001", 900),
+        ];
+        let disk = Disk::holding(&all);
+        let queue = Queue::new(disk.clone(), all.to_vec(), ());
+        queue.mark_gone("pairing-0002");
+        (queue, disk)
+    }
+
+    async fn settle() {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    /// The caller of a removal goes away while the store is still writing. The write
+    /// goes on by itself. A later addition is written after it, not before, so the
+    /// removed entries do not come back; whatever the store holds at any moment,
+    /// memory holds too; and when all writes are done, a "restart" finds exactly what
+    /// memory has. Both for pruning and for the removal after a confirmed delivery.
+    #[tokio::test]
+    async fn a_write_whose_caller_went_away_finishes_and_is_not_overtaken() {
         for removal in ["prune", "delivered"] {
-            let mut cut_short = 0;
-            for steps in 1..=ATTEMPTS + 2 {
-                let (queue, disk, _) = stocked();
-                let finished = match removal {
-                    "prune" => run_for(steps, queue.prune(at(100))),
-                    _ => run_for(steps, queue.remove("overdue")),
+            let (queue, disk) = stocked();
+            {
+                let removing = async {
+                    match removal {
+                        "prune" => queue.prune(at(100)).await,
+                        _ => queue.remove("overdue").await,
+                    }
                 };
-                let on_disk = ids(&disk.disk.lock().unwrap());
-                let in_memory = ids(&queue.entries());
-                assert!(
-                    on_disk.iter().all(|id| in_memory.contains(id)),
-                    "{removal} cut after {steps}: the store has {on_disk:?}, memory {in_memory:?}"
-                );
-                if finished.is_none() {
-                    cut_short += 1;
-                    assert_eq!(in_memory.len(), 3, "published before it was written");
-                    // The deadline is still shown, so the timer comes back for it.
-                    assert!(queue.next_deadline().is_some_and(|t| t <= at(100)));
-                }
-                // Made again, it completes; a "restart" then finds exactly what memory has.
-                run_for(100, queue.prune(at(100))).unwrap().unwrap();
-                assert_eq!(ids(&queue.entries()), ["stays"]);
-                assert_eq!(ids(&disk.disk.lock().unwrap()), ["stays"]);
-                assert_eq!(queue.next_deadline(), Some(at(900)));
+                // The caller gives up while the write is held at the store.
+                assert!(tokio::time::timeout(Duration::from_millis(20), removing)
+                    .await
+                    .is_err());
             }
-            assert!(
-                cut_short >= ATTEMPTS,
-                "{removal}: the cut was not exercised"
+            assert_eq!(
+                *disk.started.lock().unwrap(),
+                1,
+                "{removal}: no write started"
             );
+            assert_eq!(disk.ids().len(), 3, "positive control: not written yet");
+            // Memory has not forgotten what the store still holds, the entries are not
+            // offered for delivery, and they are due at once.
+            assert_eq!(in_memory(&queue).len(), 3);
+            assert_eq!(queue.next_deadline(), Some(OffsetDateTime::UNIX_EPOCH));
+            assert_ne!(queue.first().map(|e| e.txn_id), Some("overdue".into()));
+
+            // Something is added while the abandoned write is still on its way.
+            let adding = queue.push(entry("new", "pairing-0001", 900));
+            let mut adding = std::pin::pin!(adding);
+            assert!(
+                tokio::time::timeout(Duration::from_millis(20), adding.as_mut())
+                    .await
+                    .is_err()
+            );
+            // The abandoned write lands first, then the addition: one at a time.
+            disk.let_through(1);
+            settle().await;
+            assert!(!disk.ids().contains(&"overdue".to_owned()), "{removal}");
+            assert!(disk.ids().iter().all(|id| in_memory(&queue).contains(id)));
+            disk.let_through(1);
+            adding.await.unwrap();
+            assert!(
+                !disk.ids().contains(&"overdue".to_owned()),
+                "{removal}: an older write overtook a newer one"
+            );
+            assert!(disk.ids().contains(&"new".to_owned()));
+
+            // The removal is finished by the next prune; store and memory agree.
+            disk.let_through(8);
+            queue.prune(at(100)).await.unwrap();
+            assert_eq!(in_memory(&queue), ["stays", "new"]);
+            assert_eq!(disk.ids(), ["stays", "new"]);
+            assert_eq!(queue.next_deadline(), Some(at(900)));
         }
     }
 
-    /// Pruning from a second handle while the first is in the middle of adding an entry:
-    /// the two writes do not overtake each other, and both changes are in the store.
-    #[test]
-    fn a_prune_and_an_addition_at_the_same_time_are_both_kept() {
-        let (queue, disk, _) = stocked();
-        let pruner = queue.clone();
-        let mut cx = Context::from_waker(Waker::noop());
-        let slot = run_for(1, queue.reserve()).unwrap();
-        let mut adding = pin!(queue.push(slot, entry("new", "pairing-0001", 900)));
-        let mut pruning = pin!(pruner.prune(at(100)));
-        let (mut added, mut pruned) = (false, false);
-        // The prune is asked first every time, and still has to wait its turn.
-        for _ in 0..50 {
-            if !pruned {
-                pruned = pruning.as_mut().poll(&mut cx).is_ready();
-            }
-            if !added {
-                added = adding.as_mut().poll(&mut cx).is_ready();
-            }
-        }
-        assert!(added && pruned);
-        assert_eq!(*disk.writes.lock().unwrap(), 2);
-        assert_eq!(ids(&disk.disk.lock().unwrap()), ["stays", "new"]);
-        assert_eq!(ids(&queue.entries()), ["stays", "new"]);
-    }
+    /// Every change is announced, so that a timer armed for an older state can re-arm:
+    /// an entry added to an empty queue, an earlier deadline, a pairing that is gone.
+    #[tokio::test]
+    async fn every_change_of_the_queue_is_announced() {
+        let disk = Disk::holding(&[]);
+        disk.let_through(100);
+        let queue = Queue::new(disk.clone(), Vec::new(), ());
+        assert_eq!(queue.next_deadline(), None);
 
-    /// An addition cut short is in memory and not yet in the store; the next write of
-    /// any kind stores it.
-    #[test]
-    fn an_addition_cut_short_is_stored_by_the_next_write() {
-        let (queue, disk, _) = stocked();
-        let slot = run_for(1, queue.reserve()).unwrap();
-        assert!(run_for(2, queue.push(slot, entry("new", "pairing-0001", 900))).is_none());
-        assert_eq!(queue.len(), 4);
-        assert_eq!(disk.disk.lock().unwrap().len(), 3);
-        run_for(100, queue.prune(at(100))).unwrap().unwrap();
-        assert_eq!(ids(&disk.disk.lock().unwrap()), ["stays", "new"]);
+        let seen = queue.version();
+        let waiting = queue.changed_since(seen);
+        let mut waiting = std::pin::pin!(waiting);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), waiting.as_mut())
+                .await
+                .is_err()
+        );
+        queue
+            .push(entry("late", "pairing-0001", 900))
+            .await
+            .unwrap();
+        waiting.await;
+        assert_eq!(queue.next_deadline(), Some(at(900)));
+
+        let seen = queue.version();
+        queue
+            .push(entry("early", "pairing-0001", 500))
+            .await
+            .unwrap();
+        queue.changed_since(seen).await;
+        assert_eq!(queue.next_deadline(), Some(at(500)));
+
+        let seen = queue.version();
+        queue.mark_gone("pairing-0001");
+        queue.changed_since(seen).await;
+        assert_eq!(queue.next_deadline(), Some(OffsetDateTime::UNIX_EPOCH));
+        assert_eq!(queue.first(), None, "a gone pairing's entry was offered");
+        queue.prune(at(0)).await.unwrap();
+        assert!(disk.ids().is_empty() && queue.len() == 0);
     }
 }

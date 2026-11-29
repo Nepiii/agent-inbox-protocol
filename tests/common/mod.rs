@@ -301,6 +301,7 @@ pub struct Call {
 }
 
 type Rewrite = Box<dyn FnMut(&str, &mut Value) + Send>;
+type HangWhen = Box<dyn Fn(&str, Option<&Value>) -> bool + Send>;
 
 /// Wraps the real transport. Records every call; an installed rewrite alters what the
 /// agent receives, which is how the tests play a hostile relay.
@@ -317,6 +318,8 @@ pub struct Tap {
     hang: Arc<Mutex<Option<String>>>,
     /// Paths of the requests that were left hanging.
     pub hung: Arc<Mutex<Vec<String>>>,
+    /// Decides from path and body which requests are never answered.
+    hang_when: Arc<Mutex<Option<HangWhen>>>,
 }
 
 impl Tap {
@@ -331,6 +334,7 @@ impl Tap {
             cut_off: Arc::default(),
             hang: Arc::default(),
             hung: Arc::default(),
+            hang_when: Arc::default(),
         }
     }
 
@@ -349,6 +353,11 @@ impl Tap {
     /// relay that has stopped responding. `None` restores normal service.
     pub fn hang(&self, fragment: Option<&str>) {
         *self.hang.lock().unwrap() = fragment.map(str::to_owned);
+    }
+
+    /// Like [`Tap::hang`], decided by path and request body.
+    pub fn hang_when(&self, f: impl Fn(&str, Option<&Value>) -> bool + Send + 'static) {
+        *self.hang_when.lock().unwrap() = Some(Box::new(f));
     }
 
     pub fn clear_rewrite(&self) {
@@ -393,7 +402,13 @@ impl Transport for Tap {
             .lock()
             .unwrap()
             .as_deref()
-            .is_some_and(|fragment| path.contains(fragment));
+            .is_some_and(|fragment| path.contains(fragment))
+            || self
+                .hang_when
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|f| f(path, body.as_ref()));
         if hangs {
             self.hung.lock().unwrap().push(path.to_owned());
             std::future::pending::<()>().await;

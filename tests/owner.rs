@@ -10,7 +10,7 @@ use std::{cell::RefCell, collections::VecDeque, path::PathBuf, rc::Rc};
 
 use agent_inbox::{
     inbox::{load_facts, Decision, MarkerStore, MemoryFacts, ReadLog, Rule, RuleTable, ValidFact},
-    owner::{Answer, Channel, Command, Console, Incoming, Outcome, Owner, Stored},
+    owner::{Answer, Channel, Command, Console, Incoming, Line, Outcome, Owner},
     release::{AlertSurface, Approved, Handoff, ItemKey, NotCommitted, Outbox, Released},
 };
 use serde_json::{json, Value};
@@ -102,6 +102,17 @@ struct Wire {
     slow_disk: Option<std::time::Duration>,
     /// When stored ciphertext was deleted.
     pruned_at: Vec<OffsetDateTime>,
+    /// News that the relay has only from a certain time on.
+    later: VecDeque<(OffsetDateTime, Vec<Value>, bool)>,
+    /// While set: delivering stored ciphertext does not finish. Listening still works.
+    deliver_stalled: bool,
+    /// If set: taking in news stores ciphertext with this deadline (as an answer to
+    /// something in the news would), before it does anything else.
+    take_in_stores_until: Option<OffsetDateTime>,
+    /// If set: a committed refusal is stored as ciphertext with this deadline.
+    refusals_stored_until: Option<OffsetDateTime>,
+    /// Counts changes of what is stored and of the pairing, for the owner's timer.
+    version: tokio::sync::watch::Sender<u64>,
     /// News waiting for `wait`: requests, and whether taking them in halts the pairing.
     news: VecDeque<(Vec<Value>, bool)>,
     delivered: usize,
@@ -145,27 +156,42 @@ impl Outbox for Recorder {
     ) -> Result<Handoff, NotCommitted> {
         self.check(not_after).await?;
         let sent = Out::Refusal(request_id.into());
-        self.wire.borrow_mut().out.push(sent);
+        let mut wire = self.wire.borrow_mut();
+        wire.out.push(sent);
+        if let Some(until) = wire.refusals_stored_until {
+            wire.stored_until = Some(until);
+            wire.version.send_modify(|v| *v += 1);
+        }
         Ok(Handoff::Committed)
     }
 }
 
 impl Channel for Recorder {
-    type News = (Vec<Value>, bool);
-
-    async fn wait(&self) -> Result<Self::News, String> {
-        loop {
-            if let Some(news) = self.wire.borrow_mut().news.pop_front() {
-                return Ok(news);
-            }
-            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    type Line = Kept;
+    fn line(&self) -> Kept {
+        Kept {
+            wire: self.wire.clone(),
+            clock: self.clock,
         }
     }
-    async fn take_in(&mut self, (requests, halts): Self::News) -> Result<Vec<Incoming>, String> {
-        while_stalled(|| self.wire.borrow().take_in_stalled).await;
+    async fn take_in(
+        &mut self,
+        (requests, halts): (Vec<Value>, bool),
+    ) -> Result<Vec<Incoming>, String> {
+        // A halt takes effect at once, before anything else is asked of the relay.
         if halts {
-            self.wire.borrow_mut().revoked = true;
+            let mut wire = self.wire.borrow_mut();
+            wire.revoked = true;
+            wire.version.send_modify(|v| *v += 1);
         }
+        {
+            let mut wire = self.wire.borrow_mut();
+            if let Some(until) = wire.take_in_stores_until.take() {
+                wire.stored_until = Some(until);
+                wire.version.send_modify(|v| *v += 1);
+            }
+        }
+        while_stalled(|| self.wire.borrow().take_in_stalled).await;
         Ok(requests
             .into_iter()
             .map(|message| Incoming {
@@ -174,40 +200,61 @@ impl Channel for Recorder {
             })
             .collect())
     }
-    type Stored = Kept;
-    fn stored(&self) -> Kept {
-        Kept {
-            wire: self.wire.clone(),
-            clock: self.clock,
-        }
-    }
-    async fn deliver(&mut self) -> Result<(), String> {
-        while_stalled(|| self.wire.borrow().stalled).await;
-        self.wire.borrow_mut().delivered += 1;
-        Ok(())
-    }
     async fn revoke(&mut self, _: &str) -> Result<(), String> {
-        self.wire.borrow_mut().revoked = true;
+        let mut wire = self.wire.borrow_mut();
+        wire.revoked = true;
+        wire.version.send_modify(|v| *v += 1);
         Ok(())
     }
 }
 
-/// The stand-in's stored ciphertext: one entry with a deadline.
+/// The stand-in's line: listening, delivering, and one stored entry with a deadline.
+#[derive(Clone)]
 struct Kept {
     wire: Rc<RefCell<Wire>>,
     clock: Clock,
 }
 
-impl Stored for Kept {
+impl Line for Kept {
+    type News = (Vec<Value>, bool);
+
+    async fn wait(&self) -> Result<Self::News, String> {
+        loop {
+            {
+                let mut wire = self.wire.borrow_mut();
+                if let Some(news) = wire.news.pop_front() {
+                    return Ok(news);
+                }
+                let now = self.clock.now();
+                if let Some((_, requests, halts)) = wire.later.pop_front_if(|n| now >= n.0) {
+                    return Ok((requests, halts));
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        }
+    }
+    async fn deliver(&self) -> Result<(), String> {
+        while_stalled(|| {
+            let wire = self.wire.borrow();
+            wire.stalled || wire.deliver_stalled
+        })
+        .await;
+        self.wire.borrow_mut().delivered += 1;
+        Ok(())
+    }
     fn next_deadline(&self) -> Option<OffsetDateTime> {
-        self.wire.borrow().stored_until
+        let wire = self.wire.borrow();
+        match wire.stored_until {
+            Some(_) if wire.revoked => Some(OffsetDateTime::UNIX_EPOCH),
+            until => until,
+        }
     }
     async fn prune(&self) {
-        let due = self
-            .wire
-            .borrow()
-            .stored_until
-            .is_some_and(|t| self.clock.now() >= t);
+        let due = {
+            let wire = self.wire.borrow();
+            wire.stored_until
+                .is_some_and(|t| wire.revoked || self.clock.now() >= t)
+        };
         if !due {
             return;
         }
@@ -218,6 +265,17 @@ impl Stored for Kept {
         let mut wire = self.wire.borrow_mut();
         wire.stored_until = None;
         wire.pruned_at.push(self.clock.now());
+        wire.version.send_modify(|v| *v += 1);
+    }
+    fn version(&self) -> u64 {
+        *self.wire.borrow().version.borrow()
+    }
+    async fn changed_since(&self, seen: u64) {
+        let mut version = self.wire.borrow().version.subscribe();
+        let _ = version.wait_for(|now| *now != seen).await;
+    }
+    fn gone(&self, _: &str) -> bool {
+        self.wire.borrow().revoked
     }
 }
 
@@ -367,7 +425,10 @@ async fn a_state_change_settles_held_replies_by_itself() {
                 .await
                 .unwrap(),
             // One call on the owner revokes and clears; there is no second step.
-            "pairing-revoked" => b.owner.revoke(PEER).await.unwrap(),
+            "pairing-revoked" => {
+                assert_eq!(b.owner.revoke(PEER).await.unwrap(), [key("req-b1")]);
+                Vec::new()
+            }
             // The relay's news halts the pairing while it is taken in. The same call
             // that took it in has cleared the desk.
             _ => {
@@ -376,7 +437,7 @@ async fn a_state_change_settles_held_replies_by_itself() {
                 Vec::new()
             }
         };
-        if change != "pairing-halted-by-relay" {
+        if !gone {
             let results: Vec<Released> = settled.into_iter().map(|(_, r)| r.unwrap()).collect();
             let expected = if gone {
                 Released::Discarded
@@ -541,6 +602,105 @@ async fn deadlines_are_kept_while_the_relay_stalls() {
         [at("2030-02-12T12:01:00Z")],
         "stored ciphertext was not deleted by the timer while taking in was stuck"
     );
+}
+
+/// The queue is empty when the owner turns to the relay. Then a request comes in and is
+/// refused, and its refusal is stored as ciphertext because the relay does not take it:
+/// delivery hangs. The timer was armed when nothing was stored, and still deletes the
+/// entry at its deadline. Meanwhile listening goes on: a second request, which the
+/// relay has later, is received and held while the delivery is still stuck.
+#[tokio::test(start_paused = true)]
+async fn ciphertext_stored_during_a_step_is_deleted_on_time_and_does_not_stop_listening() {
+    let mut b = bench("stored-mid-step");
+    let mut refused = billing("req-a1");
+    refused["metadata"]["urn:agent-inbox:v0:request"]["type"] = json!("activity.query");
+    {
+        let mut wire = b.wire.borrow_mut();
+        assert!(wire.stored_until.is_none(), "the queue must start empty");
+        wire.deliver_stalled = true;
+        wire.refusals_stored_until = Some(at("2030-02-12T12:00:00Z"));
+        wire.later
+            .push_back((at("2030-02-12T10:30:00Z"), vec![refused], false));
+        wire.later
+            .push_back((at("2030-02-12T11:00:00Z"), vec![billing("req-b2")], false));
+    }
+    let answers = b
+        .run(vec![
+            ("2030-02-12T11:00:05Z", Command::Held),
+            ("2030-02-12T11:59:59Z", Command::Stop),
+        ])
+        .await;
+    assert_eq!(b.out(), [Out::Refusal("req-a1".into())]);
+    assert!(
+        matches!(&answers[0].1, Outcome::Held(held) if held == &[key("req-b2")]),
+        "the second request was not received while delivery was stuck: {answers:?}"
+    );
+    assert!(b.wire.borrow().pruned_at.is_empty(), "positive control");
+    assert_eq!(b.wire.borrow().delivered, 0, "the stand-in did deliver");
+
+    // The same loop again, across the deadline.
+    b.run(vec![("2030-02-12T12:00:01Z", Command::Stop)]).await;
+    assert_eq!(b.wire.borrow().pruned_at, [at("2030-02-12T12:00:00Z")]);
+
+    // The case in which the timer was armed with nothing held and nothing stored: the
+    // taking-in of news itself stores ciphertext and then waits for the relay for
+    // ever. The entry is still deleted at its deadline. Each run is a fresh owner, so
+    // the deadline is crossed in the same step in which the entry appeared.
+    for (stop, pruned) in [
+        ("2030-02-12T11:59:59Z", vec![]),
+        ("2030-02-12T12:00:01Z", vec![at("2030-02-12T12:00:00Z")]),
+    ] {
+        let mut b = bench("stored-inside-a-step");
+        {
+            let mut wire = b.wire.borrow_mut();
+            wire.take_in_stores_until = Some(at("2030-02-12T12:00:00Z"));
+            wire.take_in_stalled = true;
+            wire.later
+                .push_back((at("2030-02-12T10:30:00Z"), Vec::new(), false));
+        }
+        assert!(b.wire.borrow().stored_until.is_none() && b.owner.held().count() == 0);
+        let wait = (at(stop) - b.clock.now()).try_into().unwrap();
+        let far = vec![("2031-01-01T00:00:00Z", Command::Stop)];
+        assert!(tokio::time::timeout(wait, b.run(far)).await.is_err());
+        assert_eq!(b.wire.borrow().pruned_at, pruned, "at {stop}");
+        assert_eq!(
+            b.wire.borrow().stored_until.is_some(),
+            pruned.is_empty(),
+            "at {stop}"
+        );
+    }
+}
+
+/// A pairing is halted by something found while news is being taken in, and the
+/// taking-in then waits for the relay for ever. The held reply of that pairing and the
+/// ciphertext stored for it are gone at that moment, although both had a day to go.
+/// One second earlier both are still there (positive control).
+#[tokio::test(start_paused = true)]
+async fn a_halt_found_while_taking_in_clears_the_desk_and_the_store_at_once() {
+    for (stop, held, stored) in [
+        ("2030-02-12T10:59:59Z", 1, true),
+        ("2030-02-12T11:00:05Z", 0, false),
+    ] {
+        let mut b = bench("halt-mid-step");
+        b.hold("req-b1").await;
+        {
+            let mut wire = b.wire.borrow_mut();
+            wire.stored_until = Some(at(DEADLINE));
+            wire.take_in_stalled = true;
+            wire.later
+                .push_back((at("2030-02-12T11:00:00Z"), Vec::new(), true));
+        }
+        let clock = b.clock;
+        let wait = (at(stop) - clock.now()).try_into().unwrap();
+        let far = vec![("2031-01-01T00:00:00Z", Command::Stop)];
+        assert!(tokio::time::timeout(wait, b.run(far)).await.is_err());
+        assert_eq!(b.owner.held().count(), held, "at {stop}");
+        assert_eq!(b.wire.borrow().stored_until.is_some(), stored, "at {stop}");
+        if !stored {
+            assert_eq!(b.wire.borrow().pruned_at, [at("2030-02-12T11:00:00Z")]);
+            assert!(b.out().is_empty());
+        }
+    }
 }
 
 /// A command that is cut off at a deadline is reported for what it is. Cut off before
