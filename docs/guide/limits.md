@@ -82,8 +82,9 @@ model R-4.
 
 What follows is shown by the test suites on the main branch. Each implementation was
 independently reviewed at the revision named above, and its hosted `acceptance` job ran
-every suite on that exact revision with no test skipped (144 tests in the run for #23,
-which includes the suites of #17 and #21). All of it uses `matrix-sdk-crypto` 0.20.0,
+every suite on that exact revision with no test skipped (147 tests in the run for #23:
+144 unit and integration tests and 3 documentation tests; it includes the suites of #17
+and #21). All of it uses `matrix-sdk-crypto` 0.20.0,
 synthetic accounts and content, and Tuwunel 1.9.4 on 127.0.0.1. A test shows behaviour
 in that setting; it is not an assurance about other setups, a hosted relay or a release.
 
@@ -93,7 +94,8 @@ in that setting; it is not an assurance about other setups, a hosted relay or a 
   nobody, and an account without a cross-signing identity cannot be paired
   (`wrong_pin_is_refused`, `account_without_identity_cannot_be_paired`).
 - **Only the pinned peer is heard.** An unpaired sender, a tampered, unencrypted or
-  replayed event, an event moved into another room, and reordered delivery are dropped
+  replayed event, an event moved into another room, and an earlier message delivered
+  after a later one are dropped
   (`stranger_cannot_reach_agent`, `tampered_ciphertext_is_dropped`,
   `unencrypted_event_is_dropped`, `replayed_event_is_dropped`,
   `event_moved_between_rooms_is_dropped`,
@@ -102,8 +104,9 @@ in that setting; it is not an assurance about other setups, a hosted relay or a 
   member halt the pairing; a hidden second device cannot speak; substituted keys are
   refused (`visible_extra_device_halts_pairing`, `identity_reset_halts_pairing`,
   `third_member_halts_pairing`, `hidden_extra_device_cannot_speak`,
-  `relay_substituting_keys_is_refused`). A hidden device is not detected: it is given no
-  key and nothing from it is accepted.
+  `relay_substituting_keys_is_refused`). A hidden device is not detected: nothing from it
+  is accepted, and room keys go to exactly the pinned device or nowhere
+  (`agent::tests::room_keys_go_to_exactly_the_pinned_device_or_nowhere`, a unit test).
 - **Revocation.** A revoked pairing neither sends nor accepts
   (`revoked_pairing_neither_sends_nor_accepts`).
 - **Local store.** The store needs its key, keeps identity and pairing across a restart,
@@ -118,9 +121,10 @@ in that setting; it is not an assurance about other setups, a hosted relay or a 
 
 ### Rule check before retrieval (#21)
 
-- **Nothing private is read for a denied question.** A denied type, a denied project and
-  an unknown project leave the fact source untouched, checked by a spy on the source
-  (`denied_queries_never_touch_private_sources`). A separate control proves the spy
+- **Nothing private is read for a denied question.** A denied activity query (although a
+  matching activity fact exists), a request that no rule covers, an unknown project and
+  an unpaired peer leave the fact source untouched, checked by a spy on the source and
+  its read log (`denied_queries_never_touch_private_sources`). A separate control proves the spy
   itself catches an early read (`the_spy_catches_a_deliberate_early_read`); it tests the
   instrument, not the product.
 - **Scope holds.** An authorised question gets a sourced reply; a fact of another type in
