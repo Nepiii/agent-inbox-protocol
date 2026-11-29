@@ -934,8 +934,9 @@ fn grant_end_line(end: &GrantEnd) -> String {
     };
     if end.handing > 0 {
         line.push_str(&format!(
-            " {} answer(s) whose hand-over to your agent had begun are handed off.",
-            end.handing
+            " {} answer(s) from {} were already being written to your agent; whether each reached it follows in its own line.",
+            end.handing,
+            inert(&end.peer)
         ));
     }
     if end.pending > 0 {
@@ -1709,6 +1710,29 @@ mod tests {
 
     fn args(line: &str) -> Vec<String> {
         line.split_whitespace().map(str::to_owned).collect()
+    }
+
+    /// The owner's message on ending a grant says an answer being written is in progress,
+    /// never that it was handed off; a final report says nothing of it.
+    #[test]
+    fn the_grant_end_message_tells_writes_in_progress_as_such() {
+        let end = GrantEnd {
+            grant: "g-1".into(),
+            peer: "pairing-0001".into(),
+            queued: 0,
+            latest: None,
+            uncertain: 0,
+            pending: 0,
+            handing: 1,
+        };
+        let line = grant_end_line(&end);
+        assert!(
+            line.contains("1 answer(s) from pairing-0001 were already being written"),
+            "{line}"
+        );
+        assert!(!line.contains("handed off"), "{line}");
+        let report = GrantEnd { handing: 0, ..end };
+        assert!(!grant_end_line(&report).contains("being written"));
     }
 
     /// The bridge takes its socket and the expected owner UID, and nothing else: no

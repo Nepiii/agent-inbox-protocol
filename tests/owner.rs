@@ -2445,8 +2445,16 @@ mod over_the_socket {
         use std::sync::Arc;
         // Paused before the gate opens, the owner's end wins; paused after it opened
         // (the write has begun), the write completes and is counted as handed off.
-        for case in ["kept", "ungrant", "revoke", "expire", "ungrant-after-gate"] {
-            let pause_at = if case == "ungrant-after-gate" {
+        for case in [
+            "kept",
+            "ungrant",
+            "revoke",
+            "expire",
+            "ungrant-after-gate",
+            "ungrant-after-gate-closed",
+        ] {
+            let after_gate = case.starts_with("ungrant-after-gate");
+            let pause_at = if after_gate {
                 "after-gate"
             } else {
                 "before-gate"
@@ -2502,6 +2510,8 @@ mod over_the_socket {
             let socket = endpoint.socket().to_owned();
             let (ask_tx, ask_rx) = std::sync::mpsc::channel::<Value>();
             let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+            let (close_tx, close_rx) = std::sync::mpsc::channel::<()>();
+            let closing = case == "ungrant-after-gate-closed";
             let g2 = grant.clone();
             // The bridge: asks, then (when told) asks for the answer and reads the result.
             let client = std::thread::spawn(move || {
@@ -2515,19 +2525,24 @@ mod over_the_socket {
                 ask_tx.send(r.clone()).unwrap();
                 go_rx.recv().unwrap();
                 let handle = r["result"]["handle"].as_str().unwrap().to_owned();
-                send(
-                    &mut c,
-                    &format!(
-                        r#"{{"id":2,"tool":"inbox_answer","arguments":{{"handle":"{handle}"}}}}"#
-                    ),
-                )
+                let line = format!(
+                    r#"{{"id":2,"tool":"inbox_answer","arguments":{{"handle":"{handle}"}}}}"#
+                );
+                if closing {
+                    // The bridge goes away while the write waits after the gate.
+                    c.write_all(format!("{line}\n").as_bytes()).unwrap();
+                    close_rx.recv().unwrap();
+                    drop(c);
+                    return Value::Null;
+                }
+                send(&mut c, &line)
             });
             let wire = b.wire.clone();
             let clock = b.clock;
             let (reached2, release2) = (reached.clone(), release.clone());
             let mut commands = vec![];
             match case {
-                "ungrant" | "ungrant-after-gate" => {
+                "ungrant" | "ungrant-after-gate" | "ungrant-after-gate-closed" => {
                     commands.push(("2030-02-12T10:20:00Z", Command::EndGrant(grant.clone())))
                 }
                 "revoke" => commands.push(("2030-02-12T10:20:00Z", Command::Revoke(PEER.into()))),
@@ -2564,6 +2579,10 @@ mod over_the_socket {
                         go_tx.send(()).unwrap();
                         // The final status is authorized; the endpoint waits before the write.
                         until(clock, || reached2.load(SeqCst)).await;
+                        if closing {
+                            close_tx.send(()).unwrap();
+                            std::thread::sleep(std::time::Duration::from_millis(100));
+                        }
                         // The owner's end (10:16 expiry, or the 10:20 command) is served
                         // while the write waits.
                         clock.go_to("2030-02-12T10:30:00Z").await;
@@ -2574,11 +2593,8 @@ mod over_the_socket {
                 .await;
             let reply = client.join().unwrap();
             let text = reply.to_string();
-            if case == "ungrant-after-gate" {
-                assert_eq!(
-                    reply["result"]["status"], "answered",
-                    "begun before the end: {reply}"
-                );
+            if after_gate {
+                // The grant-end message tells the write as in progress, either way.
                 let end = ended.iter().find_map(|(_, o)| match o {
                     Outcome::GrantEnded(end) => Some(end.clone()),
                     _ => None,
@@ -2588,6 +2604,12 @@ mod over_the_socket {
                     Some(1),
                     "the owner's message counts it"
                 );
+                if !closing {
+                    assert_eq!(
+                        reply["result"]["status"], "answered",
+                        "begun before the end: {reply}"
+                    );
+                }
             } else if case == "kept" {
                 assert_eq!(reply["result"]["status"], "answered", "control: {reply}");
                 assert!(text.contains("Due on 2030-03-01."));
@@ -2611,6 +2633,9 @@ mod over_the_socket {
                 .any(|e| matches!(e, AgentEvent::NotHandedOff { .. }));
             if case == "kept" || case == "ungrant-after-gate" {
                 assert!(handed && !not_handed, "{case}: {all:?}");
+            } else if closing {
+                // The write failed: told as not handed off, never as handed off.
+                assert!(!handed && not_handed, "{case}: {all:?}");
             } else {
                 assert!(!handed && not_handed, "{case}: {all:?}");
             }

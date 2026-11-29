@@ -398,8 +398,10 @@ pub struct GrantEnd {
     /// Questions whose write was still unconfirmed when the grant ended: its final
     /// report ([`Requester::settled_reports`]) follows once they settle (G7).
     pub pending: usize,
-    /// Answers whose write to the agent had begun before the grant ended: they are
-    /// handed off (H3; Product Lead, 2026-11-29).
+    /// The peer's answers whose write to the agent had begun before the grant ended:
+    /// the write completes (H3; Product Lead, 2026-11-29). Whether each was handed off
+    /// is reported when it is known (`HandedOff` or `NotHandedOff`), not here. Zero in a
+    /// later final report, which does not repeat this.
     pub handing: usize,
 }
 
@@ -594,7 +596,7 @@ pub struct Requester {
     ended: BTreeMap<(String, String), OffsetDateTime>,
     /// Final statuses whose write had begun when their handle ended: (caller, session,
     /// request ID, from the peer), until the endpoint reports the write's outcome.
-    writing: BTreeMap<String, (u32, u64, String, bool)>,
+    writing: BTreeMap<String, (u32, u64, String, bool, String)>,
     /// Request IDs whose final status was not handed off, for the owner's lines.
     notices: Vec<String>,
     /// For each live grant, what its takes left behind, independent of any handle
@@ -755,7 +757,14 @@ impl Requester {
     ) -> Option<GrantEnd> {
         let g = self.grants.remove(grant)?;
         let outcomes = self.outcomes.remove(&g.id).unwrap_or_default();
-        let handing = self.drop_handles(|h| h.grant == g.id);
+        self.drop_handles(|h| h.grant == g.id);
+        // Every peer answer of this grant still being written, whatever ended its handle
+        // (this end, or its session's end just before).
+        let handing = self
+            .writing
+            .values()
+            .filter(|(_, _, _, peer, of)| *peer && *of == g.id)
+            .count();
         let report = PendingReport {
             grant: g.id.clone(),
             peer: g.peer.clone(),
@@ -784,7 +793,10 @@ impl Requester {
     ) -> Vec<GrantEnd> {
         let mut done = Vec::new();
         self.reports.retain(|report| {
-            let end = tally(report, &settle, now);
+            let mut end = tally(report, &settle, now);
+            // Writes in progress were told in the first message, and their outcome in
+            // their own lines: not repeated as if current.
+            end.handing = 0;
             if end.pending == 0 {
                 done.push(end);
                 return false;
@@ -855,8 +867,8 @@ impl Requester {
         grants.chain(asks).min()
     }
 
-    /// Ends the handles `ends` selects; returns how many of them had a final status whose
-    /// write had already begun (and so is handed off).
+    /// Ends the handles `ends` selects; returns how many of them carried a peer's answer
+    /// whose write had already begun (its outcome is reported when known).
     fn drop_handles(&mut self, ends: impl Fn(&HandleRecord) -> bool) -> usize {
         let mut began = 0;
         let (ended, writing, notices) = (&mut self.ended, &mut self.writing, &mut self.notices);
@@ -873,10 +885,20 @@ impl Requester {
                         notices.push(h.request_id.clone());
                     }
                 } else {
-                    began += 1;
+                    // Only the peer's replies count: a local status (expired, not
+                    // known) is no answer to report.
+                    if from_peer {
+                        began += 1;
+                    }
                     writing.insert(
                         id.clone(),
-                        (h.caller_uid, h.session, h.request_id.clone(), from_peer),
+                        (
+                            h.caller_uid,
+                            h.session,
+                            h.request_id.clone(),
+                            from_peer,
+                            h.grant.clone(),
+                        ),
                     );
                 }
                 return false;
@@ -1224,7 +1246,7 @@ impl Requester {
         session: u64,
         handle: &str,
     ) -> Option<(String, bool)> {
-        if let Some((caller, s, request_id, peer)) = self.writing.get(handle).cloned() {
+        if let Some((caller, s, request_id, peer, _)) = self.writing.get(handle).cloned() {
             if caller == caller_uid && s == session {
                 self.writing.remove(handle);
                 return Some((request_id, peer));
@@ -1248,7 +1270,7 @@ impl Requester {
     /// closed, or the write failed): not handed off.
     pub fn undelivered(&mut self, caller_uid: u32, session: u64, handle: &str) {
         let found = match self.writing.get(handle) {
-            Some((caller, s, request_id, peer)) if *caller == caller_uid && *s == session => {
+            Some((caller, s, request_id, peer, _)) if *caller == caller_uid && *s == session => {
                 Some((request_id.clone(), *peer))
             }
             Some(_) => return,
