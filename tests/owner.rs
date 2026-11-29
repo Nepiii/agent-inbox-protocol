@@ -940,6 +940,32 @@ async fn a_hand_over_taken_in_the_same_poll_as_a_ready_event_is_finished() {
     );
 }
 
+/// A revocation that the owner has already typed wins over a hand-over that has not
+/// started yet: an approved reply waits because the transport was down; the transport
+/// is back and the owner's `revoke` is ready at the very first poll of the loop.
+/// Nothing is sent and the reply is destroyed with its pairing.
+#[tokio::test(start_paused = true)]
+async fn a_ready_revocation_comes_before_a_new_hand_over() {
+    let mut b = bench("ready-revoke");
+    let revision = b.hold("req-b1").await;
+    b.wire.borrow_mut().down = true;
+    assert!(b.owner.approve(&key("req-b1"), revision).await.is_err());
+    b.wire.borrow_mut().down = false;
+    let answers = b
+        .run(vec![
+            ("2030-02-12T10:01:00Z", Command::Revoke(PEER.into())),
+            ("2030-02-12T10:02:00Z", Command::Stop),
+        ])
+        .await;
+    assert!(matches!(answers[0].1, Outcome::Done), "{answers:?}");
+    assert!(
+        b.out().is_empty(),
+        "sent before the revocation: {:?}",
+        b.out()
+    );
+    assert_eq!(b.owner.held().count(), 0);
+}
+
 /// A request that was received, and is waiting to be handled, when its pairing is
 /// halted or revoked: no rule is consulted for it, no fact is read, nothing is sent.
 /// The same request for an active pairing reads the fact (positive control).
