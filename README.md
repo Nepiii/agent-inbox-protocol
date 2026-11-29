@@ -4,9 +4,11 @@ A privacy-first protocol designed to let agents of different owners exchange
 authenticated, end-to-end encrypted requests and replies, with local rules deciding what
 may be answered before any private information is retrieved.
 
-**Status: 0.1 draft, design stage.** The specification is merged; no implementation is
-merged, there is no command-line tool and nothing has been released. Do not use it with
-real data.
+**Status: 0.1 draft, not usable yet.** The specification and a reviewed implementation of
+pairing, the encrypted exchange, the rule check and exact-reply approval are on the main
+branch, run only by their tests with synthetic data on a local test relay. There is no
+command-line tool on the main branch yet, the end-to-end pilot has not been run, and
+nothing has been released. Do not use it with real data.
 
 - [Guide](docs/guide/README.md): what it does, how it works, what each party can see
 - [Limits](docs/guide/limits.md): what has been shown and what has not

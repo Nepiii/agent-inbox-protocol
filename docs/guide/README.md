@@ -5,12 +5,14 @@ Plain-language documentation for the 0.1 draft. The normative text is the
 [threat model](../spec/v0.1/threat-model.md); where this guide and the specification
 differ, the specification is right and this guide has a bug.
 
-> **Status, read this first.** Version 0.1 is a draft design for a local pilot. The
-> specification is merged. **No implementation is merged yet**, there is no command-line
-> tool, and nothing has been released. What this guide describes is how the protocol is
-> designed to behave. Nothing has been demonstrated on the main branch; the
-> [limits page](limits.md) says what has been shown on reviewed, unmerged revisions and
-> what has not been shown at all.
+> **Status, read this first.** Version 0.1 is a draft for a local pilot. The
+> specification and an implementation of pairing, the encrypted exchange, the rule check
+> before retrieval and exact-reply approval are on the main branch, independently
+> reviewed and run by their tests, with synthetic data on a local test relay. There is no
+> command-line tool on the main branch, the end-to-end pilot has not been run, and
+> nothing has been released. What this guide describes is how the protocol is designed to
+> behave; the [limits page](limits.md) says exactly what the tests show and what has not
+> been shown.
 
 ## What it is
 
