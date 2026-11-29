@@ -50,8 +50,11 @@ jobs:
   # The agent tests on the pull request's exact head commit, not on the merge revision
   # that the default checkout of a pull request gives. The log shows the commit, the
   # runner, the relay and every test result (scripts/rust-check.sh).
+  # It runs only after the ci job passed, so nothing is built here while the dependency
+  # audit is pending or failing.
   acceptance:
     name: acceptance (agent tests on the exact pull request head)
+    needs: ci
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 30
