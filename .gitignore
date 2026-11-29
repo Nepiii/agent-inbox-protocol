@@ -1,2 +1,5 @@
 .venv-test/
 __pycache__/
+/.toolchain/
+/target/
+/.relay/

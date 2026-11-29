@@ -7,5 +7,6 @@
     "deviceId": "BOBDEVICE",
     "masterKey": "SYNTHETIC-MASTER-KEY-BOB",
     "deviceKey": "SYNTHETIC-DEVICE-KEY-BOB"
-  }
+  },
+  "roomId": "!pairing0001:relay.example"
 }

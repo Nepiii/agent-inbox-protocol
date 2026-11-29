@@ -1,0 +1,2575 @@
+//! Pairing and encrypted exchange against a local relay (issue #4, spec sections 3 to 5),
+//! including a relay or a second device that misbehaves. Synthetic accounts and content.
+//!
+//! Each test names the spec rule it demonstrates. "Hostile relay" means the test alters
+//! what the agent receives through the transport interface, which is all a relay can do.
+
+mod common;
+
+use std::time::Duration;
+
+use agent_inbox::{
+    agent::BindFailure,
+    envelope::{Envelope, EnvelopeDrop, EVENT_TYPE},
+    transport::Method,
+    Agent, AgentError, DropReason, PairingState, Parsed,
+};
+use common::*;
+use serde_json::{json, Value};
+
+fn request() -> Value {
+    example("request")["content"]["body"]["message"].clone()
+}
+
+fn reply() -> Value {
+    example("reply")["content"]["body"]["task"].clone()
+}
+
+fn is_suspended(state: Option<&PairingState>) -> bool {
+    matches!(state, Some(PairingState::Suspended(_)))
+}
+
+fn binding_failure<T: std::fmt::Debug>(result: Result<T, AgentError>) -> BindFailure {
+    match result {
+        Err(AgentError::BindingFailed(why)) => why,
+        other => panic!("expected a binding failure, got {other:?}"),
+    }
+}
+
+// ---- the path that must work ------------------------------------------------------
+
+/// Issue #4: two agents pair by invite and exchange an authenticated, encrypted request
+/// and reply. Also 4.1 B7: room keys were sent to the pinned device and nowhere else.
+#[tokio::test(flavor = "multi_thread")]
+async fn paired_agents_exchange_request_and_reply() {
+    let mut alice = party("exchange", "alice").await;
+    let mut bob = party("exchange", "bob").await;
+    let (pa, pb) = pair(&mut alice, &mut bob).await;
+    assert_eq!(alice.agent.pairing_state(&pa), Some(&PairingState::Active));
+    assert_eq!(bob.agent.pairing_state(&pb), Some(&PairingState::Active));
+
+    let got = deliver(&mut alice, &pa, &mut bob, &Envelope::request(request())).await;
+    assert_eq!(got.len(), 1, "dropped: {:?}", bob.agent.dropped());
+    assert_eq!(got[0].pairing_id, pb);
+    assert_eq!(
+        got[0].parsed,
+        Parsed::Request {
+            request_id: "req-0001".into(),
+            message: request()
+        }
+    );
+
+    let got = deliver(&mut bob, &pb, &mut alice, &Envelope::reply(reply())).await;
+    assert_eq!(got.len(), 1, "dropped: {:?}", alice.agent.dropped());
+    assert_eq!(
+        got[0].parsed,
+        Parsed::Reply {
+            in_reply_to: "req-0001".into(),
+            task: reply()
+        }
+    );
+    assert!(alice.agent.dropped().is_empty() && bob.agent.dropped().is_empty());
+
+    let only = |p: &Party| {
+        [(p.account.user_id.clone(), p.account.device_id.clone())]
+            .into_iter()
+            .collect()
+    };
+    assert_eq!(to_device_recipients(&alice.tap.calls()), only(&bob));
+    assert_eq!(to_device_recipients(&bob.tap.calls()), only(&alice));
+}
+
+/// N6 of decision 001: device and identity keys live in the library's encrypted store.
+/// A restarted agent keeps its identity and pairing; the store does not open without
+/// the configured passphrase.
+#[tokio::test(flavor = "multi_thread")]
+async fn restart_keeps_identity_and_pairing_and_the_store_needs_its_key() {
+    let mut alice = party("restart", "alice").await;
+    let mut bob = party("restart", "bob").await;
+    let (pa, pb) = pair(&mut alice, &mut bob).await;
+    let pin_before = bob.agent.pin().await.unwrap();
+
+    let Party {
+        account,
+        tap,
+        agent,
+        dir,
+    } = bob;
+    drop(agent);
+    let wrong = Agent::open(
+        tap.clone(),
+        &account.user_id,
+        &account.device_id,
+        &dir,
+        "not-the-passphrase",
+        None,
+    )
+    .await;
+    assert!(
+        matches!(wrong, Err(AgentError::Crypto(_))),
+        "store opened with the wrong passphrase"
+    );
+    // No password on reopen: the identity already exists, nothing is uploaded again.
+    let agent = Agent::open(
+        tap.clone(),
+        &account.user_id,
+        &account.device_id,
+        &dir,
+        &passphrase(),
+        None,
+    )
+    .await
+    .unwrap();
+    let mut bob = Party {
+        account,
+        tap,
+        agent,
+        dir,
+    };
+    assert_eq!(bob.agent.pin().await.unwrap(), pin_before);
+    assert_eq!(bob.agent.pairing_state(&pb), Some(&PairingState::Active));
+
+    let got = deliver(&mut alice, &pa, &mut bob, &Envelope::request(request())).await;
+    assert_eq!(got.len(), 1, "dropped: {:?}", bob.agent.dropped());
+    let got = deliver(&mut bob, &pb, &mut alice, &Envelope::reply(reply())).await;
+    assert_eq!(got.len(), 1, "dropped: {:?}", alice.agent.dropped());
+}
+
+// ---- pairing refuses what does not match the pin (4.1 B1) --------------------------
+
+/// A pin that differs from what the relay reports, in any of its three parts, pairs
+/// nobody: no identity is verified, no room is created, no key is sent.
+#[tokio::test(flavor = "multi_thread")]
+async fn wrong_pin_is_refused() {
+    let mut alice = party("wrongpin", "alice").await;
+    let mut bob = party("wrongpin", "bob").await;
+    let carol = party("wrongpin", "carol").await;
+    let carol_pin = carol.agent.pin().await.unwrap();
+    let invite = alice
+        .agent
+        .create_invite(Duration::from_secs(600))
+        .await
+        .unwrap();
+
+    let mut forged = invite.clone();
+    forged.inviter.master_key = carol_pin.master_key.clone();
+    assert_eq!(
+        binding_failure(bob.agent.accept_invite(&forged).await),
+        BindFailure::MasterKeyMismatch
+    );
+
+    let mut forged = invite.clone();
+    forged.inviter.device_key = carol_pin.device_key.clone();
+    assert_eq!(
+        binding_failure(bob.agent.accept_invite(&forged).await),
+        BindFailure::DeviceKeyMismatch
+    );
+
+    let mut forged = invite.clone();
+    forged.inviter.device_id = "OTHERDEVICE".into();
+    assert_eq!(
+        binding_failure(bob.agent.accept_invite(&forged).await),
+        BindFailure::IncompleteKeyQuery
+    );
+
+    let calls = bob.tap.calls();
+    assert!(
+        !calls.iter().any(|c| c.path.contains("/createRoom")),
+        "a room was created for a refused pin"
+    );
+    assert!(
+        to_device_recipients(&calls).is_empty(),
+        "a key was sent for a refused pin"
+    );
+    // Nothing was published about Alice either: no verification signature for her
+    // identity left this agent, also when only the device part of the pin was wrong.
+    let alice_user = alice.account.user_id.clone();
+    assert!(
+        !calls
+            .iter()
+            .any(|c| c.path.contains("/keys/signatures/upload")
+                && c.request
+                    .as_ref()
+                    .is_some_and(|r| r.get(&alice_user).is_some())),
+        "a verification signature was uploaded for a refused pin"
+    );
+}
+
+/// Hostile relay: it answers key queries for Alice with another account's identity and
+/// device keys. The library does not accept them as Alice's, so pairing fails.
+#[tokio::test(flavor = "multi_thread")]
+async fn relay_substituting_keys_is_refused() {
+    let mut alice = party("substitute", "alice").await;
+    let mut bob = party("substitute", "bob").await;
+    let mallory = party("substitute", "mallory").await;
+    let invite = alice
+        .agent
+        .create_invite(Duration::from_secs(600))
+        .await
+        .unwrap();
+    let (a, m) = (alice.account.clone(), mallory.account.clone());
+
+    // Ask the relay, as Mallory, for Mallory's real published keys.
+    let published = mallory
+        .tap
+        .raw(
+            Method::Post,
+            "/_matrix/client/v3/keys/query",
+            Some(json!({ "device_keys": { &m.user_id: [] } })),
+        )
+        .await
+        .unwrap();
+    bob.tap.rewrite(move |path, response| {
+        if !path.contains("/keys/query") {
+            return;
+        }
+        for section in ["master_keys", "self_signing_keys"] {
+            if response[section].get(&a.user_id).is_some() {
+                response[section][&a.user_id] = published[section][&m.user_id].clone();
+            }
+        }
+        if response["device_keys"].get(&a.user_id).is_some() {
+            response["device_keys"][&a.user_id] =
+                json!({ &a.device_id: published["device_keys"][&m.user_id][&m.device_id].clone() });
+        }
+    });
+    binding_failure(bob.agent.accept_invite(&invite).await);
+    assert!(!bob
+        .tap
+        .calls()
+        .iter()
+        .any(|c| c.path.contains("/createRoom")));
+    assert!(to_device_recipients(&bob.tap.calls()).is_empty());
+}
+
+/// An account with a device but no cross-signing identity cannot be paired, whatever
+/// the pin claims.
+#[tokio::test(flavor = "multi_thread")]
+async fn account_without_identity_cannot_be_paired() {
+    let mut bob = party("noidentity", "bob").await;
+    let plain = RawDevice::new(register(relay(), "noidentity-plain", "PLAINDEVICE").await).await;
+    let mut invite = bob
+        .agent
+        .create_invite(Duration::from_secs(600))
+        .await
+        .unwrap();
+    invite.inviter.user_id = plain.account.user_id.clone();
+    invite.inviter.device_id = plain.account.device_id.clone();
+    invite.inviter.device_key = plain.machine.identity_keys().ed25519.to_base64();
+    // The relay's answer has no cross-signing identity for that account at all.
+    assert_eq!(
+        binding_failure(bob.agent.accept_invite(&invite).await),
+        BindFailure::IncompleteKeyQuery
+    );
+}
+
+/// P1: an invite is single use and expires.
+#[tokio::test(flavor = "multi_thread")]
+async fn invite_is_single_use_and_expires() {
+    let mut alice = party("invite", "alice").await;
+    let mut bob = party("invite", "bob").await;
+    let mut carol = party("invite", "carol").await;
+
+    let expired = alice.agent.create_invite(Duration::ZERO).await.unwrap();
+    assert!(matches!(
+        bob.agent.accept_invite(&expired).await,
+        Err(AgentError::InviteExpired)
+    ));
+
+    let invite = alice
+        .agent
+        .create_invite(Duration::from_secs(600))
+        .await
+        .unwrap();
+    let (_, acceptance) = bob.agent.accept_invite(&invite).await.unwrap();
+    alice.agent.confirm(&acceptance).await.unwrap();
+    // The same invite cannot be confirmed again, by the same or another invitee.
+    assert!(matches!(
+        alice.agent.confirm(&acceptance).await,
+        Err(AgentError::UnknownInvite | AgentError::InvalidPairingInput(_))
+    ));
+    let (_, second) = carol.agent.accept_invite(&invite).await.unwrap();
+    assert!(matches!(
+        alice.agent.confirm(&second).await,
+        Err(AgentError::UnknownInvite)
+    ));
+
+    let mut unknown = second.clone();
+    unknown.invite_id = "never-issued".into();
+    assert!(matches!(
+        alice.agent.confirm(&unknown).await,
+        Err(AgentError::UnknownInvite)
+    ));
+}
+
+// ---- a device that is not the pinned one (4.1 B2 to B4, T2, P5) --------------------
+
+/// Hostile relay plus stolen password: a second device is added to Alice's account and
+/// the relay hides it from Bob. It can post into the pairing room and send Bob a room
+/// key, but it is not signed by Alice's pinned identity. The library refuses it; Bob
+/// receives nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn hidden_extra_device_cannot_speak() {
+    let mut alice = party("hidden", "alice").await;
+    let mut bob = party("hidden", "bob").await;
+    let (_pa, pb) = pair(&mut alice, &mut bob).await;
+    let room = bob.agent.pairing_room(&pb).unwrap().to_owned();
+
+    let alice_user = alice.account.user_id.clone();
+    bob.tap.rewrite(move |path, response| {
+        if path.contains("/sync") {
+            if let Some(changed) = response
+                .pointer_mut("/device_lists/changed")
+                .and_then(Value::as_array_mut)
+            {
+                changed.retain(|u| u != &json!(alice_user));
+            }
+        }
+        if path.contains("/keys/query") {
+            if let Some(devices) = response
+                .pointer_mut("/device_keys")
+                .and_then(|d| d.get_mut(&alice_user))
+            {
+                devices.as_object_mut().unwrap().remove("EVILDEVICE");
+            }
+        }
+    });
+
+    let evil = RawDevice::new(login_second_device(&alice.account, "EVILDEVICE").await).await;
+    let content = Envelope::request(request());
+    evil.send_encrypted(&room, &bob.account.user_id, EVENT_TYPE, content.content())
+        .await;
+
+    let got = bob.agent.sync_once(500).await.unwrap();
+    assert!(
+        got.is_empty(),
+        "accepted a message from an unpinned device: {got:?}"
+    );
+    assert_eq!(bob.agent.dropped(), [DropReason::UnverifiedSender]);
+    // The relay hid the device, so the pairing itself was not halted; the event still was.
+    assert_eq!(bob.agent.pairing_state(&pb), Some(&PairingState::Active));
+    assert!(seen_events(&bob.tap.calls(), &room)
+        .iter()
+        .any(|e| e["type"] == "m.room.encrypted"));
+    // Nothing went to the hidden device: no room key, and none of the messages the
+    // library queues by itself for a device it cannot place.
+    for _ in 0..2 {
+        bob.agent.sync_once(0).await.unwrap();
+    }
+    assert!(!to_device_recipients(&bob.tap.calls())
+        .iter()
+        .any(|(_, device)| device == "EVILDEVICE"));
+}
+
+/// T2: when a second device of the peer becomes visible, the pairing halts. Nothing more
+/// is sent, no room key reaches the new device, and nothing more is accepted.
+#[tokio::test(flavor = "multi_thread")]
+async fn visible_extra_device_halts_pairing() {
+    let mut alice = party("visible", "alice").await;
+    let mut bob = party("visible", "bob").await;
+    let (pa, pb) = pair(&mut alice, &mut bob).await;
+    assert_eq!(
+        deliver(&mut alice, &pa, &mut bob, &Envelope::request(request()))
+            .await
+            .len(),
+        1
+    );
+
+    let _evil = RawDevice::new(login_second_device(&alice.account, "EVILDEVICE").await).await;
+    // Bob learns of the change either from sync or from the re-check before sending.
+    bob.agent.sync_once(500).await.unwrap();
+    let sent = bob.agent.send(&pb, &Envelope::reply(reply())).await;
+    assert!(
+        matches!(
+            sent,
+            Err(AgentError::PairingNotActive | AgentError::BindingFailed(BindFailure::ExtraDevice))
+        ),
+        "{sent:?}"
+    );
+    assert!(
+        is_suspended(bob.agent.pairing_state(&pb)),
+        "{:?}",
+        bob.agent.pairing_state(&pb)
+    );
+    assert!(matches!(
+        bob.agent.send(&pb, &Envelope::reply(reply())).await,
+        Err(AgentError::PairingNotActive)
+    ));
+    assert!(
+        !to_device_recipients(&bob.tap.calls())
+            .iter()
+            .any(|(_, device)| device == "EVILDEVICE"),
+        "a room key was sent to the new device"
+    );
+
+    // Even the genuine device is no longer accepted until the owners pair again.
+    alice
+        .agent
+        .send(&pa, &Envelope::request(request()))
+        .await
+        .unwrap();
+    assert!(bob.agent.sync_once(500).await.unwrap().is_empty());
+    assert_eq!(
+        bob.agent.dropped().last(),
+        Some(&DropReason::PairingNotActive)
+    );
+}
+
+/// P5: if the peer account's cross-signing identity is replaced, the pairing halts.
+#[tokio::test(flavor = "multi_thread")]
+async fn identity_reset_halts_pairing() {
+    let mut alice = party("reset", "alice").await;
+    let mut bob = party("reset", "bob").await;
+    let (pa, pb) = pair(&mut alice, &mut bob).await;
+
+    let attacker = RawDevice::new(login_second_device(&alice.account, "EVILDEVICE").await).await;
+    attacker.reset_identity().await;
+
+    bob.agent.sync_once(500).await.unwrap();
+    let sent = bob.agent.send(&pb, &Envelope::reply(reply())).await;
+    assert!(
+        sent.is_err(),
+        "sent to an account whose identity was replaced"
+    );
+    match bob.agent.pairing_state(&pb) {
+        // The reset needed a second device, so either observation halts the pairing.
+        Some(PairingState::Suspended(_)) => {}
+        other => panic!("pairing not halted: {other:?}"),
+    }
+    alice
+        .agent
+        .send(&pa, &Envelope::request(request()))
+        .await
+        .ok();
+    assert!(bob.agent.sync_once(500).await.unwrap().is_empty());
+}
+
+// ---- events the relay alters, replays or moves (4.1 B3 to B6, T4) ------------------
+
+/// Tampered ciphertext is discarded.
+#[tokio::test(flavor = "multi_thread")]
+async fn tampered_ciphertext_is_dropped() {
+    let mut alice = party("tamper", "alice").await;
+    let mut bob = party("tamper", "bob").await;
+    let (pa, pb) = pair(&mut alice, &mut bob).await;
+    let room = bob.agent.pairing_room(&pb).unwrap().to_owned();
+
+    bob.tap.rewrite(move |path, response| {
+        if !path.contains("/sync") {
+            return;
+        }
+        for event in timeline(response, &room).into_iter().flatten() {
+            if let Some(ciphertext) = event["content"]["ciphertext"].as_str() {
+                let mut bytes = ciphertext.as_bytes().to_vec();
+                let i = bytes.len() / 2;
+                bytes[i] = if bytes[i] == b'A' { b'B' } else { b'A' };
+                event["content"]["ciphertext"] = json!(String::from_utf8(bytes).unwrap());
+            }
+        }
+    });
+    let got = deliver(&mut alice, &pa, &mut bob, &Envelope::request(request())).await;
+    assert!(got.is_empty());
+    assert_eq!(bob.agent.dropped(), [DropReason::Undecryptable]);
+    // The library reacts to an undecryptable event by queueing messages of its own (key
+    // requests, session repair). None of them leaves the agent: the only to-device
+    // traffic Bob ever produced went to Alice's pinned device, or there was none.
+    for _ in 0..2 {
+        bob.agent.sync_once(0).await.unwrap();
+    }
+    let pinned = (
+        alice.account.user_id.clone(),
+        alice.account.device_id.clone(),
+    );
+    assert!(to_device_recipients(&bob.tap.calls())
+        .iter()
+        .all(|r| *r == pinned));
+    assert!(
+        !bob.tap
+            .calls()
+            .iter()
+            .any(|c| c.path.contains("/sendToDevice/")
+                && !c.path.contains("/sendToDevice/m.room.encrypted/")),
+        "an automatic to-device message was sent"
+    );
+}
+
+/// T4: a genuine event replayed by the relay, under a new event ID or unchanged, is
+/// discarded, also after the agent restarts.
+#[tokio::test(flavor = "multi_thread")]
+async fn replayed_event_is_dropped() {
+    let mut alice = party("replay", "alice").await;
+    let mut bob = party("replay", "bob").await;
+    let (pa, pb) = pair(&mut alice, &mut bob).await;
+    let room = bob.agent.pairing_room(&pb).unwrap().to_owned();
+    assert_eq!(
+        deliver(&mut alice, &pa, &mut bob, &Envelope::request(request()))
+            .await
+            .len(),
+        1
+    );
+
+    let genuine = seen_events(&bob.tap.calls(), &room)
+        .into_iter()
+        .rfind(|e| e["type"] == "m.room.encrypted")
+        .unwrap();
+    // Once under a new event ID, once exactly as it was.
+    for new_id in [Some("$replayed-by-the-relay"), None] {
+        let mut replayed = genuine.clone();
+        if let Some(id) = new_id {
+            replayed["event_id"] = json!(id);
+        }
+        let target = room.clone();
+        bob.tap.rewrite(move |path, response| {
+            if path.contains("/sync") {
+                inject(response, &target, replayed.clone());
+            }
+        });
+        let got = bob.agent.sync_once(0).await.unwrap();
+        assert!(got.is_empty(), "a replayed request was accepted: {got:?}");
+        assert_eq!(bob.agent.dropped().last(), Some(&DropReason::Replayed));
+        bob.tap.clear_rewrite();
+    }
+    assert_eq!(bob.agent.dropped().len(), 2);
+
+    // Replay protection survives a restart, and later genuine messages still arrive.
+    let Party {
+        account,
+        tap,
+        agent,
+        dir,
+    } = bob;
+    drop(agent);
+    let agent = open(&account, &tap, &dir).await;
+    let mut bob = Party {
+        account,
+        tap,
+        agent,
+        dir,
+    };
+    let target = room.clone();
+    let replayed = genuine.clone();
+    bob.tap.rewrite(move |path, response| {
+        if path.contains("/sync") {
+            inject(response, &target, replayed.clone());
+        }
+    });
+    assert!(bob.agent.sync_once(0).await.unwrap().is_empty());
+    assert_eq!(bob.agent.dropped(), [DropReason::Replayed]);
+    bob.tap.clear_rewrite();
+    assert_eq!(
+        deliver(&mut alice, &pa, &mut bob, &Envelope::request(request()))
+            .await
+            .len(),
+        1
+    );
+}
+
+/// B4: an event counts only in the room of its own pairing. The relay moves a genuine
+/// event from Carol's pairing room into Alice's, first as it is, then relabelled as
+/// sent by Alice. Both are discarded.
+#[tokio::test(flavor = "multi_thread")]
+async fn event_moved_between_rooms_is_dropped() {
+    let mut alice = party("moved", "alice").await;
+    let mut bob = party("moved", "bob").await;
+    let mut carol = party("moved", "carol").await;
+    let (_pa, pb_alice) = pair(&mut alice, &mut bob).await;
+    let (pc, pb_carol) = pair(&mut carol, &mut bob).await;
+    let alice_room = bob.agent.pairing_room(&pb_alice).unwrap().to_owned();
+    let carol_room = bob.agent.pairing_room(&pb_carol).unwrap().to_owned();
+
+    // Bob holds Carol's session after this genuine delivery.
+    let got = deliver(&mut carol, &pc, &mut bob, &Envelope::request(request())).await;
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].pairing_id, pb_carol);
+    let genuine = seen_events(&bob.tap.calls(), &carol_room)
+        .into_iter()
+        .rfind(|e| e["type"] == "m.room.encrypted")
+        .unwrap();
+
+    let alice_user = alice.account.user_id.clone();
+    for (relabel, expected) in [
+        (false, DropReason::UnpairedSender),
+        (true, DropReason::Undecryptable),
+    ] {
+        let mut moved = genuine.clone();
+        moved["event_id"] = json!(format!("$moved-{relabel}"));
+        if relabel {
+            moved["sender"] = json!(alice_user);
+        }
+        let target = alice_room.clone();
+        bob.tap.rewrite(move |path, response| {
+            if path.contains("/sync") {
+                inject(response, &target, moved.clone());
+            }
+        });
+        let got = bob.agent.sync_once(0).await.unwrap();
+        assert!(got.is_empty(), "a moved event was accepted: {got:?}");
+        assert_eq!(bob.agent.dropped().last(), Some(&expected));
+        bob.tap.clear_rewrite();
+    }
+    assert_eq!(
+        bob.agent.pairing_state(&pb_alice),
+        Some(&PairingState::Active)
+    );
+}
+
+/// B5: the cleartext `sender_key` and `device_id` carry no trust. Whatever the relay
+/// writes there, a genuine event is attributed to the same pairing or discarded, never
+/// to another one; and Carol's values on Alice's event do not make it Carol's.
+#[tokio::test(flavor = "multi_thread")]
+async fn cleartext_device_fields_carry_no_trust() {
+    let mut alice = party("fields", "alice").await;
+    let mut bob = party("fields", "bob").await;
+    let mut carol = party("fields", "carol").await;
+    let (pa, pb_alice) = pair(&mut alice, &mut bob).await;
+    let (pc, pb_carol) = pair(&mut carol, &mut bob).await;
+    let alice_room = bob.agent.pairing_room(&pb_alice).unwrap().to_owned();
+    let carol_room = bob.agent.pairing_room(&pb_carol).unwrap().to_owned();
+    assert_eq!(
+        deliver(&mut carol, &pc, &mut bob, &Envelope::request(request()))
+            .await
+            .len(),
+        1
+    );
+    let carol_event = seen_events(&bob.tap.calls(), &carol_room)
+        .into_iter()
+        .rfind(|e| e["type"] == "m.room.encrypted")
+        .unwrap();
+
+    for variant in ["carol", "garbage", "removed"] {
+        let room = alice_room.clone();
+        let carol_content = carol_event["content"].clone();
+        bob.tap.rewrite(move |path, response| {
+            if !path.contains("/sync") {
+                return;
+            }
+            for event in timeline(response, &room).into_iter().flatten() {
+                if event["type"] != "m.room.encrypted" {
+                    continue;
+                }
+                let content = event["content"].as_object_mut().unwrap();
+                for field in ["sender_key", "device_id"] {
+                    match variant {
+                        "carol" => content.insert(field.into(), carol_content[field].clone()),
+                        "garbage" => content.insert(
+                            field.into(),
+                            json!("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"),
+                        ),
+                        _ => content.remove(field),
+                    };
+                }
+            }
+        });
+        let dropped_before = bob.agent.dropped().len();
+        let got = deliver(&mut alice, &pa, &mut bob, &Envelope::request(request())).await;
+        let dropped = bob.agent.dropped().len() - dropped_before;
+        assert_eq!(
+            got.len() + dropped,
+            1,
+            "{variant}: event neither accepted nor discarded exactly once"
+        );
+        assert!(
+            got.iter().all(|r| r.pairing_id == pb_alice),
+            "{variant}: attributed to another pairing: {got:?}"
+        );
+        bob.tap.clear_rewrite();
+    }
+}
+
+/// T2: a third member in the pairing room halts the pairing.
+#[tokio::test(flavor = "multi_thread")]
+async fn third_member_halts_pairing() {
+    let mut alice = party("third", "alice").await;
+    let mut bob = party("third", "bob").await;
+    let carol = party("third", "carol").await;
+    let (pa, pb) = pair(&mut alice, &mut bob).await;
+    let room = bob.agent.pairing_room(&pb).unwrap().to_owned();
+
+    // The relay (or a careless member) brings a third account into the room.
+    alice
+        .tap
+        .raw(
+            Method::Post,
+            &format!("/_matrix/client/v3/rooms/{room}/invite"),
+            Some(json!({ "user_id": carol.account.user_id })),
+        )
+        .await
+        .unwrap();
+    bob.agent.sync_once(500).await.unwrap();
+    assert!(
+        is_suspended(bob.agent.pairing_state(&pb)),
+        "{:?}",
+        bob.agent.pairing_state(&pb)
+    );
+    assert!(matches!(
+        bob.agent.send(&pb, &Envelope::reply(reply())).await,
+        Err(AgentError::PairingNotActive)
+    ));
+
+    alice
+        .agent
+        .send(&pa, &Envelope::request(request()))
+        .await
+        .ok();
+    assert!(bob.agent.sync_once(500).await.unwrap().is_empty());
+}
+
+/// P6: an account that is not paired cannot reach the agent. Its room invitation is
+/// never joined and nothing it sends is processed or answered.
+#[tokio::test(flavor = "multi_thread")]
+async fn stranger_cannot_reach_agent() {
+    let mut bob = party("stranger", "bob").await;
+    let stranger =
+        RawDevice::new(register(relay(), "stranger-mallory", "MALLORYDEVICE").await).await;
+    let created = stranger
+        .tap
+        .raw(
+            Method::Post,
+            "/_matrix/client/v3/createRoom",
+            Some(json!({
+                "preset": "private_chat",
+                "invite": [bob.account.user_id],
+                "initial_state": [{ "type": "m.room.encryption", "state_key": "", "content": { "algorithm": "m.megolm.v1.aes-sha2" } }]
+            })),
+        )
+        .await
+        .unwrap();
+    let room = created["room_id"].as_str().unwrap();
+    stranger
+        .send_encrypted(
+            room,
+            &bob.account.user_id,
+            EVENT_TYPE,
+            Envelope::request(request()).content(),
+        )
+        .await;
+
+    let before = bob.tap.calls().len();
+    for _ in 0..2 {
+        assert!(bob.agent.sync_once(300).await.unwrap().is_empty());
+    }
+    let after = bob.tap.calls();
+    assert!(
+        !after[before..].iter().any(|c| c.path.contains("/join")),
+        "joined a stranger's room"
+    );
+    assert!(
+        !after[before..].iter().any(|c| c.path.contains("/send/")),
+        "answered a stranger"
+    );
+}
+
+/// An event of our type that is not encrypted is discarded.
+#[tokio::test(flavor = "multi_thread")]
+async fn unencrypted_event_is_dropped() {
+    let mut alice = party("clear", "alice").await;
+    let mut bob = party("clear", "bob").await;
+    let (_pa, pb) = pair(&mut alice, &mut bob).await;
+    let room = bob.agent.pairing_room(&pb).unwrap().to_owned();
+    let content = json!({ "aip": "0.1", "kind": "request", "body": { "message": { "messageId": "clear-0001" } } });
+    alice
+        .tap
+        .raw(
+            Method::Put,
+            &format!("/_matrix/client/v3/rooms/{room}/send/{EVENT_TYPE}/clear-txn"),
+            Some(content),
+        )
+        .await
+        .unwrap();
+    assert!(bob.agent.sync_once(500).await.unwrap().is_empty());
+    assert_eq!(bob.agent.dropped(), [DropReason::NotEncrypted]);
+}
+
+/// P7: revocation is local and immediate. A revoked pairing neither sends nor accepts.
+#[tokio::test(flavor = "multi_thread")]
+async fn revoked_pairing_neither_sends_nor_accepts() {
+    let mut alice = party("revoke", "alice").await;
+    let mut bob = party("revoke", "bob").await;
+    let (pa, pb) = pair(&mut alice, &mut bob).await;
+    bob.agent.revoke(&pb).await.unwrap();
+    assert!(matches!(
+        bob.agent.send(&pb, &Envelope::reply(reply())).await,
+        Err(AgentError::PairingNotActive)
+    ));
+    let got = deliver(&mut alice, &pa, &mut bob, &Envelope::request(request())).await;
+    assert!(got.is_empty());
+    assert_eq!(bob.agent.dropped(), [DropReason::PairingNotActive]);
+}
+
+// ---- fail closed on what is not understood (E2, 8.2 response table) ----------------
+
+/// An unsupported version with a usable request ID gets one `unsupported` reply. An
+/// unknown kind, and a request without a usable ID, get no response at all.
+#[tokio::test(flavor = "multi_thread")]
+async fn unknown_version_gets_unsupported_and_unknown_kind_gets_nothing() {
+    let mut alice = party("failclosed", "alice").await;
+    let mut bob = party("failclosed", "bob").await;
+    let (pa, pb) = pair(&mut alice, &mut bob).await;
+
+    let mut future = Envelope::request(request()).content().clone();
+    future["aip"] = json!("9.9");
+    assert!(deliver(&mut alice, &pa, &mut bob, &Envelope::raw(future))
+        .await
+        .is_empty());
+    let got = alice.agent.sync_once(500).await.unwrap();
+    assert_eq!(got.len(), 1, "dropped: {:?}", alice.agent.dropped());
+    let Parsed::Reply { in_reply_to, task } = &got[0].parsed else {
+        panic!("{got:?}")
+    };
+    assert_eq!(in_reply_to, "req-0001");
+    assert_eq!(task["status"]["state"], "TASK_STATE_REJECTED");
+    assert_eq!(
+        task["metadata"]["urn:agent-inbox:v0:reply"]["outcome"],
+        "unsupported"
+    );
+    assert!(task.get("artifacts").is_none());
+
+    let sends = |p: &Party| {
+        p.tap
+            .calls()
+            .iter()
+            .filter(|c| c.path.contains("/send/m.room.encrypted/"))
+            .count()
+    };
+    let before = sends(&bob);
+    let mut unknown = Envelope::request(request()).content().clone();
+    unknown["kind"] = json!("subscribe");
+    assert!(deliver(&mut alice, &pa, &mut bob, &Envelope::raw(unknown))
+        .await
+        .is_empty());
+    let mut no_id = Envelope::request(request()).content().clone();
+    no_id["body"]["message"]["messageId"] = json!("not a usable id");
+    assert!(deliver(&mut alice, &pa, &mut bob, &Envelope::raw(no_id))
+        .await
+        .is_empty());
+    assert_eq!(
+        bob.agent.dropped(),
+        [
+            DropReason::Envelope(EnvelopeDrop::UnknownKind),
+            DropReason::Envelope(EnvelopeDrop::NoUsableRequestId)
+        ]
+    );
+    assert_eq!(
+        sends(&bob),
+        before,
+        "a response was sent for something that must get none"
+    );
+    assert_eq!(bob.agent.pairing_state(&pb), Some(&PairingState::Active));
+}
+
+// ---- what the relay sees (section 9, issue #4) --------------------------------------
+
+/// The relay stores and logs only ciphertext and the metadata of spec section 9.
+///
+/// Runs on a relay of its own so that every file it wrote can be searched. The search is
+/// proven first: a deliberately unencrypted synthetic message (the canary) is sent
+/// through the same relay and must be found in its storage. Only then does "not found"
+/// mean anything for the protocol's own content.
+#[tokio::test(flavor = "multi_thread")]
+async fn relay_sees_only_ciphertext_and_listed_metadata() {
+    let private_relay = start_relay("relay-capture");
+    let mut alice = party_on(&private_relay, "capture", "alice").await;
+    let mut bob = party_on(&private_relay, "capture", "bob").await;
+    let (pa, pb) = pair(&mut alice, &mut bob).await;
+    assert_eq!(
+        deliver(&mut alice, &pa, &mut bob, &Envelope::request(request()))
+            .await
+            .len(),
+        1
+    );
+    assert_eq!(
+        deliver(&mut bob, &pb, &mut alice, &Envelope::reply(reply()))
+            .await
+            .len(),
+        1
+    );
+    let room = bob.agent.pairing_room(&pb).unwrap().to_owned();
+
+    // Positive control: an unencrypted message in the same room, outside the protocol.
+    let canary = format!("CANARY-unencrypted-synthetic-{}", std::process::id());
+    alice
+        .tap
+        .raw(
+            Method::Put,
+            &format!("/_matrix/client/v3/rooms/{room}/send/m.room.message/canary-txn"),
+            Some(json!({ "msgtype": "m.text", "body": canary })),
+        )
+        .await
+        .unwrap();
+    // Bob ignores it: it is not this protocol's event.
+    assert!(bob.agent.sync_once(500).await.unwrap().is_empty());
+
+    // Everything from inside the envelope that must never reach the relay.
+    let needles = [
+        "example-garden-app",
+        "What deadline did we agree for the seed order?",
+        "Seed order is due on 2030-03-01.",
+        "note:example-001",
+        "fact.lookup",
+        "req-0001",
+        "task-0001",
+        "urn:agent-inbox",
+        "agent_inbox",
+        "TASK_STATE",
+        "inReplyTo",
+    ];
+
+    // 1. Every request body the agents sent to the relay and every response it returned.
+    let calls: Vec<Call> = alice
+        .tap
+        .calls()
+        .into_iter()
+        .chain(bob.tap.calls())
+        .collect();
+    for call in &calls {
+        let text = format!(
+            "{} {} {}",
+            call.path,
+            call.request.clone().unwrap_or_default(),
+            call.response
+        );
+        for needle in needles {
+            assert!(
+                !text.contains(needle),
+                "{needle:?} reached the relay in {}",
+                call.path
+            );
+        }
+    }
+    // Control for (1): the canary did come back to Bob through the same recorded channel.
+    assert!(
+        bob.tap
+            .calls()
+            .iter()
+            .any(|c| c.response.to_string().contains(&canary)),
+        "the recorded traffic does not show an unencrypted message, so it proves nothing"
+    );
+
+    // 2. Every file the relay wrote: database, write-ahead log, server log.
+    let files = files_under(&private_relay.dir);
+    let mut searched = 0;
+    let mut canary_files = Vec::new();
+    for path in &files {
+        let bytes = std::fs::read(path).unwrap();
+        searched += bytes.len();
+        if contains(&bytes, &canary) {
+            canary_files.push(path.clone());
+        }
+        for needle in needles {
+            assert!(
+                !contains(&bytes, needle),
+                "{needle:?} found in the relay's {}",
+                path.display()
+            );
+        }
+    }
+    assert!(
+        !canary_files.is_empty(),
+        "the unencrypted canary was not found in {} relay files ({searched} bytes): the search cannot see stored content",
+        files.len()
+    );
+    assert!(
+        files.iter().any(|f| f.ends_with("homeserver.log")),
+        "the relay's log was not searched"
+    );
+
+    // 3. The cleartext fields of a protocol message event are exactly these (B5, section 9).
+    let sent: Vec<&Call> = calls.iter().filter(|c| c.path.contains("/send/")).collect();
+    assert_eq!(sent.len(), 2);
+    for call in sent {
+        assert!(
+            call.path.contains("/send/m.room.encrypted/"),
+            "cleartext event type sent: {}",
+            call.path
+        );
+        let mut fields: Vec<&str> = call
+            .request
+            .as_ref()
+            .unwrap()
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        fields.sort();
+        assert_eq!(
+            fields,
+            [
+                "algorithm",
+                "ciphertext",
+                "device_id",
+                "sender_key",
+                "session_id"
+            ]
+        );
+    }
+
+    // 4. Only these client-server operations were used: no receipts, typing, key backup,
+    //    pushers, profile or relations (M2, T5, 8.6).
+    let allowed = [
+        "/keys/upload",
+        "/keys/query",
+        "/keys/claim",
+        "/keys/device_signing/upload",
+        "/keys/signatures/upload",
+        "/sendToDevice/m.room.encrypted/",
+        "/createRoom",
+        "/join",
+        "/sync",
+        "/send/m.room.encrypted/",
+    ];
+    for call in &calls {
+        assert!(
+            allowed.iter().any(|a| call.path.contains(a)),
+            "unexpected relay operation: {}",
+            call.path
+        );
+    }
+
+    // 5. Setup and pairing metadata of section 9, as actually uploaded: each agent
+    //    published its cross-signing keys once, and signed its peer's master key.
+    for (me, peer) in [(&alice, &bob), (&bob, &alice)] {
+        let mine = me.tap.calls();
+        let identity_uploads = mine
+            .iter()
+            .filter(|c| c.path.contains("/keys/device_signing/upload"))
+            .count();
+        assert_eq!(
+            identity_uploads, 1,
+            "{} identity uploads",
+            me.account.user_id
+        );
+        let verified_peer = mine.iter().any(|c| {
+            c.path.contains("/keys/signatures/upload")
+                && c.request
+                    .as_ref()
+                    .is_some_and(|r| r.get(&peer.account.user_id).is_some())
+        });
+        assert!(
+            verified_peer,
+            "{} did not publish a signature over its peer's identity",
+            me.account.user_id
+        );
+    }
+
+    // 6. Room state has nothing that names an owner, a peer or a project (M1).
+    let state = alice
+        .tap
+        .raw(
+            Method::Get,
+            &format!("/_matrix/client/v3/rooms/{room}/state"),
+            None,
+        )
+        .await
+        .unwrap();
+    let mut types: Vec<&str> = state
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["type"].as_str().unwrap())
+        .collect();
+    types.sort();
+    types.dedup();
+    for forbidden in [
+        "m.room.name",
+        "m.room.topic",
+        "m.room.avatar",
+        "m.room.canonical_alias",
+    ] {
+        assert!(
+            !types.contains(&forbidden),
+            "room state contains {forbidden}"
+        );
+    }
+    assert!(types.contains(&"m.room.encryption"));
+}
+
+// ---- transport replay admission (T4) ------------------------------------------------
+
+fn request_with_id(id: &str) -> Value {
+    let mut message = request();
+    message["messageId"] = json!(id);
+    message
+}
+
+fn marks_on_disk(party: &Party, pairing: &str) -> Vec<u64> {
+    let state: Value =
+        serde_json::from_slice(&std::fs::read(party.dir.join("state.json")).unwrap()).unwrap();
+    state["pairings"][pairing]["replay_marks"]
+        .as_object()
+        .unwrap()
+        .values()
+        .map(|v| v.as_u64().unwrap())
+        .collect()
+}
+
+/// T4 (2), (3): the relay delivers two genuine messages in the wrong order. The later
+/// one is admitted; the earlier one, arriving after it, is dropped although it was never
+/// seen. A later, higher index is admitted again. After each admission the mark is
+/// already in the state file on disk.
+#[tokio::test(flavor = "multi_thread")]
+async fn reordered_delivery_admits_only_ascending_indices() {
+    let mut alice = party("reorder", "alice").await;
+    let mut bob = party("reorder", "bob").await;
+    let (pa, pb) = pair(&mut alice, &mut bob).await;
+    let room = bob.agent.pairing_room(&pb).unwrap().to_owned();
+
+    let got = deliver(
+        &mut alice,
+        &pa,
+        &mut bob,
+        &Envelope::request(request_with_id("req-first")),
+    )
+    .await;
+    assert_eq!(got.len(), 1);
+    assert_eq!(
+        marks_on_disk(&bob, &pb),
+        [0],
+        "the mark was not on disk when the envelope was handed on"
+    );
+
+    alice
+        .agent
+        .send(&pa, &Envelope::request(request_with_id("req-second")))
+        .await
+        .unwrap();
+    alice
+        .agent
+        .send(&pa, &Envelope::request(request_with_id("req-third")))
+        .await
+        .unwrap();
+    let target = room.clone();
+    bob.tap.rewrite(move |path, response| {
+        if path.contains("/sync") {
+            if let Some(events) = timeline(response, &target) {
+                events.reverse();
+            }
+        }
+    });
+    let got = bob.agent.sync_once(500).await.unwrap();
+    bob.tap.clear_rewrite();
+    let ids: Vec<&str> = got
+        .iter()
+        .map(|r| match &r.parsed {
+            Parsed::Request { request_id, .. } => request_id.as_str(),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(ids, ["req-third"], "dropped: {:?}", bob.agent.dropped());
+    assert_eq!(bob.agent.dropped(), [DropReason::Replayed]);
+    assert_eq!(marks_on_disk(&bob, &pb), [2]);
+
+    let got = deliver(
+        &mut alice,
+        &pa,
+        &mut bob,
+        &Envelope::request(request_with_id("req-fourth")),
+    )
+    .await;
+    assert_eq!(
+        got.len(),
+        1,
+        "a later, higher index was not admitted: {:?}",
+        bob.agent.dropped()
+    );
+    assert_eq!(marks_on_disk(&bob, &pb), [3]);
+}
+
+/// T4 (6): replay state that is missing or unreadable means nothing is accepted. With
+/// the marks removed from a stored pairing, or the state file damaged, the agent does
+/// not load that state at all.
+#[tokio::test(flavor = "multi_thread")]
+async fn unavailable_replay_state_means_nothing_is_accepted() {
+    let mut alice = party("nomarks", "alice").await;
+    let mut bob = party("nomarks", "bob").await;
+    let (pa, pb) = pair(&mut alice, &mut bob).await;
+    assert_eq!(
+        deliver(&mut alice, &pa, &mut bob, &Envelope::request(request()))
+            .await
+            .len(),
+        1
+    );
+
+    let Party {
+        account,
+        tap,
+        agent,
+        dir,
+    } = bob;
+    drop(agent);
+    let path = dir.join("state.json");
+    let intact = std::fs::read(&path).unwrap();
+    let reopen = || {
+        Agent::open(
+            tap.clone(),
+            &account.user_id,
+            &account.device_id,
+            &dir,
+            "",
+            None,
+        )
+    };
+    let reopen_ok = |pass: String| {
+        let (tap, account, dir) = (tap.clone(), account.clone(), dir.clone());
+        async move { Agent::open(tap, &account.user_id, &account.device_id, &dir, &pass, None).await }
+    };
+    let _ = reopen;
+
+    let mut without_marks: Value = serde_json::from_slice(&intact).unwrap();
+    without_marks["pairings"][&pb]
+        .as_object_mut()
+        .unwrap()
+        .remove("replay_marks")
+        .unwrap();
+    std::fs::write(&path, serde_json::to_vec(&without_marks).unwrap()).unwrap();
+    assert!(
+        matches!(reopen_ok(passphrase()).await, Err(AgentError::State(_))),
+        "loaded a pairing without replay marks"
+    );
+
+    std::fs::write(&path, &intact[..intact.len() / 2]).unwrap();
+    assert!(
+        matches!(reopen_ok(passphrase()).await, Err(AgentError::State(_))),
+        "loaded a damaged state file"
+    );
+
+    // With the intact state back, the agent works again and still refuses the old message.
+    std::fs::write(&path, &intact).unwrap();
+    let agent = reopen_ok(passphrase()).await.unwrap();
+    let mut bob = Party {
+        account,
+        tap,
+        agent,
+        dir,
+    };
+    let room = bob.agent.pairing_room(&pb).unwrap().to_owned();
+    let old = seen_events(&bob.tap.calls(), &room)
+        .into_iter()
+        .rfind(|e| e["type"] == "m.room.encrypted")
+        .unwrap();
+    let target = room.clone();
+    bob.tap.rewrite(move |path, response| {
+        if path.contains("/sync") {
+            inject(response, &target, old.clone());
+        }
+    });
+    assert!(bob.agent.sync_once(0).await.unwrap().is_empty());
+    assert_eq!(bob.agent.dropped(), [DropReason::Replayed]);
+}
+
+// ---- room binding in the handshake (section 4, T4) ------------------------------------
+
+/// Paths of the join requests the relay accepted.
+fn join_calls(party: &Party) -> Vec<String> {
+    party
+        .tap
+        .calls()
+        .into_iter()
+        .filter(|c| c.path.ends_with("/join"))
+        .map(|c| c.path)
+        .collect()
+}
+
+/// The inviter joins exactly the room named in the out-of-band acceptance. A relay that
+/// hides that room's invitation and shows another room from the same account changes
+/// nothing: the decoy is never joined, the named room is.
+#[tokio::test(flavor = "multi_thread")]
+async fn pairing_joins_only_the_room_named_in_the_acceptance() {
+    let mut alice = party("roombind", "alice").await;
+    let mut bob = party("roombind", "bob").await;
+    let invite = alice
+        .agent
+        .create_invite(Duration::from_secs(600))
+        .await
+        .unwrap();
+    let (pb, acceptance) = bob.agent.accept_invite(&invite).await.unwrap();
+    let named_room = acceptance.room_id.clone();
+
+    // A second room from Bob's account, inviting Alice: what a hostile relay could offer.
+    let decoy = bob
+        .tap
+        .raw(
+            Method::Post,
+            "/_matrix/client/v3/createRoom",
+            Some(json!({ "preset": "private_chat", "invite": [alice.account.user_id] })),
+        )
+        .await
+        .unwrap();
+    let decoy_room = decoy["room_id"].as_str().unwrap().to_owned();
+    assert_ne!(decoy_room, named_room);
+
+    // Alice even syncs before her owner hands her the acceptance: nothing is joined.
+    alice.agent.sync_once(300).await.unwrap();
+    assert_eq!(
+        join_calls(&alice).len(),
+        0,
+        "joined a room before any acceptance"
+    );
+
+    let pa = alice.agent.confirm(&acceptance).await.unwrap();
+    let hidden = named_room.clone();
+    alice.tap.rewrite(move |path, response| {
+        if path.contains("/sync") {
+            if let Some(invites) = response
+                .pointer_mut("/rooms/invite")
+                .and_then(Value::as_object_mut)
+            {
+                invites.remove(&hidden);
+            }
+        }
+    });
+    for _ in 0..10 {
+        alice.agent.sync_once(300).await.unwrap();
+        if alice.agent.pairing_state(&pa) == Some(&PairingState::Active) {
+            break;
+        }
+    }
+    assert_eq!(alice.agent.pairing_state(&pa), Some(&PairingState::Active));
+    assert_eq!(alice.agent.pairing_room(&pa), Some(named_room.as_str()));
+    let decoy_key = decoy_room
+        .trim_start_matches('!')
+        .split(':')
+        .next()
+        .unwrap()
+        .to_owned();
+    let joins = join_calls(&alice);
+    assert_eq!(joins.len(), 1, "{joins:?}");
+    assert!(!joins[0].contains(&decoy_key), "joined the decoy room");
+    alice.tap.clear_rewrite();
+
+    bob.agent.sync_once(0).await.unwrap();
+    assert_eq!(
+        deliver(&mut alice, &pa, &mut bob, &Envelope::request(request()))
+            .await
+            .len(),
+        1
+    );
+    assert_eq!(bob.agent.pairing_room(&pb), Some(named_room.as_str()));
+}
+
+/// A room that belonged to an earlier pairing is never used again, on either side, so
+/// its old sessions cannot meet an empty replay history. After a genuine re-pairing in a
+/// new room, a message from the old room is not accepted there.
+#[tokio::test(flavor = "multi_thread")]
+async fn old_room_is_refused_when_pairing_again() {
+    let mut alice = party("repair", "alice").await;
+    let mut bob = party("repair", "bob").await;
+    let (pa, pb) = pair(&mut alice, &mut bob).await;
+    let old_room = bob.agent.pairing_room(&pb).unwrap().to_owned();
+    assert_eq!(
+        deliver(&mut alice, &pa, &mut bob, &Envelope::request(request()))
+            .await
+            .len(),
+        1
+    );
+    let old_event = seen_events(&bob.tap.calls(), &old_room)
+        .into_iter()
+        .rfind(|e| e["type"] == "m.room.encrypted")
+        .unwrap();
+    alice.agent.revoke(&pa).await.unwrap();
+    bob.agent.revoke(&pb).await.unwrap();
+
+    // Invitee side: the relay answers createRoom with the old room.
+    let invite = alice
+        .agent
+        .create_invite(Duration::from_secs(600))
+        .await
+        .unwrap();
+    let reused = old_room.clone();
+    bob.tap.rewrite(move |path, response| {
+        if path.contains("/createRoom") {
+            response["room_id"] = json!(reused);
+        }
+    });
+    assert!(matches!(
+        bob.agent.accept_invite(&invite).await,
+        Err(AgentError::InvalidPairingInput(_))
+    ));
+    bob.tap.clear_rewrite();
+
+    // Inviter side: an acceptance that names the old room.
+    let (pb2, acceptance) = bob.agent.accept_invite(&invite).await.unwrap();
+    assert_ne!(acceptance.room_id, old_room);
+    let mut forged = acceptance.clone();
+    forged.room_id = old_room.clone();
+    assert!(matches!(
+        alice.agent.confirm(&forged).await,
+        Err(AgentError::InvalidPairingInput(_))
+    ));
+
+    // The genuine acceptance still works, in the new room.
+    let pa2 = alice.agent.confirm(&acceptance).await.unwrap();
+    for _ in 0..10 {
+        alice.agent.sync_once(300).await.unwrap();
+        if alice.agent.pairing_state(&pa2) == Some(&PairingState::Active) {
+            break;
+        }
+    }
+    assert_eq!(
+        alice.agent.pairing_room(&pa2),
+        Some(acceptance.room_id.as_str())
+    );
+    bob.agent.sync_once(0).await.unwrap();
+    assert_eq!(
+        deliver(&mut alice, &pa2, &mut bob, &Envelope::request(request()))
+            .await
+            .len(),
+        1
+    );
+
+    // The relay replays the old room's message into the new room: not accepted.
+    let new_room = acceptance.room_id.clone();
+    bob.tap.rewrite(move |path, response| {
+        if path.contains("/sync") {
+            inject(response, &new_room, old_event.clone());
+        }
+    });
+    let dropped_before = bob.agent.dropped().len();
+    assert!(bob.agent.sync_once(0).await.unwrap().is_empty());
+    assert_eq!(bob.agent.dropped().len(), dropped_before + 1);
+    assert_eq!(bob.agent.pairing_state(&pb2), Some(&PairingState::Active));
+}
+
+// ---- one writer, and failing closed on state (T4) -------------------------------------
+
+/// A store can be open in one agent only.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_store_cannot_be_opened_twice() {
+    let bob = party("onewriter", "bob").await;
+    let second = Agent::open(
+        bob.tap.clone(),
+        &bob.account.user_id,
+        &bob.account.device_id,
+        &bob.dir,
+        &passphrase(),
+        None,
+    )
+    .await;
+    assert!(
+        matches!(second, Err(AgentError::State(_))),
+        "a second agent opened the same store"
+    );
+    // Once the first is gone, the store opens again.
+    let Party {
+        account,
+        tap,
+        agent,
+        dir,
+    } = bob;
+    drop(agent);
+    Agent::open(
+        tap,
+        &account.user_id,
+        &account.device_id,
+        &dir,
+        &passphrase(),
+        None,
+    )
+    .await
+    .unwrap();
+}
+
+/// If the state file is gone while the key store survives, pairings and replay marks are
+/// lost but old session keys are still usable. The agent refuses to start as if fresh.
+#[tokio::test(flavor = "multi_thread")]
+async fn missing_state_with_surviving_key_store_is_refused() {
+    let mut alice = party("nostate", "alice").await;
+    let mut bob = party("nostate", "bob").await;
+    let (pa, _pb) = pair(&mut alice, &mut bob).await;
+    assert_eq!(
+        deliver(&mut alice, &pa, &mut bob, &Envelope::request(request()))
+            .await
+            .len(),
+        1
+    );
+    let Party {
+        account,
+        tap,
+        agent,
+        dir,
+    } = bob;
+    drop(agent);
+    std::fs::remove_file(dir.join("state.json")).unwrap();
+    let reopened = Agent::open(
+        tap,
+        &account.user_id,
+        &account.device_id,
+        &dir,
+        &passphrase(),
+        None,
+    )
+    .await;
+    assert!(
+        matches!(reopened, Err(AgentError::State(_))),
+        "started without state although keys exist"
+    );
+}
+
+/// The store directory is for its owner only, and the agent does not open one that is
+/// not. A store the agent makes itself is created with mode 0700, also when the
+/// process's default would be looser. An existing store whose directory group or
+/// others can get into is refused before the store is opened and before the relay is
+/// asked anything; with the mode put right it opens again (positive control).
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_store_directory_open_to_others_is_not_opened() {
+    use std::os::unix::fs::PermissionsExt;
+    let mode =
+        |path: &std::path::Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o7777;
+    let chmod = |path: &std::path::Path, mode: u32| {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap()
+    };
+
+    // A store the agent creates: the directory does not exist beforehand.
+    let account = register(relay(), "storedir-new", "NEWDEVICE").await;
+    let parent = scratch("storedir-new");
+    let fresh = parent.join("made-by-the-agent");
+    let tap = Tap::new(&account);
+    let agent = open(&account, &tap, &fresh).await;
+    assert_eq!(mode(&fresh), 0o700);
+    assert_eq!(mode(&fresh.join("crypto")), 0o700);
+    drop(agent);
+
+    // The same store, opened up by something else.
+    for loose in [0o770, 0o750, 0o707] {
+        chmod(&fresh, loose);
+        let asked = tap.calls().len();
+        let refused = Agent::open(
+            tap.clone(),
+            &account.user_id,
+            &account.device_id,
+            &fresh,
+            &common::passphrase(),
+            Some(&account.password),
+        )
+        .await;
+        assert!(
+            matches!(&refused, Err(AgentError::State(why)) if why.contains("must be mode 700")),
+            "{loose:o}: opened, or refused for another reason"
+        );
+        assert_eq!(tap.calls().len(), asked, "{loose:o}: the relay was asked");
+    }
+    chmod(&fresh, 0o700);
+    drop(open(&account, &tap, &fresh).await);
+
+    // The same store reached through a link that lies in a directory others can
+    // write; and a new store behind that link. Both are refused before the relay is
+    // asked anything, and nothing is created behind the link.
+    let open_dir = parent.join("open-to-all");
+    std::fs::create_dir(&open_dir).unwrap();
+    chmod(&open_dir, 0o777);
+    std::os::unix::fs::symlink(&parent, open_dir.join("link")).unwrap();
+    for alias in [
+        open_dir.join("link").join("made-by-the-agent"),
+        open_dir.join("link").join("new-store"),
+    ] {
+        let asked = tap.calls().len();
+        let refused = Agent::open(
+            tap.clone(),
+            &account.user_id,
+            &account.device_id,
+            &alias,
+            &common::passphrase(),
+            Some(&account.password),
+        )
+        .await;
+        assert!(
+            matches!(&refused, Err(AgentError::State(why)) if why.contains("link")),
+            "{}: opened, or refused for another reason",
+            alias.display()
+        );
+        assert_eq!(tap.calls().len(), asked, "the relay was asked");
+    }
+    assert!(!parent.join("new-store").exists(), "created behind a link");
+
+    // A file of the store that also has a name outside it: refused before the store
+    // or the relay is used; with that name gone, the store opens again.
+    let database = std::fs::read_dir(fresh.join("crypto"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| p.extension().is_some_and(|x| x == "sqlite3"))
+        .expect("the store has no database file");
+    let elsewhere = open_dir.join("copy-of-the-database");
+    std::fs::hard_link(&database, &elsewhere).unwrap();
+    let asked = tap.calls().len();
+    let refused = Agent::open(
+        tap.clone(),
+        &account.user_id,
+        &account.device_id,
+        &fresh,
+        &common::passphrase(),
+        Some(&account.password),
+    )
+    .await;
+    assert!(
+        matches!(&refused, Err(AgentError::State(why)) if why.contains("another name")),
+        "opened, or refused for another reason"
+    );
+    assert_eq!(tap.calls().len(), asked, "the relay was asked");
+    std::fs::remove_file(&elsewhere).unwrap();
+    drop(open(&account, &tap, &fresh).await);
+}
+
+/// If the replay mark cannot be written, the message is not handed on and the agent
+/// stops: nothing more is admitted or sent until it is reopened. After that, the same
+/// message is admitted exactly once.
+#[tokio::test(flavor = "multi_thread")]
+async fn failed_state_write_halts_the_agent() {
+    let mut alice = party("writefail", "alice").await;
+    let mut bob = party("writefail", "bob").await;
+    let (pa, pb) = pair(&mut alice, &mut bob).await;
+
+    // Make the next state write fail: its temporary file name is taken by a directory.
+    let obstacle = bob.dir.join("state.json.tmp");
+    std::fs::create_dir(&obstacle).unwrap();
+    alice
+        .agent
+        .send(&pa, &Envelope::request(request()))
+        .await
+        .unwrap();
+    assert!(
+        matches!(bob.agent.sync_once(500).await, Err(AgentError::State(_))),
+        "handed a message on without its mark"
+    );
+    assert!(matches!(
+        bob.agent.sync_once(0).await,
+        Err(AgentError::Halted)
+    ));
+    assert!(matches!(
+        bob.agent.send(&pb, &Envelope::reply(reply())).await,
+        Err(AgentError::Halted)
+    ));
+
+    std::fs::remove_dir(&obstacle).unwrap();
+    let Party {
+        account,
+        tap,
+        agent,
+        dir,
+    } = bob;
+    drop(agent);
+    let agent = open(&account, &tap, &dir).await;
+    let mut bob = Party {
+        account,
+        tap,
+        agent,
+        dir,
+    };
+    let got = bob.agent.sync_once(500).await.unwrap();
+    assert_eq!(got.len(), 1, "dropped: {:?}", bob.agent.dropped());
+    assert!(bob.agent.sync_once(0).await.unwrap().is_empty());
+}
+
+/// For a paired account, a key answer from the relay that lacks the expected entries is
+/// not papered over with cached data: the pairing halts.
+#[tokio::test(flavor = "multi_thread")]
+async fn incomplete_key_answer_halts_pairing() {
+    let mut alice = party("incomplete", "alice").await;
+    let mut bob = party("incomplete", "bob").await;
+    let (_pa, pb) = pair(&mut alice, &mut bob).await;
+    for section in ["device_keys", "master_keys", "self_signing_keys"] {
+        let (mut alice2, mut bob2);
+        // The first round uses the pairing above; later rounds need a fresh, active one.
+        let (bob_ref, pairing) = if section == "device_keys" {
+            (&mut bob, pb.clone())
+        } else {
+            alice2 = party(&format!("incomplete-{section}"), "alice").await;
+            bob2 = party(&format!("incomplete-{section}"), "bob").await;
+            let (_, p) = pair(&mut alice2, &mut bob2).await;
+            (&mut bob2, p)
+        };
+        bob_ref.tap.rewrite(move |path, response| {
+            if path.contains("/keys/query") {
+                response[section] = json!({});
+            }
+        });
+        let sent = bob_ref
+            .agent
+            .send(&pairing, &Envelope::reply(reply()))
+            .await;
+        assert_eq!(
+            binding_failure(sent),
+            BindFailure::IncompleteKeyQuery,
+            "{section}"
+        );
+        assert!(
+            is_suspended(bob_ref.agent.pairing_state(&pairing)),
+            "{section}"
+        );
+        assert!(
+            !bob_ref
+                .tap
+                .calls()
+                .iter()
+                .any(|c| c.path.contains("/send/")),
+            "{section}: sent anyway"
+        );
+    }
+}
+
+// ---- automatic library traffic stays inside the approved path (B7) -------------------
+
+/// The relay corrupts the Olm message that carries a room key. The room message that
+/// depends on it is not accepted, and no to-device message leaves the agent in response.
+/// (In this scenario the pinned library version queues no message of its own, so the
+/// refusal itself is shown by the unit test `automatic_to_device_requests_are_refused`.)
+#[tokio::test(flavor = "multi_thread")]
+async fn corrupted_key_delivery_gains_nothing_and_triggers_no_traffic() {
+    let mut alice = party("autotodevice", "alice").await;
+    let mut bob = party("autotodevice", "bob").await;
+    let (pa, pb) = pair(&mut alice, &mut bob).await;
+
+    bob.tap.rewrite(|path, response| {
+        if !path.contains("/sync") {
+            return;
+        }
+        let Some(events) = response
+            .pointer_mut("/to_device/events")
+            .and_then(Value::as_array_mut)
+        else {
+            return;
+        };
+        for event in events {
+            let Some(by_key) = event
+                .pointer_mut("/content/ciphertext")
+                .and_then(Value::as_object_mut)
+            else {
+                continue;
+            };
+            for message in by_key.values_mut() {
+                if let Some(body) = message["body"].as_str() {
+                    let mut bytes = body.as_bytes().to_vec();
+                    let i = bytes.len() / 2;
+                    bytes[i] = if bytes[i] == b'A' { b'B' } else { b'A' };
+                    message["body"] = json!(String::from_utf8(bytes).unwrap());
+                }
+            }
+        }
+    });
+    let got = deliver(&mut alice, &pa, &mut bob, &Envelope::request(request())).await;
+    assert!(
+        got.is_empty(),
+        "accepted a message whose key delivery was corrupted: {got:?}"
+    );
+    bob.tap.clear_rewrite();
+    for _ in 0..3 {
+        bob.agent.sync_once(0).await.unwrap();
+    }
+    assert!(
+        !bob.tap
+            .calls()
+            .iter()
+            .any(|c| c.path.contains("/sendToDevice/")),
+        "a to-device message left the agent outside the key-sharing path"
+    );
+    assert_eq!(bob.agent.pairing_state(&pb), Some(&PairingState::Active));
+}
+
+// ---- the relay's current key answer, and resumable setup ------------------------------
+
+/// After a valid pairing, the relay answers a key query for the peer with something the
+/// library rejects. The library keeps its earlier, valid copy, so its cache still looks
+/// fine; the agent must judge the current answer. Each variant halts the pairing, and no
+/// room key or message leaves.
+#[tokio::test(flavor = "multi_thread")]
+async fn rejected_current_key_answer_halts_pairing() {
+    for variant in [
+        "broken-device-signature",
+        "foreign-self-signing-key",
+        "foreign-device-keys",
+        "bad-master-signature",
+    ] {
+        let test = format!("rejected-{variant}");
+        let mut alice = party(&test, "alice").await;
+        let mut bob = party(&test, "bob").await;
+        let mallory = party(&test, "mallory").await;
+        let (pa, pb) = pair(&mut alice, &mut bob).await;
+        // A first exchange, so that Bob's library holds a valid copy of Alice's keys.
+        assert_eq!(
+            deliver(&mut alice, &pa, &mut bob, &Envelope::request(request()))
+                .await
+                .len(),
+            1
+        );
+        assert_eq!(
+            deliver(&mut bob, &pb, &mut alice, &Envelope::reply(reply()))
+                .await
+                .len(),
+            1
+        );
+
+        let published = mallory
+            .tap
+            .raw(
+                Method::Post,
+                "/_matrix/client/v3/keys/query",
+                Some(json!({ "device_keys": { &mallory.account.user_id: [] } })),
+            )
+            .await
+            .unwrap();
+        let (a, m) = (alice.account.clone(), mallory.account.clone());
+        bob.tap.rewrite(move |path, response| {
+            if !path.contains("/keys/query") || response["device_keys"].get(&a.user_id).is_none() {
+                return;
+            }
+            match variant {
+                // Alice's own device keys with one key altered: the self-signature fails.
+                "broken-device-signature" => {
+                    let keys = response["device_keys"][&a.user_id][&a.device_id]["keys"]
+                        .as_object_mut()
+                        .unwrap();
+                    let curve = keys
+                        .keys()
+                        .find(|k| k.starts_with("curve25519:"))
+                        .unwrap()
+                        .clone();
+                    let mallory_curve = published["device_keys"][&m.user_id][&m.device_id]["keys"]
+                        [format!("curve25519:{}", m.device_id)]
+                    .clone();
+                    keys.insert(curve, mallory_curve);
+                }
+                // Alice's genuine self-signing key, same key material, but the master
+                // key's signature over it is not valid. The library rejects the update and
+                // keeps its earlier, valid copy, whose key material is identical.
+                "bad-master-signature" => {
+                    let signatures = response["self_signing_keys"][&a.user_id]["signatures"]
+                        [&a.user_id]
+                        .as_object_mut()
+                        .unwrap();
+                    for signature in signatures.values_mut() {
+                        let mut bytes = signature.as_str().unwrap().as_bytes().to_vec();
+                        let i = bytes.len() / 2;
+                        bytes[i] = if bytes[i] == b'A' { b'B' } else { b'A' };
+                        *signature = json!(String::from_utf8(bytes).unwrap());
+                    }
+                }
+                // A genuine self-signing key, but another account's.
+                "foreign-self-signing-key" => {
+                    response["self_signing_keys"][&a.user_id] =
+                        published["self_signing_keys"][&m.user_id].clone();
+                }
+                // Another account's genuine device keys filed under Alice's device ID.
+                _ => {
+                    response["device_keys"][&a.user_id][&a.device_id] =
+                        published["device_keys"][&m.user_id][&m.device_id].clone();
+                }
+            }
+        });
+        let sends_before = bob
+            .tap
+            .calls()
+            .iter()
+            .filter(|c| c.path.contains("/send/"))
+            .count();
+        let keys_before = bob
+            .tap
+            .calls()
+            .iter()
+            .filter(|c| c.path.contains("/sendToDevice/"))
+            .count();
+        let sent = bob.agent.send(&pb, &Envelope::reply(reply())).await;
+        let why = binding_failure(sent);
+        assert!(
+            matches!(
+                why,
+                BindFailure::RejectedKeyAnswer | BindFailure::DeviceKeyMismatch
+            ),
+            "{variant}: {why:?}"
+        );
+        assert!(is_suspended(bob.agent.pairing_state(&pb)), "{variant}");
+        let calls = bob.tap.calls();
+        assert_eq!(
+            calls.iter().filter(|c| c.path.contains("/send/")).count(),
+            sends_before,
+            "{variant}"
+        );
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|c| c.path.contains("/sendToDevice/"))
+                .count(),
+            keys_before,
+            "{variant}"
+        );
+
+        // The halt is durable: it is still there after a restart with an honest relay.
+        bob.tap.clear_rewrite();
+        let Party {
+            account,
+            tap,
+            agent,
+            dir,
+        } = bob;
+        drop(agent);
+        let agent = open(&account, &tap, &dir).await;
+        assert!(
+            is_suspended(agent.pairing_state(&pb)),
+            "{variant}: halt was not kept"
+        );
+    }
+}
+
+/// First-time setup is cut off after the library saved the new identity locally but
+/// before it was published (first case), or after the identity was published but before
+/// this device's signature was (second case). Reopening the same store finishes the same
+/// setup: the identity is not rotated, and a peer can then bind the agent.
+#[tokio::test(flavor = "multi_thread")]
+async fn interrupted_first_setup_is_resumed_on_reopen() {
+    for (n, cut) in ["/keys/device_signing/upload", "/keys/signatures/upload"]
+        .into_iter()
+        .enumerate()
+    {
+        let test = format!("setup-{n}");
+        let account = register(relay(), &format!("{test}-alice"), "ALICEDEVICE").await;
+        let dir = scratch(&format!("{test}-alice"));
+        let tap = Tap::new(&account);
+        let open_once = || {
+            Agent::open(
+                tap.clone(),
+                &account.user_id,
+                &account.device_id,
+                &dir,
+                "synthetic-store",
+                Some(&account.password),
+            )
+        };
+
+        tap.interrupt(Some(cut));
+        let first = open_once().await;
+        assert!(
+            first.is_err(),
+            "{cut}: setup reported success although it was cut off"
+        );
+        drop(first);
+        let uploads = |fragment: &str| {
+            tap.calls()
+                .iter()
+                .filter(|c| c.path.contains(fragment))
+                .count()
+        };
+        let identity_uploads_before = uploads("/keys/device_signing/upload");
+        // What the store recorded as its identity before anything was published.
+        let recorded: Value =
+            serde_json::from_slice(&std::fs::read(dir.join("state.json")).unwrap()).unwrap();
+        let fingerprint_before = recorded["identity"]["masterKey"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        tap.interrupt(None);
+        let agent = open_once().await.unwrap();
+        let pin = agent.pin().await.unwrap();
+        assert_eq!(
+            pin.master_key, fingerprint_before,
+            "{cut}: the identity changed across the interruption"
+        );
+        // The relay shows the identity the store already held: published now if it was
+        // not, and never replaced by a second one.
+        let published = tap
+            .raw(
+                Method::Post,
+                "/_matrix/client/v3/keys/query",
+                Some(json!({ "device_keys": { &account.user_id: [] } })),
+            )
+            .await
+            .unwrap();
+        let master = published["master_keys"][&account.user_id]["keys"]
+            .as_object()
+            .unwrap();
+        assert_eq!(
+            master.values().next().unwrap(),
+            &json!(pin.master_key),
+            "{cut}"
+        );
+        assert!(
+            uploads("/keys/device_signing/upload") <= identity_uploads_before + 1,
+            "{cut}"
+        );
+
+        // A third open finds everything in place and uploads nothing.
+        drop(agent);
+        let before = (
+            uploads("/keys/device_signing/upload"),
+            uploads("/keys/signatures/upload"),
+        );
+        let agent = open_once().await.unwrap();
+        assert_eq!(
+            (
+                uploads("/keys/device_signing/upload"),
+                uploads("/keys/signatures/upload")
+            ),
+            before,
+            "{cut}"
+        );
+        assert_eq!(agent.pin().await.unwrap(), pin);
+
+        // And a peer can bind it: its device is signed by the published identity.
+        let mut alice = Party {
+            account: account.clone(),
+            tap: tap.clone(),
+            agent,
+            dir: dir.clone(),
+        };
+        let mut bob = party(&test, "bob").await;
+        let (pa, _pb) = pair(&mut alice, &mut bob).await;
+        assert_eq!(
+            deliver(&mut alice, &pa, &mut bob, &Envelope::request(request()))
+                .await
+                .len(),
+            1
+        );
+    }
+}
+
+/// The agent's own identity is protected from the relay. If the relay shows a different
+/// identity for the agent's account, the agent stops before that answer reaches the
+/// encryption library: nothing is uploaded, the local keys and their recorded
+/// fingerprint are untouched, and with an honest relay the agent starts again as itself.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_different_own_identity_on_the_relay_is_refused() {
+    let alice = party("ownidentity", "alice").await;
+    let mallory = party("ownidentity", "mallory").await;
+    let pin = alice.agent.pin().await.unwrap();
+    let state_before = std::fs::read(alice.dir.join("state.json")).unwrap();
+    let published = mallory
+        .tap
+        .raw(
+            Method::Post,
+            "/_matrix/client/v3/keys/query",
+            Some(json!({ "device_keys": { &mallory.account.user_id: [] } })),
+        )
+        .await
+        .unwrap();
+
+    let Party {
+        account,
+        tap,
+        agent,
+        dir,
+    } = alice;
+    drop(agent);
+    let (me, other) = (account.user_id.clone(), mallory.account.user_id.clone());
+    tap.rewrite(move |path, response| {
+        if path.contains("/keys/query") && response["master_keys"].get(&me).is_some() {
+            for section in ["master_keys", "self_signing_keys"] {
+                let mut foreign = published[section][&other].clone();
+                foreign["user_id"] = json!(me);
+                response[section][&me] = foreign;
+            }
+        }
+    });
+    let uploads = |tap: &Tap| {
+        tap.calls()
+            .iter()
+            .filter(|c| {
+                c.path.contains("/keys/device_signing/upload")
+                    || c.path.contains("/keys/signatures/upload")
+            })
+            .count()
+    };
+    let uploads_before = uploads(&tap);
+    let reopened = Agent::open(
+        tap.clone(),
+        &account.user_id,
+        &account.device_id,
+        &dir,
+        &passphrase(),
+        Some(&account.password),
+    )
+    .await;
+    assert!(
+        matches!(reopened, Err(AgentError::State(_))),
+        "started although the relay shows another identity"
+    );
+    drop(reopened);
+    assert_eq!(
+        uploads(&tap),
+        uploads_before,
+        "something was uploaded in response to a foreign identity"
+    );
+    assert_eq!(
+        std::fs::read(dir.join("state.json")).unwrap(),
+        state_before,
+        "the recorded identity changed"
+    );
+
+    // Honest relay again: same agent, same identity, and it still has its private keys
+    // (it can produce its pin and a peer can pair with it).
+    tap.clear_rewrite();
+    let agent = Agent::open(
+        tap.clone(),
+        &account.user_id,
+        &account.device_id,
+        &dir,
+        &passphrase(),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(agent.pin().await.unwrap(), pin);
+    assert_eq!(
+        uploads(&tap),
+        uploads_before,
+        "the identity was published again although nothing was missing"
+    );
+    let mut alice = Party {
+        account,
+        tap,
+        agent,
+        dir,
+    };
+    let mut bob = party("ownidentity", "bob").await;
+    let (pa, _pb) = pair(&mut alice, &mut bob).await;
+    assert_eq!(
+        deliver(&mut alice, &pa, &mut bob, &Envelope::request(request()))
+            .await
+            .len(),
+        1
+    );
+}
+
+/// A store that never had an identity does not create one for an account that already
+/// has one on the relay, and a store that had one does not create another when its keys
+/// are gone. Neither uploads anything.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_existing_identity_is_never_replaced() {
+    let alice = party("noreplace", "alice").await;
+    let pin = alice.agent.pin().await.unwrap();
+    let uploads = |tap: &Tap| {
+        tap.calls()
+            .iter()
+            .filter(|c| c.path.contains("/keys/device_signing/upload"))
+            .count()
+    };
+
+    // A second device of the same account with a brand-new store.
+    let second = login_second_device(&alice.account, "SECONDDEVICE").await;
+    let second_tap = Tap::new(&second);
+    let fresh = scratch("noreplace-second");
+    let opened = Agent::open(
+        second_tap.clone(),
+        &second.user_id,
+        &second.device_id,
+        &fresh,
+        &passphrase(),
+        Some(&second.password),
+    )
+    .await;
+    assert!(
+        matches!(opened, Err(AgentError::State(_))),
+        "a new store took over an account that has an identity"
+    );
+    assert_eq!(uploads(&second_tap), 0);
+
+    // The original store with its record intact but its key store emptied.
+    let Party {
+        account,
+        tap,
+        agent,
+        dir,
+    } = alice;
+    drop(agent);
+    std::fs::remove_dir_all(dir.join("crypto")).unwrap();
+    let before = uploads(&tap);
+    let opened = Agent::open(
+        tap.clone(),
+        &account.user_id,
+        &account.device_id,
+        &dir,
+        &passphrase(),
+        Some(&account.password),
+    )
+    .await;
+    assert!(
+        opened.is_err(),
+        "created a new identity after the keys of the recorded one were lost"
+    );
+    assert_eq!(uploads(&tap), before);
+
+    // The relay still shows the original identity.
+    let published = tap
+        .raw(
+            Method::Post,
+            "/_matrix/client/v3/keys/query",
+            Some(json!({ "device_keys": { &account.user_id: [] } })),
+        )
+        .await
+        .unwrap();
+    let master = published["master_keys"][&account.user_id]["keys"]
+        .as_object()
+        .unwrap();
+    assert_eq!(master.values().next().unwrap(), &json!(pin.master_key));
+}
+
+/// Own-account answers that differ from the agent's identity in ways a comparison of the
+/// master and self-signing fingerprints would not notice, or that are malformed or
+/// partial. Each is refused before the encryption library sees it: nothing is uploaded
+/// and the recorded identity is untouched. With an honest relay the agent then starts
+/// with its original pin, and its private keys still work: it verifies a peer (which
+/// needs the user-signing key) and exchanges messages (which needs the others).
+#[tokio::test(flavor = "multi_thread")]
+async fn subtle_or_malformed_own_identity_answers_are_refused() {
+    let variants = [
+        "foreign-user-signing-key",
+        "second-key-in-master-map",
+        "second-key-in-user-signing-map",
+        "self-signing-key-missing",
+        "user-signing-key-missing",
+        "master-key-not-an-object",
+        "self-signing-signature-stripped",
+    ];
+    for variant in variants {
+        let test = format!("ownsubtle-{variant}");
+        let alice = party(&test, "alice").await;
+        let mallory = party(&test, "mallory").await;
+        let pin = alice.agent.pin().await.unwrap();
+        // Mallory's own answer includes her user-signing key, which only she is shown.
+        let published = mallory
+            .tap
+            .raw(
+                Method::Post,
+                "/_matrix/client/v3/keys/query",
+                Some(json!({ "device_keys": { &mallory.account.user_id: [] } })),
+            )
+            .await
+            .unwrap();
+        assert!(published["user_signing_keys"][&mallory.account.user_id].is_object());
+
+        let Party {
+            account,
+            tap,
+            agent,
+            dir,
+        } = alice;
+        drop(agent);
+        let state_before = std::fs::read(dir.join("state.json")).unwrap();
+        let (me, other) = (account.user_id.clone(), mallory.account.user_id.clone());
+        tap.rewrite(move |path, response| {
+            if !path.contains("/keys/query") || response["master_keys"].get(&me).is_none() {
+                return;
+            }
+            let foreign = |section: &str| {
+                let mut key = published[section][&other].clone();
+                key["user_id"] = json!(me);
+                key
+            };
+            match variant {
+                "foreign-user-signing-key" => {
+                    response["user_signing_keys"][&me] = foreign("user_signing_keys")
+                }
+                "second-key-in-master-map" => {
+                    response["master_keys"][&me]["keys"]["ed25519:extra"] =
+                        json!("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA");
+                }
+                "second-key-in-user-signing-map" => {
+                    let extra = foreign("user_signing_keys")["keys"]
+                        .as_object()
+                        .unwrap()
+                        .clone();
+                    for (id, key) in extra {
+                        response["user_signing_keys"][&me]["keys"][id] = key;
+                    }
+                }
+                "self-signing-key-missing" => {
+                    response["self_signing_keys"]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove(&me);
+                }
+                "user-signing-key-missing" => {
+                    response["user_signing_keys"]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove(&me);
+                }
+                "master-key-not-an-object" => response["master_keys"][&me] = json!("not a key"),
+                _ => {
+                    response["self_signing_keys"][&me]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("signatures");
+                }
+            }
+        });
+        let uploads = |tap: &Tap| {
+            tap.calls()
+                .iter()
+                .filter(|c| {
+                    c.path.contains("/keys/device_signing/upload")
+                        || c.path.contains("/keys/signatures/upload")
+                })
+                .count()
+        };
+        let uploads_before = uploads(&tap);
+        let reopened = Agent::open(
+            tap.clone(),
+            &account.user_id,
+            &account.device_id,
+            &dir,
+            &passphrase(),
+            Some(&account.password),
+        )
+        .await;
+        // Which guard refused matters: the first two kinds are decided before the answer
+        // reaches the encryption library; only the stripped signature, whose key material
+        // is the agent's own, is necessarily judged after the library processed it.
+        let error = match reopened {
+            Ok(_) => panic!("{variant}: the agent started"),
+            Err(e) => e,
+        };
+        let shown = error.to_string();
+        match variant {
+            "foreign-user-signing-key" => {
+                assert!(
+                    matches!(error, AgentError::State(_))
+                        && shown.contains("not the one in this agent's store"),
+                    "{variant}: {shown}"
+                )
+            }
+            "self-signing-signature-stripped" => {
+                assert!(
+                    shown.contains("do not carry the signatures"),
+                    "{variant}: {shown}"
+                )
+            }
+            _ => assert!(shown.contains("malformed or partial"), "{variant}: {shown}"),
+        }
+        assert_eq!(
+            uploads(&tap),
+            uploads_before,
+            "{variant}: something was uploaded"
+        );
+        assert_eq!(
+            std::fs::read(dir.join("state.json")).unwrap(),
+            state_before,
+            "{variant}: the record changed"
+        );
+
+        tap.clear_rewrite();
+        let agent = Agent::open(
+            tap.clone(),
+            &account.user_id,
+            &account.device_id,
+            &dir,
+            &passphrase(),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            agent.pin().await.unwrap(),
+            pin,
+            "{variant}: the pin changed"
+        );
+        assert_eq!(
+            uploads(&tap),
+            uploads_before,
+            "{variant}: the identity was published again"
+        );
+        let mut alice = Party {
+            account,
+            tap,
+            agent,
+            dir,
+        };
+        let mut bob = party(&test, "bob").await;
+        let (pa, pb) = pair(&mut alice, &mut bob).await;
+        assert_eq!(
+            deliver(&mut alice, &pa, &mut bob, &Envelope::request(request()))
+                .await
+                .len(),
+            1,
+            "{variant}"
+        );
+        assert_eq!(
+            deliver(&mut bob, &pb, &mut alice, &Envelope::reply(reply()))
+                .await
+                .len(),
+            1,
+            "{variant}"
+        );
+    }
+}
+
+/// "No identity published" is concluded only from a well-formed, successful answer to
+/// the agent's own key query. A malformed wrapper, a reported query failure, a malformed
+/// section, or an answer that does not even contain the agent's device is unknown, not
+/// absent: nothing is published, on first setup and on a later start alike. Honest
+/// first setup and honest restart still work afterwards.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bad_answer_to_the_own_key_query_never_leads_to_publication() {
+    let variants = [
+        "not-an-object",
+        "failure-reported",
+        "section-not-an-object",
+        "device-keys-missing",
+        "own-device-missing",
+        "own-device-empty-object",
+        "own-device-bad-signature",
+        "own-device-other-key",
+    ];
+    let bad_answers = |tap: &Tap, me: String, variant: &'static str| {
+        tap.rewrite(move |path, response| {
+            if !path.contains("/keys/query") {
+                return;
+            }
+            match variant {
+                "not-an-object" => *response = json!([]),
+                // A failure with no keys at all: what a lookup that did not happen looks like.
+                "failure-reported" => {
+                    *response = json!({ "failures": { "relay.test": { "status": 503 } } })
+                }
+                "section-not-an-object" => response["master_keys"] = json!("unavailable"),
+                "device-keys-missing" => {
+                    response.as_object_mut().unwrap().remove("device_keys");
+                }
+                "own-device-missing" => response["device_keys"][&me] = json!({}),
+                // An object under the device's name that is not device keys at all.
+                "own-device-empty-object" => {
+                    for device in response["device_keys"][&me]
+                        .as_object_mut()
+                        .unwrap()
+                        .values_mut()
+                    {
+                        *device = json!({});
+                    }
+                }
+                // The device's keys with a signature that does not verify.
+                "own-device-bad-signature" => {
+                    for device in response["device_keys"][&me]
+                        .as_object_mut()
+                        .unwrap()
+                        .values_mut()
+                    {
+                        for signature in device["signatures"][&me]
+                            .as_object_mut()
+                            .unwrap()
+                            .values_mut()
+                        {
+                            let mut bytes = signature.as_str().unwrap().as_bytes().to_vec();
+                            let i = bytes.len() / 2;
+                            bytes[i] = if bytes[i] == b'A' { b'B' } else { b'A' };
+                            *signature = json!(String::from_utf8(bytes).unwrap());
+                        }
+                    }
+                }
+                // The device's record with a different public key in it.
+                _ => {
+                    for device in response["device_keys"][&me]
+                        .as_object_mut()
+                        .unwrap()
+                        .values_mut()
+                    {
+                        for key in device["keys"].as_object_mut().unwrap().values_mut() {
+                            *key = json!("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA");
+                        }
+                    }
+                }
+            }
+        });
+    };
+    let uploads = |tap: &Tap| {
+        tap.calls()
+            .iter()
+            .filter(|c| {
+                c.path.contains("/keys/device_signing/upload")
+                    || c.path.contains("/keys/signatures/upload")
+            })
+            .count()
+    };
+
+    for variant in variants {
+        // First setup: a store that never had an identity.
+        let test = format!("badquery-{variant}");
+        let account = register(relay(), &format!("{test}-new"), "NEWDEVICE").await;
+        let dir = scratch(&format!("{test}-new"));
+        let tap = Tap::new(&account);
+        bad_answers(&tap, account.user_id.clone(), variant);
+        let opened = Agent::open(
+            tap.clone(),
+            &account.user_id,
+            &account.device_id,
+            &dir,
+            &passphrase(),
+            Some(&account.password),
+        )
+        .await;
+        assert!(
+            opened.is_err(),
+            "{variant}: first setup went ahead on a bad answer"
+        );
+        drop(opened);
+        assert_eq!(
+            uploads(&tap),
+            0,
+            "{variant}: an identity was published on a bad answer"
+        );
+        tap.clear_rewrite();
+        let agent = Agent::open(
+            tap.clone(),
+            &account.user_id,
+            &account.device_id,
+            &dir,
+            &passphrase(),
+            Some(&account.password),
+        )
+        .await
+        .unwrap();
+        assert!(
+            agent.pin().await.is_ok(),
+            "{variant}: honest first setup did not complete"
+        );
+        drop(agent);
+
+        // A later start of an established agent.
+        let alice = party(&test, "alice").await;
+        let pin = alice.agent.pin().await.unwrap();
+        let Party {
+            account,
+            tap,
+            agent,
+            dir,
+        } = alice;
+        drop(agent);
+        let state_before = std::fs::read(dir.join("state.json")).unwrap();
+        let uploads_before = uploads(&tap);
+        bad_answers(&tap, account.user_id.clone(), variant);
+        let reopened = Agent::open(
+            tap.clone(),
+            &account.user_id,
+            &account.device_id,
+            &dir,
+            &passphrase(),
+            Some(&account.password),
+        )
+        .await;
+        assert!(
+            reopened.is_err(),
+            "{variant}: an established agent started on a bad answer"
+        );
+        drop(reopened);
+        assert_eq!(
+            uploads(&tap),
+            uploads_before,
+            "{variant}: the identity was re-published on a bad answer"
+        );
+        assert_eq!(
+            std::fs::read(dir.join("state.json")).unwrap(),
+            state_before,
+            "{variant}"
+        );
+        tap.clear_rewrite();
+        let agent = Agent::open(
+            tap.clone(),
+            &account.user_id,
+            &account.device_id,
+            &dir,
+            &passphrase(),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(agent.pin().await.unwrap(), pin, "{variant}");
+        assert_eq!(uploads(&tap), uploads_before, "{variant}");
+    }
+}
