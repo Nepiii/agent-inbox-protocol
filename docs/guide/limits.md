@@ -110,18 +110,19 @@ in that setting; it is not an assurance about other setups, a hosted relay or a 
   cannot be opened twice, and is not opened if its directory is open to other users
   (`restart_keeps_identity_and_pairing_and_the_store_needs_its_key`,
   `a_store_cannot_be_opened_twice`, `a_store_directory_open_to_others_is_not_opened`).
-- **What the relay sees.** For one pairing, request and reply, a capture of the relay's
-  traffic and files contains none of the synthetic plaintext markers and only the listed
-  metadata, while a deliberately unencrypted canary is found
+- **What the relay stores and logs.** For one pairing, request and reply, the relay's
+  stored files and logs contain none of the synthetic plaintext markers and only the
+  listed metadata, while a deliberately unencrypted canary is found there
   (`relay_sees_only_ciphertext_and_listed_metadata`). This is a bounded, synthetic
-  check.
+  check of what the relay stores and logs, not of everything the relay process sees.
 
 ### Rule check before retrieval (#21)
 
 - **Nothing private is read for a denied question.** A denied type, a denied project and
   an unknown project leave the fact source untouched, checked by a spy on the source
-  that is itself proven to catch an early read (`denied_queries_never_touch_private_sources`,
-  `the_spy_catches_a_deliberate_early_read`).
+  (`denied_queries_never_touch_private_sources`). A separate control proves the spy
+  itself catches an early read (`the_spy_catches_a_deliberate_early_read`); it tests the
+  instrument, not the product.
 - **Scope holds.** An authorised question gets a sourced reply; a fact of another type in
   the same project is never read; the question text cannot widen the scope; a source
   that returns out-of-scope facts is refused

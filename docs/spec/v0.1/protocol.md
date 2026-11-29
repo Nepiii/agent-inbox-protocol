@@ -1,6 +1,8 @@
 # Agent Inbox Protocol: trust model and data contract
 
-Version: **0.1 (draft)**. Status: for review; not implemented. Tracks issue #2.
+Version: **0.1 (draft)**. Status: draft. Implemented for the local pilot on the main branch
+(#17, #21, #23), exercised only by its tests against a local test relay; length padding
+(Q5) is open and not implemented. Not released. Tracks issue #2.
 Companion documents: [threat model](threat-model.md), [examples](examples/),
 [Recommendation 001: ACP and A2A review](../../recommendations/001-acp-a2a-review.md).
 
