@@ -62,18 +62,25 @@ echo "install record (version, pinned sha256 of the release asset): $(cat .relay
 
 echo "== format and lints"
 scripts/cargo.sh fmt --check
-scripts/cargo.sh clippy --locked --all-targets -- -D warnings
+# The normal build: no test-only API. Its doc tests include two that must NOT compile
+# (a reply sent outside the release gate; a reply permit made outside the gate).
+scripts/cargo.sh clippy --locked -- -D warnings
+# Everything else, with the transport tests' general send enabled.
+scripts/cargo.sh clippy --locked --all-targets --features test-support -- -D warnings
 
 echo "== tests"
 log="$(mktemp)"
 trap 'rm -f "$log"' EXIT
 set +e
-scripts/cargo.sh test --locked --no-fail-fast 2>&1 | tee "$log"
+scripts/cargo.sh test --locked --doc 2>&1 | tee "$log"
+doc_status="${PIPESTATUS[0]}"
+scripts/cargo.sh test --locked --no-fail-fast --features test-support --lib --bins --tests 2>&1 | tee -a "$log"
 status="${PIPESTATUS[0]}"
 set -e
+[ "$doc_status" = 0 ] || status="$doc_status"
 
 echo "== linked SQLite"
-scripts/cargo.sh test --locked --test sqlite_version -- --nocapture 2>/dev/null \
+scripts/cargo.sh test --locked --features test-support --test sqlite_version -- --nocapture 2>/dev/null \
   | grep -E '^linked SQLite ' || { echo "the linked SQLite version was not reported" >&2; exit 1; }
 
 echo "== summary"

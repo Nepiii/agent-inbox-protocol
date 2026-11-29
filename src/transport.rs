@@ -93,6 +93,10 @@ impl HttpTransport {
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .no_proxy()
+            // A relay that stops answering must not hold the agent for ever. The read
+            // limit is longer than the longest wait the agent asks the relay for.
+            .connect_timeout(std::time::Duration::from_secs(10))
+            .read_timeout(std::time::Duration::from_secs(90))
             .build()
             .map_err(|e| TransportError::Unreachable(e.to_string()))?;
         Ok(Self {
