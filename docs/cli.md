@@ -93,7 +93,12 @@ open the store is reported as such, without repeating it.
 
 `scripts/dev-relay.sh` starts the pilot's relay for use by hand: the same pinned,
 checksum-verified Tuwunel release the tests use (installed by `scripts/test-relay.sh`).
-It runs in the foreground of its own terminal, listens on `127.0.0.1` only (port 8008,
+The relay binary runs as you, so both scripts check it before running it: it, its
+directory and `.relay` must be yours and writable by you alone, and the binary must
+have its pinned SHA-256, checked again right before every start. An install that fails
+a check is refused and left as it is; the message gives the read-only check and your
+choices (`chmod go-w`, or set the install aside for a fresh one). It runs in the
+foreground of its own terminal, listens on `127.0.0.1` only (port 8008,
 or `--port <n>`), and prints `local relay ready: http://127.0.0.1:<port>`: that URL is
 the `--relay` of `init`. It prints that line only once the listener on that port is
 the relay it started; if another process has the port, it says so and stops, and

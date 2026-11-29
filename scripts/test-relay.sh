@@ -1,33 +1,39 @@
 #!/usr/bin/env bash
 # Installs the test relay into .relay/ inside the project folder: Tuwunel (Apache-2.0),
-# a pinned release binary verified against a pinned SHA-256. Test-only: the tests bind it
-# to 127.0.0.1 with synthetic accounts. It is never linked into or shipped with the agent.
+# a pinned release, its download and the binary in it each verified against a pinned
+# SHA-256 (scripts/relay-pins.sh). Test-only: the tests bind it to 127.0.0.1 with
+# synthetic accounts. It is never linked into or shipped with the agent.
+#
+# An existing install is checked before anything in it is read or run: .relay, its
+# relay directory, the binary and its stamp must be yours and writable by you alone,
+# and the binary must have its pinned SHA-256. One that is not is refused, and left as
+# it is (the message says what to check and what you can do). Nothing that already
+# exists is changed or deleted.
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
-# What this makes (.relay, its relay binary) is private to you, whatever your umask: a
-# permissive one (002 on many desktops) would leave .relay open to your group, and
-# scripts/dev-relay.sh then refuses it. A .relay that already exists is not changed.
+# What this makes is private to you, whatever your umask: a permissive one (002 on many
+# desktops) would leave .relay open to your group.
 umask 077
+# shellcheck source=scripts/relay-pins.sh
+source scripts/relay-pins.sh
 
-VERSION=1.9.4
-case "$(uname -m)" in
-  x86_64)        asset=release-all-x86_64-v1-linux-gnu;  sha=78628e6d13deda9e4832aeb93f2d10332e3c4e70a8815b45e6ef773404edd5a3 ;;
-  aarch64|arm64) asset=release-all-aarch64-v8-linux-gnu; sha=67295bb052d5973e51ce63620bbb0d7864cced19f7ad3018b1fc6e10062b97f7 ;;
-  *) echo "unsupported architecture: $(uname -m)" >&2; exit 1 ;;
-esac
-
-dest=.relay/tuwunel
-mkdir -p "$dest"
-if [ ! -x "$dest/tuwunel" ] || [ "$(cat "$dest/VERSION" 2>/dev/null)" != "$VERSION $sha" ]; then
+if ! relay_check_install; then
+  # Nothing installed yet (what does exist of it has been checked).
+  mkdir -p "$RELAY_DIR"
+  relay_safe .relay dir
+  relay_safe "$RELAY_DIR" dir
   tmp="$(mktemp -d)"
   trap 'rm -rf "$tmp"' EXIT
   curl -fsSL --retry 3 -o "$tmp/tuwunel.zst" \
-    "https://github.com/matrix-construct/tuwunel/releases/download/v${VERSION}/v${VERSION}-${asset}-tuwunel.zst"
-  echo "$sha  $tmp/tuwunel.zst" | sha256sum -c - >/dev/null \
-    || { echo "checksum mismatch for the test relay" >&2; exit 1; }
+    "https://github.com/matrix-construct/tuwunel/releases/download/v${RELAY_VERSION}/v${RELAY_VERSION}-${RELAY_ASSET}-tuwunel.zst"
+  echo "$RELAY_ASSET_SHA  $tmp/tuwunel.zst" | sha256sum -c - >/dev/null \
+    || { echo "checksum mismatch for the test relay download" >&2; exit 1; }
   zstd -dq "$tmp/tuwunel.zst" -o "$tmp/tuwunel"
-  chmod +x "$tmp/tuwunel"
-  mv "$tmp/tuwunel" "$dest/tuwunel"
-  echo "$VERSION $sha" > "$dest/VERSION"
+  echo "$RELAY_BINARY_SHA  $tmp/tuwunel" | sha256sum -c - >/dev/null \
+    || { echo "checksum mismatch for the test relay binary" >&2; exit 1; }
+  chmod 700 "$tmp/tuwunel"
+  [ -e "$RELAY_STAMP" ] || [ -L "$RELAY_STAMP" ] || echo "$RELAY_VERSION $RELAY_ASSET_SHA" > "$RELAY_STAMP"
+  mv -n "$tmp/tuwunel" "$RELAY_BINARY"
+  relay_check_install || { echo "the test relay was not installed" >&2; exit 1; }
 fi
-echo "test relay: $("$dest/tuwunel" --version)"
+echo "test relay: $("$RELAY_BINARY" --version)"
