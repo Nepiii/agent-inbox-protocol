@@ -15,15 +15,14 @@ SHA-256 of the installed uploader and Worker module. Before any credential is re
   4. GitHub must report that commit in the history of main, and the manifest the helper
      fetches at that commit must match the pinned digest (verified TLS, no proxy, no redirects);
   5. the tar must hold exactly the manifest's files, regular files only, each once, each
-     matching its SHA-256; after the archive only NUL padding may follow, and the whole
-     input is bounded.
+     matching its SHA-256. The whole input is bounded; bytes after the end of the archive
+     are read for that bound and discarded, never used.
 Only then does it read its Infisical machine-identity token (a 0600 file it owns), fetch the
 two Cloudflare values from Infisical, and run the reviewed uploader's documented flow.
 Errors are reported as fixed messages; no exception text or credential is printed.
 Exit 0 deployed, 1 refused before Cloudflare was contacted, 2 a Cloudflare request failed.
 """
 import hashlib
-import importlib.util
 import io
 import json
 import os
@@ -34,6 +33,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import types
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -88,8 +88,27 @@ def github_get(url, limit=1 << 20):
     return data
 
 
-def sha256_file(path):
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+def read_pinned(lib, pins):
+    """Read the uploader source and the Worker module once each and verify those bytes.
+    The same bytes are then executed and uploaded; the files are not read again."""
+    try:
+        source = (lib / "scripts" / "site-deploy.py").read_bytes()
+        worker = (lib / "scripts" / "site-worker.mjs").read_bytes()
+    except OSError:
+        raise Refused("the installed uploader or Worker module is missing") from None
+    if (hashlib.sha256(source).hexdigest(), hashlib.sha256(worker).hexdigest()) != (pins["uploader_sha256"], pins["worker_sha256"]):
+        raise Refused("the installed uploader or Worker module does not match the pinned digests")
+    return source, worker
+
+
+def load_pinned(lib, pins):
+    """Execute exactly the verified uploader source (compiled from those bytes: no bytecode
+    cache, no second read) and return it with the verified Worker bytes."""
+    source, worker = read_pinned(lib, pins)
+    module = types.ModuleType("site_deploy")
+    module.__file__ = str(lib / "scripts" / "site-deploy.py")
+    exec(compile(source, module.__file__, "exec", dont_inherit=True), module.__dict__)
+    return module, worker
 
 
 def load_pins(path, owner=0):
@@ -193,7 +212,7 @@ class _Bounded(io.RawIOBase):
 
 def unpack(stream, manifest, target):
     """Write the tar's regular files under target: canonical names from the manifest, each once,
-    exactly the manifest's set. Then only NUL padding may follow, within the input bound."""
+    exactly the manifest's set."""
     names = set()
     try:
         with tarfile.open(fileobj=stream, mode="r|") as archive:
@@ -215,12 +234,11 @@ def unpack(stream, manifest, target):
         raise Refused("standard input after the commit line is not a readable tar") from None
     if names != set(manifest):
         raise Refused(f"the tar is missing {len(set(manifest) - names)} file(s) of the reviewed manifest")
-    while True:  # the rest of the input: record padding only, and still within the bound
-        chunk = stream.read(65536)
-        if not chunk:
-            break
-        if chunk.strip(b"\0"):
-            raise Refused("standard input continues after the tar")
+    # Whatever follows the end of the archive is read (so the size bound covers the whole
+    # input) and discarded unused. Nothing after the archive can reach Cloudflare: only the
+    # staged files, each matching the reviewed manifest, are uploaded.
+    while stream.read(65536):
+        pass
 
 
 def run(stdin, *, config=CONFIG, lib=LIB, state=STATE, github_api=GITHUB_API, github_raw=GITHUB_RAW,
@@ -228,16 +246,7 @@ def run(stdin, *, config=CONFIG, lib=LIB, state=STATE, github_api=GITHUB_API, gi
     """The whole helper after the environment is reduced. Keyword arguments exist for the tests;
     the command line passes none."""
     pins = load_pins(config, config_owner)
-    uploader_path, worker_path = lib / "scripts" / "site-deploy.py", lib / "scripts" / "site-worker.mjs"
-    try:
-        digests = (sha256_file(uploader_path), sha256_file(worker_path))
-    except OSError:
-        raise Refused("the installed uploader or Worker module is missing") from None
-    if digests != (pins["uploader_sha256"], pins["worker_sha256"]):
-        raise Refused("the installed uploader or Worker module does not match the pinned digests")
-    spec = importlib.util.spec_from_file_location("site_deploy", uploader_path)
-    uploader = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(uploader)
+    uploader, worker = load_pinned(lib, pins)
 
     bounded = _Bounded(stdin, MAX_INPUT)
     first = b""
@@ -269,7 +278,7 @@ def run(stdin, *, config=CONFIG, lib=LIB, state=STATE, github_api=GITHUB_API, gi
         print(f"aip-site-deploy: commit {commit} is the approved commit and on main; manifest sha256 "
               f"{pins['manifest_sha256']}; {len(files)} file(s) match it; uploader and Worker match their pins")
         api_token, account = credentials(pins, state, infisical, os.geteuid() if uid is None else uid)
-        uploader.deploy(uploader.Client(cloudflare_api or uploader.API_BASE, api_token, account), files)
+        uploader.deploy(uploader.Client(cloudflare_api or uploader.API_BASE, api_token, account), files, worker=worker)
 
 
 def main():

@@ -185,6 +185,28 @@ print(json.load(open({str(self.tmp / 'secrets.json')!r}))[sys.argv[3]])
         FakeGitHub.manifests[COMMIT] = OTHER_MANIFEST  # GitHub serves a different manifest at the approved commit
         self.refused(self.body(), "does not match the pinned digest")
 
+    def test_the_verified_bytes_are_the_bytes_used(self):
+        """Files replaced on disk right after verification change nothing: the helper executes and
+        uploads the bytes it verified, without reading the files again."""
+        original_worker = (self.lib / "scripts" / "site-worker.mjs").read_bytes()
+        real = helper.read_pinned
+
+        def then_replace(lib, pins):
+            verified = real(lib, pins)
+            (lib / "scripts" / "site-deploy.py").write_text("raise SystemExit('REPLACED UPLOADER RAN')\n")
+            (lib / "scripts" / "site-worker.mjs").write_text("// replaced worker\n")
+            pycache = lib / "scripts" / "__pycache__"
+            pycache.mkdir(exist_ok=True)
+            (pycache / f"site-deploy.{sys.implementation.cache_tag}.pyc").write_bytes(b"not bytecode")
+            return verified
+
+        with mock.patch.object(helper, "read_pinned", side_effect=then_replace):
+            code, text = self.run_helper(self.body())
+        self.assertEqual(code, 0, text)
+        self.assertNotIn("REPLACED", text)
+        m, p, auth, headers, body = FakeCloudflare.requests[4]
+        self.assertEqual(fakes.parse_form(headers, body)["worker.mjs"][1], original_worker)
+
     def test_installed_uploader_and_worker_must_match_their_pins(self):
         for name in ("site-deploy.py", "site-worker.mjs"):
             with self.subTest(name=name):
@@ -273,7 +295,6 @@ print(json.load(open({str(self.tmp / 'secrets.json')!r}))[sys.argv[3]])
             "duplicate": (self.body(extra=[(dup, SITE["index.html"])]), "or one twice"),
             "path escape": (self.body(extra=[(dotdot, b"x")]), "not in the reviewed manifest"),
             "not a tar": (COMMIT.encode() + b"\n" + b"not a tar at all" * 100, "not a readable tar"),
-            "data after the tar": (self.body(trailer=b"\0" * 512 + b"more"), "continues after the tar"),
         }
         for name, (stdin, needle) in cases.items():
             with self.subTest(name=name):
@@ -281,8 +302,13 @@ print(json.load(open({str(self.tmp / 'secrets.json')!r}))[sys.argv[3]])
         with mock.patch.object(helper, "MAX_INPUT", 4096):
             self.refused(self.body(), "larger than the helper accepts")
             self.refused(self.body(trailer=b"\0" * 100000), "larger than the helper accepts")
-        code, text = self.run_helper(self.body(trailer=b"\0" * 20480))  # record padding is fine
+        # bytes after the archive (padding or not) are read for the bound and discarded unused
+        code, text = self.run_helper(self.body(trailer=b"\0" * 20480 + b"trailing bytes that are never used"))
         self.assertEqual(code, 0, text)
+        uploaded = set()
+        for m, p, auth, headers, body in FakeCloudflare.requests[1:4]:
+            uploaded |= {fakes.base64.b64decode(v) for _, v in fakes.parse_form(headers, body).values()}
+        self.assertEqual(uploaded, set(SITE.values()))
 
     def test_credentials_are_checked_and_never_echoed(self):
         token_file = self.state / "infisical-token"

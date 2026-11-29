@@ -22,8 +22,9 @@ the built site. The helper takes no arguments. Before reading any credential it:
    `site/dist-manifest.json` at that commit. The manifest must match the pinned
    digest. Both requests use verified TLS, no proxy, and refuse redirects;
 5. requires the tar to hold exactly the manifest's files: regular files only, each
-   once, each matching its SHA-256. After the archive only NUL padding may follow.
-   The whole input (commit line, tar and padding) is limited to 64 MiB.
+   once, each matching its SHA-256. The whole input is limited to 64 MiB. Bytes after
+   the end of the archive count towards that limit and are discarded unused: only the
+   staged files that match the manifest are uploaded.
 
 Only then does it read its Infisical token and fetch `CLOUDFLARE_API_TOKEN` and
 `CLOUDFLARE_ACCOUNT_ID` from Infisical, passing that one command an explicit, minimal
@@ -48,8 +49,8 @@ else, not even another reviewed commit.
 }
 ```
 
-Get the manifest digest from a checkout of that commit:
-`git show <commit>:site/dist-manifest.json | sha256sum`.
+Get the manifest digest from your own checkout:
+`sudo git -C /root/aip-src fetch origin && sudo git -C /root/aip-src show <commit>:site/dist-manifest.json | sha256sum`.
 
 ## Infisical
 
@@ -64,34 +65,59 @@ Get the manifest digest from a checkout of that commit:
 
 ## Install
 
-Run these from a clean checkout of the commit that review-security approved and
-product-lead named:
+Install only from a source you control, at the exact commit review-security approved
+and product-lead named. The digests in the config come from that commit's Git objects,
+not from the installed copies. The installed copies are then compared with them before
+sudo is enabled.
 
 ```sh
+# 0. Your own clean checkout of the approved commit (as root, outside any seat's reach).
+C=<approved 40-hex commit>
+sudo git clone --no-checkout https://github.com/Nepiii/agent-inbox-protocol.git /root/aip-src
+sudo git -C /root/aip-src checkout --detach "$C"
+sudo git -C /root/aip-src status --porcelain      # must print nothing
+git_sha() { sudo git -C /root/aip-src show "$C:$1" | sha256sum | cut -d' ' -f1; }
+H=$(git_sha deploy/aip-site-deploy); U=$(git_sha scripts/site-deploy.py); W=$(git_sha scripts/site-worker.mjs)
+
 # 1. A dedicated account with no login shell.
 sudo useradd --system --home-dir /var/lib/aip-deploy --create-home --shell /usr/sbin/nologin aip-deploy
 sudo chmod 0700 /var/lib/aip-deploy
 
-# 2. The helper and the reviewed uploader, owned by root.
+# 2. The helper and the reviewed uploader, owned by root, from that checkout.
 sudo install -d -o root -g root -m 0755 /usr/local/lib/aip-site-deploy/scripts
-sudo install -o root -g root -m 0644 scripts/site-deploy.py scripts/site-worker.mjs /usr/local/lib/aip-site-deploy/scripts/
-sudo install -o root -g root -m 0755 deploy/aip-site-deploy /usr/local/bin/aip-site-deploy
-sha256sum /usr/local/lib/aip-site-deploy/scripts/site-deploy.py /usr/local/lib/aip-site-deploy/scripts/site-worker.mjs
-#    -> uploader_sha256 and worker_sha256 for the config
+sudo install -o root -g root -m 0644 /root/aip-src/scripts/site-deploy.py /root/aip-src/scripts/site-worker.mjs /usr/local/lib/aip-site-deploy/scripts/
+sudo install -o root -g root -m 0755 /root/aip-src/deploy/aip-site-deploy /usr/local/bin/aip-site-deploy
 
-# 3. The release pin (root-owned, not writable by others), as shown above.
+# 3. Compare every installed copy with the reviewed Git object. All three must say OK.
+for pair in "$H /usr/local/bin/aip-site-deploy" "$U /usr/local/lib/aip-site-deploy/scripts/site-deploy.py" \
+            "$W /usr/local/lib/aip-site-deploy/scripts/site-worker.mjs"; do
+  set -- $pair; [ "$(sudo sha256sum "$2" | cut -d' ' -f1)" = "$1" ] && echo "OK $2" || echo "MISMATCH $2"
+done
+
+# 4. The release pin (root-owned, not writable by others): uploader_sha256=$U, worker_sha256=$W.
 sudo install -o root -g root -m 0644 /dev/null /etc/aip-site-deploy.json
 sudoedit /etc/aip-site-deploy.json
 
-# 4. The seat account may run that one command as aip-deploy, with no arguments, no
-#    preserved environment and no input or output logging.
-sudo tee /etc/sudoers.d/aip-site-deploy >/dev/null <<'EOF'
-Defaults!/usr/local/bin/aip-site-deploy env_reset, !setenv, !log_input, !log_output
-comms ALL=(aip-deploy) NOPASSWD: /usr/local/bin/aip-site-deploy ""
-EOF
+# 5. Only now: the seat account may run that one command as aip-deploy, with no arguments,
+#    no preserved environment and no input or output logging.
+printf '%s\n' \
+  'Defaults!/usr/local/bin/aip-site-deploy env_reset, !setenv, !log_input, !log_output' \
+  'comms ALL=(aip-deploy) NOPASSWD: /usr/local/bin/aip-site-deploy ""' \
+  | sudo tee /etc/sudoers.d/aip-site-deploy >/dev/null
 sudo chmod 0440 /etc/sudoers.d/aip-site-deploy
 sudo visudo -cf /etc/sudoers.d/aip-site-deploy
+sudo -l -U comms | grep aip-site-deploy           # the one rule, as written
 ```
+
+Before the first deploy, also confirm from the owner side:
+- the effective sudo rule, shown by `sudo -l -U comms`;
+- that the installed files still match the step 3 comparison;
+- in Infisical, that the helper's machine identity can read `/site-deploy` and
+  nothing else.
+
+The helper reads the uploader and the Worker module once, verifies those bytes against
+the pins, and then runs and uploads exactly those bytes. Replacing a file afterwards,
+or leaving a bytecode cache beside it, has no effect.
 
 ## Store, rotate or revoke the helper's Infisical token
 
@@ -123,8 +149,9 @@ sudo ls -l /var/lib/aip-deploy/infisical-token   # -rw------- aip-deploy aip-dep
 ## Update or uninstall
 
 - **Update:** after a reviewed change to `deploy/aip-site-deploy`,
-  `scripts/site-deploy.py` or `scripts/site-worker.mjs`, rerun install step 2 from
-  the newly approved commit, then update `uploader_sha256` and `worker_sha256`.
+  `scripts/site-deploy.py` or `scripts/site-worker.mjs`, check out the newly approved
+  commit in `/root/aip-src` and rerun install steps 2 to 4, with the digests taken
+  from that commit.
 - **Uninstall:**
   `sudo rm /etc/sudoers.d/aip-site-deploy /usr/local/bin/aip-site-deploy /etc/aip-site-deploy.json`,
   then `sudo rm -r /usr/local/lib/aip-site-deploy`, then

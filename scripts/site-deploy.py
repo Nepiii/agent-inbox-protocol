@@ -194,7 +194,8 @@ class Client:
         return payload.get("result"), status
 
 
-def deploy(client, files):
+def deploy(client, files, worker=None):
+    """`worker`: the Worker module's bytes, already verified by the caller; read from the checkout if None."""
     manifest = {f"/{rel}": {"hash": asset_hash(data, rel), "size": len(data)} for rel, data in files.items()}
     by_hash = {entry["hash"]: rel for rel, entry in zip(files, manifest.values())}
     if len(by_hash) != len(files):
@@ -232,7 +233,8 @@ def deploy(client, files):
     metadata = {"main_module": WORKER_MODULE, "compatibility_date": COMPATIBILITY_DATE,
                 "assets": {"jwt": completion, "config": ASSETS_CONFIG},
                 "bindings": [{"name": "ASSETS", "type": "assets"}]}
-    worker = (REPO / "scripts" / "site-worker.mjs").read_bytes()
+    if worker is None:
+        worker = (REPO / "scripts" / "site-worker.mjs").read_bytes()
     client.call("script and assets", "PUT", f"/accounts/{{account_id}}/workers/scripts/{SCRIPT_NAME}",
                 form=[("metadata", None, "application/json", json.dumps(metadata).encode()),
                       (WORKER_MODULE, WORKER_MODULE, "application/javascript+module", worker)])
