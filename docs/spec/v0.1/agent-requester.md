@@ -164,40 +164,58 @@ number of times, for a bounded time. **No grant means no ask (default deny).**
   to the caller, has not expired or ended, has an ask left, its pairing is active, the
   caller's session is live, and the template is one of the grant's. The ask is counted
   when it is accepted and is not given back if the question fails later. An accepted
-  ask waits in the owner process's memory to be committed. The request's `expiresAt`
+  ask waits in the owner process's memory for its take (G5). The request's `expiresAt`
   is the earlier of its `createdAt` plus the template's `validMinutes` and the
   grant's `expiresAt`, so that no request asked under a grant outlives it.
 - G4. A grant does not change the responder in any way, and does not let the agent see
   or change rules, facts, pairings or held replies.
-- G5. **The commit boundary.** An ask is **committed** when the owner loop hands the
-  request to the encryption library and the resulting ciphertext is stored as
-  undelivered ciphertext (protocol G10b). Commits are made one at a time by the owner
-  loop. Immediately before each commit, the owner loop checks again that the grant has
-  not ended or expired, that the pairing is active, and that the asking session is still
-  live; if any of these fails, the ask is dropped and nothing is encrypted.
-- G6. **What ends what.** Grant end (by the owner, or by revocation or halt of its
-  pairing), grant expiry, the end of the asking session and the exit of the owner
-  process:
-  - **before the commit** drop the ask: nothing is encrypted, nothing is sent, the use
-    stays counted, and nothing about it survives the process.
-  - **after the commit** do not recall it. The committed request is undelivered
-    ciphertext under protocol G10b, like any request the owner asked: it is delivered,
-    also by a later `run` after a restart, until the request's `expiresAt`, when it is
-    deleted; revocation or halt of the pairing deletes it at once. Ending the grant,
-    its expiry, disconnecting and exiting stop new commits; **they do not stop delivery
-    of a request already committed.** When the owner ends a grant, the owner process
-    says exactly how many of its questions are already encrypted and still queued for
-    delivery, the latest time until which any of them can still be delivered (the
-    latest `expiresAt` among them, never later than the grant's own end, G3), and that
-    revoking the pairing stops them: "Grant ended. 2 questions asked under it are
-    already encrypted and queued for pairing-0001 and may still be delivered until
-    2030-02-12T18:00:00Z; revoke pairing-0001 to stop them." With none queued, it says
-    so ("No question asked under it is waiting for delivery").
-  - The handle ends with its grant or session either way, and **never revives**: not by
-    reconnection, not after a restart, not for an answer that arrives later. An answer
-    to a request whose handle has ended is accepted by the requester side as usual
-    (protocol D4), handed to nobody and discarded; the owner's terminal shows one line
-    with the request ID and no text.
+- G5. **The take.** The cutoff for an ask is the **take**: the moment the owner loop
+  takes the authorized request for encryption. Takes are made one at a time by the owner
+  loop, in order with everything else the loop observes. Immediately before a take, on a
+  fresh clock reading, the loop checks again that the grant has not ended or expired,
+  that the pairing is active, that the asking session is live and that the request's
+  `expiresAt` is still ahead. If any check fails, or if the loop has observed a grant
+  end, revocation, halt or session end before the take, the ask is dropped and nothing
+  is encrypted. A grant end or disconnect observed after the take does not undo it.
+- G6. **After the take.** The request is encrypted and stored as undelivered ciphertext
+  (protocol G10b), and only once it is stored durably may it be dispatched. A taken ask
+  is **never taken again**: not after a failure, not after a restart. If the encryption
+  or the write fails, or the process stops between the take and durable storage, the
+  inbox makes no promise that encryption did not happen. Nothing is resubmitted, the
+  handle's final status is `uncertain`, and the owner is told the outcome is not known,
+  as for a reply under G10a.
+- G7. **What ends what.**
+  - **Before the take**, a grant end (by the owner, or by revocation or halt of the
+    pairing), grant expiry, the end of the asking session and the exit of the owner
+    process all drop the ask: nothing is encrypted, nothing is sent, the use stays
+    counted, and nothing about it survives the process.
+  - **After the take**, stored ciphertext follows G10b unchanged:
+    - **The owner ends the grant early, the session ends, or the owner process exits:**
+      the ciphertext is not recalled. It may still be dispatched until the request's
+      `expiresAt`, also by a later `run` after a restart. Ending the grant, disconnecting
+      and exiting stop new takes, **not delivery of a request already taken.** When the
+      owner ends a grant, the owner process says exactly how many of its questions are
+      already encrypted and still queued for delivery, the latest time until which any
+      of them can still be delivered (the latest `expiresAt` among them, never later
+      than the grant's own end, G3), and that revoking the pairing stops them: "Grant
+      ended. 2 questions asked under it are already encrypted and queued for
+      pairing-0001 and may still be delivered until 2030-02-12T18:00:00Z; revoke
+      pairing-0001 to stop them." With none queued, it says so ("No question asked
+      under it is waiting for delivery").
+    - **The grant expires naturally:** every request asked under it is then due,
+      because its `expiresAt` is at most the grant's (G3). Under G10b no dispatch of it
+      is begun or retried, and it is deleted: by the running agent at that time, and by
+      a starting agent before it asks the relay anything. A delivery already in flight
+      is governed by G10b: it may have reached the relay, and cannot be recalled.
+    - **The pairing is revoked or halted:** the ciphertext is deleted at once (G10b).
+  - **The handle ends with its grant or session either way, and never revives**: not by
+    reconnection, not after a restart, not for an answer that arrives later.
+  - **A late answer.** The requester side keeps its outstanding requests in memory
+    only. In the same owner process, an answer to a request whose handle has ended is
+    discarded, and the owner's terminal shows one line with the request ID and no text.
+    After a restart nothing about earlier asks is known: an answer to one is an
+    unmatched reply and is dropped unseen, as today, with no notice. No requester
+    identity or handle is stored to make a notice possible.
   This reuses G10b's existing retention unchanged: no new data about agent asks is
   stored.
 
@@ -211,7 +229,7 @@ fields listed.
 |---|---|---|
 | `inbox_grants` | none | The caller's live grants: `grant`, `peer`, `type`, `project`, `purpose`, `templates` (each with `id`, `text` and `inputs` as in `templates.json`), `asksLeft`, `expiresAt`. |
 | `inbox_ask` | `grant`, `template`, `inputs` (an object: input name to value) | `handle`, `expiresAt` (the request's). |
-| `inbox_answer` | `handle` | `status`: `pending`, `answered`, `no-facts`, `refused` or `expired`. With `answered`: `statements` (each `text` and `provenance` with `source`, `project`, `recordedAt`) and `untrusted: true`. |
+| `inbox_answer` | `handle` | `status`: `pending`, `answered`, `no-facts`, `refused`, `expired` or `uncertain`. With `answered`: `statements` (each `text` and `provenance` with `source`, `project`, `recordedAt`) and `untrusted: true`. |
 
 Errors are codes without payload: `inbox-unavailable`, `not-permitted` (no such grant
 for this caller, ended, expired, no ask left, pairing not active, template not in the
@@ -234,24 +252,31 @@ name gives `invalid-input` with no name, so nothing the caller made up is echoed
 - H1. `inbox_ask` returns a **handle**: random, at least 128 bits, opaque. It is bound to
   the caller account, the session, the grant and the request ID. The agent never sees
   the request ID.
-- H2. **A handle is live** from the ask until it is spent, its grant ends (G6) or its
+- H2. **A handle is live** from the ask until it is spent, its grant ends (G7) or its
   session ends (AR6). `inbox_answer` on a live handle of the caller's own session
   returns `pending`, or, exactly once, the final status, after which the handle is
   spent:
   - `answered`, `no-facts` or `refused`: the reply the requester side accepted
-    (protocol D4: one reply per request, from the pinned peer, before `expiresAt` +
-    `SKEW`);
-  - `expired`: `expiresAt` + `SKEW` of the request passed with no reply accepted, or
-    the ask was dropped at the commit boundary because the request's deadline came
-    first.
-  Every other call gives the same `unknown-handle`, revealing nothing: a spent handle,
-  a handle of another session or account, one whose grant or session has ended, and
-  one that never existed. An ask dropped at the commit boundary for any other reason
-  (G5) has ended its handle with the grant or session that caused it.
+    (protocol D4: one reply per request, from the pinned peer);
+  - `expired`: the request's `expiresAt` passed with no reply accepted, or the ask was
+    dropped before the take because that deadline came first (G5);
+  - `uncertain`: the take happened, but the request's storage was not confirmed (G6).
+    It may or may not reach the peer, and it will not be sent again.
+- H2a. **Precedence.** A handle whose grant or session has ended gives `unknown-handle`
+  whatever else is true of its request, also when the request's deadline passed at the
+  same moment. So a request whose `expiresAt` was cut to the grant's end (G3) never
+  shows `expired`; `expired` is seen only when the template's validity ends while the
+  grant and session are still live. Every other call also gives the same
+  `unknown-handle`, revealing nothing: a spent handle, a handle of another session or
+  account, and one that never existed.
+- H2b. **Answer cutoff.** For agent asks, an answer is accepted only while `now` is
+  before the request's `expiresAt`, as the current requester code does (no `SKEW`
+  window after it). #46 implements and tests this cutoff; it is not inherited from
+  protocol R3's wording.
 - H3. **Checked again at hand-off.** Immediately before an answer is handed to the agent,
   the owner loop checks again that the handle is live, that it belongs to this caller
   UID and session, and that its grant has not ended. If any check fails, the answer is
-  discarded as in G6 and the call gives `unknown-handle`. Answers are held in memory
+  discarded as in G7 and the call gives `unknown-handle`. Answers are held in memory
   only, like every other answer, until handed off or discarded.
 - H4. **Reply text is untrusted, and given as plain strings only.** The agent receives the
   statements' text and their provenance and nothing else from the reply: no A2A `Task`,
@@ -282,12 +307,12 @@ deliberate call.
 |---|---|
 | Default deny | With no grant, `inbox_ask` returns `not-permitted`, nothing is handed to encryption and the relay records no request. Control: the same ask under a grant reaches the peer. |
 | The grant bounds every ask | Each refused with `not-permitted` and nothing sent: another peer, a template outside the grant, an expired grant, an ended grant, a grant with no ask left, a revoked or halted pairing. The ask count is not given back after a failure. |
-| Commit boundary, before | After an ask is accepted and before it is committed, each of these drops it with nothing encrypted or sent and the use still counted: the grant ends, the grant expires, the pairing is revoked, the session ends, the owner process exits (then a restart: nothing about the ask exists and nothing is sent). Run with each racing the commit, as the commit-point test does. |
-| Commit boundary, after | A committed request whose grant then ends, expires or whose session ends is still delivered when the relay accepts events, and the owner's message on ending the grant gives the exact number of queued questions, the latest `expiresAt` among them and the revoke instruction (also with none queued); the same after a restart with the relay unreachable at first. Revoking the pairing deletes it (read from the store). Its later answer is discarded with an ids-only owner line, and no handle, old or new, returns it. |
+| Before the take | After an ask is accepted and before its take, each of these drops it with nothing encrypted or sent and the use still counted: the grant ends, the grant expires, the request's deadline passes, the pairing is revoked, the session ends, the owner process exits (then a restart: nothing about the ask exists and nothing is sent). Each is run on both sides of the take, racing it, as the commit-point test does: observed before the take, nothing is encrypted (spy on the library's encryption: zero calls); observed after, the take stands. |
+| After the take | (a) **Early end:** the owner ends the grant, or the session ends, after the take: the stored request is still delivered when the relay accepts events, before its `expiresAt`, also after a restart with the relay unreachable at first; the owner's message on ending the grant gives the exact number of queued questions, the latest `expiresAt` among them and the revoke instruction (also with none queued). (b) **Natural expiry:** the grant expires with a taken request still undelivered: no dispatch is begun or retried, and the entry is deleted by the running agent, and by a starting agent before its first relay call (read from the store). (c) **Revocation** deletes it at once. (d) **Failure between take and durable storage** (a failed write, and the process stopped there): the ask is never taken again, also after a restart, and the handle's status is `uncertain`; no dispatch begins before the entry is durably stored. (e) **Late answer:** in the same process, an answer after the handle ended is discarded with an ids-only owner line; after a restart, it is dropped unseen with no line, and no file of the agent records the ask. No handle, old or new, returns it. |
 | Templates only | An input outside its kind (a choice not listed, a malformed date, an integer out of range, a reference with a space or longer than allowed) gives `invalid-input` and sends nothing. The request the peer receives has exactly the template's text with the inputs, and the template's type and project. A template file with a free-text kind, an unused input or an unregistered type rejects that template at load. |
 | No owner controls | The bridge's tool list is exactly the three tools. Calls that name owner commands, raw sends, pairing, rules, facts or approvals are not tools. Over the endpoint, no message can reach the owner command set (shown with a spy on it: zero calls). |
 | Responder untouched | While the agent asks, the rule table, fact source and held replies record zero calls from agent calls, and the responder answers the peer exactly as before. |
-| Handles | Another session's handle, another account's, an ended grant's, a spent one and a made-up one all give `unknown-handle` with identical results. `expired` is returned once, for a live handle whose request passed `expiresAt` + `SKEW` unanswered, and the handle is then `unknown-handle`. A reconnection is a new session without the old handles. An answer that arrives while the grant is ending is not handed off (the hand-off check of H3, run racing). |
+| Handles | Another session's handle, another account's, an ended grant's, a spent one and a made-up one all give `unknown-handle`, with identical results. With a template valid for less than the grant: the request passes its `expiresAt` unanswered while grant and session are live, the handle gives `expired` once and then `unknown-handle`. With the request cut to the grant's end: at that moment the handle gives `unknown-handle`, never `expired`. An answer arriving at or after the request's `expiresAt` is not accepted (H2b). A reconnection is a new session without the old handles. An answer that arrives while the grant is ending is not handed off (the hand-off check of H3, racing it). |
 | Answer shape | The answer result has only the fields of section 6: text and provenance as strings, `untrusted: true`. A peer reply containing control characters, bidirectional formatting and JSON-looking text arrives as escaped plain text. |
 | Endpoint identity | In configuration C: the owner's account is accepted, every result says `"isolation": "none"` and the start line says `no isolation`. The bridge sends no call and accepts no result when the process it reached does not have the expected owner UID (shown with a stand-in endpoint and a configured UID that differs, and the credential decisions of both sides tested on their own); the owner process refuses to serve an endpoint whose directory or a parent is writable by others, is a link, or is not the owner's. A broken connection ends the session; the reconnection is verified again. Distinct accounts are not claimed here (configuration A is #48). |
 | One lock holder; fail closed | With the owner process stopped, every tool returns `inbox-unavailable` and no process opens the store (shown by the store lock and by a spy on store opening). The bridge cannot start `run`. |

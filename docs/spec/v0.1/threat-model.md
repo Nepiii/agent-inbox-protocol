@@ -117,9 +117,9 @@ process. What it can reach otherwise depends on the boundary configuration
 
 | Can do | Limited by |
 |---|---|
-| Ask the granted peer, with a granted template, up to the grant's limits | Default deny; the grant is checked when the ask is made and again at the commit boundary, where the request is handed to encryption (agent requester G3, G5). Inputs follow the template's grammar only (T1). The grant is the owner's decision and its use is visible on the owner's terminal (H5). A request already committed is undelivered ciphertext under protocol G10b: ending the grant stops new commits, not its delivery before its deadline; revoking the pairing stops that too (G6). |
+| Ask the granted peer, with a granted template, up to the grant's limits | Default deny; the grant is checked when the ask is made and again immediately before the request is taken for encryption (agent requester G3, G5). Inputs follow the template's grammar only (T1). The grant is the owner's decision and its use is visible on the owner's terminal (H5). A request already taken is undelivered ciphertext under protocol G10b: ending the grant early stops new asks, not its delivery before its deadline, which is never later than the grant's end; the grant's natural expiry and revoking the pairing stop it (G7). |
 | Spend a grant's asks, or keep questions open up to the owner's limit | Bounded by `maxAsks`, 24 hours and the existing limit of open questions. This can deny the owner's own questions for a while; the owner can end the grant. |
-| Use a handle it obtained elsewhere, or keep one across a reconnection or restart | Handles are bound to account and session, are checked again at hand-off, and never revive (agent requester AR6, H1 to H3, G6). |
+| Use a handle it obtained elsewhere, or keep one across a reconnection or restart | Handles are bound to account and session, are checked again at hand-off, and never revive (agent requester AR6, H1 to H3, G7). |
 | Pose as the owner's endpoint to the bridge, or reach it from another account | Both sides check the other's kernel UID, and the endpoint lies in a directory only the owner can change (AR2, AR3). In configuration C both UIDs are the owner's, so this separates nothing. |
 | Act on peer text it receives | **Not controlled by the inbox.** See below. |
 
