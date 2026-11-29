@@ -60,12 +60,15 @@ With no manifests at all the gate says so explicitly and passes.
   check every locked version against the ranges declared for it. Dev, optional
   and other-platform packages get exactly the same checks as runtime packages.
   `dependency_audit.py --install-npm` is the site's install path: it runs the
-  audit, then the pinned npm's `npm ci --ignore-scripts` with isolated
-  configuration (refusing any npm configuration file in `site/`), then
-  `--check-installed`, which confirms that `site/node_modules` holds only
+  audit and keeps the verified tarball bytes, seeds an empty npm cache from
+  exactly those bytes, then runs the pinned npm's
+  `npm ci --offline --ignore-scripts` with isolated configuration and an
+  unroutable registry, so the install makes no network request and uses no
+  artifact the audit did not verify. Any npm configuration file in `site/` is
+  refused. `--check-installed` then confirms that `site/node_modules` holds only
   audited lock entries at their locked paths and versions. Failure messages
   name the validated package or path, never a rejected URL, source
-  specification or redirect destination.
+  specification or redirect destination, and npm's own output is withheld.
 - **Advisories.** The gate downloads the OSV archive for each ecosystem from the
   official bucket on every run and checks it against the bucket's object
   metadata (size, MD5, generation), then a pinned OSV-Scanner matches every graph

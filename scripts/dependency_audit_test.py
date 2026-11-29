@@ -553,8 +553,10 @@ def sri(data):
 class _Registry(http.server.BaseHTTPRequestHandler):
     files: dict = {}
     redirects: dict = {}
+    requests: list = []
 
     def do_GET(self):  # noqa: N802
+        _Registry.requests.append(self.path)
         if self.path in self.redirects:
             self.send_response(302)
             self.send_header("Location", self.redirects[self.path])
@@ -839,8 +841,12 @@ class NpmGateTest(unittest.TestCase):
         manifest["scripts"] = dict(scripts)
         root = GateTest.repo(self, self.files(manifest, lock))
         opts = da.Options(root, self.tools, osv_offline_db=self.db_clean, npm_registry=self.registry)
+        _Registry.requests.clear()
         da.install_npm(opts)
         self.assertFalse(marker.exists())
+        # One download per locked tarball, all by the audit's fetcher; npm ci made none.
+        self.assertEqual(sorted(_Registry.requests),
+                         sorted("/" + e["resolved"][len(self.registry):] for k, e in lock["packages"].items() if k))
         installed = sorted(p.parent.relative_to(root / "site").as_posix()
                            for p in (root / "site" / "node_modules").rglob("package.json")
                            if p.parent.parent.name in ("node_modules", "@aip"))
@@ -850,6 +856,28 @@ class NpmGateTest(unittest.TestCase):
         (root / "site" / ".npmrc").write_text("registry=http://127.0.0.1:1/\n")
         with self.assertRaisesRegex(da.Finding, "configuration files"):
             da.install_npm(opts)
+
+    def test_install_diagnostics_are_withheld(self):
+        from unittest import mock
+        canary = "aip-canary-" + "93d0e1"
+        manifest, lock = self.graph()
+        root = GateTest.repo(self, self.files(manifest, lock))
+        opts = da.Options(root, self.tools, osv_offline_db=self.db_clean, npm_registry=self.registry)
+        real_run = da.run
+
+        def failing(cmd, *args, **kwargs):
+            if len(cmd) > 1 and cmd[1] in ("ci", "cache"):
+                return subprocess.CompletedProcess(cmd, 1, stdout=canary, stderr=f"npm ERR! {canary}")
+            return real_run(cmd, *args, **kwargs)
+
+        with mock.patch.object(da, "run", side_effect=failing):
+            with self.assertRaises(da.ToolFailure) as caught:
+                da.install_npm(opts)
+        self.assertNotIn(canary, str(caught.exception))
+        with mock.patch.object(da, "run", return_value=subprocess.CompletedProcess(["npm"], 1, stdout="", stderr=canary)):
+            with self.assertRaises(da.ToolFailure) as caught:
+                da.check_npm_closure(opts)
+        self.assertNotIn(canary, str(caught.exception))
 
     def test_npm_runs_no_lifecycle_script(self):
         manifest, lock = self.graph()

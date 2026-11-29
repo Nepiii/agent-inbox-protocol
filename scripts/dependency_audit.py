@@ -88,6 +88,7 @@ class Options:
         self.allowed_licences = allowed_licences  # test override; None = read policy file
         # Tests only: a local registry on 127.0.0.1 serving synthetic tarballs.
         self.npm_registry = npm_registry or NPM_REGISTRY
+        self.npm_keep_dir = None  # set by install_npm: where verified tarball bytes are kept
         if self.npm_registry != NPM_REGISTRY and not re.fullmatch(r"http://127\.0\.0\.1:\d+/", self.npm_registry):
             raise ValueError("npm_registry override is for a local test registry only")
 
@@ -748,7 +749,8 @@ def check_npm_closure(opts):
         try:
             report = json.loads(res.stdout)
         except ValueError as exc:
-            raise ToolFailure(f"npm ls failed (exit {res.returncode}): {res.stderr.strip()[-300:]}") from exc
+            # npm's own diagnostics are not repeated in public logs.
+            raise ToolFailure(f"npm ls failed (exit {res.returncode}); its output is withheld") from exc
         problems = report.get("problems") or []
         if problems:
             raise Finding(f"{NPM_LOCK} is not a complete, consistent graph: " + "; ".join(problems[:5]))
@@ -785,6 +787,8 @@ def read_npm_tarball(opts, entry):
     digest = base64.b64encode(hashlib.sha512(data).digest()).decode()
     if f"sha512-{digest}" != entry.integrity:
         raise Finding(f"{entry.key}: tarball does not match the locked sha512 integrity")
+    if opts.npm_keep_dir is not None:  # install_npm installs from exactly these verified bytes
+        (Path(opts.npm_keep_dir) / f"{hashlib.sha512(data).hexdigest()}.tgz").write_bytes(data)
     # npm strips the single top-level directory of a tarball: usually "package/",
     # but e.g. @types packages use their own name. Every member must share it.
     manifest_bytes, top = None, None
@@ -889,21 +893,40 @@ def audit_npm(opts, policy):
     return {NPM_LOCK: {("npm", e.name, e.version) for e in entries}}
 
 
+UNROUTABLE_REGISTRY = "https://registry.invalid/"
+
+
 def install_npm(opts):
-    """The site's install path: audit first, then the pinned npm's `npm ci --ignore-scripts` with
-    isolated configuration, then the installed tree is checked against the audited lock."""
+    """The site's install path. Audit first, keeping the verified tarball bytes; seed an empty npm
+    cache from those bytes; then the pinned npm's `npm ci --offline --ignore-scripts` with isolated
+    configuration and an unroutable registry, so the install makes no network request and uses no
+    artifact the audit did not verify. Finally the installed tree is checked against the lock."""
     site = opts.root / Path(NPM_MANIFEST).parent
     if any((site / name).exists() for name in (".npmrc", ".yarnrc", ".yarnrc.yml", ".pnpmfile.cjs")):
         raise Finding("npm configuration files in the site directory are not allowed")
-    audit(opts)
-    ensure_tool(opts, "node")
     with tempfile.TemporaryDirectory(dir=opts.tools_dir) as tmp:
-        env = npm_env(opts, Path(tmp))
-        env["npm_config_offline"] = "false"
-        res = run([str(opts.tools_dir / "npm"), "ci", "--ignore-scripts", "--no-audit", "--no-fund",
-                   "--registry", opts.npm_registry], cwd=site, env=env, timeout=1800)
-    if res.returncode != 0:
-        raise ToolFailure(f"npm ci failed (exit {res.returncode}): {res.stderr.strip()[-300:]}")
+        work = Path(tmp)
+        keep = work / "verified"
+        keep.mkdir()
+        opts.npm_keep_dir = keep
+        try:
+            audit(opts)
+        finally:
+            opts.npm_keep_dir = None
+        ensure_tool(opts, "node")
+        env = npm_env(opts, work)
+        env.update(npm_config_offline="true", npm_config_registry=UNROUTABLE_REGISTRY)
+        tarballs = sorted(str(p) for p in keep.glob("*.tgz"))
+        npm = str(opts.tools_dir / "npm")
+        # npm's own diagnostics are not repeated in public logs: only the step and exit status.
+        if tarballs:
+            res = run([npm, "cache", "add", "--offline", *tarballs], cwd=work, env=env, timeout=1800)
+            if res.returncode != 0:
+                raise ToolFailure(f"npm could not cache the verified tarballs (exit {res.returncode}); output withheld")
+        res = run([npm, "ci", "--offline", "--ignore-scripts", "--no-audit", "--no-fund"],
+                  cwd=site, env=env, timeout=1800)
+        if res.returncode != 0:
+            raise ToolFailure(f"npm ci failed (exit {res.returncode}); output withheld")
     check_installed(opts)
 
 
