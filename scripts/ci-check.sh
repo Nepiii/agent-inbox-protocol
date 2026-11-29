@@ -5,6 +5,7 @@
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 here="$(dirname "${BASH_SOURCE[0]}")"
+"$here/disk-guard.sh"
 fail=0
 
 # Hygiene lint.
