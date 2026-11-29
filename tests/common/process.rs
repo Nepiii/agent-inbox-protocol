@@ -200,6 +200,11 @@ impl DevRelay {
     /// starting makes the script refuse (it never takes another listener for the
     /// relay); then another port is tried.
     pub fn start(name: &str) -> Self {
+        Self::start_with_env(name, &[])
+    }
+
+    /// [`DevRelay::start`], with these variables in the script's environment.
+    pub fn start_with_env(name: &str, env: &[(&str, &str)]) -> Self {
         for _ in 0..5 {
             let port = std::net::TcpListener::bind("127.0.0.1:0")
                 .unwrap()
@@ -209,6 +214,7 @@ impl DevRelay {
             let mut command = Command::new(repo().join("scripts/dev-relay.sh"));
             command
                 .args(["--port", &port.to_string(), "--name", name])
+                .envs(env.iter().copied())
                 .current_dir(repo());
             let mut script = Running::start(command);
             let url = format!("http://127.0.0.1:{port}");
@@ -269,4 +275,38 @@ impl Drop for DevRelay {
                 .join(format!("{}.lock", self.name)),
         );
     }
+}
+
+/// The names in the environment a running process was started with (Linux). Values are
+/// never returned: they could be anything the process inherited. A process that cannot
+/// be read (gone, or not ours) is an error, never an empty environment.
+pub fn environ_names(pid: u32) -> Result<Vec<String>, &'static str> {
+    let bytes = std::fs::read(format!("/proc/{pid}/environ"))
+        .map_err(|_| "the process's environment could not be read")?;
+    // The process is still the one asked about: its status names a pid of its own.
+    std::fs::metadata(format!("/proc/{pid}")).map_err(|_| "the process is gone")?;
+    Ok(bytes
+        .split(|b| *b == 0)
+        .filter(|e| !e.is_empty())
+        .map(|e| {
+            let name = e.split(|b| *b == b'=').next().unwrap_or_default();
+            String::from_utf8_lossy(name).into_owned()
+        })
+        .collect())
+}
+
+/// The pid of the process that listens on 127.0.0.1:`port`, from `ss`.
+pub fn listener_pid(port: u16) -> Option<u32> {
+    let out = Command::new("ss")
+        .args(["-Hltnp", &format!("sport = :{port}")])
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    let at = text.find("pid=")? + 4;
+    text[at..]
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect::<String>()
+        .parse()
+        .ok()
 }

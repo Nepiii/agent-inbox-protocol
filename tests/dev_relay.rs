@@ -15,7 +15,7 @@ use std::{
     },
 };
 
-use common::process::{dev_relay_once, repo, DevRelay};
+use common::process::{dev_relay_once, environ_names, listener_pid, repo, DevRelay};
 
 fn leaf(name: &str) -> PathBuf {
     repo().join(".relay/dev").join(name)
@@ -517,4 +517,91 @@ fn a_verified_relay_install_starts() {
     let status = common::process::wait_exit(&mut relay.child, "the relay script");
     assert!(status.success(), "{status}");
     relay.wait_for(0, "local relay stopped");
+}
+
+/// Synthetic values that would undo the relay's file settings if it inherited them:
+/// overrides of two settings the file turns off. (A variable naming another config file,
+/// `TUWUNEL_CONFIG`, is removed by `env -i` exactly like these; it is not used here, since
+/// a relay that inherited one naming a missing file would not start, and the check below
+/// would not be reached.)
+const INHERITED: [(&str, &str); 2] = [
+    ("TUWUNEL_ROOMS__POLICY_SERVER__ENABLE", "true"),
+    ("TUWUNEL_TELEMETRY__SENTRY__ENABLE", "true"),
+];
+
+/// The relay at `pid` has an empty environment. Diagnostics are counts only: nothing of
+/// the inspected environment is printed.
+fn assert_contained(pid: u32, what: &str) {
+    let names = match environ_names(pid) {
+        Ok(names) => names,
+        Err(why) => panic!("{what}: {why}"),
+    };
+    let prefixed = names
+        .iter()
+        .filter(|n| {
+            ["TUWUNEL_", "CONDUWUIT_", "CONDUIT_"]
+                .iter()
+                .any(|p| n.starts_with(p))
+        })
+        .count();
+    assert_eq!(
+        prefixed, 0,
+        "{what}: the relay inherited {prefixed} configuration variable(s)"
+    );
+    assert!(
+        names.is_empty(),
+        "{what}: the relay's environment has {} entries, not none",
+        names.len()
+    );
+}
+
+/// The launcher has every synthetic variable (by name): the control that they were there
+/// to be inherited.
+fn assert_offered(pid: u32, what: &str) {
+    let names = environ_names(pid).unwrap_or_else(|why| panic!("{what}: {why}"));
+    let missing = INHERITED
+        .iter()
+        .filter(|(k, _)| !names.iter().any(|n| n == k))
+        .count();
+    assert_eq!(
+        missing, 0,
+        "control: {what} lacks {missing} of the synthetic variables"
+    );
+}
+
+/// The relay `scripts/dev-relay.sh` starts inherits nothing from the script's
+/// environment (#54). Control: the script itself has the synthetic variables.
+#[test]
+fn the_dev_relay_starts_with_an_empty_environment() {
+    let n = name("environment");
+    let relay = DevRelay::start_with_env(&n, &INHERITED);
+    let port: u16 = relay.url.rsplit(':').next().unwrap().parse().unwrap();
+    let pid = listener_pid(port).expect("the relay's listener");
+    assert_offered(relay.script.child.id(), "dev-relay.sh");
+    assert_contained(pid, "dev-relay.sh");
+    relay.stop();
+}
+
+/// The same for the relay the tests start (tests/common). The synthetic variables go to
+/// its launcher only, not to this test process. Control: the launcher has them.
+#[test]
+fn the_test_relay_starts_with_an_empty_environment() {
+    let relay = common::start_relay_with_env("env-contained", &INHERITED);
+    let port: u16 = relay.base.rsplit(':').next().unwrap().parse().unwrap();
+    let pid = listener_pid(port).expect("the relay's listener");
+    assert_offered(relay.launcher_pid, "the relay's launcher");
+    assert_contained(pid, "tests/common");
+}
+
+/// A process that cannot be read is an error, never an empty environment.
+#[test]
+fn an_unreadable_process_is_not_an_empty_environment() {
+    // A pid that no process has: above the kernel's maximum.
+    let max: u32 = std::fs::read_to_string("/proc/sys/kernel/pid_max")
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(4_194_304);
+    assert!(environ_names(max + 1).is_err());
+    // Control: this process can be read.
+    assert!(environ_names(std::process::id()).is_ok());
 }

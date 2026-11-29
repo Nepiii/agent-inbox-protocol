@@ -150,6 +150,17 @@ new_user_displayname_suffix = ""
 startup_netburst = false
 log = "warn"
 log_colors = false
+
+# The known outbound features of the loopback relay are off (#54): federation above;
+# room policy servers, which Tuwunel 2.x enforces by default and which would ask another
+# server to sign events in a room that names one; and Sentry reporting, built in and off
+# by default. This turns features off; it does not confine outbound connections
+# (decision 001, section 5b).
+[global.rooms.policy_server]
+enable = false
+
+[global.telemetry.sentry]
+enable = false
 EOF
 
 # In a session of its own: Ctrl-C reaches this script, which stops the relay; the relay
@@ -158,7 +169,11 @@ EOF
 # The binary is run as you: checked again (owner, modes up to .relay, its pinned
 # SHA-256) immediately before it is started.
 relay_check_install || fail "the relay is not installed"
-setsid "$binary" -c "$config" </dev/null &
+# With an empty environment: Tuwunel reads TUWUNEL_*, CONDUWUIT_* and CONDUIT_* variables
+# over its file (and a config file named by one of them), so an inherited variable could
+# undo what the file above sets (#54). `env` replaces itself with the relay: $! is the
+# relay's own pid.
+setsid env -i "$binary" -c "$config" </dev/null &
 pid=$!
 stop() {
   kill -TERM "$pid" 2>/dev/null || true
