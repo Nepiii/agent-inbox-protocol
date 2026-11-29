@@ -10,7 +10,8 @@
 #      equal to the reviewed site/dist-manifest.json) and the provenance negative controls;
 #   5. inside a loopback-only network namespace (scripts/loopback-only.sh): the browser
 #      check's negative controls, then scripts/site-browser-check.py on every built page,
-#      then the deploy and post-deploy check tests against local fakes (never Cloudflare).
+#      then the deploy, deploy helper and post-deploy check tests against local fakes
+#      (never Cloudflare or GitHub).
 # Skips cleanly when the repository has no site/package.json.
 set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -36,3 +37,4 @@ cd ..
 scripts/loopback-only.sh python3 -I scripts/site-browser-check-test.py
 scripts/loopback-only.sh python3 -I scripts/site-browser-check.py site/dist
 scripts/loopback-only.sh python3 -I scripts/site-deploy-test.py
+scripts/loopback-only.sh python3 -I scripts/site-deploy-helper-test.py

@@ -1,0 +1,193 @@
+#!/usr/bin/python3 -I
+"""aip-site-deploy: the isolated website deploy helper.
+
+Installed by the project owner (docs/website-deploy-helper.md) and run by a seat only as
+    { printf '%s\n' "$COMMIT"; tar -C site/dist -cf - .; } | sudo -n -u aip-deploy /usr/local/bin/aip-site-deploy
+It takes no arguments. Standard input is the 40-hex commit SHA on its first line, then a tar
+of the built site. The Cloudflare token and account ID live in a file only the aip-deploy
+account can read; the seat never sees them and cannot choose the endpoint.
+
+The helper deploys only a build that matches a reviewed manifest on main:
+  1. The commit must be in the history of main on GitHub (compare API, fetched by the helper).
+  2. The manifest is site/dist-manifest.json at that commit, fetched by the helper from GitHub.
+  3. The tar must contain exactly the manifest's files, regular files only, with safe names,
+     and every file must match its SHA-256 (the reviewed uploader's own check, again).
+  4. Then the reviewed uploader (site-deploy.py, installed next to this helper from a
+     reviewed revision) runs the documented Cloudflare flow with the two values.
+GitHub and Cloudflare are reached with TLS verified, no proxy and no redirects followed.
+Exit 0 deployed, 1 refused before Cloudflare was contacted, 2 a request failed.
+"""
+import hashlib
+import importlib.util
+import io
+import json
+import re
+import ssl
+import sys
+import tarfile
+import tempfile
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+LIB = Path("/usr/local/lib/aip-site-deploy")
+CREDENTIALS = Path("/var/lib/aip-deploy/cloudflare")
+REPO = "Nepiii/agent-inbox-protocol"
+GITHUB_API = "https://api.github.com"
+GITHUB_RAW = "https://raw.githubusercontent.com"
+MAX_INPUT = 64 * 1024 * 1024
+MAX_FILE = 16 * 1024 * 1024
+SHA_RE = re.compile(r"[0-9a-f]{40}")
+
+
+class Refused(Exception):
+    pass
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise Refused(f"GitHub answered with a redirect (HTTP {code}); not followed")
+
+
+def github_get(url, limit=1 << 20):
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect(),
+                                         urllib.request.HTTPSHandler(context=ssl.create_default_context()))
+    request = urllib.request.Request(url, headers={"User-Agent": "aip-site-deploy", "Accept": "application/vnd.github+json"})
+    try:
+        with opener.open(request, timeout=60) as resp:
+            data = resp.read(limit + 1)
+    except urllib.error.HTTPError as exc:
+        raise Refused(f"GitHub answered HTTP {exc.code} for {url.split('?')[0]}") from None
+    except (urllib.error.URLError, OSError) as exc:
+        raise Refused(f"GitHub could not be reached ({exc.__class__.__name__})") from None
+    if len(data) > limit:
+        raise Refused("GitHub response too large")
+    return data
+
+
+def reviewed_manifest(commit, github_api, github_raw, workdir):
+    """The commit must be on main; returns the path of the manifest fetched at that commit."""
+    try:
+        compare = json.loads(github_get(f"{github_api}/repos/{REPO}/compare/{commit}...main"))
+    except ValueError:
+        raise Refused("GitHub compare response is not JSON") from None
+    if not isinstance(compare, dict) or compare.get("status") not in ("ahead", "identical") \
+            or not isinstance(compare.get("base_commit"), dict) or compare["base_commit"].get("sha") != commit:
+        raise Refused(f"commit {commit} is not in the history of main")
+    data = github_get(f"{github_raw}/{REPO}/{commit}/site/dist-manifest.json")
+    path = workdir / "dist-manifest.json"
+    path.write_bytes(data)
+    return path, hashlib.sha256(data).hexdigest()
+
+
+def unpack(stream, manifest, target):
+    """Write the tar's files under target. Only regular files and directories, canonical relative
+    names, no duplicates, and exactly the manifest's file set."""
+    names = set()
+    try:
+        with tarfile.open(fileobj=stream, mode="r|") as archive:
+            for member in archive:
+                name = member.name[2:] if member.name.startswith("./") else member.name
+                if member.isdir():
+                    continue
+                if not member.isreg():
+                    raise Refused("the tar holds something other than regular files and directories")
+                if name not in manifest or name in names:
+                    raise Refused("the tar holds a file that is not in the reviewed manifest, or one twice")
+                if member.size > MAX_FILE:
+                    raise Refused(f"{name} is too large")
+                path = target / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(archive.extractfile(member).read())
+                names.add(name)
+    except tarfile.TarError:
+        raise Refused("standard input after the commit line is not a readable tar") from None
+    if names != set(manifest):
+        raise Refused(f"the tar is missing {len(set(manifest) - names)} file(s) of the reviewed manifest")
+
+
+def read_credentials(path):
+    try:
+        values = dict(line.split("=", 1) for line in path.read_text().splitlines() if "=" in line)
+    except OSError:
+        raise Refused("the Cloudflare credentials file is unavailable to the helper") from None
+    token, account = values.get("CLOUDFLARE_API_TOKEN", "").strip(), values.get("CLOUDFLARE_ACCOUNT_ID", "").strip()
+    if not token or not re.fullmatch(r"[0-9a-f]{32}", account):
+        raise Refused("the Cloudflare credentials file is incomplete")
+    return token, account
+
+
+def load_uploader(lib):
+    spec = importlib.util.spec_from_file_location("site_deploy", lib / "scripts" / "site-deploy.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def run(stdin, *, lib=LIB, credentials=CREDENTIALS, github_api=GITHUB_API, github_raw=GITHUB_RAW, cloudflare_api=None):
+    """The whole helper. Keyword arguments exist for the tests; the command line passes none."""
+    uploader = load_uploader(lib)
+    first = stdin.readline(42)
+    commit = first.decode("ascii", "replace").strip()
+    if not SHA_RE.fullmatch(commit) or not first.endswith(b"\n"):
+        raise Refused("the first line of standard input must be the 40-hex commit SHA")
+    with tempfile.TemporaryDirectory(prefix="aip-site-deploy-") as tmp:
+        work = Path(tmp)
+        manifest_path, manifest_sha = reviewed_manifest(commit, github_api, github_raw, work)
+        try:
+            manifest = json.loads(manifest_path.read_text())
+            uploader.check_manifest(manifest)
+        except (ValueError, uploader.Refused) as exc:
+            raise Refused(f"the manifest at {commit} is not valid ({exc})") from None
+        dist = work / "dist"
+        dist.mkdir()
+        unpack(_Bounded(stdin, MAX_INPUT), manifest, dist)
+        try:
+            files = uploader.reviewed_files(dist, manifest_path)
+        except uploader.Refused as exc:
+            raise Refused(str(exc)) from None
+        print(f"aip-site-deploy: commit {commit} is on main; manifest sha256 {manifest_sha}; "
+              f"{len(files)} file(s) match it")
+        print(f"aip-site-deploy: uploader sha256 {hashlib.sha256((lib / 'scripts' / 'site-deploy.py').read_bytes()).hexdigest()}, "
+              f"worker sha256 {hashlib.sha256((lib / 'scripts' / 'site-worker.mjs').read_bytes()).hexdigest()}")
+        token, account = read_credentials(credentials)
+        uploader.deploy(uploader.Client(cloudflare_api or uploader.API_BASE, token, account), files)
+
+
+class _Bounded(io.RawIOBase):
+    """Reads at most `limit` bytes from a stream; more is an error."""
+    def __init__(self, stream, limit):
+        self._stream, self._left = stream, limit
+
+    def readable(self):
+        return True
+
+    def readinto(self, buffer):
+        if self._left <= 0:
+            if self._stream.read(1):
+                raise Refused("standard input is too large")
+            return 0
+        data = self._stream.read(min(len(buffer), self._left))
+        self._left -= len(data)
+        buffer[:len(data)] = data
+        return len(data)
+
+
+def main():
+    if len(sys.argv) != 1:
+        print("aip-site-deploy: takes no arguments; see the usage in the helper", file=sys.stderr)
+        return 1
+    try:
+        run(sys.stdin.buffer)
+    except Refused as exc:
+        print(f"aip-site-deploy REFUSED: {exc}", file=sys.stderr)
+        return 1
+    except Exception as exc:  # the uploader's own failures (RequestFailed, Refused) and anything else
+        name = exc.__class__.__name__
+        print(f"aip-site-deploy {'FAILED' if name == 'RequestFailed' else 'REFUSED'}: {exc}", file=sys.stderr)
+        return 2 if name == "RequestFailed" else 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
