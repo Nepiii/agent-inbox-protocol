@@ -113,7 +113,10 @@ for line in sys.stdin:
   AGENT_INBOX_BIN="$release" scripts/cargo.sh test --locked --features test-support --test cli_binary 2>&1 \
     | tee "$log.release" | grep -E '^test |^test result' \
     || { cat "$log.release" >&2; echo "the release binary failed the pilot path" >&2; exit 1; }
-  grep -qE '^test result: ok\. 1 passed; 0 failed; 0 ignored' "$log.release" \
+  # Every test of the file ran and passed: the pilot path and the agent path.
+  expected="$(grep -c '^#\[test\]' tests/cli_binary.rs)"
+  [ "$expected" -ge 2 ] || { echo "tests/cli_binary.rs lost a test" >&2; exit 1; }
+  grep -qE "^test result: ok\. $expected passed; 0 failed; 0 ignored" "$log.release" \
     || { cat "$log.release" >&2; echo "the release binary failed the pilot path" >&2; exit 1; }
 fi
 
