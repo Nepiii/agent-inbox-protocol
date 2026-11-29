@@ -8,7 +8,11 @@
 // - drafts never reach the sitemap, RSS, llms.txt or the blog index
 // - canonical URLs use the site's https origin (site-origin.mjs)
 // - option A, from build provenance: no build-only copyleft package and no sharp module
-//   in any build output, and every file in dist accounted for
+//   in any build output, and every file name in dist accounted for (by name and route
+//   pattern, not by content)
+// - the exact bytes: dist must match dist-manifest.json (SHA-256 of every file), the
+//   reviewed manifest that a deploy requires. `node scripts/check-build.mjs --write-manifest`
+//   rewrites it after an intended change, for review with that change.
 import fs from 'node:fs';
 import path from 'node:path';
 
@@ -109,8 +113,24 @@ for (const file of files) {
 }
 const clientModules = (provenance.client?.outputs ?? []).reduce((n, o) => n + o.inputs.length, 0);
 
+// The reviewed digest manifest: every file of dist and its SHA-256, nothing more or less.
+const manifestPath = path.resolve('dist-manifest.json');
+const built = Object.fromEntries(Object.entries(hashTree(dist)).sort(([a], [b]) => a.localeCompare(b)));
+if (process.argv.includes('--write-manifest')) {
+  fs.writeFileSync(manifestPath, JSON.stringify(built, null, 1) + '\n');
+  console.log(`check-build: wrote ${path.basename(manifestPath)} (${Object.keys(built).length} file(s))`);
+}
+let reviewed = {};
+try { reviewed = JSON.parse(fs.readFileSync(manifestPath, 'utf8')); } catch { errors.push('dist-manifest.json is missing or unreadable'); }
+for (const [rel, hash] of Object.entries(built)) {
+  if (!(rel in reviewed)) errors.push(`dist-manifest: ${rel} is built but not in the reviewed manifest`);
+  else if (reviewed[rel] !== hash) errors.push(`dist-manifest: ${rel} differs from the reviewed manifest`);
+}
+for (const rel of Object.keys(reviewed)) if (!(rel in built)) errors.push(`dist-manifest: ${rel} is in the reviewed manifest but not built`);
+const manifestDigest = crypto.createHash('sha256').update(fs.existsSync(manifestPath) ? fs.readFileSync(manifestPath) : '').digest('hex');
+
 if (errors.length) {
   console.error(`check-build FAILED (${errors.length}):\n- ${errors.join('\n- ')}`);
   process.exit(1);
 }
-console.log(`check-build: ${html.length} page(s) ok; static third-party scan clean; internal links resolve; no drafts; provenance: ${clientModules} client module(s), no build-only copyleft or sharp module in any output, all ${files.length} dist file(s) accounted for`);
+console.log(`check-build: ${html.length} page(s) ok; static third-party scan clean; internal links resolve; no drafts; provenance: ${clientModules} client module(s), no build-only copyleft or sharp module in any output, all ${files.length} dist file name(s) accounted for; dist matches dist-manifest.json byte for byte (sha256 ${manifestDigest})`);

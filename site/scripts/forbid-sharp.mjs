@@ -1,8 +1,9 @@
 // Loaded with `node --import` around the Astro build. sharp (and its LGPL
 // libvips binaries) is an optional Astro dependency that this site never uses:
-// the passthrough image service is configured. If anything resolves it during
-// the build, the build fails, so "installed but never executed" is checked on
-// every build, not assumed.
+// the passthrough image service is configured. The audited install does not
+// install sharp or any @img package at all (npm_not_installed in
+// scripts/dependency-policy.json), so the build has nothing to load. This guard
+// is a second line: if anything asks for sharp by name, the build fails.
 import { register, createRequire } from 'node:module';
 
 const FORBIDDEN = request =>

@@ -63,7 +63,34 @@ test('every dist file must be accounted for', () => {
   assert.match(checkFileSet({ ...dist, 'og.png': 'changed' }, p, pub).join('\n'), /og\.png differs from public/);
 });
 
-test('the sharp guard stops a build process that tries to load sharp, by require and by import', async () => {
+test('sharp and its @img packages are not installed: nothing in the build can load them', async () => {
+  const fs = await import('node:fs');
+  const site = new URL('..', import.meta.url).pathname;
+  // the audited install (scripts/dependency_audit.py --install-npm) withholds them
+  const found = [];
+  const walk = dir => {
+    if (!fs.existsSync(dir)) return;
+    for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+      if (!e.isDirectory() || e.name.startsWith('.')) continue;
+      const scoped = e.name.startsWith('@') ? fs.readdirSync(`${dir}/${e.name}`).map(n => `${e.name}/${n}`) : [e.name];
+      for (const name of scoped) {
+        if (name === 'sharp' || name.startsWith('@img/')) found.push(`${dir}/${name}`);
+        walk(`${dir}/${name}/node_modules`);
+      }
+    }
+  };
+  walk(`${site}node_modules`);
+  assert.deepEqual(found, []);
+  const { spawnSync } = await import('node:child_process');
+  const resolve = spawnSync(process.execPath, ['-e', "require.resolve('sharp')"], { cwd: site, encoding: 'utf8' });
+  assert.notEqual(resolve.status, 0);
+  assert.match(resolve.stderr, /Cannot find module 'sharp'/);
+  // control: the same lookup finds a package that is installed, so the failure above is absence
+  const control = spawnSync(process.execPath, ['-e', "require.resolve('three')"], { cwd: site, encoding: 'utf8' });
+  assert.equal(control.status, 0, control.stderr);
+});
+
+test('the sharp guard, a second line, refuses the name by require and by import', async () => {
   const { spawnSync } = await import('node:child_process');
   const guard = new URL('./forbid-sharp.mjs', import.meta.url).pathname;
   for (const code of ["require('sharp')", "import('sharp').then(() => process.exit(0), e => { console.error(e.message); process.exit(1); })"]) {
@@ -71,8 +98,7 @@ test('the sharp guard stops a build process that tries to load sharp, by require
     assert.notEqual(run.status, 0, code);
     assert.match(run.stderr, /forbid-sharp: the build tried to load "sharp"/, code);
   }
-  // control: without the guard, resolving sharp from the site works, so the refusal above
-  // comes from the guard and not from a missing package
-  const plain = spawnSync(process.execPath, ['-e', "require.resolve('sharp')"], { cwd: new URL('..', import.meta.url).pathname, encoding: 'utf8' });
-  assert.equal(plain.status, 0, plain.stderr);
+  // control: the guard lets an installed package load
+  const ok = spawnSync(process.execPath, ['--import', guard, '-e', "require('three')"], { cwd: new URL('..', import.meta.url).pathname, encoding: 'utf8' });
+  assert.equal(ok.status, 0, ok.stderr);
 });

@@ -89,6 +89,7 @@ class Options:
         # Tests only: a local registry on 127.0.0.1 serving synthetic tarballs.
         self.npm_registry = npm_registry or NPM_REGISTRY
         self.npm_keep_dir = None  # set by install_npm: where verified tarball bytes are kept
+        self.npm_not_installed = frozenset()  # set by install_npm: names whose bytes are not kept
         if self.npm_registry != NPM_REGISTRY and not re.fullmatch(r"http://127\.0\.0\.1:\d+/", self.npm_registry):
             raise ValueError("npm_registry override is for a local test registry only")
 
@@ -163,6 +164,7 @@ def load_policy(opts):
         exceptions = policy["recognised_exceptions"]
         overrides = policy["python_licence_overrides"]
         npm_build_only = policy["npm_build_only_packages"]
+        npm_not_installed = policy["npm_not_installed"]
         for group in (allowed, unmodified_only, recognised, exceptions):
             assert isinstance(group, list) and all(isinstance(x, str) for x in group)
         assert allowed and isinstance(overrides, dict)
@@ -180,6 +182,13 @@ def load_policy(opts):
                 assert isinstance(name, str) and NPM_NAME_RE.fullmatch(name), f"not an exact npm name: {name!r}"
                 assert name not in seen, f"{name} listed twice"
                 seen.add(name)
+        # Exactly named packages that stay in the audited lock (npm always records an optional
+        # dependency there) but are never installed: their verified bytes are not handed to npm,
+        # and the installed tree is checked for their absence.
+        assert isinstance(npm_not_installed, list)
+        for name in npm_not_installed:
+            assert isinstance(name, str) and NPM_NAME_RE.fullmatch(name), f"not an exact npm name: {name!r}"
+        assert len(set(npm_not_installed)) == len(npm_not_installed), "npm_not_installed lists a name twice"
     except Exception as exc:  # noqa: BLE001 - any defect in the policy file fails closed
         raise ToolFailure(f"licence policy {POLICY_FILE} is missing or invalid: {exc}") from exc
     # "allowed" applies to every ecosystem. "crates_allowed" adds the licences accepted
@@ -197,7 +206,7 @@ def load_policy(opts):
     return {"allowed": general, "recognised": known | crates_only,
             "crates_allowed": general | crates_only, "crates_recognised": known,
             "unmodified_only": crates_only, "exceptions": set(exceptions), "overrides": overrides,
-            "npm_build_only": npm_extra}
+            "npm_build_only": npm_extra, "npm_not_installed": frozenset(npm_not_installed)}
 
 
 def npm_licence_allowed(name, licence, policy):
@@ -814,7 +823,8 @@ def read_npm_tarball(opts, entry):
     digest = base64.b64encode(hashlib.sha512(data).digest()).decode()
     if f"sha512-{digest}" != entry.integrity:
         raise Finding(f"{entry.key}: tarball does not match the locked sha512 integrity")
-    if opts.npm_keep_dir is not None:  # install_npm installs from exactly these verified bytes
+    if opts.npm_keep_dir is not None and entry.name not in opts.npm_not_installed:
+        # install_npm installs from exactly these verified bytes; never-installed packages are left out
         (Path(opts.npm_keep_dir) / f"{hashlib.sha512(data).hexdigest()}.tgz").write_bytes(data)
     # npm strips the single top-level directory of a tarball: usually "package/",
     # but e.g. @types packages use their own name. Every member must share it.
@@ -888,6 +898,14 @@ def check_npm_presence(manifest, entries):
         raise Finding(f"{NPM_LOCK} omits declared dependencies: " + ", ".join(missing[:10]))
 
 
+def check_not_installed_optional(entries, not_installed):
+    """A never-installed package must be optional wherever it appears in the lock, so npm skips it
+    when its bytes are withheld; a required package cannot be left out this way."""
+    required = sorted(e.key for e in entries if e.name in not_installed and e.raw.get("optional") is not True)
+    if required:
+        raise Finding(f"{NPM_LOCK}: never-installed package(s) are not optional: " + ", ".join(required[:10]))
+
+
 def audit_npm(opts, policy):
     entries = parse_npm_lock(opts)
     manifest = json.loads((opts.root / NPM_MANIFEST).read_text())
@@ -907,6 +925,7 @@ def audit_npm(opts, policy):
         raise Finding(f"{NPM_LOCK}: dependency declarations differ from the verified tarball for "
                       + ", ".join(sorted(unbound)[:10]))
     check_npm_presence(manifest, entries)
+    check_not_installed_optional(entries, policy["npm_not_installed"])
     check_npm_closure(opts)  # version ranges, now over declarations bound to the artifacts
     for (name, version, _), (licence, _) in verified.items():
         if not npm_licence_allowed(name, licence, policy):
@@ -936,6 +955,7 @@ def install_npm(opts):
         keep = work / "verified"
         keep.mkdir()
         opts.npm_keep_dir = keep
+        opts.npm_not_installed = load_policy(opts)["npm_not_installed"]
         try:
             audit(opts)
         finally:
@@ -958,8 +978,10 @@ def install_npm(opts):
 
 
 def check_installed(opts):
-    """After `npm ci`, every installed package must be an audited lock entry, at the same path and version."""
+    """After `npm ci`, every installed package must be an audited lock entry, at the same path and
+    version, and no never-installed package may be present."""
     entries = {e.key: e for e in parse_npm_lock(opts)}
+    not_installed = load_policy(opts)["npm_not_installed"]
     site = opts.root / Path(NPM_MANIFEST).parent
     installed = []
 
@@ -979,6 +1001,8 @@ def check_installed(opts):
         if path.is_symlink() or not path.is_dir():
             raise Finding(f"installed tree: {key} is not a regular package directory")
         installed.append(key)
+        if key.rsplit("node_modules/", 1)[1] in not_installed:
+            raise Finding(f"installed tree: {key} is installed although the policy says it never is")
         entry = entries.get(key)
         try:
             manifest = json.loads((path / "package.json").read_text())
@@ -990,7 +1014,9 @@ def check_installed(opts):
         walk(path / "node_modules", f"{key}/node_modules/")
 
     walk(site / "node_modules", "node_modules/")
-    print(f"dependency audit: installed tree: {len(installed)} package(s), all in the audited lock")
+    withheld = sum(1 for e in entries.values() if e.name in not_installed)
+    left_out = f"; {withheld} never-installed package(s) of the lock absent" if withheld else ""
+    print(f"dependency audit: installed tree: {len(installed)} package(s), all in the audited lock{left_out}")
 
 
 # ----------------------------------------------------------------------- OSV
