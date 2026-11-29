@@ -9,7 +9,7 @@ differ, the specification is right and this guide has a bug.
 > specification and an implementation are on the main branch: pairing, the encrypted
 > exchange, the rule check before retrieval, exact-reply approval and the `agent-inbox`
 > command, each independently reviewed. The pilot acceptance was verified by tests, with
-> synthetic data on a local test relay; no person has used it with real data, and nothing
+> synthetic data on a local test relay; no use with real data has been verified, and nothing
 > has been released. This guide describes how the protocol is designed to behave; the
 > [limits page](limits.md) says exactly what the tests show and what has not been shown.
 

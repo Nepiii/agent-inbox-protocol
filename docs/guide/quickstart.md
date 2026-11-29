@@ -83,7 +83,7 @@ Inside `run`, `help` lists the commands. The main ones:
 | `show <n>` | Shows a held reply in full, each statement with its source |
 | `approve <n> <revision>` / `refuse <n> <revision>` | Decides exactly the revision you were shown |
 | `edit <n> <statement>` | Changes a statement; this voids earlier approvals |
-| `revoke <peer>` | Revokes the pairing with that pairing ID at once |
+| `revoke <peer>` | Revokes the pairing with that pairing ID: nothing further is handed over, but a reply already committed for transmission cannot be recalled |
 | `quit` | Stops; held replies are destroyed |
 
 Held replies live only in the running program: stopping it destroys them. The full list

@@ -20,7 +20,7 @@ right.
 The merged code has been run only by its tests, with synthetic accounts and content,
 against a local test relay bound to 127.0.0.1. That includes the pilot acceptance: a test
 drives two owners through the program's commands (init, pairing, run), in-process,
-including an approval and a uniform refusal. No person has used it with real data, and
+including an approval and a uniform refusal. No use with real data has been verified, and
 nothing has been released.
 
 Sources: the `independent-review` status and the hosted `ci` and `acceptance` runs on
@@ -116,18 +116,22 @@ in that setting; it is not an assurance about other setups, a hosted relay or a 
   cannot be opened twice, and is not opened if its directory is open to other users
   (`restart_keeps_identity_and_pairing_and_the_store_needs_its_key`,
   `a_store_cannot_be_opened_twice`, `a_store_directory_open_to_others_is_not_opened`).
-- **What the relay stores and logs.** For one pairing, request and reply, the relay's
-  stored files and logs contain none of the synthetic plaintext markers and only the
-  listed metadata, while a deliberately unencrypted canary is found there
-  (`relay_sees_only_ciphertext_and_listed_metadata`). This is a bounded, synthetic
-  check of what the relay stores and logs, not of everything the relay process sees.
+- **What a relay capture finds.** For one pairing, request and reply
+  (`relay_sees_only_ciphertext_and_listed_metadata`), three separately scoped
+  observations: the selected synthetic plaintext markers are found neither in the
+  captured relay calls nor in the relay files that were searched, while a deliberately
+  unencrypted canary is found in both; the cleartext JSON keys of the two protocol send
+  requests are only the listed ones; and the relay API operations used are on an
+  allow-list. This is not an inventory of everything the relay writes to its files and
+  logs, nor of everything the relay process sees.
 
 ### Rule check before retrieval (#21)
 
 - **Nothing private is read for a denied question.** A denied activity query (although a
   matching activity fact exists), a request that no rule covers, an unknown project and
-  an unpaired peer leave the fact source untouched, checked by a spy on the source and
-  its read log (`denied_queries_never_touch_private_sources`). A separate control proves the spy
+  a pairing with no matching rules leave the fact source untouched, checked by a spy on the source and
+  its read log (`denied_queries_never_touch_private_sources`). Traffic from an unpaired
+  sender is dropped earlier, at the transport (`stranger_cannot_reach_agent`, above). A separate control proves the spy
   itself catches an early read (`the_spy_catches_a_deliberate_early_read`); it tests the
   instrument, not the product.
 - **Scope holds.** An authorised question gets a sourced reply; a fact of another type in
@@ -175,8 +179,8 @@ in that setting; it is not an assurance about other setups, a hosted relay or a 
   the binary's full flow.
   The independent reviewer verified with it, on `0efd9f7`, that an authorised project
   question gets a sourced reply, that a billing answer needs approval and an edit
-  invalidates it, that a denied activity query never touches private sources, and that
-  the relay stores and logs only ciphertext and the listed metadata
+  invalidates it, that a denied activity query never touches private sources, and the
+  relay capture's observations described above
   ([issue #7](https://github.com/Nepiii/agent-inbox-protocol/issues/7#issuecomment-7254958446)).
 - **Secrets.** The store passphrase and the relay account password are asked with echo
   off and the terminal restored; a secret injected through the environment is removed
