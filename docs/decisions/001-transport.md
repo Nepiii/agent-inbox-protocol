@@ -1,7 +1,8 @@
 # Decision 001: encrypted transport for the pilot
 
 Status: **proposed**. Provisional until the Product Lead and the owner accept it and the
-reviewer has checked its claims. Sources retrieved 2026-11-28. Synthetic data only.
+reviewer has checked its claims. Sources retrieved 2026-11-28; section 5a and the SDK
+row of section 3 updated 2026-11-29. Synthetic data only.
 
 This record is a merge condition for the transport implementation (issue #4). It
 compares three realistic options. It is not a defence of the option already in the spec:
@@ -52,7 +53,7 @@ From the spec ([protocol v0.1](../spec/v0.1/protocol.md)) and issue #4:
 | What the relay sees (N5) | Sender user ID, room, membership, timestamps, sizes, device keys, IPs (spec section 9). The sender of every message is in cleartext. | "The backend operator can observe topic identifiers, request timing, request size, and client connection metadata" ([trust boundary](https://xmtp.org/protocol/security/#trust-boundary)). MLS framing hides the sender and content of group messages, but per the [same page](https://xmtp.org/protocol/security/#user-anonymity) the backend sees Welcome recipients ("how many groups a user was invited to"), validates identity updates and key packages (so it holds the public identity log), and can "analyze query patterns per IP address"; "query patterns can reveal relationships". No per-message sender in cleartext, unlike Matrix. | No relay, so no relay metadata. Each peer learns the other's IP address and online times. Any rendezvous or NAT-traversal server that is needed sees connection metadata. |
 | Store and forward (N2) | Yes. The homeserver keeps room events, and pending to-device messages "until they are successfully delivered" ([send-to-device](https://spec.matrix.org/v1.19/client-server-api/#send-to-device-messaging)). Retention is server configuration. | Yes. The backend "provides ordered storage and delivery" ([overview](https://xmtp.org/protocol/overview/)); durable state is in PostgreSQL and retention is configured per envelope kind ([deployment](https://xmtp.org/deploy/overview/), [operations](https://xmtp.org/specs/ops-backend-operations/#1-retention)). | Not by itself. An authenticated session exists only while both ends are connected, so there is no durability for an absent recipient. It can be added with a mailbox or relay service and a protocol for encrypting to an absent peer; established ones exist, and adopting one amounts to choosing a relay-based option like the other two. Not evaluated further. |
 | Identity and verification (N3) | A device has an Ed25519 key that signs its other keys; out-of-band [device verification](https://spec.matrix.org/v1.19/client-server-api/#device-verification) is specified. Matrix now prefers [cross-signing](https://spec.matrix.org/v1.19/client-server-api/#cross-signing): an account identity signs its devices. The spec pins that identity and one device (section 5). | An inbox ID with linked identities (Ethereum accounts, smart-contract wallets, passkeys) and up to 10 installations, each with its own keys; an identity can authorise a new installation ([identity](https://xmtp.org/protocol/identity/), [inboxes](https://xmtp.org/sdk/inboxes/)). Pinning the inbox ID is natural; pinning a single installation and stopping on a new one would be our own rule on top. The agent would also hold a wallet or passkey key. Not examined: how a group admits a new installation. | Pin the peer's static public key. Simple and exact. A key change is a new peer. |
-| SDK availability and maturity (N4, N6) | Stable releases on crates.io: [`matrix-sdk-crypto` 0.19.1](https://github.com/matrix-org/matrix-rust-sdk/releases/tag/matrix-sdk-0.19.1) (2026-09-18) and `matrix-sdk-sqlite` 0.19.1, the latter with an encrypted SQLite key store. The functions T7 needs exist in that source; this shows feasibility only (section 5). | Self-hosted variant: GitHub releases of [xmtp/libxmtp](https://github.com/xmtp/libxmtp/releases) tag the backend `backend-8.0.0-rc1` (2026-10-07) to `rc4` (2026-10-20) and `rc5` (2026-11-16), all marked pre-release. npm dist-tags for `@xmtp/node-sdk`: `latest` 6.1.1, `prerelease` 8.0.0-rc5. The [migration guide](https://xmtp.org/get-started/migrate-to-self-hosted/) says the new SDKs "use a backend that you operate" which "does not join or copy the previous XMTP network", so 6.1.1 and 8.0.0 are different networks. For Rust: the workspace manifest at tag `backend-8.0.0-rc5` (commit `690af7ce11`) sets `publish = false`, so the v8 crates (`xmtp_mls`, `xmtp_id`, ...) are not on crates.io and a build would pin a git revision. (A crate named `xmtp` 0.9.3 on crates.io is a third-party client from another repository; not evaluated.) T7 equivalents not examined. | Libraries exist for the channel. Not evaluated. |
+| SDK availability and maturity (N4, N6) | Stable releases on crates.io. **Pinned now: `matrix-sdk-crypto`, `-common` and `-sqlite` 0.20.0** (released 2026-11-25), moved from 0.19.1 (2026-09-18) because of a SQLite advisory (section 5a). `matrix-sdk-sqlite` provides an encrypted SQLite key store. The functions T7 needs exist in that source; this shows feasibility only (section 5). | Self-hosted variant: GitHub releases of [xmtp/libxmtp](https://github.com/xmtp/libxmtp/releases) tag the backend `backend-8.0.0-rc1` (2026-10-07) to `rc4` (2026-10-20) and `rc5` (2026-11-16), all marked pre-release. npm dist-tags for `@xmtp/node-sdk`: `latest` 6.1.1, `prerelease` 8.0.0-rc5. The [migration guide](https://xmtp.org/get-started/migrate-to-self-hosted/) says the new SDKs "use a backend that you operate" which "does not join or copy the previous XMTP network", so 6.1.1 and 8.0.0 are different networks. For Rust: the workspace manifest at tag `backend-8.0.0-rc5` (commit `690af7ce11`) sets `publish = false`, so the v8 crates (`xmtp_mls`, `xmtp_id`, ...) are not on crates.io and a build would pin a git revision. (A crate named `xmtp` 0.9.3 on crates.io is a third-party client from another repository; not evaluated.) T7 equivalents not examined. | Libraries exist for the channel. Not evaluated. |
 | Local relay for the pilot (N5) | Expected, not yet shown. A homeserver configured for the client API with end-to-end encryption endpoints should suffice. Candidate: Synapse 1.165.0, subject to section 4 item 5. Whether our traffic works against it, or against any other server, is untested until #4; no interoperability claim is made. | Documented: one backend binary plus PostgreSQL 17 or later ([deployment](https://xmtp.org/deploy/overview/)). Pre-release. Not tried here. | Not applicable. NAT traversal between two home networks usually needs a rendezvous or relay server anyway. |
 | Public security reviews found | [Least Authority, final report of 30 March 2022](https://leastauthority.com/static/publications/LeastAuthority-Matrix_vodozemac_Final_Audit_Report.pdf), covers `vodozemac` as of then, not the version pinned today. **No public audit applicable to `matrix-sdk-crypto` was found** in the sources searched (Matrix blog, Least Authority publications, the crate's documentation); others may exist. | [NCC Group public report of 9 December 2024](https://www.nccgroup.com/research/public-report-xmtp-mls-implementation-review/), a review of XMTP's MLS implementation on selected 2024 commits of `libxmtp`. It does not cover the current v8 SDK or the self-hosted backend, for which no review was found. More recent than the vodozemac report. | Not evaluated. |
 | Maintenance (GitHub repository metadata, 2026-11-28) | `matrix-org/matrix-rust-sdk` last pushed 2026-11-27, `matrix-org/vodozemac` 2026-11-24; neither archived. | `xmtp/libxmtp`, which holds SDK and self-hosted backend, last pushed 2026-11-28; not archived. The backend has no separate repository. | Not evaluated. |
@@ -84,8 +85,9 @@ These are accepted for the pilot and must not be described as strengths.
 ## 5. T7 on the pinned SDK: what was found
 
 Found on 2026-11-28 with `matrix-sdk-crypto` 0.19.1 and synthetic accounts on a local
-relay, while building #4. The tests are on the #4 branch and are not merged; until that
-pull request is reviewed, treat this section as the author's report.
+relay, while building #4. **Everything in this section, including the evidence table,
+was produced on 0.19.1 and is kept as the historical record.** The pin is now 0.20.0;
+what was shown again on it, and how, is in section 5a.
 
 **Finding 1: the per-event verdict covers cross-signing only.** The spec first pinned a
 device key and marked that device as verified locally. With that, the SDK decrypts and
@@ -129,13 +131,69 @@ unreadable marks halt the pairing.
 metadata (section 3, and now the verification signatures); and denial of service by the
 relay or by anyone who can reset an account.
 
-| Evidence | Status |
+| Evidence (0.19.1, historical) | Status |
 |---|---|
-| T7 with cross-signing (N4) | Run in pull request #17 at `4a6d770` on Tuwunel 1.9.4 and independently rerun by the reviewer; **not accepted as demonstrating full T7**; a revised head is pending after review findings. What ran: correct peer and room accepted; wrong master key, wrong device key, substituted keys, hidden second device, visible second device, identity reset, third room member, moved, tampered, unencrypted, replayed and reordered events refused; room keys sent to exactly the pinned device; missing or damaged replay state not loaded. The decision that refuses a wrong or empty recipient set is covered by unit tests only. |
-| Encrypted SQLite store (N6) | Run in #17 at `4a6d770` on Tuwunel 1.9.4 and passed on the reviewer's rerun: the store opens only with its passphrase; same identity and working pairing after restart. This does not validate the durability of all replay state; revised head pending. |
-| Relay under test (N5) | **Tuwunel 1.9.4** (Apache-2.0, pinned release binary with pinned SHA-256, bound to 127.0.0.1) is the server all evidence in #17 was produced on. What the capture test measured there: for one pairing, request and reply, none of the synthetic envelope plaintext markers appears in the recorded traffic or in the relay files that were searched, while a deliberately unencrypted canary message is found in both. It does not establish in general that the relay stores and returns only ciphertext. **Synapse 1.165.0 only:** findings 1 and 3 above were first observed there, before the switch, and so was the remark that the first identity upload needed no password; the password behaviour has not been checked on Tuwunel. Finding 1 concerns a trust model that was then dropped, so it was not re-run. Synapse's licence is not approved (section 4 item 5) and no Synapse file is in the repository. Nothing is claimed for any other server, and no test compares two servers. |
-| Dependency licences (N7) | **Open.** With the policy on `main` after #15 (Unicode-3.0, Zlib, BSL-1.0 and CDLA-Permissive-2.0 allowed), the draft lockfile on the #4 branch is still refused for 7 crates under MPL-2.0 that the Matrix SDK itself depends on (`as_variant`, `eyeball`, `eyeball-im`, `readlock`, `readlock-tokio`, `imbl`, `imbl-sized-chunks`). Whether MPL-2.0 is admitted for unmodified dependencies is a licence-policy decision for the owner. The lockfile is a draft and is not accepted by this record; #4 cannot merge before the decision, and those crates are never patched or vendored. |
+| T7 with cross-signing (N4) | **Verified by the independent reviewer on pull request #17 at `28771e6`**, with `matrix-sdk-crypto` 0.19.1 and synthetic accounts on Tuwunel 1.9.4 bound to loopback; the reviewer reran formatting, lints and all 13 unit and 34 relay tests. Shown there: an event is accepted only on the library's verdict for a device signed through a validated chain to the pinned peer identity, and that chain is checked on the relay's current answer, not on what the library remembers; the session key must have arrived directly from the pinned device (no imported or forwarded key); the recipients the library chose for a room key are inspected before anything is sent, and must be exactly the pinned device. Refused in the tests: wrong master key, device key or device ID; substituted, rejected or incomplete key answers; a second device, hidden or visible; a replaced identity; a third room member; a room from an earlier pairing; moved, tampered, unencrypted, replayed and reordered events. The agent's own identity is not replaced or republished on a foreign, malformed or failed answer. The branch that refuses a wrong or empty recipient set is covered by unit tests only, and no test stops the process in the middle of a write. |
+| Encrypted SQLite store (N6) | Verified by the reviewer on #17 at `28771e6`: the store rejects a wrong passphrase, and after a restart the agent has the same identity and a working pairing. One writer per store; missing or damaged local state is refused. |
+| Relay under test (N5) | **Tuwunel 1.9.4** (Apache-2.0, pinned release binary with pinned SHA-256, bound to 127.0.0.1) is the server all evidence in #17 was produced on. The capture test is **bounded and synthetic**: for one pairing, request and reply, none of the synthetic envelope plaintext markers appears in the recorded traffic or in the relay files that were searched, while a deliberately unencrypted canary message is found in both. It is not a general assurance about what a relay stores, about a hosted relay, or about a release. **Synapse 1.165.0 only:** findings 1 and 3 above were first observed there, before the switch, and so was the remark that the first identity upload needed no password; the password behaviour has not been checked on Tuwunel. Finding 1 concerns a trust model that was then dropped, so it was not re-run. Synapse's licence is not approved (section 4 item 5) and no Synapse file is in the repository. Nothing is claimed for any other server, and no test compares two servers. |
+| Dependency licences (N7) | **Open** (see also section 5a for the tree on 0.20.0). With the policy on `main` after #15 (Unicode-3.0, Zlib, BSL-1.0 and CDLA-Permissive-2.0 allowed), the draft lockfile on the #4 branch is still refused for 7 crates under MPL-2.0 that the Matrix SDK itself depends on (`as_variant`, `eyeball`, `eyeball-im`, `readlock`, `readlock-tokio`, `imbl`, `imbl-sized-chunks`). Whether MPL-2.0 is admitted for unmodified dependencies is a licence-policy decision for the owner. The lockfile is a draft and is not accepted by this record; #4 cannot merge before the decision, and those crates are never patched or vendored. |
 | XMTP hands-on | Not done. Everything in the XMTP column is from its documentation and repository, not from running it. |
+
+## 5a. The pin moved to 0.20.0 (2026-11-29)
+
+**Why.** [RUSTSEC-2026-0459](https://rustsec.org/advisories/RUSTSEC-2026-0459.html)
+(CVE-2026-119375): SQLite before 3.54.0 can return uninitialised page-cache memory when
+a database is opened together with a crafted write-ahead log whose page size differs.
+The vector is local; per the advisory, it applies when a less trusted party can write
+the database and its write-ahead log before the process opens them. `matrix-sdk-sqlite`
+0.19.1 builds SQLite from the source bundled in `libsqlite3-sys` 0.38.2 (SQLite 3.53.x),
+and the store uses a write-ahead log. Whether that condition could be met on a pilot
+machine was not established; the advisory fails the dependency gate either way. A lock-file-only fix does not
+exist: 0.19.1 requires `rusqlite` ^0.40.2, which requires `libsqlite3-sys` ^0.38.1.
+`matrix-sdk-sqlite` 0.20.0 requires `rusqlite` ^0.41.1, hence `libsqlite3-sys` 0.39.1
+with SQLite 3.54.1. Other options (another store backend, linking a system SQLite,
+waiting for a 0.19.x release) were rejected by the Product Lead. `ruma` moved from 0.17
+to 0.18 with it; the agent needed no source change.
+
+**Treated as a new pin.** The findings of section 5 were made on 0.19.1. On 0.20.0 each
+is now a test that observes the library itself, not the agent's defences, so that it
+fails if the library changed in either direction (`tests/sdk_findings.rs`, synthetic
+accounts on Tuwunel 1.9.4):
+
+| | Observed on 0.20.0 |
+|---|---|
+| F1 (finding 1) | A device marked verified locally but not cross-signed gives `Unverified(UnsignedDevice)`. |
+| F2 (finding 2) | The `CrossSigned` requirement admits a device of an identity nobody verified (`Unverified(UnverifiedIdentity)`); a session started after the identity was verified gives `Verified`. |
+| F3 (finding 3) | A replayed room event, unchanged or under a new event ID, decrypts again. |
+| F4 | A key answer in which the device's key fails its owner's signature is not taken; the library keeps its earlier copy. |
+| F5 | `OnlyTrustedDevices` sends the room key only to the owner-signed device of a verified user, not to its unsigned second device. `AllDevices` sends it to both. (What else, if anything, reaches the unsigned device is not asserted.) |
+
+Also seen, not asserted by a test: a session received *before* the sender's identity
+was verified still decrypts as `Unverified(UnverifiedIdentity)` afterwards. The agent
+verifies the peer before any session exists, so this does not reach it. Whether 0.19.1
+behaved the same was not checked.
+
+The upstream changelogs for 0.20.0 were read (the crypto one from the tagged source,
+since the crate archive ships none). Near our use: cross-signing bootstrap now goes
+through a new `reset_cross_signing`; imported room keys under `CrossSignedOrLegacy`
+(the agent refuses imported sessions and uses `CrossSigned`); event-cache schema
+changes in the SQLite crate, which the crypto store does not use. No change to the
+crypto store's format is listed.
+
+**Stores.** Pilot stores are created fresh on 0.20.0. Opening a store made by 0.19.1 is
+not tested and not claimed. Independently of the version, on Linux (the pilot
+platform; the checks need Unix ownership and modes and are not made on other
+platforms), the store directory is now created for its owner only, and the agent
+refuses, before anything is opened or asked of the relay, a store path that goes
+through a link, a store directory that group or others can enter, a file in it that
+another user made or that has a second name (a hard link), and a directory above it
+that someone else could use to swap the store.
+
+| Evidence (0.20.0) | Status |
+|---|---|
+| T7, store and SDK findings on the new pin | **Author's report; under independent review** on pull request #17 at `cc8d7118`, run on the author's machine against Tuwunel 1.9.4: 20 unit, 35 relay, 4 library-behaviour (F1 to F5) and the SQLite version test pass. |
+| Linked SQLite | 3.54.1, read from the library at run time; a test fails below 3.54.0. |
+| Dependency gate | The audit of draft #27 at `501b91f` passes on the 0.20.0 tree: 323 crates.io packages verified, no advisories. The MPL-2.0 set is unchanged by the move (the same seven crates, same versions); its admission is still the owner's decision. |
 
 ## 6. When to reopen
 
@@ -144,7 +202,8 @@ relay or by anyone who can reset an account.
 - The #4 tests show the pinned Matrix SDK does not meet T7.
 - The pilot needs a hosted relay or multi-device agents: both weaken Matrix's position
   (metadata; cross-signing) relative to XMTP.
-- A published audit or a serious advisory changes the picture for either stack.
+- A published audit or a serious advisory changes the picture for either stack (an
+  advisory already moved the pin once; section 5a).
 - No relay acceptable under the test-tool policy can be found for Matrix.
 
 To keep reopening cheap, the contract is already split: spec sections 5 to 8 (envelope,

@@ -509,12 +509,75 @@ state, in this order, and yields exactly one result:
   the library has taken the snapshot inside that section. There is no queue of gated
   plaintext replies: anything waiting to be sent is either a release item that has not
   yet passed the gate, or ciphertext.
+- G10a. **After the hand-over.** From the moment the library has taken the snapshot the
+  agent retains no plaintext of that reply and no approval record for it, whatever
+  happens next: the ciphertext may be stored and delivered later, or it may turn out
+  that it could not be stored. In neither case is the reply encrypted or released a
+  second time. If the ciphertext could not be stored, or the hand-over was abandoned
+  after the library had taken the snapshot, the owner is told that the outcome is
+  uncertain, never that nothing was handed over. "Retains" is about what the agent
+  keeps and could use again: the item on the desk, its record, anything a retry would
+  read. It does not describe the library's own working memory during the encryption.
+  Before the library has taken the snapshot, there are two cases. A transient failure
+  (the relay cannot be reached) or an abandoned attempt leaves the item and its
+  approval record as they were, to be put through the gate again. If the attempt finds
+  that `expiresAt` has passed or that the pairing or its session binding no longer
+  holds, the item is destroyed under G1 or G2 and nothing is sent. Delivery of the
+  ciphertext to the relay is not part of the critical section and MUST NOT be waited
+  for inside it.
+- G10b. **Undelivered ciphertext.** Encrypted events that the relay has not yet accepted
+  are kept at rest only in the agent's encrypted local store (section 4): no other
+  file holds the queue or any part of it. An entry holds the
+  encrypted event for the paired device and what is needed to route it (pairing, room,
+  transaction ID, deadline); it never holds plaintext, keys or fact text. An entry is
+  deleted when the relay confirms delivery, when its deadline is reached, and when its
+  pairing is revoked or halted. The deadline of a reply or refusal is the `expiresAt`
+  of the request it answers. The deadline of the agent's own request is that request's
+  `expiresAt`; a request is not encrypted at or after it. An event with no usable
+  request deadline (`received`, `unsupported`) has a deadline 5 minutes after it was
+  encrypted. An entry is deleted from the store before the agent forgets it, and
+  writes of the queue reach the store in the order of the changes they record, also
+  when the step that asked for one is abandoned; so an interrupted deletion is made
+  again and a deleted entry cannot reappear after a restart. Once an entry is due, or
+  its pairing is revoked or halted, the agent begins no delivery of it and retries
+  none; the same holds after its deletion. This is a statement about what the agent
+  does, not about the network: a delivery that was already under way may have reached
+  the relay, and what the relay accepted cannot be recalled. The number of entries is bounded
+  (64 in the reference implementation); at the bound nothing further is handed over,
+  and replies stay held under G6 to G8. An entry that cannot be delivered MUST NOT stop
+  the agent from receiving.
 - G11. The bytes encrypted are the snapshot that was checked, for the pairing G1
   checked. The reply is not re-serialised, re-composed or re-read from an editable
   store between the check and the hand-over.
-- G12. A held item is re-evaluated whenever the owner approves or declines, when a rule
-  or the pairing changes, and at `expiresAt`. A uniform refusal sent by the gate is
-  itself subject to G1 and G2.
+- G12. A held item is re-evaluated whenever the owner approves or declines, when a rule,
+  a fact it uses or the pairing changes, and at `expiresAt`. A uniform refusal sent by
+  the gate is itself subject to G1 and G2. What "at `expiresAt`" means depends on
+  whether the owner's agent is running:
+  - G12a. **Running.** The agent keeps a timer for the earliest deadline among held
+    items and undelivered ciphertext (G10b). When a held item's `expiresAt` is reached,
+    or its pairing is revoked or halted, the item and its approval record are destroyed
+    at that moment, with no action by the owner and whether or not the relay can be
+    reached. Undelivered ciphertext is deleted from the store by the same timer at its
+    deadline, also while the agent is waiting for the relay in any other step. The
+    timer follows what is held and stored as it changes: an item or entry that appears
+    in the middle of a step is still destroyed at its own deadline. A halt or
+    revocation takes effect when it is found, before any further request to the
+    relay: from that moment nothing held or stored for the pairing is sent, and both
+    are destroyed without waiting for the step in which it was found to finish.
+    Receiving does not wait for a delivery or a hand-over to finish. This is the way an agent is meant to be run; deletion at the deadline
+    depends on it.
+  - G12b. **Not running.** In 0.1 held items and approval records exist only in the
+    memory of the running agent. Nothing held is written to disk. Stopping the agent,
+    or its failure, destroys every held item and every approval; the requester gets no
+    answer and has to ask again with a new request, and after a restart the owner has
+    no record of what was held. There is nothing held to restore or to delete at
+    start. This states a limit; it does not permit running without the timer. The
+    one thing that outlasts the process is undelivered ciphertext (G10b): an agent
+    that starts MUST delete every entry that is due or whose pairing is no longer
+    active before it asks the relay anything, so that this happens with the relay
+    unreachable. If the agent stops between a hand-over and its report to the owner,
+    the owner does not learn whether that reply was sent; the agent MUST NOT infer it
+    and MUST NOT compose the reply again from a repeated request (R6, R9).
 
 Once a reply is released it cannot be recalled; revocation stops everything after the
 commit point of the last release.
