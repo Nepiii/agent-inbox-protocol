@@ -398,6 +398,9 @@ pub struct GrantEnd {
     /// Questions whose write was still unconfirmed when the grant ended: its final
     /// report ([`Requester::settled_reports`]) follows once they settle (G7).
     pub pending: usize,
+    /// Answers whose write to the agent had begun before the grant ended: they are
+    /// handed off (H3; Product Lead, 2026-11-29).
+    pub handing: usize,
 }
 
 // ---- handles -----------------------------------------------------------------------------
@@ -569,11 +572,14 @@ struct GrantOutcomes {
     unsettled: Vec<(String, OffsetDateTime)>,
 }
 
-/// A grant's end whose final report waits for unconfirmed writes.
+/// A grant's end whose final report waits for unconfirmed writes. Everything is kept so
+/// that the report is counted from the queue as it is when the last write settles.
 #[derive(Clone, Debug)]
 struct PendingReport {
-    end: GrantEnd,
-    waiting: Vec<(String, OffsetDateTime)>,
+    grant: String,
+    peer: String,
+    handing: usize,
+    outcomes: GrantOutcomes,
 }
 
 /// The requester side of the agent interface, owned by the owner's runtime.
@@ -747,43 +753,18 @@ impl Requester {
         settle: impl Fn(&str) -> crate::owner::Settlement,
         now: OffsetDateTime,
     ) -> Option<GrantEnd> {
-        use crate::owner::Settlement;
         let g = self.grants.remove(grant)?;
-        let mut end = GrantEnd {
+        let outcomes = self.outcomes.remove(&g.id).unwrap_or_default();
+        let handing = self.drop_handles(|h| h.grant == g.id);
+        let report = PendingReport {
             grant: g.id.clone(),
             peer: g.peer.clone(),
-            queued: 0,
-            latest: None,
-            uncertain: 0,
-            pending: 0,
+            handing,
+            outcomes,
         };
-        let outcomes = self.outcomes.remove(&g.id).unwrap_or_default();
-        for (queue_id, until) in &outcomes.stored {
-            // A question with no queue identifier cannot be looked up: it is counted as
-            // waiting until its deadline, never as gone.
-            let waiting = queue_id
-                .as_deref()
-                .is_none_or(|q| matches!(settle(q), Settlement::Queued | Settlement::Pending));
-            if waiting && now < *until {
-                end.queued += 1;
-                end.latest = end.latest.max(Some(*until));
-            }
-        }
-        end.uncertain = outcomes.uncertain;
-        let mut waiting = Vec::new();
-        for (queue_id, until) in outcomes.unsettled {
-            match settle(&queue_id) {
-                Settlement::Pending => waiting.push((queue_id, until)),
-                settled => count_settled(&mut end, settled, until, now),
-            }
-        }
-        end.pending = waiting.len();
-        self.drop_handles(|h| h.grant == g.id);
-        if !waiting.is_empty() {
-            self.reports.push(PendingReport {
-                end: end.clone(),
-                waiting,
-            });
+        let end = tally(&report, &settle, now);
+        if end.pending > 0 {
+            self.reports.push(report);
         }
         Some(end)
     }
@@ -794,25 +775,18 @@ impl Requester {
     }
 
     /// The final reports of ended grants whose unconfirmed writes have all settled since
-    /// last asked (G7).
+    /// last asked (G7). Each is counted afresh from the queue's current state, so that a
+    /// question delivered or deleted meanwhile is no longer counted as waiting.
     pub fn settled_reports(
         &mut self,
         settle: impl Fn(&str) -> crate::owner::Settlement,
         now: OffsetDateTime,
     ) -> Vec<GrantEnd> {
-        use crate::owner::Settlement;
         let mut done = Vec::new();
-        self.reports.retain_mut(|report| {
-            let waiting = std::mem::take(&mut report.waiting);
-            for (queue_id, until) in waiting {
-                match settle(&queue_id) {
-                    Settlement::Pending => report.waiting.push((queue_id, until)),
-                    settled => count_settled(&mut report.end, settled, until, now),
-                }
-            }
-            report.end.pending = report.waiting.len();
-            if report.waiting.is_empty() {
-                done.push(report.end.clone());
+        self.reports.retain(|report| {
+            let end = tally(report, &settle, now);
+            if end.pending == 0 {
+                done.push(end);
                 return false;
             }
             true
@@ -881,7 +855,10 @@ impl Requester {
         grants.chain(asks).min()
     }
 
-    fn drop_handles(&mut self, ends: impl Fn(&HandleRecord) -> bool) {
+    /// Ends the handles `ends` selects; returns how many of them had a final status whose
+    /// write had already begun (and so is handed off).
+    fn drop_handles(&mut self, ends: impl Fn(&HandleRecord) -> bool) -> usize {
+        let mut began = 0;
         let (ended, writing, notices) = (&mut self.ended, &mut self.writing, &mut self.notices);
         self.handles.retain(|id, h| {
             if !ends(h) {
@@ -896,6 +873,7 @@ impl Requester {
                         notices.push(h.request_id.clone());
                     }
                 } else {
+                    began += 1;
                     writing.insert(
                         id.clone(),
                         (h.caller_uid, h.session, h.request_id.clone(), from_peer),
@@ -912,6 +890,7 @@ impl Requester {
         });
         let handles = &self.handles;
         self.order.retain(|id| handles.contains_key(id));
+        began
     }
 
     // ---- the take (G5, G6) ----
@@ -1294,24 +1273,48 @@ impl Requester {
     }
 }
 
-/// Counts one question whose write has settled into a grant's report.
-fn count_settled(
-    end: &mut GrantEnd,
-    settled: crate::owner::Settlement,
-    until: OffsetDateTime,
+/// A grant's report from its takes, counted on the queue's state now.
+fn tally(
+    report: &PendingReport,
+    settle: &impl Fn(&str) -> crate::owner::Settlement,
     now: OffsetDateTime,
-) {
-    match settled {
-        crate::owner::Settlement::Queued if now < until => {
+) -> GrantEnd {
+    use crate::owner::Settlement;
+    let mut end = GrantEnd {
+        grant: report.grant.clone(),
+        peer: report.peer.clone(),
+        queued: 0,
+        latest: None,
+        uncertain: report.outcomes.uncertain,
+        pending: 0,
+        handing: report.handing,
+    };
+    let waiting = |end: &mut GrantEnd, until: OffsetDateTime| {
+        if now < until {
             end.queued += 1;
             end.latest = end.latest.max(Some(until));
         }
-        // Stored and already past its deadline: it will not be delivered.
-        crate::owner::Settlement::Queued => {}
-        // Failed: never delivered. Gone: delivered or never stored, which this process
-        // cannot tell. Either way the outcome of the question is not known.
-        _ => end.uncertain += 1,
+    };
+    for (queue_id, until) in &report.outcomes.stored {
+        // A stored question with no queue identifier cannot be looked up: it counts as
+        // waiting until its deadline, never as gone.
+        match queue_id.as_deref().map(settle) {
+            None | Some(Settlement::Queued | Settlement::Pending) => waiting(&mut end, *until),
+            // Delivered, or deleted at its deadline or with its pairing.
+            Some(Settlement::Gone | Settlement::Failed) => {}
+        }
     }
+    for (queue_id, until) in &report.outcomes.unsettled {
+        match settle(queue_id) {
+            Settlement::Pending => end.pending += 1,
+            // Stored after all; waiting if not past its deadline.
+            Settlement::Queued => waiting(&mut end, *until),
+            // Failed: never delivered. Gone: delivered or never stored, which this
+            // process cannot tell. Either way its outcome is not known.
+            Settlement::Failed | Settlement::Gone => end.uncertain += 1,
+        }
+    }
+    end
 }
 
 fn from_peer(done: &Final) -> bool {
@@ -2009,6 +2012,53 @@ mod tests {
         }
     }
 
+    /// The final report is counted from the queue as it is when the last write settles:
+    /// a question delivered meanwhile is no longer counted as waiting.
+    #[test]
+    fn the_final_report_counts_the_queue_as_it_is_then() {
+        let mut r = requester();
+        let now = at(0);
+        let g = r
+            .create_grant(&spec(&["delivery-date"], 60, 9), UID, now, true)
+            .unwrap();
+        let store = |r: &mut Requester, txn: &str| {
+            let (h, _) = ask(r, &g.id, "delivery-date", json!({ "item": "seed" }), now).unwrap();
+            let t = r.take_for(&h).unwrap();
+            r.taken(&h);
+            r.stored(&t, Some(txn.into()));
+        };
+        store(&mut r, "txn-1");
+        store(&mut r, "txn-2");
+        let (h, _) = ask(
+            &mut r,
+            &g.id,
+            "delivery-date",
+            json!({ "item": "seed" }),
+            now,
+        )
+        .unwrap();
+        let t = r.take_for(&h).unwrap();
+        r.taken(&h);
+        r.unsettled(&t, "txn-3".into());
+        let state = std::cell::RefCell::new(std::collections::BTreeMap::from([
+            ("txn-1", Settlement::Queued),
+            ("txn-2", Settlement::Queued),
+            ("txn-3", Settlement::Pending),
+        ]));
+        let settle = |q: &str| state.borrow()[q];
+        let end = r.end_grant(&g.id, settle, now).unwrap();
+        assert_eq!((end.queued, end.pending), (2, 1));
+        // Before the last write settles, txn-1 is delivered.
+        state.borrow_mut().insert("txn-1", Settlement::Gone);
+        state.borrow_mut().insert("txn-3", Settlement::Queued);
+        let reports = r.settled_reports(settle, now);
+        assert_eq!(reports.len(), 1);
+        assert_eq!(
+            (reports[0].queued, reports[0].uncertain, reports[0].pending),
+            (2, 0, 0)
+        );
+    }
+
     #[test]
     fn a_disconnect_does_not_hide_queued_questions_from_the_grant_end() {
         let mut r = requester();
@@ -2224,7 +2274,11 @@ mod tests {
                 }
                 "written-first" => {
                     assert!(gate.begin(now));
-                    r.end_grant(&g.id, |_| q(true), now);
+                    let end = r.end_grant(&g.id, |_| q(true), now).unwrap();
+                    assert_eq!(
+                        end.handing, 1,
+                        "counted as handed off in the owner's message"
+                    );
                     assert!(r.take_notices().is_empty(), "begun before the end");
                     assert_eq!(r.delivered(UID, 1, &h), Some((t.request_id.clone(), true)));
                 }

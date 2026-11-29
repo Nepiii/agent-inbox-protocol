@@ -932,6 +932,12 @@ fn grant_end_line(end: &GrantEnd) -> String {
             until = latest.format(&Rfc3339).unwrap_or_default()
         ),
     };
+    if end.handing > 0 {
+        line.push_str(&format!(
+            " {} answer(s) whose hand-over to your agent had begun are handed off.",
+            end.handing
+        ));
+    }
     if end.pending > 0 {
         line.push_str(&format!(
             " The storage of {} question(s) is still being confirmed; a final report for {} follows.",

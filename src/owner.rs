@@ -965,6 +965,9 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
         let mut listen_after: Option<OffsetDateTime> = None;
         let mut deliver_after: Option<OffsetDateTime> = None;
         loop {
+            // The queue's version is read before anything below asks the queue about a
+            // grant's report, so that a change in between still ends the wait.
+            let stored_seen = line.version();
             // A take whose commit was dropped last turn is settled first: never again.
             self.recover_dropped_take();
             // What is due is destroyed first: held replies, then stored ciphertext.
@@ -1023,7 +1026,6 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
                 let reported = outcomes.changed();
                 // While a grant's final report waits for a write, a change of what is
                 // stored is a reason for a turn (G7).
-                let stored_seen = line.version();
                 let stored_changed = async {
                     if reporting {
                         line.changed_since(stored_seen).await;

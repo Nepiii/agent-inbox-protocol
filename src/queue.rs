@@ -127,6 +127,9 @@ impl Queue {
                 let written = store.write(snapshot).await;
                 if written.is_err() {
                     write_failed.store(true, Ordering::SeqCst);
+                    // Announced too: whoever waits for this entry's fate (a grant's
+                    // report) learns of it even if no caller waits for the write.
+                    announce.send_modify(|v| *v += 1);
                 } else if !write_failed.load(Ordering::SeqCst) {
                     // What this write holds is stored from now on; a delivery waiting
                     // for it is woken.
@@ -822,5 +825,28 @@ mod tests {
         disk.let_through(1);
         assert!(queue.push(entry("f", "pairing-0001", 900)).await.is_err());
         assert_eq!(queue.settlement("f"), Settlement::Failed);
+    }
+
+    /// A failed write is announced as a change, also when nobody waits for it (its
+    /// caller went away), so that a watcher of the queue learns of it with no other
+    /// activity.
+    #[tokio::test]
+    async fn a_failed_write_is_announced_with_no_caller_waiting() {
+        let disk = Disk::holding(&[]);
+        *disk.fails.lock().unwrap() = Some(1);
+        let queue = Queue::new(disk.clone(), Vec::new(), ());
+        let pushing = {
+            let queue = queue.clone();
+            tokio::spawn(async move { queue.push(entry("f", "pairing-0001", 900)).await })
+        };
+        settle().await;
+        pushing.abort(); // the caller goes away while the write is held at the store
+        let seen = queue.version();
+        assert_eq!(queue.settlement("f"), crate::owner::Settlement::Pending);
+        disk.let_through(1);
+        tokio::time::timeout(Duration::from_secs(5), queue.changed_since(seen))
+            .await
+            .expect("the failure was not announced");
+        assert_eq!(queue.settlement("f"), crate::owner::Settlement::Failed);
     }
 }

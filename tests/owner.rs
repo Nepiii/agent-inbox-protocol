@@ -2443,7 +2443,14 @@ mod over_the_socket {
     async fn an_end_before_the_write_begins_sends_no_content() {
         use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
         use std::sync::Arc;
-        for case in ["kept", "ungrant", "revoke", "expire"] {
+        // Paused before the gate opens, the owner's end wins; paused after it opened
+        // (the write has begun), the write completes and is counted as handed off.
+        for case in ["kept", "ungrant", "revoke", "expire", "ungrant-after-gate"] {
+            let pause_at = if case == "ungrant-after-gate" {
+                "after-gate"
+            } else {
+                "before-gate"
+            };
             let mut b = bench(&format!("write-barrier-{case}"));
             let (templates, _) = Templates::load(&example("templates"));
             let mut n = 0u32;
@@ -2459,7 +2466,10 @@ mod over_the_socket {
             let (endpoint, calls) = agent_inbox::endpoint::Endpoint::serve_with_write_barrier(
                 &endpoint_dir(case),
                 me(),
-                Arc::new(move || {
+                Arc::new(move |stage: &'static str| {
+                    if stage != pause_at {
+                        return;
+                    }
                     r1.store(true, SeqCst);
                     while !r2.load(SeqCst) {
                         std::thread::sleep(std::time::Duration::from_millis(2));
@@ -2517,7 +2527,7 @@ mod over_the_socket {
             let (reached2, release2) = (reached.clone(), release.clone());
             let mut commands = vec![];
             match case {
-                "ungrant" => {
+                "ungrant" | "ungrant-after-gate" => {
                     commands.push(("2030-02-12T10:20:00Z", Command::EndGrant(grant.clone())))
                 }
                 "revoke" => commands.push(("2030-02-12T10:20:00Z", Command::Revoke(PEER.into()))),
@@ -2532,7 +2542,7 @@ mod over_the_socket {
                     let _ = clock;
                 }
             }
-            tokio::task::LocalSet::new()
+            let ended = tokio::task::LocalSet::new()
                 .run_until(async {
                     tokio::task::spawn_local(async move {
                         let asked = loop {
@@ -2564,7 +2574,21 @@ mod over_the_socket {
                 .await;
             let reply = client.join().unwrap();
             let text = reply.to_string();
-            if case == "kept" {
+            if case == "ungrant-after-gate" {
+                assert_eq!(
+                    reply["result"]["status"], "answered",
+                    "begun before the end: {reply}"
+                );
+                let end = ended.iter().find_map(|(_, o)| match o {
+                    Outcome::GrantEnded(end) => Some(end.clone()),
+                    _ => None,
+                });
+                assert_eq!(
+                    end.map(|e| e.handing),
+                    Some(1),
+                    "the owner's message counts it"
+                );
+            } else if case == "kept" {
                 assert_eq!(reply["result"]["status"], "answered", "control: {reply}");
                 assert!(text.contains("Due on 2030-03-01."));
             } else {
@@ -2585,8 +2609,8 @@ mod over_the_socket {
             let not_handed = all
                 .iter()
                 .any(|e| matches!(e, AgentEvent::NotHandedOff { .. }));
-            if case == "kept" {
-                assert!(handed && !not_handed, "{all:?}");
+            if case == "kept" || case == "ungrant-after-gate" {
+                assert!(handed && !not_handed, "{case}: {all:?}");
             } else {
                 assert!(!handed && not_handed, "{case}: {all:?}");
             }

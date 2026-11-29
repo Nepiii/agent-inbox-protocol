@@ -360,9 +360,11 @@ fn nothing_is_written_once_the_permission_ends_before_the_write() {
         let (endpoint, mut calls) = Endpoint::serve_with_write_barrier(
             &d,
             me(),
-            Arc::new(move || {
-                r1.wait();
-                r2.wait();
+            Arc::new(move |stage: &'static str| {
+                if stage == "before-gate" {
+                    r1.wait();
+                    r2.wait();
+                }
             }),
         )
         .unwrap();

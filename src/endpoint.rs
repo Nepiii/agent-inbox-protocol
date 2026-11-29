@@ -46,9 +46,10 @@ use crate::{
     requester::{AgentError, AnswerStatus, Final, WriteGate},
 };
 
-/// Called after a final status is authorized and before the gate is tried: only a test
-/// build can set it ([`Endpoint::serve_with_write_barrier`]).
-type BeforeWrite = Option<Arc<dyn Fn() + Send + Sync>>;
+/// Called after a final status is authorized, with `"before-gate"`, and once the gate has
+/// opened and before the first byte, with `"after-gate"`: only a test build can set it
+/// ([`Endpoint::serve_with_write_barrier`]).
+type BeforeWrite = Option<Arc<dyn Fn(&'static str) + Send + Sync>>;
 
 /// The socket's name inside the endpoint directory.
 pub const SOCKET_NAME: &str = "inbox.sock";
@@ -88,7 +89,7 @@ impl Endpoint {
     pub fn serve_with_write_barrier(
         dir: &Path,
         harness_uid: u32,
-        barrier: Arc<dyn Fn() + Send + Sync>,
+        barrier: Arc<dyn Fn(&'static str) + Send + Sync>,
     ) -> Result<(Endpoint, tokio::sync::mpsc::UnboundedReceiver<AgentCall>), String> {
         Self::serve_inner(dir, harness_uid, Some(barrier))
     }
@@ -338,25 +339,40 @@ fn serve_session(
         // H3: a final status is written only if its write begins through its gate, after
         // anything that could have ended it; otherwise the agent gets `unknown-handle`
         // and no content.
-        let result = match &gate {
+        // The frame, complete, before anything is decided: from the gate's opening to the
+        // first byte on the socket nothing else is done.
+        let frame = |result: &Value| {
+            let mut text = json!({ "id": id, "result": result }).to_string();
+            text.push('\n');
+            text
+        };
+        let content = frame(&result);
+        // H3: a final status is written only if its write begins through its gate. The
+        // gate is the cutoff: opened before an end, the write is begun and completes
+        // (an answer of our own peer to our own agent, already committed; Product
+        // Lead, 2026-11-29); closed first, no write of it begins at all, and the agent
+        // gets `unknown-handle` with no content. Three steps: authorized (the owner's
+        // reply), begun (the gate opened), handed off (the whole frame written).
+        let (text, began) = match &gate {
             Some((gate, handle)) => {
                 if let Some(barrier) = before_write {
-                    barrier();
+                    barrier("before-gate");
                 }
                 if gate.begin(time::OffsetDateTime::now_utc()) {
-                    result
+                    if let Some(barrier) = before_write {
+                        barrier("after-gate");
+                    }
+                    (content, true)
                 } else {
                     undelivered(handle.clone());
-                    error(Failure::Agent(AgentError::UnknownHandle))
+                    (
+                        frame(&error(Failure::Agent(AgentError::UnknownHandle))),
+                        false,
+                    )
                 }
             }
-            None => result,
+            None => (content, false),
         };
-        let began = gate
-            .as_ref()
-            .is_some_and(|_| result.get("status").is_some());
-        let mut text = json!({ "id": id, "result": result }).to_string();
-        text.push('\n');
         let written = out.write_all(text.as_bytes()).is_ok() && out.flush().is_ok();
         // Handed off only once the whole frame was written; a write that began and
         // failed is not.
