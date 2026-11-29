@@ -916,20 +916,26 @@ class NpmGateTest(unittest.TestCase):
         root = GateTest.repo(self, self.files(manifest, lock))
         opts = da.Options(root, self.tools, osv_offline_db=self.db_clean, npm_registry=self.registry)
         real_run = da.run
-
-        def failing(cmd, *args, **kwargs):
-            if len(cmd) > 1 and cmd[1] in ("ci", "cache"):
-                return subprocess.CompletedProcess(cmd, 1, stdout=canary, stderr=f"npm ERR! {canary}")
-            return real_run(cmd, *args, **kwargs)
-
-        with mock.patch.object(da, "run", side_effect=failing):
-            with self.assertRaises(da.ToolFailure) as caught:
-                da.install_npm(opts)
-        self.assertNotIn(canary, str(caught.exception))
-        with mock.patch.object(da, "run", return_value=subprocess.CompletedProcess(["npm"], 1, stdout="", stderr=canary)):
-            with self.assertRaises(da.ToolFailure) as caught:
-                da.check_npm_closure(opts)
-        self.assertNotIn(canary, str(caught.exception))
+        for step in ("cache", "ci"):  # each withholding path, the other step running for real
+            def failing(cmd, *args, step=step, **kwargs):
+                if len(cmd) > 1 and cmd[1] == step:
+                    return subprocess.CompletedProcess(cmd, 1, stdout=canary, stderr=f"npm ERR! {canary}")
+                return real_run(cmd, *args, **kwargs)
+            with self.subTest(step=step), mock.patch.object(da, "run", side_effect=failing) as patched:
+                with self.assertRaises(da.ToolFailure) as caught:
+                    da.install_npm(opts)
+                self.assertIn(step, [c.args[0][1] for c in patched.call_args_list if len(c.args[0]) > 1])
+                self.assertIn("output withheld", str(caught.exception))
+                self.assertNotIn(canary, str(caught.exception))
+        # npm ls: unparseable output, and valid JSON whose problem strings carry a canary.
+        for stdout in ("not json", json.dumps({"problems": [f"missing: {canary}@1.0.0", f"invalid: {canary}"]})):
+            fake = subprocess.CompletedProcess(["npm"], 1, stdout=stdout, stderr=canary)
+            with self.subTest(stdout=stdout[:10]), mock.patch.object(da, "run", return_value=fake):
+                with self.assertRaises((da.ToolFailure, da.Finding)) as caught:
+                    da.check_npm_closure(opts)
+                self.assertNotIn(canary, str(caught.exception))
+                if stdout.startswith("{"):
+                    self.assertIn("2 missing or invalid", str(caught.exception))
 
     def test_npm_runs_no_lifecycle_script(self):
         manifest, lock = self.graph()

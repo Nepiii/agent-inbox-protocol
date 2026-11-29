@@ -777,7 +777,10 @@ def check_npm_closure(opts):
             raise ToolFailure(f"npm ls failed (exit {res.returncode}); its output is withheld") from exc
         problems = report.get("problems") or []
         if problems:
-            raise Finding(f"{NPM_LOCK} is not a complete, consistent graph: " + "; ".join(problems[:5]))
+            # npm's problem strings are not repeated in public logs: a static reason and a count.
+            raise Finding(f"{NPM_LOCK} is not a complete, consistent graph: npm reports "
+                          f"{len(problems)} missing or invalid dependency problem(s); run "
+                          "`npm ls --all --package-lock-only` locally for details")
         if res.returncode != 0:
             raise ToolFailure(f"npm ls exited {res.returncode} without listing problems")
 
