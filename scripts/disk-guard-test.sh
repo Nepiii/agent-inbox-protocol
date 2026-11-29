@@ -3,7 +3,9 @@
 # the low-space case raises the threshold above the free space with
 # AIP_DISK_GUARD_MIN_KIB, and the unreadable case puts a fake `df` first on PATH.
 # A stub directory first on PATH records any call to cargo, rustup, npm or node, to
-# show that nothing expensive starts when the guard blocks.
+# show that nothing expensive starts when the guard blocks. Every run points the journal
+# at its own file (AIP_FAILURE_LOG); the journal is enabled only through git's
+# environment config (GIT_CONFIG_COUNT), never in this repository's real config.
 set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 root="$(cd "$here/.." && pwd -P)"
@@ -28,7 +30,8 @@ run() {
   cases=$((cases + 1))
   : > "$base/calls"
   rc=0
-  (cd "$root" && env -u CI PATH="$base/stubs:$PATH" "${envs[@]}" "$@") >"$base/out" 2>"$base/err" || rc=$?
+  (cd "$root" && env -u CI PATH="$base/stubs:$PATH" AIP_FAILURE_LOG="$base/failures.jsonl" "${envs[@]}" "$@") \
+    >"$base/out" 2>"$base/err" || rc=$?
 }
 check() {  # check NAME CONDITION...
   local name="$1"; shift
@@ -77,10 +80,53 @@ assert rec["inspect_command"].endswith("df -h .")' "$base/err"
   check "$entry did no work after the guard" test ! -s "$base/out"
 done
 
-# 2. Success path: low threshold, no summary.
+# 2. Success path: low threshold, no summary, nothing logged.
+rm -f "$base/failures.jsonl"
 run "success" AIP_DISK_GUARD_MIN_KIB=1 -- scripts/disk-guard.sh
 check "success exits 0" test "$rc" -eq 0
 check "success prints nothing" test ! -s "$base/err"
+check "success logs nothing" test ! -e "$base/failures.jsonl"
+
+# 2b. The opt-in failure journal.
+ENABLE=(GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=aip.failureJournal GIT_CONFIG_VALUE_0=true)
+# shellcheck disable=SC2329  # called indirectly, through check
+journal_ok() {
+  python3 -I -c '
+import json, sys
+lines = open(sys.argv[1]).read().splitlines()
+assert len(lines) == int(sys.argv[2]), len(lines)
+last = json.loads(lines[-1])
+assert set(last) == {"ts", "code", "check", "entry", "expected_min_free_mib",
+                     "observed_free_mib", "worktree"}, sorted(last)
+assert last["code"] == "infra.disk.low_space" and last["ts"].endswith("Z")
+assert "/" not in last["worktree"], last["worktree"]' "$base/failures.jsonl" "$1"
+}
+rm -f "$base/failures.jsonl"
+run "default writes nothing" AIP_DISK_GUARD_MIN_KIB=$huge -- scripts/disk-guard.sh log-test
+check "default blocked run exits 1" test "$rc" -eq 1
+check "default (key unset) writes no journal" test ! -e "$base/failures.jsonl"
+run "enabled success" "${ENABLE[@]}" AIP_DISK_GUARD_MIN_KIB=1 -- scripts/disk-guard.sh log-test
+check "enabled success writes nothing" test ! -e "$base/failures.jsonl"
+run "enabled blocked" "${ENABLE[@]}" AIP_DISK_GUARD_MIN_KIB=$huge -- scripts/disk-guard.sh log-test
+check "enabled blocked exits 1" test "$rc" -eq 1
+check "enabled blocked writes exactly one allowlisted entry" journal_ok 1
+run "enabled blocked again" "${ENABLE[@]}" AIP_DISK_GUARD_MIN_KIB=$huge -- scripts/disk-guard.sh log-test
+check "a second blocked run appends one more" journal_ok 2
+python3 -I -c '
+import json, sys
+old = [json.dumps({"ts": "2020-01-01T00:00:00Z", "code": "old"})] * 10
+new = [json.dumps({"ts": "2099-01-01T00:00:00Z", "code": "keep", "i": i}) for i in range(250)]
+open(sys.argv[1], "w").write("\n".join(old + new) + "\n")' "$base/failures.jsonl"
+run "retention" "${ENABLE[@]}" AIP_DISK_GUARD_MIN_KIB=$huge -- scripts/disk-guard.sh log-test
+check "retention keeps 200 entries and drops ones older than 14 days" journal_ok 200
+# shellcheck disable=SC2329  # called indirectly, through check
+no_old_entries() { ! grep -q "2020-01-01" "$base/failures.jsonl"; }
+check "retention dropped the old entries" no_old_entries
+mkdir -p "$base/not-a-file.jsonl"
+run "unwritable journal" "${ENABLE[@]}" AIP_DISK_GUARD_MIN_KIB=$huge AIP_FAILURE_LOG="$base/not-a-file.jsonl" -- scripts/disk-guard.sh log-test
+check "unwritable journal keeps exit status 1" test "$rc" -eq 1
+check "unwritable journal keeps the summary" grep -q '^aip-failure: ' "$base/err"
+check "unwritable journal adds one short note" test "$(grep -c 'failure journal could not be written' "$base/err")" -eq 1
 
 # 3. Unreadable free space: its own code.
 mkdir "$base/fakedf"
