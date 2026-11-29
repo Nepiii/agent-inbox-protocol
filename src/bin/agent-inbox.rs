@@ -77,9 +77,14 @@ async fn command(args: &[String], mut secrets: EnvOrTerminal) -> Result<(), Fail
             let pairing = cli::pair_confirm(&dir, &acceptance, &mut secrets).await?;
             println!("Paired as {pairing}. The pairing becomes active when 'run' is started.");
         }
-        Invocation::Run => {
+        Invocation::Run { agent_endpoint } => {
             let input = tokio::io::BufReader::new(tokio::io::stdin());
-            cli::run(&dir, &mut secrets, input, Stdout).await?;
+            match agent_endpoint {
+                Some(endpoint) => {
+                    cli::run_with_agents(&dir, &mut secrets, input, Stdout, &endpoint).await?
+                }
+                None => cli::run(&dir, &mut secrets, input, Stdout).await?,
+            }
         }
     }
     Ok(())

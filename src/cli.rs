@@ -519,7 +519,20 @@ pub async fn run<R: AsyncBufRead + Unpin, W: Write + Clone + 'static>(
     input: R,
     output: W,
 ) -> Result<(), Failure> {
-    run_with(dir, secrets, input, output, None).await
+    run_with(dir, secrets, input, output, None, None).await
+}
+
+/// `run --agent-endpoint <dir>`: [`run`], also serving the agent requester interface
+/// (docs/spec/v0.1/agent-requester.md) on a socket in `endpoint`, in configuration C:
+/// the harness runs as the owner, with no isolation.
+pub async fn run_with_agents<R: AsyncBufRead + Unpin, W: Write + Clone + 'static>(
+    dir: &Path,
+    secrets: &mut impl Secrets,
+    input: R,
+    output: W,
+    endpoint: &Path,
+) -> Result<(), Failure> {
+    run_with(dir, secrets, input, output, None, Some(endpoint)).await
 }
 
 /// For tests only, and absent from a normal build: [`run`], with every fact the owner's
@@ -532,7 +545,7 @@ pub async fn run_observed<R: AsyncBufRead + Unpin, W: Write + Clone + 'static>(
     output: W,
     read: crate::inbox::ReadLog,
 ) -> Result<(), Failure> {
-    run_with(dir, secrets, input, output, Some(read)).await
+    run_with(dir, secrets, input, output, Some(read), None).await
 }
 
 async fn run_with<R: AsyncBufRead + Unpin, W: Write + Clone + 'static>(
@@ -541,6 +554,7 @@ async fn run_with<R: AsyncBufRead + Unpin, W: Write + Clone + 'static>(
     input: R,
     mut output: W,
     read: Option<crate::inbox::ReadLog>,
+    endpoint: Option<&Path>,
 ) -> Result<(), Failure> {
     // The directory is checked and locked before any of its files is read.
     let claimed = Claimed::new(dir, false)?;
@@ -553,6 +567,19 @@ async fn run_with<R: AsyncBufRead + Unpin, W: Write + Clone + 'static>(
     let records: Value = read_json(&dir.join("facts.json"))?;
     let (facts, rejected) = load_facts(&records);
     let markers = MarkerStore::open(&dir.join("markers.json"))?;
+    // The agent's templates are the owner's file, read once (agent requester 5.1).
+    let templates = match endpoint {
+        Some(_) => {
+            let path = dir.join("templates.json");
+            let records: Value = if path.exists() {
+                read_json(&path)?
+            } else {
+                Value::Array(Vec::new())
+            };
+            Some(crate::requester::Templates::load(&records))
+        }
+        None => None,
+    };
     // Only now is the relay password asked for, and the relay contacted.
     let mut agent = local.start(secrets).await?;
     agent.set_wait_ms(20_000);
@@ -587,6 +614,46 @@ async fn run_with<R: AsyncBufRead + Unpin, W: Write + Clone + 'static>(
         OffsetDateTime::now_utc,
         || format!("task-{}", ruma::TransactionId::new()),
     );
+    // The endpoint is served only once everything else has started; it ends with `run`.
+    let _endpoint = match (endpoint, templates) {
+        (Some(endpoint), Some((templates, rejected))) => {
+            #[cfg(target_os = "linux")]
+            {
+                // SAFETY: `geteuid` has no preconditions and cannot fail.
+                let me = unsafe { libc::geteuid() };
+                let (served, calls) = crate::endpoint::Endpoint::serve(endpoint, me)
+                    .map_err(|e| Failure(format!("the agent endpoint was not started: {e}")))?;
+                let _ = writeln!(output, "{}", crate::endpoint::NO_ISOLATION);
+                let _ = writeln!(
+                    output,
+                    "Agent endpoint: {} ({} template(s), {} template record(s) rejected). Grant with: grant",
+                    served.socket().display(),
+                    templates.len(),
+                    rejected.len()
+                );
+                for bad in &rejected {
+                    let _ = writeln!(
+                        output,
+                        "  template record {} rejected: {}",
+                        bad.index + 1,
+                        bad.reason
+                    );
+                }
+                owner.serve_agents(
+                    crate::requester::Requester::new(templates, crate::requester::os_random),
+                    me,
+                    calls,
+                );
+                Some(served)
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = (endpoint, templates, rejected);
+                return fail("the agent endpoint is available on Linux only");
+            }
+        }
+        _ => None,
+    };
     owner.start().await;
     let mut terminal = Terminal::new(input, output);
     owner
@@ -889,7 +956,7 @@ fn outcome_word(released: Released) -> &'static str {
 /// formatting character is shown as a `\u{..}` escape instead of reaching the terminal.
 /// A backslash is shown doubled, so that an escape and the same characters typed
 /// literally never look alike.
-fn inert(text: &str) -> String {
+pub(crate) fn inert(text: &str) -> String {
     let mut shown = String::with_capacity(text.len());
     for c in text.chars() {
         let bidi = matches!(
@@ -1167,7 +1234,10 @@ Usage: agent-inbox --dir <directory> <command>
   pair invite [--minutes <n>]     prints an invite to give to the other owner
   pair accept                     reads the invite from standard input
   pair confirm                    reads the acceptance from standard input
-  run                             the live agent; type 'help' in it
+  run [--agent-endpoint <dir>]    the live agent; type 'help' in it. With
+                                  --agent-endpoint, an AI agent on this machine may
+                                  ask through grants you give (no isolation: it runs
+                                  as you); see docs/spec/v0.1/agent-requester.md
 
 The store passphrase and the relay account password are asked for on the terminal.
 A secret manager may instead put them into this process's environment as
@@ -1187,7 +1257,9 @@ pub enum Invocation {
     },
     PairAccept,
     PairConfirm,
-    Run,
+    Run {
+        agent_endpoint: Option<PathBuf>,
+    },
 }
 
 /// Parses the arguments after the program name. Anything that looks like a secret on
@@ -1199,7 +1271,7 @@ pub fn parse(args: &[String]) -> Result<(PathBuf, Invocation), Failure> {
     let mut rest = args.iter();
     while let Some(arg) = rest.next() {
         match arg.as_str() {
-            "--dir" | "--relay" | "--user" | "--device" | "--minutes" => {
+            "--dir" | "--relay" | "--user" | "--device" | "--minutes" | "--agent-endpoint" => {
                 let Some(value) = rest.next() else {
                     return fail(format!("{arg} needs a value"));
                 };
@@ -1243,7 +1315,9 @@ pub fn parse(args: &[String]) -> Result<(PathBuf, Invocation), Failure> {
         },
         ["pair", "accept"] => Invocation::PairAccept,
         ["pair", "confirm"] => Invocation::PairConfirm,
-        ["run"] => Invocation::Run,
+        ["run"] => Invocation::Run {
+            agent_endpoint: take("--agent-endpoint").map(PathBuf::from),
+        },
         _ => return fail("unknown command"),
     };
     if !options.is_empty() {
@@ -1581,7 +1655,12 @@ mod tests {
     fn the_command_line_takes_no_secrets() {
         assert_eq!(
             parse(&args("--dir a run")).unwrap(),
-            (PathBuf::from("a"), Invocation::Run)
+            (
+                PathBuf::from("a"),
+                Invocation::Run {
+                    agent_endpoint: None
+                }
+            )
         );
         assert_eq!(
             parse(&args("--dir a pair invite --minutes 5")).unwrap().1,

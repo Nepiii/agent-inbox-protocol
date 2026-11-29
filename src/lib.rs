@@ -41,6 +41,8 @@
 pub mod agent;
 pub mod cli;
 pub mod digest;
+#[cfg(target_os = "linux")]
+pub mod endpoint;
 pub mod envelope;
 pub mod inbox;
 pub mod owner;

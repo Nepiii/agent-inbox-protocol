@@ -1,0 +1,477 @@
+//! The agent endpoint (agent requester section 4): a Unix domain socket served by the
+//! one running owner process, through which the bridge reaches the three tools.
+//!
+//! - AR2: the socket lies in a directory this process makes for its owner only, checked
+//!   like a store directory (`storedir::prepare_socket_dir`), at a path configured on
+//!   both sides. It is removed when the endpoint is dropped.
+//! - AR3: every connection's peer UID is read from the kernel (`SO_PEERCRED`) and must be
+//!   the configured harness UID; any other connection is closed with nothing sent.
+//! - AR1: each call is handed to the owner loop as an [`AgentCall`], one at a time; the
+//!   owner loop is the only holder of the store. This module never opens a store.
+//! - AR5: when the owner loop is gone, every call is answered `inbox-unavailable`.
+//! - AR6: one connection is one session. When it breaks, its flag is cleared at once
+//!   and the owner loop is told, so that its handles end.
+//!
+//! Only configuration C (no isolation: the harness runs as the owner) is served here.
+//! Configuration A, a separate account, needs the group or access-control setup of AR2
+//! and is the subject of #48; a harness UID other than the owner's is refused.
+//!
+//! The wire between bridge and endpoint is one JSON object per line, both ways:
+//! `{"id": <n>, "tool": "<name>", "arguments": {...}}` and
+//! `{"id": <n>, "result": {...}}`. The result is the tool result of section 6 as it is
+//! given to the agent, including `isolation`.
+
+use std::{
+    io::{BufRead, BufReader, Write},
+    os::unix::net::{UnixListener, UnixStream},
+    path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc,
+    },
+};
+
+use serde_json::{json, Value};
+use time::format_description::well_known::Rfc3339;
+
+use crate::{
+    owner::{AgentCall, AgentReply, AgentRequest},
+    requester::{AgentError, AnswerStatus, Final},
+};
+
+/// The socket's name inside the endpoint directory.
+pub const SOCKET_NAME: &str = "inbox.sock";
+/// The longest line accepted from a bridge.
+pub const MAX_LINE: usize = 64 * 1024;
+/// What every result says in configuration C (section 3).
+pub const ISOLATION: &str = "none";
+/// The line the owner process prints at start in configuration C (section 3).
+pub const NO_ISOLATION: &str =
+    "no isolation: the agent runs as you and can read everything you can";
+
+/// A served endpoint. Dropping it stops accepting connections and removes the socket.
+pub struct Endpoint {
+    socket: PathBuf,
+    stop: Arc<AtomicBool>,
+}
+
+impl Endpoint {
+    /// Serves the endpoint in `dir` for `harness_uid`. Calls go to the returned receiver,
+    /// which the owner loop takes ([`crate::owner::Owner::serve_agents`]).
+    pub fn serve(
+        dir: &Path,
+        harness_uid: u32,
+    ) -> Result<(Endpoint, tokio::sync::mpsc::UnboundedReceiver<AgentCall>), String> {
+        // SAFETY: `geteuid` has no preconditions and cannot fail.
+        let me = unsafe { libc::geteuid() };
+        if harness_uid != me {
+            return Err(
+                "a harness account other than your own (configuration A) is not supported yet; see #48"
+                    .into(),
+            );
+        }
+        let dir = crate::storedir::prepare_socket_dir(dir, SOCKET_NAME)?;
+        let socket = dir.join(SOCKET_NAME);
+        let listener =
+            UnixListener::bind(&socket).map_err(|e| format!("{}: {e}", socket.display()))?;
+        // The directory already keeps everyone else out; the socket says the same.
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))
+                .map_err(|e| format!("{}: {e}", socket.display()))?;
+        }
+        listener
+            .set_nonblocking(true)
+            .map_err(|e| format!("{}: {e}", socket.display()))?;
+        let (calls, received) = tokio::sync::mpsc::unbounded_channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = stop.clone();
+        std::thread::spawn(move || accept(listener, harness_uid, calls, stopped));
+        Ok((Endpoint { socket, stop }, received))
+    }
+
+    pub fn socket(&self) -> &Path {
+        &self.socket
+    }
+}
+
+impl Drop for Endpoint {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        let _ = std::fs::remove_file(&self.socket);
+    }
+}
+
+/// The UID of the process at the other end of `stream`, as the kernel recorded it when
+/// the connection was made (`SO_PEERCRED`, Linux).
+pub fn peer_uid(stream: &UnixStream) -> std::io::Result<u32> {
+    use std::os::fd::AsRawFd;
+    let mut cred = libc::ucred {
+        pid: 0,
+        uid: 0,
+        gid: 0,
+    };
+    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    // SAFETY: `cred` and `len` are valid for writes of the sizes given, and the file
+    // descriptor belongs to `stream` for the duration of the call.
+    let done = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&mut cred as *mut libc::ucred).cast(),
+            &mut len,
+        )
+    };
+    if done != 0 || len as usize != std::mem::size_of::<libc::ucred>() {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(cred.uid)
+}
+
+/// The decision of AR3 on the owner's side: only the configured harness account.
+pub fn caller_accepted(peer: u32, harness_uid: u32) -> bool {
+    peer == harness_uid
+}
+
+fn accept(
+    listener: UnixListener,
+    harness_uid: u32,
+    calls: tokio::sync::mpsc::UnboundedSender<AgentCall>,
+    stop: Arc<AtomicBool>,
+) {
+    let sessions = AtomicU64::new(0);
+    while !stop.load(Ordering::SeqCst) {
+        let stream = match listener.accept() {
+            Ok((stream, _)) => stream,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                continue;
+            }
+            Err(_) => continue,
+        };
+        // AR3: a connection from any other account gets no tool and no information.
+        match peer_uid(&stream) {
+            Ok(uid) if caller_accepted(uid, harness_uid) => {}
+            _ => continue,
+        }
+        if stream.set_nonblocking(false).is_err() {
+            continue;
+        }
+        let session = sessions.fetch_add(1, Ordering::SeqCst) + 1;
+        let live = Arc::new(AtomicBool::new(true));
+        let opened = AgentCall {
+            session,
+            caller_uid: harness_uid,
+            request: AgentRequest::Opened(live.clone()),
+            reply: None,
+        };
+        if calls.send(opened).is_err() {
+            // The owner loop is gone: nothing is served.
+            return;
+        }
+        let calls = calls.clone();
+        let stop = stop.clone();
+        std::thread::spawn(move || {
+            serve_session(stream, session, harness_uid, &calls, &stop);
+            // AR6: the session ends the moment its connection does.
+            live.store(false, Ordering::SeqCst);
+            let _ = calls.send(AgentCall {
+                session,
+                caller_uid: harness_uid,
+                request: AgentRequest::Ended,
+                reply: None,
+            });
+        });
+    }
+}
+
+fn serve_session(
+    stream: UnixStream,
+    session: u64,
+    caller_uid: u32,
+    calls: &tokio::sync::mpsc::UnboundedSender<AgentCall>,
+    stop: &AtomicBool,
+) {
+    let Ok(mut out) = stream.try_clone() else {
+        return;
+    };
+    let mut lines = BufReader::new(stream);
+    loop {
+        let Some(line) = read_line(&mut lines) else {
+            return;
+        };
+        let (id, result) = match parse_call(&line) {
+            Ok((id, request)) => {
+                let result = if stop.load(Ordering::SeqCst) {
+                    error(Failure::Unavailable)
+                } else {
+                    call(calls, session, caller_uid, request)
+                };
+                (id, result)
+            }
+            Err(id) => (id, error(Failure::InvalidCall)),
+        };
+        let mut text = json!({ "id": id, "result": result }).to_string();
+        text.push('\n');
+        if out.write_all(text.as_bytes()).is_err() || out.flush().is_err() {
+            return;
+        }
+    }
+}
+
+/// One line of at most [`MAX_LINE`] bytes, without its newline; `None` at the end of the
+/// connection, on a read error, or for a longer line (the connection is then closed).
+fn read_line(input: &mut impl BufRead) -> Option<String> {
+    let mut line = Vec::new();
+    loop {
+        let available = input.fill_buf().ok()?;
+        if available.is_empty() {
+            return None;
+        }
+        let (taken, done) = match available.iter().position(|b| *b == b'\n') {
+            Some(i) => (i + 1, true),
+            None => (available.len(), false),
+        };
+        line.extend_from_slice(&available[..taken]);
+        input.consume(taken);
+        if line.len() > MAX_LINE + 1 {
+            return None;
+        }
+        if done {
+            line.pop();
+            return String::from_utf8(line).ok();
+        }
+    }
+}
+
+/// The call on one line, or the call's `id` (if it had a usable one) for an error.
+fn parse_call(line: &str) -> Result<(Value, AgentRequest), Value> {
+    let value: Value = serde_json::from_str(line).map_err(|_| Value::Null)?;
+    let id = match &value["id"] {
+        Value::Number(n) => Value::Number(n.clone()),
+        Value::String(s) if s.len() <= 64 => Value::String(s.clone()),
+        _ => return Err(Value::Null),
+    };
+    let object = value.as_object().ok_or(id.clone())?;
+    if object
+        .keys()
+        .any(|k| !["id", "tool", "arguments"].contains(&k.as_str()))
+    {
+        return Err(id);
+    }
+    let empty = serde_json::Map::new();
+    let args = match object.get("arguments") {
+        None => &empty,
+        Some(Value::Object(args)) => args,
+        Some(_) => return Err(id),
+    };
+    let text = |name: &str| args.get(name).and_then(Value::as_str).map(str::to_owned);
+    let only = |names: &[&str]| args.keys().all(|k| names.contains(&k.as_str()));
+    let request = match object.get("tool").and_then(Value::as_str) {
+        Some("inbox_grants") if args.is_empty() => AgentRequest::Grants,
+        Some("inbox_ask") if only(&["grant", "template", "inputs"]) => {
+            let (Some(grant), Some(template)) = (text("grant"), text("template")) else {
+                return Err(id);
+            };
+            let inputs = match args.get("inputs") {
+                Some(Value::Object(inputs)) => inputs.clone(),
+                _ => return Err(id),
+            };
+            AgentRequest::Ask {
+                grant,
+                template,
+                inputs,
+            }
+        }
+        Some("inbox_answer") if only(&["handle"]) => {
+            let Some(handle) = text("handle") else {
+                return Err(id);
+            };
+            AgentRequest::Answer { handle }
+        }
+        _ => return Err(id),
+    };
+    Ok((id, request))
+}
+
+fn call(
+    calls: &tokio::sync::mpsc::UnboundedSender<AgentCall>,
+    session: u64,
+    caller_uid: u32,
+    request: AgentRequest,
+) -> Value {
+    let (reply, answer) = tokio::sync::oneshot::channel();
+    let sent = calls.send(AgentCall {
+        session,
+        caller_uid,
+        request,
+        reply: Some(reply),
+    });
+    if sent.is_err() {
+        return error(Failure::Unavailable);
+    }
+    match answer.blocking_recv() {
+        Ok(reply) => result(reply),
+        Err(_) => error(Failure::Unavailable),
+    }
+}
+
+/// Errors of this layer, beside the requester's own.
+enum Failure {
+    Unavailable,
+    InvalidCall,
+    Agent(AgentError),
+}
+
+fn error(e: Failure) -> Value {
+    let mut out = json!({ "isolation": ISOLATION });
+    match e {
+        Failure::Unavailable => out["error"] = json!("inbox-unavailable"),
+        Failure::InvalidCall => out["error"] = json!("invalid-call"),
+        Failure::Agent(e) => {
+            out["error"] = json!(e.code());
+            if let AgentError::InvalidInput(Some(name)) = e {
+                out["input"] = json!(name);
+            }
+        }
+    }
+    out
+}
+
+fn stamp(t: time::OffsetDateTime) -> String {
+    t.format(&Rfc3339).unwrap_or_default()
+}
+
+/// The tool result of section 6 for one reply of the owner loop.
+fn result(reply: AgentReply) -> Value {
+    match reply {
+        AgentReply::Grants(grants) => json!({ "isolation": ISOLATION, "grants": grants }),
+        AgentReply::Asked { handle, expires_at } => json!({
+            "isolation": ISOLATION, "handle": handle, "expiresAt": stamp(expires_at),
+        }),
+        AgentReply::Answer(AnswerStatus::Pending) => {
+            json!({ "isolation": ISOLATION, "status": "pending" })
+        }
+        AgentReply::Answer(AnswerStatus::Final(done)) => {
+            let status = match &done {
+                Final::Answered(_) => "answered",
+                Final::NoFacts => "no-facts",
+                Final::Refused => "refused",
+                Final::Expired => "expired",
+                Final::Uncertain => "uncertain",
+            };
+            let mut out = json!({ "isolation": ISOLATION, "status": status });
+            if let Final::Answered(statements) = done {
+                // H4: the statements' text and provenance as plain, escaped strings.
+                let inert = crate::cli::inert;
+                out["untrusted"] = json!(true);
+                out["statements"] = statements
+                    .iter()
+                    .map(|s| {
+                        json!({
+                            "text": inert(&s.text),
+                            "provenance": {
+                                "source": inert(&s.source),
+                                "project": inert(&s.project),
+                                "recordedAt": inert(&s.recorded_at),
+                            }
+                        })
+                    })
+                    .collect();
+            }
+            out
+        }
+        AgentReply::Error(e) => error(Failure::Agent(e)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::requester::Statement;
+
+    #[test]
+    fn calls_are_exactly_the_three_tools() {
+        let parsed = |line: &str| parse_call(line).map(|(_, r)| r);
+        assert!(matches!(
+            parsed(r#"{"id":1,"tool":"inbox_grants","arguments":{}}"#),
+            Ok(AgentRequest::Grants)
+        ));
+        assert!(matches!(
+            parsed(
+                r#"{"id":"a","tool":"inbox_ask","arguments":{"grant":"g","template":"t","inputs":{"x":"y"}}}"#
+            ),
+            Ok(AgentRequest::Ask { .. })
+        ));
+        assert!(matches!(
+            parsed(r#"{"id":2,"tool":"inbox_answer","arguments":{"handle":"h"}}"#),
+            Ok(AgentRequest::Answer { .. })
+        ));
+        // Nothing else is a call: owner commands, raw sends, extra fields.
+        for line in [
+            r#"{"id":1,"tool":"approve","arguments":{}}"#,
+            r#"{"id":1,"tool":"send","arguments":{"envelope":{}}}"#,
+            r#"{"id":1,"tool":"revoke","arguments":{"peer":"pairing-0001"}}"#,
+            r#"{"id":1,"tool":"inbox_grants","arguments":{"all":true}}"#,
+            r#"{"id":1,"tool":"inbox_answer","arguments":{"handle":"h","as":"owner"}}"#,
+            r#"{"id":1,"tool":"inbox_ask","arguments":{"grant":"g","template":"t","inputs":"free text"}}"#,
+            r#"{"id":1,"tool":"inbox_grants","arguments":{},"command":"quit"}"#,
+            r#"{"tool":"inbox_grants"}"#,
+            r#"not json"#,
+        ] {
+            assert!(parsed(line).is_err(), "{line}");
+        }
+    }
+
+    #[test]
+    fn results_carry_isolation_and_only_their_fields() {
+        let answered = result(AgentReply::Answer(AnswerStatus::Final(Final::Answered(
+            vec![Statement {
+                text: "Due \u{1b}[2J on 2030-03-01.".into(),
+                source: "order-log".into(),
+                project: "example-garden-app".into(),
+                recorded_at: "2030-02-10T09:30:00Z".into(),
+            }],
+        ))));
+        assert_eq!(answered["isolation"], "none");
+        assert_eq!(answered["untrusted"], true);
+        let keys: Vec<&String> = answered.as_object().unwrap().keys().collect();
+        assert_eq!(keys.len(), 4, "{keys:?}");
+        assert_eq!(
+            answered["statements"][0]["text"],
+            "Due \\u{1b}[2J on 2030-03-01."
+        );
+        let named = result(AgentReply::Error(AgentError::InvalidInput(Some(
+            "item".into(),
+        ))));
+        assert_eq!(
+            (named["error"].as_str(), named["input"].as_str()),
+            (Some("invalid-input"), Some("item"))
+        );
+        let unnamed = result(AgentReply::Error(AgentError::InvalidInput(None)));
+        assert!(unnamed.get("input").is_none());
+        for r in [
+            error(Failure::Unavailable),
+            result(AgentReply::Grants(vec![])),
+        ] {
+            assert_eq!(r["isolation"], "none");
+        }
+    }
+
+    #[test]
+    fn only_the_harness_uid_is_accepted() {
+        assert!(caller_accepted(1000, 1000));
+        assert!(!caller_accepted(1001, 1000));
+        assert!(!caller_accepted(0, 1000), "not even root");
+    }
+
+    #[test]
+    fn a_line_is_bounded() {
+        let long = format!("{}\n", "x".repeat(MAX_LINE + 2));
+        assert_eq!(read_line(&mut long.as_bytes()), None);
+        let ok = "{}\nrest";
+        let mut input = ok.as_bytes();
+        assert_eq!(read_line(&mut input).as_deref(), Some("{}"));
+    }
+}
