@@ -746,8 +746,16 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
                 {
                     return Outcome::Failed("a question with this ID is already open".into());
                 }
-                let (Some(until), false) = (until, self.line.gone(&pairing_id)) else {
-                    return Outcome::Failed("the question has no valid deadline or pairing".into());
+                if self.line.gone(&pairing_id) {
+                    return Outcome::Failed(
+                        "that pairing is not active (unknown, revoked or halted); nothing was sent"
+                            .into(),
+                    );
+                }
+                let Some(until) = until else {
+                    return Outcome::Failed(
+                        "the question has no valid deadline; nothing was sent".into(),
+                    );
                 };
                 // Asked from this moment: an answer can come as soon as a commit has
                 // gone through, also before this loop has noted that it did.

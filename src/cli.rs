@@ -154,12 +154,19 @@ impl Secrets for EnvOrTerminal {
                 return Ok(value);
             }
         }
-        prompt_without_echo(secret.prompt()).map_err(|_| {
+        let typed = prompt_without_echo(secret.prompt()).map_err(|_| {
             Failure(format!(
                 "no terminal to ask on, and {} is not set",
                 secret.variable()
             ))
-        })
+        })?;
+        if typed.is_empty() {
+            return Err(Failure(format!(
+                "nothing was typed for the {}",
+                secret.prompt().trim_end_matches(": ").to_lowercase()
+            )));
+        }
+        Ok(typed)
     }
 }
 

@@ -10,6 +10,7 @@ Spec references: [protocol](spec/v0.1/protocol.md), [threat model](spec/v0.1/thr
 ## Commands
 
 ```
+scripts/dev-relay.sh [--port <n>]                           # the local relay (see below)
 agent-inbox --dir <directory> init --relay http://127.0.0.1:<port> --user <name> [--device <ID>]
 agent-inbox --dir <directory> pair invite [--minutes <n>]   # prints an invite
 agent-inbox --dir <directory> pair accept                   # reads an invite on standard input
@@ -24,7 +25,10 @@ agent-inbox --dir <directory> run                           # the live agent
 - Pairing: the inviter runs `pair invite` and hands the printed line to the other
   owner out of band; the other owner runs `pair accept` with it and hands back the
   printed acceptance; the inviter runs `pair confirm` with that. The pairing becomes
-  active when both run `run`.
+  active when both run `run`. `pair accept` and `pair confirm` first ask for the line
+  to paste ("Paste the invite, then press Enter:"), and only then for the secrets.
+  Both print `Paired as pairing-NNNN`: that pairing ID is the `<peer>` of the commands
+  inside `run` and of the rules.
 - `init` and `pair` open the store, do their one thing and exit. They cannot run
   while `run` is running on the same directory (the store has one writer).
 - Rules and facts are the owner's own files, `rules.json` and `facts.json`, read
@@ -41,8 +45,11 @@ Inside `run`, type `help`. The commands are:
 | `edit <n> <statement>` | Changes the text of one statement; the new text is asked for on the next line. This makes a new revision and voids earlier approvals and earlier displays. |
 | `ask <peer> <type> <project> [minutes]` | Sends a question; its text is asked for on the next line. Valid for 60 minutes unless you say otherwise (at most seven days). At most 64 questions can be open at once. |
 | `rules`, `peers` | Lists the rules and the pairings. |
-| `revoke <peer>` | Revokes a pairing at once. |
+| `revoke <peer>` | Revokes a pairing at once, on your side: nothing more is sent or accepted for it. The other owner's agent is not told and still lists the pairing as active. |
 | `quit` | Stops. Held replies are destroyed (see Limits). |
+
+The `<n>` of `show`, `approve`, `refuse` and `edit` is the number in the latest `held`
+listing: after a new alert, type `held` again before using it.
 
 What becomes of each reply is printed when it happens: sent, refused, destroyed
 (expired, or its pairing is gone), or "handed over, but not confirmed" (see Limits).
@@ -54,7 +61,9 @@ agent's keys and its queue of undelivered messages, and the **relay account
 password**. Each command asks for both on the terminal, without showing what you type:
 echo is switched off before each question appears, and the terminal's settings are
 put back afterwards (tested on a pseudo-terminal). If the program is killed while it
-waits for your input, echo can stay off; `stty sane` restores it.
+waits for your input, echo can stay off; `stty sane` restores it. An empty answer is
+refused ("nothing was typed for the store passphrase"), and a passphrase that does not
+open the store is reported as such, without repeating it.
 
 - They are never accepted as command-line arguments (an option that is not listed
   above is refused, without repeating its value) and are never read from, or written
@@ -74,6 +83,20 @@ waits for your input, echo can stay off; `stty sane` restores it.
 - **Without a secret manager**, type them at the prompt each time. Do not put either
   one into a file, a shell profile or a command line: that would leave the store's
   encryption guarded by a readable file.
+
+## The local relay
+
+`scripts/dev-relay.sh` starts the pilot's relay for use by hand: the same pinned,
+checksum-verified Tuwunel release the tests use (installed by `scripts/test-relay.sh`).
+It runs in the foreground of its own terminal, listens on `127.0.0.1` only (port 8008,
+or `--port <n>`), and prints `local relay ready: http://127.0.0.1:<port>`: that URL is
+the `--relay` of `init`. Ctrl-C stops it, as does closing its terminal. Its accounts
+and data are kept in `.relay/dev/` in the project folder (gitignored, private to you);
+`scripts/dev-relay.sh reset` deletes them while it is stopped. Federation is off.
+Anyone on this machine can register an account on it: open registration is a property
+of this local pilot relay, not a recommendation for any other relay.
+`tests/cli_binary.rs` starts the relay this way and drives the built program through
+the pilot path; the acceptance run does so with the release build.
 
 ## The relay account and its login
 

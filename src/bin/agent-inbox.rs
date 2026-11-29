@@ -35,7 +35,14 @@ fn main() -> ExitCode {
 }
 
 /// One line from standard input, for an invite or an acceptance. Neither is a secret.
-fn line_from_stdin() -> Result<String, Failure> {
+/// It is read before any secret is asked for, so on a terminal it is asked for by name:
+/// without that, an owner waiting for the passphrase prompt would type the passphrase
+/// here, with echo on.
+fn line_from_stdin(what: &str) -> Result<String, Failure> {
+    use std::io::IsTerminal;
+    if std::io::stdin().is_terminal() {
+        eprintln!("Paste the {what}, then press Enter:");
+    }
     let mut line = String::new();
     std::io::stdin().read_line(&mut line)?;
     Ok(line)
@@ -58,14 +65,14 @@ async fn command(args: &[String], mut secrets: EnvOrTerminal) -> Result<(), Fail
             println!("{}", serde_json::to_string(&invite)?);
         }
         Invocation::PairAccept => {
-            let invite = serde_json::from_str(&line_from_stdin()?)
+            let invite = serde_json::from_str(&line_from_stdin("invite")?)
                 .map_err(|_| Failure("that is not an invite".into()))?;
             let (pairing, acceptance) = cli::pair_accept(&dir, &invite, &mut secrets).await?;
             eprintln!("Paired as {pairing}. Give this acceptance to the inviter:");
             println!("{}", serde_json::to_string(&acceptance)?);
         }
         Invocation::PairConfirm => {
-            let acceptance = serde_json::from_str(&line_from_stdin()?)
+            let acceptance = serde_json::from_str(&line_from_stdin("acceptance")?)
                 .map_err(|_| Failure("that is not an acceptance".into()))?;
             let pairing = cli::pair_confirm(&dir, &acceptance, &mut secrets).await?;
             println!("Paired as {pairing}. The pairing becomes active when 'run' is started.");
