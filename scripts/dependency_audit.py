@@ -162,11 +162,24 @@ def load_policy(opts):
         recognised = policy["recognised_not_allowed"]
         exceptions = policy["recognised_exceptions"]
         overrides = policy["python_licence_overrides"]
+        npm_build_only = policy["npm_build_only_packages"]
         for group in (allowed, unmodified_only, recognised, exceptions):
             assert isinstance(group, list) and all(isinstance(x, str) for x in group)
         assert allowed and isinstance(overrides, dict)
         groups = [set(allowed), set(unmodified_only), set(recognised), set(exceptions)]
         assert sum(len(g) for g in groups) == len(set().union(*groups)), "lists must not overlap"
+        # Licences admitted for exactly named, build-only npm packages. Each licence must
+        # already be known and not generally allowed; each name must be exact (no patterns)
+        # and appear once.
+        assert isinstance(npm_build_only, dict)
+        seen = set()
+        for licence, names in npm_build_only.items():
+            assert licence in set(recognised) | set(unmodified_only), f"{licence} is not a known licence"
+            assert isinstance(names, list) and names, f"{licence}: names must be a non-empty list"
+            for name in names:
+                assert isinstance(name, str) and NPM_NAME_RE.fullmatch(name), f"not an exact npm name: {name!r}"
+                assert name not in seen, f"{name} listed twice"
+                seen.add(name)
     except Exception as exc:  # noqa: BLE001 - any defect in the policy file fails closed
         raise ToolFailure(f"licence policy {POLICY_FILE} is missing or invalid: {exc}") from exc
     # "allowed" applies to every ecosystem. "crates_allowed" adds the licences accepted
@@ -174,12 +187,23 @@ def load_policy(opts):
     # lock, so they are unmodified by construction. Python wheels and this repository's
     # own workspace packages never get the extra list.
     general, crates_only, known = set(allowed), set(unmodified_only), set(recognised)
+    npm_extra = {}
+    for licence, names in npm_build_only.items():
+        for name in names:
+            npm_extra.setdefault(name, set()).add(licence)
     if opts.allowed_licences is not None:  # test override: one plain allow-list
         known = (general | crates_only | known) - set(opts.allowed_licences)
         general, crates_only = set(opts.allowed_licences), set()
     return {"allowed": general, "recognised": known | crates_only,
             "crates_allowed": general | crates_only, "crates_recognised": known,
-            "unmodified_only": crates_only, "exceptions": set(exceptions), "overrides": overrides}
+            "unmodified_only": crates_only, "exceptions": set(exceptions), "overrides": overrides,
+            "npm_build_only": npm_extra}
+
+
+def npm_licence_allowed(name, licence, policy):
+    """General allow-list, plus the licences admitted for this exact build-only package name."""
+    extra = policy["npm_build_only"].get(name, set())
+    return licence_allowed(licence, policy["allowed"] | extra, policy["recognised"] - extra, policy["exceptions"])
 
 
 def licence_allowed(expression, allowed, recognised=frozenset(), exceptions=frozenset()):
@@ -885,7 +909,7 @@ def audit_npm(opts, policy):
     check_npm_presence(manifest, entries)
     check_npm_closure(opts)  # version ranges, now over declarations bound to the artifacts
     for (name, version, _), (licence, _) in verified.items():
-        if not licence_allowed(licence, policy["allowed"], policy["recognised"], policy["exceptions"]):
+        if not npm_licence_allowed(name, licence, policy):
             refused.append(f"{name}@{version} ({licence!r})")
     if refused:
         raise Finding(f"{NPM_LOCK}: licence not on the allow-list for {len(refused)} package(s): "
