@@ -308,7 +308,7 @@ class GateTest(unittest.TestCase):
             with zipfile.ZipFile(buf, "w") as z:
                 z.writestr("aip_synthetic-1.0.dist-info/METADATA",
                            "Metadata-Version: 2.4\nName: aip_synthetic\nVersion: 1.0\n"
-                           f"License-Expression: {expression}\n")
+                           + (f"License-Expression: {expression}\n" if expression else ""))
             return buf.getvalue()
         for refused in ("MPL-2.0", "MPL-2.0+", "MIT AND MPL-2.0", "BSD-1-Clause"):
             with self.subTest(expression=refused), self.assertRaisesRegex(da.Finding, "not on the allow-list"):
@@ -317,8 +317,10 @@ class GateTest(unittest.TestCase):
             da.check_wheel_licence("requirements-test.txt", wheel(accepted), key, policy)
         # An exact-version override cannot smuggle the crates-only licence in either.
         with self.assertRaisesRegex(da.Finding, "not on the allow-list"):
-            da.check_wheel_licence("requirements-test.txt", wheel("").replace(b"License-Expression: \n", b""), key,
+            da.check_wheel_licence("requirements-test.txt", wheel(None), key,
                                    {**policy, "overrides": {"aip-synthetic==1.0": "MPL-2.0"}})
+        da.check_wheel_licence("requirements-test.txt", wheel(None), key,
+                               {**policy, "overrides": {"aip-synthetic==1.0": "MIT"}})
 
     def test_wheel_licence_comes_from_the_wheel(self):
         import io
