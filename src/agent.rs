@@ -191,7 +191,15 @@ impl<T: Transport> Agent<T> {
         let user_id =
             UserId::parse(user_id).map_err(|_| AgentError::State("invalid user ID".into()))?;
         let device_id: OwnedDeviceId = device_id.into();
-        std::fs::create_dir_all(dir).map_err(state_err)?;
+        // The store's files are read before the passphrase can protect anything, so
+        // the directory must be one nobody else could have written to or can swap.
+        // From here on only the checked path is used, for every file of the store.
+        // Nothing is looked at under the given path before it was checked.
+        // `had_keys`: whether a key store was there before this call, for the check
+        // further down.
+        let crate::storedir::Prepared { dir, had_keys } =
+            crate::storedir::prepare(dir).map_err(AgentError::State)?;
+        let dir = dir.as_path();
         // One writer per store: a second agent on the same directory could admit a
         // message the first already admitted (T4), so it is refused outright.
         let lock = std::fs::OpenOptions::new()
@@ -204,7 +212,6 @@ impl<T: Transport> Agent<T> {
             AgentError::State("this agent's store is already open elsewhere".into())
         })?;
 
-        let had_keys = dir.join("crypto").exists();
         let store = SqliteCryptoStore::open(dir.join("crypto"), Some(passphrase))
             .await
             .map_err(crypto_err)?;
@@ -1563,7 +1570,8 @@ impl<T: Transport> Agent<T> {
         }
 
         // T4. A holder of a Megolm session can decrypt the same message again, and
-        // matrix-sdk-crypto 0.19.1 does not track indices for room events. So the agent
+        // the pinned matrix-sdk-crypto does not track indices for room events (shown by
+        // tests/sdk_findings.rs, F3). So the agent
         // keeps a high-water mark per pairing and authenticated session and admits only a
         // strictly higher index. The relay's ordering is not trusted: a lower index is
         // dropped whether or not it was seen before. The index is read by the library
