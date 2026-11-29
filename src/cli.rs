@@ -137,12 +137,13 @@ impl EnvOrTerminal {
 
 impl Secrets for EnvOrTerminal {
     fn get(&mut self, secret: Secret) -> Result<String, Failure> {
-        // A malformed injected value is refused before anything is asked.
+        // A malformed injected value for this secret is refused, without asking. A
+        // malformed value of the other secret does not stand in the way of this one.
         let malformed = self
             .injected
             .iter()
-            .find_map(|(_, injected)| match injected {
-                Some(Err(Failure(why))) => Some(why.clone()),
+            .find_map(|(kind, injected)| match injected {
+                Some(Err(Failure(why))) if *kind == secret => Some(why.clone()),
                 _ => None,
             });
         if let Some(why) = malformed {
@@ -241,6 +242,22 @@ fn write_new(path: &Path, content: &[u8]) -> Result<(), Failure> {
     Ok(file.sync_all()?)
 }
 
+/// A store opened and cleaned up, waiting for the relay password to start.
+struct Local {
+    loaded: crate::agent::Loaded<LoginOnUse>,
+    password: PasswordSlot,
+}
+
+impl Local {
+    /// Asks for the account password only now, then starts the agent (the relay is
+    /// logged in to at its first relay call).
+    async fn start(self, secrets: &mut impl Secrets) -> Result<Agent<LoginOnUse>, Failure> {
+        let password = secrets.get(Secret::AccountPassword)?;
+        *self.password.lock().unwrap_or_else(|e| e.into_inner()) = Some(password.clone());
+        Ok(self.loaded.start(Some(&password)).await?)
+    }
+}
+
 /// A logged-in agent for the length of one command.
 pub struct Session {
     pub agent: Agent<LoginOnUse>,
@@ -253,19 +270,27 @@ pub struct LoginOnUse {
     relay: String,
     user_id: String,
     device_id: String,
-    password: std::sync::Mutex<Option<String>>,
+    /// Filled when the password is known, which is after the local start-up.
+    password: std::sync::Arc<std::sync::Mutex<Option<String>>>,
     session: tokio::sync::OnceCell<HttpTransport>,
 }
 
+/// Where the account password goes once it is known (see [`LoginOnUse`]).
+type PasswordSlot = std::sync::Arc<std::sync::Mutex<Option<String>>>;
+
 impl LoginOnUse {
-    fn new(config: &Config, password: String) -> Self {
-        Self {
+    /// The transport, and the slot to put the account password into before the agent
+    /// first needs the relay.
+    fn new(config: &Config) -> (Self, PasswordSlot) {
+        let slot = PasswordSlot::default();
+        let transport = Self {
             relay: config.relay.clone(),
             user_id: config.user_id.clone(),
             device_id: config.device_id.clone(),
-            password: std::sync::Mutex::new(Some(password)),
+            password: slot.clone(),
             session: tokio::sync::OnceCell::new(),
-        }
+        };
+        (transport, slot)
     }
 
     async fn login(&self) -> Result<HttpTransport, TransportError> {
@@ -274,7 +299,9 @@ impl LoginOnUse {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .take()
-            .ok_or(TransportError::NotApproved("the login has already failed"))?;
+            .ok_or(TransportError::NotApproved(
+                "no account password for the relay",
+            ))?;
         let anonymous = HttpTransport::new(self.relay.clone(), "")?;
         let body = json!({
             "type": "m.login.password",
@@ -314,29 +341,28 @@ impl Session {
     }
 
     async fn open_claimed(claimed: Claimed, secrets: &mut impl Secrets) -> Result<Self, Failure> {
-        let (mut agent, password) = Self::load(claimed, secrets).await?;
-        agent.start(Some(&password)).await?;
-        Ok(Self { agent })
+        let loaded = Self::load(claimed, secrets).await?;
+        Ok(Self {
+            agent: loaded.start(secrets).await?,
+        })
     }
 
-    /// The local part: the store opened and cleaned up (due ciphertext deleted), no
-    /// relay contact yet. Returns the agent and the account password for its start.
-    async fn load(
-        claimed: Claimed,
-        secrets: &mut impl Secrets,
-    ) -> Result<(Agent<LoginOnUse>, String), Failure> {
+    /// The local part: the store opened with the passphrase alone and cleaned up (due
+    /// ciphertext deleted). No relay contact, and the account password is not needed
+    /// yet: deleting local data does not wait for a relay credential.
+    async fn load(claimed: Claimed, secrets: &mut impl Secrets) -> Result<Local, Failure> {
         let config: Config = read_json(&claimed.dir().join("config.json"))?;
         let passphrase = secrets.get(Secret::StorePassphrase)?;
-        let password = secrets.get(Secret::AccountPassword)?;
-        let agent = Agent::load_claimed(
+        let (transport, password) = LoginOnUse::new(&config);
+        let loaded = Agent::load_claimed(
             claimed,
-            LoginOnUse::new(&config, password.clone()),
+            transport,
             &config.user_id,
             &config.device_id,
             &passphrase,
         )
         .await?;
-        Ok((agent, password))
+        Ok(Local { loaded, password })
     }
 
     /// Ends the command. The token is not sent anywhere; it is invalidated by the
@@ -513,15 +539,14 @@ async fn run_with<R: AsyncBufRead + Unpin, W: Write + Clone + 'static>(
     let dir = claimed.dir().to_owned();
     // The store is opened and cleaned up first, before the owner's other files are
     // read: due ciphertext is deleted even if one of them is broken.
-    let (mut agent, password) = Session::load(claimed, secrets).await?;
+    let local = Session::load(claimed, secrets).await?;
     let rules: Vec<Rule> = read_json(&dir.join("rules.json"))?;
     let rules = RuleTable::new(rules).map_err(|_| Failure("rules.json has a rule twice".into()))?;
     let records: Value = read_json(&dir.join("facts.json"))?;
     let (facts, rejected) = load_facts(&records);
     let markers = MarkerStore::open(&dir.join("markers.json"))?;
-    // Only now is the relay contacted.
-    agent.start(Some(&password)).await?;
-    drop(password);
+    // Only now is the relay password asked for, and the relay contacted.
+    let mut agent = local.start(secrets).await?;
     agent.set_wait_ms(20_000);
 
     let _ = writeln!(
@@ -1333,6 +1358,37 @@ mod tests {
         t.answer(Outcome::Failed("bad\u{1b}]0;x\u{7}".into()));
         let out = printed(&t);
         assert!(!out.contains('\u{1b}') && !out.contains('\u{7}'), "{out:?}");
+    }
+
+    /// A malformed relay-password variable does not stand in the way of a valid
+    /// injected store passphrase (the local start-up needs only that); it is refused,
+    /// by name, when the password is asked for.
+    #[test]
+    fn a_malformed_password_variable_does_not_block_the_passphrase() {
+        let mut secrets = EnvOrTerminal {
+            injected: [
+                (
+                    Secret::StorePassphrase,
+                    Some(Ok("synthetic-passphrase".into())),
+                ),
+                (
+                    Secret::AccountPassword,
+                    Some(Err(Failure(format!(
+                        "{} is set but is not valid text",
+                        ACCOUNT_PASSWORD
+                    )))),
+                ),
+            ],
+        };
+        assert_eq!(
+            secrets.get(Secret::StorePassphrase).unwrap(),
+            "synthetic-passphrase"
+        );
+        let Failure(why) = secrets.get(Secret::AccountPassword).unwrap_err();
+        assert!(
+            why.contains(ACCOUNT_PASSWORD) && !why.contains("synthetic"),
+            "{why}"
+        );
     }
 
     fn args(line: &str) -> Vec<String> {

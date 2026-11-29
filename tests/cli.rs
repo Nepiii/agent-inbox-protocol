@@ -552,3 +552,61 @@ async fn due_ciphertext_is_deleted_even_when_the_owner_files_are_broken() {
         assert!(!contacted(&listener), "{breakage}: the relay was contacted");
     }
 }
+
+/// Secrets where the relay password cannot be had (for example an unattended start
+/// with only the passphrase injected).
+struct PassphraseOnly(String);
+
+impl Secrets for &PassphraseOnly {
+    fn get(&mut self, secret: Secret) -> Result<String, Failure> {
+        match secret {
+            Secret::StorePassphrase => Ok(self.0.clone()),
+            Secret::AccountPassword => Err(Failure("no relay password available".into())),
+        }
+    }
+}
+
+/// Deleting due ciphertext needs the store passphrase only: with the relay password
+/// unavailable, the command fails, but the expired entry is gone from the store, and
+/// no relay was contacted.
+#[tokio::test(flavor = "multi_thread")]
+async fn due_ciphertext_is_deleted_with_the_passphrase_alone() {
+    let relay = &relay().base;
+    let root = scratch("cli-passphrase-only");
+    let dir = root.join("owner");
+    let owner = Fixed::new("passphrase-only");
+    cli::init(
+        &dir,
+        relay,
+        &format!("cli-ponly-{}", std::process::id()),
+        "PONLYDEVICE",
+        &mut &owner,
+    )
+    .await
+    .unwrap();
+    let past = time::OffsetDateTime::now_utc() - time::Duration::minutes(1);
+    agent_inbox::agent::plant_stored_ciphertext(&dir, &owner.passphrase, "pairing-0001", past)
+        .await
+        .unwrap();
+    let stored = || agent_inbox::agent::stored_ciphertext_in(&dir, &owner.passphrase);
+    assert_eq!(stored().await.unwrap(), 1, "positive control");
+    let (listener, silent) = silent_relay();
+    point_at(&dir, &silent);
+    let only = PassphraseOnly(owner.passphrase.clone());
+    for attempt in ["run", "pair invite"] {
+        let failed = match attempt {
+            "run" => cli::run(&dir, &mut &only, &b""[..], Screen::default()).await,
+            _ => cli::pair_invite(&dir, 10, &mut &only).await.map(drop),
+        };
+        assert!(
+            failed.is_err(),
+            "{attempt}: went ahead without the relay password"
+        );
+    }
+    assert_eq!(
+        stored().await.unwrap(),
+        0,
+        "due ciphertext kept without the relay password"
+    );
+    assert!(!contacted(&listener), "the relay was contacted");
+}
