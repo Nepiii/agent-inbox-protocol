@@ -1,10 +1,14 @@
 // Post-build checks on dist/. Fails the build on any problem.
 // - every HTML page: one <h1>, a <title>, a meta description, a canonical URL
-// - no request to another origin from any page (scripts, styles, images, fonts,
-//   frames): the site sends visitors' data nowhere
+// - a static scan of the built HTML, CSS and JS for third-party references in src
+//   attributes, preload/stylesheet/icon links and CSS @import/url(). This is a fast
+//   first filter only; the browser check (scripts/site-browser-check.py) is what
+//   observes the requests pages actually make.
 // - every internal link and asset reference resolves to a built file
 // - drafts never reach the sitemap, RSS, llms.txt or the blog index
 // - canonical URLs use the site's https origin (site-origin.mjs)
+// - option A, from build provenance: no build-only copyleft package and no sharp module
+//   in any build output, and every file in dist accounted for
 import fs from 'node:fs';
 import path from 'node:path';
 
@@ -80,12 +84,17 @@ for (const page of ['/', '/docs/', '/docs/how-it-works/', '/docs/limits/', '/blo
   if (!sitemap.includes(`${origin}${page}<`)) errors.push(`sitemap is missing ${page}`);
 }
 
-// Option A: copyleft build tooling (MPL-2.0, LGPL-3.0-or-later) may be installed for the
-// build but must never reach visitors. No built file may be byte-identical to a file of
-// those packages, and no built script or stylesheet may embed their code markers.
+// Option A, from build provenance (scripts/provenance.mjs): no build-only copyleft
+// package and no sharp module in any output of the client or prerender build, and every
+// shipped file accounted for. A byte-for-byte comparison with those packages' files and a
+// marker scan stay as backstops only.
 import crypto from 'node:crypto';
+import { checkFileSet, checkModules, hashTree, readProvenance } from './provenance.mjs';
 const policy = JSON.parse(fs.readFileSync(path.resolve('../scripts/dependency-policy.json'), 'utf8'));
 const buildOnly = Object.values(policy.npm_build_only_packages ?? {}).flat();
+const provenance = readProvenance(path.resolve('.'));
+for (const problem of checkModules(provenance, buildOnly)) errors.push(`provenance: ${problem}`);
+for (const problem of checkFileSet(hashTree(dist), provenance, hashTree(path.resolve('public')))) errors.push(`file set: ${problem}`);
 const sha = file => crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
 const copyleftHashes = new Set();
 for (const name of buildOnly) {
@@ -95,12 +104,13 @@ for (const name of buildOnly) {
 for (const file of files) {
   if (copyleftHashes.has(sha(file))) fail(file, 'is a file of a build-only copyleft package');
   if (/\.(js|mjs|css|html)$/.test(file) && /lightningcss|libvips|sharp-libvips/.test(fs.readFileSync(file, 'utf8'))) {
-    fail(file, 'embeds code from a build-only copyleft package');
+    fail(file, 'contains a build-only copyleft package marker');
   }
 }
+const clientModules = (provenance.client?.outputs ?? []).reduce((n, o) => n + o.inputs.length, 0);
 
 if (errors.length) {
   console.error(`check-build FAILED (${errors.length}):\n- ${errors.join('\n- ')}`);
   process.exit(1);
 }
-console.log(`check-build: ${html.length} page(s) ok, no third-party requests, internal links resolve, no drafts, no copyleft build-tool files (${copyleftHashes.size} checked)`);
+console.log(`check-build: ${html.length} page(s) ok; static third-party scan clean; internal links resolve; no drafts; provenance: ${clientModules} client module(s), no build-only copyleft or sharp module in any output, all ${files.length} dist file(s) accounted for`);

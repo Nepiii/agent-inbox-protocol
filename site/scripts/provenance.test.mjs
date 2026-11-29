@@ -1,0 +1,78 @@
+// Negative controls for scripts/provenance.mjs: each check must fail on a synthetic build
+// that breaks it, and pass on a clean one. Run with: node --test scripts/provenance.test.mjs
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { checkFileSet, checkModules, packageOf } from './provenance.mjs';
+
+const BUILD_ONLY = ['lightningcss', 'lightningcss-linux-x64-gnu', '@img/sharp-libvips-linux-x64'];
+const clean = () => ({
+  client: { env: 'client', outputs: [
+    { file: '_astro/app.js', type: 'chunk', inputs: ['/w/site/src/lib/app.ts', '/w/site/node_modules/three/build/three.module.js'] },
+  ] },
+  prerender: { env: 'prerender', outputs: [
+    { file: 'prerender-entry.mjs', type: 'chunk', inputs: ['/w/site/node_modules/astro/dist/runtime/server/index.js'] },
+    { file: '_astro/Base.css', type: 'asset', inputs: ['/w/site/src/styles/global.css'] },
+  ] },
+});
+
+test('packageOf reads plain and scoped names, nested installs included', () => {
+  assert.equal(packageOf('/x/node_modules/three/build/a.js'), 'three');
+  assert.equal(packageOf('/x/node_modules/@img/sharp-wasm32/lib/a.js'), '@img/sharp-wasm32');
+  assert.equal(packageOf('/x/node_modules/a/node_modules/lightningcss/node/index.js'), 'lightningcss');
+  assert.equal(packageOf('/x/site/src/lib/app.ts'), null);
+});
+
+test('a clean build passes', () => {
+  assert.deepEqual(checkModules(clean(), BUILD_ONLY), []);
+});
+
+test('a build-only copyleft module in the browser bundle fails', () => {
+  const p = clean();
+  p.client.outputs[0].inputs.push('/w/site/node_modules/lightningcss/node/browserslistToTargets.js');
+  assert.match(checkModules(p, BUILD_ONLY).join('\n'), /client: _astro\/app\.js contains lightningcss/);
+});
+
+test('a build-only copyleft asset source fails, also when transformed into CSS', () => {
+  const p = clean();
+  p.prerender.outputs[1].inputs.push('/w/site/node_modules/lightningcss/some.css');
+  assert.match(checkModules(p, BUILD_ONLY).join('\n'), /prerender: _astro\/Base\.css contains lightningcss/);
+});
+
+test('sharp anywhere in the build fails', () => {
+  for (const id of ['/w/site/node_modules/sharp/lib/index.js', '/w/site/node_modules/@img/sharp-linux-x64/lib/a.node']) {
+    const p = clean();
+    p.prerender.outputs[0].inputs.push(id);
+    assert.match(checkModules(p, BUILD_ONLY).join('\n'), /sharp must not be part of the build/);
+  }
+});
+
+test('missing provenance fails closed', () => {
+  assert.match(checkModules({}, BUILD_ONLY).join('\n'), /no build provenance for the client build/);
+  assert.match(checkModules({ client: clean().client }, BUILD_ONLY).join('\n'), /prerender/);
+});
+
+test('every dist file must be accounted for', () => {
+  const p = clean();
+  const pub = { 'favicon.svg': 'h1', 'og.png': 'h2' };
+  const dist = { '_astro/app.js': 'x', '_astro/Base.css': 'y', 'favicon.svg': 'h1', 'og.png': 'h2',
+                 'index.html': 'a', 'docs/limits/index.html': 'b', '404.html': 'c', 'sitemap-0.xml': 'd',
+                 'sitemap-index.xml': 'e', 'rss.xml': 'f', 'robots.txt': 'g', 'llms.txt': 'h' };
+  assert.deepEqual(checkFileSet(dist, p, pub), []);
+  assert.match(checkFileSet({ ...dist, 'vendor/lightningcss.node': 'z' }, p, pub).join('\n'), /vendor\/lightningcss\.node is not accounted for/);
+  assert.match(checkFileSet({ ...dist, '_astro/extra.js': 'z' }, p, pub).join('\n'), /_astro\/extra\.js is not accounted for/);
+  assert.match(checkFileSet({ ...dist, 'og.png': 'changed' }, p, pub).join('\n'), /og\.png differs from public/);
+});
+
+test('the sharp guard stops a build process that tries to load sharp, by require and by import', async () => {
+  const { spawnSync } = await import('node:child_process');
+  const guard = new URL('./forbid-sharp.mjs', import.meta.url).pathname;
+  for (const code of ["require('sharp')", "import('sharp').then(() => process.exit(0), e => { console.error(e.message); process.exit(1); })"]) {
+    const run = spawnSync(process.execPath, ['--import', guard, '-e', code], { cwd: new URL('..', import.meta.url).pathname, encoding: 'utf8' });
+    assert.notEqual(run.status, 0, code);
+    assert.match(run.stderr, /forbid-sharp: the build tried to load "sharp"/, code);
+  }
+  // control: without the guard, resolving sharp from the site works, so the refusal above
+  // comes from the guard and not from a missing package
+  const plain = spawnSync(process.execPath, ['-e', "require.resolve('sharp')"], { cwd: new URL('..', import.meta.url).pathname, encoding: 'utf8' });
+  assert.equal(plain.status, 0, plain.stderr);
+});

@@ -1,14 +1,18 @@
 // @ts-check
+import { fileURLToPath } from 'node:url';
 import { defineConfig, passthroughImageService } from 'astro/config';
 import sitemap from '@astrojs/sitemap';
 
 import { SITE_ORIGIN } from './site-origin.mjs';
+import { provenancePlugin } from './scripts/provenance.mjs';
 
 const site = SITE_ORIGIN;
 
 export default defineConfig({
   site,
   output: 'static',
+  // Records which modules went into which output, for scripts/check-build.mjs.
+  vite: { plugins: [provenancePlugin(fileURLToPath(new URL('.', import.meta.url)))] },
   trailingSlash: 'always',
   // No runtime or build-time image processing: images are committed as files.
   image: { service: passthroughImageService() },

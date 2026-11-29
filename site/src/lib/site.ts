@@ -4,7 +4,7 @@ export const SITE = {
   description:
     'A privacy-first protocol draft for agents of different owners: end-to-end encrypted requests, with local rules deciding what may be answered before anything private is read.',
   repo: 'https://github.com/Nepiii/agent-inbox-protocol',
-  status: 'Draft 0.1 · not usable yet',
+  status: 'Draft 0.1 · local pilot · not released',
 };
 
 export const NAV = [

@@ -3,3 +3,4 @@ dist/
 .astro/
 .toolchain/
 .npm-cache/
+.provenance/

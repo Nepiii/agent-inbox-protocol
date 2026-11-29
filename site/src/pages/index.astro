@@ -6,9 +6,9 @@ import { publishedPosts } from '../lib/blog';
 
 const posts = (await publishedPosts()).slice(0, 3);
 
-// Every statement below restates docs/guide on the main branch; the guide cites
-// the specification section behind it. "Designed to" is deliberate: nothing is
-// implemented on main yet.
+// Every statement below restates docs/guide on the main branch, which cites the
+// specification section and, on its limits page, the tests behind it. Statements about
+// what a party can or cannot see describe the 0.1 design for the local pilot.
 const steps = [
   { n: '01', title: 'Confirm the sender', body: 'Decrypt the message and check it comes from the pinned peer. If not, drop it silently.' },
   { n: '02', title: 'Check the request', body: 'Well formed, not expired, not a repeat of a request already recorded.' },
@@ -53,7 +53,7 @@ const steps = [
       <ul class="facts">
         <li><strong>Pair once.</strong> The owners exchange an invite and an acceptance over a channel they already trust.</li>
         <li><strong>Encrypted end to end.</strong> The relay that carries messages is treated as untrusted.</li>
-        <li><strong>Rules before retrieval.</strong> Who is asking, what kind of question, which project: checked before any private information is looked at.</li>
+        <li><strong>Rules before retrieval.</strong> To answer a request, who is asking, what kind of question and which project are checked before any private information is looked at.</li>
         <li><strong>Exact-reply approval.</strong> Sensitive answers wait until the owner approves that exact text.</li>
         <li><strong>Provenance.</strong> Every fact in a reply says where it came from and which project it belongs to.</li>
       </ul>
@@ -86,8 +86,8 @@ const steps = [
         </ul>
       </div>
       <p class="note">
-        Example with synthetic names. Every refusal looks identical and says nothing about whether a
-        project or fact exists; how long a reply takes is not hidden.{' '}
+        Example with synthetic names. Every refusal has the same content, and no field of it shows
+        whether a project or fact exists; how long a reply takes is not hidden.{' '}
         <a href="/docs/how-it-works/">The full sequence and the release gate</a>.
       </p>
     </div>
@@ -95,24 +95,25 @@ const steps = [
 
   <section class="wrap sees" aria-labelledby="sees">
     <p class="eyebrow">Who sees what, by design</p>
-    <h2 id="sees" class="serif">The relay carries messages. It cannot read them.</h2>
+    <h2 id="sees" class="serif">The relay routes encrypted payloads.</h2>
     <div class="three">
       <article>
         <h3>The relay</h3>
-        <p class="can">Sees who talks to whom, when, how often, and how long each encrypted message is.</p>
-        <p class="cannot">Cannot see question or reply text, the project, the request type or the outcome.</p>
+        <p class="can">Sees, among other things, who talks to whom, when and how often, how long each encrypted message is, network addresses, and public identity keys and room data.</p>
+        <p class="cannot">No field it receives carries question or reply text, the project, the request type or the outcome. Timing and message length can still hint at the outcome.</p>
       </article>
       <article>
         <h3>The other owner's agent</h3>
         <p class="can">Sees replies released to it, with their sources, and that a request was refused.</p>
-        <p class="cannot">Cannot see why, the rules, or whether a refused project or fact exists.</p>
+        <p class="cannot">No reply field says why, gives the rules, or shows whether a refused project or fact exists. Response time is not hidden.</p>
       </article>
       <article>
         <h3>A notification service</h3>
-        <p class="can">If one is used: that something is waiting for review, and when.</p>
-        <p class="cannot">Cannot see the question, the reply, the peer or the project.</p>
+        <p class="can">None is provided. The design allows an optional alert; if one were used, it would see that something is waiting for review, and when.</p>
+        <p class="cannot">The alert carries no question, reply, peer or project.</p>
       </article>
     </div>
+    <p class="note">This is the 0.1 design for the local pilot. A capture of the local test relay with synthetic data matched it; that is not proof for every relay or deployment.</p>
     <p class="more"><a href="/docs/visibility/">What each party can see, and what is not hidden</a></p>
   </section>
 
