@@ -2201,6 +2201,127 @@ async fn an_existing_identity_is_never_replaced() {
     assert_eq!(master.values().next().unwrap(), &json!(pin.master_key));
 }
 
+// ---- request, local decision and reply over the relay (issue #5) ----------------------
+
+/// End to end with synthetic records: Alice's question travels encrypted to Bob; Bob's
+/// rules, facts and markers decide locally. An authorised project question comes back
+/// as a reply whose statement carries provenance in that project. A denied activity
+/// query comes back as the uniform refusal, and Bob's fact source was not touched for it.
+///
+/// The release gate and approval (spec 8.4, 8.5) are not built yet, so this test sends an
+/// `auto` reply itself; nothing in the library does.
+#[tokio::test(flavor = "multi_thread")]
+async fn question_is_answered_from_scoped_facts_or_refused_uniformly() {
+    use agent_inbox::inbox::{
+        load_facts, Decision, Handled, MarkerStore, MemoryFacts, ReadLog, Responder, Rule,
+        RuleTable,
+    };
+
+    let mut alice = party("answer", "alice").await;
+    let mut bob = party("answer", "bob").await;
+    let (pa, pb) = pair(&mut alice, &mut bob).await;
+
+    // Bob's local data: the spec's example fact, an activity fact, and the example rules
+    // (fact.lookup auto, billing needs approval, activity refused) for this pairing.
+    let (facts, rejected) = load_facts(&json!([
+        example("fact"),
+        {
+            "id": "fact-activity", "project": "example-garden-app", "answers": ["activity.query"],
+            "statement": "The owner worked on the seed order on Tuesday evening.",
+            "provenance": { "source": "note:example-002", "recordedAt": "2030-02-11T20:00:00Z" },
+            "synonyms": ["seed order"], "reviewed": true
+        }
+    ]));
+    assert!(rejected.is_empty());
+    let read: ReadLog = Default::default();
+    let source = MemoryFacts::new(facts).observed(read.clone());
+    let mut rules: Vec<Rule> = serde_json::from_value(example("rules")).unwrap();
+    for rule in &mut rules {
+        rule.peer = pb.clone();
+    }
+    let table = RuleTable::new(rules).unwrap();
+    let mut markers = MarkerStore::create(&bob.dir.join("markers.json")).unwrap();
+    let now = time::OffsetDateTime::parse(
+        "2030-02-12T10:01:00Z",
+        &time::format_description::well_known::Rfc3339,
+    )
+    .unwrap();
+
+    let mut activity = request();
+    activity["messageId"] = json!("req-0002");
+    activity["parts"] = json!([{ "text": "What did the owner work on for the seed order?" }]);
+    activity["metadata"]["urn:agent-inbox:v0:request"]["type"] = json!("activity.query");
+
+    let mut replies = Vec::new();
+    for message in [request(), activity] {
+        let got = deliver(&mut alice, &pa, &mut bob, &Envelope::request(message)).await;
+        assert_eq!(got.len(), 1, "dropped: {:?}", bob.agent.dropped());
+        let Parsed::Request {
+            request_id,
+            message,
+        } = &got[0].parsed
+        else {
+            panic!("{got:?}")
+        };
+        let task_id = format!("task-{request_id}");
+        let mut responder = Responder {
+            facts: &source,
+            rules: &table,
+            markers: &mut markers,
+        };
+        let reply = match responder
+            .handle(&got[0].pairing_id, message, now, &task_id)
+            .unwrap()
+        {
+            Handled::Refuse => Envelope::refusal(&task_id, request_id),
+            Handled::Release(item) => {
+                assert_eq!(item.decision, Decision::Auto);
+                Envelope::reply(item.snapshot)
+            }
+            Handled::NoResponse => panic!("first delivery treated as a repeat"),
+        };
+        let reads_so_far = read.lock().unwrap().clone();
+        let got = deliver(&mut bob, &pb, &mut alice, &reply).await;
+        assert_eq!(got.len(), 1, "dropped: {:?}", alice.agent.dropped());
+        let Parsed::Reply { in_reply_to, task } = got[0].parsed.clone() else {
+            panic!("{got:?}")
+        };
+        replies.push((in_reply_to, task, reads_so_far));
+    }
+
+    // The authorised question: a sourced reply, every statement with provenance in the project.
+    let ext = "urn:agent-inbox:v0:reply";
+    let (in_reply_to, task, reads) = &replies[0];
+    assert_eq!(in_reply_to, "req-0001");
+    assert_eq!(task["metadata"][ext]["outcome"], "answer");
+    assert_eq!(
+        task["artifacts"][0]["parts"],
+        json!([{ "text": "Seed order is due on 2030-03-01." }])
+    );
+    let provenance = task["artifacts"][0]["metadata"][ext]["provenance"]
+        .as_array()
+        .unwrap();
+    assert_eq!(provenance.len(), 1);
+    assert_eq!(
+        provenance[0],
+        json!({ "source": "note:example-001", "project": "example-garden-app", "recordedAt": "2030-02-10T09:00:00Z" })
+    );
+    assert_eq!(reads, &["fact-0001"]);
+
+    // The denied activity query: exactly the uniform refusal, and no further fact was read.
+    let (in_reply_to, task, reads) = &replies[1];
+    assert_eq!(in_reply_to, "req-0002");
+    assert_eq!(
+        task,
+        &Envelope::refusal("task-req-0002", "req-0002").content()["body"]["task"]
+    );
+    assert_eq!(
+        reads,
+        &["fact-0001"],
+        "the activity fact was read for a denied query"
+    );
+}
+
 /// Own-account answers that differ from the agent's identity in ways a comparison of the
 /// master and self-signing fingerprints would not notice, or that are malformed or
 /// partial. Each is refused before the encryption library sees it: nothing is uploaded
