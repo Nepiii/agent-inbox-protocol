@@ -289,6 +289,8 @@ pub struct Tap {
     rewrite: Arc<Mutex<Option<Rewrite>>>,
     /// Path fragment of requests that are cut off before they reach the relay.
     interrupt: Arc<Mutex<Option<String>>>,
+    /// Paths of the requests that were cut off.
+    pub cut_off: Arc<Mutex<Vec<String>>>,
 }
 
 impl Tap {
@@ -300,6 +302,7 @@ impl Tap {
             calls: Arc::default(),
             rewrite: Arc::default(),
             interrupt: Arc::default(),
+            cut_off: Arc::default(),
         }
     }
 
@@ -346,6 +349,7 @@ impl Transport for Tap {
             .as_deref()
             .is_some_and(|fragment| path.contains(fragment))
         {
+            self.cut_off.lock().unwrap().push(path.to_owned());
             return Err(TransportError::Unreachable(
                 "interrupted by the test".into(),
             ));

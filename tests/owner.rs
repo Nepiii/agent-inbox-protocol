@@ -1,13 +1,17 @@
 //! The owner runtime (spec 8.5, G12): a change of a rule, a fact or a pairing, and the
-//! passing of a deadline, take effect on held replies with no further step by anyone.
-//! No relay. Synthetic records only.
+//! passing of a deadline, take effect on held replies with no further step by anyone;
+//! the live loop serves the owner and keeps deadlines whatever the relay does.
+//! No relay: the channel is a recording stand-in. Synthetic records only.
+//!
+//! Time is tokio's paused test clock: the owner's clock and the loop's timer both read
+//! it, so waits are exact and take no real time.
 
-use std::{cell::Cell, path::PathBuf, rc::Rc};
+use std::{cell::RefCell, collections::VecDeque, path::PathBuf, rc::Rc};
 
 use agent_inbox::{
     inbox::{load_facts, Decision, MarkerStore, MemoryFacts, Rule, RuleTable, ValidFact},
-    owner::{Answer, Owner},
-    release::{AlertSurface, Approved, ItemKey, NotCommitted, Outbox, Released},
+    owner::{Answer, Channel, Command, Console, Incoming, Outcome, Owner},
+    release::{AlertSurface, Approved, Handoff, ItemKey, NotCommitted, Outbox, Released},
 };
 use serde_json::{json, Value};
 use time::{format_description::well_known::Rfc3339, Duration, OffsetDateTime};
@@ -15,6 +19,9 @@ use time::{format_description::well_known::Rfc3339, Duration, OffsetDateTime};
 const PROJECT: &str = "example-garden-app";
 const PEER: &str = "pairing-0001";
 const BILLING_TEXT: &str = "Invoice 7 for the seed order is 120 euros.";
+const START: &str = "2030-02-12T10:01:00Z";
+/// `expiresAt` of the example request.
+const DEADLINE: &str = "2030-02-13T10:00:00Z";
 
 fn at(text: &str) -> OffsetDateTime {
     OffsetDateTime::parse(text, &Rfc3339).unwrap()
@@ -52,20 +59,58 @@ enum Out {
     Refusal(String),
 }
 
-/// A transport that records what was committed. Its clock is the test's clock.
-struct Recorder {
+/// The test's clock: a fixed start plus tokio's (paused) time.
+#[derive(Clone, Copy)]
+struct Clock(tokio::time::Instant);
+
+impl Clock {
+    fn now(&self) -> OffsetDateTime {
+        at(START) + Duration::try_from(self.0.elapsed()).unwrap()
+    }
+    async fn sleep_until(self, when: OffsetDateTime) {
+        tokio::time::sleep((when - self.now()).try_into().unwrap_or_default()).await;
+    }
+    async fn go_to(self, when: &str) {
+        self.sleep_until(at(when)).await;
+    }
+}
+
+/// Waits for as long as the flag the closure reads is set.
+async fn while_stalled(stalled: impl Fn() -> bool) {
+    while stalled() {
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    }
+}
+
+/// What the stand-in relay does and what it saw. Shared with the test, since the owner
+/// keeps the channel to itself.
+#[derive(Default)]
+struct Wire {
     out: Vec<Out>,
-    active: bool,
+    revoked: bool,
+    /// Commits fail before anything is read.
     down: bool,
-    clock: Rc<Cell<OffsetDateTime>>,
+    /// While set: commits and deliveries do not finish.
+    stalled: bool,
+    /// While set: taking in news does not finish.
+    take_in_stalled: bool,
+    /// News waiting for `wait`: requests, and whether taking them in halts the pairing.
+    news: VecDeque<(Vec<Value>, bool)>,
+    delivered: usize,
+}
+
+struct Recorder {
+    wire: Rc<RefCell<Wire>>,
+    clock: Clock,
 }
 
 impl Recorder {
-    fn check(&self, not_after: OffsetDateTime) -> Result<(), NotCommitted> {
-        if self.clock.get() >= not_after {
+    async fn check(&self, not_after: OffsetDateTime) -> Result<(), NotCommitted> {
+        while_stalled(|| self.wire.borrow().stalled).await;
+        if self.clock.now() >= not_after {
             return Err(NotCommitted::Expired);
         }
-        if self.down {
+        if self.wire.borrow().down {
             return Err(NotCommitted::Unavailable("connection lost".into()));
         }
         Ok(())
@@ -74,29 +119,89 @@ impl Recorder {
 
 impl Outbox for Recorder {
     fn pairing_active(&self, _: &str) -> bool {
-        self.active
+        !self.wire.borrow().revoked
     }
-    async fn commit_reply(&mut self, reply: Approved<'_>) -> Result<(), NotCommitted> {
-        self.check(reply.not_after())?;
-        self.out.push(Out::Reply(reply.request_id().into()));
-        Ok(())
+    async fn commit_reply(&mut self, reply: Approved<'_>) -> Result<Handoff, NotCommitted> {
+        self.check(reply.not_after()).await?;
+        let _bytes = reply.task_json();
+        let sent = Out::Reply(reply.request_id().into());
+        self.wire.borrow_mut().out.push(sent);
+        Ok(Handoff::Committed)
     }
     async fn commit_refusal(
         &mut self,
         _: &str,
         request_id: &str,
         not_after: OffsetDateTime,
-    ) -> Result<(), NotCommitted> {
-        self.check(not_after)?;
-        self.out.push(Out::Refusal(request_id.into()));
+    ) -> Result<Handoff, NotCommitted> {
+        self.check(not_after).await?;
+        let sent = Out::Refusal(request_id.into());
+        self.wire.borrow_mut().out.push(sent);
+        Ok(Handoff::Committed)
+    }
+}
+
+impl Channel for Recorder {
+    type News = (Vec<Value>, bool);
+
+    async fn wait(&self) -> Result<Self::News, String> {
+        loop {
+            if let Some(news) = self.wire.borrow_mut().news.pop_front() {
+                return Ok(news);
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        }
+    }
+    async fn take_in(&mut self, (requests, halts): Self::News) -> Result<Vec<Incoming>, String> {
+        while_stalled(|| self.wire.borrow().take_in_stalled).await;
+        if halts {
+            self.wire.borrow_mut().revoked = true;
+        }
+        Ok(requests
+            .into_iter()
+            .map(|message| Incoming {
+                pairing_id: PEER.into(),
+                message,
+            })
+            .collect())
+    }
+    async fn prune(&mut self) {}
+    async fn deliver(&mut self) -> Result<(), String> {
+        while_stalled(|| self.wire.borrow().stalled).await;
+        self.wire.borrow_mut().delivered += 1;
+        Ok(())
+    }
+    fn next_deadline(&self) -> Option<OffsetDateTime> {
+        None
+    }
+    async fn revoke(&mut self, _: &str) -> Result<(), String> {
+        self.wire.borrow_mut().revoked = true;
         Ok(())
     }
 }
 
+/// The owner's commands, each given at a set time, and the answers.
+struct Script {
+    todo: VecDeque<(OffsetDateTime, Command)>,
+    answers: Vec<(OffsetDateTime, Outcome)>,
+    clock: Clock,
+}
+
+impl Console for Script {
+    async fn next(&mut self) -> Option<Command> {
+        let when = self.todo.front()?.0;
+        self.clock.sleep_until(when).await;
+        self.todo.pop_front().map(|(_, command)| command)
+    }
+    fn answer(&mut self, outcome: Outcome) {
+        self.answers.push((self.clock.now(), outcome));
+    }
+}
+
 struct Bench {
-    owner: Owner<Alerts>,
-    outbox: Recorder,
-    clock: Rc<Cell<OffsetDateTime>>,
+    owner: Owner<Alerts, Recorder>,
+    wire: Rc<RefCell<Wire>>,
+    clock: Clock,
 }
 
 fn bench(name: &str) -> Bench {
@@ -106,29 +211,25 @@ fn bench(name: &str) -> Bench {
         .join(format!("owner-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    let clock = Rc::new(Cell::new(at("2030-02-12T10:01:00Z")));
-    let (read_clock, mut n) = (clock.clone(), 0);
+    let clock = Clock(tokio::time::Instant::now());
+    let wire = Rc::new(RefCell::new(Wire::default()));
+    let mut n = 0;
     let owner = Owner::new(
         RuleTable::new(serde_json::from_value(example("rules")).unwrap()).unwrap(),
         MemoryFacts::new(facts),
         MarkerStore::create(&dir.join("markers.json")).unwrap(),
         Alerts::default(),
-        move || read_clock.get(),
+        Recorder {
+            wire: wire.clone(),
+            clock,
+        },
+        move || clock.now(),
         move || {
             n += 1;
             format!("task-{n}")
         },
     );
-    Bench {
-        owner,
-        outbox: Recorder {
-            out: Vec::new(),
-            active: true,
-            down: false,
-            clock: clock.clone(),
-        },
-        clock,
-    }
+    Bench { owner, wire, clock }
 }
 
 fn billing(id: &str) -> Value {
@@ -144,30 +245,44 @@ fn key(id: &str) -> ItemKey {
 }
 
 impl Bench {
+    fn out(&self) -> Vec<Out> {
+        self.wire.borrow().out.clone()
+    }
+
+    async fn hold(&mut self, id: &str) -> u64 {
+        let answer = self.owner.on_request(PEER, &billing(id)).await.unwrap();
+        assert_eq!(answer, Answer::Composed(Released::Held));
+        self.owner.review(&key(id)).unwrap().revision
+    }
+
     /// One held, approved reply that the transport could not take yet.
     async fn approved_and_waiting(&mut self, id: &str) {
-        let answer = self
-            .owner
-            .on_request(PEER, &billing(id), &mut self.outbox)
-            .await
-            .unwrap();
-        assert_eq!(answer, Answer::Composed(Released::Held));
-        let revision = self.owner.review(&key(id)).unwrap().revision;
-        self.outbox.down = true;
-        assert!(self
-            .owner
-            .approve(&key(id), revision, &mut self.outbox)
-            .await
-            .is_err());
-        self.outbox.down = false;
+        let revision = self.hold(id).await;
+        self.wire.borrow_mut().down = true;
+        assert!(self.owner.approve(&key(id), revision).await.is_err());
+        self.wire.borrow_mut().down = false;
         assert_eq!(self.owner.held().count(), 1);
-        assert!(self.outbox.out.is_empty());
+        assert!(self.out().is_empty());
+    }
+
+    /// Runs the owner's loop with these commands until it stops by itself.
+    async fn run(&mut self, commands: Vec<(&str, Command)>) -> Vec<(OffsetDateTime, Outcome)> {
+        let clock = self.clock;
+        let mut script = Script {
+            todo: commands.into_iter().map(|(t, c)| (at(t), c)).collect(),
+            answers: Vec::new(),
+            clock,
+        };
+        self.owner
+            .run(&mut script, |when| clock.sleep_until(when))
+            .await;
+        script.answers
     }
 }
 
 /// The owner changes a rule, a fact or a pairing. The call that makes the change also
 /// settles what is held: nothing else has to be called for the reply to be stopped.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_state_change_settles_held_replies_by_itself() {
     for change in [
         "rule-refuses",
@@ -176,6 +291,7 @@ async fn a_state_change_settles_held_replies_by_itself() {
         "fact-deleted",
         "fact-moved",
         "pairing-revoked",
+        "pairing-halted-by-relay",
     ] {
         let mut b = bench(change);
         b.approved_and_waiting("req-b1").await;
@@ -186,135 +302,282 @@ async fn a_state_change_settles_held_replies_by_itself() {
             decision: Decision::Refuse,
             require_reviewed: false,
         };
+        let gone = matches!(change, "pairing-revoked" | "pairing-halted-by-relay");
         let settled = match change {
-            "rule-refuses" => b.owner.set_rule(refuse, &mut b.outbox).await,
-            "rule-removed" => {
-                b.owner
-                    .remove_rule(PEER, "billing.question", PROJECT, &mut b.outbox)
-                    .await
-            }
-            "fact-replaced" => {
-                b.owner
-                    .put_fact(billing_fact(BILLING_TEXT), &mut b.outbox)
-                    .await
-            }
-            "fact-deleted" => b.owner.remove_fact("fact-billing", &mut b.outbox).await,
+            "rule-refuses" => b.owner.set_rule(refuse).await,
+            "rule-removed" => b.owner.remove_rule(PEER, "billing.question", PROJECT).await,
+            "fact-replaced" => b.owner.put_fact(billing_fact(BILLING_TEXT)).await,
+            "fact-deleted" => b.owner.remove_fact("fact-billing").await,
             "fact-moved" => b
                 .owner
                 .set_fact_scope(
                     "fact-billing",
                     "example-other-project",
                     &["billing.question"],
-                    &mut b.outbox,
                 )
                 .await
                 .unwrap(),
+            // One call on the owner revokes and clears; there is no second step.
+            "pairing-revoked" => b.owner.revoke(PEER).await.unwrap(),
+            // The relay's news halts the pairing while it is taken in. The same call
+            // that took it in has cleared the desk.
             _ => {
-                b.outbox.active = false;
-                b.owner.pairing_changed(&mut b.outbox).await
+                b.wire.borrow_mut().news.push_back((Vec::new(), true));
+                b.owner.sync().await.unwrap();
+                Vec::new()
             }
         };
-        let results: Vec<Released> = settled.into_iter().map(|(_, r)| r.unwrap()).collect();
-        let expected = if change == "pairing-revoked" {
-            Released::Discarded
-        } else {
-            Released::Refused
-        };
-        assert_eq!(results, [expected], "{change}");
+        if change != "pairing-halted-by-relay" {
+            let results: Vec<Released> = settled.into_iter().map(|(_, r)| r.unwrap()).collect();
+            let expected = if gone {
+                Released::Discarded
+            } else {
+                Released::Refused
+            };
+            assert_eq!(results, [expected], "{change}");
+        }
         assert_eq!(
             b.owner.held().count(),
             0,
             "{change}: the reply is still held"
         );
-        match expected {
-            Released::Discarded => assert!(b.outbox.out.is_empty(), "{change}"),
-            _ => assert_eq!(b.outbox.out, [Out::Refusal("req-b1".into())], "{change}"),
+        if gone {
+            assert!(b.out().is_empty(), "{change}");
+        } else {
+            assert_eq!(b.out(), [Out::Refusal("req-b1".into())], "{change}");
         }
     }
     // A change that does not affect the reply lets the waiting, approved reply go out.
     let mut b = bench("unrelated-change");
     b.approved_and_waiting("req-b1").await;
-    b.owner
-        .set_fact_reviewed("fact-0001", false, &mut b.outbox)
-        .await
-        .unwrap();
-    assert_eq!(b.outbox.out, [Out::Reply("req-b1".into())]);
+    b.owner.set_fact_reviewed("fact-0001", false).await.unwrap();
+    assert_eq!(b.out(), [Out::Reply("req-b1".into())]);
 }
 
-/// A held reply expires with nobody doing anything: the runtime's expiry loop waits for
-/// the deadline on a timer and destroys it then. Nothing is sent. The clock here is
-/// tokio's paused test clock, so the wait is exact and takes no real time.
+/// One running owner, two held replies. The owner looks at one and approves it: it goes
+/// out at that moment. Nobody touches the other: it is still there one second before
+/// its deadline and gone at the deadline, and nothing was sent for it. Both happen in
+/// the same run of the same loop.
 #[tokio::test(start_paused = true)]
-async fn a_held_reply_is_destroyed_at_its_deadline_without_any_action() {
-    let mut b = bench("expiry-loop");
-    b.approved_and_waiting("req-b1").await;
-    let deadline = b.owner.next_expiry().unwrap();
-    assert_eq!(deadline, at("2030-02-13T10:00:00Z"));
+async fn a_running_owner_serves_commands_and_destroys_at_the_deadline() {
+    let mut b = bench("live");
+    let revision = b.hold("req-b1").await;
+    b.hold("req-b2").await;
 
-    // The test clock follows tokio's time from here on.
-    let (start, started) = (b.clock.get(), tokio::time::Instant::now());
-    let clock = b.clock.clone();
-    let tick = move || clock.set(start + Duration::try_from(started.elapsed()).unwrap());
-    let sleep_until = |when: OffsetDateTime| {
-        let tick = tick.clone();
-        async move {
-            let wait = when - start - Duration::try_from(started.elapsed()).unwrap();
-            tokio::time::sleep(wait.try_into().unwrap_or_default()).await;
-            tick();
-        }
+    let answers = b
+        .run(vec![
+            ("2030-02-12T11:00:00Z", Command::Review(key("req-b1"))),
+            (
+                "2030-02-12T11:00:05Z",
+                Command::Approve {
+                    key: key("req-b1"),
+                    revision,
+                },
+            ),
+            ("2030-02-13T09:59:59Z", Command::Held),
+            (DEADLINE, Command::Held),
+            ("2030-02-13T11:00:00Z", Command::Stop),
+        ])
+        .await;
+
+    let Outcome::Review(shown) = &answers[0].1 else {
+        panic!("{answers:?}")
     };
-    let settled = b.owner.run_expiry(&mut b.outbox, sleep_until).await;
-    assert_eq!(settled.len(), 1);
-    assert_eq!(settled[0].1.as_ref().unwrap(), &Released::Discarded);
-    assert_eq!(
-        b.clock.get(),
-        deadline,
-        "the loop did not wait for the deadline"
-    );
-    assert!(
-        b.outbox.out.is_empty(),
-        "something was sent for an expired reply"
-    );
-    assert_eq!((b.owner.held().count(), b.owner.next_expiry()), (0, None));
-}
-
-/// What expired while no program was running is destroyed when the next one starts,
-/// before anything else, and whatever that program was started for.
-#[tokio::test]
-async fn expired_replies_are_destroyed_when_a_program_starts() {
-    let mut b = bench("start");
-    b.approved_and_waiting("req-b1").await;
-    b.clock.set(at("2030-02-13T10:00:00Z"));
-    let settled = b.owner.start(&mut b.outbox).await;
-    assert_eq!(
-        settled
-            .into_iter()
-            .map(|(_, r)| r.unwrap())
-            .collect::<Vec<_>>(),
-        [Released::Discarded]
-    );
-    assert!(b.outbox.out.is_empty());
+    assert_eq!(shown.statements, [BILLING_TEXT]);
+    // Served when given, not at some later wake-up.
+    assert_eq!(answers[1].0, at("2030-02-12T11:00:05Z"));
+    assert!(matches!(answers[1].1, Outcome::Released(Released::Sent)));
+    let Outcome::Held(before) = &answers[2].1 else {
+        panic!("{answers:?}")
+    };
+    assert_eq!(before, &[key("req-b2")], "positive control: it was held");
+    let Outcome::Held(after) = &answers[3].1 else {
+        panic!("{answers:?}")
+    };
+    assert_eq!(answers[3].0, at(DEADLINE));
+    assert!(after.is_empty(), "held past its deadline");
+    assert_eq!(b.out(), [Out::Reply("req-b1".into())]);
     assert_eq!(b.owner.held().count(), 0);
 }
 
+/// A reply that falls due while the loop is running and idle is destroyed at the
+/// deadline with no command at all: the loop is stopped (by dropping it) at the
+/// deadline exactly, and the desk is already empty.
+#[tokio::test(start_paused = true)]
+async fn an_idle_running_owner_destroys_a_held_reply_at_its_deadline() {
+    for (stop, held) in [("2030-02-13T09:59:59Z", 1), (DEADLINE, 0)] {
+        let mut b = bench("idle");
+        b.hold("req-b1").await;
+        let clock = b.clock;
+        let wait = (at(stop) - clock.now()).try_into().unwrap();
+        // The console has a command far in the future, so the loop would go on.
+        let far = vec![("2031-01-01T00:00:00Z", Command::Stop)];
+        let stopped = tokio::time::timeout(wait, b.run(far)).await;
+        assert!(stopped.is_err(), "the loop ended by itself");
+        assert_eq!(clock.now(), at(stop));
+        assert_eq!(b.owner.held().count(), held, "at {stop}");
+        assert!(b.out().is_empty());
+    }
+}
+
+/// The relay stops answering. In each case the held replies are gone at the deadline,
+/// nothing was sent, and the owner's commands were still served:
+/// - a hand-over (after approval) that never finishes: cut off at the deadline, and
+///   reported to the owner as interrupted;
+/// - a delivery of stored ciphertext that never finishes;
+/// - news from the relay whose taking-in never finishes: the loop cannot be asked
+///   anything meanwhile, so it is stopped from outside one second after the deadline.
+#[tokio::test(start_paused = true)]
+async fn deadlines_are_kept_while_the_relay_stalls() {
+    // Hand-over and delivery stall.
+    let mut b = bench("stall-commit");
+    let revision = b.hold("req-b1").await;
+    b.hold("req-b2").await;
+    b.wire.borrow_mut().stalled = true;
+    let answers = b
+        .run(vec![
+            (
+                "2030-02-12T11:00:00Z",
+                Command::Approve {
+                    key: key("req-b1"),
+                    revision,
+                },
+            ),
+            ("2030-02-13T10:00:01Z", Command::Held),
+            ("2030-02-13T11:00:00Z", Command::Stop),
+        ])
+        .await;
+    assert!(
+        matches!(answers[0], (when, Outcome::Interrupted) if when == at(DEADLINE)),
+        "{answers:?}"
+    );
+    assert!(matches!(&answers[1].1, Outcome::Held(held) if held.is_empty()));
+    assert!(b.out().is_empty());
+    assert_eq!(b.wire.borrow().delivered, 0, "the stand-in did deliver");
+
+    // Taking in stalls for ever.
+    let mut b = bench("stall-take-in");
+    b.hold("req-b1").await;
+    {
+        let mut wire = b.wire.borrow_mut();
+        wire.take_in_stalled = true;
+        wire.news.push_back((Vec::new(), false));
+    }
+    let clock = b.clock;
+    let wait = (at("2030-02-13T10:00:01Z") - clock.now())
+        .try_into()
+        .unwrap();
+    let far = vec![("2031-01-01T00:00:00Z", Command::Stop)];
+    assert!(tokio::time::timeout(wait, b.run(far)).await.is_err());
+    assert!(
+        b.wire.borrow().news.is_empty(),
+        "the news was never taken up: the stall was not exercised"
+    );
+    assert_eq!(b.owner.held().count(), 0, "held past its deadline");
+    assert!(b.out().is_empty());
+}
+
+/// A hand-over that was cut off at a deadline leaves the approved reply as it was: when
+/// the relay answers again, the same loop sends it, once.
+#[tokio::test(start_paused = true)]
+async fn a_hand_over_cut_off_by_another_deadline_is_made_later() {
+    let mut b = bench("cut-off");
+    // req-b0 expires an hour from the start; req-b1 at the example's deadline.
+    let mut early = billing("req-b0");
+    early["metadata"]["urn:agent-inbox:v0:request"]["expiresAt"] = json!("2030-02-12T11:01:00Z");
+    assert_eq!(
+        b.owner.on_request(PEER, &early).await.unwrap(),
+        Answer::Composed(Released::Held)
+    );
+    let revision = b.hold("req-b1").await;
+    b.wire.borrow_mut().stalled = true;
+    let wire = b.wire.clone();
+    let clock = b.clock;
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            // The relay answers again two hours in.
+            tokio::task::spawn_local(async move {
+                clock.go_to("2030-02-12T12:00:00Z").await;
+                wire.borrow_mut().stalled = false;
+            });
+            let answers = b
+                .run(vec![
+                    (
+                        "2030-02-12T11:00:00Z",
+                        Command::Approve {
+                            key: key("req-b1"),
+                            revision,
+                        },
+                    ),
+                    ("2030-02-12T12:00:00Z", Command::Held),
+                    ("2030-02-12T13:00:00Z", Command::Stop),
+                ])
+                .await;
+            assert!(
+                matches!(answers[0], (when, Outcome::Interrupted) if when == at("2030-02-12T11:01:00Z")),
+                "{answers:?}"
+            );
+        })
+        .await;
+    assert_eq!(b.out(), [Out::Reply("req-b1".into())]);
+    assert_eq!(b.owner.held().count(), 0);
+}
+
+/// What expired while no program was running is destroyed when the next one starts,
+/// before anything is shown: the first command of a new loop, given at once, already
+/// finds nothing.
+#[tokio::test(start_paused = true)]
+async fn expired_replies_are_destroyed_when_a_program_starts() {
+    let mut b = bench("start");
+    b.approved_and_waiting("req-b1").await;
+    assert_eq!(b.owner.held().count(), 1, "positive control");
+    // Nothing runs until after the deadline.
+    b.clock.go_to("2030-02-13T12:00:00Z").await;
+    let answers = b
+        .run(vec![
+            ("2030-02-13T12:00:00Z", Command::Review(key("req-b1"))),
+            ("2030-02-13T12:00:00Z", Command::Stop),
+        ])
+        .await;
+    assert!(
+        matches!(answers[0].1, Outcome::Failed(_)),
+        "an expired reply was shown: {answers:?}"
+    );
+    assert!(b.out().is_empty());
+    assert_eq!(b.owner.held().count(), 0);
+
+    // The same through `start`, for a program that does not run the loop.
+    let mut b = bench("start-call");
+    b.approved_and_waiting("req-b1").await;
+    b.clock.go_to("2030-02-13T12:00:00Z").await;
+    let settled = b.owner.start().await;
+    assert!(settled.is_empty(), "{settled:?}");
+    assert_eq!(b.owner.held().count(), 0);
+    assert!(b.out().is_empty());
+}
+
 /// A new request also settles what is already held: an approved reply that was waiting
-/// for the transport goes out when the next request is handled.
-#[tokio::test]
+/// for the transport goes out when the next request is handled. Here the request comes
+/// in through the loop, from the relay's news.
+#[tokio::test(start_paused = true)]
 async fn handling_a_request_settles_other_held_replies() {
     let mut b = bench("request-settles");
-    b.approved_and_waiting("req-b1").await;
+    b.wire.borrow_mut().down = true;
+    let revision = b.hold("req-b1").await;
+    assert!(b.owner.approve(&key("req-b1"), revision).await.is_err());
     let mut ordinary = example("request")["content"]["body"]["message"].clone();
     ordinary["messageId"] = json!("req-f1");
+    {
+        let mut wire = b.wire.borrow_mut();
+        wire.down = false;
+        wire.news.push_back((vec![ordinary], false));
+    }
+    b.run(vec![("2030-02-12T10:02:00Z", Command::Stop)]).await;
+    let mut out = b.out();
+    out.sort_by_key(|o| format!("{o:?}"));
     assert_eq!(
-        b.owner
-            .on_request(PEER, &ordinary, &mut b.outbox)
-            .await
-            .unwrap(),
-        Answer::Composed(Released::Sent)
-    );
-    assert_eq!(
-        b.outbox.out,
-        [Out::Reply("req-f1".into()), Out::Reply("req-b1".into())]
+        out,
+        [Out::Reply("req-b1".into()), Out::Reply("req-f1".into())]
     );
     assert_eq!(
         b.owner.alerts().0,

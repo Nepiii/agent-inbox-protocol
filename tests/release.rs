@@ -14,8 +14,8 @@ use agent_inbox::{
         RuleTable, ValidFact,
     },
     release::{
-        alert, reply_digest, AlertSurface, ApprovalRecord, Approved, Desk, ItemKey, NotCommitted,
-        Outbox, OwnerDecision, ReleaseError, Released, World,
+        alert, reply_digest, AlertSurface, ApprovalRecord, Approved, Desk, Handoff, ItemKey,
+        NotCommitted, Outbox, OwnerDecision, ReleaseError, Released, World,
     },
 };
 use serde_json::{json, Value};
@@ -98,7 +98,7 @@ impl Outbox for Recorder {
         !self.revoked.iter().any(|p| p == pairing_id)
     }
 
-    async fn commit_reply(&mut self, reply: Approved<'_>) -> Result<(), NotCommitted> {
+    async fn commit_reply(&mut self, reply: Approved<'_>) -> Result<Handoff, NotCommitted> {
         if let Some(why) = self.refuse_commit(reply.request_id(), reply.not_after()) {
             return Err(why);
         }
@@ -107,7 +107,7 @@ impl Outbox for Recorder {
             pairing: reply.pairing_id().into(),
             task: serde_json::from_str(reply.task_json()).unwrap(),
         });
-        Ok(())
+        Ok(Handoff::Committed)
     }
 
     async fn commit_refusal(
@@ -115,7 +115,7 @@ impl Outbox for Recorder {
         pairing_id: &str,
         request_id: &str,
         not_after: OffsetDateTime,
-    ) -> Result<(), NotCommitted> {
+    ) -> Result<Handoff, NotCommitted> {
         if let Some(why) = self.refuse_commit(request_id, not_after) {
             return Err(why);
         }
@@ -123,7 +123,7 @@ impl Outbox for Recorder {
             pairing: pairing_id.into(),
             request: request_id.into(),
         });
-        Ok(())
+        Ok(Handoff::Committed)
     }
 }
 
@@ -737,7 +737,7 @@ async fn a_failed_handover_keeps_the_reply_unless_the_pairing_is_gone() {
         fn pairing_active(&self, _: &str) -> bool {
             self.0
         }
-        async fn commit_reply(&mut self, _: Approved<'_>) -> Result<(), NotCommitted> {
+        async fn commit_reply(&mut self, _: Approved<'_>) -> Result<Handoff, NotCommitted> {
             self.0 = false;
             Err(NotCommitted::PairingGone)
         }
@@ -746,7 +746,7 @@ async fn a_failed_handover_keeps_the_reply_unless_the_pairing_is_gone() {
             _: &str,
             _: &str,
             _: OffsetDateTime,
-        ) -> Result<(), NotCommitted> {
+        ) -> Result<Handoff, NotCommitted> {
             panic!("a refusal was sent on a pairing that is gone")
         }
     }
@@ -1239,4 +1239,211 @@ async fn a_failure_for_one_reply_does_not_stop_the_others() {
         [&key("req-1")],
         "the reply that failed was lost or the others kept"
     );
+}
+
+// ---- the hand-over itself (G10) ----------------------------------------------------------
+
+/// What a transport reports at the end of a hand-over.
+type Report = fn() -> Result<Handoff, NotCommitted>;
+
+/// A transport in slow motion: it gives way `before` times, reads the reply's bytes (and
+/// with that "encrypts and queues" them), gives way `after` times, and then reports
+/// `report`. The test drops it at every point on the way.
+struct SlowMotion {
+    before: usize,
+    after: usize,
+    report: Report,
+    /// Ciphertext queued: one entry for each time the bytes were read.
+    queued: Vec<String>,
+}
+
+/// Not ready the first time it is asked, ready the second time.
+struct GiveWay(bool);
+
+impl std::future::Future for GiveWay {
+    type Output = ();
+    fn poll(
+        mut self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<()> {
+        if std::mem::replace(&mut self.0, true) {
+            std::task::Poll::Ready(())
+        } else {
+            std::task::Poll::Pending
+        }
+    }
+}
+
+impl Outbox for SlowMotion {
+    fn pairing_active(&self, _: &str) -> bool {
+        true
+    }
+    async fn commit_reply(&mut self, reply: Approved<'_>) -> Result<Handoff, NotCommitted> {
+        for _ in 0..self.before {
+            GiveWay(false).await;
+        }
+        self.queued.push(reply.task_json().to_owned());
+        for _ in 0..self.after {
+            GiveWay(false).await;
+        }
+        (self.report)()
+    }
+    async fn commit_refusal(
+        &mut self,
+        _: &str,
+        _: &str,
+        _: OffsetDateTime,
+    ) -> Result<Handoff, NotCommitted> {
+        panic!("no refusal is expected here")
+    }
+}
+
+/// Runs `work` for at most `steps` attempts, then drops it. `None` if it was dropped.
+fn run_for<T>(steps: usize, work: impl std::future::Future<Output = T>) -> Option<T> {
+    let mut work = std::pin::pin!(work);
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    for _ in 0..steps {
+        if let std::task::Poll::Ready(done) = work.as_mut().poll(&mut cx) {
+            return Some(done);
+        }
+    }
+    None
+}
+
+/// An approved reply on the desk, about to be handed over.
+async fn approved(name: &str) -> (Owner, u64) {
+    let mut owner = Owner::new(name);
+    owner.outbox.fail = true;
+    assert_eq!(
+        owner
+            .receive_from(PEER, "req-b1", "billing.question", BILLING_QUESTION)
+            .await,
+        Released::Held
+    );
+    let revision = owner.desk.review(&key("req-b1")).unwrap().revision;
+    (owner, revision)
+}
+
+/// The hand-over is dropped at every point it can be dropped at: while the transport is
+/// still preparing, at the moment it has read the bytes, and afterwards. At no point is
+/// the reply both on the desk and in the transport's queue. Dropped before the bytes
+/// were read, the reply and its approval are still on the desk, and a later attempt
+/// sends it once. Dropped after, the desk has nothing left, and a later attempt sends
+/// nothing: the queued ciphertext is the only copy.
+#[tokio::test]
+async fn a_dropped_hand_over_never_leaves_the_reply_in_two_places() {
+    let (before, after) = (3, 3);
+    let mut seen = (0, 0, 0);
+    // One attempt more than the transport needs, so the last round is not dropped.
+    for steps in 1..=before + after + 1 {
+        let (mut owner, revision) = approved(&format!("dropped-{steps}")).await;
+        let world = World {
+            time: now(),
+            rules: &owner.rules,
+            facts: &owner.facts,
+        };
+        let mut transport = SlowMotion {
+            before,
+            after,
+            report: || Ok(Handoff::Committed),
+            queued: Vec::new(),
+        };
+        let finished = run_for(
+            steps,
+            owner
+                .desk
+                .approve(&key("req-b1"), revision, &world, &mut transport),
+        );
+        let held = owner.desk.held().count();
+        assert!(
+            held + transport.queued.len() == 1,
+            "after {steps} steps: {held} held, {} queued",
+            transport.queued.len()
+        );
+        match (finished, held) {
+            (None, 1) => {
+                seen.0 += 1;
+                // Nothing was read. The approval is still good: the next attempt sends.
+                assert!(owner.desk.record(&key("req-b1")).is_some());
+                let again = run_for(100, owner.desk.reevaluate(&world, &mut transport)).unwrap();
+                assert_eq!(again[0].1.as_ref().unwrap(), &Released::Sent);
+            }
+            (None, 0) => {
+                seen.1 += 1;
+                assert!(owner.desk.record(&key("req-b1")).is_none());
+                let again = run_for(100, owner.desk.reevaluate(&world, &mut transport));
+                assert!(again.unwrap().is_empty());
+            }
+            (Some(result), 0) => {
+                seen.2 += 1;
+                assert_eq!(result.unwrap(), Released::Sent);
+            }
+            other => panic!("after {steps} steps: {other:?}"),
+        }
+        assert_eq!(transport.queued.len(), 1, "sent twice or lost");
+        assert_eq!(owner.desk.held().count(), 0);
+    }
+    assert_eq!(
+        seen,
+        (before, after, 1),
+        "not every kind of drop was exercised"
+    );
+}
+
+/// After the bytes were read, nothing the transport reports brings the reply back: not
+/// "encrypted but the ciphertext could not be stored", and not an error. The owner is
+/// told the outcome is uncertain, and the reply is not sent a second time. A transport
+/// that fails before reading the bytes is the positive control: there the reply stays.
+#[tokio::test]
+async fn an_uncertain_hand_over_destroys_the_reply_and_is_not_repeated() {
+    let reports: [(Report, &str); 2] = [
+        (|| Ok(Handoff::Uncertain("disk full".into())), "uncertain"),
+        (
+            || Err(NotCommitted::Unavailable("lost after encryption".into())),
+            "error-after-reading",
+        ),
+    ];
+    for (report, name) in reports {
+        let (mut owner, revision) = approved(name).await;
+        let world = World {
+            time: now(),
+            rules: &owner.rules,
+            facts: &owner.facts,
+        };
+        let mut transport = SlowMotion {
+            before: 0,
+            after: 0,
+            report,
+            queued: Vec::new(),
+        };
+        let released = owner
+            .desk
+            .approve(&key("req-b1"), revision, &world, &mut transport)
+            .await
+            .unwrap();
+        assert_eq!(released, Released::Uncertain, "{name}");
+        assert_eq!(owner.desk.held().count(), 0, "{name}: still held");
+        assert!(owner.desk.record(&key("req-b1")).is_none(), "{name}");
+        assert!(owner
+            .desk
+            .reevaluate(&world, &mut transport)
+            .await
+            .is_empty());
+        assert_eq!(transport.queued.len(), 1, "{name}: offered again");
+    }
+
+    // Positive control: the same failure before the bytes were read keeps the reply.
+    let (mut owner, revision) = approved("error-before-reading").await;
+    let world = World {
+        time: now(),
+        rules: &owner.rules,
+        facts: &owner.facts,
+    };
+    let failed = owner
+        .desk
+        .approve(&key("req-b1"), revision, &world, &mut owner.outbox)
+        .await;
+    assert!(matches!(failed, Err(ReleaseError::Unavailable(_))));
+    assert_eq!(owner.desk.held().count(), 1);
+    assert!(owner.desk.record(&key("req-b1")).is_some());
 }

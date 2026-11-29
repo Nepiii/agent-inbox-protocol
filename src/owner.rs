@@ -1,17 +1,24 @@
-//! The owner's runtime: the one place that holds the rules, the facts, the replay markers
-//! and the desk together, and the only way to change any of them (spec 8.5, G12).
+//! The owner's runtime: the one place that holds the rules, the facts, the replay markers,
+//! the desk and the channel to the relay together, and the only way to change any of them
+//! (spec 8.5, G12).
 //!
 //! Every change that can affect a held reply goes through a method here, and every such
 //! method ends by putting all held replies through the release gate again, on a fresh
 //! reading of the clock. So a rule that is withdrawn, a fact that is replaced, a pairing
-//! that is revoked or an approval that is given takes effect on what is held without any
-//! further step by the caller. Expiry is handled the same way by [`Owner::run_expiry`],
-//! which waits for the next deadline and then settles, and by [`Owner::start`], which a
-//! program calls when it starts.
+//! that is revoked or halted, or an approval that is given takes effect on what is held
+//! in the same call, with no further step by the caller.
 //!
-//! Independent of the transport, which it sees only as an [`Outbox`].
+//! [`Owner::run`] is the owner's live process: one loop over the next deadline, the
+//! owner's commands and news from the relay. It holds nothing while it waits, so a command
+//! is served at once, and a held reply is destroyed at its deadline whatever the relay is
+//! doing. When no such loop is running nothing can happen at a deadline; the first thing
+//! a new loop (or [`Owner::start`]) does is destroy what is due, before anything is shown.
 
-use std::future::Future;
+use std::{
+    future::Future,
+    pin::{pin, Pin},
+    task::Poll,
+};
 
 use serde_json::Value;
 use time::OffsetDateTime;
@@ -25,6 +32,35 @@ use crate::{
 
 /// What became of each held reply when the desk was settled.
 pub type Settled = Vec<(ItemKey, Result<Released, ReleaseError>)>;
+
+/// An authenticated request, as the channel hands it to the owner.
+pub struct Incoming {
+    pub pairing_id: String,
+    pub message: Value,
+}
+
+/// The owner's connection to the relay: an [`Outbox`] that can also listen.
+///
+/// Waiting and taking in are separate so that the owner is not held while the relay is
+/// silent. `wait`, `deliver` and the two commit calls of [`Outbox`] may be dropped before
+/// they finish; `take_in` and `revoke` are always run to their end.
+pub trait Channel: Outbox {
+    type News;
+    /// Waits until the relay has something. Changes nothing.
+    fn wait(&self) -> impl Future<Output = Result<Self::News, String>>;
+    /// Takes in what `wait` returned and gives back the authenticated requests. Pairings
+    /// may be halted by what is found; [`Outbox::pairing_active`] shows it afterwards.
+    fn take_in(&mut self, news: Self::News) -> impl Future<Output = Result<Vec<Incoming>, String>>;
+    /// Deletes stored ciphertext that is overdue or whose pairing is gone. Local: it does
+    /// not wait for the relay.
+    fn prune(&mut self) -> impl Future<Output = ()>;
+    /// Prunes, then offers the remaining ciphertext to the relay.
+    fn deliver(&mut self) -> impl Future<Output = Result<(), String>>;
+    /// The earliest time at which stored ciphertext is due for deletion.
+    fn next_deadline(&self) -> Option<OffsetDateTime>;
+    /// Revokes a pairing locally, at once.
+    fn revoke(&mut self, pairing_id: &str) -> impl Future<Output = Result<(), String>>;
+}
 
 /// What became of a request.
 #[derive(Debug, PartialEq, Eq)]
@@ -45,26 +81,89 @@ pub enum OwnerError {
     Release(#[from] ReleaseError),
     #[error("the fact could not be changed: {0}")]
     Fact(&'static str),
+    #[error("the channel failed: {0}")]
+    Channel(String),
 }
 
-pub struct Owner<A: AlertSurface> {
+/// What the owner can ask of a running [`Owner`].
+pub enum Command {
+    /// List what is held: keys only.
+    Held,
+    Review(ItemKey),
+    Approve {
+        key: ItemKey,
+        revision: u64,
+    },
+    Decline {
+        key: ItemKey,
+        revision: u64,
+    },
+    Edit {
+        key: ItemKey,
+        index: usize,
+        text: String,
+    },
+    SetRule(Rule),
+    RemoveRule {
+        peer: String,
+        request_type: String,
+        project: String,
+    },
+    PutFact(Box<ValidFact>),
+    RemoveFact(String),
+    Revoke(String),
+    /// Ends [`Owner::run`].
+    Stop,
+}
+
+/// The answer to a [`Command`]. `Review` is the only one that carries reply text.
+#[derive(Debug)]
+pub enum Outcome {
+    Held(Vec<ItemKey>),
+    Review(Box<Review>),
+    Released(Released),
+    Edited {
+        revision: u64,
+    },
+    Done,
+    Failed(String),
+    /// A deadline was reached while the command was waiting for the relay. Nothing was
+    /// handed over; the command can be given again.
+    Interrupted,
+}
+
+/// Where the owner's commands come from and where the answers go.
+pub trait Console {
+    /// The next command; `None` when there will be no more. May be dropped before it
+    /// finishes, and must not lose a command when that happens.
+    fn next(&mut self) -> impl Future<Output = Option<Command>>;
+    fn answer(&mut self, outcome: Outcome);
+}
+
+/// How long the loop leaves the relay alone after it failed to answer.
+const RELAY_PAUSE: time::Duration = time::Duration::seconds(5);
+
+pub struct Owner<A: AlertSurface, C: Channel> {
     rules: RuleTable,
     facts: MemoryFacts,
     markers: MarkerStore,
     desk: Desk,
     alerts: A,
+    channel: C,
     clock: Box<dyn Fn() -> OffsetDateTime>,
     task_ids: Box<dyn FnMut() -> String>,
 }
 
-impl<A: AlertSurface> Owner<A> {
+impl<A: AlertSurface, C: Channel> Owner<A, C> {
     /// `clock` is read afresh for every decision. `task_ids` supplies the ID of each
-    /// composed reply; it should be random, since it is sent.
+    /// composed reply; it should be random, since it is sent. The owner takes the
+    /// channel: from here on nothing else sends on it or revokes on it.
     pub fn new(
         rules: RuleTable,
         facts: MemoryFacts,
         markers: MarkerStore,
         alerts: A,
+        channel: C,
         clock: impl Fn() -> OffsetDateTime + 'static,
         task_ids: impl FnMut() -> String + 'static,
     ) -> Self {
@@ -74,6 +173,7 @@ impl<A: AlertSurface> Owner<A> {
             markers,
             desk: Desk::default(),
             alerts,
+            channel,
             clock: Box::new(clock),
             task_ids: Box::new(task_ids),
         }
@@ -81,6 +181,11 @@ impl<A: AlertSurface> Owner<A> {
 
     pub fn alerts(&self) -> &A {
         &self.alerts
+    }
+
+    /// The channel, to look at. It cannot be changed from outside the owner.
+    pub fn channel(&self) -> &C {
+        &self.channel
     }
 
     pub fn held(&self) -> impl Iterator<Item = &ItemKey> {
@@ -95,53 +200,247 @@ impl<A: AlertSurface> Owner<A> {
         self.desk.next_expiry()
     }
 
+    /// Destroys every held reply whose deadline is reached. Local: nothing is sent and
+    /// the channel is not used.
+    pub fn expire(&mut self) -> Vec<ItemKey> {
+        self.desk.expire((self.clock)())
+    }
+
     /// Puts every held reply through the gate on current state and a fresh clock reading.
     /// Each reply is settled on its own; a failure for one does not stop the others.
-    pub async fn settle<O: Outbox>(&mut self, outbox: &mut O) -> Settled {
+    pub async fn settle(&mut self) -> Settled {
+        self.expire();
         let world = World {
             time: (self.clock)(),
             rules: &self.rules,
             facts: &self.facts,
         };
-        self.desk.reevaluate(&world, outbox).await
+        self.desk.reevaluate(&world, &mut self.channel).await
     }
 
-    /// To be called when the owner's program starts: whatever expired, was revoked or was
-    /// otherwise overtaken while nothing was running is resolved before anything else.
-    pub async fn start<O: Outbox>(&mut self, outbox: &mut O) -> Settled {
-        self.settle(outbox).await
+    /// To be called when the owner's program starts, before anything held is shown or
+    /// used: whatever expired or was revoked while nothing was running is destroyed.
+    pub async fn start(&mut self) -> Settled {
+        self.settle().await
     }
 
-    /// The pairing list changed (a pairing was revoked or halted).
-    pub async fn pairing_changed<O: Outbox>(&mut self, outbox: &mut O) -> Settled {
-        self.settle(outbox).await
+    /// P7 and G1 in one call: the pairing is revoked, and what was held for it is gone
+    /// when this returns.
+    pub async fn revoke(&mut self, pairing_id: &str) -> Result<Settled, OwnerError> {
+        let revoked = self.channel.revoke(pairing_id).await;
+        // Whatever the channel reported, the desk is settled against what it now says.
+        let settled = self.settle().await;
+        revoked.map_err(OwnerError::Channel)?;
+        Ok(settled)
     }
 
-    /// Waits for each next deadline of a held reply and settles when it is reached, until
-    /// nothing is held. `sleep_until` is the caller's timer. An expired reply is destroyed
-    /// here without anything being sent, with no other action by anyone.
-    pub async fn run_expiry<O: Outbox, S: Future<Output = ()>>(
-        &mut self,
-        outbox: &mut O,
-        sleep_until: impl Fn(OffsetDateTime) -> S,
-    ) -> Settled {
-        let mut all = Vec::new();
-        while let Some(deadline) = self.desk.next_expiry() {
-            sleep_until(deadline).await;
-            all.extend(self.settle(outbox).await);
+    /// Offers stored ciphertext to the relay, after deleting what is overdue. The loop
+    /// does this by itself on every turn.
+    pub async fn deliver(&mut self) -> Result<(), OwnerError> {
+        self.channel.deliver().await.map_err(OwnerError::Channel)
+    }
+
+    /// One round with the relay: offers stored ciphertext, waits for news, takes it in,
+    /// answers the requests in it, and settles what is held. A pairing that the news halted has lost its held
+    /// replies when this returns.
+    pub async fn sync(&mut self) -> Result<Vec<Answer>, OwnerError> {
+        let _ = self.channel.deliver().await;
+        let news = self.channel.wait().await.map_err(OwnerError::Channel)?;
+        let taken = self.channel.take_in(news).await;
+        let answers = self.answer_all(taken.as_deref().unwrap_or_default()).await;
+        self.settle().await;
+        taken.map_err(OwnerError::Channel)?;
+        Ok(answers)
+    }
+
+    async fn answer_all(&mut self, requests: &[Incoming]) -> Vec<Answer> {
+        let mut answers = Vec::new();
+        for request in requests {
+            // A request that cannot be handled gets no response (8.2).
+            if let Ok(answer) = self.on_request(&request.pairing_id, &request.message).await {
+                answers.push(answer);
+            }
         }
-        all
+        answers
+    }
+
+    // ---- the live process -----------------------------------------------------------------
+
+    /// The owner's live process. Until the console closes or sends [`Command::Stop`]:
+    ///
+    /// - a held reply is destroyed when its deadline is reached, without any action and
+    ///   also while the relay is being waited for or is not answering;
+    /// - a command is served as soon as it is given;
+    /// - news from the relay is taken in, requests are answered, and what is held is
+    ///   settled against any pairing the news halted;
+    /// - stored ciphertext is delivered, and deleted when it is overdue.
+    ///
+    /// `sleep_until` is the caller's timer. It must not return before its time.
+    pub async fn run<K: Console, S: Future<Output = ()>>(
+        &mut self,
+        console: &mut K,
+        sleep_until: impl Fn(OffsetDateTime) -> S,
+    ) {
+        enum Woke<N> {
+            Command(Option<Command>),
+            News(Result<N, String>),
+            Timer,
+        }
+        let mut relay_after: Option<OffsetDateTime> = None;
+        loop {
+            // What is due is destroyed first: held replies, then stored ciphertext.
+            // Neither needs the relay.
+            self.expire();
+            self.channel.prune().await;
+            // Everything that waits for the relay is given up at the next deadline, and
+            // for a command, and is taken up again on the next turn of this loop.
+            let deadline = self.desk.next_expiry();
+            let wake = [deadline, self.channel.next_deadline(), relay_after]
+                .into_iter()
+                .flatten()
+                .min();
+            let woke = {
+                let rests = relay_after.is_some_and(|t| (self.clock)() < t);
+                let news = async {
+                    // What is held goes through the gate on every turn: an approved
+                    // reply that could not be handed over before is handed over now.
+                    self.settle().await;
+                    if rests {
+                        // The relay is not asked again before the pause is over.
+                        std::future::pending::<()>().await;
+                    }
+                    // Stored ciphertext is offered first. If the relay does not take it,
+                    // that does not stop the owner from listening.
+                    let _ = self.channel.deliver().await;
+                    self.channel.wait().await
+                };
+                let timer = async {
+                    match wake {
+                        Some(t) => sleep_until(t).await,
+                        None => std::future::pending().await,
+                    }
+                };
+                let (mut command, mut news, mut timer) =
+                    (pin!(console.next()), pin!(news), pin!(timer));
+                std::future::poll_fn(|cx| {
+                    if let Poll::Ready(()) = timer.as_mut().poll(cx) {
+                        return Poll::Ready(Woke::Timer);
+                    }
+                    if let Poll::Ready(c) = command.as_mut().poll(cx) {
+                        return Poll::Ready(Woke::Command(c));
+                    }
+                    if let Poll::Ready(n) = news.as_mut().poll(cx) {
+                        return Poll::Ready(Woke::News(n));
+                    }
+                    Poll::Pending
+                })
+                .await
+            };
+            match woke {
+                Woke::Timer => {
+                    if relay_after.is_some_and(|t| (self.clock)() >= t) {
+                        relay_after = None;
+                    }
+                }
+                Woke::Command(None | Some(Command::Stop)) => return,
+                Woke::Command(Some(command)) => {
+                    let outcome = before(deadline, &sleep_until, self.execute(command))
+                        .await
+                        .unwrap_or(Outcome::Interrupted);
+                    console.answer(outcome);
+                }
+                Woke::News(Err(_)) => relay_after = Some((self.clock)() + RELAY_PAUSE),
+                Woke::News(Ok(news)) => {
+                    relay_after = None;
+                    // Taking in is not interrupted. It uses only the channel, so the
+                    // desk stays free: replies that fall due meanwhile are destroyed.
+                    let taken = {
+                        let mut taking = pin!(self.channel.take_in(news));
+                        loop {
+                            let next = self.desk.next_expiry();
+                            match before(next, &sleep_until, taking.as_mut()).await {
+                                Some(taken) => break taken,
+                                None => {
+                                    self.desk.expire((self.clock)());
+                                }
+                            }
+                        }
+                    };
+                    let Ok(requests) = taken else {
+                        relay_after = Some((self.clock)() + RELAY_PAUSE);
+                        continue;
+                    };
+                    for request in &requests {
+                        self.expire();
+                        let deadline = self.desk.next_expiry();
+                        // Cut short at a deadline, a request gets no response (8.2).
+                        let _ = before(
+                            deadline,
+                            &sleep_until,
+                            self.on_request(&request.pairing_id, &request.message),
+                        )
+                        .await;
+                    }
+                }
+            }
+        }
+    }
+
+    async fn execute(&mut self, command: Command) -> Outcome {
+        fn released(result: Result<Released, ReleaseError>) -> Outcome {
+            match result {
+                Ok(released) => Outcome::Released(released),
+                Err(e) => Outcome::Failed(e.to_string()),
+            }
+        }
+        match command {
+            Command::Held => Outcome::Held(self.held().cloned().collect()),
+            Command::Review(key) => match self.review(&key) {
+                Ok(review) => Outcome::Review(Box::new(review)),
+                Err(e) => Outcome::Failed(e.to_string()),
+            },
+            Command::Approve { key, revision } => released(self.approve(&key, revision).await),
+            Command::Decline { key, revision } => released(self.decline(&key, revision).await),
+            Command::Edit { key, index, text } => match self.edit_statement(&key, index, &text) {
+                Ok(revision) => Outcome::Edited { revision },
+                Err(e) => Outcome::Failed(e.to_string()),
+            },
+            Command::SetRule(rule) => {
+                self.set_rule(rule).await;
+                Outcome::Done
+            }
+            Command::RemoveRule {
+                peer,
+                request_type,
+                project,
+            } => {
+                self.remove_rule(&peer, &request_type, &project).await;
+                Outcome::Done
+            }
+            Command::PutFact(fact) => {
+                self.put_fact(*fact).await;
+                Outcome::Done
+            }
+            Command::RemoveFact(fact_id) => {
+                self.remove_fact(&fact_id).await;
+                Outcome::Done
+            }
+            Command::Revoke(pairing_id) => match self.revoke(&pairing_id).await {
+                Ok(_) => Outcome::Done,
+                Err(e) => Outcome::Failed(e.to_string()),
+            },
+            Command::Stop => Outcome::Done,
+        }
     }
 
     // ---- requests -----------------------------------------------------------------------
 
     /// An authenticated request from a pairing (spec 8.2), from the rule check to the
     /// gate. Other held replies are settled as well.
-    pub async fn on_request<O: Outbox>(
+    pub async fn on_request(
         &mut self,
         pairing_id: &str,
         message: &Value,
-        outbox: &mut O,
     ) -> Result<Answer, OwnerError> {
         let now = (self.clock)();
         let task_id = (self.task_ids)();
@@ -165,11 +464,12 @@ impl<A: AlertSurface> Owner<A> {
                     .unwrap_or_default();
                 let not_after =
                     crate::inbox::expiry_of(message).unwrap_or(now + time::Duration::minutes(5));
-                match outbox
+                match self
+                    .channel
                     .commit_refusal(pairing_id, request_id, not_after)
                     .await
                 {
-                    Ok(()) | Err(NotCommitted::Expired | NotCommitted::PairingGone) => {
+                    Ok(_) | Err(NotCommitted::Expired | NotCommitted::PairingGone) => {
                         Answer::Refused
                     }
                     Err(NotCommitted::Unavailable(why)) => {
@@ -185,43 +485,47 @@ impl<A: AlertSurface> Owner<A> {
                 };
                 Answer::Composed(
                     self.desk
-                        .submit(item, &world, outbox, &mut self.alerts)
+                        .submit(item, &world, &mut self.channel, &mut self.alerts)
                         .await?,
                 )
             }
         };
-        self.settle(outbox).await;
+        self.settle().await;
         Ok(answer)
     }
 
     // ---- the owner's decisions -----------------------------------------------------------
 
-    pub async fn approve<O: Outbox>(
+    pub async fn approve(
         &mut self,
         key: &ItemKey,
         shown_revision: u64,
-        outbox: &mut O,
     ) -> Result<Released, ReleaseError> {
+        self.expire();
         let world = World {
             time: (self.clock)(),
             rules: &self.rules,
             facts: &self.facts,
         };
-        self.desk.approve(key, shown_revision, &world, outbox).await
+        self.desk
+            .approve(key, shown_revision, &world, &mut self.channel)
+            .await
     }
 
-    pub async fn decline<O: Outbox>(
+    pub async fn decline(
         &mut self,
         key: &ItemKey,
         shown_revision: u64,
-        outbox: &mut O,
     ) -> Result<Released, ReleaseError> {
+        self.expire();
         let world = World {
             time: (self.clock)(),
             rules: &self.rules,
             facts: &self.facts,
         };
-        self.desk.decline(key, shown_revision, &world, outbox).await
+        self.desk
+            .decline(key, shown_revision, &world, &mut self.channel)
+            .await
     }
 
     /// Changes the text of one statement of a held reply; returns its new revision.
@@ -231,61 +535,75 @@ impl<A: AlertSurface> Owner<A> {
         index: usize,
         text: &str,
     ) -> Result<u64, ReleaseError> {
+        self.expire();
         self.desk.edit_statement(key, index, text)
     }
 
     // ---- rules and facts -----------------------------------------------------------------
 
-    pub async fn set_rule<O: Outbox>(&mut self, rule: Rule, outbox: &mut O) -> Settled {
+    pub async fn set_rule(&mut self, rule: Rule) -> Settled {
         self.rules.set(rule);
-        self.settle(outbox).await
+        self.settle().await
     }
 
-    pub async fn remove_rule<O: Outbox>(
-        &mut self,
-        peer: &str,
-        request_type: &str,
-        project: &str,
-        outbox: &mut O,
-    ) -> Settled {
+    pub async fn remove_rule(&mut self, peer: &str, request_type: &str, project: &str) -> Settled {
         self.rules.remove(peer, request_type, project);
-        self.settle(outbox).await
+        self.settle().await
     }
 
     /// Stores a fact, replacing any with the same ID. Replies composed from the earlier
     /// one are refused when the desk is settled.
-    pub async fn put_fact<O: Outbox>(&mut self, fact: ValidFact, outbox: &mut O) -> Settled {
+    pub async fn put_fact(&mut self, fact: ValidFact) -> Settled {
         self.facts.put(fact);
-        self.settle(outbox).await
+        self.settle().await
     }
 
-    pub async fn remove_fact<O: Outbox>(&mut self, fact_id: &str, outbox: &mut O) -> Settled {
+    pub async fn remove_fact(&mut self, fact_id: &str) -> Settled {
         self.facts.remove(fact_id);
-        self.settle(outbox).await
+        self.settle().await
     }
 
-    pub async fn set_fact_scope<O: Outbox>(
+    pub async fn set_fact_scope(
         &mut self,
         fact_id: &str,
         project: &str,
         answers: &[&str],
-        outbox: &mut O,
     ) -> Result<Settled, OwnerError> {
         self.facts
             .set_scope(fact_id, project, answers)
             .map_err(OwnerError::Fact)?;
-        Ok(self.settle(outbox).await)
+        Ok(self.settle().await)
     }
 
-    pub async fn set_fact_reviewed<O: Outbox>(
+    pub async fn set_fact_reviewed(
         &mut self,
         fact_id: &str,
         reviewed: bool,
-        outbox: &mut O,
     ) -> Result<Settled, OwnerError> {
         self.facts
             .set_reviewed(fact_id, reviewed)
             .map_err(OwnerError::Fact)?;
-        Ok(self.settle(outbox).await)
+        Ok(self.settle().await)
     }
+}
+
+/// Runs `work` until it finishes or `deadline` is reached, whichever is first. `None`
+/// means the deadline came first and `work` was dropped.
+async fn before<W: Future, S: Future<Output = ()>>(
+    deadline: Option<OffsetDateTime>,
+    sleep_until: &impl Fn(OffsetDateTime) -> S,
+    work: W,
+) -> Option<W::Output> {
+    let Some(deadline) = deadline else {
+        return Some(work.await);
+    };
+    let mut work = pin!(work);
+    let mut timer = pin!(sleep_until(deadline));
+    std::future::poll_fn(|cx| {
+        if let Poll::Ready(()) = timer.as_mut().poll(cx) {
+            return Poll::Ready(None);
+        }
+        Pin::new(&mut work).poll(cx).map(Some)
+    })
+    .await
 }

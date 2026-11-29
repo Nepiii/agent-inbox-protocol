@@ -19,6 +19,7 @@
 
 use std::collections::BTreeMap;
 use std::future::Future;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -49,11 +50,17 @@ pub trait AlertSurface {
 /// A reply that has passed the gate, on its way into encryption. It can only be created
 /// inside this module, by the gate, so holding one is the only way to call
 /// [`Outbox::commit_reply`]: no other code can ask a transport to send a reply.
+///
+/// Reading the reply's bytes with [`Approved::task_json`] **is the hand-over**: from that
+/// moment the desk treats the reply as gone, whatever the transport reports afterwards
+/// and even if the transport's future is dropped. A transport therefore reads the bytes
+/// only when it is about to encrypt them, after its own checks.
 pub struct Approved<'a> {
     pairing_id: &'a str,
     request_id: &'a str,
     task_json: &'a str,
     not_after: OffsetDateTime,
+    taken: &'a AtomicBool,
 }
 
 impl Approved<'_> {
@@ -65,7 +72,9 @@ impl Approved<'_> {
     }
     /// The reply `task` as the exact bytes that were digested for approval (RFC 8785
     /// canonical JSON). The transport encrypts these bytes; it does not re-serialise them.
+    /// Calling this is the hand-over (see the type's description): it cannot be undone.
     pub fn task_json(&self) -> &str {
+        self.taken.store(true, Ordering::SeqCst);
         self.task_json
     }
     /// The request's `expiresAt`. The transport must not commit at or after this time,
@@ -73,6 +82,17 @@ impl Approved<'_> {
     pub fn not_after(&self) -> OffsetDateTime {
         self.not_after
     }
+}
+
+/// The transport encrypted the content. In both cases the release layer keeps nothing
+/// and never offers the same content again.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Handoff {
+    /// The ciphertext is stored by the transport, which will deliver it.
+    Committed,
+    /// Encrypted, but the transport could not store the ciphertext. It may never be
+    /// delivered, and it will not be encrypted a second time.
+    Uncertain(String),
 }
 
 /// Why a transport did not commit. In every case nothing was encrypted.
@@ -89,9 +109,13 @@ pub enum NotCommitted {
 /// The encrypted channel to paired agents.
 ///
 /// **Commit** means: encrypted for exactly that pairing and stored by the transport as
-/// ciphertext. It is the point of no return (G10). Delivery to the relay happens after
-/// it, may fail and be retried, and involves only that ciphertext; the release layer is
-/// not told about it and keeps nothing once a reply is committed.
+/// ciphertext. It is the point of no return (G10). A commit does not wait for the relay:
+/// delivery happens after it, separately, may fail and be retried, and involves only that
+/// ciphertext; the release layer is not told about it and keeps nothing once a reply is
+/// handed over.
+///
+/// Both commit calls may be dropped before they finish. A transport must leave itself
+/// usable when that happens.
 pub trait Outbox {
     /// G1: the pairing is active (not revoked, not halted).
     fn pairing_active(&self, pairing_id: &str) -> bool;
@@ -100,14 +124,14 @@ pub trait Outbox {
     fn commit_reply(
         &mut self,
         reply: Approved<'_>,
-    ) -> impl Future<Output = Result<(), NotCommitted>>;
+    ) -> impl Future<Output = Result<Handoff, NotCommitted>>;
     /// Commits the uniform refusal for a request (D1), under the same deadline rule.
     fn commit_refusal(
         &mut self,
         pairing_id: &str,
         request_id: &str,
         not_after: OffsetDateTime,
-    ) -> impl Future<Output = Result<(), NotCommitted>>;
+    ) -> impl Future<Output = Result<Handoff, NotCommitted>>;
 }
 
 // ---- records ---------------------------------------------------------------------------
@@ -202,6 +226,9 @@ pub enum Released {
     Held,
     /// G1, G2: destroyed; nothing was sent, not even a refusal.
     Discarded,
+    /// The reply was handed over and is destroyed here, but the transport did not confirm
+    /// that its ciphertext is stored. It may or may not arrive; it is never sent again.
+    Uncertain,
 }
 
 /// The owner's current rules and facts, and the time.
@@ -233,6 +260,32 @@ pub struct Desk {
     records: BTreeMap<ItemKey, ApprovalRecord>,
     /// The last revision number given out. Never reused, also after items are gone.
     last_revision: u64,
+}
+
+/// A reply taken off the desk for the length of one hand-over. If it is dropped before
+/// the transport read the reply's bytes (the commit failed early, or its future was
+/// dropped), the reply and its decision go back on the desk unchanged. Once the bytes
+/// were read, they do not go back, however the hand-over ends.
+struct Handover<'d> {
+    desk: &'d mut Desk,
+    key: ItemKey,
+    held: Option<Held>,
+    record: Option<ApprovalRecord>,
+    taken: AtomicBool,
+}
+
+impl Drop for Handover<'_> {
+    fn drop(&mut self) {
+        if self.taken.load(Ordering::SeqCst) {
+            return;
+        }
+        if let Some(held) = self.held.take() {
+            self.desk.held.insert(self.key.clone(), held);
+            if let Some(record) = self.record.take() {
+                self.desk.records.insert(self.key.clone(), record);
+            }
+        }
+    }
 }
 
 enum Verdict {
@@ -400,6 +453,22 @@ impl Desk {
         self.held.values().map(|h| h.item.expires_at).min()
     }
 
+    /// G2, G12: destroys every held reply whose deadline has been reached, with its
+    /// decision. Nothing is sent. This needs nothing but the desk, so it can be done at
+    /// the deadline whatever else is going on.
+    pub fn expire(&mut self, now: OffsetDateTime) -> Vec<ItemKey> {
+        let due: Vec<ItemKey> = self
+            .held
+            .iter()
+            .filter(|(_, held)| now >= held.item.expires_at)
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in &due {
+            self.forget(key);
+        }
+        due
+    }
+
     /// A1: the complete reply as it stands, text and provenance, with its revision.
     pub fn review(&self, key: &ItemKey) -> Result<Review, ReleaseError> {
         let held = self.held.get(key).ok_or(ReleaseError::NotHeld)?;
@@ -519,7 +588,7 @@ impl Desk {
             return Ok(Released::Discarded);
         }
         let not_after = held.item.expires_at;
-        let committed = match verdict(held, self.records.get(key), world) {
+        match verdict(held, self.records.get(key), world) {
             Verdict::Hold => return Ok(Released::Held),
             Verdict::Discard => {
                 self.forget(key);
@@ -532,34 +601,58 @@ impl Desk {
                     .commit_refusal(&key.pairing_id, &key.request_id, not_after)
                     .await
                 {
-                    Ok(()) => Ok(Released::Refused),
+                    Ok(_) => Ok(Released::Refused),
                     Err(NotCommitted::Expired | NotCommitted::PairingGone) => {
                         Ok(Released::Discarded)
                     }
                     Err(NotCommitted::Unavailable(why)) => Err(ReleaseError::Unavailable(why)),
                 };
             }
-            Verdict::Send => {
-                let reply = Approved {
-                    pairing_id: &key.pairing_id,
-                    request_id: &key.request_id,
-                    task_json: &held.frozen,
-                    not_after,
-                };
-                outbox.commit_reply(reply).await
-            }
+            Verdict::Send => {}
+        }
+        // The reply leaves the desk for the hand-over. It comes back only if the
+        // transport never read its bytes.
+        let held = self.held.remove(key);
+        let record = self.records.remove(key);
+        let mut handover = Handover {
+            desk: self,
+            key: key.clone(),
+            held,
+            record,
+            taken: AtomicBool::new(false),
         };
+        let committed = {
+            let Some(held) = handover.held.as_ref() else {
+                return Err(ReleaseError::NotHeld);
+            };
+            let reply = Approved {
+                pairing_id: &key.pairing_id,
+                request_id: &key.request_id,
+                task_json: &held.frozen,
+                not_after,
+                taken: &handover.taken,
+            };
+            outbox.commit_reply(reply).await
+        };
+        let taken = handover.taken.load(Ordering::SeqCst);
         match committed {
-            Ok(()) => {
-                self.forget(key);
+            Ok(Handoff::Committed) => {
+                handover.held = None;
                 Ok(Released::Sent)
             }
-            // The deadline passed, or the binding failed, at the moment of encryption.
+            Ok(Handoff::Uncertain(_)) => {
+                handover.held = None;
+                Ok(Released::Uncertain)
+            }
+            // The transport read the bytes and then reported a failure. Whether anything
+            // was encrypted is not known here, so the reply is not offered again.
+            Err(_) if taken => Ok(Released::Uncertain),
+            // The deadline passed, or the binding failed, before anything was read.
             Err(NotCommitted::Expired | NotCommitted::PairingGone) => {
-                self.forget(key);
+                handover.held = None;
                 Ok(Released::Discarded)
             }
-            // Nothing was encrypted; the reply stays held and can be tried again.
+            // Nothing was read; the reply goes back on the desk and can be tried again.
             Err(NotCommitted::Unavailable(why)) => Err(ReleaseError::Unavailable(why)),
         }
     }
