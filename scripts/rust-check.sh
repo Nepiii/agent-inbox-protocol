@@ -6,11 +6,38 @@
 # from its log alone: the test process's user and group, the owner, group and mode of
 # every directory above the stores the tests create, the SQLite linked into the agent,
 # the test relay's version and checksum, and every test with its result, per suite. It
-# fails if any test was ignored or filtered out, or if any test file under tests/ did
-# not run at all (for example because its required feature was not enabled). It prints
-# no key, passphrase, token or message content: only names, versions, modes and results.
+# fails if any test was ignored or filtered out, or if the library's unit tests or any
+# test file under tests/ did not run or ran no test at all (for example because its
+# required feature was not enabled, or its tests were compiled out). It prints no key,
+# passphrase, token or message content: only names, versions, modes and results.
+#
+# What is shown is what ran: the build directory and the test relay are fixed here, not
+# taken from the environment. With EXPECTED_HEAD set (the CI acceptance job sets it to
+# the pull request's head), the checked-out commit must be exactly that one, with no
+# tracked file modified.
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
+
+echo "== checkout"
+head="$(git rev-parse HEAD)"
+modified="$(git status --porcelain --untracked-files=no | wc -l)"
+echo "HEAD $head; tracked files modified: $modified"
+if [ -n "${EXPECTED_HEAD:-}" ]; then
+  [ "$head" = "$EXPECTED_HEAD" ] || { echo "HEAD is not the expected commit $EXPECTED_HEAD" >&2; exit 1; }
+  [ "$modified" = 0 ] || { echo "tracked files are modified" >&2; exit 1; }
+  echo "HEAD is the expected commit"
+fi
+
+# The build directory and the relay the tests use, fixed.
+case "${AGENT_INBOX_TEST_RELAY:-tuwunel}" in
+  tuwunel) ;;
+  *) echo "AGENT_INBOX_TEST_RELAY=${AGENT_INBOX_TEST_RELAY} is not the relay this check is for" >&2; exit 1 ;;
+esac
+export AGENT_INBOX_TEST_RELAY=tuwunel
+unset CARGO_BUILD_TARGET_DIR
+export CARGO_TARGET_DIR="$PWD/target"
+echo "build directory: $CARGO_TARGET_DIR; test relay: $AGENT_INBOX_TEST_RELAY"
+
 scripts/dev-toolchain.sh
 scripts/test-relay.sh
 
@@ -18,7 +45,7 @@ echo "== runner"
 echo "test process: uid $(id -u), gid $(id -g); $(uname -sm)"
 scripts/cargo.sh --version
 echo "== directories above the test stores (owner:group mode path)"
-scratch="target/tmp"
+scratch="$CARGO_TARGET_DIR/tmp"
 mkdir -p "$scratch"
 dir="$(cd "$scratch" && pwd -P)"
 while :; do
@@ -53,7 +80,7 @@ import pathlib, re, sys
 text = pathlib.Path(sys.argv[1]).read_text(errors="replace")
 suite, rows, bad = None, [], []
 for line in text.splitlines():
-    running = re.match(r"\s+Running (\S+)", line)
+    running = re.match(r"\s+Running (unittests \S+|\S+)", line)
     if running:
         suite = running.group(1)
         continue
@@ -69,12 +96,20 @@ for line in text.splitlines():
         suite = None
 for suite, passed, failed, ignored, filtered in rows:
     print(f"{suite}: {passed} passed, {failed} failed, {ignored} ignored, {filtered} filtered out")
-ran = {pathlib.Path(s).name for s, *_ in rows if s.startswith("tests/")}
-expected = {p.name for p in pathlib.Path("tests").glob("*.rs")}
-for missing in sorted(expected - ran):
-    bad.append(f"tests/{missing}: did not run")
-if not any(s.startswith("unittests") for s, *_ in rows):
-    bad.append("the unit tests did not run")
+# Every required suite must have run and run at least one test: the library's unit
+# tests and each file under tests/. Doc tests and the unit tests of a binary may be
+# empty.
+counts = {}
+for s, passed, failed, *_ in rows:
+    counts[s] = counts.get(s, 0) + passed + failed
+required = ["unittests src/lib.rs"] + sorted(
+    f"tests/{p.name}" for p in pathlib.Path("tests").glob("*.rs")
+)
+for name in required:
+    if name not in counts:
+        bad.append(f"{name}: did not run")
+    elif counts[name] == 0:
+        bad.append(f"{name}: ran no test")
 for problem in bad:
     print(f"FAILED: {problem}", file=sys.stderr)
 sys.exit(1 if bad else 0)

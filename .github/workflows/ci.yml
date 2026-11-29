@@ -46,3 +46,23 @@ jobs:
         with:
           fail-on-severity: high
           comment-summary-in-pr: never
+
+  # The agent tests on the pull request's exact head commit, not on the merge revision
+  # that the default checkout of a pull request gives. The log shows the commit, the
+  # runner, the relay and every test result (scripts/rust-check.sh).
+  acceptance:
+    name: acceptance (agent tests on the exact pull request head)
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check out the pull request head itself
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+
+      - name: Agent build and tests on that commit
+        env:
+          EXPECTED_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: scripts/rust-check.sh
