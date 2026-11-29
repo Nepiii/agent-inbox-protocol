@@ -1566,7 +1566,8 @@ impl<T: Transport> Agent<T> {
         }
 
         // T4. A holder of a Megolm session can decrypt the same message again, and
-        // matrix-sdk-crypto 0.19.1 does not track indices for room events. So the agent
+        // the pinned matrix-sdk-crypto does not track indices for room events (shown by
+        // tests/sdk_findings.rs, F3). So the agent
         // keeps a high-water mark per pairing and authenticated session and admits only a
         // strictly higher index. The relay's ordering is not trusted: a lower index is
         // dropped whether or not it was seen before. The index is read by the library
