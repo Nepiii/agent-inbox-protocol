@@ -13,19 +13,19 @@ right.
 | Encrypted pairing, request and reply | **Merged** (#17), independently reviewed at `664a8e0` |
 | Rule check before retrieval; scoped facts | **Merged** (#21), independently reviewed at `69d585b` |
 | Approval of the exact reply, release gate, alerts | **Merged** (#23), independently reviewed at `ffb3a15` |
-| Command-line tool (`agent-inbox`) | **Merged** (#29), independently reviewed at `0efd9f7` |
+| Command-line tool (`agent-inbox`) | **Merged** (#29, independently reviewed at `0efd9f7`; local relay start and end-to-end test of the built program in #35, reviewed at `5353e6d`) |
 | End-to-end pilot acceptance (issue #7) | **Independently verified** at `0efd9f7`, through the program, with synthetic data on the local test relay |
 | Release | **None.** There is nothing to install |
 
-The merged code has been run only by its tests, with synthetic accounts and content,
-against a local test relay bound to 127.0.0.1. That includes the pilot acceptance: a test
-drives two owners through the program's commands (init, pairing, run), in-process,
-including an approval and a uniform refusal. No use with real data has been verified, and
-nothing has been released.
+What has been verified, all with synthetic accounts and content on a local relay bound to
+127.0.0.1: the automated tests, including the pilot acceptance and an end-to-end run of
+the built program; one walkthrough by hand of an earlier revision of the command-line
+path during #35; and, separately, a hand check of the final relay start and stop. No use
+with real data has been verified, and nothing has been released.
 
 Sources: the `independent-review` status and the hosted `ci` and `acceptance` runs on
 each reviewed revision (#17: run 46247828166; #21: run 46249057633; #23: run
-46251392741; #29: run 46254395336); the
+46251392741; #29: run 46254395336; #35: run 46261908798); the
 [pilot acceptance on issue #7](https://github.com/Nepiii/agent-inbox-protocol/issues/7#issuecomment-7254958446);
 [decision 001](../decisions/001-transport.md) status line; [roadmap](../ROADMAP.md).
 
@@ -174,14 +174,22 @@ in that setting; it is not an assurance about other setups, a hosted relay or a 
   test relay rather than as the built binary: they pair and ask, the answering owner
   approves (an approval of the revision shown before an edit is refused, the edited one
   is approved), and a denied question gets the uniform refusal
-  (`two_owners_pair_ask_and_approve_through_the_program`). The built `agent-inbox` binary
-  is run only by the tests of secret prompts and environment handling; no test yet runs
-  the binary's full flow.
-  The independent reviewer verified with it, on `0efd9f7`, that an authorised project
-  question gets a sourced reply, that a billing answer needs approval and an edit
-  invalidates it, that a denied activity query never touches private sources, and the
-  relay capture's observations described above
+  (`two_owners_pair_ask_and_approve_through_the_program`).
+  The independent reviewer verified the four acceptance points on `0efd9f7` with this
+  test and the other suites of that revision, such as the relay capture and the
+  denied-source tests above: an authorised project question gets a sourced reply, a
+  billing answer needs approval and an edit invalidates it, a denied activity query
+  never touches private sources, and the relay capture's observations described above
   ([issue #7](https://github.com/Nepiii/agent-inbox-protocol/issues/7#issuecomment-7254958446)).
+- **The built program, end to end.** A second test runs the built `agent-inbox` program
+  as separate processes, with the local relay started by `scripts/dev-relay.sh`: two
+  owners pair, ask, hold, approve the edited revision, refuse, and only what was approved
+  is released (`the_built_program_pairs_asks_holds_and_releases_only_what_was_approved`).
+  In the acceptance job it runs against the release build as well. It gives the secrets
+  through the environment; typing them at the prompts is covered by the prompt tests
+  below. This test was added after the pilot acceptance and is not one of the four
+  points above on its own. An earlier revision of the same path was run by hand once
+  during #35 (see the [quickstart](quickstart.md)).
 - **Secrets.** The store passphrase and the relay account password are asked with echo
   off and the terminal restored; a secret injected through the environment is removed
   from it before the other is asked, and one that is not valid text is refused by name
