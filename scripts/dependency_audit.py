@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import concurrent.futures
 import datetime as dt
 import email.parser
 import hashlib
@@ -25,8 +26,10 @@ import re
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import tomllib
+import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
@@ -40,15 +43,23 @@ SUPPORTED_PYTHON = (3, 12)
 NO_EXCEPTIONS_CONFIG = "scripts/osv-scanner-no-exceptions.toml"
 POLICY_FILE = "scripts/dependency-policy.json"
 FEED_MAX_AGE_DAYS = 30
-FEED_MIN_ENTRIES = {"crates.io": 500, "PyPI": 5000}  # sanity floor only, not a completeness proof
+FEED_MIN_ENTRIES = {"crates.io": 500, "PyPI": 5000, "npm": 5000}  # sanity floor only, not a completeness proof
 FEED_CLOCK_SKEW = dt.timedelta(minutes=10)
 OSV_BUCKET = "osv-vulnerabilities"
 VENV_NAME = ".venv-test"
 VENV_MARKER = ".aip-locked-env"
 
 PY_LOCK_RE = re.compile(r"(^|/)requirements[^/]*\.txt$")
+# npm: exactly one supported pair. Any other npm manifest or lock is unsupported.
+NPM_MANIFEST = "site/package.json"
+NPM_LOCK = "site/package-lock.json"
+NPM_REGISTRY = "https://registry.npmjs.org/"
+NPM_MANIFEST_RE = re.compile(r"(^|/)(package(-lock)?\.json|npm-shrinkwrap\.json)$")
+NPM_TARBALL_LIMIT = 96 * 1024 * 1024
+NPM_PACKAGE_JSON_LIMIT = 1024 * 1024
+NPM_MAX_ARCHIVE_MEMBERS = 50_000
 UNSUPPORTED_RE = re.compile(
-    r"(^|/)(package(-lock)?\.json|npm-shrinkwrap\.json|pnpm-lock\.yaml|yarn\.lock|bun\.lockb?"
+    r"(^|/)(pnpm-lock\.yaml|pnpm-workspace\.yaml|yarn\.lock|bun\.lockb?"
     r"|requirements[^/]*\.in|constraints[^/]*\.txt|pyproject\.toml|poetry\.lock|uv\.lock|pdm\.lock"
     r"|Pipfile(\.lock)?|setup\.(py|cfg)|go\.(mod|sum|work)|Gemfile(\.lock)?|composer\.(json|lock)"
     r"|pom\.xml|build\.gradle(\.kts)?|gradle\.lockfile|mix\.(exs|lock)|pubspec\.(yaml|lock)"
@@ -56,7 +67,8 @@ UNSUPPORTED_RE = re.compile(
 )
 # Files that could redirect sources or silence the scanner.
 FORBIDDEN_CONFIG_RE = re.compile(
-    r"(^|/)(osv-scanner[^/]*\.toml|\.cargo/config(\.toml)?|deny\.toml|pip\.conf|pip\.ini|\.pypirc|\.netrc)$"
+    r"(^|/)(osv-scanner[^/]*\.toml|\.cargo/config(\.toml)?|deny\.toml|pip\.conf|pip\.ini|\.pypirc|\.netrc"
+    r"|\.npmrc|\.yarnrc(\.yml)?|\.pnpmfile\.cjs|\.yarn/[^/]+|\.nvmrc|\.node-version)$"
 )
 
 
@@ -69,11 +81,16 @@ class ToolFailure(Exception):
 
 
 class Options:
-    def __init__(self, root, tools_dir, osv_offline_db=None, allowed_licences=None):
+    def __init__(self, root, tools_dir, osv_offline_db=None, allowed_licences=None, npm_registry=None):
         self.root = Path(root).resolve()
         self.tools_dir = Path(tools_dir).resolve()
         self.osv_offline_db = Path(osv_offline_db).resolve() if osv_offline_db else None
         self.allowed_licences = allowed_licences  # test override; None = read policy file
+        # Tests only: a local registry on 127.0.0.1 serving synthetic tarballs.
+        self.npm_registry = npm_registry or NPM_REGISTRY
+        self.npm_keep_dir = None  # set by install_npm: where verified tarball bytes are kept
+        if self.npm_registry != NPM_REGISTRY and not re.fullmatch(r"http://127\.0\.0\.1:\d+/", self.npm_registry):
+            raise ValueError("npm_registry override is for a local test registry only")
 
 
 # ---------------------------------------------------------------- utilities
@@ -239,16 +256,25 @@ def enumerate_inputs(root):
     cargo_tomls = [f for f in files if os.path.basename(f) == "Cargo.toml"]
     cargo_locks = [f for f in files if os.path.basename(f) == "Cargo.lock"]
     py_locks = [f for f in files if PY_LOCK_RE.search(f)]
+    npm_files = sorted(f for f in files if NPM_MANIFEST_RE.search(f))
+    vendored = sorted(f for f in files if f.startswith("node_modules/") or "/node_modules/" in f)
     problems = []
+    if npm_files and npm_files != sorted([NPM_MANIFEST, NPM_LOCK]):
+        unsupported.extend(f for f in npm_files if f not in (NPM_MANIFEST, NPM_LOCK))
+        if not unsupported:  # only one file of the supported pair
+            problems.append(f"{NPM_MANIFEST} and {NPM_LOCK} must be tracked together")
+    if vendored:
+        problems.append("tracked node_modules content is not allowed: " + ", ".join(vendored[:5]))
     if forbidden:
         problems.append("source-override or scanner configuration files are not allowed: " + ", ".join(forbidden))
     if unsupported:
         problems.append("unsupported dependency manifests (no audit exists for them): " + ", ".join(unsupported))
     if problems:
         raise Finding("; ".join(problems))
-    for rel in cargo_tomls + cargo_locks + py_locks:
+    npm = bool(npm_files)
+    for rel in cargo_tomls + cargo_locks + py_locks + ([NPM_MANIFEST, NPM_LOCK] if npm else []):
         checked_input(root, files, rel)
-    return files, cargo_tomls, cargo_locks, py_locks
+    return files, cargo_tomls, cargo_locks, py_locks, npm
 
 
 # ---------------------------------------------------------------------- Rust
@@ -594,6 +620,355 @@ def locked_install(opts, lock):
     print(f"locked install: {len(verified)} verified wheel(s) installed into {VENV_NAME}")
 
 
+# ----------------------------------------------------------------------- npm
+
+SEMVER_RE = re.compile(r"(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?")
+NPM_NAME_RE = re.compile(r"(@[a-z0-9~][a-z0-9._~-]*/)?[a-z0-9~][a-z0-9._~-]*")
+NPM_KEY_RE = re.compile(r"node_modules/((@[a-z0-9~][a-z0-9._~-]*/)?[a-z0-9~][a-z0-9._~-]*)"
+                        r"(/node_modules/(@[a-z0-9~][a-z0-9._~-]*/)?[a-z0-9~][a-z0-9._~-]*)*")
+# Version ranges in transitive declarations. Anything that names a source instead
+# (alias, file, link, git, URL, GitHub shorthand, workspace) is refused.
+NPM_RANGE_RE = re.compile(r"[0-9A-Za-z.*^~<>=|+ -]*")
+INTEGRITY_RE = re.compile(r"sha512-([A-Za-z0-9+/]{86}==)")
+DEP_FIELDS = ("dependencies", "devDependencies", "optionalDependencies")
+MANIFEST_FORBIDDEN = ("workspaces", "overrides", "resolutions", "bundleDependencies", "bundledDependencies", "pnpm")
+
+
+class NpmEntry:
+    def __init__(self, key, name, version, resolved, integrity, raw=None):
+        self.key, self.name, self.version, self.resolved, self.integrity = key, name, version, resolved, integrity
+        self.raw = raw or {}
+
+
+# Graph-relevant fields that npm copies from each package's own package.json into
+# the lock. They are bound to the verified tarball, so the lock cannot omit or
+# change an edge that the published package declares.
+GRAPH_FIELDS = ("dependencies", "optionalDependencies", "peerDependencies", "peerDependenciesMeta", "os", "cpu")
+
+
+def graph_fields(record):
+    return {field: record.get(field) or None for field in GRAPH_FIELDS}
+
+
+def npm_tarball_url(registry, name, version):
+    return f"{registry}{name}/-/{name.split('/')[-1]}-{version}.tgz"
+
+
+def parse_npm_lock(opts):
+    """Structural checks of the supported manifest/lock pair. Returns the locked entries."""
+    root = opts.root
+    try:
+        manifest = json.loads((root / NPM_MANIFEST).read_text())
+        lock = json.loads((root / NPM_LOCK).read_text())
+    except (OSError, UnicodeDecodeError, ValueError) as exc:
+        raise Finding(f"{NPM_MANIFEST} or {NPM_LOCK} is not valid JSON: {exc}") from exc
+    if not isinstance(manifest, dict) or manifest.get("private") is not True:
+        raise Finding(f"{NPM_MANIFEST} must declare \"private\": true")
+    bad = [k for k in MANIFEST_FORBIDDEN if k in manifest]
+    if bad or "peerDependencies" in manifest:
+        raise Finding(f"{NPM_MANIFEST} uses unsupported fields: {', '.join(bad or ['peerDependencies'])}")
+    for field in DEP_FIELDS:
+        deps = manifest.get(field, {})
+        if not isinstance(deps, dict):
+            raise Finding(f"{NPM_MANIFEST}: {field} must be an object")
+        for name, spec in deps.items():
+            if not NPM_NAME_RE.fullmatch(name):
+                raise Finding(f"{NPM_MANIFEST}: {field} has an entry whose name is not a plain registry name")
+            if not isinstance(spec, str) or not SEMVER_RE.fullmatch(spec):
+                raise Finding(f"{NPM_MANIFEST}: {field} {name} must be pinned to an exact version")
+    if not isinstance(lock, dict) or lock.get("lockfileVersion") != 3 or not isinstance(lock.get("packages"), dict):
+        raise Finding(f"{NPM_LOCK} must be lockfileVersion 3 with a packages map")
+    if "dependencies" in lock:
+        raise Finding(f"{NPM_LOCK}: legacy top-level dependencies section is not allowed")
+    packages = lock["packages"]
+    root_entry = packages.get("")
+    if not isinstance(root_entry, dict) or root_entry.get("name") != manifest.get("name"):
+        raise Finding(f"{NPM_LOCK}: root entry is missing or names another package")
+    if any(k in root_entry for k in MANIFEST_FORBIDDEN + ("peerDependencies",)):
+        raise Finding(f"{NPM_LOCK}: root entry uses unsupported fields")
+    for field in DEP_FIELDS:
+        if root_entry.get(field, {}) != manifest.get(field, {}):
+            raise Finding(f"{NPM_LOCK} is out of sync with {NPM_MANIFEST} ({field} differ)")
+    entries = []
+    for key, entry in packages.items():
+        if key == "":
+            continue
+        if not isinstance(entry, dict) or not NPM_KEY_RE.fullmatch(key):
+            raise Finding(f"{NPM_LOCK}: an entry whose path is not a node_modules chain is unsupported "
+                          "(workspace, link or path entries are refused)")
+        name = key.rsplit("node_modules/", 1)[1]
+        version = entry.get("version")
+        if entry.get("link") or entry.get("inBundle") or entry.get("bundled") or "bundleDependencies" in entry:
+            raise Finding(f"{NPM_LOCK}: {key} is a link or bundled entry")
+        if entry.get("name", name) != name:
+            raise Finding(f"{NPM_LOCK}: {key} is an alias for another package")
+        if not isinstance(version, str) or not SEMVER_RE.fullmatch(version):
+            raise Finding(f"{NPM_LOCK}: {key} has no exact version")
+        expected = npm_tarball_url(opts.npm_registry, name, version)
+        if entry.get("resolved") != expected:
+            raise Finding(f"{NPM_LOCK}: {key} does not resolve to the canonical registry tarball")
+        integrity = entry.get("integrity")
+        if not isinstance(integrity, str) or not INTEGRITY_RE.fullmatch(integrity):
+            raise Finding(f"{NPM_LOCK}: {key} needs exactly one sha512 integrity digest")
+        for field in DEP_FIELDS + ("peerDependencies",):
+            declared = entry.get(field, {})
+            if not isinstance(declared, dict):
+                raise Finding(f"{NPM_LOCK}: {key} {field} must be an object")
+            for dep, spec in declared.items():
+                if not NPM_NAME_RE.fullmatch(dep):
+                    raise Finding(f"{NPM_LOCK}: {key} {field} has an entry whose name is not a plain registry name")
+                if not isinstance(spec, str) or not NPM_RANGE_RE.fullmatch(spec):
+                    raise Finding(f"{NPM_LOCK}: {key} declares {dep} from a non-registry source")
+        entries.append(NpmEntry(key, name, version, expected, integrity, entry))
+    if not entries and any(manifest.get(f) for f in DEP_FIELDS):
+        raise Finding(f"{NPM_LOCK} lists no packages although {NPM_MANIFEST} declares dependencies")
+    return entries
+
+
+def npm_env(opts, workdir):
+    """Isolated npm configuration: no user/global npmrc, offline, no scripts, cache in the temp dir."""
+    user, glob_ = workdir / "user.npmrc", workdir / "global.npmrc"
+    user.write_text(""); glob_.write_text("")
+    return clean_env(opts, npm_config_userconfig=str(user), npm_config_globalconfig=str(glob_),
+                     npm_config_cache=str(workdir / "cache"), npm_config_offline="true",
+                     npm_config_ignore_scripts="true", npm_config_update_notifier="false",
+                     npm_config_audit="false", npm_config_fund="false", npm_config_registry=opts.npm_registry)
+
+
+def check_npm_closure(opts):
+    """The pinned npm proves the locked graph is complete and consistent, offline and without scripts."""
+    ensure_tool(opts, "node")
+    with tempfile.TemporaryDirectory(dir=opts.tools_dir) as tmp:
+        work = Path(tmp)
+        project = work / "project"
+        project.mkdir()
+        shutil.copyfile(opts.root / NPM_MANIFEST, project / "package.json")
+        shutil.copyfile(opts.root / NPM_LOCK, project / "package-lock.json")
+        res = run([str(opts.tools_dir / "npm"), "ls", "--all", "--package-lock-only", "--json"],
+                  cwd=project, env=npm_env(opts, work), timeout=300)
+        try:
+            report = json.loads(res.stdout)
+        except ValueError as exc:
+            # npm's own diagnostics are not repeated in public logs.
+            raise ToolFailure(f"npm ls failed (exit {res.returncode}); its output is withheld") from exc
+        problems = report.get("problems") or []
+        if problems:
+            # npm's problem strings are not repeated in public logs: a static reason and a count.
+            raise Finding(f"{NPM_LOCK} is not a complete, consistent graph: npm reports "
+                          f"{len(problems)} missing or invalid dependency problem(s); run "
+                          "`npm ls --all --package-lock-only` locally for details")
+        if res.returncode != 0:
+            raise ToolFailure(f"npm ls exited {res.returncode} without listing problems")
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        # The destination is attacker-controllable text: never repeat it.
+        raise urllib.error.HTTPError(req.full_url, code, "redirect refused", headers, fp)
+
+
+def npm_get(opts, url):
+    if not url.startswith(opts.npm_registry):
+        raise Finding(f"refusing a tarball outside the registry: {url}")
+    opener = urllib.request.build_opener(_NoRedirect)
+    try:
+        with opener.open(url, timeout=120) as resp:
+            data = resp.read(NPM_TARBALL_LIMIT + 1)
+    except urllib.error.HTTPError as exc:
+        raise ToolFailure(f"download failed or redirected: {url}: HTTP {exc.code}"
+                          + (" (redirect refused)" if 300 <= exc.code < 400 else "")) from exc
+    except Exception as exc:  # noqa: BLE001
+        raise ToolFailure(f"download failed: {url}: {exc}") from exc
+    if len(data) > NPM_TARBALL_LIMIT:
+        raise ToolFailure(f"tarball too large: {url}")
+    return data
+
+
+def read_npm_tarball(opts, entry):
+    """Verify one tarball and return the licence from its own package/package.json. Nothing is extracted."""
+    data = npm_get(opts, entry.resolved)
+    digest = base64.b64encode(hashlib.sha512(data).digest()).decode()
+    if f"sha512-{digest}" != entry.integrity:
+        raise Finding(f"{entry.key}: tarball does not match the locked sha512 integrity")
+    if opts.npm_keep_dir is not None:  # install_npm installs from exactly these verified bytes
+        (Path(opts.npm_keep_dir) / f"{hashlib.sha512(data).hexdigest()}.tgz").write_bytes(data)
+    # npm strips the single top-level directory of a tarball: usually "package/",
+    # but e.g. @types packages use their own name. Every member must share it.
+    manifest_bytes, top = None, None
+    try:
+        with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as archive:
+            for count, member in enumerate(archive):
+                if count >= NPM_MAX_ARCHIVE_MEMBERS:
+                    raise Finding(f"{entry.key}: tarball has too many members")
+                parts = [p for p in member.name.split("/") if p not in ("", ".")]
+                if not parts or ".." in parts:
+                    raise Finding(f"{entry.key}: tarball has an unsafe member path")
+                if top is None:
+                    top = parts[0]
+                elif parts[0] != top:
+                    raise Finding(f"{entry.key}: tarball has more than one top-level directory")
+                if len(parts) >= 2 and parts[1] == "node_modules":
+                    raise Finding(f"{entry.key}: tarball bundles dependencies ({top}/node_modules)")
+                if parts[1:] == ["package.json"]:
+                    if manifest_bytes is not None:
+                        raise Finding(f"{entry.key}: tarball has more than one {top}/package.json")
+                    if not member.isreg() or member.size > NPM_PACKAGE_JSON_LIMIT:
+                        raise Finding(f"{entry.key}: {top}/package.json is not a bounded regular file")
+                    manifest_bytes = archive.extractfile(member).read(NPM_PACKAGE_JSON_LIMIT + 1)
+    except (tarfile.TarError, EOFError, OSError) as exc:
+        raise Finding(f"{entry.key}: unreadable tarball: {exc}") from exc
+    if manifest_bytes is None:
+        raise Finding(f"{entry.key}: tarball has no top-level package.json")
+    try:
+        manifest = json.loads(manifest_bytes)
+    except ValueError as exc:
+        raise Finding(f"{entry.key}: package/package.json is not valid JSON") from exc
+    if manifest.get("name") != entry.name or manifest.get("version") != entry.version:
+        raise Finding(f"{entry.key}: tarball manifest is {manifest.get('name')}@{manifest.get('version')}, "
+                      f"lock says {entry.name}@{entry.version}")
+    if manifest.get("bundleDependencies") or manifest.get("bundledDependencies"):
+        raise Finding(f"{entry.key}: package declares bundled dependencies")
+    licence = manifest.get("license")
+    if "licenses" in manifest or not isinstance(licence, str):
+        licence = None  # missing or legacy licence metadata: refused by the caller
+    return licence, graph_fields(manifest)
+
+
+def check_npm_presence(manifest, entries):
+    """Every declared edge (runtime, optional, required peer) must resolve to a lock entry
+    by Node's lookup: the nearest node_modules/<name> from the declaring package upwards.
+    Optional and platform-specific packages are not exempt: the lock must hold them all."""
+    keys = {e.key for e in entries}
+
+    def resolves(owner, dep):
+        base = owner
+        while True:
+            if f"{base}/node_modules/{dep}".lstrip("/") in keys:
+                return True
+            if "/node_modules/" not in base:
+                return f"node_modules/{dep}" in keys
+            base = base.rsplit("/node_modules/", 1)[0]
+
+    missing = []
+    roots = [("", {f: manifest.get(f) or {} for f in DEP_FIELDS})]
+    roots += [(e.key, e.declared) for e in entries]
+    for owner, declared in roots:
+        meta = declared.get("peerDependenciesMeta") or {}
+        wanted = set(declared.get("dependencies") or {}) | set(declared.get("optionalDependencies") or {})
+        wanted |= set(declared.get("devDependencies") or {})  # root only
+        wanted |= {d for d in (declared.get("peerDependencies") or {}) if not (meta.get(d) or {}).get("optional")}
+        for dep in sorted(wanted):
+            if not resolves(owner, dep):
+                missing.append(f"{dep} (needed by {owner or 'the site'})")
+    if missing:
+        raise Finding(f"{NPM_LOCK} omits declared dependencies: " + ", ".join(missing[:10]))
+
+
+def audit_npm(opts, policy):
+    entries = parse_npm_lock(opts)
+    manifest = json.loads((opts.root / NPM_MANIFEST).read_text())
+    unique = {(e.name, e.version, e.integrity): e for e in entries}
+    verified = {}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+        futures = {pool.submit(read_npm_tarball, opts, e): k for k, e in unique.items()}
+        for future in concurrent.futures.as_completed(futures):
+            verified[futures[future]] = future.result()  # Finding / ToolFailure propagate
+    refused, unbound = [], []
+    for entry in entries:
+        licence, declared = verified[(entry.name, entry.version, entry.integrity)]
+        if graph_fields(entry.raw) != declared:
+            unbound.append(entry.key)
+        entry.declared = declared  # from the verified artifact, not the lock
+    if unbound:
+        raise Finding(f"{NPM_LOCK}: dependency declarations differ from the verified tarball for "
+                      + ", ".join(sorted(unbound)[:10]))
+    check_npm_presence(manifest, entries)
+    check_npm_closure(opts)  # version ranges, now over declarations bound to the artifacts
+    for (name, version, _), (licence, _) in verified.items():
+        if not licence_allowed(licence, policy["allowed"], policy["recognised"], policy["exceptions"]):
+            refused.append(f"{name}@{version} ({licence!r})")
+    if refused:
+        raise Finding(f"{NPM_LOCK}: licence not on the allow-list for {len(refused)} package(s): "
+                      + ", ".join(sorted(refused)))
+    print(f"dependency audit: {NPM_LOCK}: {len(unique)} npm tarball(s) verified "
+          f"(canonical registry, sha512, declarations bound to the tarball, closed graph, "
+          f"licence read from the tarball and allowed)")
+    return {NPM_LOCK: {("npm", e.name, e.version) for e in entries}}
+
+
+UNROUTABLE_REGISTRY = "https://registry.invalid/"
+
+
+def install_npm(opts):
+    """The site's install path. Audit first, keeping the verified tarball bytes; seed an empty npm
+    cache from those bytes; then the pinned npm's `npm ci --offline --ignore-scripts` with isolated
+    configuration and an unroutable registry, so the install makes no network request and uses no
+    artifact the audit did not verify. Finally the installed tree is checked against the lock."""
+    site = opts.root / Path(NPM_MANIFEST).parent
+    if any((site / name).exists() for name in (".npmrc", ".yarnrc", ".yarnrc.yml", ".pnpmfile.cjs")):
+        raise Finding("npm configuration files in the site directory are not allowed")
+    with tempfile.TemporaryDirectory(dir=opts.tools_dir) as tmp:
+        work = Path(tmp)
+        keep = work / "verified"
+        keep.mkdir()
+        opts.npm_keep_dir = keep
+        try:
+            audit(opts)
+        finally:
+            opts.npm_keep_dir = None
+        ensure_tool(opts, "node")
+        env = npm_env(opts, work)
+        env.update(npm_config_offline="true", npm_config_registry=UNROUTABLE_REGISTRY)
+        tarballs = sorted(str(p) for p in keep.glob("*.tgz"))
+        npm = str(opts.tools_dir / "npm")
+        # npm's own diagnostics are not repeated in public logs: only the step and exit status.
+        if tarballs:
+            res = run([npm, "cache", "add", "--offline", *tarballs], cwd=work, env=env, timeout=1800)
+            if res.returncode != 0:
+                raise ToolFailure(f"npm could not cache the verified tarballs (exit {res.returncode}); output withheld")
+        res = run([npm, "ci", "--offline", "--ignore-scripts", "--no-audit", "--no-fund"],
+                  cwd=site, env=env, timeout=1800)
+        if res.returncode != 0:
+            raise ToolFailure(f"npm ci failed (exit {res.returncode}); output withheld")
+    check_installed(opts)
+
+
+def check_installed(opts):
+    """After `npm ci`, every installed package must be an audited lock entry, at the same path and version."""
+    entries = {e.key: e for e in parse_npm_lock(opts)}
+    site = opts.root / Path(NPM_MANIFEST).parent
+    installed = []
+
+    def walk(directory, prefix):
+        if not directory.is_dir():
+            return
+        for child in sorted(directory.iterdir()):
+            if child.name.startswith("."):
+                continue  # .bin, .package-lock.json, .cache
+            if child.name.startswith("@") and child.is_dir() and not child.is_symlink():
+                for scoped in sorted(child.iterdir()):
+                    visit(scoped, f"{prefix}{child.name}/{scoped.name}")
+            else:
+                visit(child, f"{prefix}{child.name}")
+
+    def visit(path, key):
+        if path.is_symlink() or not path.is_dir():
+            raise Finding(f"installed tree: {key} is not a regular package directory")
+        installed.append(key)
+        entry = entries.get(key)
+        try:
+            manifest = json.loads((path / "package.json").read_text())
+        except (OSError, ValueError):
+            raise Finding(f"installed tree: {key} has no readable package.json") from None
+        if entry is None or (manifest.get("name"), manifest.get("version")) != (entry.name, entry.version):
+            raise Finding(f"installed tree: {key} ({manifest.get('name')}@{manifest.get('version')}) "
+                          "is not in the audited lock")
+        walk(path / "node_modules", f"{key}/node_modules/")
+
+    walk(site / "node_modules", "node_modules/")
+    print(f"dependency audit: installed tree: {len(installed)} package(s), all in the audited lock")
+
+
 # ----------------------------------------------------------------------- OSV
 
 def parse_time(value, what):
@@ -671,7 +1046,7 @@ def verify_scan(output, expected, returncode):
             name = pkg.get("name", "")
             if pkg.get("ecosystem") == "PyPI":
                 name = norm(name)
-            inventory.add((name, pkg.get("version", "")))
+            inventory.add((pkg.get("ecosystem", ""), name, pkg.get("version", "")))
             ids = sorted({v.get("id", "?") for v in entry.get("vulnerabilities", [])})
             if ids:
                 advisories.append(f"{name} {pkg.get('version', '')}: {', '.join(ids)}")
@@ -686,7 +1061,7 @@ def verify_scan(output, expected, returncode):
     return advisories
 
 
-def osv_scan(opts, rust_inventory, python_inventory):
+def osv_scan(opts, rust_inventory, python_inventory, npm_inventory=None):
     ensure_tool(opts, "osv_scanner")
     config = SCRIPTS.parent / NO_EXCEPTIONS_CONFIG
     try:
@@ -696,13 +1071,17 @@ def osv_scan(opts, rust_inventory, python_inventory):
         raise ToolFailure(f"{NO_EXCEPTIONS_CONFIG} is missing") from exc
     expected, args, ecosystems = {}, [], set()
     for lock, packages in rust_inventory.items():
-        expected[str(opts.root / lock)] = packages
+        expected[str(opts.root / lock)] = {("crates.io", n, v) for n, v in packages}
         args += ["-L", f"Cargo.lock:{opts.root / lock}"]
         ecosystems.add("crates.io")
     for lock, packages in python_inventory.items():
-        expected[str(opts.root / lock)] = packages
+        expected[str(opts.root / lock)] = {("PyPI", n, v) for n, v in packages}
         args += ["-L", f"requirements.txt:{opts.root / lock}"]
         ecosystems.add("PyPI")
+    for lock, packages in (npm_inventory or {}).items():
+        expected[str(opts.root / lock)] = packages
+        args += ["-L", f"package-lock.json:{opts.root / lock}"]
+        ecosystems.add("npm")
     with tempfile.TemporaryDirectory(dir=opts.tools_dir) as tmp:
         out = Path(tmp) / "osv.json"
         if opts.osv_offline_db:  # tests only: archived advisory data, no network
@@ -731,15 +1110,17 @@ def osv_scan(opts, rust_inventory, python_inventory):
 # ---------------------------------------------------------------------- main
 
 def audit(opts):
-    files, cargo_tomls, cargo_locks, py_locks = enumerate_inputs(opts.root)
-    if not (cargo_tomls or cargo_locks or py_locks):
+    files, cargo_tomls, cargo_locks, py_locks, npm = enumerate_inputs(opts.root)
+    if not (cargo_tomls or cargo_locks or py_locks or npm):
         print("dependency audit: verified no dependency manifests or lockfiles are tracked; nothing to audit")
         return
-    print("dependency audit: tracked inputs: " + ", ".join(cargo_tomls + cargo_locks + py_locks))
+    npm_files = [NPM_MANIFEST, NPM_LOCK] if npm else []
+    print("dependency audit: tracked inputs: " + ", ".join(cargo_tomls + cargo_locks + py_locks + npm_files))
     policy = load_policy(opts)
     rust = audit_rust(opts, files, cargo_tomls, cargo_locks, policy) if (cargo_tomls or cargo_locks) else {}
     python = audit_python(opts, py_locks, policy) if py_locks else {}
-    osv_scan(opts, rust, python)
+    node = audit_npm(opts, policy) if npm else {}
+    osv_scan(opts, rust, python, node)
 
 
 def main(argv=None):
@@ -748,10 +1129,18 @@ def main(argv=None):
     parser.add_argument("--tools-dir", required=True)
     parser.add_argument("--install-lock", metavar="LOCK",
                         help="verify LOCK and install it into the dedicated .venv-test environment")
+    parser.add_argument("--check-installed", action="store_true",
+                        help=f"after npm ci, check that {Path(NPM_MANIFEST).parent}/node_modules holds only audited lock entries")
+    parser.add_argument("--install-npm", action="store_true",
+                        help="audit, then npm ci --ignore-scripts with the pinned npm, then --check-installed")
     args = parser.parse_args(argv)
     try:
         opts = Options(args.root, args.tools_dir)
-        if args.install_lock:
+        if args.install_npm:
+            install_npm(opts)
+        elif args.check_installed:
+            check_installed(opts)
+        elif args.install_lock:
             locked_install(opts, args.install_lock)
         else:
             audit(opts)
