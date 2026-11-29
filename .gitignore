@@ -3,3 +3,4 @@ __pycache__/
 /.toolchain/
 /target/
 /.relay/
+/.tools/
