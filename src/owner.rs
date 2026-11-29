@@ -243,10 +243,11 @@ pub trait Console {
     fn arrived(&mut self, _arrival: Arrival) {}
     /// A request this owner asked to send will not be sent.
     fn unsent(&mut self, _pairing_id: &str, _request_id: &str, _why: &str) {}
-    /// A request was refused without anything being composed (by the rules, or as
-    /// invalid): the uniform refusal is owed to the peer. Identifiers only; type and
-    /// project are the request's own, empty where it gave no usable ones.
-    fn refused(&mut self, _key: &ItemKey, _request_type: &str, _project: &str) {}
+    /// A request was refused without anything being composed: the uniform refusal is
+    /// owed to the peer. `scope` is the type and project of a well-formed request (for
+    /// example one the rules refuse), and `None` for an invalid one, of which nothing is
+    /// to be shown but the pairing.
+    fn refused(&mut self, _key: &ItemKey, _scope: Option<(&str, &str)>) {}
 }
 
 /// The most refusals kept for [`Console::refused`] between two turns of the loop.
@@ -275,7 +276,7 @@ pub struct Owner<A: AlertSurface, C: Channel> {
     asked: std::collections::BTreeMap<(String, String), OffsetDateTime>,
     /// Requests that will not be sent, until the console is told.
     unsent: Vec<(String, String, String)>,
-    refused: Vec<(ItemKey, String, String)>,
+    refused: Vec<(ItemKey, Option<(String, String)>)>,
     clock: Box<dyn Fn() -> OffsetDateTime>,
     task_ids: Box<dyn FnMut() -> String>,
 }
@@ -534,8 +535,8 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
             for (pairing_id, request_id, why) in std::mem::take(&mut self.unsent) {
                 console.unsent(&pairing_id, &request_id, &why);
             }
-            for (key, request_type, project) in std::mem::take(&mut self.refused) {
-                console.refused(&key, &request_type, &project);
+            for (key, scope) in std::mem::take(&mut self.refused) {
+                console.refused(&key, scope.as_ref().map(|(t, p)| (t.as_str(), p.as_str())));
             }
             let now = (self.clock)();
             listen_after = listen_after.filter(|t| now < *t);
@@ -633,8 +634,9 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
                     for (key, released) in self.desk.take_finished() {
                         console.settled(&key, released);
                     }
-                    for (key, request_type, project) in std::mem::take(&mut self.refused) {
-                        console.refused(&key, &request_type, &project);
+                    for (key, scope) in std::mem::take(&mut self.refused) {
+                        console
+                            .refused(&key, scope.as_ref().map(|(t, p)| (t.as_str(), p.as_str())));
                     }
                     return;
                 }
@@ -894,21 +896,14 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
                 // The request's own deadline only if R3 accepted it; otherwise short.
                 let not_after = crate::inbox::answer_deadline(message, now);
                 if self.desk.refuse(pairing_id, request_id, not_after) {
-                    // For the owner's screen: identifiers only, and only short ones.
-                    let meta = &message["metadata"][crate::envelope::REQUEST_EXT];
-                    let short = |v: &Value| {
-                        v.as_str()
-                            .filter(|s| s.chars().count() <= 64)
-                            .unwrap_or_default()
-                            .to_owned()
-                    };
+                    // For the owner's screen: type and project only of a well-formed
+                    // request (validated, registered type); nothing of an invalid one.
                     if self.refused.len() >= MAX_REFUSALS_KEPT {
                         self.refused.remove(0);
                     }
                     self.refused.push((
                         ItemKey::new(pairing_id, request_id),
-                        short(&meta["type"]),
-                        short(&meta["project"]),
+                        crate::inbox::well_formed_scope(message),
                     ));
                 }
                 Admitted::Refused

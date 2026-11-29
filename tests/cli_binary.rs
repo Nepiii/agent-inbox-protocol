@@ -12,16 +12,17 @@
 mod common;
 
 use std::{
-    io::{BufRead, BufReader, Read, Write},
+    io::{BufReader, Read, Write},
     path::{Path, PathBuf},
-    process::{Child, ChildStdin, Command, Stdio},
-    sync::{Arc, Mutex},
-    time::{Duration, Instant},
+    process::{Command, Stdio},
 };
 
-use common::{example, scratch};
+use common::{
+    example,
+    process::{wait_exit, DevRelay, Running},
+    scratch,
+};
 
-const WAIT: Duration = Duration::from_secs(120);
 const BILLING: &str = "Invoice 7 for the seed order is 120 euros.";
 const EDITED: &str = "Invoice 7 for the seed order is 120 euros, payable on delivery.";
 const DEADLINE: &str = "Seed order is due on 2030-03-01.";
@@ -31,150 +32,6 @@ fn program() -> PathBuf {
     match std::env::var_os("AGENT_INBOX_BIN") {
         Some(path) => PathBuf::from(path),
         None => PathBuf::from(env!("CARGO_BIN_EXE_agent-inbox")),
-    }
-}
-
-fn repo() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-}
-
-/// A running process whose standard output and error are collected, line by line.
-struct Running {
-    child: Child,
-    stdin: Option<ChildStdin>,
-    lines: Arc<Mutex<Vec<String>>>,
-}
-
-impl Running {
-    fn start(mut command: Command) -> Self {
-        let mut child = command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let lines = Arc::new(Mutex::new(Vec::new()));
-        for stream in [
-            Box::new(child.stdout.take().unwrap()) as Box<dyn std::io::Read + Send>,
-            Box::new(child.stderr.take().unwrap()),
-        ] {
-            let lines = lines.clone();
-            std::thread::spawn(move || {
-                for line in BufReader::new(stream).lines().map_while(Result::ok) {
-                    lines.lock().unwrap().push(line);
-                }
-            });
-        }
-        let stdin = child.stdin.take();
-        Self {
-            child,
-            stdin,
-            lines,
-        }
-    }
-
-    fn type_line(&mut self, line: &str) {
-        let stdin = self.stdin.as_mut().unwrap();
-        writeln!(stdin, "{line}").unwrap();
-        stdin.flush().unwrap();
-    }
-
-    fn text(&self) -> String {
-        self.lines.lock().unwrap().join("\n")
-    }
-
-    fn count(&self) -> usize {
-        self.lines.lock().unwrap().len()
-    }
-
-    /// Waits until a line from `from` on contains `needle`; returns that line and the
-    /// position after it.
-    fn wait_for(&self, from: usize, needle: &str) -> (String, usize) {
-        let start = Instant::now();
-        loop {
-            {
-                let lines = self.lines.lock().unwrap();
-                if let Some((i, line)) = lines
-                    .iter()
-                    .enumerate()
-                    .skip(from)
-                    .find(|(_, l)| l.contains(needle))
-                {
-                    return (line.clone(), i + 1);
-                }
-            }
-            assert!(
-                start.elapsed() < WAIT,
-                "no line with {needle:?} after {:?} of waiting; the output is:\n{}",
-                start.elapsed(),
-                self.text()
-            );
-            std::thread::sleep(Duration::from_millis(50));
-        }
-    }
-}
-
-/// Waits for a process to end, with a bound: a hang fails the test instead of the job.
-fn wait_exit(child: &mut Child, what: &str) -> std::process::ExitStatus {
-    let start = Instant::now();
-    loop {
-        if let Some(status) = child.try_wait().unwrap() {
-            return status;
-        }
-        if start.elapsed() > WAIT {
-            let _ = child.kill();
-            panic!("{what} did not end after {:?}", start.elapsed());
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-}
-
-/// The relay as the quickstart starts it, stopped (by its own Ctrl-C handling) when the
-/// test ends.
-struct DevRelay {
-    script: Running,
-    url: String,
-}
-
-impl DevRelay {
-    fn start(data: &Path) -> Self {
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
-        let mut command = Command::new(repo().join("scripts/dev-relay.sh"));
-        command
-            .args(["--port", &port.to_string(), "--data"])
-            .arg(data)
-            .current_dir(repo());
-        let script = Running::start(command);
-        let (line, _) = script.wait_for(0, "local relay ready: ");
-        let url = format!("http://127.0.0.1:{port}");
-        assert!(line.contains(&url), "{line}");
-        Self { script, url }
-    }
-
-    /// Stops it the way the script's Ctrl-C does, and checks that it ended cleanly.
-    fn stop(mut self) {
-        let pid = self.script.child.id().to_string();
-        assert!(Command::new("kill")
-            .args(["-TERM", &pid])
-            .status()
-            .unwrap()
-            .success());
-        let status = wait_exit(&mut self.script.child, "the relay script");
-        assert!(status.success(), "the relay script ended with {status}");
-        self.script.wait_for(0, "local relay stopped");
-    }
-}
-
-impl Drop for DevRelay {
-    fn drop(&mut self) {
-        let _ = Command::new("kill")
-            .args(["-TERM", &self.script.child.id().to_string()])
-            .status();
-        let _ = self.script.child.wait();
     }
 }
 
@@ -298,7 +155,7 @@ fn revision(line: &str) -> String {
 fn the_built_program_pairs_asks_holds_and_releases_only_what_was_approved() {
     assert!(program().is_file(), "no program at {}", program().display());
     let root = scratch("cli-binary");
-    let relay = DevRelay::start(&root.join("relay"));
+    let relay = DevRelay::start(&format!("t-{}-pilot", std::process::id()));
     let (alice, bob) = (Owner::new(&root, "alice"), Owner::new(&root, "bob"));
 
     // Set-up, one process per command.
@@ -411,7 +268,7 @@ fn the_built_program_pairs_asks_holds_and_releases_only_what_was_approved() {
     bt = b
         .wait_for(
             bt,
-            &format!("* Reply to request {denied} from pairing-0001: activity.query / example-garden-app, refused by your rules or as invalid"),
+            &format!("* Reply to request {denied} from pairing-0001: activity.query / example-garden-app, refused (the peer gets the uniform refusal)"),
         )
         .1;
 

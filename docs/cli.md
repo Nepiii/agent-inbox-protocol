@@ -45,7 +45,7 @@ Inside `run`, type `help`. The commands are:
 | `edit <n> <statement>` | Changes the text of one statement; the new text is asked for on the next line. This makes a new revision and voids earlier approvals and earlier displays. |
 | `ask <peer> <type> <project> [minutes]` | Sends a question; its text is asked for on the next line. Valid for 60 minutes unless you say otherwise (at most seven days). At most 64 questions can be open at once. |
 | `rules`, `peers` | Lists the rules and the pairings. |
-| `revoke <peer>` | Revokes a pairing at once, on your side: nothing more is sent or accepted for it. The other owner's agent is not told and still lists the pairing as active. |
+| `revoke <peer>` | Revokes a pairing at once, on your side: from then on nothing more is handed over for it or accepted from it. It cannot take back a reply already handed over to encryption before it. The other owner's agent is not told and still lists the pairing as active. |
 | `quit` | Stops. Held replies are destroyed (see Limits). |
 
 The `<n>` of `show`, `approve`, `refuse` and `edit` is the number in the latest `held`
@@ -53,9 +53,10 @@ listing: after a new alert, type `held` again before using it.
 
 What becomes of each reply is printed when it happens: sent, refused, destroyed
 (expired, or its pairing is gone), or "handed over, but not confirmed" (see Limits). A
-request that your rules refuse (or that is refused as invalid) gets the uniform refusal
-without being held, and is shown as one line with its request ID, peer, type and
-project only.
+request that is refused without a reply being composed (for example by your rules)
+gets the uniform refusal without being held, and is shown as one line with its request
+ID, peer, type and project only. A request refused as invalid is shown with its peer
+alone: nothing it contains is shown.
 
 ## Secrets
 
@@ -93,9 +94,14 @@ open the store is reported as such, without repeating it.
 checksum-verified Tuwunel release the tests use (installed by `scripts/test-relay.sh`).
 It runs in the foreground of its own terminal, listens on `127.0.0.1` only (port 8008,
 or `--port <n>`), and prints `local relay ready: http://127.0.0.1:<port>`: that URL is
-the `--relay` of `init`. Ctrl-C stops it, as does closing its terminal. Its accounts
-and data are kept in `.relay/dev/` in the project folder (gitignored, private to you);
-`scripts/dev-relay.sh reset` deletes them while it is stopped. Federation is off.
+the `--relay` of `init`. It prints that line only once the listener on that port is
+the relay it started; if another process has the port, it says so and stops, and
+nothing is announced. Ctrl-C stops it, as does closing its terminal. Its accounts and
+data are kept in `.relay/dev/default/` in the project folder (gitignored, private to
+you); `scripts/dev-relay.sh reset` deletes them while it is stopped, and refuses while
+it runs. The script uses and deletes only directories it made itself there: it
+refuses a link, or a directory it did not create, without writing to it. Federation is
+off.
 Anyone on this machine can register an account on it: open registration is a property
 of this local pilot relay, not a recommendation for any other relay.
 `tests/cli_binary.rs` starts the relay this way and drives the built program through

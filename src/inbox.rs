@@ -849,6 +849,13 @@ pub fn expiry_of(message: &Value) -> Option<OffsetDateTime> {
     OffsetDateTime::parse(stated, &Rfc3339).ok()
 }
 
+/// The type and project of a request that is well formed (every required field present
+/// and valid, the type registered), for the owner's screen; `None` for anything else, so
+/// that nothing a peer sent in an invalid request is shown.
+pub(crate) fn well_formed_scope(message: &Value) -> Option<(String, String)> {
+    Request::parse(message).map(|r| (r.request_type, r.project))
+}
+
 /// The fields of a request this module acts on (section 6).
 struct Request {
     id: String,
