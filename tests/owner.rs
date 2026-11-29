@@ -102,6 +102,8 @@ struct Wire {
     /// If set: after reading the reply's bytes, the hand-over's local work takes this
     /// long (encryption and storing, on a slow machine).
     slow_after_reading: Option<std::time::Duration>,
+    /// The same, for one request only.
+    slow_for: Option<(String, std::time::Duration)>,
     /// Deadline of the one piece of stored ciphertext, while there is one.
     stored_until: Option<OffsetDateTime>,
     /// While set: deleting stored ciphertext takes this long (a slow disk).
@@ -159,6 +161,15 @@ impl Outbox for Recorder {
         while_stalled(|| self.wire.borrow().stalled_after_reading).await;
         let slow = self.wire.borrow().slow_after_reading;
         if let Some(slow) = slow {
+            tokio::time::sleep(slow).await;
+        }
+        let slow = self
+            .wire
+            .borrow()
+            .slow_for
+            .clone()
+            .filter(|(id, _)| *id == request_id);
+        if let Some((_, slow)) = slow {
             tokio::time::sleep(slow).await;
         }
         self.wire.borrow_mut().out.push(Out::Reply(request_id));
@@ -897,6 +908,102 @@ async fn a_hand_over_past_the_take_is_not_dropped_for_news_or_commands() {
         b.out()
     );
     assert!(answers.iter().any(|(_, o)| matches!(o, Outcome::Held(_))));
+}
+
+/// The same, with the competitor already there in the very poll in which the take
+/// happens: news waiting at the relay, and an earlier outcome of the same pass over
+/// the desk (a first approved reply that was just sent). Neither may drop the second
+/// hand-over once its bytes are taken.
+#[tokio::test(start_paused = true)]
+async fn a_hand_over_taken_in_the_same_poll_as_a_ready_event_is_finished() {
+    let mut b = bench("same-poll");
+    let first = b.hold("req-b1").await;
+    let second = b.hold("req-b2").await;
+    let mut ordinary = example("request")["content"]["body"]["message"].clone();
+    ordinary["messageId"] = json!("req-f1");
+    // Both are approved before the loop runs; the relay cannot take commits yet.
+    b.wire.borrow_mut().down = true;
+    assert!(b.owner.approve(&key("req-b1"), first).await.is_err());
+    assert!(b.owner.approve(&key("req-b2"), second).await.is_err());
+    {
+        let mut wire = b.wire.borrow_mut();
+        wire.down = false;
+        // The second hand-over takes its bytes and then needs a second of local work.
+        wire.slow_for = Some(("req-b2".into(), std::time::Duration::from_secs(1)));
+        // News is already waiting when the loop starts.
+        wire.news.push_back((vec![ordinary], false));
+    }
+    b.run(vec![("2030-02-12T10:05:00Z", Command::Stop)]).await;
+    for id in ["req-b1", "req-b2"] {
+        let outcome = b.settled.iter().find(|(_, k, _)| k == &key(id)).cloned();
+        assert_eq!(
+            outcome.map(|(_, _, r)| r),
+            Some(Released::Sent),
+            "{id}: {:?}",
+            b.settled
+        );
+    }
+    assert!(
+        b.out().contains(&Out::Reply("req-f1".into())),
+        "the news was lost"
+    );
+}
+
+/// A revocation that the owner has already typed wins over a hand-over that has not
+/// started yet: an approved reply waits because the transport was down; the transport
+/// is back and the owner's `revoke` is ready at the very first poll of the loop.
+/// Nothing is sent and the reply is destroyed with its pairing.
+#[tokio::test(start_paused = true)]
+async fn a_ready_revocation_comes_before_a_new_hand_over() {
+    let mut b = bench("ready-revoke");
+    let revision = b.hold("req-b1").await;
+    b.wire.borrow_mut().down = true;
+    assert!(b.owner.approve(&key("req-b1"), revision).await.is_err());
+    b.wire.borrow_mut().down = false;
+    let answers = b
+        .run(vec![
+            ("2030-02-12T10:01:00Z", Command::Revoke(PEER.into())),
+            ("2030-02-12T10:02:00Z", Command::Stop),
+        ])
+        .await;
+    assert!(matches!(answers[0].1, Outcome::Done), "{answers:?}");
+    assert!(
+        b.out().is_empty(),
+        "sent before the revocation: {:?}",
+        b.out()
+    );
+    assert_eq!(b.owner.held().count(), 0);
+}
+
+/// Two approved replies wait for a transport that comes back; each takes two seconds
+/// of local work after its take. A revoke is typed one second into the first. The
+/// first, already taken, is finished and sent; then the revoke comes before the second
+/// is taken, so the second is destroyed with its pairing and never sent.
+#[tokio::test(start_paused = true)]
+async fn a_revoke_during_one_hand_over_comes_before_the_next() {
+    let mut b = bench("revoke-between");
+    let first = b.hold("req-b1").await;
+    let second = b.hold("req-b2").await;
+    b.wire.borrow_mut().down = true;
+    assert!(b.owner.approve(&key("req-b1"), first).await.is_err());
+    assert!(b.owner.approve(&key("req-b2"), second).await.is_err());
+    {
+        let mut wire = b.wire.borrow_mut();
+        wire.down = false;
+        wire.slow_after_reading = Some(std::time::Duration::from_secs(2));
+    }
+    let answers = b
+        .run(vec![
+            ("2030-02-12T10:01:01Z", Command::Revoke(PEER.into())),
+            ("2030-02-12T10:02:00Z", Command::Stop),
+        ])
+        .await;
+    assert!(
+        matches!(&answers[0], (when, Outcome::Done) if *when <= at("2030-02-12T10:01:02Z")),
+        "the revoke waited for more than the hand-over under way: {answers:?}"
+    );
+    assert_eq!(b.out().len(), 1, "both were sent: {:?}", b.out());
+    assert_eq!(b.owner.held().count(), 0);
 }
 
 /// A request that was received, and is waiting to be handled, when its pairing is

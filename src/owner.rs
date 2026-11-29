@@ -515,25 +515,34 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
                     if due.as_mut().poll(cx).is_ready() {
                         return Poll::Ready(Woke::Due);
                     }
-                    // Once the transport has taken a reply's bytes, what remains of
-                    // that hand-over is local work. It is not given up for a command,
-                    // news or anything else but a deadline: a reply dropped then
-                    // would be lost as uncertain.
-                    if !settled && committing.load(std::sync::atomic::Ordering::SeqCst) {
+                    // Once the transport has taken a reply's or an answer's bytes,
+                    // what remains of that hand-over is local work, and from that
+                    // moment until it ends nothing but a deadline may stop it: not a
+                    // command, news, a pause or an outcome reported earlier in the same
+                    // pass. A reply dropped then would be lost as uncertain.
+                    let taken = || committing.load(std::sync::atomic::Ordering::SeqCst);
+                    // A hand-over taken in an earlier poll is finished first.
+                    if !settled && taken() {
                         if settling.as_mut().poll(cx).is_ready() {
                             settled = true;
-                        } else if committing.load(std::sync::atomic::Ordering::SeqCst) {
+                        } else if taken() {
                             return Poll::Pending;
                         }
                     }
                     if pause.as_mut().poll(cx).is_ready() {
                         return Poll::Ready(Woke::Pause);
                     }
+                    // A command that is ready (a revocation, say) comes before any new
+                    // hand-over is started.
                     if let Poll::Ready(c) = command.as_mut().poll(cx) {
                         return Poll::Ready(Woke::Command(c));
                     }
                     if !settled && settling.as_mut().poll(cx).is_ready() {
                         settled = true;
+                    }
+                    // A hand-over taken in this very poll is not given up either.
+                    if !settled && taken() {
+                        return Poll::Pending;
                     }
                     // Something was sent, refused or destroyed, perhaps while the rest
                     // of the pass is still waiting: the console is told at the start
