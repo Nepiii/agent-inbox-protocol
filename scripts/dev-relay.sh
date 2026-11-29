@@ -64,6 +64,15 @@ own_dir() {
   esac
 }
 
+# A start first installs the pinned relay if it is not there yet, and refuses an install
+# that is not safe to run (scripts/relay-pins.sh), before anything is made here.
+if [ "$reset" = no ]; then
+  scripts/test-relay.sh >/dev/null
+fi
+# shellcheck source=scripts/relay-pins.sh
+source scripts/relay-pins.sh
+binary="$PWD/$RELAY_BINARY"
+
 root="$PWD/.relay/dev"
 leaf="$root/$name"
 marker="$leaf/.dev-relay"
@@ -115,8 +124,6 @@ listeners() { ss -Hltnp "sport = :$port" 2>/dev/null; }
 command -v ss >/dev/null || fail "ss (iproute2) is needed to check who listens on the port"
 [ -z "$(ss -Hltn "sport = :$port")" ] || fail "port $port is already in use; choose another with --port"
 
-scripts/test-relay.sh >/dev/null
-binary="$PWD/.relay/tuwunel/tuwunel"
 config="$leaf/tuwunel.toml"
 [ ! -L "$config" ] || fail "$config is a link; nothing written"
 # The database directory handed to the relay: absent (the relay makes it) or a real
@@ -148,6 +155,9 @@ EOF
 # In a session of its own: Ctrl-C reaches this script, which stops the relay; the relay
 # itself would open its admin console on the terminal. It inherits the lock (fd 9), so
 # the name stays locked for as long as the relay runs, even if this script is killed.
+# The binary is run as you: checked again (owner, modes up to .relay, its pinned
+# SHA-256) immediately before it is started.
+relay_check_install || fail "the relay is not installed"
 setsid "$binary" -c "$config" </dev/null &
 pid=$!
 stop() {
