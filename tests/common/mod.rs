@@ -22,6 +22,8 @@ use serde_json::{json, Value};
 pub struct Relay {
     pub base: String,
     pub dir: PathBuf,
+    /// The shell that launched the relay (and ends it when the test process goes away).
+    pub launcher_pid: u32,
 }
 
 static RELAY: OnceLock<Relay> = OnceLock::new();
@@ -75,6 +77,12 @@ pub fn relay() -> &'static Relay {
 /// relay the committed evidence is produced against. `AGENT_INBOX_TEST_RELAY=synapse`
 /// selects a locally installed Synapse instead, for cross-checking on a developer machine.
 pub fn start_relay(name: &str) -> Relay {
+    start_relay_with_env(name, &[])
+}
+
+/// [`start_relay`], with these variables given to the relay's launcher only (not to the
+/// test process): for the check that the relay itself inherits none of them.
+pub fn start_relay_with_env(name: &str, env: &[(&str, &str)]) -> Relay {
     let dir = scratch(name);
     let port = TcpListener::bind("127.0.0.1:0")
         .unwrap()
@@ -94,13 +102,15 @@ pub fn start_relay(name: &str) -> Relay {
     // Not waited on by design: the relay must outlive this function, and the wrapper
     // ends it once the test process is gone.
     #[allow(clippy::zombie_processes)]
-    Command::new("sh")
+    let launcher = Command::new("sh")
         .arg("-c")
         .arg(wrapped)
+        .envs(env.iter().copied())
         .current_dir(&dir)
         .stdin(Stdio::null())
         .spawn()
         .unwrap();
+    let launcher_pid = launcher.id();
     let base = format!("http://127.0.0.1:{port}");
     let ready = (0..120).any(|_| {
         std::thread::sleep(Duration::from_millis(250));
@@ -120,7 +130,11 @@ pub fn start_relay(name: &str) -> Relay {
         "relay did not start; see {}/homeserver.log",
         dir.display()
     );
-    Relay { base, dir }
+    Relay {
+        base,
+        dir,
+        launcher_pid,
+    }
 }
 
 /// Tuwunel (Apache-2.0), installed by scripts/test-relay.sh. Database compression is
@@ -155,10 +169,11 @@ log_colors = false
 rocksdb_compression_algo = "none"
 rocksdb_bottommost_compression = false
 
-# No outbound contact from the loopback relay (#54). Federation is off above; Tuwunel
-# 2.x also enforces room policy servers by default, which would ask another server to
-# sign events in a room that names one, and has Sentry reporting built in (off by
-# default). Both are turned off here explicitly.
+# The known outbound features of the loopback relay are off (#54): federation above;
+# room policy servers, which Tuwunel 2.x enforces by default and which would ask another
+# server to sign events in a room that names one; and Sentry reporting, built in and off
+# by default. This turns features off; it does not confine outbound connections
+# (decision 001, section 5b).
 [global.rooms.policy_server]
 enable = false
 

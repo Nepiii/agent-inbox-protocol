@@ -151,10 +151,11 @@ startup_netburst = false
 log = "warn"
 log_colors = false
 
-# No outbound contact from the loopback relay (#54). Federation is off above; Tuwunel
-# 2.x also enforces room policy servers by default, which would ask another server to
-# sign events in a room that names one, and has Sentry reporting built in (off by
-# default). Both are turned off here explicitly.
+# The known outbound features of the loopback relay are off (#54): federation above;
+# room policy servers, which Tuwunel 2.x enforces by default and which would ask another
+# server to sign events in a room that names one; and Sentry reporting, built in and off
+# by default. This turns features off; it does not confine outbound connections
+# (decision 001, section 5b).
 [global.rooms.policy_server]
 enable = false
 

@@ -277,14 +277,22 @@ impl Drop for DevRelay {
     }
 }
 
-/// The environment a running process was started with (Linux), as `NAME=value` entries.
-pub fn environ_of(pid: u32) -> Vec<String> {
-    std::fs::read(format!("/proc/{pid}/environ"))
-        .unwrap_or_default()
+/// The names in the environment a running process was started with (Linux). Values are
+/// never returned: they could be anything the process inherited. A process that cannot
+/// be read (gone, or not ours) is an error, never an empty environment.
+pub fn environ_names(pid: u32) -> Result<Vec<String>, &'static str> {
+    let bytes = std::fs::read(format!("/proc/{pid}/environ"))
+        .map_err(|_| "the process's environment could not be read")?;
+    // The process is still the one asked about: its status names a pid of its own.
+    std::fs::metadata(format!("/proc/{pid}")).map_err(|_| "the process is gone")?;
+    Ok(bytes
         .split(|b| *b == 0)
         .filter(|e| !e.is_empty())
-        .map(|e| String::from_utf8_lossy(e).into_owned())
-        .collect()
+        .map(|e| {
+            let name = e.split(|b| *b == b'=').next().unwrap_or_default();
+            String::from_utf8_lossy(name).into_owned()
+        })
+        .collect())
 }
 
 /// The pid of the process that listens on 127.0.0.1:`port`, from `ss`.
