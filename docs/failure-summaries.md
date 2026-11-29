@@ -68,10 +68,9 @@ The file is inside `.git`: it is never committed or pushed and stays on the mach
   else. Pruning never creates the file. Runs that stop before the check, a CI run
   (`CI=true`, where the guard does nothing) or a malformed `AIP_DISK_GUARD_MIN_KIB`
   (exit 2), do not prune.
-- **Without a regular run, nothing enforces the 14 days.** `--prune-journal` is meant to
-  be called by the team's daily review so the bound holds within a day even when nothing
-  is built; until a review actually calls it, a quiet checkout keeps its entries until
-  the next local run. Writers take an exclusive lock,
+- A team that enables the journal should call `scripts/disk-guard.sh --prune-journal`
+  from a daily job, so the 14-day bound holds within a day even when nothing is built.
+  Without one, a quiet checkout keeps its entries until the next local run. Writers take an exclusive lock,
   so concurrent seats do not interleave.
 - Only a regular file with a single name is rewritten. A symlink, a hard-linked file or
   a directory at that path is refused and left untouched.
