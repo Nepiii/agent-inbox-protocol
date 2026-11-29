@@ -179,11 +179,19 @@ number of times, for a bounded time. **No grant means no ask (default deny).**
   is encrypted. A grant end or disconnect observed after the take does not undo it.
 - G6. **After the take.** The request is encrypted and stored as undelivered ciphertext
   (protocol G10b), and only once it is stored durably may it be dispatched. A taken ask
-  is **never taken again**: not after a failure, not after a restart. If the encryption
-  or the write fails, or the process stops between the take and durable storage, the
-  inbox makes no promise that encryption did not happen. Nothing is resubmitted, the
-  handle's final status is `uncertain`, and the owner is told the outcome is not known,
-  as for a reply under G10a.
+  is **never taken again**: not after a failure, not after a restart, and no new durable
+  record is made to prevent it (a taken ask exists only in the running process). Dispatch
+  never begins for a request that has no stored ciphertext. Two cases differ:
+  - **The running process observes the failure** (encryption or the store write fails):
+    the inbox makes no promise that encryption did not happen. Nothing is resubmitted,
+    and the owner is told on the terminal that the outcome is not known, as for a reply
+    under G10a. If the handle's grant and session are still live, the handle's final
+    status is `uncertain`, returned once; otherwise H2a applies.
+  - **The process stops** between the take and durable storage: nothing is promised
+    after that. No notice is given at the next start, and no handle status exists: the
+    bridge gets `inbox-unavailable` while the endpoint is gone (AR5), and after it
+    reconnects the old handle gives `unknown-handle` (AR6). Nothing is retried or
+    reconstructed. What was or was not stored is then whatever G10b finds at start.
 - G7. **What ends what.**
   - **Before the take**, a grant end (by the owner, or by revocation or halt of the
     pairing), grant expiry, the end of the asking session and the exit of the owner
@@ -193,7 +201,7 @@ number of times, for a bounded time. **No grant means no ask (default deny).**
     - **The owner ends the grant early, the session ends, or the owner process exits:**
       the ciphertext is not recalled. It may still be dispatched until the request's
       `expiresAt`, also by a later `run` after a restart. Ending the grant, disconnecting
-      and exiting stop new takes, **not delivery of a request already taken.** When the
+      and exiting stop new takes, **not delivery of a request already stored.** When the
       owner ends a grant, the owner process says exactly how many of its questions are
       already encrypted and still queued for delivery, the latest time until which any
       of them can still be delivered (the latest `expiresAt` among them, never later
@@ -201,7 +209,13 @@ number of times, for a bounded time. **No grant means no ask (default deny).**
       ended. 2 questions asked under it are already encrypted and queued for
       pairing-0001 and may still be delivered until 2030-02-12T18:00:00Z; revoke
       pairing-0001 to stop them." With none queued, it says so ("No question asked
-      under it is waiting for delivery").
+      under it is waiting for delivery"). The message is truthful about takes still in
+      progress: ending a grant is served by the same owner loop that makes takes, so the
+      loop first settles every take under that grant (its ciphertext stored, or its
+      failure observed) and only then counts and reports. A take whose storage failed
+      is reported separately ("1 question's outcome is not known: it may or may not
+      have been encrypted, and it will not be sent again by this inbox"), and is never
+      counted as "none waiting".
     - **The grant expires naturally:** every request asked under it is then due,
       because its `expiresAt` is at most the grant's (G3). Under G10b no dispatch of it
       is begun or retried, and it is deleted: by the running agent at that time, and by
@@ -308,7 +322,7 @@ deliberate call.
 | Default deny | With no grant, `inbox_ask` returns `not-permitted`, nothing is handed to encryption and the relay records no request. Control: the same ask under a grant reaches the peer. |
 | The grant bounds every ask | Each refused with `not-permitted` and nothing sent: another peer, a template outside the grant, an expired grant, an ended grant, a grant with no ask left, a revoked or halted pairing. The ask count is not given back after a failure. |
 | Before the take | After an ask is accepted and before its take, each of these drops it with nothing encrypted or sent and the use still counted: the grant ends, the grant expires, the request's deadline passes, the pairing is revoked, the session ends, the owner process exits (then a restart: nothing about the ask exists and nothing is sent). Each is run on both sides of the take, racing it, as the commit-point test does: observed before the take, nothing is encrypted (spy on the library's encryption: zero calls); observed after, the take stands. |
-| After the take | (a) **Early end:** the owner ends the grant, or the session ends, after the take: the stored request is still delivered when the relay accepts events, before its `expiresAt`, also after a restart with the relay unreachable at first; the owner's message on ending the grant gives the exact number of queued questions, the latest `expiresAt` among them and the revoke instruction (also with none queued). (b) **Natural expiry:** the grant expires with a taken request still undelivered: no dispatch is begun or retried, and the entry is deleted by the running agent, and by a starting agent before its first relay call (read from the store). (c) **Revocation** deletes it at once. (d) **Failure between take and durable storage** (a failed write, and the process stopped there): the ask is never taken again, also after a restart, and the handle's status is `uncertain`; no dispatch begins before the entry is durably stored. (e) **Late answer:** in the same process, an answer after the handle ended is discarded with an ids-only owner line; after a restart, it is dropped unseen with no line, and no file of the agent records the ask. No handle, old or new, returns it. |
+| After the take | (a) **Early end:** the owner ends the grant, or the session ends, after the take: the stored request is still delivered when the relay accepts events, before its `expiresAt`, also after a restart with the relay unreachable at first; the owner's message on ending the grant gives the exact number of queued questions, the latest `expiresAt` among them and the revoke instruction (also with none queued). The grant is ended while a take under it has its store write still pending: the message comes only after that write is settled, counts it if it was stored, and reports it separately if it failed; it never says none is waiting while one could still be dispatched. (b) **Natural expiry:** the grant expires with a taken request still undelivered: no dispatch is begun or retried, and the entry is deleted by the running agent, and by a starting agent before its first relay call (read from the store). (c) **Revocation** deletes it at once. (d) **Observed failure, live process:** the encryption or store write fails: the owner is told the outcome is not known, the handle gives `uncertain` once while grant and session are live (and `unknown-handle` if either has ended), nothing is resubmitted, and no dispatch begins (relay records nothing). (d') **Process stopped between take and storage:** while it is down the bridge gets `inbox-unavailable`; after a restart and reconnect the old handle gives `unknown-handle`, no notice is given, nothing is retried or reconstructed, and no dispatch begins unless G10b finds stored ciphertext. In every case dispatch never begins without stored ciphertext. (e) **Late answer:** in the same process, an answer after the handle ended is discarded with an ids-only owner line; after a restart, it is dropped unseen with no line. No new durable record of the ask, its handle or its requester exists (the store holds only the G10b ciphertext entry, if one was stored). No handle, old or new, returns it. |
 | Templates only | An input outside its kind (a choice not listed, a malformed date, an integer out of range, a reference with a space or longer than allowed) gives `invalid-input` and sends nothing. The request the peer receives has exactly the template's text with the inputs, and the template's type and project. A template file with a free-text kind, an unused input or an unregistered type rejects that template at load. |
 | No owner controls | The bridge's tool list is exactly the three tools. Calls that name owner commands, raw sends, pairing, rules, facts or approvals are not tools. Over the endpoint, no message can reach the owner command set (shown with a spy on it: zero calls). |
 | Responder untouched | While the agent asks, the rule table, fact source and held replies record zero calls from agent calls, and the responder answers the peer exactly as before. |
