@@ -20,9 +20,9 @@ network namespace, so they never reach Cloudflare and use no token.
   Workers Scripts: Edit. That permission covers every Worker on the account, so the
   token is given an expiry of a few days and revoked after the deploy.
   The project owner chose the isolated helper (`/usr/local/bin/aip-site-deploy`,
-  installed per [website-deploy-helper.md](website-deploy-helper.md)). It holds the
-  token and account ID in a file only its own account can read, so no seat ever sees
-  them. When the uploader runs directly (tests, or a future manual run), it takes the
+  installed per [website-deploy-helper.md](website-deploy-helper.md)). Its account
+  fetches the token and account ID from Infisical (`comms` / `dev` / `/site-deploy`,
+  outside the seats' `/runtime`) at run time, so no seat ever sees them. When the uploader runs directly (tests, or a future manual run), it takes the
   two values only from its environment, never as arguments.
   - The script refuses if its environment holds any other variable apart from a few
     ordinary, non-secret ones, such as another project secret or a proxy setting.
@@ -47,15 +47,16 @@ network namespace, so they never reach Cloudflare and use no token.
 2. Compare the commit with the approved one (`git rev-parse HEAD`) and check that the
    tree is clean (`git status --porcelain`). The helper does not pause for this check.
 3. Tell product-lead that the deploy is about to run, naming the commit.
-4. Deploy through the helper. It accepts the commit only if it is in `main`'s history,
-   fetches the reviewed manifest at that commit from GitHub itself, and requires the
-   tar to match it exactly:
+4. Deploy through the helper. It accepts only the commit and manifest digest that the
+   project owner pinned in `/etc/aip-site-deploy.json` (his approval of this release),
+   checks on GitHub that the commit is in `main`'s history and that the manifest there
+   matches the pin, and requires the tar to match the manifest exactly:
    ```sh
    COMMIT=$(git rev-parse HEAD)
    { printf '%s\n' "$COMMIT"; tar -C site/dist -cf - .; } | sudo -n -u aip-deploy /usr/local/bin/aip-site-deploy
    ```
-   It prints the commit, the manifest digest and the installed uploader's and Worker
-   module's digests. Compare them with the approved revision.
+   It prints the commit and the manifest digest. It refuses if the installed uploader or
+   Worker module differs from the owner's pinned digests.
 5. Check the live site (read-only, no credentials):
    `python3 -I scripts/site-postdeploy-check.py`.
    - Before any request, it validates the reviewed manifest: not empty, canonical
@@ -68,6 +69,6 @@ network namespace, so they never reach Cloudflare and use no token.
      settings is a separate step before the site is announced; this check does not
      enforce a header policy.
 6. Ask the project owner to revoke the token. Revoking means deleting it in the
-   Cloudflare dashboard and removing the helper's credentials file, as described in
+   Cloudflare dashboard, as described in
    [website-deploy-helper.md](website-deploy-helper.md). The token's short expiry is
    the backstop.

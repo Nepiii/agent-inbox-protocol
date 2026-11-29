@@ -75,6 +75,7 @@ TEST_API_RE = re.compile(r"http://127\.0\.0\.1:\d{1,5}/client/v4")
 REVIEWED_PATHS = ("scripts/site-deploy.py", "scripts/site-worker.mjs", "site/dist-manifest.json")
 PATH_RE = re.compile(r"[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)*")
 SHA256_RE = re.compile(r"[0-9a-f]{64}")
+BEARER_RE = re.compile(r"[A-Za-z0-9._-]{8,8192}")  # API tokens and upload JWTs: one plain word
 
 
 class Refused(Exception):
@@ -161,6 +162,9 @@ class Client:
     def call(self, step, method, path, *, bearer=None, json_body=None, form=None, expect=(200,)):
         """One request, never retried. Returns the parsed `result` and the status."""
         bearer = bearer or self._token
+        if not isinstance(bearer, str) or not BEARER_RE.fullmatch(bearer):
+            # checked before any header is formed, so a malformed value never reaches an error message
+            raise RequestFailed(f"{step}: the credential or upload token is malformed")
         url = self.api_base + path.replace("{account_id}", self._account)
         headers = {"Authorization": f"Bearer {bearer}", "Accept": "application/json"}
         data = None

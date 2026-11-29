@@ -3,26 +3,34 @@
 
 Installed by the project owner (docs/website-deploy-helper.md) and run by a seat only as
     { printf '%s\n' "$COMMIT"; tar -C site/dist -cf - .; } | sudo -n -u aip-deploy /usr/local/bin/aip-site-deploy
-It takes no arguments. Standard input is the 40-hex commit SHA on its first line, then a tar
-of the built site. The Cloudflare token and account ID live in a file only the aip-deploy
-account can read; the seat never sees them and cannot choose the endpoint.
+It takes no arguments. Standard input is the 40-hex commit SHA and a newline, then a tar of
+the built site. The seat never sees a credential and cannot choose any endpoint.
 
-The helper deploys only a build that matches a reviewed manifest on main:
-  1. The commit must be in the history of main on GitHub (compare API, fetched by the helper).
-  2. The manifest is site/dist-manifest.json at that commit, fetched by the helper from GitHub.
-  3. The tar must contain exactly the manifest's files, regular files only, with safe names,
-     and every file must match its SHA-256 (the reviewed uploader's own check, again).
-  4. Then the reviewed uploader (site-deploy.py, installed next to this helper from a
-     reviewed revision) runs the documented Cloudflare flow with the two values.
-GitHub and Cloudflare are reached with TLS verified, no proxy and no redirects followed.
-Exit 0 deployed, 1 refused before Cloudflare was contacted, 2 a request failed.
+What it deploys is pinned by the owner, not by the seat. /etc/aip-site-deploy.json
+(root-owned) names the one approved commit, the SHA-256 of its reviewed manifest, and the
+SHA-256 of the installed uploader and Worker module. Before any credential is read:
+  1. the environment is reduced to a fixed minimal set (no SSL or proxy settings survive);
+  2. the installed uploader and Worker must match their pinned digests (checked before use);
+  3. the commit line must be exactly the pinned commit;
+  4. GitHub must report that commit in the history of main, and the manifest the helper
+     fetches at that commit must match the pinned digest (verified TLS, no proxy, no redirects);
+  5. the tar must hold exactly the manifest's files, regular files only, each once, each
+     matching its SHA-256; after the archive only NUL padding may follow, and the whole
+     input is bounded.
+Only then does it read its Infisical machine-identity token (a 0600 file it owns), fetch the
+two Cloudflare values from Infisical, and run the reviewed uploader's documented flow.
+Errors are reported as fixed messages; no exception text or credential is printed.
+Exit 0 deployed, 1 refused before Cloudflare was contacted, 2 a Cloudflare request failed.
 """
 import hashlib
 import importlib.util
 import io
 import json
+import os
 import re
 import ssl
+import stat
+import subprocess
 import sys
 import tarfile
 import tempfile
@@ -30,18 +38,33 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
+CONFIG = Path("/etc/aip-site-deploy.json")
 LIB = Path("/usr/local/lib/aip-site-deploy")
-CREDENTIALS = Path("/var/lib/aip-deploy/cloudflare")
+STATE = Path("/var/lib/aip-deploy")
 REPO = "Nepiii/agent-inbox-protocol"
 GITHUB_API = "https://api.github.com"
 GITHUB_RAW = "https://raw.githubusercontent.com"
-MAX_INPUT = 64 * 1024 * 1024
+INFISICAL = "/usr/bin/infisical"
+INFISICAL_DOMAIN = "https://app.infisical.com"
+MAX_INPUT = 64 * 1024 * 1024  # the whole standard input: commit line, tar and any padding
 MAX_FILE = 16 * 1024 * 1024
-SHA_RE = re.compile(r"[0-9a-f]{40}")
+SHA1_RE = re.compile(rb"[0-9a-f]{40}\n")
+SHA256_RE = re.compile(r"[0-9a-f]{64}")
+TOKEN_RE = re.compile(r"[A-Za-z0-9._-]{20,512}")          # an Infisical or Cloudflare token: one plain word
+ACCOUNT_RE = re.compile(r"[0-9a-f]{32}")
+SAFE_ENV = {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"}
 
 
 class Refused(Exception):
-    pass
+    """A fixed, credential-free reason; nothing was sent to Cloudflare."""
+
+
+def minimal_environment(home):
+    """Replace the whole environment before any TLS client or subprocess exists. SSL_CERT_FILE,
+    SSL_CERT_DIR, SSLKEYLOGFILE, proxy and Python variables cannot reach the helper."""
+    for key in list(os.environ):
+        del os.environ[key]
+    os.environ.update(SAFE_ENV, HOME=str(home))
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -57,16 +80,83 @@ def github_get(url, limit=1 << 20):
         with opener.open(request, timeout=60) as resp:
             data = resp.read(limit + 1)
     except urllib.error.HTTPError as exc:
-        raise Refused(f"GitHub answered HTTP {exc.code} for {url.split('?')[0]}") from None
-    except (urllib.error.URLError, OSError) as exc:
-        raise Refused(f"GitHub could not be reached ({exc.__class__.__name__})") from None
+        raise Refused(f"GitHub answered HTTP {exc.code}") from None
+    except (urllib.error.URLError, OSError, ValueError):
+        raise Refused("GitHub could not be reached over verified TLS") from None
     if len(data) > limit:
         raise Refused("GitHub response too large")
     return data
 
 
-def reviewed_manifest(commit, github_api, github_raw, workdir):
-    """The commit must be on main; returns the path of the manifest fetched at that commit."""
+def sha256_file(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def load_pins(path, owner=0):
+    """The owner's root-controlled release pins and Infisical coordinates."""
+    try:
+        st = os.stat(path, follow_symlinks=False)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != owner or st.st_mode & 0o022:
+            raise Refused(f"{path} must be a regular file owned by root and not writable by others")
+        pins = json.loads(path.read_text())
+    except (OSError, ValueError):
+        raise Refused(f"{path} is missing or unreadable") from None
+    ok = (isinstance(pins, dict) and isinstance(pins.get("commit"), str) and SHA1_RE.fullmatch((pins["commit"] + "\n").encode())
+          and all(isinstance(pins.get(k), str) and SHA256_RE.fullmatch(pins[k])
+                  for k in ("manifest_sha256", "uploader_sha256", "worker_sha256"))
+          and isinstance(pins.get("infisical"), dict)
+          and all(isinstance(pins["infisical"].get(k), str) and re.fullmatch(r"[A-Za-z0-9_/-]{1,128}", pins["infisical"][k])
+                  for k in ("project_id", "environment", "path")))
+    if not ok:
+        raise Refused(f"{path} does not hold a complete, well-formed release pin")
+    return pins
+
+
+def private_file(path, uid):
+    """Read a credential file only if it is a regular, single-link file owned by `uid` with no
+    group or other permissions; never follows a symlink."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    except OSError:
+        raise Refused("the helper's Infisical credential file is unavailable") from None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != uid or st.st_mode & 0o077 or st.st_nlink != 1:
+            raise Refused("the helper's Infisical credential file must be a private regular file it owns (0600)")
+        data = os.read(fd, 8192)
+    finally:
+        os.close(fd)
+    value = data.decode("ascii", "replace").strip()
+    if not TOKEN_RE.fullmatch(value):
+        raise Refused("the helper's Infisical credential is malformed")
+    return value
+
+
+def infisical_secret(name, token, pins, home, infisical):
+    """One secret from Infisical, with an explicit environment (the image helper's pattern)."""
+    coords = pins["infisical"]
+    command = [infisical, "secrets", "get", name, "--projectId", coords["project_id"], "--domain", INFISICAL_DOMAIN,
+               "--env", coords["environment"], "--path", coords["path"], "--expand=false", "--include-imports=false",
+               "--secret-overriding=false", "--plain", "--silent"]
+    try:
+        result = subprocess.run(command, check=True, capture_output=True, text=True, timeout=30,
+                                env={**SAFE_ENV, "HOME": str(home), "INFISICAL_TOKEN": token,
+                                     "INFISICAL_DISABLE_TELEMETRY": "1", "INFISICAL_DISABLE_UPDATE_CHECK": "true"})
+    except (OSError, subprocess.SubprocessError):
+        raise Refused(f"Infisical could not provide {name}") from None
+    return result.stdout.strip()
+
+
+def credentials(pins, state, infisical, uid):
+    token = private_file(state / "infisical-token", uid)
+    api_token = infisical_secret("CLOUDFLARE_API_TOKEN", token, pins, state, infisical)
+    account = infisical_secret("CLOUDFLARE_ACCOUNT_ID", token, pins, state, infisical)
+    if not TOKEN_RE.fullmatch(api_token) or not ACCOUNT_RE.fullmatch(account):
+        raise Refused("the Cloudflare values from Infisical are malformed")
+    return api_token, account
+
+
+def reviewed_manifest(commit, pins, github_api, github_raw, workdir):
     try:
         compare = json.loads(github_get(f"{github_api}/repos/{REPO}/compare/{commit}...main"))
     except ValueError:
@@ -75,14 +165,35 @@ def reviewed_manifest(commit, github_api, github_raw, workdir):
             or not isinstance(compare.get("base_commit"), dict) or compare["base_commit"].get("sha") != commit:
         raise Refused(f"commit {commit} is not in the history of main")
     data = github_get(f"{github_raw}/{REPO}/{commit}/site/dist-manifest.json")
+    if hashlib.sha256(data).hexdigest() != pins["manifest_sha256"]:
+        raise Refused("the manifest on GitHub at the pinned commit does not match the pinned digest")
     path = workdir / "dist-manifest.json"
     path.write_bytes(data)
-    return path, hashlib.sha256(data).hexdigest()
+    return path
+
+
+class _Bounded(io.RawIOBase):
+    """At most `left` bytes from a stream across every reader; more is a refusal."""
+    def __init__(self, stream, left):
+        self._stream, self.left = stream, left
+
+    def readable(self):
+        return True
+
+    def readinto(self, buffer):
+        if self.left <= 0:
+            if self._stream.read(1):
+                raise Refused("standard input is larger than the helper accepts")
+            return 0
+        data = self._stream.read(min(len(buffer), self.left))
+        self.left -= len(data)
+        buffer[:len(data)] = data
+        return len(data)
 
 
 def unpack(stream, manifest, target):
-    """Write the tar's files under target. Only regular files and directories, canonical relative
-    names, no duplicates, and exactly the manifest's file set."""
+    """Write the tar's regular files under target: canonical names from the manifest, each once,
+    exactly the manifest's set. Then only NUL padding may follow, within the input bound."""
     names = set()
     try:
         with tarfile.open(fileobj=stream, mode="r|") as archive:
@@ -95,7 +206,7 @@ def unpack(stream, manifest, target):
                 if name not in manifest or name in names:
                     raise Refused("the tar holds a file that is not in the reviewed manifest, or one twice")
                 if member.size > MAX_FILE:
-                    raise Refused(f"{name} is too large")
+                    raise Refused("a file in the tar is too large")
                 path = target / name
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_bytes(archive.extractfile(member).read())
@@ -104,88 +215,79 @@ def unpack(stream, manifest, target):
         raise Refused("standard input after the commit line is not a readable tar") from None
     if names != set(manifest):
         raise Refused(f"the tar is missing {len(set(manifest) - names)} file(s) of the reviewed manifest")
+    while True:  # the rest of the input: record padding only, and still within the bound
+        chunk = stream.read(65536)
+        if not chunk:
+            break
+        if chunk.strip(b"\0"):
+            raise Refused("standard input continues after the tar")
 
 
-def read_credentials(path):
+def run(stdin, *, config=CONFIG, lib=LIB, state=STATE, github_api=GITHUB_API, github_raw=GITHUB_RAW,
+        cloudflare_api=None, infisical=INFISICAL, uid=None, config_owner=0):
+    """The whole helper after the environment is reduced. Keyword arguments exist for the tests;
+    the command line passes none."""
+    pins = load_pins(config, config_owner)
+    uploader_path, worker_path = lib / "scripts" / "site-deploy.py", lib / "scripts" / "site-worker.mjs"
     try:
-        values = dict(line.split("=", 1) for line in path.read_text().splitlines() if "=" in line)
+        digests = (sha256_file(uploader_path), sha256_file(worker_path))
     except OSError:
-        raise Refused("the Cloudflare credentials file is unavailable to the helper") from None
-    token, account = values.get("CLOUDFLARE_API_TOKEN", "").strip(), values.get("CLOUDFLARE_ACCOUNT_ID", "").strip()
-    if not token or not re.fullmatch(r"[0-9a-f]{32}", account):
-        raise Refused("the Cloudflare credentials file is incomplete")
-    return token, account
+        raise Refused("the installed uploader or Worker module is missing") from None
+    if digests != (pins["uploader_sha256"], pins["worker_sha256"]):
+        raise Refused("the installed uploader or Worker module does not match the pinned digests")
+    spec = importlib.util.spec_from_file_location("site_deploy", uploader_path)
+    uploader = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(uploader)
 
-
-def load_uploader(lib):
-    spec = importlib.util.spec_from_file_location("site_deploy", lib / "scripts" / "site-deploy.py")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
-def run(stdin, *, lib=LIB, credentials=CREDENTIALS, github_api=GITHUB_API, github_raw=GITHUB_RAW, cloudflare_api=None):
-    """The whole helper. Keyword arguments exist for the tests; the command line passes none."""
-    uploader = load_uploader(lib)
-    first = stdin.readline(42)
-    commit = first.decode("ascii", "replace").strip()
-    if not SHA_RE.fullmatch(commit) or not first.endswith(b"\n"):
-        raise Refused("the first line of standard input must be the 40-hex commit SHA")
+    bounded = _Bounded(stdin, MAX_INPUT)
+    first = b""
+    while len(first) < 41:  # a pipe may deliver the line in pieces
+        piece = bounded.read(41 - len(first))
+        if not piece:
+            break
+        first += piece
+    if not SHA1_RE.fullmatch(first or b""):
+        raise Refused("the first line of standard input must be exactly a 40-hex commit SHA and a newline")
+    commit = first[:40].decode()
+    if commit != pins["commit"]:
+        raise Refused(f"commit {commit} is not the commit the owner approved for deployment")
     with tempfile.TemporaryDirectory(prefix="aip-site-deploy-") as tmp:
         work = Path(tmp)
-        manifest_path, manifest_sha = reviewed_manifest(commit, github_api, github_raw, work)
+        manifest_path = reviewed_manifest(commit, pins, github_api, github_raw, work)
         try:
             manifest = json.loads(manifest_path.read_text())
             uploader.check_manifest(manifest)
-        except (ValueError, uploader.Refused) as exc:
-            raise Refused(f"the manifest at {commit} is not valid ({exc})") from None
+        except (ValueError, uploader.Refused):
+            raise Refused("the pinned manifest is not a valid reviewed manifest") from None
         dist = work / "dist"
         dist.mkdir()
-        unpack(_Bounded(stdin, MAX_INPUT), manifest, dist)
+        unpack(io.BufferedReader(bounded), manifest, dist)
         try:
             files = uploader.reviewed_files(dist, manifest_path)
         except uploader.Refused as exc:
             raise Refused(str(exc)) from None
-        print(f"aip-site-deploy: commit {commit} is on main; manifest sha256 {manifest_sha}; "
-              f"{len(files)} file(s) match it")
-        print(f"aip-site-deploy: uploader sha256 {hashlib.sha256((lib / 'scripts' / 'site-deploy.py').read_bytes()).hexdigest()}, "
-              f"worker sha256 {hashlib.sha256((lib / 'scripts' / 'site-worker.mjs').read_bytes()).hexdigest()}")
-        token, account = read_credentials(credentials)
-        uploader.deploy(uploader.Client(cloudflare_api or uploader.API_BASE, token, account), files)
-
-
-class _Bounded(io.RawIOBase):
-    """Reads at most `limit` bytes from a stream; more is an error."""
-    def __init__(self, stream, limit):
-        self._stream, self._left = stream, limit
-
-    def readable(self):
-        return True
-
-    def readinto(self, buffer):
-        if self._left <= 0:
-            if self._stream.read(1):
-                raise Refused("standard input is too large")
-            return 0
-        data = self._stream.read(min(len(buffer), self._left))
-        self._left -= len(data)
-        buffer[:len(data)] = data
-        return len(data)
+        print(f"aip-site-deploy: commit {commit} is the approved commit and on main; manifest sha256 "
+              f"{pins['manifest_sha256']}; {len(files)} file(s) match it; uploader and Worker match their pins")
+        api_token, account = credentials(pins, state, infisical, os.geteuid() if uid is None else uid)
+        uploader.deploy(uploader.Client(cloudflare_api or uploader.API_BASE, api_token, account), files)
 
 
 def main():
+    minimal_environment(STATE)
     if len(sys.argv) != 1:
-        print("aip-site-deploy: takes no arguments; see the usage in the helper", file=sys.stderr)
+        print("aip-site-deploy REFUSED: the helper takes no arguments", file=sys.stderr)
         return 1
     try:
         run(sys.stdin.buffer)
     except Refused as exc:
         print(f"aip-site-deploy REFUSED: {exc}", file=sys.stderr)
         return 1
-    except Exception as exc:  # the uploader's own failures (RequestFailed, Refused) and anything else
-        name = exc.__class__.__name__
-        print(f"aip-site-deploy {'FAILED' if name == 'RequestFailed' else 'REFUSED'}: {exc}", file=sys.stderr)
-        return 2 if name == "RequestFailed" else 1
+    except Exception as exc:  # noqa: BLE001 - only the uploader's own fixed messages are printed
+        if exc.__class__.__name__ == "RequestFailed":
+            print(f"aip-site-deploy FAILED at {exc}", file=sys.stderr)
+            return 2
+        print(f"aip-site-deploy FAILED: unexpected {exc.__class__.__name__} (details withheld)", file=sys.stderr)
+        return 2
     return 0
 
 
