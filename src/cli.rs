@@ -1,0 +1,1064 @@
+//! The command-line program, as a library so that it can be tested: the one-shot
+//! commands (`init`, `pair ...`), the live process (`run`) and its terminal console.
+//!
+//! What this module must not do, and how it is kept:
+//!
+//! - **Secrets.** The store passphrase and the account password come from a [`Secrets`]
+//!   source: the process environment if a secret manager put them there, otherwise a
+//!   prompt on the terminal without echo. They are never taken from the command line
+//!   and never read from or written to a file, and no access token is written to disk:
+//!   every command logs in at its start, with the agent's own device ID, and keeps the
+//!   token in memory. It does not log out, because in Matrix logging out deletes the
+//!   device together with its keys (Client-Server API v1.19, `POST /logout`). Instead,
+//!   each login with the same device ID makes the relay invalidate the tokens it gave
+//!   that device before (same specification, "Relationship between access tokens and
+//!   devices"), so at most the token of the last command stays valid on the relay.
+//! - **Output.** Reply and fact text is printed in exactly two places: `show`, and a
+//!   reply that arrived for a question the owner asked. A listing prints identifiers,
+//!   type, project, revision and expiry. Errors and exit messages are fixed texts or
+//!   come from the library's own error types, none of which carries content. There is
+//!   no log file and no history file: lines are read from standard input as they are.
+
+use std::{
+    io::Write,
+    path::{Path, PathBuf},
+};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use time::{format_description::well_known::Rfc3339, OffsetDateTime};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, Lines};
+
+use crate::{
+    envelope::{REPLY_EXT, REQUEST_EXT},
+    inbox::{load_facts, MarkerStore, MemoryFacts, Rule, RuleTable},
+    owner::{Arrival, Command, Console, Outcome, Owner},
+    release::{AlertSurface, HeldSummary, ItemKey, Released},
+    transport::Method,
+    Acceptance, Agent, HttpTransport, Invite, Transport, TransportError,
+};
+
+/// Name of the environment variable a secret manager may set for the store passphrase.
+pub const STORE_PASSPHRASE: &str = "AGENT_INBOX_STORE_PASSPHRASE";
+/// Name of the environment variable a secret manager may set for the account password.
+pub const ACCOUNT_PASSWORD: &str = "AGENT_INBOX_ACCOUNT_PASSWORD";
+
+const CS: &str = "/_matrix/client/v3";
+
+/// What goes wrong in a command, as the user is told. Never contains reply, fact or
+/// question text, a passphrase, a password or a token.
+#[derive(Debug)]
+pub struct Failure(pub String);
+
+impl<E: std::error::Error> From<E> for Failure {
+    fn from(e: E) -> Self {
+        Self(e.to_string())
+    }
+}
+
+fn fail<T>(text: impl Into<String>) -> Result<T, Failure> {
+    Err(Failure(text.into()))
+}
+
+// ---- secrets ----------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Secret {
+    StorePassphrase,
+    AccountPassword,
+}
+
+impl Secret {
+    pub fn variable(self) -> &'static str {
+        match self {
+            Self::StorePassphrase => STORE_PASSPHRASE,
+            Self::AccountPassword => ACCOUNT_PASSWORD,
+        }
+    }
+    fn prompt(self) -> &'static str {
+        match self {
+            Self::StorePassphrase => "Store passphrase: ",
+            Self::AccountPassword => "Relay account password: ",
+        }
+    }
+}
+
+/// Where a command gets its two secrets from.
+pub trait Secrets {
+    fn get(&mut self, secret: Secret) -> Result<String, Failure>;
+}
+
+/// The real source: the environment variable if it is set, otherwise the terminal.
+///
+/// A variable that was read is removed from this process's environment, so that
+/// nothing this process starts inherits it. That is all the removal does: on Linux the
+/// environment a process was started with stays readable in `/proc/<pid>/environ` to
+/// the same user and to root for as long as the process lives. The variables are meant
+/// for a secret manager that injects them into this one process.
+pub struct EnvOrTerminal;
+
+impl Secrets for EnvOrTerminal {
+    fn get(&mut self, secret: Secret) -> Result<String, Failure> {
+        if let Ok(value) = std::env::var(secret.variable()) {
+            std::env::remove_var(secret.variable());
+            if value.is_empty() {
+                return fail(format!("{} is set but empty", secret.variable()));
+            }
+            return Ok(value);
+        }
+        prompt_without_echo(secret.prompt()).map_err(|_| {
+            Failure(format!(
+                "no terminal to ask on, and {} is not set",
+                secret.variable()
+            ))
+        })
+    }
+}
+
+/// Asks on the controlling terminal with echo switched off by the terminal's own
+/// `stty`. Nothing typed is written anywhere.
+fn prompt_without_echo(prompt: &str) -> std::io::Result<String> {
+    use std::io::BufRead;
+    let tty = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/tty")?;
+    let stty = |mode: &str| {
+        std::process::Command::new("stty")
+            .arg(mode)
+            .stdin(tty.try_clone()?)
+            .status()
+    };
+    (&tty).write_all(prompt.as_bytes())?;
+    if !stty("-echo")?.success() {
+        return Err(std::io::Error::other(
+            "the terminal's echo cannot be switched off",
+        ));
+    }
+    let mut line = String::new();
+    let read = std::io::BufReader::new(&tty).read_line(&mut line);
+    let _ = stty("echo");
+    (&tty).write_all(b"\n")?;
+    read?;
+    Ok(line.trim_end_matches(['\r', '\n']).to_owned())
+}
+
+// ---- the owner's directory -----------------------------------------------------------------
+
+/// What is not secret about an owner's agent. Kept as `config.json` in its directory.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Config {
+    pub relay: String,
+    pub user_id: String,
+    pub device_id: String,
+}
+
+fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T, Failure> {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let bytes = std::fs::read(path).map_err(|e| Failure(format!("{name} cannot be read: {e}")))?;
+    // The parser's message is not passed on: for a facts file it could quote a record.
+    serde_json::from_slice(&bytes).map_err(|e| {
+        Failure(format!(
+            "{name} is not valid (line {}, column {})",
+            e.line(),
+            e.column()
+        ))
+    })
+}
+
+fn write_new(path: &Path, content: &[u8]) -> Result<(), Failure> {
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)?;
+    file.write_all(content)?;
+    Ok(file.sync_all()?)
+}
+
+/// A logged-in agent for the length of one command.
+pub struct Session {
+    pub agent: Agent<HttpTransport>,
+}
+
+async fn login(config: &Config, password: &str) -> Result<String, Failure> {
+    let anonymous = HttpTransport::new(config.relay.clone(), "")?;
+    let body = json!({
+        "type": "m.login.password",
+        "identifier": { "type": "m.id.user", "user": config.user_id },
+        "password": password,
+        "device_id": config.device_id,
+    });
+    let answer = match anonymous
+        .call(Method::Post, &format!("{CS}/login"), Some(body))
+        .await
+    {
+        Ok(answer) => answer,
+        Err(TransportError::Status { status: 403, .. }) => {
+            return fail("the relay refused the account password")
+        }
+        Err(e) => return Err(e.into()),
+    };
+    match answer["access_token"].as_str() {
+        Some(token) => Ok(token.to_owned()),
+        None => fail("the relay's answer to the login has no access token"),
+    }
+}
+
+impl Session {
+    /// Asks for both secrets, logs in and opens the store.
+    pub async fn open(dir: &Path, secrets: &mut impl Secrets) -> Result<Self, Failure> {
+        let config: Config = read_json(&dir.join("config.json"))?;
+        let passphrase = secrets.get(Secret::StorePassphrase)?;
+        let password = secrets.get(Secret::AccountPassword)?;
+        let token = login(&config, &password).await?;
+        let opened = Agent::open(
+            HttpTransport::new(config.relay.clone(), token.clone())?,
+            &config.user_id,
+            &config.device_id,
+            dir,
+            &passphrase,
+            Some(&password),
+        )
+        .await;
+        Ok(Self { agent: opened? })
+    }
+
+    /// Ends the command. The token is not sent anywhere; it is invalidated by the
+    /// relay at the next login of this device.
+    pub async fn close(self) {
+        drop(self.agent);
+    }
+}
+
+// ---- one-shot commands ---------------------------------------------------------------------
+
+/// `init`: registers the account on the loopback relay, creates the store and publishes
+/// the agent's identity. Open registration is a property of the local pilot relay.
+pub async fn init(
+    dir: &Path,
+    relay: &str,
+    user: &str,
+    device_id: &str,
+    secrets: &mut impl Secrets,
+) -> Result<Config, Failure> {
+    if dir.join("config.json").exists() {
+        return fail("this directory already holds an agent");
+    }
+    // The directory is made by the agent, for its owner only, when the store is
+    // opened below; nothing is written into it before that.
+    let passphrase = secrets.get(Secret::StorePassphrase)?;
+    let password = secrets.get(Secret::AccountPassword)?;
+    if passphrase.is_empty() || password.is_empty() {
+        return fail("the passphrase and the password must not be empty");
+    }
+    let anonymous = HttpTransport::new(relay, "")?;
+    let path = format!("{CS}/register");
+    let mut body = json!({
+        "username": user, "password": password, "device_id": device_id,
+        "auth": { "type": "m.login.dummy" },
+    });
+    let registered = match anonymous
+        .call(Method::Post, &path, Some(body.clone()))
+        .await
+    {
+        Ok(answer) => answer,
+        // Some relays tie the dummy stage to a session they hand out first.
+        Err(TransportError::Status {
+            status: 401,
+            body: challenge,
+        }) => {
+            body["auth"]["session"] = challenge["session"].clone();
+            anonymous.call(Method::Post, &path, Some(body)).await?
+        }
+        Err(e) => return Err(e.into()),
+    };
+    let (Some(user_id), Some(token)) = (
+        registered["user_id"].as_str(),
+        registered["access_token"].as_str(),
+    ) else {
+        return fail("the relay's answer to the registration is incomplete");
+    };
+    let config = Config {
+        relay: relay.to_owned(),
+        user_id: user_id.to_owned(),
+        device_id: device_id.to_owned(),
+    };
+    let agent = Agent::open(
+        HttpTransport::new(relay, token)?,
+        &config.user_id,
+        &config.device_id,
+        dir,
+        &passphrase,
+        Some(&password),
+    )
+    .await;
+    drop(agent?);
+    MarkerStore::create(&dir.join("markers.json"))?;
+    write_new(
+        &dir.join("config.json"),
+        &serde_json::to_vec_pretty(&config)?,
+    )?;
+    for file in ["rules.json", "facts.json"] {
+        if !dir.join(file).exists() {
+            write_new(&dir.join(file), b"[]\n")?;
+        }
+    }
+    Ok(config)
+}
+
+/// `pair invite`: returns the invite to pass to the other owner out of band.
+pub async fn pair_invite(
+    dir: &Path,
+    valid_minutes: u64,
+    secrets: &mut impl Secrets,
+) -> Result<Invite, Failure> {
+    let mut session = Session::open(dir, secrets).await?;
+    let invite = session
+        .agent
+        .create_invite(std::time::Duration::from_secs(valid_minutes * 60))
+        .await;
+    session.close().await;
+    Ok(invite?)
+}
+
+/// `pair accept`: returns the local pairing ID and the acceptance to pass back.
+pub async fn pair_accept(
+    dir: &Path,
+    invite: &Invite,
+    secrets: &mut impl Secrets,
+) -> Result<(String, Acceptance), Failure> {
+    let mut session = Session::open(dir, secrets).await?;
+    let accepted = session.agent.accept_invite(invite).await;
+    session.close().await;
+    Ok(accepted?)
+}
+
+/// `pair confirm`: returns the local pairing ID. The room is joined by `run`.
+pub async fn pair_confirm(
+    dir: &Path,
+    acceptance: &Acceptance,
+    secrets: &mut impl Secrets,
+) -> Result<String, Failure> {
+    let mut session = Session::open(dir, secrets).await?;
+    let confirmed = session.agent.confirm(acceptance).await;
+    session.close().await;
+    Ok(confirmed?)
+}
+
+// ---- the live process ------------------------------------------------------------------------
+
+/// The alert surface of the terminal: one fixed line, whatever is held.
+pub struct Notice<W: Write>(pub W);
+
+impl<W: Write> AlertSurface for Notice<W> {
+    fn notify(&mut self, _alert: &[u8]) {
+        let _ = writeln!(self.0, "* A reply is waiting for your review. Type: held");
+    }
+}
+
+/// `run`: the owner's live process. Returns when the console is closed or `quit` is
+/// typed. `input` and `output` are the terminal.
+pub async fn run<R: AsyncBufRead + Unpin, W: Write + Clone + 'static>(
+    dir: &Path,
+    secrets: &mut impl Secrets,
+    input: R,
+    mut output: W,
+) -> Result<(), Failure> {
+    let rules: Vec<Rule> = read_json(&dir.join("rules.json"))?;
+    let rules = RuleTable::new(rules).map_err(|_| Failure("rules.json has a rule twice".into()))?;
+    let records: Value = read_json(&dir.join("facts.json"))?;
+    let (facts, rejected) = load_facts(&records);
+    let markers = MarkerStore::open(&dir.join("markers.json"))?;
+    let Session { mut agent } = Session::open(dir, secrets).await?;
+    agent.set_wait_ms(20_000);
+
+    let _ = writeln!(
+        output,
+        "agent-inbox is running. {} rule(s), {} fact(s) loaded, {} fact record(s) rejected.",
+        rules.rules().len(),
+        facts.len(),
+        rejected.len()
+    );
+    for bad in &rejected {
+        // Position and reason only; the record itself is not printed.
+        let _ = writeln!(
+            output,
+            "  fact record {} rejected: {}",
+            bad.index + 1,
+            bad.reason
+        );
+    }
+    let _ = writeln!(output, "Type: help");
+
+    let mut owner = Owner::new(
+        rules,
+        MemoryFacts::new(facts),
+        markers,
+        Notice(output.clone()),
+        agent,
+        OffsetDateTime::now_utc,
+        || format!("task-{}", ruma::TransactionId::new()),
+    );
+    owner.start().await;
+    let mut terminal = Terminal::new(input, output);
+    owner
+        .run(&mut terminal, |when: OffsetDateTime| async move {
+            let wait = when - OffsetDateTime::now_utc();
+            tokio::time::sleep(wait.try_into().unwrap_or_default()).await;
+        })
+        .await;
+    drop(owner);
+    Ok(())
+}
+
+/// The terminal as the owner's console.
+pub struct Terminal<R, W> {
+    lines: Lines<R>,
+    out: W,
+    /// The held replies as last listed; `show 2` means the second of these.
+    listed: Vec<ItemKey>,
+    /// A command that still needs a line of text.
+    waiting: Option<Waiting>,
+}
+
+enum Waiting {
+    EditText {
+        key: ItemKey,
+        index: usize,
+    },
+    Question {
+        pairing_id: String,
+        request_type: String,
+        project: String,
+        minutes: i64,
+    },
+}
+
+const HELP: &str = "\
+Commands:
+  held                          list held replies (no text)
+  show <n>                      show held reply n in full, with its revision
+  approve <n> <revision>        approve exactly the revision you were shown
+  refuse <n> <revision>         decline it; the peer gets the uniform refusal
+  edit <n> <statement>          change one statement; the new text is asked for
+  ask <peer> <type> <project> [minutes]
+                                send a question; the text is asked for
+  rules                         list the rules
+  peers                         list the pairings
+  revoke <peer>                 revoke a pairing, now
+  quit                          stop (held replies are destroyed)";
+
+impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
+    pub fn new(input: R, out: W) -> Self {
+        Self {
+            lines: input.lines(),
+            out,
+            listed: Vec::new(),
+            waiting: None,
+        }
+    }
+
+    fn say(&mut self, text: impl AsRef<str>) {
+        let _ = writeln!(self.out, "{}", text.as_ref());
+        let _ = self.out.flush();
+    }
+
+    fn listed(&self, n: &str) -> Option<ItemKey> {
+        let n: usize = n.parse().ok()?;
+        self.listed.get(n.checked_sub(1)?).cloned()
+    }
+
+    /// One typed line to a command, or to nothing (help, a mistake, the first half of
+    /// a two-line command).
+    fn read(&mut self, line: &str) -> Option<Command> {
+        match self.waiting.take() {
+            Some(Waiting::EditText { key, index }) => {
+                return Some(Command::Edit {
+                    key,
+                    index,
+                    text: line.to_owned(),
+                })
+            }
+            Some(Waiting::Question {
+                pairing_id,
+                request_type,
+                project,
+                minutes,
+            }) => {
+                let now = OffsetDateTime::now_utc().replace_nanosecond(0).ok()?;
+                let stamp = |t: OffsetDateTime| t.format(&Rfc3339).unwrap_or_default();
+                let id = format!("req-{}", ruma::TransactionId::new());
+                self.say(format!("Asked as {id}."));
+                let message = json!({
+                    "messageId": id,
+                    "role": "ROLE_USER",
+                    "parts": [{ "text": line }],
+                    "extensions": [REQUEST_EXT],
+                    "metadata": { REQUEST_EXT: {
+                        "type": request_type,
+                        "project": project,
+                        "createdAt": stamp(now),
+                        "expiresAt": stamp(now + time::Duration::minutes(minutes)),
+                    }},
+                });
+                return Some(Command::Ask {
+                    pairing_id,
+                    message,
+                });
+            }
+            None => {}
+        }
+        let words: Vec<&str> = line.split_whitespace().collect();
+        let unknown_item = "No such item in the last listing. Type: held";
+        match words.as_slice() {
+            [] => None,
+            ["help"] => {
+                self.say(HELP);
+                None
+            }
+            ["quit"] => Some(Command::Stop),
+            ["held"] => Some(Command::Summary),
+            ["rules"] => Some(Command::Rules),
+            ["peers"] => Some(Command::Peers),
+            ["revoke", peer] => Some(Command::Revoke((*peer).to_owned())),
+            ["show", n] => match self.listed(n) {
+                Some(key) => Some(Command::Review(key)),
+                None => {
+                    self.say(unknown_item);
+                    None
+                }
+            },
+            [verb @ ("approve" | "refuse"), n, revision] => {
+                let (Some(key), Ok(revision)) = (self.listed(n), revision.parse()) else {
+                    self.say(unknown_item);
+                    return None;
+                };
+                Some(if *verb == "approve" {
+                    Command::Approve { key, revision }
+                } else {
+                    Command::Decline { key, revision }
+                })
+            }
+            ["edit", n, statement] => {
+                let index = statement
+                    .parse::<usize>()
+                    .ok()
+                    .and_then(|i| i.checked_sub(1));
+                let (Some(key), Some(index)) = (self.listed(n), index) else {
+                    self.say(unknown_item);
+                    return None;
+                };
+                self.waiting = Some(Waiting::EditText { key, index });
+                self.say("New text of the statement (one line):");
+                None
+            }
+            ["ask", peer, request_type, project, rest @ ..] => {
+                let minutes = match rest {
+                    [] => Some(60),
+                    [m] => m
+                        .parse::<i64>()
+                        .ok()
+                        .filter(|m| (1..=7 * 24 * 60).contains(m)),
+                    _ => None,
+                };
+                let Some(minutes) = minutes else {
+                    self.say("The validity is a number of minutes, at most seven days.");
+                    return None;
+                };
+                self.waiting = Some(Waiting::Question {
+                    pairing_id: (*peer).to_owned(),
+                    request_type: (*request_type).to_owned(),
+                    project: (*project).to_owned(),
+                    minutes,
+                });
+                self.say("Your question (one line):");
+                None
+            }
+            _ => {
+                self.say("Not a command. Type: help");
+                None
+            }
+        }
+    }
+
+    fn list(&mut self, held: Vec<HeldSummary>) {
+        if held.is_empty() {
+            self.say("Nothing is held.");
+        }
+        for (n, item) in held.iter().enumerate() {
+            let state = if item.decided {
+                ", decided, hand-over pending"
+            } else {
+                ""
+            };
+            self.say(format!(
+                "{}. request {} from {}: {} / {}, revision {}, expires {}{}",
+                n + 1,
+                item.key.request_id,
+                item.key.pairing_id,
+                item.request_type,
+                item.project,
+                item.revision,
+                item.expires_at.format(&Rfc3339).unwrap_or_default(),
+                state
+            ));
+        }
+        self.listed = held.into_iter().map(|item| item.key).collect();
+    }
+}
+
+fn outcome_word(released: Released) -> &'static str {
+    match released {
+        Released::Sent => "sent",
+        Released::Refused => "refused (the peer gets the uniform refusal)",
+        Released::Held => "held",
+        Released::Discarded => "destroyed, nothing sent (expired, or the pairing is gone)",
+        Released::Uncertain => "handed over, but not confirmed: it may or may not arrive",
+    }
+}
+
+fn provenance_line(entry: &Value) -> String {
+    let field = |name: &str| entry[name].as_str().unwrap_or("?").to_owned();
+    format!(
+        "   source {}, project {}, recorded {}",
+        field("source"),
+        field("project"),
+        field("recordedAt")
+    )
+}
+
+impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
+    async fn next(&mut self) -> Option<Command> {
+        loop {
+            // `next_line` may be dropped and called again without losing input.
+            let line = self.lines.next_line().await.ok()??;
+            if let Some(command) = self.read(&line) {
+                return Some(command);
+            }
+        }
+    }
+
+    fn answer(&mut self, outcome: Outcome) {
+        match outcome {
+            Outcome::Summary(held) => self.list(held),
+            Outcome::Held(keys) => self.say(format!("{} held.", keys.len())),
+            // The one place a held reply's text is printed.
+            Outcome::Review(review) => {
+                self.say(format!(
+                    "Request {} from {}: {} / {}. Revision {}.",
+                    review.key.request_id,
+                    review.key.pairing_id,
+                    review.request_type,
+                    review.project,
+                    review.revision
+                ));
+                for (n, statement) in review.statements.iter().enumerate() {
+                    self.say(format!("{}. {statement}", n + 1));
+                    if let Some(entry) = review.provenance.get(n) {
+                        self.say(provenance_line(entry));
+                    }
+                }
+                if review.statements.is_empty() {
+                    self.say("(no statements: the reply says that there are no facts)");
+                }
+                self.say(format!(
+                    "To send exactly this: approve <n> {}",
+                    review.revision
+                ));
+            }
+            Outcome::Decided => self.say("Recorded."),
+            Outcome::Edited { revision } => self.say(format!(
+                "Changed. This is now revision {revision}; earlier approvals no longer count."
+            )),
+            Outcome::Rules(rules) => {
+                if rules.is_empty() {
+                    self.say("No rules: every request is refused.");
+                }
+                for rule in rules {
+                    let decision = serde_json::to_value(rule.decision).unwrap_or_default();
+                    self.say(format!(
+                        "{} / {} / {}: {}{}",
+                        rule.peer,
+                        rule.request_type,
+                        rule.project,
+                        decision.as_str().unwrap_or("?"),
+                        if rule.require_reviewed {
+                            ", reviewed facts only"
+                        } else {
+                            ""
+                        }
+                    ));
+                }
+            }
+            Outcome::Peers(peers) => {
+                if peers.is_empty() {
+                    self.say("No pairings.");
+                }
+                for peer in peers {
+                    self.say(format!(
+                        "{}: {} ({})",
+                        peer.pairing_id, peer.user_id, peer.state
+                    ));
+                }
+            }
+            Outcome::Released(released) => self.say(outcome_word(released)),
+            Outcome::Done => self.say("Done."),
+            Outcome::Failed(why) => self.say(format!("Not done: {why}")),
+        }
+    }
+
+    fn settled(&mut self, key: &ItemKey, released: Released) {
+        self.say(format!(
+            "* Reply to request {} from {}: {}.",
+            key.request_id,
+            key.pairing_id,
+            outcome_word(released)
+        ));
+    }
+
+    /// The other place content is printed: the answer to the owner's own question.
+    fn arrived(&mut self, arrival: Arrival) {
+        let Some(task) = arrival.task else {
+            self.say(format!(
+                "* {} has received request {}.",
+                arrival.pairing_id, arrival.in_reply_to
+            ));
+            return;
+        };
+        let outcome = task["metadata"][REPLY_EXT]["outcome"]
+            .as_str()
+            .unwrap_or("?");
+        self.say(format!(
+            "* Reply to {} from {}: {outcome}",
+            arrival.in_reply_to, arrival.pairing_id
+        ));
+        let artifact = &task["artifacts"][0];
+        let provenance = artifact["metadata"][REPLY_EXT]["provenance"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        for (n, part) in artifact["parts"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .enumerate()
+        {
+            self.say(format!(
+                "{}. {}",
+                n + 1,
+                part["text"].as_str().unwrap_or("?")
+            ));
+            if let Some(entry) = provenance.get(n) {
+                self.say(provenance_line(entry));
+            }
+        }
+    }
+
+    fn unsent(&mut self, pairing_id: &str, request_id: &str, why: &str) {
+        self.say(format!(
+            "* Request {request_id} to {pairing_id} was not sent: {why}"
+        ));
+    }
+}
+
+// ---- the command line ------------------------------------------------------------------------
+
+pub const USAGE: &str = "\
+Usage: agent-inbox --dir <directory> <command>
+
+  init --relay <http://127.0.0.1:port> --user <name> [--device <ID>]
+  pair invite [--minutes <n>]     prints an invite to give to the other owner
+  pair accept                     reads the invite from standard input
+  pair confirm                    reads the acceptance from standard input
+  run                             the live agent; type 'help' in it
+
+The store passphrase and the relay account password are asked for on the terminal.
+A secret manager may instead put them into this process's environment as
+AGENT_INBOX_STORE_PASSPHRASE and AGENT_INBOX_ACCOUNT_PASSWORD. They are not accepted
+as arguments and are not read from files.";
+
+/// The parsed command line.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Invocation {
+    Init {
+        relay: String,
+        user: String,
+        device: String,
+    },
+    PairInvite {
+        minutes: u64,
+    },
+    PairAccept,
+    PairConfirm,
+    Run,
+}
+
+/// Parses the arguments after the program name. Anything that looks like a secret on
+/// the command line is refused rather than used.
+pub fn parse(args: &[String]) -> Result<(PathBuf, Invocation), Failure> {
+    let mut dir = None;
+    let mut options = std::collections::BTreeMap::new();
+    let mut words = Vec::new();
+    let mut rest = args.iter();
+    while let Some(arg) = rest.next() {
+        match arg.as_str() {
+            "--dir" | "--relay" | "--user" | "--device" | "--minutes" => {
+                let Some(value) = rest.next() else {
+                    return fail(format!("{arg} needs a value"));
+                };
+                if arg == "--dir" {
+                    dir = Some(PathBuf::from(value));
+                } else {
+                    options.insert(arg.as_str(), value.clone());
+                }
+            }
+            other if other.starts_with('-') => {
+                return fail(format!(
+                    "{} is not an option; secrets are never given as options",
+                    other.split('=').next().unwrap_or_default()
+                ))
+            }
+            word => words.push(word),
+        }
+    }
+    let Some(dir) = dir else {
+        return fail("--dir is required");
+    };
+    let mut take = |name: &str| options.remove(name);
+    let invocation = match words.as_slice() {
+        ["init"] => {
+            let (Some(relay), Some(user)) = (take("--relay"), take("--user")) else {
+                return fail("init needs --relay and --user");
+            };
+            Invocation::Init {
+                relay,
+                user,
+                device: take("--device").unwrap_or_else(|| "AGENTINBOX".into()),
+            }
+        }
+        ["pair", "invite"] => Invocation::PairInvite {
+            minutes: match take("--minutes") {
+                Some(m) => m
+                    .parse()
+                    .map_err(|_| Failure("--minutes is a number".into()))?,
+                None => 10,
+            },
+        },
+        ["pair", "accept"] => Invocation::PairAccept,
+        ["pair", "confirm"] => Invocation::PairConfirm,
+        ["run"] => Invocation::Run,
+        _ => return fail("unknown command"),
+    };
+    if !options.is_empty() {
+        return fail("an option was given that this command does not take");
+    }
+    Ok((dir, invocation))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::release::Review;
+
+    fn terminal(input: &'static str) -> Terminal<&'static [u8], Vec<u8>> {
+        Terminal::new(input.as_bytes(), Vec::new())
+    }
+
+    fn printed(t: &Terminal<&'static [u8], Vec<u8>>) -> String {
+        String::from_utf8(t.out.clone()).unwrap()
+    }
+
+    fn summary(id: &str) -> HeldSummary {
+        HeldSummary {
+            key: ItemKey::new("pairing-0001", id),
+            request_type: "billing.question".into(),
+            project: "example-garden-app".into(),
+            revision: 7,
+            expires_at: OffsetDateTime::UNIX_EPOCH,
+            decided: false,
+        }
+    }
+
+    const STATEMENT: &str = "Invoice 7 for the seed order is 120 euros.";
+
+    fn review() -> Review {
+        Review {
+            key: ItemKey::new("pairing-0001", "req-b1"),
+            revision: 7,
+            request_type: "billing.question".into(),
+            project: "example-garden-app".into(),
+            statements: vec![STATEMENT.into()],
+            provenance: vec![json!({
+                "source": "note:example-003", "project": "example-garden-app",
+                "recordedAt": "2030-02-10T09:00:00Z"
+            })],
+            snapshot: json!({}),
+        }
+    }
+
+    /// A listing has identifiers, type, project, revision and expiry, and nothing of
+    /// the reply. `show` prints the reply; it is the positive control for the search.
+    #[tokio::test]
+    async fn a_listing_has_no_reply_text_and_show_has() {
+        let mut t = terminal("held\nshow 1\napprove 1 7\nrefuse 1 7\n");
+        assert!(matches!(t.next().await, Some(Command::Summary)));
+        t.answer(Outcome::Summary(vec![summary("req-b1")]));
+        let listing = printed(&t);
+        assert!(listing.contains("req-b1") && listing.contains("revision 7"));
+        assert!(listing.contains("billing.question") && listing.contains("example-garden-app"));
+        assert!(!listing.contains("Invoice") && !listing.contains("note:example"));
+
+        let Some(Command::Review(key)) = t.next().await else {
+            panic!()
+        };
+        assert_eq!(key, ItemKey::new("pairing-0001", "req-b1"));
+        t.answer(Outcome::Review(Box::new(review())));
+        let shown = printed(&t);
+        assert!(shown.contains(STATEMENT) && shown.contains("note:example-003"));
+        assert!(shown.contains("approve <n> 7"));
+
+        assert!(matches!(
+            t.next().await,
+            Some(Command::Approve { key: k, revision: 7 }) if k == key
+        ));
+        assert!(matches!(
+            t.next().await,
+            Some(Command::Decline { key: k, revision: 7 }) if k == key
+        ));
+        assert!(
+            t.next().await.is_none(),
+            "the end of input ends the console"
+        );
+    }
+
+    /// Outcomes and failures are reported without content. The texts that are printed
+    /// for every outcome are fixed.
+    #[tokio::test]
+    async fn outcomes_and_mistakes_are_reported_without_content() {
+        let mut t = terminal("show 3\napprove x y\nnonsense\n--password=x\n");
+        assert!(t.next().await.is_none());
+        for released in [
+            Released::Sent,
+            Released::Refused,
+            Released::Discarded,
+            Released::Uncertain,
+        ] {
+            t.settled(&ItemKey::new("pairing-0001", "req-b1"), released);
+        }
+        t.answer(Outcome::Decided);
+        t.answer(Outcome::Edited { revision: 8 });
+        t.unsent("pairing-0001", "req-q1", "the pairing is not active");
+        let out = printed(&t);
+        assert!(out.contains("No such item") && out.contains("Not a command"));
+        assert!(out.contains("may or may not arrive") && out.contains("revision 8"));
+        assert!(!out.contains("password=x"), "a typed line was echoed");
+    }
+
+    /// `edit` and `ask` take their text on a line of its own, and that line is used as
+    /// it is: it is never read as a command.
+    #[tokio::test]
+    async fn text_for_edit_and_ask_is_taken_from_the_next_line() {
+        let mut t = terminal(
+            "held\nedit 1 1\nquit\nask pairing-0001 fact.lookup example-garden-app 30\nheld\n",
+        );
+        assert!(matches!(t.next().await, Some(Command::Summary)));
+        t.answer(Outcome::Summary(vec![summary("req-b1")]));
+        let Some(Command::Edit { index, text, .. }) = t.next().await else {
+            panic!()
+        };
+        assert_eq!((index, text.as_str()), (0, "quit"));
+        let Some(Command::Ask {
+            pairing_id,
+            message,
+        }) = t.next().await
+        else {
+            panic!()
+        };
+        assert_eq!(pairing_id, "pairing-0001");
+        assert_eq!(message["parts"][0]["text"], "held");
+        let meta = &message["metadata"][REQUEST_EXT];
+        assert_eq!(meta["type"], "fact.lookup");
+        assert_eq!(meta["project"], "example-garden-app");
+        let at =
+            |name: &str| OffsetDateTime::parse(meta[name].as_str().unwrap(), &Rfc3339).unwrap();
+        assert_eq!(
+            at("expiresAt") - at("createdAt"),
+            time::Duration::minutes(30)
+        );
+        // The question itself is not printed back.
+        assert!(!printed(&t).contains("\nheld\n"));
+    }
+
+    /// An arriving reply is shown with its statements and where each comes from.
+    #[tokio::test]
+    async fn an_arriving_reply_is_shown_with_its_provenance() {
+        let mut t = terminal("");
+        t.arrived(Arrival {
+            pairing_id: "pairing-0001".into(),
+            in_reply_to: "req-q1".into(),
+            task: Some(json!({
+                "metadata": { REPLY_EXT: { "outcome": "answer" } },
+                "artifacts": [{
+                    "parts": [{ "text": "Seed order is due on 2030-03-01." }],
+                    "metadata": { REPLY_EXT: { "provenance": [{
+                        "source": "note:example-001", "project": "example-garden-app",
+                        "recordedAt": "2030-02-10T09:00:00Z"
+                    }]}}
+                }]
+            })),
+        });
+        let out = printed(&t);
+        assert!(out.contains("Reply to req-q1 from pairing-0001: answer"));
+        assert!(out.contains("Seed order is due") && out.contains("note:example-001"));
+    }
+
+    fn args(line: &str) -> Vec<String> {
+        line.split_whitespace().map(str::to_owned).collect()
+    }
+
+    /// The command line has no place for a secret: unknown options are refused, and
+    /// the refusal does not repeat a value given with one.
+    #[test]
+    fn the_command_line_takes_no_secrets() {
+        assert_eq!(
+            parse(&args("--dir a run")).unwrap(),
+            (PathBuf::from("a"), Invocation::Run)
+        );
+        assert_eq!(
+            parse(&args("--dir a pair invite --minutes 5")).unwrap().1,
+            Invocation::PairInvite { minutes: 5 }
+        );
+        assert!(matches!(
+            parse(&args("--dir a init --relay http://127.0.0.1:1 --user bob")).unwrap().1,
+            Invocation::Init { device, .. } if device == "AGENTINBOX"
+        ));
+        for line in [
+            "--dir a run --passphrase=synthetic-value",
+            "--dir a --password synthetic-value run",
+            "--dir a run -p",
+        ] {
+            let Failure(message) = parse(&args(line)).unwrap_err();
+            assert!(
+                message.contains("secrets are never given as options"),
+                "{line}"
+            );
+            assert!(!message.contains("synthetic-value"), "{line}");
+        }
+        assert!(parse(&args("run")).is_err(), "no directory");
+        assert!(parse(&args("--dir a run --minutes 5")).is_err());
+    }
+
+    /// A file that cannot be parsed is reported by name and position, not by content.
+    #[test]
+    fn a_broken_file_is_reported_without_its_content() {
+        let dir = std::env::temp_dir().join(format!("agent-inbox-cli-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("facts.json");
+        std::fs::write(&path, br#"[{"statement": "Invoice 7 is 120 euros" oops}]"#).unwrap();
+        let Failure(message) = read_json::<Value>(&path).unwrap_err();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(message.contains("facts.json") && message.contains("line 1"));
+        assert!(!message.contains("Invoice"), "{message}");
+    }
+}

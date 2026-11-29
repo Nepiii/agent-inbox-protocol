@@ -297,6 +297,18 @@ pub struct Review {
     pub snapshot: Value,
 }
 
+/// One held reply as a listing shows it: identifiers and times, no reply or fact text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HeldSummary {
+    pub key: ItemKey,
+    pub request_type: String,
+    pub project: String,
+    pub revision: u64,
+    pub expires_at: OffsetDateTime,
+    /// The owner has decided on the current revision and the hand-over is pending.
+    pub decided: bool,
+}
+
 /// What became of a reply at the gate (8.5).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Released {
@@ -848,6 +860,21 @@ impl Desk {
     /// its current revision.
     pub fn waits_for_owner(&self, key: &ItemKey) -> bool {
         self.held.contains_key(key) && !self.records.contains_key(key)
+    }
+
+    /// What is held, without any of its text: for a listing.
+    pub fn summaries(&self) -> Vec<HeldSummary> {
+        self.held
+            .iter()
+            .map(|(key, held)| HeldSummary {
+                key: key.clone(),
+                request_type: held.item.request_type.clone(),
+                project: held.item.project.clone(),
+                revision: held.revision,
+                expires_at: held.item.expires_at,
+                decided: self.records.contains_key(key),
+            })
+            .collect()
     }
 
     /// True while a reply for this pairing and request is on the desk.

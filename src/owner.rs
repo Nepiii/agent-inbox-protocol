@@ -22,7 +22,8 @@ use time::OffsetDateTime;
 use crate::{
     inbox::{Handled, InboxError, MarkerStore, MemoryFacts, Responder, Rule, RuleTable, ValidFact},
     release::{
-        AlertSurface, Desk, ItemKey, Outbox, OwnerDecision, ReleaseError, Released, Review, World,
+        AlertSurface, Desk, HeldSummary, ItemKey, Outbox, OwnerDecision, ReleaseError, Released,
+        Review, World,
     },
 };
 
@@ -51,6 +52,45 @@ pub trait Channel: Outbox {
     ) -> impl Future<Output = Result<Vec<Incoming>, String>>;
     /// Revokes a pairing locally, at once.
     fn revoke(&mut self, pairing_id: &str) -> impl Future<Output = Result<(), String>>;
+    /// Commits a request of this owner to a paired agent. Delivery is the line's. May
+    /// be dropped before it finishes; a request committed twice is one request to the
+    /// peer (same request ID).
+    fn request(
+        &mut self,
+        pairing_id: &str,
+        message: &Value,
+    ) -> impl Future<Output = Result<(), Unsent>>;
+    /// Replies and acknowledgements that were taken in since this was last called.
+    fn arrived(&mut self) -> Vec<Arrival>;
+    /// The pairings of this channel and the state of each, for a listing.
+    fn peers(&self) -> Vec<Peer>;
+}
+
+/// Why a request of this owner was not committed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Unsent {
+    /// It can be tried again (the relay could not be reached).
+    NotNow(String),
+    /// It will not be sent: the pairing is not active, or the request has expired.
+    Never(String),
+}
+
+/// An authenticated answer to a request this owner sent.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Arrival {
+    pub pairing_id: String,
+    pub in_reply_to: String,
+    /// The reply task, or `None` for a bare acknowledgement of receipt.
+    pub task: Option<Value>,
+}
+
+/// One pairing in a listing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Peer {
+    pub pairing_id: String,
+    pub user_id: String,
+    /// `active`, `awaiting-room`, `suspended` or `revoked`.
+    pub state: &'static str,
 }
 
 /// What can be done with the relay and with the ciphertext stored for it (G10b) while
@@ -131,6 +171,18 @@ pub enum OwnerError {
 pub enum Command {
     /// List what is held: keys only.
     Held,
+    /// List what is held with type, project, revision and expiry; no text.
+    Summary,
+    /// Send a request to a paired agent. It is committed by the loop; if that turns
+    /// out to be impossible the console is told through [`Console::unsent`].
+    Ask {
+        pairing_id: String,
+        message: Value,
+    },
+    /// List the rules.
+    Rules,
+    /// List the pairings.
+    Peers,
     Review(ItemKey),
     Approve {
         key: ItemKey,
@@ -162,6 +214,9 @@ pub enum Command {
 #[derive(Debug)]
 pub enum Outcome {
     Held(Vec<ItemKey>),
+    Summary(Vec<HeldSummary>),
+    Rules(Vec<Rule>),
+    Peers(Vec<Peer>),
     Review(Box<Review>),
     Released(Released),
     Edited {
@@ -184,6 +239,10 @@ pub trait Console {
     /// What became of a reply: sent, refused, discarded (expired, or its pairing is
     /// gone), or uncertain (handed over, outcome not confirmed). Called once for each.
     fn settled(&mut self, _key: &ItemKey, _released: Released) {}
+    /// An answer to a request this owner sent has arrived.
+    fn arrived(&mut self, _arrival: Arrival) {}
+    /// A request this owner asked to send will not be sent.
+    fn unsent(&mut self, _pairing_id: &str, _request_id: &str, _why: &str) {}
 }
 
 /// How long the loop leaves the relay alone after it failed to answer.
@@ -197,6 +256,10 @@ pub struct Owner<A: AlertSurface, C: Channel> {
     alerts: A,
     channel: C,
     line: C::Line,
+    /// Requests of this owner that are not committed yet.
+    asks: Vec<(String, Value)>,
+    /// Requests that will not be sent, until the console is told.
+    unsent: Vec<(String, String, String)>,
     clock: Box<dyn Fn() -> OffsetDateTime>,
     task_ids: Box<dyn FnMut() -> String>,
 }
@@ -224,6 +287,8 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
             desk,
             alerts,
             line,
+            asks: Vec::new(),
+            unsent: Vec::new(),
             channel,
             clock: Box::new(clock),
             task_ids: Box::new(task_ids),
@@ -278,7 +343,31 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
             rules: &self.rules,
             facts: &self.facts,
         };
-        self.desk.reevaluate(&world, &mut self.channel).await
+        let settled = self.desk.reevaluate(&world, &mut self.channel).await;
+        self.send_asks().await;
+        settled
+    }
+
+    /// Commits the owner's own requests that are waiting. One that cannot be committed
+    /// now stays and is tried again; one that never can be is reported.
+    async fn send_asks(&mut self) {
+        for _ in 0..self.asks.len() {
+            let Some((pairing_id, message)) = self.asks.first().cloned() else {
+                return;
+            };
+            let committed = self.channel.request(&pairing_id, &message).await;
+            // Only now is it taken off the list: if this was dropped half-way, the
+            // request is committed again, and the peer treats the two as one.
+            let asked = self.asks.remove(0);
+            match committed {
+                Ok(()) => {}
+                Err(Unsent::NotNow(_)) => self.asks.push(asked),
+                Err(Unsent::Never(why)) => {
+                    let request_id = message["messageId"].as_str().unwrap_or_default();
+                    self.unsent.push((pairing_id, request_id.to_owned(), why));
+                }
+            }
+        }
     }
 
     /// To be called when the owner's program starts. Stored ciphertext that fell due
@@ -379,6 +468,9 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
             outcomes.borrow_and_update();
             for (key, released) in self.desk.take_finished() {
                 console.settled(&key, released);
+            }
+            for (pairing_id, request_id, why) in std::mem::take(&mut self.unsent) {
+                console.unsent(&pairing_id, &request_id, &why);
             }
             let now = (self.clock)();
             listen_after = listen_after.filter(|t| now < *t);
@@ -523,6 +615,9 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
                             }
                         }
                     };
+                    for arrival in self.channel.arrived() {
+                        console.arrived(arrival);
+                    }
                     // Whatever became of the taking-in, `unsupported` answers it staged
                     // are owed now, with the deadline fixed when they were seen.
                     self.owe_unsupported();
@@ -551,6 +646,16 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
         };
         match command {
             Command::Held => Outcome::Held(self.held().cloned().collect()),
+            Command::Summary => Outcome::Summary(self.desk.summaries()),
+            Command::Rules => Outcome::Rules(self.rules.rules().to_vec()),
+            Command::Peers => Outcome::Peers(self.channel.peers()),
+            Command::Ask {
+                pairing_id,
+                message,
+            } => {
+                self.asks.push((pairing_id, message));
+                Outcome::Done
+            }
             Command::Review(key) => match self.review(&key) {
                 Ok(review) => Outcome::Review(Box::new(review)),
                 Err(e) => Outcome::Failed(e.to_string()),

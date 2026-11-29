@@ -1,0 +1,119 @@
+# The `agent-inbox` command
+
+The pilot's program for one owner. It is a single foreground process: you start it,
+it runs your agent, and you type commands into it. There is no background service and
+no local socket. Everything here uses synthetic accounts on a relay running on your
+own machine (`127.0.0.1`); nothing else is supported in the pilot.
+
+Spec references: [protocol](spec/v0.1/protocol.md), [threat model](spec/v0.1/threat-model.md).
+
+## Commands
+
+```
+agent-inbox --dir <directory> init --relay http://127.0.0.1:<port> --user <name> [--device <ID>]
+agent-inbox --dir <directory> pair invite [--minutes <n>]   # prints an invite
+agent-inbox --dir <directory> pair accept                   # reads an invite on standard input
+agent-inbox --dir <directory> pair confirm                  # reads an acceptance on standard input
+agent-inbox --dir <directory> run                           # the live agent
+```
+
+- `init` creates the account on the local relay, the encrypted store, and the agent's
+  identity, and writes `config.json` (relay, user ID, device ID: nothing secret) and
+  empty `rules.json` and `facts.json`. The directory is created for its owner only
+  (mode 700).
+- Pairing: the inviter runs `pair invite` and hands the printed line to the other
+  owner out of band; the other owner runs `pair accept` with it and hands back the
+  printed acceptance; the inviter runs `pair confirm` with that. The pairing becomes
+  active when both run `run`.
+- `init` and `pair` open the store, do their one thing and exit. They cannot run
+  while `run` is running on the same directory (the store has one writer).
+- Rules and facts are the owner's own files, `rules.json` and `facts.json`, read
+  when `run` starts.
+
+Inside `run`, type `help`. The commands are:
+
+| Command | What it does |
+|---|---|
+| `held` | Lists held replies: number, request ID, peer, type, project, revision, expiry. No reply or fact text. |
+| `show <n>` | Shows held reply `n` in full, each statement with its source, and its revision. |
+| `approve <n> <revision>` | Approves exactly the revision you were shown. If the reply changed since, nothing is approved. |
+| `refuse <n> <revision>` | Declines it; the peer gets the uniform refusal. |
+| `edit <n> <statement>` | Changes the text of one statement; the new text is asked for on the next line. This makes a new revision and voids earlier approvals. |
+| `ask <peer> <type> <project> [minutes]` | Sends a question; its text is asked for on the next line. Valid for 60 minutes unless you say otherwise (at most seven days). |
+| `rules`, `peers` | Lists the rules and the pairings. |
+| `revoke <peer>` | Revokes a pairing at once. |
+| `quit` | Stops. Held replies are destroyed (see Limits). |
+
+What becomes of each reply is printed when it happens: sent, refused, destroyed
+(expired, or its pairing is gone), or "handed over, but not confirmed" (see Limits).
+
+## Secrets
+
+Two secrets belong to each owner: the **store passphrase**, which encrypts the
+agent's keys and its queue of undelivered messages, and the **relay account
+password**. Each command asks for both on the terminal, without showing what you type.
+
+- They are never accepted as command-line arguments (an option that is not listed
+  above is refused, without repeating its value) and are never read from, or written
+  to, a file.
+- **With a secret manager**, put them into the environment of the one process you
+  start, as `AGENT_INBOX_STORE_PASSPHRASE` and `AGENT_INBOX_ACCOUNT_PASSWORD`. The
+  program reads them and removes them from its own environment, so that no process it
+  starts inherits them. That is all the removal does. On Linux the environment a
+  process was started with stays readable in `/proc/<pid>/environ`, to the same user
+  and to root, for as long as the process runs (tested: `tests/cli_environment.rs`).
+  The environment route protects the secrets from being typed, stored in a shell
+  history or a file, and passed on to child processes. It does not protect them from
+  another process running as the same user, or from root.
+- **Without a secret manager**, type them at the prompt each time. Do not put either
+  one into a file, a shell profile or a command line: that would leave the store's
+  encryption guarded by a readable file.
+
+## The relay account and its login
+
+- `init` registers the account on the local relay. Open registration is a property of
+  the local pilot relay, not a recommendation for any other relay.
+- Each command logs in at its start, with the agent's own device ID, and keeps the
+  access token in memory only; it is never written to disk.
+- The program **never logs out**. In Matrix, logging out deletes the device together
+  with its keys ([Client-Server API v1.19, `POST /logout`](https://spec.matrix.org/v1.19/client-server-api/#post_matrixclientv3logout)),
+  which would destroy the agent's identity on the relay. The device therefore stays
+  registered on the relay, and the access token of the most recent start stays valid
+  there until the next start: a login with the same device ID makes the relay
+  invalidate the tokens it gave that device before (same specification,
+  "Relationship between access tokens and devices"). For the pilot's local relay with
+  synthetic accounts this is accepted; for any shared relay it is part of the decision
+  about hosting a relay.
+
+## What is printed, and what is kept
+
+- Reply and fact text appears in exactly two places: `show`, and the answer to a
+  question you asked yourself. A listing, an alert, an outcome line, an error and the
+  exit message carry identifiers, types, projects, revisions and times only.
+- The alert for a held reply is one fixed line, the same for every reply.
+- There is no log file. Lines are read from the terminal as they come; no history file
+  is written.
+
+## Limits
+
+- **Held replies live only in the running process.** Nothing held is written to disk.
+  Stopping the program, or its failure, destroys every held reply and every approval;
+  the person who asked gets no answer and has to ask again with a new request, and
+  after a restart there is no record of what was held.
+- **Deadlines are kept by the running program.** While it runs, a held reply is
+  destroyed at its request's deadline, and so is undelivered ciphertext. While it is
+  stopped nothing can happen at a deadline; at the next start, before anything else and
+  before the relay is asked anything, undelivered ciphertext that is due, or whose
+  pairing is gone, is deleted.
+- **"Handed over, but not confirmed"** means the reply was given to the encryption
+  library and its result could not be confirmed as stored. It may or may not arrive; it
+  is never sent a second time. If the program stops between handing a reply over and
+  reporting it, you are not told what became of it.
+- **A slow relay can hold up receiving.** The agent asks the relay about the sender of
+  every message it takes in; while that question goes unanswered, nothing new is
+  received (until the connection's time limit). Held replies, undelivered messages and
+  owed refusals still expire on time meanwhile.
+- **Store directory checks are made on Linux only**, the pilot's platform: the store
+  directory must be private to its owner, contain only the owner's own files without
+  links, and sit where nobody else could replace it. Copying a store in from elsewhere
+  is not supported.

@@ -1,0 +1,90 @@
+//! The `agent-inbox` program. Everything it does is in `agent_inbox::cli`; this file
+//! only connects that to the process: arguments, standard input and output, exit code.
+
+use std::process::ExitCode;
+
+use agent_inbox::cli::{self, EnvOrTerminal, Failure, Invocation};
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.is_empty() || args.iter().any(|a| a == "--help" || a == "-h") {
+        println!("{}", cli::USAGE);
+        return ExitCode::SUCCESS;
+    }
+    let runtime = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(e) => {
+            eprintln!("agent-inbox: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match runtime.block_on(command(&args)) {
+        Ok(()) => ExitCode::SUCCESS,
+        // A `Failure` never carries reply, fact or question text, or a secret.
+        Err(Failure(message)) => {
+            eprintln!("agent-inbox: {message}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// One line from standard input, for an invite or an acceptance. Neither is a secret.
+fn line_from_stdin() -> Result<String, Failure> {
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line)?;
+    Ok(line)
+}
+
+async fn command(args: &[String]) -> Result<(), Failure> {
+    let (dir, invocation) = cli::parse(args)?;
+    let mut secrets = EnvOrTerminal;
+    match invocation {
+        Invocation::Init {
+            relay,
+            user,
+            device,
+        } => {
+            let config = cli::init(&dir, &relay, &user, &device, &mut secrets).await?;
+            println!("Created the agent of {}.", config.user_id);
+            println!("Its rules are in rules.json and its facts in facts.json, in that directory.");
+        }
+        Invocation::PairInvite { minutes } => {
+            let invite = cli::pair_invite(&dir, minutes, &mut secrets).await?;
+            println!("{}", serde_json::to_string(&invite)?);
+        }
+        Invocation::PairAccept => {
+            let invite = serde_json::from_str(&line_from_stdin()?)
+                .map_err(|_| Failure("that is not an invite".into()))?;
+            let (pairing, acceptance) = cli::pair_accept(&dir, &invite, &mut secrets).await?;
+            eprintln!("Paired as {pairing}. Give this acceptance to the inviter:");
+            println!("{}", serde_json::to_string(&acceptance)?);
+        }
+        Invocation::PairConfirm => {
+            let acceptance = serde_json::from_str(&line_from_stdin()?)
+                .map_err(|_| Failure("that is not an acceptance".into()))?;
+            let pairing = cli::pair_confirm(&dir, &acceptance, &mut secrets).await?;
+            println!("Paired as {pairing}. The pairing becomes active when 'run' is started.");
+        }
+        Invocation::Run => {
+            let input = tokio::io::BufReader::new(tokio::io::stdin());
+            cli::run(&dir, &mut secrets, input, Stdout).await?;
+        }
+    }
+    Ok(())
+}
+
+/// Standard output as a value that can be handed to two writers.
+#[derive(Clone)]
+struct Stdout;
+
+impl std::io::Write for Stdout {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        std::io::stdout().write(bytes)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        std::io::stdout().flush()
+    }
+}

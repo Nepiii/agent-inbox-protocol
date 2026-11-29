@@ -12,8 +12,16 @@ publish = false
 # Exposes `Agent::send_unguarded` to the transport tests. Never enabled in a normal build.
 test-support = []
 
+[[bin]]
+name = "agent-inbox"
+path = "src/bin/agent-inbox.rs"
+
 [[test]]
 name = "exchange"
+required-features = ["test-support"]
+
+[[test]]
+name = "cli"
 required-features = ["test-support"]
 
 [dependencies]
@@ -34,7 +42,7 @@ thiserror = "2"
 time = { version = "0.3", features = ["formatting", "parsing", "serde"] }
 # The one task that writes the ciphertext queue, and the channels to it. Already in the
 # tree through the matrix-sdk crates, whose SQLite store needs the same runtime.
-tokio = { version = "1", default-features = false, features = ["sync", "rt"] }
+tokio = { version = "1", default-features = false, features = ["sync", "rt", "time", "io-util", "io-std"] }
 
 # Only `geteuid`, to tell whose store directory it is (src/storedir.rs).
 [target.'cfg(unix)'.dependencies]

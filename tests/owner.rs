@@ -227,6 +227,15 @@ impl Channel for Recorder {
         wire.version.send_modify(|v| *v += 1);
         Ok(())
     }
+    async fn request(&mut self, _: &str, _: &Value) -> Result<(), agent_inbox::owner::Unsent> {
+        Ok(())
+    }
+    fn arrived(&mut self) -> Vec<agent_inbox::owner::Arrival> {
+        Vec::new()
+    }
+    fn peers(&self) -> Vec<agent_inbox::owner::Peer> {
+        Vec::new()
+    }
 }
 
 /// The stand-in's line: listening, delivering, and one stored entry with a deadline.

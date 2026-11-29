@@ -2373,6 +2373,69 @@ impl<T: Transport> crate::owner::Channel for Agent<T> {
             .await
             .map_err(|e| e.to_string())
     }
+
+    async fn request(
+        &mut self,
+        pairing_id: &str,
+        message: &Value,
+    ) -> Result<(), crate::owner::Unsent> {
+        use crate::owner::Unsent;
+        // Committed only; delivery is the line's. Not encrypted at or after the
+        // request's own deadline, and not kept in the queue beyond it.
+        let envelope = Envelope::request(message.clone());
+        let content =
+            serde_json::to_string(envelope.content()).map_err(|e| Unsent::Never(e.to_string()))?;
+        let deadline = crate::inbox::expiry_of(message);
+        let sent = match self.commit(pairing_id, || content, deadline).await {
+            Ok(Queued::Stored) => Ok(()),
+            Ok(Queued::Uncertain(why)) => Err(AgentError::State(why)),
+            Err(NotQueued::Agent(e)) => Err(e),
+            Err(NotQueued::Expired) => Err(AgentError::Protocol("the request has expired")),
+        };
+        match sent {
+            Ok(()) => Ok(()),
+            Err(AgentError::Protocol(why)) => Err(Unsent::Never(why.into())),
+            Err(e) if self.pairing_state(pairing_id) != Some(&PairingState::Active) => {
+                Err(Unsent::Never(e.to_string()))
+            }
+            Err(e) => Err(Unsent::NotNow(e.to_string())),
+        }
+    }
+
+    fn arrived(&mut self) -> Vec<crate::owner::Arrival> {
+        std::mem::take(&mut self.arrived)
+            .into_iter()
+            .filter_map(|item| {
+                let (in_reply_to, task) = match item.parsed {
+                    Parsed::Reply { in_reply_to, task } => (in_reply_to, Some(task)),
+                    Parsed::Received { in_reply_to } => (in_reply_to, None),
+                    _ => return None,
+                };
+                Some(crate::owner::Arrival {
+                    pairing_id: item.pairing_id,
+                    in_reply_to,
+                    task,
+                })
+            })
+            .collect()
+    }
+
+    fn peers(&self) -> Vec<crate::owner::Peer> {
+        self.state
+            .pairings
+            .values()
+            .map(|p| crate::owner::Peer {
+                pairing_id: p.id.clone(),
+                user_id: p.pin.user_id.clone(),
+                state: match p.state {
+                    PairingState::Active => "active",
+                    PairingState::AwaitingRoom => "awaiting-room",
+                    PairingState::Suspended(_) => "suspended",
+                    PairingState::Revoked => "revoked",
+                },
+            })
+            .collect()
+    }
 }
 
 /// What the library prepared when asked to share a room key.
