@@ -1517,6 +1517,111 @@ async fn missing_state_with_surviving_key_store_is_refused() {
     );
 }
 
+/// The store directory is for its owner only, and the agent does not open one that is
+/// not. A store the agent makes itself is created with mode 0700, also when the
+/// process's default would be looser. An existing store whose directory group or
+/// others can get into is refused before the store is opened and before the relay is
+/// asked anything; with the mode put right it opens again (positive control).
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_store_directory_open_to_others_is_not_opened() {
+    use std::os::unix::fs::PermissionsExt;
+    let mode =
+        |path: &std::path::Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o7777;
+    let chmod = |path: &std::path::Path, mode: u32| {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap()
+    };
+
+    // A store the agent creates: the directory does not exist beforehand.
+    let account = register(relay(), "storedir-new", "NEWDEVICE").await;
+    let parent = scratch("storedir-new");
+    let fresh = parent.join("made-by-the-agent");
+    let tap = Tap::new(&account);
+    let agent = open(&account, &tap, &fresh).await;
+    assert_eq!(mode(&fresh), 0o700);
+    assert_eq!(mode(&fresh.join("crypto")), 0o700);
+    drop(agent);
+
+    // The same store, opened up by something else.
+    for loose in [0o770, 0o750, 0o707] {
+        chmod(&fresh, loose);
+        let asked = tap.calls().len();
+        let refused = Agent::open(
+            tap.clone(),
+            &account.user_id,
+            &account.device_id,
+            &fresh,
+            &common::passphrase(),
+            Some(&account.password),
+        )
+        .await;
+        assert!(
+            matches!(&refused, Err(AgentError::State(why)) if why.contains("must be mode 700")),
+            "{loose:o}: opened, or refused for another reason"
+        );
+        assert_eq!(tap.calls().len(), asked, "{loose:o}: the relay was asked");
+    }
+    chmod(&fresh, 0o700);
+    drop(open(&account, &tap, &fresh).await);
+
+    // The same store reached through a link that lies in a directory others can
+    // write; and a new store behind that link. Both are refused before the relay is
+    // asked anything, and nothing is created behind the link.
+    let open_dir = parent.join("open-to-all");
+    std::fs::create_dir(&open_dir).unwrap();
+    chmod(&open_dir, 0o777);
+    std::os::unix::fs::symlink(&parent, open_dir.join("link")).unwrap();
+    for alias in [
+        open_dir.join("link").join("made-by-the-agent"),
+        open_dir.join("link").join("new-store"),
+    ] {
+        let asked = tap.calls().len();
+        let refused = Agent::open(
+            tap.clone(),
+            &account.user_id,
+            &account.device_id,
+            &alias,
+            &common::passphrase(),
+            Some(&account.password),
+        )
+        .await;
+        assert!(
+            matches!(&refused, Err(AgentError::State(why)) if why.contains("link")),
+            "{}: opened, or refused for another reason",
+            alias.display()
+        );
+        assert_eq!(tap.calls().len(), asked, "the relay was asked");
+    }
+    assert!(!parent.join("new-store").exists(), "created behind a link");
+
+    // A file of the store that also has a name outside it: refused before the store
+    // or the relay is used; with that name gone, the store opens again.
+    let database = std::fs::read_dir(fresh.join("crypto"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| p.extension().is_some_and(|x| x == "sqlite3"))
+        .expect("the store has no database file");
+    let elsewhere = open_dir.join("copy-of-the-database");
+    std::fs::hard_link(&database, &elsewhere).unwrap();
+    let asked = tap.calls().len();
+    let refused = Agent::open(
+        tap.clone(),
+        &account.user_id,
+        &account.device_id,
+        &fresh,
+        &common::passphrase(),
+        Some(&account.password),
+    )
+    .await;
+    assert!(
+        matches!(&refused, Err(AgentError::State(why)) if why.contains("another name")),
+        "opened, or refused for another reason"
+    );
+    assert_eq!(tap.calls().len(), asked, "the relay was asked");
+    std::fs::remove_file(&elsewhere).unwrap();
+    drop(open(&account, &tap, &fresh).await);
+}
+
 /// If the replay mark cannot be written, the message is not handed on and the agent
 /// stops: nothing more is admitted or sent until it is reopened. After that, the same
 /// message is admitted exactly once.

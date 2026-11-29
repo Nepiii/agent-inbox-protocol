@@ -46,6 +46,7 @@ pub mod owner;
 pub mod pairing;
 mod queue;
 pub mod release;
+mod storedir;
 pub mod transport;
 
 pub use agent::{Agent, AgentError, DropReason, Received};
