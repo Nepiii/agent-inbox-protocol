@@ -39,6 +39,7 @@
 //! ```
 
 pub mod agent;
+pub mod cli;
 pub mod digest;
 pub mod envelope;
 pub mod inbox;

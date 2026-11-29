@@ -395,6 +395,11 @@ impl RuleTable {
 }
 
 impl RuleTable {
+    /// All rules, in no particular order.
+    pub fn rules(&self) -> &[Rule] {
+        &self.0
+    }
+
     /// The owner sets the rule for one (peer, request type, project), replacing any
     /// existing one.
     pub fn set(&mut self, rule: Rule) {
