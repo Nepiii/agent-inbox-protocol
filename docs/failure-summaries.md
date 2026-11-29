@@ -59,12 +59,15 @@ The file is inside `.git`: it is never committed or pushed and stays on the mach
 - Only these fields are written: `ts` (UTC, ISO 8601), `code`, `check`, `entry`,
   `expected_min_free_mib`, `observed_free_mib` and `worktree` (the worktree directory's
   name, not its path). No command output, environment, secrets or paths.
-- Retention is applied **when an entry is written**: the file then keeps at most 200
-  entries and drops entries older than 14 days, and existing lines that do not match the
-  schema above are dropped too. Nothing prunes the file between writes, so a checkout
-  that stops failing keeps its last entries until the next blocked run or until someone
-  deletes the file. Writers take an exclusive lock, so concurrent seats do not interleave.
+- Retention: at most 200 entries and nothing older than 14 days; lines that do not match
+  the schema above are dropped. It is applied on **every** run of the guard while the
+  journal is enabled, successful ones included (a successful run prunes and never
+  appends), and by `scripts/disk-guard.sh --prune-journal`, which prunes and does nothing
+  else. The daily review calls `--prune-journal`, so the bound holds within a day even
+  when nothing is built. Pruning never creates the file. Writers take an exclusive lock,
+  so concurrent seats do not interleave.
 - Only a regular file with a single name is rewritten. A symlink, a hard-linked file or
   a directory at that path is refused and left untouched.
-- A successful run writes nothing. If the journal cannot be written, the summary and the
-  exit status are unchanged, and one short note is printed.
+- If the journal cannot be written, the summary and the exit status are unchanged, and
+  one short note is printed.
+- With the key off, neither a run nor `--prune-journal` creates or touches the file.

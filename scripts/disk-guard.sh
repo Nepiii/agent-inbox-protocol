@@ -13,18 +13,101 @@
 #
 # Opt-in failure journal, for agent teams: only if this repository's local git config
 # has aip.failureJournal = true (read with --local only: a global or system setting
-# never enables it), a blocked run also appends an entry with allowlisted fields
-# (timestamp, code, check, entry point, expected and observed space, worktree name) to
-# the fixed file $(git rev-parse --git-common-dir)/aip-failures.jsonl, shared by all
-# worktrees, never committed or pushed. On each write it keeps at most 200 entries and
-# drops entries older than 14 days; nothing prunes it between writes. A clone without
-# the key writes nothing. A failed write never changes the summary or the exit status.
+# never enables it), a blocked run appends an entry with allowlisted fields (timestamp,
+# code, check, entry point, expected and observed space, worktree name) to the fixed
+# file $(git rev-parse --git-common-dir)/aip-failures.jsonl, shared by all worktrees,
+# never committed or pushed. Every run with the journal enabled, successful ones
+# included, prunes it to at most 200 entries and nothing older than 14 days; a
+# successful run never appends. A clone without the key creates or touches nothing.
+# A journal problem never changes the summary or the exit status.
 #
 # Usage: scripts/disk-guard.sh [ENTRY]
+#        scripts/disk-guard.sh --prune-journal   (prune only; nothing else is checked)
 # ENTRY, or else the calling script's name, is reported only if it is one of the known
 # entry points (ci-check.sh, rust-check.sh, site-build.sh); anything else is "unknown".
 set -euo pipefail
 [ "${CI:-}" = "true" ] && exit 0
+
+common_dir="$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null || true)"
+journal_path=""
+if [ -n "$common_dir" ] && [ "$(git config --local --get aip.failureJournal 2>/dev/null || true)" = "true" ]; then
+  journal_path="$common_dir/aip-failures.jsonl"
+fi
+
+# journal MODE [CODE ENTRY NEED_MIB FREE_MIB WORKTREE]
+#   prune:  apply retention to an existing journal; never create it, never append.
+#   append: apply retention, then append one allowlisted entry.
+# Only a regular, singly linked file is rewritten, links are never followed, and lines
+# that do not match the schema are dropped. Problems print one short note and are
+# otherwise ignored.
+journal() {
+  [ -n "$journal_path" ] || return 0
+  python3 -I - "$journal_path" "$@" <<'PY' >&2 || true
+import datetime, fcntl, json, os, stat, sys
+path, mode, *fields = sys.argv[1:]
+CODES = {"infra.disk.low_space", "infra.disk.free_space_unreadable"}
+ENTRIES = {"ci-check.sh", "rust-check.sh", "site-build.sh", "unknown"}
+KEYS = {"ts", "code", "check", "entry", "expected_min_free_mib", "observed_free_mib", "worktree"}
+TS_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
+now = datetime.datetime.now(datetime.timezone.utc)
+cutoff = now - datetime.timedelta(days=14)
+
+
+def valid(rec):
+    try:
+        ts = datetime.datetime.strptime(rec["ts"], TS_FORMAT).replace(tzinfo=datetime.timezone.utc)
+        return (set(rec) == KEYS and ts >= cutoff and rec["code"] in CODES
+                and rec["check"] == "disk-guard" and rec["entry"] in ENTRIES
+                and isinstance(rec["expected_min_free_mib"], int)
+                and (rec["observed_free_mib"] is None or isinstance(rec["observed_free_mib"], int))
+                and isinstance(rec["worktree"], str) and "/" not in rec["worktree"]
+                and 0 < len(rec["worktree"]) <= 255)
+    except Exception:  # noqa: BLE001 - anything unexpected is dropped
+        return False
+
+
+try:
+    flags = os.O_RDWR | os.O_NOFOLLOW | (os.O_CREAT if mode == "append" else 0)
+    try:
+        fd = os.open(path, flags, 0o600)
+    except FileNotFoundError:
+        sys.exit(0)  # prune: nothing to prune, and nothing is created
+    with os.fdopen(fd, "r+") as log:
+        fcntl.flock(log, fcntl.LOCK_EX)
+        info = os.fstat(log.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise OSError("journal is not a regular, singly linked file")
+        kept = []
+        for raw in log.read().splitlines():
+            try:
+                rec = json.loads(raw)
+            except ValueError:
+                continue
+            if isinstance(rec, dict) and valid(rec):
+                kept.append(json.dumps(rec, sort_keys=True, separators=(",", ":")))
+        if mode == "append":
+            code, entry, need_mib, free_mib, worktree = fields
+            kept = kept[-199:] + [json.dumps({
+                "ts": now.strftime(TS_FORMAT), "code": code, "check": "disk-guard", "entry": entry,
+                "expected_min_free_mib": int(need_mib),
+                "observed_free_mib": int(free_mib) if free_mib.isdigit() else None,
+                "worktree": os.path.basename(worktree.rstrip("/")),
+            }, sort_keys=True, separators=(",", ":"))]
+        else:
+            kept = kept[-200:]
+        log.seek(0)
+        log.truncate()
+        if kept:
+            log.write("\n".join(kept) + "\n")
+except Exception:  # noqa: BLE001 - the journal must never change the outcome
+    print("disk-guard: note: the failure journal could not be written")
+PY
+}
+
+if [ "${1:-}" = "--prune-journal" ]; then
+  journal prune
+  exit 0
+fi
 
 default_kib=3145728
 min_kib="${AIP_DISK_GUARD_MIN_KIB:-$default_kib}"
@@ -36,11 +119,6 @@ if ! [[ "$min_kib" =~ ^[0-9]+$ ]]; then
 fi
 cwd="$(pwd -P)"
 worktree="$(git rev-parse --show-toplevel 2>/dev/null || pwd -P)"
-common_dir="$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null || true)"
-failure_log=""
-if [ -n "$common_dir" ] && [ "$(git config --local --get aip.failureJournal 2>/dev/null || true)" = "true" ]; then
-  failure_log="$common_dir/aip-failures.jsonl"
-fi
 
 # The entry point: an explicit argument, else the script that called us; reported only
 # as one of the fixed known labels, never as raw text.
@@ -59,7 +137,7 @@ df_line="$(df -Pk . 2>/dev/null | awk 'NR == 2' || true)"
 free_kib="$(awk '{ print $4 }' <<< "$df_line")"
 filesystem="$(awk '{ print $6 }' <<< "$df_line")"
 
-# summary CODE OBSERVED_KIB: print the summary and its JSON line, then exit 1.
+# summary CODE OBSERVED_KIB: print the summary and its JSON line, journal it, exit 1.
 summary() {
   local code="$1" observed_kib="$2" sizes="" path kib
   # Project-local build directories only, largest first. `du` is bounded in time.
@@ -73,9 +151,9 @@ summary() {
   done
   sizes="$(printf '%s' "$sizes" | sort -rn)"
   python3 -I - "$code" "$entry" "$cwd" "$worktree" "$filesystem" "$min_kib" "$threshold_source" \
-      "$observed_kib" "$sizes" "$failure_log" <<'PY' >&2 || true
-import datetime, json, os, shlex, sys
-code, entry, cwd, worktree, fs, min_kib, source, observed, sizes, log_path = sys.argv[1:]
+      "$observed_kib" "$sizes" <<'PY' >&2 || true
+import json, shlex, sys
+code, entry, cwd, worktree, fs, min_kib, source, observed, sizes = sys.argv[1:]
 # Which tool owns each project-local directory. Toolchains and relay data are not
 # build output: the summary says so and never suggests removing anything.
 OWNERS = {
@@ -122,61 +200,11 @@ record = {
     "observed_free_mib": free_mib, "largest_build_dirs": dirs, "inspect_command": inspect,
     "threshold_override": "AIP_DISK_GUARD_MIN_KIB", "exit_status": 1,
 }
-line = json.dumps(record, sort_keys=True, separators=(",", ":"))
-print("aip-failure: " + line)
-
-# The opt-in journal: allowlisted fields only, bounded by count and age, locked against
-# concurrent seats. Only a regular, singly linked file is rewritten; links are never
-# followed. Retained lines must match the schema, or they are dropped. A failure to
-# write changes nothing but one short note.
-CODES = {"infra.disk.low_space", "infra.disk.free_space_unreadable"}
-ENTRIES = {"ci-check.sh", "rust-check.sh", "site-build.sh", "unknown"}
-KEYS = {"ts", "code", "check", "entry", "expected_min_free_mib", "observed_free_mib", "worktree"}
-TS_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
-
-
-def valid(rec, cutoff):
-    try:
-        ts = datetime.datetime.strptime(rec["ts"], TS_FORMAT).replace(tzinfo=datetime.timezone.utc)
-        return (set(rec) == KEYS and ts >= cutoff and rec["code"] in CODES
-                and rec["check"] == "disk-guard" and rec["entry"] in ENTRIES
-                and isinstance(rec["expected_min_free_mib"], int)
-                and (rec["observed_free_mib"] is None or isinstance(rec["observed_free_mib"], int))
-                and isinstance(rec["worktree"], str) and "/" not in rec["worktree"]
-                and len(rec["worktree"]) <= 255)
-    except Exception:  # noqa: BLE001 - anything unexpected is dropped
-        return False
-
-
-if log_path:
-    try:
-        import fcntl, stat
-        now = datetime.datetime.now(datetime.timezone.utc)
-        new = {"ts": now.strftime(TS_FORMAT), "code": code, "check": "disk-guard", "entry": entry,
-               "expected_min_free_mib": need_mib, "observed_free_mib": free_mib,
-               "worktree": os.path.basename(worktree.rstrip("/"))}
-        cutoff = now - datetime.timedelta(days=14)
-        fd = os.open(log_path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
-        with os.fdopen(fd, "r+") as log:
-            fcntl.flock(log, fcntl.LOCK_EX)
-            info = os.fstat(log.fileno())
-            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-                raise OSError("journal is not a regular, singly linked file")
-            kept = []
-            for raw in log.read().splitlines():
-                try:
-                    rec = json.loads(raw)
-                except ValueError:
-                    continue
-                if isinstance(rec, dict) and valid(rec, cutoff):
-                    kept.append(json.dumps(rec, sort_keys=True, separators=(",", ":")))
-            kept = kept[-199:]
-            log.seek(0)
-            log.truncate()
-            log.write("\n".join(kept + [json.dumps(new, sort_keys=True, separators=(",", ":"))]) + "\n")
-    except Exception:  # noqa: BLE001 - the journal must never change the outcome
-        print("disk-guard: note: the failure journal could not be written")
+print("aip-failure: " + json.dumps(record, sort_keys=True, separators=(",", ":")))
 PY
+  local free_mib=""
+  [[ "$observed_kib" =~ ^[0-9]+$ ]] && free_mib=$((observed_kib / 1024))
+  journal append "$code" "$entry" "$((min_kib / 1024))" "$free_mib" "$worktree"
   exit 1
 }
 
@@ -186,3 +214,4 @@ fi
 if [ "$free_kib" -lt "$min_kib" ]; then
   summary infra.disk.low_space "$free_kib"
 fi
+journal prune

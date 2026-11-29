@@ -129,7 +129,7 @@ run "local false, global true" "${G_ON[@]}" AIP_DISK_GUARD_MIN_KIB=$huge -- scri
 check "local false: no journal" no_journal
 local_key true
 run "local true, success" "${G_OFF[@]}" AIP_DISK_GUARD_MIN_KIB=1 -- scripts/disk-guard.sh ci-check.sh
-check "local true, success: no journal" no_journal
+check "local true, success: appends nothing and creates no journal" no_journal
 run "local true, blocked" "${G_OFF[@]}" AIP_DISK_GUARD_MIN_KIB=$huge -- scripts/disk-guard.sh ci-check.sh
 check "local true, blocked: exits 1" test "$rc" -eq 1
 check "local true, blocked: exactly one allowlisted entry" journal_ok 1
@@ -164,6 +164,48 @@ for l in open(sys.argv[1]):
     ts = datetime.datetime.strptime(json.loads(l)["ts"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc)
     assert ts >= cut' "$journal"; }
 check "retention: old and malformed lines dropped" no_old_or_bad
+
+# Retention on every enabled run and through --prune-journal, never appending on success.
+# write_old_and_recent: one entry 20 days old, one 1 hour old.
+write_old_and_recent() {
+  python3 -I -c '
+import datetime, json, sys
+now = datetime.datetime.now(datetime.timezone.utc)
+def rec(delta):
+    return json.dumps({"ts": (now - delta).strftime("%Y-%m-%dT%H:%M:%SZ"), "code": "infra.disk.low_space",
+        "check": "disk-guard", "entry": "ci-check.sh", "expected_min_free_mib": 3072,
+        "observed_free_mib": 100, "worktree": "w"})
+open(sys.argv[1], "w").write(rec(datetime.timedelta(days=20)) + "\n" + rec(datetime.timedelta(hours=1)) + "\n")' "$journal"
+}
+# shellcheck disable=SC2329  # called indirectly, through check
+only_recent_left() { python3 -I -c '
+import datetime, json, sys
+lines = open(sys.argv[1]).read().splitlines()
+assert len(lines) == 1, len(lines)
+ts = datetime.datetime.strptime(json.loads(lines[0])["ts"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc)
+assert datetime.datetime.now(datetime.timezone.utc) - ts < datetime.timedelta(days=1)' "$journal"; }
+local_key true
+write_old_and_recent
+run "success prunes" "${G_OFF[@]}" AIP_DISK_GUARD_MIN_KIB=1 -- scripts/disk-guard.sh ci-check.sh
+check "success prunes: exit 0" test "$rc" -eq 0
+check "success prunes: old entry removed, nothing appended" only_recent_left
+check "success prunes: prints nothing" test ! -s "$base/err"
+write_old_and_recent
+run "prune-journal" "${G_OFF[@]}" -- scripts/disk-guard.sh --prune-journal
+check "prune-journal: exit 0" test "$rc" -eq 0
+check "prune-journal: old entry removed, nothing appended" only_recent_left
+rm -f "$journal"
+run "prune-journal with no journal" "${G_OFF[@]}" -- scripts/disk-guard.sh --prune-journal
+check "prune-journal creates nothing" no_journal
+write_old_and_recent
+cp "$journal" "$base/before.jsonl"
+local_key ""
+run "prune-journal, opt-in off" "${G_ON[@]}" -- scripts/disk-guard.sh --prune-journal
+check "prune-journal, opt-in off: file untouched" cmp -s "$journal" "$base/before.jsonl"
+run "success, opt-in off" "${G_OFF[@]}" AIP_DISK_GUARD_MIN_KIB=1 -- scripts/disk-guard.sh ci-check.sh
+check "success, opt-in off: file untouched" cmp -s "$journal" "$base/before.jsonl"
+rm -f "$journal"
+local_key true
 
 # Only a regular, singly linked file is written; links are never followed.
 outside="$base/outside.jsonl"
