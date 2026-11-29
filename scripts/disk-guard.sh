@@ -113,10 +113,13 @@ default_kib=3145728
 min_kib="${AIP_DISK_GUARD_MIN_KIB:-$default_kib}"
 threshold_source="default"
 [ -n "${AIP_DISK_GUARD_MIN_KIB:-}" ] && threshold_source="AIP_DISK_GUARD_MIN_KIB"
-if ! [[ "$min_kib" =~ ^[0-9]+$ ]]; then
-  echo "disk-guard: AIP_DISK_GUARD_MIN_KIB must be a whole number of KiB" >&2
+# Decimal only, at most 15 digits (well inside 64-bit arithmetic), normalised to base 10
+# so a leading zero can never be read as octal. Anything else stops the caller (exit 2).
+if ! [[ "$min_kib" =~ ^[0-9]{1,15}$ ]]; then
+  echo "disk-guard: AIP_DISK_GUARD_MIN_KIB must be a whole number of KiB (at most 15 digits)" >&2
   exit 2
 fi
+min_kib=$((10#$min_kib))
 cwd="$(pwd -P)"
 worktree="$(git rev-parse --show-toplevel 2>/dev/null || pwd -P)"
 
@@ -202,15 +205,20 @@ record = {
 }
 print("aip-failure: " + json.dumps(record, sort_keys=True, separators=(",", ":")))
 PY
-  local free_mib=""
-  [[ "$observed_kib" =~ ^[0-9]+$ ]] && free_mib=$((observed_kib / 1024))
-  journal append "$code" "$entry" "$((min_kib / 1024))" "$free_mib" "$worktree"
+  # The journal runs in a subshell: nothing in it can change this exit status.
+  (
+    free_mib=""
+    [ -n "$observed_kib" ] && free_mib=$((observed_kib / 1024))
+    journal append "$code" "$entry" "$((min_kib / 1024))" "$free_mib" "$worktree"
+  ) || true
   exit 1
 }
 
-if ! [[ "$free_kib" =~ ^[0-9]+$ ]]; then
+# The same bounded decimal rule for the observed figure.
+if ! [[ "$free_kib" =~ ^[0-9]{1,15}$ ]]; then
   summary infra.disk.free_space_unreadable ""
 fi
+free_kib=$((10#$free_kib))
 if [ "$free_kib" -lt "$min_kib" ]; then
   summary infra.disk.low_space "$free_kib"
 fi

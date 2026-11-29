@@ -18,7 +18,9 @@ Skipped in CI (`CI=true`), where runners are not the shared disk.
 | `infra.disk.low_space` | Less free space than the threshold (default 3 GiB) on the filesystem of the working directory | 1 |
 | `infra.disk.free_space_unreadable` | `df` gave no usable figure for the working directory | 1 |
 
-A malformed `AIP_DISK_GUARD_MIN_KIB` exits 2 with a one-line message and no summary.
+`AIP_DISK_GUARD_MIN_KIB` is read as a decimal number of KiB (a leading zero is still
+decimal) with at most 15 digits; anything else exits 2 with a one-line message and no
+summary, which also stops the calling script.
 
 JSON fields:
 
@@ -60,11 +62,16 @@ The file is inside `.git`: it is never committed or pushed and stays on the mach
   `expected_min_free_mib`, `observed_free_mib` and `worktree` (the worktree directory's
   name, not its path). No command output, environment, secrets or paths.
 - Retention: at most 200 entries and nothing older than 14 days; lines that do not match
-  the schema above are dropped. It is applied on **every** run of the guard while the
-  journal is enabled, successful ones included (a successful run prunes and never
+  the schema above are dropped. It is applied by every **local** run of the guard while
+  the journal is enabled, successful ones included (a successful run prunes and never
   appends), and by `scripts/disk-guard.sh --prune-journal`, which prunes and does nothing
-  else. The daily review calls `--prune-journal`, so the bound holds within a day even
-  when nothing is built. Pruning never creates the file. Writers take an exclusive lock,
+  else. Pruning never creates the file. Runs that stop before the check, a CI run
+  (`CI=true`, where the guard does nothing) or a malformed `AIP_DISK_GUARD_MIN_KIB`
+  (exit 2), do not prune.
+- **Without a regular run, nothing enforces the 14 days.** `--prune-journal` is meant to
+  be called by the team's daily review so the bound holds within a day even when nothing
+  is built; until a review actually calls it, a quiet checkout keeps its entries until
+  the next local run. Writers take an exclusive lock,
   so concurrent seats do not interleave.
 - Only a regular file with a single name is rewritten. A symlink, a hard-linked file or
   a directory at that path is refused and left untouched.

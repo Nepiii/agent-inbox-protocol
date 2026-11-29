@@ -30,7 +30,9 @@ run() {
   cases=$((cases + 1))
   : > "$base/calls"
   rc=0
-  (cd "${RUN_DIR:-$root}" && env -u CI PATH="$base/stubs:$PATH" "${envs[@]}" "$@") \
+  # A time limit on every run: if the guard ever failed open, an entry point would start
+  # real work, and this stops it quickly (exit 124 fails the test).
+  (cd "${RUN_DIR:-$root}" && timeout 60 env -u CI PATH="$base/stubs:$PATH" "${envs[@]}" "$@") \
     >"$base/out" 2>"$base/err" || rc=$?
 }
 check() {  # check NAME CONDITION...
@@ -255,6 +257,32 @@ catches() { ! no_deletion "$1"; }
 check "deletion check catches rm" catches "$base/bad1"
 check "deletion check catches cargo clean" catches "$base/bad2"
 check "deletion check accepts the inspect line" no_deletion "$base/ok1"
+
+# 3b. Numbers are decimal only: a zero-padded threshold above free space still blocks
+# (it was once read as octal, and a blocked guard exited 0), with the journal on and off;
+# an over-long one is refused with exit 2, which also stops the caller.
+for key in "" true; do
+  RUN_DIR="$repo"
+  local_key "$key"
+  rm -f "$journal"
+  run "zero-padded threshold, journal '${key:-off}'" "${G_OFF[@]}" AIP_DISK_GUARD_MIN_KIB=0999999999999 -- scripts/disk-guard.sh ci-check.sh
+  check "zero-padded (journal ${key:-off}): exit 1" test "$rc" -eq 1
+  check "zero-padded (journal ${key:-off}): summary" grep -q 'infra.disk.low_space' "$base/err"
+  # shellcheck disable=SC2329  # called indirectly, through check
+  no_bash_error() { ! grep -qiE 'value too great|syntax error|invalid number' "$base/err"; }
+  check "zero-padded (journal ${key:-off}): no arithmetic error" no_bash_error
+  unset RUN_DIR
+done
+local_key ""
+run "zero-padded threshold on the real entry point" AIP_DISK_GUARD_MIN_KIB=0999999999999 -- scripts/rust-check.sh
+check "zero-padded rust-check.sh: exit 1" test "$rc" -eq 1
+check "zero-padded rust-check.sh: started nothing" test ! -s "$base/calls"
+check "zero-padded rust-check.sh: no work after the guard" test ! -s "$base/out"
+run "over-long threshold" AIP_DISK_GUARD_MIN_KIB=1234567890123456 -- scripts/rust-check.sh
+check "over-long threshold: exit 2" test "$rc" -eq 2
+check "over-long threshold: started nothing" test ! -s "$base/calls"
+run "small zero-padded threshold" AIP_DISK_GUARD_MIN_KIB=08 -- scripts/disk-guard.sh
+check "small zero-padded threshold (08) passes as decimal 8" test "$rc" -eq 0
 
 # 4. CI skip and a malformed override.
 run "CI skip" CI=true AIP_DISK_GUARD_MIN_KIB=$huge -- scripts/disk-guard.sh
