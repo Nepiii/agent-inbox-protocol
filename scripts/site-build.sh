@@ -9,7 +9,8 @@
 #      copyleft or sharp module in any output, every dist file name accounted for; dist
 #      equal to the reviewed site/dist-manifest.json) and the provenance negative controls;
 #   5. inside a loopback-only network namespace (scripts/loopback-only.sh): the browser
-#      check's negative controls, then scripts/site-browser-check.py on every built page.
+#      check's negative controls, then scripts/site-browser-check.py on every built page,
+#      then the deploy and post-deploy check tests against local fakes (never Cloudflare).
 # Skips cleanly when the repository has no site/package.json.
 set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -34,3 +35,4 @@ env -i PATH="$TOOLS_DIR:/usr/bin:/bin" HOME="$TOOLS_DIR/home" LANG=C.UTF-8 \
 cd ..
 scripts/loopback-only.sh python3 -I scripts/site-browser-check-test.py
 scripts/loopback-only.sh python3 -I scripts/site-browser-check.py site/dist
+scripts/loopback-only.sh python3 -I scripts/site-deploy-test.py

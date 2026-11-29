@@ -1,0 +1,130 @@
+#!/usr/bin/env python3
+"""Read-only check of the live website against the reviewed build. Uses no credentials.
+
+For every file in site/dist-manifest.json, GET it from the site (pages by their route,
+e.g. docs/index.html as /docs/) with no cookies and no compression, without following
+redirects, and require: status 200, the exact reviewed bytes (SHA-256), and no Set-Cookie.
+A missing path must answer 404 with the reviewed 404 page. Anything the host adds to a page
+(an analytics beacon, email obfuscation, Rocket Loader, any other script) changes the bytes
+and fails; known injections are named. The response headers are reported for review.
+
+Usage: site-postdeploy-check.py [ORIGIN [MANIFEST DIST]]   (default https://agentinboxprotocol.com
+and the repository's site/dist-manifest.json and site/dist; a loopback http origin and other
+files are accepted for tests)
+Exit 0 the live site is the reviewed build, 1 findings, 2 the check could not run.
+"""
+import hashlib
+import http.client
+import json
+import re
+import ssl
+import sys
+import urllib.parse
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parent.parent
+ORIGIN = "https://agentinboxprotocol.com"
+MISSING = "/aip-postdeploy-check-missing-path/"
+INJECTION_MARKERS = {  # named only to explain a byte mismatch; the mismatch itself is the failure
+    "cloudflareinsights": "Cloudflare Web Analytics beacon", "/cdn-cgi/scripts/": "a Cloudflare-injected script",
+    "email-decode": "email address obfuscation", "rocket-loader": "Rocket Loader", "/cdn-cgi/zaraz/": "Zaraz",
+    "data-cf-beacon": "Cloudflare Web Analytics beacon",
+}
+REPORTED_HEADERS = ("content-type", "cache-control", "content-security-policy", "strict-transport-security",
+                    "x-content-type-options", "referrer-policy", "permissions-policy", "server", "nel", "report-to")
+
+
+PATH_RE = re.compile(r"[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)*")
+
+
+def manifest_problem(reviewed):
+    """None if the manifest is a non-empty object of canonical relative paths to SHA-256 values
+    that includes the home page and the 404 page; otherwise what is wrong."""
+    if not isinstance(reviewed, dict) or not reviewed:
+        return "empty or not an object"
+    for rel, digest in reviewed.items():
+        if not isinstance(rel, str) or not PATH_RE.fullmatch(rel) or any(p in (".", "..") for p in rel.split("/")):
+            return "a path is not a canonical relative path"
+        if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+            return f"{rel} has no SHA-256 value"
+    for required in ("index.html", "404.html"):
+        if required not in reviewed:
+            return f"no {required}"
+    return None
+
+
+def route(rel):
+    if rel == "index.html":
+        return "/"
+    if rel.endswith("/index.html"):
+        return "/" + rel[: -len("index.html")]
+    return "/" + rel
+
+
+def fetch(origin, path):
+    parts = urllib.parse.urlsplit(origin)
+    if parts.scheme == "https":
+        conn = http.client.HTTPSConnection(parts.netloc, timeout=60, context=ssl.create_default_context())
+    else:
+        conn = http.client.HTTPConnection(parts.netloc, timeout=60)
+    try:
+        conn.request("GET", path, headers={"Accept-Encoding": "identity", "User-Agent": "aip-postdeploy-check"})
+        resp = conn.getresponse()
+        return resp.status, [(k.lower(), v) for k, v in resp.getheaders()], resp.read()
+    finally:
+        conn.close()
+
+
+def main(argv):
+    origin = argv[1] if len(argv) > 1 else ORIGIN
+    if origin != ORIGIN and not re.fullmatch(r"http://127\.0\.0\.1:\d{1,5}", origin):
+        print("site postdeploy check: the origin must be the live site (or a loopback server for tests)", file=sys.stderr)
+        return 2
+    manifest_path = Path(argv[2]) if len(argv) > 2 else REPO / "site" / "dist-manifest.json"
+    dist = Path(argv[3]) if len(argv) > 3 else REPO / "site" / "dist"
+    try:
+        reviewed = json.loads(manifest_path.read_text())
+    except (OSError, ValueError) as exc:
+        print(f"site postdeploy check: no reviewed manifest ({exc.__class__.__name__})", file=sys.stderr)
+        return 2
+    invalid = manifest_problem(reviewed)
+    if invalid:  # checked before any request: an empty or partial manifest cannot pass
+        print(f"site postdeploy check: invalid reviewed manifest: {invalid}", file=sys.stderr)
+        return 2
+    problems, seen_headers = [], {}
+    checks = [(rel, route(rel), 200) for rel in sorted(reviewed) if rel != "404.html"]
+    checks.append(("404.html", MISSING, 404))
+    try:
+        for rel, path, want in checks:
+            status, headers, body = fetch(origin, path)
+            if status != want:
+                where = dict(headers).get("location")
+                problems.append(f"{path}: HTTP {status}, expected {want}" + (f" (redirect to {where})" if where else ""))
+                continue
+            if any(k == "set-cookie" for k, _ in headers):
+                problems.append(f"{path}: sets a cookie ({', '.join(v.split('=', 1)[0] for k, v in headers if k == 'set-cookie')})")
+            if hashlib.sha256(body).hexdigest() != reviewed[rel]:
+                text = body.decode("utf-8", "replace")
+                named = sorted({name for marker, name in INJECTION_MARKERS.items() if marker in text
+                                and marker not in (dist / rel).read_text("utf-8", "replace")}) if (dist / rel).exists() else []
+                problems.append(f"{path}: bytes differ from the reviewed build" + (f" ({', '.join(named)})" if named else ""))
+            for k, v in headers:
+                if k in REPORTED_HEADERS:
+                    seen_headers.setdefault(k, set()).add(v)
+    except (OSError, http.client.HTTPException) as exc:
+        print(f"site postdeploy check: could not reach {origin} ({exc.__class__.__name__})", file=sys.stderr)
+        return 2
+    print("site postdeploy check: response headers seen:")
+    for k in REPORTED_HEADERS:
+        print(f"  {k}: {' | '.join(sorted(seen_headers[k])) if k in seen_headers else '(absent)'}")
+    if problems:
+        print("site postdeploy check FAILED:\n- " + "\n- ".join(problems), file=sys.stderr)
+        return 1
+    print(f"site postdeploy check: {len(checks)} path(s) serve the reviewed bytes exactly "
+          f"(manifest sha256 {hashlib.sha256(manifest_path.read_bytes()).hexdigest()}); "
+          f"the missing path gives the reviewed 404 page; no cookie set")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
