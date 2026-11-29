@@ -1005,7 +1005,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
             )),
             // Nothing of an invalid request is shown, not even its ID.
             None => self.say(format!(
-                "* A request from {} was refused as invalid (the peer gets the uniform refusal).",
+                "* A request from {} was refused before your rules were consulted (the peer gets the uniform refusal).",
                 inert(&key.pairing_id)
             )),
         }
@@ -1221,7 +1221,7 @@ mod tests {
             "{out}"
         );
         assert!(
-            out.contains("* A request from pairing-0001 was refused as invalid (the peer gets the uniform refusal)."),
+            out.contains("* A request from pairing-0001 was refused before your rules were consulted (the peer gets the uniform refusal)."),
             "{out}"
         );
         assert!(

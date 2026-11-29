@@ -708,6 +708,34 @@ impl<F: FactSource, R: Rules> Responder<'_, F, R> {
         now: OffsetDateTime,
         task_id: &str,
     ) -> Result<Handled, InboxError> {
+        self.handle_admitted(pairing_id, message, now, task_id)
+            .map(|(handled, _)| handled)
+    }
+
+    /// [`Responder::handle`], and also the type and project of the request if it
+    /// passed step 2 (format, validity, the replay barrier and the claim) and so
+    /// reached the rule table. `None` for a request refused before that: nothing of it
+    /// is to be shown to the owner.
+    pub fn handle_admitted(
+        &mut self,
+        pairing_id: &str,
+        message: &Value,
+        now: OffsetDateTime,
+        task_id: &str,
+    ) -> Result<(Handled, Option<(String, String)>), InboxError> {
+        let mut admitted = None;
+        let handled = self.handle_steps(pairing_id, message, now, task_id, &mut admitted)?;
+        Ok((handled, admitted))
+    }
+
+    fn handle_steps(
+        &mut self,
+        pairing_id: &str,
+        message: &Value,
+        now: OffsetDateTime,
+        task_id: &str,
+        admitted: &mut Option<(String, String)>,
+    ) -> Result<Handled, InboxError> {
         // Step 2: required metadata and format, validity, then the claim.
         let Some(request) = Request::parse(message) else {
             return Ok(Handled::Refuse);
@@ -728,6 +756,7 @@ impl<F: FactSource, R: Rules> Responder<'_, F, R> {
             Claim::LimitReached => return Ok(Handled::Refuse),
             Claim::Claimed => {}
         }
+        *admitted = Some((request.request_type.clone(), request.project.clone()));
 
         // Step 3: the rule table, and nothing else.
         let Some(rule) = self
@@ -847,13 +876,6 @@ pub fn expiry_of(message: &Value) -> Option<OffsetDateTime> {
         .get("expiresAt")?
         .as_str()?;
     OffsetDateTime::parse(stated, &Rfc3339).ok()
-}
-
-/// The type and project of a request that is well formed (every required field present
-/// and valid, the type registered), for the owner's screen; `None` for anything else, so
-/// that nothing a peer sent in an invalid request is shown.
-pub(crate) fn well_formed_scope(message: &Value) -> Option<(String, String)> {
-    Request::parse(message).map(|r| (r.request_type, r.project))
 }
 
 /// The fields of a request this module acts on (section 6).

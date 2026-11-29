@@ -191,3 +191,82 @@ fn a_running_relay_cannot_be_reset_and_a_stopped_one_can() {
     relay.stop();
     assert!(!dir.exists(), "a stopped relay's data was not deleted");
 }
+
+/// A `.relay` that group or others can write is refused, and left as it is: the script
+/// changes neither its mode nor anything in it. In a synthetic repository of its own,
+/// so that the project's `.relay` is not touched.
+#[test]
+fn a_relay_directory_others_can_write_is_refused_and_left_alone() {
+    use std::os::unix::fs::PermissionsExt;
+    let repo_copy = common::scratch("dev-relay-writable");
+    assert!(std::process::Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&repo_copy)
+        .status()
+        .unwrap()
+        .success());
+    std::fs::create_dir_all(repo_copy.join("scripts")).unwrap();
+    std::fs::copy(
+        repo().join("scripts/dev-relay.sh"),
+        repo_copy.join("scripts/dev-relay.sh"),
+    )
+    .unwrap();
+    let relay = repo_copy.join(".relay");
+    std::fs::create_dir_all(relay.join("dev")).unwrap();
+    std::fs::write(relay.join("sentinel"), b"synthetic owner data").unwrap();
+    std::fs::set_permissions(&relay, std::fs::Permissions::from_mode(0o775)).unwrap();
+    let before = contents(&relay);
+    for args in [vec!["--port", "18996"], vec!["reset"]] {
+        let output = std::process::Command::new(repo_copy.join("scripts/dev-relay.sh"))
+            .args(&args)
+            .current_dir(&repo_copy)
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{args:?}: went on: {text}");
+        assert!(text.contains("can be written by group or others"), "{text}");
+    }
+    assert_eq!(
+        std::fs::metadata(&relay).unwrap().permissions().mode() & 0o777,
+        0o775,
+        "the mode was changed"
+    );
+    assert_eq!(contents(&relay), before, ".relay was changed");
+}
+
+/// In a directory the script made, a database path that is a link is refused before the
+/// relay is started, and the link's target is not touched.
+#[test]
+fn a_database_path_that_is_a_link_is_refused() {
+    let n = name("db-link");
+    // A directory of the script's own, without a database yet: a start that stops at a
+    // taken port leaves exactly that.
+    let squatter = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = squatter.local_addr().unwrap().port().to_string();
+    let (status, text) = dev_relay_once(&["--name", &n, "--port", &port]);
+    assert!(
+        !status.success() && text.contains("already in use"),
+        "{text}"
+    );
+    drop(squatter);
+    let dir = leaf(&n);
+    assert!(
+        dir.join(".dev-relay").is_file(),
+        "positive control: the script's own directory"
+    );
+
+    let target = common::scratch("dev-relay-db-target");
+    std::fs::write(target.join("sentinel"), b"synthetic owner data").unwrap();
+    let before = contents(&target);
+    std::os::unix::fs::symlink(&target, dir.join("db")).unwrap();
+    let (status, text) = dev_relay_once(&["--name", &n, "--port", &port]);
+    assert!(!status.success(), "started with a linked database: {text}");
+    assert!(text.contains("db is a link"), "{text}");
+    assert!(!text.contains("local relay ready"), "{text}");
+    assert_eq!(contents(&target), before, "the link's target was changed");
+
+    std::fs::remove_file(dir.join("db")).unwrap();
+    let (status, text) = dev_relay_once(&["--name", &n, "reset"]);
+    assert!(status.success(), "{text}");
+    forget(&n);
+}

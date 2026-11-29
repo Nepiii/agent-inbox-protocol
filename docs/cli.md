@@ -53,10 +53,11 @@ listing: after a new alert, type `held` again before using it.
 
 What becomes of each reply is printed when it happens: sent, refused, destroyed
 (expired, or its pairing is gone), or "handed over, but not confirmed" (see Limits). A
-request that is refused without a reply being composed (for example by your rules)
-gets the uniform refusal without being held, and is shown as one line with its request
-ID, peer, type and project only. A request refused as invalid is shown with its peer
-alone: nothing it contains is shown.
+request that reached your rules and is refused there (or later, without a reply being
+composed) gets the uniform refusal without being held, and is shown as one line with
+its request ID, peer, type and project only. A request refused before your rules were
+consulted (malformed, outside its validity, or older than the replay barrier) is shown
+with its peer alone: nothing it contains is shown.
 
 ## Secrets
 

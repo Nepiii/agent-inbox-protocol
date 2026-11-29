@@ -72,6 +72,10 @@ lock="$root/$name.lock"
 [ -e .relay ] || mkdir -m 700 .relay 2>/dev/null || [ -d .relay ] || fail "cannot create .relay"
 [ ! -L .relay ] && [ -d .relay ] && [ "$(stat -c %u .relay)" = "$(id -u)" ] \
   || fail ".relay is a link, not a directory or not yours; nothing done"
+# Nobody else may be able to replace what is checked below it. Its mode is not changed
+# here: that is the owner's decision.
+[ $(( 0$(stat -c %a .relay) & 022 )) = 0 ] \
+  || fail ".relay can be written by group or others (mode $(stat -c %a .relay)); make it 700 or 755 first (chmod go-w .relay); nothing done"
 own_dir "$root"
 [ ! -L "$lock" ] || fail "$lock is a link; nothing done"
 umask 077
@@ -115,11 +119,18 @@ scripts/test-relay.sh >/dev/null
 binary="$PWD/.relay/tuwunel/tuwunel"
 config="$leaf/tuwunel.toml"
 [ ! -L "$config" ] || fail "$config is a link; nothing written"
+# The database directory handed to the relay: absent (the relay makes it) or a real
+# directory of yours.
+db="$leaf/db"
+if [ -e "$db" ] || [ -L "$db" ]; then
+  [ ! -L "$db" ] && [ -d "$db" ] && [ "$(stat -c %u "$db")" = "$(id -u)" ] \
+    || fail "$db is a link, not a directory or not yours; nothing done"
+fi
 rm -f -- "$config"
 ( set -C; cat > "$config" ) <<EOF
 [global]
 server_name = "relay.test"
-database_path = "$leaf/db"
+database_path = "$db"
 address = ["127.0.0.1"]
 port = $port
 allow_registration = true

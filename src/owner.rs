@@ -875,13 +875,13 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
         }
         let now = (self.clock)();
         let task_id = (self.task_ids)();
-        let handled = {
+        let (handled, admitted) = {
             let mut responder = Responder {
                 facts: &self.facts,
                 rules: &self.rules,
                 markers: &mut self.markers,
             };
-            responder.handle(pairing_id, message, now, &task_id)?
+            responder.handle_admitted(pairing_id, message, now, &task_id)?
         };
         Ok(match handled {
             Handled::NoResponse => Admitted::NoResponse,
@@ -896,15 +896,14 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
                 // The request's own deadline only if R3 accepted it; otherwise short.
                 let not_after = crate::inbox::answer_deadline(message, now);
                 if self.desk.refuse(pairing_id, request_id, not_after) {
-                    // For the owner's screen: type and project only of a well-formed
-                    // request (validated, registered type); nothing of an invalid one.
+                    // For the owner's screen: type and project only of a request that
+                    // passed step 2 and reached the rule table; nothing of one refused
+                    // before that (malformed, outside its validity, behind the barrier).
                     if self.refused.len() >= MAX_REFUSALS_KEPT {
                         self.refused.remove(0);
                     }
-                    self.refused.push((
-                        ItemKey::new(pairing_id, request_id),
-                        crate::inbox::well_formed_scope(message),
-                    ));
+                    self.refused
+                        .push((ItemKey::new(pairing_id, request_id), admitted));
                 }
                 Admitted::Refused
             }
