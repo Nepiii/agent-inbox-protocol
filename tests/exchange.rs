@@ -1581,6 +1581,33 @@ async fn a_store_directory_open_to_others_is_not_opened() {
         assert_eq!(tap.calls().len(), asked, "the relay was asked");
     }
     assert!(!parent.join("new-store").exists(), "created behind a link");
+
+    // A file of the store that also has a name outside it: refused before the store
+    // or the relay is used; with that name gone, the store opens again.
+    let database = std::fs::read_dir(fresh.join("crypto"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| p.extension().is_some_and(|x| x == "sqlite3"))
+        .expect("the store has no database file");
+    let elsewhere = open_dir.join("copy-of-the-database");
+    std::fs::hard_link(&database, &elsewhere).unwrap();
+    let asked = tap.calls().len();
+    let refused = Agent::open(
+        tap.clone(),
+        &account.user_id,
+        &account.device_id,
+        &fresh,
+        &common::passphrase(),
+        Some(&account.password),
+    )
+    .await;
+    assert!(
+        matches!(&refused, Err(AgentError::State(why)) if why.contains("another name")),
+        "opened, or refused for another reason"
+    );
+    assert_eq!(tap.calls().len(), asked, "the relay was asked");
+    std::fs::remove_file(&elsewhere).unwrap();
+    drop(open(&account, &tap, &fresh).await);
 }
 
 /// If the replay mark cannot be written, the message is not handed on and the agent

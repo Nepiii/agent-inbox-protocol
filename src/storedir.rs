@@ -17,7 +17,8 @@
 //! 3. Missing directories of the path are created for the owner only (mode 0700).
 //! 4. The store directory must belong to the current user and give group and others no
 //!    access at all; everything in it must belong to the current user and be a plain
-//!    file or directory (no links).
+//!    file or directory: no symbolic links, and no file with a second name (a hard
+//!    link) anywhere.
 //! 5. Only then is the library's own directory created, also mode 0700.
 //!
 //! The rule for the directories above the store: going up from the store, the
@@ -178,6 +179,16 @@ fn check(dir: &Path, me: u32, owner_of: OwnerOf<'_>) -> Result<(), String> {
             if owner_of(&path, &meta) != me || !(meta.is_file() || meta.is_dir()) {
                 return Err(format!(
                     "{} was not made by the current user, or is not a plain file or directory",
+                    path.display()
+                ));
+            }
+            // A second name for a file can be anywhere on the same file system, outside
+            // the checked tree, and whoever reaches it there can change the file. A
+            // store has no reason to link its files, so any file with another name is
+            // refused.
+            if meta.is_file() && meta.nlink() != 1 {
+                return Err(format!(
+                    "{} has another name elsewhere (a hard link); a store's files must not",
                     path.display()
                 ));
             }
@@ -473,5 +484,32 @@ mod tests {
             refused.contains("not a plain file or directory"),
             "{refused}"
         );
+    }
+
+    /// A file of the store that has a second name is refused, wherever that name is:
+    /// outside the store (here in a directory others can write) or inside it. With the
+    /// other name gone the store is accepted again (positive control).
+    #[test]
+    fn a_store_file_with_a_second_name_is_refused() {
+        let root = private("hardlink");
+        let store = root.join("store");
+        prepare(&store).unwrap();
+        let wal = store.join("crypto").join("db.sqlite3-wal");
+        std::fs::write(&wal, "synthetic").unwrap();
+        check(&store, me(), &real_owner).unwrap();
+        let open = root.join("open");
+        std::fs::create_dir(&open).unwrap();
+        chmod(&open, 0o777);
+        for other_name in [open.join("wal"), store.join("state.json")] {
+            std::fs::hard_link(&wal, &other_name).unwrap();
+            let refused = check(&store, me(), &real_owner).unwrap_err();
+            assert!(
+                refused.contains("another name"),
+                "{}: {refused}",
+                other_name.display()
+            );
+            std::fs::remove_file(&other_name).unwrap();
+        }
+        check(&store, me(), &real_owner).unwrap();
     }
 }
