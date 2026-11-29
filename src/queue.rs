@@ -145,6 +145,14 @@ impl Queue {
         self.entries().len()
     }
 
+    /// True while the entry with this transaction ID is stored and not being removed:
+    /// it may still be delivered.
+    pub fn holds(&self, txn_id: &str) -> bool {
+        self.entries()
+            .iter()
+            .any(|e| e.event.txn_id == txn_id && e.leaving.is_none())
+    }
+
     /// The oldest entry for which a delivery may be begun at `now`: not due, not being
     /// removed, and of a pairing that is not gone. To be asked immediately before the
     /// delivery is begun, with the time as it then is.

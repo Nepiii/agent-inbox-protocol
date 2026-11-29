@@ -33,8 +33,9 @@ use crate::{
     agent::Claimed,
     envelope::{REPLY_EXT, REQUEST_EXT},
     inbox::{load_facts, MarkerStore, MemoryFacts, Rule, RuleTable},
-    owner::{Arrival, Command, Console, Outcome, Owner},
+    owner::{AgentEvent, Arrival, Command, Console, Outcome, Owner},
     release::{AlertSurface, HeldSummary, ItemKey, Released},
+    requester::{GrantEnd, GrantSpec},
     transport::Method,
     Acceptance, Agent, HttpTransport, Invite, Transport, TransportError,
 };
@@ -609,6 +610,8 @@ pub struct Terminal<R, W> {
     shown: std::collections::BTreeSet<(ItemKey, u64)>,
     /// A command that still needs a line of text.
     waiting: Option<Waiting>,
+    /// The grant whose preview was asked for, until it is shown.
+    previewing: Option<GrantSpec>,
 }
 
 enum Waiting {
@@ -622,6 +625,10 @@ enum Waiting {
         project: String,
         minutes: i64,
     },
+    /// `grant` asked for the purpose.
+    GrantPurpose(GrantSpec),
+    /// The preview was shown; `yes` makes exactly this grant.
+    GrantConfirm(GrantSpec),
 }
 
 const HELP: &str = "\
@@ -636,6 +643,11 @@ Commands:
   rules                         list the rules
   peers                         list the pairings
   revoke <peer>                 revoke a pairing, now
+  grant <peer> <minutes> <asks> <template>[,<template>...]
+                                let your agent ask with these templates; the
+                                purpose is asked for, then confirmed
+  grants                        list your agent's grants
+  ungrant <grant>               end a grant, now
   quit                          stop (held replies are destroyed)";
 
 impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
@@ -646,6 +658,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
             listed: Vec::new(),
             shown: std::collections::BTreeSet::new(),
             waiting: None,
+            previewing: None,
         }
     }
 
@@ -703,6 +716,18 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                     message,
                 });
             }
+            Some(Waiting::GrantPurpose(mut spec)) => {
+                spec.purpose = line.to_owned();
+                self.previewing = Some(spec.clone());
+                return Some(Command::PreviewGrant(spec));
+            }
+            Some(Waiting::GrantConfirm(spec)) => {
+                if line.trim() == "yes" {
+                    return Some(Command::Grant(spec));
+                }
+                self.say("Nothing was granted.");
+                return None;
+            }
             None => {}
         }
         let words: Vec<&str> = line.split_whitespace().collect();
@@ -718,6 +743,24 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
             ["rules"] => Some(Command::Rules),
             ["peers"] => Some(Command::Peers),
             ["revoke", peer] => Some(Command::Revoke((*peer).to_owned())),
+            ["grants"] => Some(Command::Grants),
+            ["ungrant", grant] => Some(Command::EndGrant((*grant).to_owned())),
+            ["grant", peer, minutes, asks, templates] => {
+                let (Ok(minutes), Ok(max_asks)) = (minutes.parse::<i64>(), asks.parse::<u32>())
+                else {
+                    self.say("grant <peer> <minutes> <asks> <template>[,<template>...]");
+                    return None;
+                };
+                self.waiting = Some(Waiting::GrantPurpose(GrantSpec {
+                    peer: (*peer).to_owned(),
+                    templates: templates.split(',').map(str::to_owned).collect(),
+                    purpose: String::new(),
+                    max_asks,
+                    minutes,
+                }));
+                self.say("Purpose of this grant, for you (one line, never sent):");
+                None
+            }
             ["show", n] => match self.listed(n) {
                 Some(key) => Some(Command::Review(key)),
                 None => {
@@ -809,6 +852,26 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
         }
         self.listed = held.into_iter().map(|item| item.key).collect();
     }
+}
+
+/// The owner's message on ending a grant (agent requester G7): exactly how many of its
+/// questions are still queued, until when, and how to stop them.
+fn grant_end_line(end: &GrantEnd) -> String {
+    let mut line = match (end.queued, end.latest) {
+        (0, _) | (_, None) => "Grant ended. No question asked under it is waiting for delivery.".to_owned(),
+        (n, Some(latest)) => format!(
+            "Grant ended. {n} question(s) asked under it are already encrypted and queued for {peer} and may still be delivered until {until}; revoke {peer} to stop them.",
+            peer = inert(&end.peer),
+            until = latest.format(&Rfc3339).unwrap_or_default()
+        ),
+    };
+    if end.uncertain > 0 {
+        line.push_str(&format!(
+            " {} question(s)' outcome is not known: it may or may not have been encrypted, and it will not be sent again by this inbox.",
+            end.uncertain
+        ));
+    }
+    line
 }
 
 fn outcome_word(released: Released) -> &'static str {
@@ -937,8 +1000,50 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
                 }
             }
             Outcome::Released(released) => self.say(outcome_word(released)),
+            Outcome::GrantPreview(lines) => {
+                for line in &lines {
+                    self.say(inert(line));
+                }
+                // Only what was shown, in full, can be confirmed.
+                if let Some(spec) = self.previewing.take() {
+                    self.waiting = Some(Waiting::GrantConfirm(spec));
+                    self.say("Type yes to grant exactly this, anything else to cancel:");
+                }
+            }
+            Outcome::Granted(grant) => self.say(format!(
+                "Granted {}: {} / {} with {}, {} ask(s), until {}.",
+                grant.id,
+                inert(&grant.peer),
+                inert(&grant.project),
+                inert(&grant.templates.join(",")),
+                grant.max_asks,
+                grant.expires_at.format(&Rfc3339).unwrap_or_default()
+            )),
+            Outcome::Grants(grants) => {
+                if grants.is_empty() {
+                    self.say("No grants: your agent cannot ask anything.");
+                }
+                for g in grants {
+                    self.say(format!(
+                        "{}: {} / {} / {} with {}, {} of {} ask(s) left, until {} ({})",
+                        g.id,
+                        inert(&g.peer),
+                        inert(&g.request_type),
+                        inert(&g.project),
+                        inert(&g.templates.join(",")),
+                        g.asks_left(),
+                        g.max_asks,
+                        g.expires_at.format(&Rfc3339).unwrap_or_default(),
+                        inert(&g.purpose)
+                    ));
+                }
+            }
+            Outcome::GrantEnded(end) => self.say(grant_end_line(&end)),
             Outcome::Done => self.say("Done."),
-            Outcome::Failed(why) => self.say(format!("Not done: {}", inert(&why))),
+            Outcome::Failed(why) => {
+                self.previewing = None;
+                self.say(format!("Not done: {}", inert(&why)))
+            }
         }
     }
 
@@ -1009,6 +1114,38 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
                 inert(&key.pairing_id)
             )),
         }
+    }
+
+    /// Identifiers only, never question or answer text (agent requester H5, AR8).
+    fn agent_event(&mut self, event: AgentEvent) {
+        let line = match event {
+            AgentEvent::Asked {
+                grant,
+                pairing_id,
+                request_type,
+                project,
+                request_id,
+            } => format!(
+                "* Your agent asked {} ({} / {}) under {}, request {}.",
+                inert(&pairing_id),
+                inert(&request_type),
+                inert(&project),
+                inert(&grant),
+                inert(&request_id)
+            ),
+            AgentEvent::HandedOff { request_id } => {
+                format!("* The answer to request {} was handed to your agent.", inert(&request_id))
+            }
+            AgentEvent::LateAnswerDiscarded { request_id } => format!(
+                "* An answer to request {} arrived after your agent's handle ended; it was discarded.",
+                inert(&request_id)
+            ),
+            AgentEvent::Uncertain { request_id } => format!(
+                "* Request {} of your agent: the outcome is not known. It may or may not have been encrypted, and it will not be sent again.",
+                inert(&request_id)
+            ),
+        };
+        self.say(line);
     }
 
     fn unsent(&mut self, pairing_id: &str, request_id: &str, why: &str) {

@@ -10,8 +10,12 @@ use std::{cell::RefCell, collections::VecDeque, path::PathBuf, rc::Rc};
 
 use agent_inbox::{
     inbox::{load_facts, Decision, MarkerStore, MemoryFacts, ReadLog, Rule, RuleTable, ValidFact},
-    owner::{Answer, Channel, Command, Console, Incoming, Line, Outcome, Owner},
+    owner::{
+        AgentCall, AgentEvent, AgentReply, AgentRequest, Answer, Channel, Command, Console,
+        Incoming, Line, Outcome, Owner,
+    },
     release::{AlertSurface, Approved, Handoff, ItemKey, NotCommitted, Outbox, Refusal, Released},
+    requester::{AgentError, AnswerStatus, Final, GrantSpec, Requester, Templates},
 };
 use serde_json::{json, Value};
 use time::{format_description::well_known::Rfc3339, Duration, OffsetDateTime};
@@ -114,6 +118,16 @@ struct Wire {
     requests_down: bool,
     /// The owner's requests that were committed, as (pairing, request ID).
     asked: Vec<(String, String)>,
+    /// The agent's requests that were taken and stored, in full.
+    taken: Vec<Value>,
+    /// While set: an agent's commit waits before its take (the relay round-trips).
+    before_take_stalled: bool,
+    /// While set: an agent's commit waits after its take (encryption and storage).
+    after_take_stalled: bool,
+    /// If set: an agent's commit fails after its take (storage failed).
+    after_take_fails: bool,
+    /// Takes the check refused.
+    declined: usize,
     /// Answers taken in, waiting for the owner.
     arrivals: Vec<agent_inbox::owner::Arrival>,
     /// `unsupported` answers staged on the line, as (pairing, request ID, deadline).
@@ -256,11 +270,44 @@ impl Channel for Recorder {
         self.wire.borrow_mut().asked.push((pairing.to_owned(), id));
         Ok(())
     }
+    async fn request_once(
+        &mut self,
+        pairing: &str,
+        message: &Value,
+        take: impl FnOnce() -> bool,
+    ) -> agent_inbox::owner::TakeResult {
+        use agent_inbox::owner::{TakeResult, Unsent};
+        let _ = pairing;
+        if self.wire.borrow().requests_down {
+            return TakeResult::NotTaken(Unsent::NotNow("relay down".into()));
+        }
+        while_stalled(|| self.wire.borrow().before_take_stalled).await;
+        if !take() {
+            self.wire.borrow_mut().declined += 1;
+            return TakeResult::Declined;
+        }
+        while_stalled(|| self.wire.borrow().after_take_stalled).await;
+        if self.wire.borrow().after_take_fails {
+            return TakeResult::Failed("the store write failed".into());
+        }
+        let id = message["messageId"].as_str().unwrap_or_default().to_owned();
+        self.wire.borrow_mut().taken.push(message.clone());
+        TakeResult::Stored(Some(id))
+    }
     fn arrived(&mut self) -> Vec<agent_inbox::owner::Arrival> {
         std::mem::take(&mut self.wire.borrow_mut().arrivals)
     }
     fn peers(&self) -> Vec<agent_inbox::owner::Peer> {
-        Vec::new()
+        let state = if self.wire.borrow().revoked {
+            "revoked"
+        } else {
+            "active"
+        };
+        vec![agent_inbox::owner::Peer {
+            pairing_id: PEER.into(),
+            user_id: "@agent-b:relay.example".into(),
+            state,
+        }]
     }
 }
 
@@ -353,10 +400,14 @@ struct Script {
     arrived: Vec<agent_inbox::owner::Arrival>,
     settled: Vec<(OffsetDateTime, ItemKey, Released)>,
     refused: Vec<(ItemKey, Option<(String, String)>)>,
+    events: Vec<(OffsetDateTime, AgentEvent)>,
     clock: Clock,
 }
 
 impl Console for Script {
+    fn agent_event(&mut self, event: AgentEvent) {
+        self.events.push((self.clock.now(), event));
+    }
     fn arrived(&mut self, arrival: agent_inbox::owner::Arrival) {
         self.arrived.push(arrival);
     }
@@ -391,6 +442,8 @@ struct Bench {
     arrived: Vec<agent_inbox::owner::Arrival>,
     /// Refusals the loop reported to the console, in the last run.
     refused: Vec<(ItemKey, Option<(String, String)>)>,
+    /// What the loop told the owner about the agent, in the last run.
+    events: Vec<(OffsetDateTime, AgentEvent)>,
 }
 
 fn bench(name: &str) -> Bench {
@@ -427,6 +480,7 @@ fn bench(name: &str) -> Bench {
         settled: Vec::new(),
         arrived: Vec::new(),
         refused: Vec::new(),
+        events: Vec::new(),
     }
 }
 
@@ -472,6 +526,7 @@ impl Bench {
             arrived: Vec::new(),
             settled: Vec::new(),
             refused: Vec::new(),
+            events: Vec::new(),
             clock,
         };
         self.owner
@@ -480,6 +535,7 @@ impl Bench {
         self.settled = script.settled;
         self.arrived = script.arrived;
         self.refused = script.refused;
+        self.events = script.events;
         script.answers
     }
 }
@@ -1578,4 +1634,508 @@ async fn a_refusal_shows_type_and_project_only_for_a_request_that_reached_the_ru
         b.read.lock().unwrap().is_empty(),
         "a fact was read for a refused request"
     );
+}
+
+// ---- the agent requester interface (docs/spec/v0.1/agent-requester.md) ------------------
+
+/// The harness account of these tests (configuration C: the owner's own, in a real run).
+const HARNESS: u32 = 4242;
+
+/// A bench that serves agents with the example templates. Returns the sender of the
+/// endpoint's calls, for calls made while the loop runs.
+fn agent_bench(name: &str) -> (Bench, tokio::sync::mpsc::UnboundedSender<AgentCall>) {
+    let mut b = bench(name);
+    let (templates, rejected) = Templates::load(&example("templates"));
+    assert!(rejected.is_empty());
+    let mut n = 0u32;
+    let requester = Requester::new(templates, move || {
+        n += 1;
+        format!("{n:032x}")
+    });
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    b.owner.serve_agents(requester, HARNESS, rx);
+    (b, tx)
+}
+
+/// The session's flag; cleared to end the session as the endpoint would.
+fn open(b: &mut Bench, session: u64) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+    let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    b.owner.agent(AgentCall {
+        session,
+        caller_uid: HARNESS,
+        request: AgentRequest::Opened(flag.clone()),
+        reply: None,
+    });
+    flag
+}
+
+fn agent_call(
+    session: u64,
+    caller_uid: u32,
+    request: AgentRequest,
+) -> (AgentCall, tokio::sync::oneshot::Receiver<AgentReply>) {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    (
+        AgentCall {
+            session,
+            caller_uid,
+            request,
+            reply: Some(tx),
+        },
+        rx,
+    )
+}
+
+fn call(b: &mut Bench, session: u64, caller_uid: u32, request: AgentRequest) -> AgentReply {
+    let (c, mut rx) = agent_call(session, caller_uid, request);
+    b.owner.agent(c);
+    rx.try_recv().expect("an agent call is answered at once")
+}
+
+fn ask_seed(grant: &str) -> AgentRequest {
+    AgentRequest::Ask {
+        grant: grant.into(),
+        template: "delivery-date".into(),
+        inputs: json!({ "item": "seed" }).as_object().unwrap().clone(),
+    }
+}
+
+fn spec(minutes: i64, max_asks: u32) -> GrantSpec {
+    GrantSpec {
+        peer: PEER.into(),
+        templates: vec!["delivery-date".into()],
+        purpose: "Plan the planting week".into(),
+        max_asks,
+        minutes,
+    }
+}
+
+async fn grant(b: &mut Bench, minutes: i64, max_asks: u32) -> String {
+    let answers = b
+        .run(vec![
+            (START, Command::Grant(spec(minutes, max_asks))),
+            (START, Command::Stop),
+        ])
+        .await;
+    match &answers[0].1 {
+        Outcome::Granted(g) => g.id.clone(),
+        other => panic!("not granted: {other:?}"),
+    }
+}
+
+fn asked(reply: AgentReply) -> String {
+    match reply {
+        AgentReply::Asked { handle, .. } => handle,
+        other => panic!("not asked: {other:?}"),
+    }
+}
+
+/// Default deny, every bound of the grant, and the control that a granted ask is sent
+/// with exactly the template's text, type and project.
+#[tokio::test(start_paused = true)]
+async fn agents_ask_only_within_a_grant() {
+    let (mut b, _tx) = agent_bench("agent-deny");
+    open(&mut b, 1);
+    let denied = AgentReply::Error(AgentError::NotPermitted);
+    assert_eq!(
+        call(&mut b, 1, HARNESS, ask_seed("g-none")),
+        denied,
+        "no grant: default deny"
+    );
+    let g = grant(&mut b, 60, 1).await;
+    // Another account, a session that was never opened, a template outside the grant.
+    assert_eq!(call(&mut b, 1, HARNESS + 1, ask_seed(&g)), denied);
+    assert_eq!(call(&mut b, 2, HARNESS, ask_seed(&g)), denied);
+    let other = AgentRequest::Ask {
+        grant: g.clone(),
+        template: "invoice-status".into(),
+        inputs: json!({ "invoice": "INV-7", "date": "2030-02-01" })
+            .as_object()
+            .unwrap()
+            .clone(),
+    };
+    assert_eq!(call(&mut b, 1, HARNESS, other), denied);
+    b.owner.settle().await;
+    assert!(b.wire.borrow().taken.is_empty(), "nothing was sent");
+    // Control: within the grant it reaches the peer, as the filled-in template.
+    asked(call(&mut b, 1, HARNESS, ask_seed(&g)));
+    b.owner.settle().await;
+    let taken = b.wire.borrow().taken.clone();
+    assert_eq!(taken.len(), 1);
+    assert_eq!(
+        taken[0]["parts"][0]["text"],
+        "What delivery date did we agree for the seed order?"
+    );
+    let ext = &taken[0]["metadata"]["urn:agent-inbox:v0:request"];
+    assert_eq!(
+        (ext["type"].as_str(), ext["project"].as_str()),
+        (Some("fact.lookup"), Some(PROJECT))
+    );
+    assert!(
+        !taken[0].to_string().contains("Plan the planting week"),
+        "the purpose stays local"
+    );
+    // No ask left, then an ended grant and a revoked pairing.
+    assert_eq!(
+        call(&mut b, 1, HARNESS, ask_seed(&g)),
+        denied,
+        "no ask left"
+    );
+    let g2 = grant(&mut b, 60, 5).await;
+    b.run(vec![
+        (START, Command::EndGrant(g2.clone())),
+        (START, Command::Stop),
+    ])
+    .await;
+    assert_eq!(
+        call(&mut b, 1, HARNESS, ask_seed(&g2)),
+        denied,
+        "ended grant"
+    );
+    let g3 = grant(&mut b, 60, 5).await;
+    b.owner.revoke(PEER).await.unwrap();
+    assert_eq!(
+        call(&mut b, 1, HARNESS, ask_seed(&g3)),
+        denied,
+        "revoked pairing"
+    );
+    b.owner.settle().await;
+    assert_eq!(b.wire.borrow().taken.len(), 1, "only the control was sent");
+    // The responder was not consulted for any of it.
+    assert!(b.read.lock().unwrap().is_empty(), "no fact was read");
+}
+
+/// The grant expires naturally: its questions are cut to its end, and asks are refused.
+#[tokio::test(start_paused = true)]
+async fn a_grant_bounds_the_deadline_and_expires() {
+    let (mut b, _tx) = agent_bench("agent-expiry");
+    open(&mut b, 1);
+    let g = grant(&mut b, 30, 5).await;
+    let AgentReply::Asked { expires_at, .. } = call(&mut b, 1, HARNESS, ask_seed(&g)) else {
+        panic!("not asked");
+    };
+    assert_eq!(
+        expires_at,
+        at(START) + Duration::minutes(30),
+        "1440 minutes cut to the grant's 30"
+    );
+    b.clock.go_to("2030-02-12T10:31:00Z").await;
+    assert_eq!(
+        call(&mut b, 1, HARNESS, ask_seed(&g)),
+        AgentReply::Error(AgentError::NotPermitted)
+    );
+}
+
+/// Each of these, between the ask and its take, drops the ask: nothing is encrypted and
+/// the use stays counted. Run while the commit waits before its take.
+#[tokio::test(start_paused = true)]
+async fn before_the_take_an_end_drops_the_ask() {
+    for case in [
+        "grant-ended",
+        "session-ended",
+        "pairing-revoked",
+        "deadline-passed",
+    ] {
+        let (mut b, tx) = agent_bench(&format!("agent-before-{case}"));
+        let flag = open(&mut b, 1);
+        let minutes = if case == "deadline-passed" { 3 } else { 60 };
+        let g = grant(&mut b, minutes, 5).await;
+        let handle = asked(call(&mut b, 1, HARNESS, ask_seed(&g)));
+        b.wire.borrow_mut().before_take_stalled = true;
+        let wire = b.wire.clone();
+        let flag2 = flag.clone();
+        let clock = b.clock;
+        let end_at = "2030-02-12T10:02:00Z";
+        let mut commands = vec![];
+        match case {
+            "grant-ended" => commands.push((end_at, Command::EndGrant(g.clone()))),
+            "pairing-revoked" => commands.push((end_at, Command::Revoke(PEER.into()))),
+            _ => {}
+        }
+        commands.push(("2030-02-12T10:10:00Z", Command::Stop));
+        let _ = &tx;
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                tokio::task::spawn_local(async move {
+                    clock.go_to(end_at).await;
+                    if case == "session-ended" {
+                        flag2.store(false, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    clock.go_to("2030-02-12T10:05:00Z").await;
+                    wire.borrow_mut().before_take_stalled = false;
+                });
+                b.run(commands).await
+            })
+            .await;
+        assert!(
+            b.wire.borrow().taken.is_empty(),
+            "{case}: nothing was encrypted"
+        );
+        let status = call(
+            &mut b,
+            1,
+            HARNESS,
+            AgentRequest::Answer {
+                handle: handle.clone(),
+            },
+        );
+        let want = if case == "deadline-passed" {
+            AgentReply::Answer(AnswerStatus::Final(Final::Expired))
+        } else {
+            AgentReply::Error(if case == "session-ended" {
+                AgentError::NotPermitted
+            } else {
+                AgentError::UnknownHandle
+            })
+        };
+        // A deadline that came first gives `expired` while the grant is live; here the
+        // grant (3 minutes) also ended, and an ended grant gives `unknown-handle` (H2a).
+        let want = if case == "deadline-passed" {
+            AgentReply::Error(AgentError::UnknownHandle)
+        } else {
+            want
+        };
+        assert_eq!(status, want, "{case}");
+    }
+}
+
+/// Observed after the take, an end does not undo it: the commit is not dropped, and the
+/// owner's message on ending the grant counts the stored question.
+#[tokio::test(start_paused = true)]
+async fn after_the_take_the_question_stands_and_is_counted() {
+    let (mut b, _tx) = agent_bench("agent-after-take");
+    open(&mut b, 1);
+    let g = grant(&mut b, 60, 5).await;
+    asked(call(&mut b, 1, HARNESS, ask_seed(&g)));
+    b.wire.borrow_mut().after_take_stalled = true;
+    let wire = b.wire.clone();
+    let clock = b.clock;
+    let answers = tokio::task::LocalSet::new()
+        .run_until(async {
+            tokio::task::spawn_local(async move {
+                clock.go_to("2030-02-12T10:05:00Z").await;
+                wire.borrow_mut().after_take_stalled = false;
+            });
+            b.run(vec![
+                ("2030-02-12T10:02:00Z", Command::EndGrant(g.clone())),
+                ("2030-02-12T10:06:00Z", Command::Stop),
+            ])
+            .await
+        })
+        .await;
+    assert_eq!(b.wire.borrow().taken.len(), 1, "the take stood");
+    let (when, ended) = &answers[0];
+    assert!(
+        *when >= at("2030-02-12T10:05:00Z"),
+        "the end waited for the take to settle"
+    );
+    match ended {
+        Outcome::GrantEnded(end) => {
+            assert_eq!((end.queued, end.uncertain), (1, 0));
+            assert_eq!(end.latest, Some(at(START) + Duration::minutes(60)));
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+/// A failure after the take, seen by the running process: `uncertain` once, the owner is
+/// told, nothing is resubmitted, and the grant-end message reports it separately.
+#[tokio::test(start_paused = true)]
+async fn a_failed_storage_is_uncertain_and_never_retried() {
+    let (mut b, _tx) = agent_bench("agent-uncertain");
+    open(&mut b, 1);
+    let g = grant(&mut b, 60, 5).await;
+    let handle = asked(call(&mut b, 1, HARNESS, ask_seed(&g)));
+    b.wire.borrow_mut().after_take_fails = true;
+    b.run(vec![("2030-02-12T10:02:00Z", Command::Stop)]).await;
+    assert!(b
+        .events
+        .iter()
+        .any(|(_, e)| matches!(e, AgentEvent::Uncertain { .. })));
+    b.wire.borrow_mut().after_take_fails = false;
+    b.owner.settle().await;
+    assert!(b.wire.borrow().taken.is_empty(), "not resubmitted");
+    assert_eq!(
+        call(
+            &mut b,
+            1,
+            HARNESS,
+            AgentRequest::Answer {
+                handle: handle.clone()
+            }
+        ),
+        AgentReply::Answer(AnswerStatus::Final(Final::Uncertain))
+    );
+    assert_eq!(
+        call(&mut b, 1, HARNESS, AgentRequest::Answer { handle }),
+        AgentReply::Error(AgentError::UnknownHandle)
+    );
+}
+
+fn reply_to(id: &str, outcome: &str) -> agent_inbox::owner::Arrival {
+    agent_inbox::owner::Arrival {
+        pairing_id: PEER.into(),
+        in_reply_to: id.into(),
+        task: Some(json!({
+            "id": "task-9",
+            "status": { "state": "TASK_STATE_COMPLETED" },
+            "artifacts": [{ "artifactId": "a", "parts": [{ "text": "Due on 2030-03-01." }],
+                "metadata": { "urn:agent-inbox:v0:reply": { "provenance": [
+                    { "source": "order-log", "project": PROJECT, "recordedAt": "2030-02-10T09:30:00Z" }
+                ]}}}],
+            "metadata": { "urn:agent-inbox:v0:reply": { "inReplyTo": id, "outcome": outcome } }
+        })),
+    }
+}
+
+/// The answer reaches the handle that asked, once; the owner sees ids only.
+#[tokio::test(start_paused = true)]
+async fn the_answer_reaches_its_handle_once() {
+    let (mut b, _tx) = agent_bench("agent-answer");
+    open(&mut b, 1);
+    open(&mut b, 2);
+    let g = grant(&mut b, 60, 5).await;
+    let handle = asked(call(&mut b, 1, HARNESS, ask_seed(&g)));
+    b.owner.settle().await;
+    let id = b.wire.borrow().taken[0]["messageId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        call(
+            &mut b,
+            1,
+            HARNESS,
+            AgentRequest::Answer {
+                handle: handle.clone()
+            }
+        ),
+        AgentReply::Answer(AnswerStatus::Pending)
+    );
+    b.wire.borrow_mut().arrivals.push(reply_to(&id, "answer"));
+    b.wire.borrow_mut().news.push_back((vec![], false));
+    b.run(vec![("2030-02-12T10:02:00Z", Command::Stop)]).await;
+    assert!(
+        b.arrived.is_empty(),
+        "an agent's answer is not shown to the owner as text"
+    );
+    // Another session's caller gets nothing; the asking session gets it once.
+    assert_eq!(
+        call(
+            &mut b,
+            2,
+            HARNESS,
+            AgentRequest::Answer {
+                handle: handle.clone()
+            }
+        ),
+        AgentReply::Error(AgentError::UnknownHandle)
+    );
+    let AgentReply::Answer(AnswerStatus::Final(Final::Answered(statements))) = call(
+        &mut b,
+        1,
+        HARNESS,
+        AgentRequest::Answer {
+            handle: handle.clone(),
+        },
+    ) else {
+        panic!("no answer");
+    };
+    assert_eq!(statements[0].text, "Due on 2030-03-01.");
+    assert_eq!(statements[0].source, "order-log");
+    assert_eq!(
+        call(&mut b, 1, HARNESS, AgentRequest::Answer { handle }),
+        AgentReply::Error(AgentError::UnknownHandle),
+        "spent"
+    );
+    let printed: Vec<String> = b.events.iter().map(|(_, e)| format!("{e:?}")).collect();
+    assert!(
+        printed.iter().all(|e| !e.contains("Due on")),
+        "no answer text: {printed:?}"
+    );
+}
+
+/// A late answer, after the handle ended, is discarded with an ids-only line; after a
+/// restart the same answer is dropped unseen.
+#[tokio::test(start_paused = true)]
+async fn late_answers_are_discarded() {
+    let (mut b, _tx) = agent_bench("agent-late");
+    let flag = open(&mut b, 1);
+    let g = grant(&mut b, 60, 5).await;
+    asked(call(&mut b, 1, HARNESS, ask_seed(&g)));
+    b.owner.settle().await;
+    let id = b.wire.borrow().taken[0]["messageId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    flag.store(false, std::sync::atomic::Ordering::SeqCst);
+    b.owner.agent(AgentCall {
+        session: 1,
+        caller_uid: HARNESS,
+        request: AgentRequest::Ended,
+        reply: None,
+    });
+    b.wire.borrow_mut().arrivals.push(reply_to(&id, "answer"));
+    b.wire.borrow_mut().news.push_back((vec![], false));
+    b.run(vec![("2030-02-12T10:02:00Z", Command::Stop)]).await;
+    let late: Vec<AgentEvent> = b
+        .events
+        .iter()
+        .map(|(_, e)| e.clone())
+        .filter(|e| !matches!(e, AgentEvent::Asked { .. }))
+        .collect();
+    assert_eq!(
+        late,
+        vec![AgentEvent::LateAnswerDiscarded {
+            request_id: id.clone()
+        }]
+    );
+    // A restarted owner knows nothing of the ask: dropped unseen, no line.
+    let (mut fresh, _tx) = agent_bench("agent-late-restart");
+    fresh
+        .wire
+        .borrow_mut()
+        .arrivals
+        .push(reply_to(&id, "answer"));
+    fresh.wire.borrow_mut().news.push_back((vec![], false));
+    fresh
+        .run(vec![("2030-02-12T10:02:00Z", Command::Stop)])
+        .await;
+    assert!(fresh.events.is_empty() && fresh.arrived.is_empty());
+}
+
+/// The agent's open questions and the owner's share the one limit.
+#[tokio::test(start_paused = true)]
+async fn agent_and_owner_share_the_open_question_limit() {
+    let (mut b, _tx) = agent_bench("agent-limit");
+    open(&mut b, 1);
+    let mut grants = Vec::new();
+    for _ in 0..2 {
+        grants.push(grant(&mut b, 60, 50).await);
+    }
+    b.wire.borrow_mut().requests_down = true;
+    let mut accepted = 0;
+    for n in 0..70 {
+        match call(&mut b, 1, HARNESS, ask_seed(&grants[n / 50])) {
+            AgentReply::Asked { .. } => accepted += 1,
+            AgentReply::Error(AgentError::TooManyOpen) => break,
+            other => panic!("{other:?}"),
+        }
+    }
+    assert_eq!(accepted, agent_inbox::owner::MAX_QUESTIONS);
+    let mut message = billing("req-owner");
+    message["metadata"]["urn:agent-inbox:v0:request"]["expiresAt"] = json!(DEADLINE);
+    let answers = b
+        .run(vec![
+            (
+                START,
+                Command::Ask {
+                    pairing_id: PEER.into(),
+                    message,
+                },
+            ),
+            (START, Command::Stop),
+        ])
+        .await;
+    assert!(matches!(&answers[0].1, Outcome::Failed(why) if why.contains("too many")));
 }

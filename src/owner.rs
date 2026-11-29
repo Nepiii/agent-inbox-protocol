@@ -25,6 +25,10 @@ use crate::{
         AlertSurface, Desk, HeldSummary, ItemKey, Outbox, OwnerDecision, ReleaseError, Released,
         Review, World,
     },
+    requester::{
+        AgentError, AnswerStatus, ArrivalFate, Final, Grant, GrantEnd, GrantSpec, Requester,
+        Templates,
+    },
 };
 
 /// What became of each held reply when the desk was settled.
@@ -60,6 +64,16 @@ pub trait Channel: Outbox {
         pairing_id: &str,
         message: &Value,
     ) -> impl Future<Output = Result<(), Unsent>>;
+    /// Commits an agent's request (agent requester G5, G6). `take` is called once, at
+    /// the take, immediately before encryption and after every relay round-trip of the
+    /// commit; if it returns `false`, nothing is encrypted. After a take that was
+    /// allowed, nothing is retried, whatever happens.
+    fn request_once(
+        &mut self,
+        pairing_id: &str,
+        message: &Value,
+        take: impl FnOnce() -> bool,
+    ) -> impl Future<Output = TakeResult>;
     /// Replies and acknowledgements that were taken in since this was last called.
     fn arrived(&mut self) -> Vec<Arrival>;
     /// The pairings of this channel and the state of each, for a listing.
@@ -73,6 +87,19 @@ pub enum Unsent {
     NotNow(String),
     /// It will not be sent: the pairing is not active, or the request has expired.
     Never(String),
+}
+
+/// What became of an agent's request at its take.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TakeResult {
+    /// The check at the take refused it; nothing was encrypted.
+    Declined,
+    /// It was not taken: nothing was encrypted.
+    NotTaken(Unsent),
+    /// Taken and stored as undelivered ciphertext, under this queue identifier.
+    Stored(Option<String>),
+    /// Taken, then encryption or storage failed: the outcome is not known.
+    Failed(String),
 }
 
 /// An authenticated answer to a request this owner sent.
@@ -129,6 +156,12 @@ pub trait Line: Clone {
     fn changed_since(&self, seen: u64) -> impl Future<Output = ()>;
     /// True from the moment a pairing is revoked or halted.
     fn gone(&self, pairing_id: &str) -> bool;
+    /// True while the stored entry with this identifier may still be delivered. A line
+    /// that cannot tell says `true`, so that an owner is never told a question is no
+    /// longer waiting when it might be.
+    fn holds(&self, _queue_id: &str) -> bool {
+        true
+    }
 }
 
 /// What [`Owner::admit`] made of a request, before anything is handed over.
@@ -206,6 +239,15 @@ pub enum Command {
     PutFact(Box<ValidFact>),
     RemoveFact(String),
     Revoke(String),
+    /// What a grant would allow, to show the owner before confirming it (agent requester
+    /// G1). Nothing is granted.
+    PreviewGrant(GrantSpec),
+    /// Makes the grant, after the owner confirmed what [`Command::PreviewGrant`] showed.
+    Grant(GrantSpec),
+    /// Lists the live grants.
+    Grants,
+    /// Ends a grant at once.
+    EndGrant(String),
     /// Ends [`Owner::run`].
     Stop,
 }
@@ -228,6 +270,71 @@ pub enum Outcome {
     /// reply, or of the refusal after a decline) is made by the loop; what becomes of
     /// it is reported through [`Console::settled`].
     Decided,
+    /// What a grant would allow, line by line (agent requester G1).
+    GrantPreview(Vec<String>),
+    Granted(Grant),
+    Grants(Vec<Grant>),
+    /// A grant ended: what of it may still be delivered (G7).
+    GrantEnded(GrantEnd),
+}
+
+/// One call of the agent harness, from the endpoint (agent requester section 6). It is
+/// its own type: nothing here can name an owner [`Command`].
+pub struct AgentCall {
+    /// The session: one verified connection of the bridge (AR6).
+    pub session: u64,
+    /// The caller's UID, as the kernel reported it for the connection (AR3).
+    pub caller_uid: u32,
+    pub request: AgentRequest,
+    /// Where the result goes. `None` for the session's opening and end.
+    pub reply: Option<tokio::sync::oneshot::Sender<AgentReply>>,
+}
+
+pub enum AgentRequest {
+    /// A session began. The flag is cleared by the endpoint the moment its connection
+    /// breaks, so that a take sees it at once (G5).
+    Opened(std::sync::Arc<std::sync::atomic::AtomicBool>),
+    Grants,
+    Ask {
+        grant: String,
+        template: String,
+        inputs: serde_json::Map<String, Value>,
+    },
+    Answer {
+        handle: String,
+    },
+    /// The session ended (AR6).
+    Ended,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum AgentReply {
+    Grants(Vec<Value>),
+    Asked {
+        handle: String,
+        expires_at: OffsetDateTime,
+    },
+    Answer(AnswerStatus),
+    Error(AgentError),
+}
+
+/// What the owner is told about the agent's use of its grants: identifiers only, never
+/// question or answer text (H5, AR8).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AgentEvent {
+    Asked {
+        grant: String,
+        pairing_id: String,
+        request_type: String,
+        project: String,
+        request_id: String,
+    },
+    /// The answer to this request was handed to the agent.
+    HandedOff { request_id: String },
+    /// An answer arrived for an agent question whose handle had ended: discarded.
+    LateAnswerDiscarded { request_id: String },
+    /// Encryption or storage failed after the take: the outcome is not known (G6).
+    Uncertain { request_id: String },
 }
 
 /// Where the owner's commands come from and where the answers go.
@@ -248,6 +355,8 @@ pub trait Console {
     /// example one the rules refuse), and `None` for an invalid one, of which nothing is
     /// to be shown but the pairing.
     fn refused(&mut self, _key: &ItemKey, _scope: Option<(&str, &str)>) {}
+    /// Something the owner is told about the agent's use of its grants.
+    fn agent_event(&mut self, _event: AgentEvent) {}
 }
 
 /// The most refusals kept for [`Console::refused`] between two turns of the loop.
@@ -279,6 +388,19 @@ pub struct Owner<A: AlertSurface, C: Channel> {
     refused: Vec<(ItemKey, Option<(String, String)>)>,
     clock: Box<dyn Fn() -> OffsetDateTime>,
     task_ids: Box<dyn FnMut() -> String>,
+    /// The agent requester interface: templates, grants, handles (in memory only).
+    requester: Requester,
+    /// The UID grants are made for: the configured harness account. `None` when no
+    /// endpoint is served; then no grant can be made.
+    harness_uid: Option<u32>,
+    /// Live sessions of the endpoint, each with the flag its connection clears.
+    sessions: std::collections::BTreeMap<u64, std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    /// Set from the moment an agent's take was allowed until its commit returns: the
+    /// loop does not drop that commit for anything but a deadline.
+    agent_taking: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    agent_events: Vec<AgentEvent>,
+    /// The endpoint's calls, until the loop takes them.
+    agent_calls: Option<tokio::sync::mpsc::UnboundedReceiver<AgentCall>>,
 }
 
 impl<A: AlertSurface, C: Channel> Owner<A, C> {
@@ -311,7 +433,38 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
             channel,
             clock: Box::new(clock),
             task_ids: Box::new(task_ids),
+            requester: Requester::new(Templates::default(), crate::requester::os_random),
+            harness_uid: None,
+            sessions: std::collections::BTreeMap::new(),
+            agent_taking: std::sync::Arc::default(),
+            agent_events: Vec::new(),
+            agent_calls: None,
         }
+    }
+
+    /// Serves the agent requester interface for `harness_uid`, with these templates,
+    /// taking calls from `calls` (the endpoint). Must be called before the loop runs;
+    /// grants and handles start empty. The calls are served by the loop, one at a time,
+    /// beside the owner's commands.
+    pub fn serve_agents(
+        &mut self,
+        requester: Requester,
+        harness_uid: u32,
+        calls: tokio::sync::mpsc::UnboundedReceiver<AgentCall>,
+    ) {
+        self.requester = requester;
+        self.harness_uid = Some(harness_uid);
+        self.agent_calls = Some(calls);
+    }
+
+    /// Serves one agent call outside the loop (for programs that do not run
+    /// [`Owner::run`], and for tests).
+    pub fn agent(&mut self, call: AgentCall) {
+        self.serve_agent(call);
+    }
+
+    pub fn requester(&self) -> &Requester {
+        &self.requester
     }
 
     pub fn alerts(&self) -> &A {
@@ -361,7 +514,24 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
             .retain(|(pairing, message)| live(pairing, crate::inbox::expiry_of(message)));
         self.asked
             .retain(|(pairing, _), until| live(pairing, Some(*until)));
+        self.expire_agents(now);
         destroyed
+    }
+
+    /// The requester side's part of `expire`: grants of a pairing that is gone end with
+    /// it, and what is due ends.
+    fn expire_agents(&mut self, now: OffsetDateTime) {
+        let gone: Vec<String> = self
+            .requester
+            .grants(now)
+            .into_iter()
+            .map(|g| g.peer)
+            .filter(|p| self.line.gone(p))
+            .collect();
+        for pairing in gone {
+            self.requester.pairing_gone(&pairing);
+        }
+        self.requester.expire(now);
     }
 
     /// The owner's questions not yet committed (their text is held in memory).
@@ -375,6 +545,7 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
             .iter()
             .filter_map(|(_, message)| crate::inbox::expiry_of(message))
             .chain(self.asked.values().copied())
+            .chain(self.requester.next_deadline())
             .min()
     }
 
@@ -405,7 +576,181 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
         };
         let settled = self.desk.reevaluate(&world, &mut self.channel).await;
         self.send_asks().await;
+        self.send_agent_asks().await;
         settled
+    }
+
+    /// Takes the agent's accepted asks, oldest first (agent requester G5, G6). Each is
+    /// checked again at its take, on a fresh clock; a take that was allowed is never
+    /// repeated. Stops at the first ask the relay could not take now.
+    async fn send_agent_asks(&mut self) {
+        while let Some(take) = self.requester.next_take() {
+            let live = |sessions: &std::collections::BTreeMap<
+                u64,
+                std::sync::Arc<std::sync::atomic::AtomicBool>,
+            >,
+                        s: u64| {
+                sessions
+                    .get(&s)
+                    .is_some_and(|f| f.load(std::sync::atomic::Ordering::SeqCst))
+            };
+            let now = (self.clock)();
+            let active = !self.line.gone(&take.pairing);
+            if !self
+                .requester
+                .may_take(&take.handle, now, |s| live(&self.sessions, s), active)
+            {
+                self.requester.never_taken(&take.handle, now);
+                continue;
+            }
+            let allowed = std::cell::Cell::new(false);
+            let result = {
+                let (requester, sessions, clock, line) =
+                    (&self.requester, &self.sessions, &self.clock, &self.line);
+                let taking = self.agent_taking.clone();
+                let handle = take.handle.clone();
+                let pairing = take.pairing.clone();
+                let check = || {
+                    let ok = requester.may_take(
+                        &handle,
+                        clock(),
+                        |s| live(sessions, s),
+                        !line.gone(&pairing),
+                    );
+                    if ok {
+                        taking.store(true, std::sync::atomic::Ordering::SeqCst);
+                        allowed.set(true);
+                    }
+                    ok
+                };
+                self.channel
+                    .request_once(&take.pairing, &take.message, check)
+                    .await
+            };
+            self.agent_taking
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+            let now = (self.clock)();
+            if allowed.get() {
+                self.requester.taken(&take.handle);
+            }
+            match result {
+                TakeResult::Stored(queue_id) => self.requester.stored(&take.handle, queue_id),
+                TakeResult::Failed(_) => {
+                    self.requester.failed(&take.handle);
+                    self.agent_events.push(AgentEvent::Uncertain {
+                        request_id: take.request_id.clone(),
+                    });
+                }
+                TakeResult::Declined | TakeResult::NotTaken(Unsent::Never(_)) => {
+                    self.requester.never_taken(&take.handle, now);
+                }
+                TakeResult::NotTaken(Unsent::NotNow(_)) => {
+                    self.requester.not_taken_now(&take.handle);
+                    return;
+                }
+            }
+        }
+    }
+
+    fn session_live(&self, session: u64) -> bool {
+        self.sessions
+            .get(&session)
+            .is_some_and(|f| f.load(std::sync::atomic::Ordering::SeqCst))
+    }
+
+    /// Serves one call of the agent harness. Nothing here waits for the relay.
+    fn serve_agent(&mut self, call: AgentCall) {
+        self.expire();
+        let now = (self.clock)();
+        let AgentCall {
+            session,
+            caller_uid,
+            request,
+            reply,
+        } = call;
+        // Only the configured harness account is ever served (AR3).
+        let permitted_caller = self.harness_uid == Some(caller_uid);
+        let answer = match request {
+            AgentRequest::Opened(flag) => {
+                if permitted_caller {
+                    self.sessions.insert(session, flag);
+                }
+                return;
+            }
+            AgentRequest::Ended => {
+                self.sessions.remove(&session);
+                self.requester.end_session(session);
+                return;
+            }
+            _ if !permitted_caller || !self.session_live(session) => {
+                AgentReply::Error(AgentError::NotPermitted)
+            }
+            AgentRequest::Grants => AgentReply::Grants(self.requester.grants_for(caller_uid, now)),
+            AgentRequest::Ask {
+                grant,
+                template,
+                inputs,
+            } => {
+                let line = &self.line;
+                let peers = self.channel.peers();
+                let active = |p: &str| {
+                    !line.gone(p)
+                        && peers
+                            .iter()
+                            .any(|peer| peer.pairing_id == p && peer.state == "active")
+                };
+                let open_elsewhere = self.asks.len() + self.asked.len();
+                match self.requester.ask(
+                    caller_uid,
+                    session,
+                    &grant,
+                    &template,
+                    &inputs,
+                    now,
+                    active,
+                    open_elsewhere,
+                    MAX_QUESTIONS,
+                ) {
+                    Ok((handle, expires_at)) => {
+                        if let Some((grant, pairing_id, request_id)) =
+                            self.requester.describe_handle(&handle)
+                        {
+                            let t = self.requester.templates().get(&template);
+                            self.agent_events.push(AgentEvent::Asked {
+                                grant,
+                                pairing_id,
+                                request_type: t.map(|t| t.request_type.clone()).unwrap_or_default(),
+                                project: t.map(|t| t.project.clone()).unwrap_or_default(),
+                                request_id,
+                            });
+                        }
+                        AgentReply::Asked { handle, expires_at }
+                    }
+                    Err(e) => AgentReply::Error(e),
+                }
+            }
+            AgentRequest::Answer { handle } => {
+                let request_id = self.requester.describe_handle(&handle).map(|d| d.2);
+                match self.requester.answer(caller_uid, session, &handle, now) {
+                    Ok(status) => {
+                        if let (
+                            AnswerStatus::Final(
+                                Final::Answered(_) | Final::NoFacts | Final::Refused,
+                            ),
+                            Some(request_id),
+                        ) = (&status, request_id)
+                        {
+                            self.agent_events.push(AgentEvent::HandedOff { request_id });
+                        }
+                        AgentReply::Answer(status)
+                    }
+                    Err(e) => AgentReply::Error(e),
+                }
+            }
+        };
+        if let Some(reply) = reply {
+            let _ = reply.send(answer);
+        }
     }
 
     /// Commits the owner's own requests that are waiting. One that cannot be committed
@@ -446,6 +791,7 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
     /// is gone when this returns. Returns the held replies that were destroyed.
     pub async fn revoke(&mut self, pairing_id: &str) -> Result<Vec<ItemKey>, OwnerError> {
         let revoked = self.channel.revoke(pairing_id).await;
+        self.requester.pairing_gone(pairing_id);
         // Whatever the channel reported: what is held for a pairing that is gone is
         // destroyed, its stored ciphertext is deleted, and the rest is settled.
         let destroyed = self.expire();
@@ -509,6 +855,7 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
     ) {
         enum Woke<N> {
             Command(Option<Command>),
+            Agent(Option<AgentCall>),
             News(Result<N, String>),
             Due,
             Pause,
@@ -519,6 +866,9 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
         let mut held = self.desk.deadlines();
         let mut outcomes = self.desk.outcomes();
         let committing = self.desk.committing();
+        let agent_taking = self.agent_taking.clone();
+        // The endpoint's calls. When it closes, no more are awaited.
+        let mut calls = self.agent_calls.take();
         // The relay is left alone until these times after it failed to answer.
         let mut listen_after: Option<OffsetDateTime> = None;
         let mut deliver_after: Option<OffsetDateTime> = None;
@@ -537,6 +887,9 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
             }
             for (key, scope) in std::mem::take(&mut self.refused) {
                 console.refused(&key, scope.as_ref().map(|(t, p)| (t.as_str(), p.as_str())));
+            }
+            for event in std::mem::take(&mut self.agent_events) {
+                console.agent_event(event);
             }
             let now = (self.clock)();
             listen_after = listen_after.filter(|t| now < *t);
@@ -573,8 +926,15 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
                 // that could not be handed over before is handed over now.
                 let settling = self.settle();
                 let reported = outcomes.changed();
-                let (mut due, mut pause, mut command) =
-                    (pin!(due), pin!(pause), pin!(console.next()));
+                // `recv` may be dropped and called again without losing a call.
+                let call = async {
+                    match calls.as_mut() {
+                        Some(calls) => calls.recv().await,
+                        None => std::future::pending().await,
+                    }
+                };
+                let (mut due, mut pause, mut command, mut call) =
+                    (pin!(due), pin!(pause), pin!(console.next()), pin!(call));
                 let (mut news, mut delivering, mut settling, mut reported) =
                     (pin!(news), pin!(delivering), pin!(settling), pin!(reported));
                 let mut settled = false;
@@ -587,7 +947,10 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
                     // moment until it ends nothing but a deadline may stop it: not a
                     // command, news, a pause or an outcome reported earlier in the same
                     // pass. A reply dropped then would be lost as uncertain.
-                    let taken = || committing.load(std::sync::atomic::Ordering::SeqCst);
+                    let taken = || {
+                        committing.load(std::sync::atomic::Ordering::SeqCst)
+                            || agent_taking.load(std::sync::atomic::Ordering::SeqCst)
+                    };
                     // A hand-over taken in an earlier poll is finished first.
                     if !settled && taken() {
                         if settling.as_mut().poll(cx).is_ready() {
@@ -603,6 +966,9 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
                     // hand-over is started.
                     if let Poll::Ready(c) = command.as_mut().poll(cx) {
                         return Poll::Ready(Woke::Command(c));
+                    }
+                    if let Poll::Ready(c) = call.as_mut().poll(cx) {
+                        return Poll::Ready(Woke::Agent(c));
                     }
                     if !settled && settling.as_mut().poll(cx).is_ready() {
                         settled = true;
@@ -638,8 +1004,13 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
                         console
                             .refused(&key, scope.as_ref().map(|(t, p)| (t.as_str(), p.as_str())));
                     }
+                    for event in std::mem::take(&mut self.agent_events) {
+                        console.agent_event(event);
+                    }
                     return;
                 }
+                Woke::Agent(None) => calls = None,
+                Woke::Agent(Some(call)) => self.serve_agent(call),
                 Woke::Command(Some(command)) => {
                     // No command waits for the relay: it changes local state, and the
                     // hand-overs that follow from it are made by `settle`, beside
@@ -708,6 +1079,18 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
                     for arrival in self.channel.arrived() {
                         if self.solicited(&arrival) {
                             console.arrived(arrival);
+                            continue;
+                        }
+                        // Otherwise it may answer an agent's question (H2b). Anything
+                        // else is dropped unseen, as before.
+                        let now = (self.clock)();
+                        if let ArrivalFate::Discarded { request_id } = self.requester.arrival(
+                            &arrival.pairing_id,
+                            &arrival.in_reply_to,
+                            arrival.task.as_ref(),
+                            now,
+                        ) {
+                            console.agent_event(AgentEvent::LateAnswerDiscarded { request_id });
                         }
                     }
                     // Whatever became of the taking-in, `unsupported` answers it staged
@@ -747,7 +1130,7 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
             } => {
                 // Bounded: every open question counts, waiting to be committed or
                 // waiting for an answer (each is in `asked` from the start).
-                if self.asked.len() >= MAX_QUESTIONS {
+                if self.asked.len() + self.requester.open() >= MAX_QUESTIONS {
                     return Outcome::Failed("too many questions are open".into());
                 }
                 let until = crate::inbox::expiry_of(&message).filter(|t| now < *t);
@@ -824,14 +1207,53 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
             // it is destroyed, and its stored ciphertext is due at once.
             Command::Revoke(pairing_id) => {
                 let revoked = self.channel.revoke(&pairing_id).await;
+                self.requester.pairing_gone(&pairing_id);
                 self.expire();
                 match revoked {
                     Ok(()) => Outcome::Done,
                     Err(e) => Outcome::Failed(e),
                 }
             }
+            Command::PreviewGrant(spec) => {
+                let active = self.pairing_is_active(&spec.peer);
+                match (
+                    self.harness_uid,
+                    self.requester.describe_grant(&spec, active),
+                ) {
+                    (None, _) => Outcome::Failed("no agent endpoint is being served".into()),
+                    (_, Ok(lines)) => Outcome::GrantPreview(lines),
+                    (_, Err(why)) => Outcome::Failed(why.into()),
+                }
+            }
+            Command::Grant(spec) => {
+                let active = self.pairing_is_active(&spec.peer);
+                let Some(uid) = self.harness_uid else {
+                    return Outcome::Failed("no agent endpoint is being served".into());
+                };
+                match self.requester.create_grant(&spec, uid, now, active) {
+                    Ok(grant) => Outcome::Granted(grant),
+                    Err(why) => Outcome::Failed(why.into()),
+                }
+            }
+            Command::Grants => Outcome::Grants(self.requester.grants(now)),
+            Command::EndGrant(id) => {
+                let line = &self.line;
+                match self.requester.end_grant(&id, |q| line.holds(q), now) {
+                    Some(end) => Outcome::GrantEnded(end),
+                    None => Outcome::Failed("no such grant".into()),
+                }
+            }
             Command::Stop => Outcome::Done,
         }
+    }
+
+    fn pairing_is_active(&self, pairing_id: &str) -> bool {
+        !self.line.gone(pairing_id)
+            && self
+                .channel
+                .peers()
+                .iter()
+                .any(|p| p.pairing_id == pairing_id && p.state == "active")
     }
 
     // ---- requests -----------------------------------------------------------------------
