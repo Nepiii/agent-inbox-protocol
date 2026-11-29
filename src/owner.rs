@@ -245,6 +245,10 @@ pub trait Console {
     fn unsent(&mut self, _pairing_id: &str, _request_id: &str, _why: &str) {}
 }
 
+/// The most of the owner's own questions that may be open at one time, waiting to be
+/// committed or waiting for an answer.
+pub const MAX_QUESTIONS: usize = 64;
+
 /// How long the loop leaves the relay alone after it failed to answer.
 const RELAY_PAUSE: time::Duration = time::Duration::seconds(5);
 
@@ -258,6 +262,10 @@ pub struct Owner<A: AlertSurface, C: Channel> {
     line: C::Line,
     /// Requests of this owner that are not committed yet.
     asks: Vec<(String, Value)>,
+    /// Requests of this owner that were committed and may still be answered, as
+    /// (pairing, request ID) with the request's deadline. Only an answer that matches
+    /// one of these is passed to the console.
+    asked: std::collections::BTreeMap<(String, String), OffsetDateTime>,
     /// Requests that will not be sent, until the console is told.
     unsent: Vec<(String, String, String)>,
     clock: Box<dyn Fn() -> OffsetDateTime>,
@@ -288,6 +296,7 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
             alerts,
             line,
             asks: Vec::new(),
+            asked: std::collections::BTreeMap::new(),
             unsent: Vec::new(),
             channel,
             clock: Box::new(clock),
@@ -329,9 +338,50 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
     /// Destroys every held reply whose deadline is reached or whose pairing is revoked
     /// or halted. Local: nothing is sent and the channel is not used.
     pub fn expire(&mut self) -> Vec<ItemKey> {
-        let mut destroyed = self.desk.expire((self.clock)());
+        let now = (self.clock)();
+        let mut destroyed = self.desk.expire(now);
         destroyed.extend(self.desk.discard(|pairing| self.line.gone(pairing)));
+        // The owner's own questions, waiting or asked, go at their deadline and with
+        // their pairing, like everything else.
+        let line = &self.line;
+        let live = |pairing: &str, until: Option<OffsetDateTime>| {
+            !line.gone(pairing) && until.is_some_and(|t| now < t)
+        };
+        self.asks
+            .retain(|(pairing, message)| live(pairing, crate::inbox::expiry_of(message)));
+        self.asked
+            .retain(|(pairing, _), until| live(pairing, Some(*until)));
         destroyed
+    }
+
+    /// The owner's questions not yet committed (their text is held in memory).
+    pub fn pending_questions(&self) -> usize {
+        self.asks.len()
+    }
+
+    /// The earliest deadline of the owner's own questions, waiting or asked.
+    fn asks_due(&self) -> Option<OffsetDateTime> {
+        self.asks
+            .iter()
+            .filter_map(|(_, message)| crate::inbox::expiry_of(message))
+            .chain(self.asked.values().copied())
+            .min()
+    }
+
+    /// Passes on only an answer to a question this owner asked that peer and that has
+    /// not expired; the reply ends the question. Anything else is dropped unseen.
+    fn solicited(&mut self, arrival: &Arrival) -> bool {
+        let key = (arrival.pairing_id.clone(), arrival.in_reply_to.clone());
+        let now = (self.clock)();
+        match self.asked.get(&key) {
+            Some(until) if now < *until => {
+                if arrival.task.is_some() {
+                    self.asked.remove(&key);
+                }
+                true
+            }
+            _ => false,
+        }
     }
 
     /// Puts every held reply through the gate on current state and a fresh clock reading.
@@ -364,6 +414,9 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
                 Err(Unsent::NotNow(_)) => self.asks.push(asked),
                 Err(Unsent::Never(why)) => {
                     let request_id = message["messageId"].as_str().unwrap_or_default();
+                    // It will never be sent, so it will never be answered.
+                    self.asked
+                        .remove(&(pairing_id.clone(), request_id.to_owned()));
                     self.unsent.push((pairing_id, request_id.to_owned(), why));
                 }
             }
@@ -475,8 +528,9 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
             let now = (self.clock)();
             listen_after = listen_after.filter(|t| now < *t);
             deliver_after = deliver_after.filter(|t| now < *t);
+            let asks_due = self.asks_due();
             let woke = {
-                let due = reached(&mut held, &line, &sleep_until);
+                let due = reached(&mut held, &line, asks_due, &sleep_until);
                 let pause = async {
                     match [listen_after, deliver_after].into_iter().flatten().min() {
                         Some(t) => sleep_until(t).await,
@@ -584,11 +638,12 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
                     // ciphertext stored by it), held replies and stored ciphertext that
                     // are due are destroyed while the taking-in goes on.
                     let taken = {
+                        let asks_due = self.asks_due();
                         let mut taking = pin!(self.channel.take_in(news));
                         loop {
                             let seen = line.version();
                             let woken = {
-                                let due = reached(&mut held, &line, &sleep_until);
+                                let due = reached(&mut held, &line, asks_due, &sleep_until);
                                 let changed = line.changed_since(seen);
                                 let (mut due, mut changed) = (pin!(due), pin!(changed));
                                 std::future::poll_fn(|cx| {
@@ -611,6 +666,15 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
                             owe_staged(&mut self.desk, &line, now);
                             self.desk.expire(now);
                             self.desk.discard(|pairing| line.gone(pairing));
+                            // The owner's own questions, too (their text is in memory).
+                            let live = |pairing: &str, until: Option<OffsetDateTime>| {
+                                !line.gone(pairing) && until.is_some_and(|t| now < t)
+                            };
+                            self.asks.retain(|(pairing, message)| {
+                                live(pairing, crate::inbox::expiry_of(message))
+                            });
+                            self.asked
+                                .retain(|(pairing, _), until| live(pairing, Some(*until)));
                             let mut pruning = pin!(line.prune());
                             let finished = std::future::poll_fn(|cx| {
                                 if let Poll::Ready(taken) = taking.as_mut().poll(cx) {
@@ -625,7 +689,9 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
                         }
                     };
                     for arrival in self.channel.arrived() {
-                        console.arrived(arrival);
+                        if self.solicited(&arrival) {
+                            console.arrived(arrival);
+                        }
                     }
                     // Whatever became of the taking-in, `unsupported` answers it staged
                     // are owed now, with the deadline fixed when they were seen.
@@ -662,6 +728,19 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
                 pairing_id,
                 message,
             } => {
+                // Bounded: every open question counts, waiting to be committed or
+                // waiting for an answer (each is in `asked` from the start).
+                if self.asked.len() >= MAX_QUESTIONS {
+                    return Outcome::Failed("too many questions are open".into());
+                }
+                let until = crate::inbox::expiry_of(&message).filter(|t| now < *t);
+                let request_id = message["messageId"].as_str().unwrap_or_default().to_owned();
+                let (Some(until), false) = (until, self.line.gone(&pairing_id)) else {
+                    return Outcome::Failed("the question has no valid deadline or pairing".into());
+                };
+                // Asked from this moment: an answer can come as soon as a commit has
+                // gone through, also before this loop has noted that it did.
+                self.asked.insert((pairing_id.clone(), request_id), until);
                 self.asks.push((pairing_id, message));
                 Outcome::Done
             }
@@ -920,11 +999,12 @@ fn owe_staged<L: Line>(desk: &mut Desk, line: &L, now: OffsetDateTime) {
 async fn reached<L: Line, S: Future<Output = ()>>(
     held: &mut tokio::sync::watch::Receiver<Option<OffsetDateTime>>,
     line: &L,
+    asks: Option<OffsetDateTime>,
     sleep_until: &impl Fn(OffsetDateTime) -> S,
 ) {
     loop {
         let seen = line.version();
-        let due = [*held.borrow_and_update(), line.next_deadline()]
+        let due = [*held.borrow_and_update(), line.next_deadline(), asks]
             .into_iter()
             .flatten()
             .min();

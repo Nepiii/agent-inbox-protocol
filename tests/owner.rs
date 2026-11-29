@@ -110,6 +110,12 @@ struct Wire {
     slow_disk: Option<std::time::Duration>,
     /// When stored ciphertext was deleted.
     pruned_at: Vec<OffsetDateTime>,
+    /// While set: the owner's own requests cannot be committed now.
+    requests_down: bool,
+    /// The owner's requests that were committed, as (pairing, request ID).
+    asked: Vec<(String, String)>,
+    /// Answers taken in, waiting for the owner.
+    arrivals: Vec<agent_inbox::owner::Arrival>,
     /// `unsupported` answers staged on the line, as (pairing, request ID, deadline).
     staged: Vec<(String, String, OffsetDateTime)>,
     /// If set: taking in stages this `unsupported` answer, with this deadline, before
@@ -238,11 +244,20 @@ impl Channel for Recorder {
         wire.version.send_modify(|v| *v += 1);
         Ok(())
     }
-    async fn request(&mut self, _: &str, _: &Value) -> Result<(), agent_inbox::owner::Unsent> {
+    async fn request(
+        &mut self,
+        pairing: &str,
+        message: &Value,
+    ) -> Result<(), agent_inbox::owner::Unsent> {
+        if self.wire.borrow().requests_down {
+            return Err(agent_inbox::owner::Unsent::NotNow("relay down".into()));
+        }
+        let id = message["messageId"].as_str().unwrap_or_default().to_owned();
+        self.wire.borrow_mut().asked.push((pairing.to_owned(), id));
         Ok(())
     }
     fn arrived(&mut self) -> Vec<agent_inbox::owner::Arrival> {
-        Vec::new()
+        std::mem::take(&mut self.wire.borrow_mut().arrivals)
     }
     fn peers(&self) -> Vec<agent_inbox::owner::Peer> {
         Vec::new()
@@ -335,11 +350,15 @@ impl Line for Kept {
 struct Script {
     todo: VecDeque<(OffsetDateTime, Command)>,
     answers: Vec<(OffsetDateTime, Outcome)>,
+    arrived: Vec<agent_inbox::owner::Arrival>,
     settled: Vec<(OffsetDateTime, ItemKey, Released)>,
     clock: Clock,
 }
 
 impl Console for Script {
+    fn arrived(&mut self, arrival: agent_inbox::owner::Arrival) {
+        self.arrived.push(arrival);
+    }
     fn settled(&mut self, key: &ItemKey, released: Released) {
         self.settled.push((self.clock.now(), key.clone(), released));
     }
@@ -361,6 +380,8 @@ struct Bench {
     read: ReadLog,
     /// What the loop told the console about replies, in the last run.
     settled: Vec<(OffsetDateTime, ItemKey, Released)>,
+    /// Answers the loop passed to the console, in the last run.
+    arrived: Vec<agent_inbox::owner::Arrival>,
 }
 
 fn bench(name: &str) -> Bench {
@@ -395,6 +416,7 @@ fn bench(name: &str) -> Bench {
         clock,
         read,
         settled: Vec::new(),
+        arrived: Vec::new(),
     }
 }
 
@@ -437,6 +459,7 @@ impl Bench {
         let mut script = Script {
             todo: commands.into_iter().map(|(t, c)| (at(t), c)).collect(),
             answers: Vec::new(),
+            arrived: Vec::new(),
             settled: Vec::new(),
             clock,
         };
@@ -444,6 +467,7 @@ impl Bench {
             .run(&mut script, |when| clock.sleep_until(when))
             .await;
         self.settled = script.settled;
+        self.arrived = script.arrived;
         script.answers
     }
 }
@@ -1004,6 +1028,194 @@ async fn a_revoke_during_one_hand_over_comes_before_the_next() {
     );
     assert_eq!(b.out().len(), 1, "both were sent: {:?}", b.out());
     assert_eq!(b.owner.held().count(), 0);
+}
+
+fn question(id: &str, expires: &str) -> Value {
+    json!({
+        "messageId": id, "role": "ROLE_USER", "parts": [{ "text": "synthetic question" }],
+        "extensions": ["urn:agent-inbox:v0:request"],
+        "metadata": { "urn:agent-inbox:v0:request": {
+            "type": "fact.lookup", "project": PROJECT,
+            "createdAt": START, "expiresAt": expires,
+        }},
+    })
+}
+
+fn answer_to(pairing: &str, id: &str) -> agent_inbox::owner::Arrival {
+    agent_inbox::owner::Arrival {
+        pairing_id: pairing.into(),
+        in_reply_to: id.into(),
+        task: Some(json!({ "metadata": {} })),
+    }
+}
+
+/// Only an answer to a question this owner asked that peer, while the question is
+/// live, reaches the console, and only once. Unsolicited answers, answers from another
+/// pairing, a second answer to the same question, and an answer after the question's
+/// deadline are dropped unseen.
+#[tokio::test(start_paused = true)]
+async fn only_answers_to_live_questions_of_this_owner_reach_the_console() {
+    let mut b = bench("solicited");
+    {
+        let mut wire = b.wire.borrow_mut();
+        wire.later
+            .push_back((at("2030-02-12T10:02:00Z"), Vec::new(), false));
+        wire.later
+            .push_back((at("2030-02-12T10:40:00Z"), Vec::new(), false));
+    }
+    let wire = b.wire.clone();
+    let clock = b.clock;
+    let answers = tokio::task::LocalSet::new()
+        .run_until(async {
+            tokio::task::spawn_local(async move {
+                clock.go_to("2030-02-12T10:01:30Z").await;
+                {
+                    let mut w = wire.borrow_mut();
+                    w.arrivals.push(answer_to(PEER, "req-q1"));
+                    w.arrivals.push(answer_to(PEER, "req-never-asked"));
+                    w.arrivals.push(answer_to("pairing-0002", "req-q1"));
+                    w.arrivals.push(answer_to(PEER, "req-q1"));
+                }
+                clock.go_to("2030-02-12T10:39:00Z").await;
+                // After req-q2's deadline (10:30).
+                wire.borrow_mut().arrivals.push(answer_to(PEER, "req-q2"));
+            });
+            b.run(vec![
+                (
+                    "2030-02-12T10:01:00Z",
+                    Command::Ask {
+                        pairing_id: PEER.into(),
+                        message: question("req-q1", "2030-02-12T11:00:00Z"),
+                    },
+                ),
+                (
+                    "2030-02-12T10:01:00Z",
+                    Command::Ask {
+                        pairing_id: PEER.into(),
+                        message: question("req-q2", "2030-02-12T10:30:00Z"),
+                    },
+                ),
+                ("2030-02-12T10:41:00Z", Command::Stop),
+            ])
+            .await
+        })
+        .await;
+    assert!(
+        answers.iter().all(|(_, o)| matches!(o, Outcome::Done)),
+        "{answers:?}"
+    );
+    let seen: Vec<(String, String)> = b
+        .arrived
+        .iter()
+        .map(|a| (a.pairing_id.clone(), a.in_reply_to.clone()))
+        .collect();
+    assert_eq!(seen, [(PEER.to_owned(), "req-q1".to_owned())]);
+}
+
+/// An answer that arrives while the question's commit is still being repeated (the
+/// first commit went through, the loop was interrupted before it noted that) is still
+/// an answer to a question this owner asked: it reaches the console.
+#[tokio::test(start_paused = true)]
+async fn an_answer_before_the_commit_is_noted_still_reaches_the_console() {
+    let mut b = bench("answer-early");
+    // The relay does not take the owner's requests; the answer arrives anyway (as it
+    // would if an earlier commit had gone through).
+    b.wire.borrow_mut().requests_down = true;
+    let wire = b.wire.clone();
+    let clock = b.clock;
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            tokio::task::spawn_local(async move {
+                clock.go_to("2030-02-12T10:01:30Z").await;
+                let mut w = wire.borrow_mut();
+                w.arrivals.push(answer_to(PEER, "req-q1"));
+                w.news.push_back((Vec::new(), false));
+            });
+            b.run(vec![
+                (
+                    "2030-02-12T10:01:00Z",
+                    Command::Ask {
+                        pairing_id: PEER.into(),
+                        message: question("req-q1", "2030-02-12T11:00:00Z"),
+                    },
+                ),
+                ("2030-02-12T10:03:00Z", Command::Stop),
+            ])
+            .await
+        })
+        .await;
+    assert_eq!(b.arrived.len(), 1, "the answer was dropped as unsolicited");
+}
+
+/// A question that cannot be committed while the relay is down waits in memory only
+/// until its deadline: then it is gone, also while the relay is still down, and it is
+/// not sent when the relay comes back. The number of open questions is bounded.
+#[tokio::test(start_paused = true)]
+async fn an_unsent_question_is_dropped_at_its_deadline_and_open_questions_are_bounded() {
+    let mut b = bench("question-deadline");
+    b.wire.borrow_mut().requests_down = true;
+    let answers = b
+        .run(vec![
+            (
+                "2030-02-12T10:01:00Z",
+                Command::Ask {
+                    pairing_id: PEER.into(),
+                    message: question("req-q1", "2030-02-12T10:10:00Z"),
+                },
+            ),
+            ("2030-02-12T10:02:00Z", Command::Held),
+            ("2030-02-12T10:11:00Z", Command::Stop),
+        ])
+        .await;
+    assert!(matches!(answers[0].1, Outcome::Done));
+    assert_eq!(b.owner.pending_questions(), 0, "kept past its deadline");
+    b.wire.borrow_mut().requests_down = false;
+    assert!(run_until(&mut b, "2030-02-12T10:20:00Z").await);
+    assert!(b.wire.borrow().asked.is_empty(), "sent after its deadline");
+
+    // The bound.
+    let mut b = bench("question-bound");
+    b.wire.borrow_mut().requests_down = true;
+    let max = agent_inbox::owner::MAX_QUESTIONS;
+    let commands: Vec<(String, Command)> = (0..=max)
+        .map(|n| {
+            (
+                "2030-02-12T10:01:00Z".to_owned(),
+                Command::Ask {
+                    pairing_id: PEER.into(),
+                    message: question(&format!("req-{n}"), "2030-02-12T11:00:00Z"),
+                },
+            )
+        })
+        .collect();
+    let mut script: Vec<(&str, Command)> = commands
+        .iter()
+        .map(|(t, c)| (t.as_str(), clone_ask(c)))
+        .collect();
+    script.push(("2030-02-12T10:02:00Z", Command::Stop));
+    let answers = b.run(script).await;
+    assert_eq!(answers.len(), max + 1);
+    assert!(answers[..max]
+        .iter()
+        .all(|(_, o)| matches!(o, Outcome::Done)));
+    assert!(
+        matches!(answers[max].1, Outcome::Failed(_)),
+        "beyond the bound"
+    );
+    assert_eq!(b.owner.pending_questions(), max);
+}
+
+fn clone_ask(command: &Command) -> Command {
+    match command {
+        Command::Ask {
+            pairing_id,
+            message,
+        } => Command::Ask {
+            pairing_id: pairing_id.clone(),
+            message: message.clone(),
+        },
+        _ => unreachable!(),
+    }
 }
 
 /// A request that was received, and is waiting to be handled, when its pairing is

@@ -417,6 +417,58 @@ struct OwnIdentity {
     user_signing_key: String,
 }
 
+/// A store directory that passed the checks of [`crate::storedir`] and is locked for
+/// this process: one writer per store. Nothing in it has been read yet, and no relay
+/// has been asked anything. The files of an owner that live beside the store (its
+/// configuration, rules and facts) are read only under a claim, from [`Claimed::dir`].
+pub struct Claimed {
+    dir: PathBuf,
+    had_keys: bool,
+    lock: std::fs::File,
+}
+
+impl Claimed {
+    /// Checks and locks the store directory `dir`. With `create`, a directory that does
+    /// not exist yet is made for its owner only; without, it must exist.
+    pub fn new(dir: &Path, create: bool) -> Result<Self, AgentError> {
+        // The store's files are read before the passphrase can protect anything, so
+        // the directory must be one nobody else could have written to or can swap.
+        // From here on only the checked path is used, for every file of the store.
+        let exists = std::path::absolute(dir)
+            .map_err(state_err)?
+            .symlink_metadata()
+            .is_ok();
+        if !create && !exists {
+            return Err(AgentError::State(
+                "there is no agent in this directory".into(),
+            ));
+        }
+        let crate::storedir::Prepared { dir, had_keys } =
+            crate::storedir::prepare(dir).map_err(AgentError::State)?;
+        // One writer per store: a second agent on the same directory could admit a
+        // message the first already admitted (T4), so it is refused outright.
+        let lock = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(dir.join("agent.lock"))
+            .map_err(state_err)?;
+        lock.try_lock().map_err(|_| {
+            AgentError::State("this agent's store is already open elsewhere".into())
+        })?;
+        Ok(Self {
+            dir,
+            had_keys,
+            lock,
+        })
+    }
+
+    /// The checked path of the store directory.
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+}
+
 pub struct Agent<T: Transport> {
     transport: Arc<T>,
     machine: OlmMachine,
@@ -453,29 +505,38 @@ impl<T: Transport> Agent<T> {
         passphrase: &str,
         setup_password: Option<&str>,
     ) -> Result<Self, AgentError> {
+        let claimed = Claimed::new(dir, true)?;
+        Self::open_claimed(
+            claimed,
+            transport,
+            user_id,
+            device_id,
+            passphrase,
+            setup_password,
+        )
+        .await
+    }
+
+    /// [`Agent::open`] on a store directory that was already checked and locked with
+    /// [`Claimed::new`]. Nothing is asked of the relay before ciphertext that is due,
+    /// or that belongs to no active pairing, has been deleted.
+    pub async fn open_claimed(
+        claimed: Claimed,
+        transport: T,
+        user_id: &str,
+        device_id: &str,
+        passphrase: &str,
+        setup_password: Option<&str>,
+    ) -> Result<Self, AgentError> {
         let user_id =
             UserId::parse(user_id).map_err(|_| AgentError::State("invalid user ID".into()))?;
         let device_id: OwnedDeviceId = device_id.into();
-        // The store's files are read before the passphrase can protect anything, so
-        // the directory must be one nobody else could have written to or can swap.
-        // From here on only the checked path is used, for every file of the store.
-        // Nothing is looked at under the given path before it was checked.
-        // `had_keys`: whether a key store was there before this call, for the check
-        // further down.
-        let crate::storedir::Prepared { dir, had_keys } =
-            crate::storedir::prepare(dir).map_err(AgentError::State)?;
+        let Claimed {
+            dir,
+            had_keys,
+            lock,
+        } = claimed;
         let dir = dir.as_path();
-        // One writer per store: a second agent on the same directory could admit a
-        // message the first already admitted (T4), so it is refused outright.
-        let lock = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(dir.join("agent.lock"))
-            .map_err(state_err)?;
-        lock.try_lock().map_err(|_| {
-            AgentError::State("this agent's store is already open elsewhere".into())
-        })?;
 
         let store = SqliteCryptoStore::open(dir.join("crypto"), Some(passphrase))
             .await

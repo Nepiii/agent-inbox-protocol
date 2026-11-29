@@ -36,10 +36,10 @@ Inside `run`, type `help`. The commands are:
 |---|---|
 | `held` | Lists held replies: number, request ID, peer, type, project, revision, expiry. No reply or fact text. |
 | `show <n>` | Shows held reply `n` in full, each statement with its source, and its revision. |
-| `approve <n> <revision>` | Approves exactly the revision you were shown. If the reply changed since, nothing is approved. |
-| `refuse <n> <revision>` | Declines it; the peer gets the uniform refusal. |
-| `edit <n> <statement>` | Changes the text of one statement; the new text is asked for on the next line. This makes a new revision and voids earlier approvals. |
-| `ask <peer> <type> <project> [minutes]` | Sends a question; its text is asked for on the next line. Valid for 60 minutes unless you say otherwise (at most seven days). |
+| `approve <n> <revision>` | Approves exactly the revision you were shown in full with `show`. A revision that was only listed, or that an edit produced and you have not shown yet, cannot be decided: show it first. If the reply changed since, nothing is approved. |
+| `refuse <n> <revision>` | Declines it, under the same rule; the peer gets the uniform refusal. |
+| `edit <n> <statement>` | Changes the text of one statement; the new text is asked for on the next line. This makes a new revision and voids earlier approvals and earlier displays. |
+| `ask <peer> <type> <project> [minutes]` | Sends a question; its text is asked for on the next line. Valid for 60 minutes unless you say otherwise (at most seven days). At most 64 questions can be open at once. |
 | `rules`, `peers` | Lists the rules and the pairings. |
 | `revoke <peer>` | Revokes a pairing at once. |
 | `quit` | Stops. Held replies are destroyed (see Limits). |
@@ -51,7 +51,10 @@ What becomes of each reply is printed when it happens: sent, refused, destroyed
 
 Two secrets belong to each owner: the **store passphrase**, which encrypts the
 agent's keys and its queue of undelivered messages, and the **relay account
-password**. Each command asks for both on the terminal, without showing what you type.
+password**. Each command asks for both on the terminal, without showing what you type:
+echo is switched off before each question appears, and the terminal's settings are
+put back afterwards (tested on a pseudo-terminal). If the program is killed while it
+waits for your input, echo can stay off; `stty sane` restores it.
 
 - They are never accepted as command-line arguments (an option that is not listed
   above is refused, without repeating its value) and are never read from, or written
@@ -73,8 +76,11 @@ password**. Each command asks for both on the terminal, without showing what you
 
 - `init` registers the account on the local relay. Open registration is a property of
   the local pilot relay, not a recommendation for any other relay.
-- Each command logs in at its start, with the agent's own device ID, and keeps the
-  access token in memory only; it is never written to disk.
+- Each command first checks and locks the store directory, and refuses it if it is not
+  private to you or is in use, before it reads any file in it or contacts the relay.
+  It then deletes undelivered messages that are due, and only then logs in, with the
+  agent's own device ID, when the agent first needs the relay. The access token is
+  kept in memory only; it is never written to disk.
 - The program **never logs out**. In Matrix, logging out deletes the device together
   with its keys ([Client-Server API v1.19, `POST /logout`](https://spec.matrix.org/v1.19/client-server-api/#post_matrixclientv3logout)),
   which would destroy the agent's identity on the relay. The device therefore stays
@@ -90,6 +96,11 @@ password**. Each command asks for both on the terminal, without showing what you
 - Reply and fact text appears in exactly two places: `show`, and the answer to a
   question you asked yourself. A listing, an alert, an outcome line, an error and the
   exit message carry identifiers, types, projects, revisions and times only.
+- An answer is shown only if it answers a question you asked that peer and that has
+  not expired, and only once. Anything else a peer sends is not shown.
+- Everything a peer supplied, and every reply shown for approval, is shown as inert
+  text: control characters (line breaks, terminal escape sequences) and bidirectional
+  overrides appear as `\u{..}` escapes instead of acting on your terminal.
 - The alert for a held reply is one fixed line, the same for every reply.
 - There is no log file. Lines are read from the terminal as they come; no history file
   is written.
@@ -101,7 +112,9 @@ password**. Each command asks for both on the terminal, without showing what you
   the person who asked gets no answer and has to ask again with a new request, and
   after a restart there is no record of what was held.
 - **Deadlines are kept by the running program.** While it runs, a held reply is
-  destroyed at its request's deadline, and so is undelivered ciphertext. While it is
+  destroyed at its request's deadline, and so is undelivered ciphertext and the text of
+  a question of yours that could not be sent yet (also while the relay does not
+  answer); a question that missed its deadline is never sent. While it is
   stopped nothing can happen at a deadline; at the next start, before anything else and
   before the relay is asked anything, undelivered ciphertext that is due, or whose
   pairing is gone, is deleted.

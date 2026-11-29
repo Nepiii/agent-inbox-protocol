@@ -30,6 +30,7 @@ use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, Lines};
 
 use crate::{
+    agent::Claimed,
     envelope::{REPLY_EXT, REQUEST_EXT},
     inbox::{load_facts, MarkerStore, MemoryFacts, Rule, RuleTable},
     owner::{Arrival, Command, Console, Outcome, Owner},
@@ -115,29 +116,47 @@ impl Secrets for EnvOrTerminal {
     }
 }
 
-/// Asks on the controlling terminal with echo switched off by the terminal's own
-/// `stty`. Nothing typed is written anywhere.
+/// Asks on the controlling terminal with echo switched off, by the terminal's own
+/// `stty`, before the question is shown: nothing typed after the question appears is
+/// echoed. The terminal's settings are saved first and put back however the reading
+/// ends (an error included). Nothing typed is written anywhere. Not covered: a signal
+/// that ends the process while it waits leaves echo off.
 fn prompt_without_echo(prompt: &str) -> std::io::Result<String> {
     use std::io::BufRead;
     let tty = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
         .open("/dev/tty")?;
-    let stty = |mode: &str| {
+    let stty = |args: &[&str]| -> std::io::Result<std::process::Output> {
         std::process::Command::new("stty")
-            .arg(mode)
+            .args(args)
             .stdin(tty.try_clone()?)
-            .status()
+            .stderr(std::process::Stdio::null())
+            .output()
     };
-    (&tty).write_all(prompt.as_bytes())?;
-    if !stty("-echo")?.success() {
+    let saved = stty(&["-g"])?;
+    if !saved.status.success() {
+        return Err(std::io::Error::other(
+            "the terminal's settings cannot be read",
+        ));
+    }
+    let saved = String::from_utf8_lossy(&saved.stdout).trim().to_owned();
+    // Puts the saved settings back when this function returns, whatever happens.
+    struct Restore<'a, F: Fn(&[&str]) -> std::io::Result<std::process::Output>>(&'a F, String);
+    impl<F: Fn(&[&str]) -> std::io::Result<std::process::Output>> Drop for Restore<'_, F> {
+        fn drop(&mut self) {
+            let _ = (self.0)(&[self.1.as_str()]);
+        }
+    }
+    let _restore = Restore(&stty, saved);
+    if !stty(&["-echo"])?.status.success() {
         return Err(std::io::Error::other(
             "the terminal's echo cannot be switched off",
         ));
     }
+    (&tty).write_all(prompt.as_bytes())?;
     let mut line = String::new();
     let read = std::io::BufReader::new(&tty).read_line(&mut line);
-    let _ = stty("echo");
     (&tty).write_all(b"\n")?;
     read?;
     Ok(line.trim_end_matches(['\r', '\n']).to_owned())
@@ -178,50 +197,90 @@ fn write_new(path: &Path, content: &[u8]) -> Result<(), Failure> {
 
 /// A logged-in agent for the length of one command.
 pub struct Session {
-    pub agent: Agent<HttpTransport>,
+    pub agent: Agent<LoginOnUse>,
 }
 
-async fn login(config: &Config, password: &str) -> Result<String, Failure> {
-    let anonymous = HttpTransport::new(config.relay.clone(), "")?;
-    let body = json!({
-        "type": "m.login.password",
-        "identifier": { "type": "m.id.user", "user": config.user_id },
-        "password": password,
-        "device_id": config.device_id,
-    });
-    let answer = match anonymous
-        .call(Method::Post, &format!("{CS}/login"), Some(body))
-        .await
-    {
-        Ok(answer) => answer,
-        Err(TransportError::Status { status: 403, .. }) => {
-            return fail("the relay refused the account password")
+/// The relay, logged in to when it is first needed, not before. The store is checked,
+/// locked and cleaned up (see [`Agent::open_claimed`]) before the first relay call, so
+/// none of that waits for, or depends on, the login. The token is kept in memory only.
+pub struct LoginOnUse {
+    relay: String,
+    user_id: String,
+    device_id: String,
+    password: std::sync::Mutex<Option<String>>,
+    session: tokio::sync::OnceCell<HttpTransport>,
+}
+
+impl LoginOnUse {
+    fn new(config: &Config, password: String) -> Self {
+        Self {
+            relay: config.relay.clone(),
+            user_id: config.user_id.clone(),
+            device_id: config.device_id.clone(),
+            password: std::sync::Mutex::new(Some(password)),
+            session: tokio::sync::OnceCell::new(),
         }
-        Err(e) => return Err(e.into()),
-    };
-    match answer["access_token"].as_str() {
-        Some(token) => Ok(token.to_owned()),
-        None => fail("the relay's answer to the login has no access token"),
+    }
+
+    async fn login(&self) -> Result<HttpTransport, TransportError> {
+        let password = self
+            .password
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            .ok_or(TransportError::NotApproved("the login has already failed"))?;
+        let anonymous = HttpTransport::new(self.relay.clone(), "")?;
+        let body = json!({
+            "type": "m.login.password",
+            "identifier": { "type": "m.id.user", "user": self.user_id },
+            "password": password,
+            "device_id": self.device_id,
+        });
+        let answer = anonymous
+            .call(Method::Post, &format!("{CS}/login"), Some(body))
+            .await?;
+        let token = answer["access_token"]
+            .as_str()
+            .ok_or(TransportError::NotApproved(
+                "the login answer has no access token",
+            ))?;
+        HttpTransport::new(self.relay.clone(), token)
+    }
+}
+
+impl Transport for LoginOnUse {
+    async fn call(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<Value>,
+    ) -> Result<Value, TransportError> {
+        let relay = self.session.get_or_try_init(|| self.login()).await?;
+        relay.call(method, path, body).await
     }
 }
 
 impl Session {
-    /// Asks for both secrets, logs in and opens the store.
+    /// Checks and locks the store, then asks for both secrets and opens it. The relay
+    /// is logged in to only when the agent first needs it.
     pub async fn open(dir: &Path, secrets: &mut impl Secrets) -> Result<Self, Failure> {
-        let config: Config = read_json(&dir.join("config.json"))?;
+        Self::open_claimed(Claimed::new(dir, false)?, secrets).await
+    }
+
+    async fn open_claimed(claimed: Claimed, secrets: &mut impl Secrets) -> Result<Self, Failure> {
+        let config: Config = read_json(&claimed.dir().join("config.json"))?;
         let passphrase = secrets.get(Secret::StorePassphrase)?;
         let password = secrets.get(Secret::AccountPassword)?;
-        let token = login(&config, &password).await?;
-        let opened = Agent::open(
-            HttpTransport::new(config.relay.clone(), token.clone())?,
+        let agent = Agent::open_claimed(
+            claimed,
+            LoginOnUse::new(&config, password.clone()),
             &config.user_id,
             &config.device_id,
-            dir,
             &passphrase,
             Some(&password),
         )
-        .await;
-        Ok(Self { agent: opened? })
+        .await?;
+        Ok(Self { agent })
     }
 
     /// Ends the command. The token is not sent anywhere; it is invalidated by the
@@ -233,8 +292,10 @@ impl Session {
 
 // ---- one-shot commands ---------------------------------------------------------------------
 
-/// `init`: registers the account on the loopback relay, creates the store and publishes
-/// the agent's identity. Open registration is a property of the local pilot relay.
+/// `init`: creates the store directory for its owner only and locks it, then registers
+/// the account on the loopback relay, creates the store and publishes the agent's
+/// identity, and writes the owner's files, all under the same lock. Open registration
+/// is a property of the local pilot relay.
 pub async fn init(
     dir: &Path,
     relay: &str,
@@ -242,11 +303,13 @@ pub async fn init(
     device_id: &str,
     secrets: &mut impl Secrets,
 ) -> Result<Config, Failure> {
+    // Nothing is asked of the relay, and nothing is read or written, before the
+    // directory is checked (and made, if new) and locked.
+    let claimed = Claimed::new(dir, true)?;
+    let dir = claimed.dir().to_owned();
     if dir.join("config.json").exists() {
         return fail("this directory already holds an agent");
     }
-    // The directory is made by the agent, for its owner only, when the store is
-    // opened below; nothing is written into it before that.
     let passphrase = secrets.get(Secret::StorePassphrase)?;
     let password = secrets.get(Secret::AccountPassword)?;
     if passphrase.is_empty() || password.is_empty() {
@@ -284,16 +347,16 @@ pub async fn init(
         user_id: user_id.to_owned(),
         device_id: device_id.to_owned(),
     };
-    let agent = Agent::open(
+    let agent = Agent::open_claimed(
+        claimed,
         HttpTransport::new(relay, token)?,
         &config.user_id,
         &config.device_id,
-        dir,
         &passphrase,
         Some(&password),
     )
-    .await;
-    drop(agent?);
+    .await?;
+    // Still under the store's lock, held by the agent.
     MarkerStore::create(&dir.join("markers.json"))?;
     write_new(
         &dir.join("config.json"),
@@ -304,6 +367,7 @@ pub async fn init(
             write_new(&dir.join(file), b"[]\n")?;
         }
     }
+    drop(agent);
     Ok(config)
 }
 
@@ -363,14 +427,40 @@ pub async fn run<R: AsyncBufRead + Unpin, W: Write + Clone + 'static>(
     dir: &Path,
     secrets: &mut impl Secrets,
     input: R,
-    mut output: W,
+    output: W,
 ) -> Result<(), Failure> {
+    run_with(dir, secrets, input, output, None).await
+}
+
+/// For tests only, and absent from a normal build: [`run`], with every fact the owner's
+/// runtime reads recorded in `read`.
+#[cfg(feature = "test-support")]
+pub async fn run_observed<R: AsyncBufRead + Unpin, W: Write + Clone + 'static>(
+    dir: &Path,
+    secrets: &mut impl Secrets,
+    input: R,
+    output: W,
+    read: crate::inbox::ReadLog,
+) -> Result<(), Failure> {
+    run_with(dir, secrets, input, output, Some(read)).await
+}
+
+async fn run_with<R: AsyncBufRead + Unpin, W: Write + Clone + 'static>(
+    dir: &Path,
+    secrets: &mut impl Secrets,
+    input: R,
+    mut output: W,
+    read: Option<crate::inbox::ReadLog>,
+) -> Result<(), Failure> {
+    // The directory is checked and locked before any of its files is read.
+    let claimed = Claimed::new(dir, false)?;
+    let dir = claimed.dir().to_owned();
     let rules: Vec<Rule> = read_json(&dir.join("rules.json"))?;
     let rules = RuleTable::new(rules).map_err(|_| Failure("rules.json has a rule twice".into()))?;
     let records: Value = read_json(&dir.join("facts.json"))?;
     let (facts, rejected) = load_facts(&records);
     let markers = MarkerStore::open(&dir.join("markers.json"))?;
-    let Session { mut agent } = Session::open(dir, secrets).await?;
+    let Session { mut agent } = Session::open_claimed(claimed, secrets).await?;
     agent.set_wait_ms(20_000);
 
     let _ = writeln!(
@@ -393,7 +483,10 @@ pub async fn run<R: AsyncBufRead + Unpin, W: Write + Clone + 'static>(
 
     let mut owner = Owner::new(
         rules,
-        MemoryFacts::new(facts),
+        match read {
+            Some(read) => MemoryFacts::new(facts).observed(read),
+            None => MemoryFacts::new(facts),
+        },
         markers,
         Notice(output.clone()),
         agent,
@@ -418,6 +511,9 @@ pub struct Terminal<R, W> {
     out: W,
     /// The held replies as last listed; `show 2` means the second of these.
     listed: Vec<ItemKey>,
+    /// Which revision of which reply was shown in full, and reached the terminal. Only
+    /// these can be approved or refused.
+    shown: std::collections::BTreeSet<(ItemKey, u64)>,
     /// A command that still needs a line of text.
     waiting: Option<Waiting>,
 }
@@ -455,13 +551,18 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
             lines: input.lines(),
             out,
             listed: Vec::new(),
+            shown: std::collections::BTreeSet::new(),
             waiting: None,
         }
     }
 
     fn say(&mut self, text: impl AsRef<str>) {
-        let _ = writeln!(self.out, "{}", text.as_ref());
-        let _ = self.out.flush();
+        let _ = self.said(text);
+    }
+
+    /// Writes one line; `false` if it did not reach the terminal.
+    fn said(&mut self, text: impl AsRef<str>) -> bool {
+        writeln!(self.out, "{}", text.as_ref()).is_ok() && self.out.flush().is_ok()
     }
 
     fn listed(&self, n: &str) -> Option<ItemKey> {
@@ -474,11 +575,13 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
     fn read(&mut self, line: &str) -> Option<Command> {
         match self.waiting.take() {
             Some(Waiting::EditText { key, index }) => {
+                // Whatever was shown of this reply no longer counts.
+                self.shown.retain(|(shown, _)| *shown != key);
                 return Some(Command::Edit {
                     key,
                     index,
                     text: line.to_owned(),
-                })
+                });
             }
             Some(Waiting::Question {
                 pairing_id,
@@ -534,6 +637,13 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                     self.say(unknown_item);
                     return None;
                 };
+                // Consent is to what was shown: exactly this revision, in full.
+                if !self.shown.contains(&(key.clone(), revision)) {
+                    self.say(format!(
+                        "Show it first: show {n}. Only a revision you have seen in full can be decided."
+                    ));
+                    return None;
+                }
                 Some(if *verb == "approve" {
                     Command::Approve { key, revision }
                 } else {
@@ -595,10 +705,10 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
             self.say(format!(
                 "{}. request {} from {}: {} / {}, revision {}, expires {}{}",
                 n + 1,
-                item.key.request_id,
-                item.key.pairing_id,
-                item.request_type,
-                item.project,
+                inert(&item.key.request_id),
+                inert(&item.key.pairing_id),
+                inert(&item.request_type),
+                inert(&item.project),
                 item.revision,
                 item.expires_at.format(&Rfc3339).unwrap_or_default(),
                 state
@@ -618,8 +728,24 @@ fn outcome_word(released: Released) -> &'static str {
     }
 }
 
+/// Text from a peer (or from a reply composed for one) as inert text: every control
+/// character, including line breaks and escape sequences, and every bidirectional
+/// override is shown as a `\u{..}` escape instead of reaching the terminal.
+fn inert(text: &str) -> String {
+    let mut shown = String::with_capacity(text.len());
+    for c in text.chars() {
+        let bidi = matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{200e}' | '\u{200f}');
+        if c.is_control() || bidi {
+            shown.push_str(&format!("\\u{{{:x}}}", c as u32));
+        } else {
+            shown.push(c);
+        }
+    }
+    shown
+}
+
 fn provenance_line(entry: &Value) -> String {
-    let field = |name: &str| entry[name].as_str().unwrap_or("?").to_owned();
+    let field = |name: &str| inert(entry[name].as_str().unwrap_or("?"));
     format!(
         "   source {}, project {}, recorded {}",
         field("source"),
@@ -645,27 +771,33 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
             Outcome::Held(keys) => self.say(format!("{} held.", keys.len())),
             // The one place a held reply's text is printed.
             Outcome::Review(review) => {
-                self.say(format!(
+                // Every line must reach the terminal; only then was it shown.
+                let mut complete = self.said(format!(
                     "Request {} from {}: {} / {}. Revision {}.",
-                    review.key.request_id,
-                    review.key.pairing_id,
-                    review.request_type,
-                    review.project,
+                    inert(&review.key.request_id),
+                    inert(&review.key.pairing_id),
+                    inert(&review.request_type),
+                    inert(&review.project),
                     review.revision
                 ));
                 for (n, statement) in review.statements.iter().enumerate() {
-                    self.say(format!("{}. {statement}", n + 1));
+                    complete &= self.said(format!("{}. {}", n + 1, inert(statement)));
                     if let Some(entry) = review.provenance.get(n) {
-                        self.say(provenance_line(entry));
+                        complete &= self.said(provenance_line(entry));
                     }
                 }
                 if review.statements.is_empty() {
-                    self.say("(no statements: the reply says that there are no facts)");
+                    complete &=
+                        self.said("(no statements: the reply says that there are no facts)");
                 }
-                self.say(format!(
+                complete &= self.said(format!(
                     "To send exactly this: approve <n> {}",
                     review.revision
                 ));
+                self.shown.retain(|(key, _)| *key != review.key);
+                if complete {
+                    self.shown.insert((review.key.clone(), review.revision));
+                }
             }
             Outcome::Decided => self.say("Recorded."),
             Outcome::Edited { revision } => self.say(format!(
@@ -709,10 +841,11 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
     }
 
     fn settled(&mut self, key: &ItemKey, released: Released) {
+        self.shown.retain(|(shown, _)| shown != key);
         self.say(format!(
             "* Reply to request {} from {}: {}.",
-            key.request_id,
-            key.pairing_id,
+            inert(&key.request_id),
+            inert(&key.pairing_id),
             outcome_word(released)
         ));
     }
@@ -722,16 +855,20 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
         let Some(task) = arrival.task else {
             self.say(format!(
                 "* {} has received request {}.",
-                arrival.pairing_id, arrival.in_reply_to
+                inert(&arrival.pairing_id),
+                inert(&arrival.in_reply_to)
             ));
             return;
         };
-        let outcome = task["metadata"][REPLY_EXT]["outcome"]
-            .as_str()
-            .unwrap_or("?");
+        let outcome = inert(
+            task["metadata"][REPLY_EXT]["outcome"]
+                .as_str()
+                .unwrap_or("?"),
+        );
         self.say(format!(
             "* Reply to {} from {}: {outcome}",
-            arrival.in_reply_to, arrival.pairing_id
+            inert(&arrival.in_reply_to),
+            inert(&arrival.pairing_id)
         ));
         let artifact = &task["artifacts"][0];
         let provenance = artifact["metadata"][REPLY_EXT]["provenance"]
@@ -747,7 +884,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
             self.say(format!(
                 "{}. {}",
                 n + 1,
-                part["text"].as_str().unwrap_or("?")
+                inert(part["text"].as_str().unwrap_or("?"))
             ));
             if let Some(entry) = provenance.get(n) {
                 self.say(provenance_line(entry));
@@ -757,7 +894,10 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
 
     fn unsent(&mut self, pairing_id: &str, request_id: &str, why: &str) {
         self.say(format!(
-            "* Request {request_id} to {pairing_id} was not sent: {why}"
+            "* Request {} to {} was not sent: {}",
+            inert(request_id),
+            inert(pairing_id),
+            inert(why)
         ));
     }
 }
@@ -1011,6 +1151,91 @@ mod tests {
         let out = printed(&t);
         assert!(out.contains("Reply to req-q1 from pairing-0001: answer"));
         assert!(out.contains("Seed order is due") && out.contains("note:example-001"));
+    }
+
+    /// A writer that fails, as a closed or broken terminal would.
+    struct Broken;
+    impl Write for Broken {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::other("broken"))
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Err(std::io::Error::other("broken"))
+        }
+    }
+
+    /// Consent is to what was shown: `approve` or `refuse` of a revision is accepted
+    /// only after that exact revision of that reply was shown in full. Listed but not
+    /// shown: refused. Shown, then edited: the new revision is not shown yet, refused.
+    /// Shown again: accepted. A display that could not be written does not count.
+    #[tokio::test]
+    async fn only_a_revision_that_was_shown_can_be_decided() {
+        let mut t = terminal("held\napprove 1 7\nrefuse 1 7\nshow 1\nedit 1 1\nnew text\napprove 1 8\nshow 1\napprove 1 8\n");
+        assert!(matches!(t.next().await, Some(Command::Summary)));
+        t.answer(Outcome::Summary(vec![summary("req-b1")]));
+        // Listed only: neither decision goes through; the next command is `show`.
+        assert!(matches!(t.next().await, Some(Command::Review(_))));
+        assert!(printed(&t).contains("Show it first"));
+        t.answer(Outcome::Review(Box::new(review())));
+        // Shown at 7, then edited: the edit goes through, approving 8 unseen does not.
+        assert!(matches!(t.next().await, Some(Command::Edit { .. })));
+        t.answer(Outcome::Edited { revision: 8 });
+        assert!(matches!(t.next().await, Some(Command::Review(_))));
+        let mut eight = review();
+        eight.revision = 8;
+        t.answer(Outcome::Review(Box::new(eight)));
+        assert!(matches!(
+            t.next().await,
+            Some(Command::Approve { revision: 8, .. })
+        ));
+        assert!(t.next().await.is_none());
+
+        // A display that failed to reach the terminal is no receipt.
+        let mut broken = Terminal::new("approve 1 7\n".as_bytes(), Broken);
+        broken.answer(Outcome::Summary(vec![summary("req-b1")]));
+        broken.answer(Outcome::Review(Box::new(review())));
+        assert!(
+            broken.next().await.is_none(),
+            "approved after a failed display"
+        );
+    }
+
+    /// What a peer supplied is shown as inert text: terminal control sequences, other
+    /// control characters and bidirectional overrides reach the screen escaped, in an
+    /// arriving reply, in a held reply shown for approval and in a listing.
+    #[tokio::test]
+    async fn peer_text_cannot_control_the_terminal() {
+        let hostile = "red\u{1b}[31m bell\u{7} line\nbreak flip\u{202e}txt";
+        let mut t = terminal("");
+        t.arrived(Arrival {
+            pairing_id: "pairing-0001".into(),
+            in_reply_to: "req-q1\u{1b}]0;title\u{7}".into(),
+            task: Some(json!({
+                "metadata": { REPLY_EXT: { "outcome": "answer\u{1b}[2J" } },
+                "artifacts": [{
+                    "parts": [{ "text": hostile }],
+                    "metadata": { REPLY_EXT: { "provenance": [{
+                        "source": hostile, "project": "p", "recordedAt": "t"
+                    }]}}
+                }]
+            })),
+        });
+        let mut shown = review();
+        shown.statements = vec![hostile.into()];
+        shown.project = hostile.into();
+        t.answer(Outcome::Review(Box::new(shown)));
+        let mut listed = summary("req-b1");
+        listed.project = hostile.into();
+        t.answer(Outcome::Summary(vec![listed]));
+        let out = printed(&t);
+        for control in ['\u{1b}', '\u{7}', '\u{202e}'] {
+            assert!(!out.contains(control), "{control:?} reached the screen");
+        }
+        assert!(!out.contains("line\nbreak"), "a peer started a new line");
+        assert!(
+            out.contains("\\u{1b}") && out.contains("\\u{202e}"),
+            "{out}"
+        );
     }
 
     fn args(line: &str) -> Vec<String> {
