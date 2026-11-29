@@ -109,3 +109,29 @@ fn an_injected_secret_that_is_not_text_is_refused_by_name() {
     assert_eq!(result["value_shown"], false, "the value was shown");
     assert!(marks.is_empty(), "stty ran: {marks}");
 }
+
+#[test]
+fn an_empty_typed_secret_is_refused_before_anything_else_is_asked() {
+    let (result, _) = drive("empty-passphrase");
+    assert_eq!(result["prompt1"], true, "{result}");
+    assert_eq!(
+        result["refused"], true,
+        "an empty passphrase was taken: {result}"
+    );
+    assert_eq!(
+        result["prompt2"], false,
+        "went on after an empty passphrase"
+    );
+    assert_eq!(result["echo_after"], true, "the terminal was not restored");
+}
+
+/// `pair accept` reads the invite before any secret, so on a terminal it asks for it by
+/// name first: an owner expecting the passphrase prompt would otherwise type the
+/// passphrase there, with echo on.
+#[test]
+fn pairing_asks_for_the_line_to_paste_by_name_before_any_secret() {
+    let (result, _) = drive("pair-accept");
+    assert_eq!(result["asked"], true, "no prompt for the invite: {result}");
+    assert_eq!(result["secret_prompt_first"], false, "{result}");
+    assert_eq!(result["refused"], true, "{result}");
+}

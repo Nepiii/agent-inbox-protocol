@@ -1,0 +1,272 @@
+//! Separate processes for the tests that drive programs and scripts from outside: their
+//! output collected line by line, and every wait bounded. No fixed sleep stands in for
+//! an event: each wait polls for what it waits for and reports how long it waited.
+
+use std::{
+    io::{BufRead, BufReader, Read, Write},
+    path::PathBuf,
+    process::{Child, ChildStdin, Command, ExitStatus, Stdio},
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+
+/// The bound of every wait.
+pub const WAIT: Duration = Duration::from_secs(120);
+
+pub fn repo() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+}
+
+/// Starts a process. A script a test has just written can be "busy" for a moment (a
+/// process forked meanwhile by another test thread still holds it open for writing):
+/// that one error is retried, a bounded number of times.
+pub fn spawn(command: &mut Command) -> Child {
+    for _ in 0..100 {
+        match command.spawn() {
+            Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            other => return other.unwrap(),
+        }
+    }
+    panic!("{command:?} stayed busy");
+}
+
+/// Runs a process to its end, with the same retry as [`spawn`] and a bounded wait.
+pub fn output(command: &mut Command) -> std::process::Output {
+    let mut child = spawn(
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped()),
+    );
+    let read = |stream: Box<dyn std::io::Read + Send>| {
+        std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            let _ = BufReader::new(stream).read_to_end(&mut bytes);
+            bytes
+        })
+    };
+    let out = read(Box::new(child.stdout.take().unwrap()));
+    let err = read(Box::new(child.stderr.take().unwrap()));
+    let status = wait_exit(&mut child, &format!("{command:?}"));
+    std::process::Output {
+        status,
+        stdout: out.join().unwrap(),
+        stderr: err.join().unwrap(),
+    }
+}
+
+/// A running process whose standard output and error are collected, line by line.
+pub struct Running {
+    pub child: Child,
+    pub stdin: Option<ChildStdin>,
+    lines: Arc<Mutex<Vec<String>>>,
+}
+
+impl Running {
+    pub fn start(mut command: Command) -> Self {
+        let mut child = spawn(
+            command
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped()),
+        );
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        for stream in [
+            Box::new(child.stdout.take().unwrap()) as Box<dyn std::io::Read + Send>,
+            Box::new(child.stderr.take().unwrap()),
+        ] {
+            let lines = lines.clone();
+            std::thread::spawn(move || {
+                for line in BufReader::new(stream).lines().map_while(Result::ok) {
+                    lines.lock().unwrap().push(line);
+                }
+            });
+        }
+        let stdin = child.stdin.take();
+        Self {
+            child,
+            stdin,
+            lines,
+        }
+    }
+
+    pub fn type_line(&mut self, line: &str) {
+        let stdin = self.stdin.as_mut().unwrap();
+        writeln!(stdin, "{line}").unwrap();
+        stdin.flush().unwrap();
+    }
+
+    pub fn text(&self) -> String {
+        self.lines.lock().unwrap().join("\n")
+    }
+
+    pub fn count(&self) -> usize {
+        self.lines.lock().unwrap().len()
+    }
+
+    /// Waits until a line from `from` on contains `needle`; returns that line and the
+    /// position after it.
+    pub fn wait_for(&self, from: usize, needle: &str) -> (String, usize) {
+        let start = Instant::now();
+        loop {
+            {
+                let lines = self.lines.lock().unwrap();
+                if let Some((i, line)) = lines
+                    .iter()
+                    .enumerate()
+                    .skip(from)
+                    .find(|(_, l)| l.contains(needle))
+                {
+                    return (line.clone(), i + 1);
+                }
+            }
+            assert!(
+                start.elapsed() < WAIT,
+                "no line with {needle:?} after {:?} of waiting; the output is:\n{}",
+                start.elapsed(),
+                self.text()
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// Waits until one of `needles` appears from `from` on; returns its index.
+    pub fn wait_for_any(&self, from: usize, needles: &[&str]) -> usize {
+        let start = Instant::now();
+        loop {
+            {
+                let lines = self.lines.lock().unwrap();
+                if let Some(n) = needles
+                    .iter()
+                    .position(|needle| lines.iter().skip(from).any(|l| l.contains(needle)))
+                {
+                    return n;
+                }
+            }
+            assert!(
+                start.elapsed() < WAIT,
+                "none of {needles:?} after {:?} of waiting; the output is:\n{}",
+                start.elapsed(),
+                self.text()
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
+/// Waits for a process to end, with a bound: a hang fails the test instead of the job.
+pub fn wait_exit(child: &mut Child, what: &str) -> ExitStatus {
+    let start = Instant::now();
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            return status;
+        }
+        if start.elapsed() > WAIT {
+            let _ = child.kill();
+            panic!("{what} did not end after {:?}", start.elapsed());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Runs `scripts/dev-relay.sh` with these arguments to its end; returns its exit status
+/// and everything it printed.
+pub fn dev_relay_once(args: &[&str]) -> (ExitStatus, String) {
+    let mut command = Command::new(repo().join("scripts/dev-relay.sh"));
+    command.args(args).current_dir(repo());
+    let mut running = Running::start(command);
+    drop(running.stdin.take());
+    let status = wait_exit(&mut running.child, &format!("dev-relay.sh {args:?}"));
+    // The readers finish once the streams close; give them that moment, bounded.
+    let start = Instant::now();
+    while Arc::strong_count(&running.lines) > 1 && start.elapsed() < WAIT {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    (status, running.text())
+}
+
+/// The relay as the quickstart starts it, under a name of the test's own (its data in
+/// `.relay/dev/<name>/`), stopped by its own Ctrl-C handling.
+pub struct DevRelay {
+    pub script: Running,
+    pub url: String,
+    pub name: String,
+}
+
+impl DevRelay {
+    /// Starts it on a free port. A port taken by someone else between choosing and
+    /// starting makes the script refuse (it never takes another listener for the
+    /// relay); then another port is tried.
+    pub fn start(name: &str) -> Self {
+        for _ in 0..5 {
+            let port = std::net::TcpListener::bind("127.0.0.1:0")
+                .unwrap()
+                .local_addr()
+                .unwrap()
+                .port();
+            let mut command = Command::new(repo().join("scripts/dev-relay.sh"));
+            command
+                .args(["--port", &port.to_string(), "--name", name])
+                .current_dir(repo());
+            let mut script = Running::start(command);
+            let url = format!("http://127.0.0.1:{port}");
+            match script.wait_for_any(
+                0,
+                &[
+                    "local relay ready: ",
+                    "already in use",
+                    "another process listens",
+                ],
+            ) {
+                0 => {
+                    let (line, _) = script.wait_for(0, "local relay ready: ");
+                    assert!(line.contains(&url), "{line}");
+                    return Self {
+                        script,
+                        url,
+                        name: name.to_owned(),
+                    };
+                }
+                _ => {
+                    let _ = wait_exit(&mut script.child, "the relay script");
+                }
+            }
+        }
+        panic!("no free port for the relay after five tries");
+    }
+
+    /// Stops it the way the script's Ctrl-C does, checks that it ended cleanly, and
+    /// deletes its data.
+    pub fn stop(mut self) {
+        let pid = self.script.child.id().to_string();
+        assert!(Command::new("kill")
+            .args(["-TERM", &pid])
+            .status()
+            .unwrap()
+            .success());
+        let status = wait_exit(&mut self.script.child, "the relay script");
+        assert!(status.success(), "the relay script ended with {status}");
+        self.script.wait_for(0, "local relay stopped");
+        let (status, text) = dev_relay_once(&["--name", &self.name, "reset"]);
+        assert!(status.success(), "reset after stop failed: {text}");
+    }
+}
+
+impl Drop for DevRelay {
+    fn drop(&mut self) {
+        // Only if it still runs (after `stop` it does not).
+        if matches!(self.script.child.try_wait(), Ok(None)) {
+            let _ = Command::new("kill")
+                .args(["-TERM", &self.script.child.id().to_string()])
+                .status();
+            let _ = self.script.child.wait();
+        }
+        let _ = std::fs::remove_file(
+            repo()
+                .join(".relay/dev")
+                .join(format!("{}.lock", self.name)),
+        );
+    }
+}

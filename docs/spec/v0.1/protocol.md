@@ -1,6 +1,9 @@
 # Agent Inbox Protocol: trust model and data contract
 
-Version: **0.1 (draft)**. Status: for review; not implemented. Tracks issue #2.
+Version: **0.1 (draft)**. Status: draft. Implemented for the local pilot on the main branch
+(#17, #21, #23) and the `agent-inbox` command (#29), exercised only by its tests against a
+local test relay; length padding
+(Q5) is open and not implemented. Not released. Tracks issue #2.
 Companion documents: [threat model](threat-model.md), [examples](examples/),
 [Recommendation 001: ACP and A2A review](../../recommendations/001-acp-a2a-review.md).
 
@@ -649,7 +652,7 @@ the invite carries what a card would.
 | # | Question | Status |
 |---|---|---|
 | Q1 | Event type namespace | Decided (Product Lead, PR #10): keep `io.github.nepiii.agent_inbox.v0` for the pilot, unstable. A permanent name is chosen with the owner before any release. |
-| Q2 | Encryption library | `matrix-sdk-crypto` and `matrix-sdk-sqlite` 0.19.1, conditionally, per [decision 001](../../decisions/001-transport.md). #4 must demonstrate T7 and the store on that version. |
+| Q2 | Encryption library | `matrix-sdk-crypto` and `matrix-sdk-sqlite`, conditionally, per [decision 001](../../decisions/001-transport.md). The pin is now `=0.20.0`; it moved from 0.19.1 because of a SQLite advisory, as recorded in [decision 001, section 5a](../../decisions/001-transport.md#5a-the-pin-moved-to-0200-2026-11-29). #4 (merged as #17) demonstrates T7 and the store on 0.20.0 (decision 001, section 5a). |
 | Q3 | Who runs the relay for the pilot | Decided (Product Lead, PR #10): a local homeserver run by the pilot with synthetic accounts. A hosted relay is a new metadata recipient and an owner decision. |
 | Q4 | Multi-device and cross-signing | Decided (Product Lead, on review-security's independent recommendation, 2026-11-28): cross-signing is used from 0.1, because the pinned library gives its per-event verdict only for cross-signed identities ([decision 001](../../decisions/001-transport.md), section 5). One device per agent stays; multi-device is a later version. |
 | Q5 | Length padding of payloads | Open; needs an established scheme, not a new one. |

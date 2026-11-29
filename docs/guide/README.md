@@ -5,12 +5,13 @@ Plain-language documentation for the 0.1 draft. The normative text is the
 [threat model](../spec/v0.1/threat-model.md); where this guide and the specification
 differ, the specification is right and this guide has a bug.
 
-> **Status, read this first.** Version 0.1 is a draft design for a local pilot. The
-> specification is merged. **No implementation is merged yet**, there is no command-line
-> tool, and nothing has been released. What this guide describes is how the protocol is
-> designed to behave. Nothing has been demonstrated on the main branch; the
-> [limits page](limits.md) says what has been shown on reviewed, unmerged revisions and
-> what has not been shown at all.
+> **Status, read this first.** Version 0.1 is a draft for a local pilot. The
+> specification and an implementation are on the main branch: pairing, the encrypted
+> exchange, the rule check before retrieval, exact-reply approval and the `agent-inbox`
+> command, each independently reviewed. The pilot acceptance was verified by tests, with
+> synthetic data on a local test relay; no use with real data has been verified, and nothing
+> has been released. This guide describes how the protocol is designed to behave; the
+> [limits page](limits.md) says exactly what the tests show and what has not been shown.
 
 ## What it is
 
@@ -48,7 +49,7 @@ device per agent, and text only (protocol section 1, "Out of scope").
 | [How it works](how-it-works.md) | Pairing, a request, the rule check before retrieval, approval of the exact reply, alerts |
 | [What each party can see](visibility.md) | The relay, the other owner's agent, and a notification service |
 | [Limits](limits.md) | What 0.1 is not, what has been shown, what has not |
-| [Quickstart](quickstart.md) | Placeholder: the command-line tool does not exist yet |
+| [Quickstart](quickstart.md) | The `agent-inbox` command in order: build, set up, pair, rules and facts, run |
 
 ## How it relates to A2A and ACP
 

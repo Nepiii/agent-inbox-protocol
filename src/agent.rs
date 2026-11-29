@@ -69,6 +69,8 @@ pub enum AgentError {
     Transport(#[from] TransportError),
     #[error("encryption library: {0}")]
     Crypto(String),
+    #[error("the store does not open with this passphrase: it is not the store's passphrase, or the store is damaged")]
+    StorePassphrase,
     #[error("local state: {0}")]
     State(String),
     #[error("invite is unknown or already used")]
@@ -577,7 +579,11 @@ impl<T: Transport> Agent<T> {
 
         let store = SqliteCryptoStore::open(dir.join("crypto"), Some(passphrase))
             .await
-            .map_err(crypto_err)?;
+            .map_err(|e| match e {
+                // The store's own key could not be unlocked with this passphrase.
+                matrix_sdk_sqlite::OpenStoreError::InitCipher(_) => AgentError::StorePassphrase,
+                e => crypto_err(e),
+            })?;
         let machine = OlmMachineBuilder::new(&user_id, &device_id)
             .with_crypto_store(store)
             .build()

@@ -1,8 +1,9 @@
 # How it works
 
 This page describes the 0.1 **design**. It says "the agent does X" where the
-specification requires X. None of it is available to run yet, and the parts that have not
-been demonstrated are listed on the [limits page](limits.md). Section numbers refer to the
+specification requires X. The main branch implements it for the local pilot, with the
+`agent-inbox` command ([quickstart](quickstart.md)). What its tests show, and what has
+not been shown, is on the [limits page](limits.md). Section numbers refer to the
 [protocol specification](../spec/v0.1/protocol.md).
 
 The examples use two synthetic owners, Alice and Bob.

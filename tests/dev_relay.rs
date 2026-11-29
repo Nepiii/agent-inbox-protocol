@@ -1,0 +1,520 @@
+//! `scripts/dev-relay.sh`: it uses and deletes only directories it made, follows no
+//! link, never announces a listener that is not the relay it started, and stops
+//! cleanly. Synthetic directories and sentinel files only; nothing here holds a
+//! credential.
+
+mod common;
+
+use std::{
+    io::{Read, Write},
+    net::TcpListener,
+    path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
+};
+
+use common::process::{dev_relay_once, repo, DevRelay};
+
+fn leaf(name: &str) -> PathBuf {
+    repo().join(".relay/dev").join(name)
+}
+
+fn name(case: &str) -> String {
+    format!("t-{}-{case}", std::process::id())
+}
+
+/// Removes the lock file a test's name left in the managed root.
+fn forget(name: &str) {
+    let _ = std::fs::remove_file(repo().join(".relay/dev").join(format!("{name}.lock")));
+}
+
+/// The names and contents of the files in a directory, sorted.
+fn contents(dir: &Path) -> Vec<(String, Vec<u8>)> {
+    let mut all: Vec<_> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| {
+            let e = e.unwrap();
+            (
+                e.file_name().to_string_lossy().into_owned(),
+                std::fs::read(e.path()).unwrap_or_default(),
+            )
+        })
+        .collect();
+    all.sort();
+    all
+}
+
+fn private_dir(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::create_dir_all(path).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+#[test]
+fn a_directory_the_script_did_not_make_is_neither_used_nor_deleted() {
+    // The managed root exists (the script makes it on first use).
+    let (status, text) = dev_relay_once(&["--name", &name("probe"), "reset"]);
+    assert!(status.success(), "{text}");
+    for (case, fake_config) in [("unrelated", false), ("lookalike", true)] {
+        let n = name(case);
+        let dir = leaf(&n);
+        private_dir(&dir);
+        std::fs::write(dir.join("sentinel"), b"synthetic owner data").unwrap();
+        if fake_config {
+            // What the earlier version took as proof of ownership.
+            std::fs::write(dir.join("tuwunel.toml"), b"server_name = \"relay.test\"\n").unwrap();
+        }
+        let before = contents(&dir);
+
+        let (status, text) = dev_relay_once(&["--name", &n, "--port", "18999"]);
+        assert!(
+            !status.success(),
+            "{case}: started in a foreign directory: {text}"
+        );
+        assert!(
+            text.contains("was not made by this script; nothing written"),
+            "{text}"
+        );
+        assert!(!text.contains("local relay ready"), "{text}");
+        let (status, text) = dev_relay_once(&["--name", &n, "reset"]);
+        assert!(
+            !status.success(),
+            "{case}: reset a foreign directory: {text}"
+        );
+        assert!(text.contains("nothing deleted"), "{text}");
+        assert_eq!(contents(&dir), before, "{case}: the directory was changed");
+
+        std::fs::remove_dir_all(&dir).unwrap();
+        forget(&n);
+    }
+    forget(&name("probe"));
+}
+
+#[test]
+fn a_link_is_not_followed() {
+    let target = common::scratch("dev-relay-link-target");
+    std::fs::write(target.join("sentinel"), b"synthetic owner data").unwrap();
+    let before = contents(&target);
+    let (status, text) = dev_relay_once(&["--name", &name("probe-link"), "reset"]);
+    assert!(status.success(), "{text}");
+    let n = name("link");
+    let link = leaf(&n);
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+
+    let (status, text) = dev_relay_once(&["--name", &n, "--port", "18998"]);
+    assert!(!status.success(), "started through a link: {text}");
+    assert!(!text.contains("local relay ready"), "{text}");
+    let (status, text) = dev_relay_once(&["--name", &n, "reset"]);
+    assert!(!status.success(), "reset through a link: {text}");
+    assert_eq!(contents(&target), before, "the link's target was changed");
+    assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
+
+    std::fs::remove_file(&link).unwrap();
+    forget(&n);
+    forget(&name("probe-link"));
+}
+
+/// A harmless synthetic listener that answers every request with 200 is on the port.
+/// The script refuses, announces nothing, and never connects to it, so nothing (no
+/// credential either) could have been sent to it.
+#[test]
+fn a_port_in_use_is_never_announced_as_the_relay() {
+    let squatter = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = squatter.local_addr().unwrap().port();
+    let contacts = Arc::new(AtomicUsize::new(0));
+    {
+        let contacts = contacts.clone();
+        let squatter = squatter.try_clone().unwrap();
+        std::thread::spawn(move || {
+            for stream in squatter.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                contacts.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 2\r\n\r\n{}",
+                );
+            }
+        });
+    }
+    // Positive control: the squatter does answer like a relay would.
+    let answered = std::process::Command::new("curl")
+        .args(["-fsS", "-o", "/dev/null"])
+        .arg(format!("http://127.0.0.1:{port}/_matrix/client/versions"))
+        .status()
+        .unwrap();
+    assert!(answered.success(), "the synthetic listener does not answer");
+    let seen = contacts.load(Ordering::SeqCst);
+    assert_eq!(seen, 1, "positive control");
+
+    let n = name("squat");
+    let (status, text) = dev_relay_once(&["--name", &n, "--port", &port.to_string()]);
+    assert!(!status.success(), "started on a taken port: {text}");
+    assert!(text.contains("already in use"), "{text}");
+    assert!(
+        !text.contains("local relay ready"),
+        "a foreign listener was announced: {text}"
+    );
+    assert_eq!(
+        contacts.load(Ordering::SeqCst),
+        seen,
+        "the script connected to the foreign listener"
+    );
+    let (status, text) = dev_relay_once(&["--name", &n, "reset"]);
+    assert!(status.success(), "{text}");
+    forget(&n);
+}
+
+#[test]
+fn a_running_relay_cannot_be_reset_and_a_stopped_one_can() {
+    let n = name("lifecycle");
+    let relay = DevRelay::start(&n);
+    let dir = leaf(&n);
+    assert!(
+        dir.join(".dev-relay").is_file(),
+        "no marker in the relay's directory"
+    );
+    let (status, text) = dev_relay_once(&["--name", &n, "reset"]);
+    assert!(!status.success(), "reset a running relay: {text}");
+    assert!(text.contains("is running"), "{text}");
+    assert!(
+        dir.join("db").is_dir(),
+        "the running relay's data was touched"
+    );
+    // A second start of the same name is refused while it runs.
+    let (status, text) = dev_relay_once(&["--name", &n, "--port", "18997"]);
+    assert!(!status.success(), "{text}");
+    assert!(text.contains("already running"), "{text}");
+    // Stopped cleanly (exit 0, "local relay stopped"), then reset.
+    relay.stop();
+    assert!(!dir.exists(), "a stopped relay's data was not deleted");
+}
+
+/// A `.relay` that group or others can write is refused, and left as it is: the script
+/// changes neither its mode nor anything in it. In a synthetic repository of its own,
+/// so that the project's `.relay` is not touched.
+#[test]
+fn a_relay_directory_others_can_write_is_refused_and_left_alone() {
+    use std::os::unix::fs::PermissionsExt;
+    let (repo_copy, curl_ran) = synthetic_repo("dev-relay-writable");
+    let relay = repo_copy.join(".relay");
+    std::fs::create_dir_all(relay.join("dev")).unwrap();
+    std::fs::write(relay.join("sentinel"), b"synthetic owner data").unwrap();
+    std::fs::set_permissions(&relay, std::fs::Permissions::from_mode(0o775)).unwrap();
+    let before = contents(&relay);
+    for command in [
+        "scripts/dev-relay.sh --port 18996",
+        "scripts/dev-relay.sh reset",
+    ] {
+        let output = run_in(&repo_copy, "077", command);
+        let text = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{command}: went on: {text}");
+        assert!(text.contains("can be written by group or others"), "{text}");
+    }
+    assert!(!curl_ran.exists(), "a download was attempted");
+    assert_eq!(
+        std::fs::metadata(&relay).unwrap().permissions().mode() & 0o777,
+        0o775,
+        "the mode was changed"
+    );
+    assert_eq!(contents(&relay), before, ".relay was changed");
+}
+
+/// In a directory the script made, a database path that is a link is refused before the
+/// relay is started, and the link's target is not touched.
+#[test]
+fn a_database_path_that_is_a_link_is_refused() {
+    let n = name("db-link");
+    // A directory of the script's own, without a database yet: a start that stops at a
+    // taken port leaves exactly that.
+    let squatter = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = squatter.local_addr().unwrap().port().to_string();
+    let (status, text) = dev_relay_once(&["--name", &n, "--port", &port]);
+    assert!(
+        !status.success() && text.contains("already in use"),
+        "{text}"
+    );
+    drop(squatter);
+    let dir = leaf(&n);
+    assert!(
+        dir.join(".dev-relay").is_file(),
+        "positive control: the script's own directory"
+    );
+
+    let target = common::scratch("dev-relay-db-target");
+    std::fs::write(target.join("sentinel"), b"synthetic owner data").unwrap();
+    let before = contents(&target);
+    std::os::unix::fs::symlink(&target, dir.join("db")).unwrap();
+    let (status, text) = dev_relay_once(&["--name", &n, "--port", &port]);
+    assert!(!status.success(), "started with a linked database: {text}");
+    assert!(text.contains("db is a link"), "{text}");
+    assert!(!text.contains("local relay ready"), "{text}");
+    assert_eq!(contents(&target), before, "the link's target was changed");
+
+    std::fs::remove_file(dir.join("db")).unwrap();
+    let (status, text) = dev_relay_once(&["--name", &n, "reset"]);
+    assert!(status.success(), "{text}");
+    forget(&n);
+}
+
+/// A synthetic repository with copies of the relay scripts only, and a `curl` that
+/// leaves a marker and fails, so that nothing is downloaded and a download attempt is
+/// seen. Returns the repository and the marker's path.
+fn synthetic_repo(name: &str) -> (PathBuf, PathBuf) {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = common::scratch(name);
+    assert!(std::process::Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&dir)
+        .status()
+        .unwrap()
+        .success());
+    std::fs::create_dir_all(dir.join("scripts")).unwrap();
+    for script in ["test-relay.sh", "dev-relay.sh", "relay-pins.sh"] {
+        std::fs::copy(
+            repo().join("scripts").join(script),
+            dir.join("scripts").join(script),
+        )
+        .unwrap();
+    }
+    let fake = dir.join("fake-bin");
+    std::fs::create_dir_all(&fake).unwrap();
+    let marker = dir.join("curl-was-run");
+    std::fs::write(
+        fake.join("curl"),
+        format!("#!/bin/sh\ntouch '{}'\nexit 22\n", marker.display()),
+    )
+    .unwrap();
+    std::fs::set_permissions(fake.join("curl"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    (dir, marker)
+}
+
+/// Runs a command in a synthetic repository, with its fake `curl` first on the path.
+fn run_in(dir: &Path, umask: &str, command: &str) -> std::process::Output {
+    common::process::output(
+        std::process::Command::new("sh")
+            .args(["-c", &format!("umask {umask}; exec {command}")])
+            .current_dir(dir)
+            .env(
+                "PATH",
+                format!(
+                    "{}:{}",
+                    dir.join("fake-bin").display(),
+                    std::env::var("PATH").unwrap_or_default()
+                ),
+            ),
+    )
+}
+
+fn mode(path: &Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::symlink_metadata(path)
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777
+}
+
+/// With a permissive umask (002, the default on many desktops), installing the relay into
+/// a fresh checkout makes `.relay` private all the same: `dev-relay.sh` then accepts it
+/// without the owner changing any mode. The directories are made before the download,
+/// which the fake `curl` stops (positive control: it was reached).
+#[test]
+fn a_fresh_relay_directory_is_private_whatever_the_umask() {
+    let (dir, curl_ran) = synthetic_repo("dev-relay-umask");
+    let install = run_in(&dir, "002", "scripts/test-relay.sh");
+    assert!(
+        !install.status.success(),
+        "the install went on without a download"
+    );
+    assert!(
+        curl_ran.exists(),
+        "positive control: the download was not reached"
+    );
+    for sub in [".relay", ".relay/tuwunel"] {
+        let m = mode(&dir.join(sub));
+        assert_eq!(m & 0o022, 0, "{sub} was made with mode {m:o}");
+    }
+    let reset = run_in(&dir, "002", "scripts/dev-relay.sh reset");
+    assert!(
+        reset.status.success(),
+        "dev-relay.sh refused the fresh .relay: {}",
+        String::from_utf8_lossy(&reset.stderr)
+    );
+}
+
+/// The real relay binary of this checkout, copied into a synthetic repository as an
+/// install would leave it (private modes, the stamp), or changed as the case asks.
+fn install_copy(dir: &Path, binary: &[u8]) {
+    use std::os::unix::fs::PermissionsExt;
+    let relay = dir.join(".relay/tuwunel");
+    std::fs::create_dir_all(&relay).unwrap();
+    std::fs::set_permissions(dir.join(".relay"), std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::set_permissions(&relay, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::write(relay.join("tuwunel"), binary).unwrap();
+    std::fs::set_permissions(
+        relay.join("tuwunel"),
+        std::fs::Permissions::from_mode(0o700),
+    )
+    .unwrap();
+    std::fs::copy(repo().join(".relay/tuwunel/VERSION"), relay.join("VERSION")).unwrap();
+    std::fs::set_permissions(
+        relay.join("VERSION"),
+        std::fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+}
+
+fn digest(bytes: &[u8]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    bytes.hash(&mut h);
+    h.finish()
+}
+
+/// Every file under a directory with its mode and a digest of its content, for
+/// "nothing was changed".
+fn snapshot(dir: &Path) -> Vec<(PathBuf, u32, u64)> {
+    let mut all = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        all.push((d.clone(), mode(&d), 0));
+        for e in std::fs::read_dir(&d).unwrap() {
+            let p = e.unwrap().path();
+            let meta = std::fs::symlink_metadata(&p).unwrap();
+            if meta.is_dir() {
+                stack.push(p);
+            } else if meta.is_symlink() {
+                let target = std::fs::read_link(&p).unwrap();
+                all.push((p.clone(), 0, digest(target.as_os_str().as_encoded_bytes())));
+            } else {
+                all.push((p.clone(), mode(&p), digest(&std::fs::read(&p).unwrap())));
+            }
+        }
+    }
+    all.sort();
+    all
+}
+
+/// An install that is not safe to run is refused, by the installer and by the launcher,
+/// before anything in it is run and without a download, and is left exactly as it was:
+/// a binary, its directory or its stamp that group can write; a binary that is a link;
+/// a binary that is not the pinned one (a script that would leave a marker if run); and
+/// the real binary with one byte changed.
+#[test]
+fn an_unsafe_or_unverified_relay_install_is_refused_before_it_runs() {
+    use std::os::unix::fs::PermissionsExt;
+    let real = std::fs::read(repo().join(".relay/tuwunel/tuwunel")).unwrap();
+    let mut changed = real.clone();
+    changed.push(0);
+    for case in [
+        "writable binary",
+        "writable directory",
+        "writable stamp",
+        "linked binary",
+        "other binary",
+        "changed binary",
+    ] {
+        let (dir, curl_ran) =
+            synthetic_repo(&format!("dev-relay-unsafe-{}", case.replace(' ', "-")));
+        let ran = dir.join("binary-was-run");
+        let script = format!("#!/bin/sh\ntouch '{}'\n", ran.display());
+        let relay = dir.join(".relay/tuwunel");
+        match case {
+            "other binary" => install_copy(&dir, script.as_bytes()),
+            "changed binary" => install_copy(&dir, &changed),
+            _ => install_copy(&dir, &real),
+        }
+        match case {
+            "writable binary" => std::fs::set_permissions(
+                relay.join("tuwunel"),
+                std::fs::Permissions::from_mode(0o770),
+            )
+            .unwrap(),
+            "writable directory" => {
+                std::fs::set_permissions(&relay, std::fs::Permissions::from_mode(0o770)).unwrap()
+            }
+            "writable stamp" => std::fs::set_permissions(
+                relay.join("VERSION"),
+                std::fs::Permissions::from_mode(0o660),
+            )
+            .unwrap(),
+            "linked binary" => {
+                let elsewhere = dir.join("elsewhere");
+                std::fs::write(&elsewhere, script.as_bytes()).unwrap();
+                std::fs::set_permissions(&elsewhere, std::fs::Permissions::from_mode(0o700))
+                    .unwrap();
+                std::fs::remove_file(relay.join("tuwunel")).unwrap();
+                std::os::unix::fs::symlink(&elsewhere, relay.join("tuwunel")).unwrap();
+            }
+            _ => {}
+        }
+        let before = snapshot(&dir.join(".relay"));
+        for command in ["scripts/test-relay.sh", "scripts/dev-relay.sh --port 18994"] {
+            let out = run_in(&dir, "077", command);
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(!out.status.success(), "{case}: {command} went on: {err}");
+            assert!(
+                err.contains("the relay is not used") && err.contains("Nothing was changed"),
+                "{case}: {command}: {err}"
+            );
+            assert!(
+                err.contains("check (read-only): stat"),
+                "{case}: {command}: {err}"
+            );
+            assert!(!ran.exists(), "{case}: {command} ran the binary");
+            assert!(!curl_ran.exists(), "{case}: {command} went for a download");
+            assert!(
+                !String::from_utf8_lossy(&out.stdout).contains("local relay ready"),
+                "{case}"
+            );
+        }
+        assert_eq!(
+            snapshot(&dir.join(".relay")),
+            before,
+            "{case}: the install was changed"
+        );
+    }
+}
+
+/// The good case: a private install with the pinned binary is accepted by the installer
+/// without a download and started by the launcher, which then stops cleanly.
+#[test]
+fn a_verified_relay_install_starts() {
+    let real = std::fs::read(repo().join(".relay/tuwunel/tuwunel")).unwrap();
+    let (dir, curl_ran) = synthetic_repo("dev-relay-good");
+    install_copy(&dir, &real);
+    let install = run_in(&dir, "077", "scripts/test-relay.sh");
+    assert!(
+        install.status.success(),
+        "{}",
+        String::from_utf8_lossy(&install.stderr)
+    );
+    assert!(String::from_utf8_lossy(&install.stdout).contains("test relay: tuwunel"));
+    assert!(
+        !curl_ran.exists(),
+        "a verified install was downloaded again"
+    );
+
+    let port = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let mut command = std::process::Command::new(dir.join("scripts/dev-relay.sh"));
+    command
+        .args(["--port", &port.to_string()])
+        .current_dir(&dir);
+    let mut relay = common::process::Running::start(command);
+    relay.wait_for(0, "local relay ready: ");
+    assert!(std::process::Command::new("kill")
+        .args(["-TERM", &relay.child.id().to_string()])
+        .status()
+        .unwrap()
+        .success());
+    let status = common::process::wait_exit(&mut relay.child, "the relay script");
+    assert!(status.success(), "{status}");
+    relay.wait_for(0, "local relay stopped");
+}

@@ -106,8 +106,8 @@ async fn restart_keeps_identity_and_pairing_and_the_store_needs_its_key() {
     )
     .await;
     assert!(
-        matches!(wrong, Err(AgentError::Crypto(_))),
-        "store opened with the wrong passphrase"
+        matches!(wrong, Err(AgentError::StorePassphrase)),
+        "store opened with the wrong passphrase, or refused it with an unclear error"
     );
     // No password on reopen: the identity already exists, nothing is uploaded again.
     let agent = Agent::open(
