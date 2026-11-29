@@ -492,9 +492,14 @@ state, in this order, and yields exactly one result:
   of the request it answers. The deadline of the agent's own request is that request's
   `expiresAt`; a request is not encrypted at or after it. An event with no usable
   request deadline (`received`, `unsupported`) has a deadline 5 minutes after it was
-  encrypted. An entry is deleted from the store before the agent forgets it, so that an
-  interrupted deletion is made again and a deleted entry cannot reappear after a
-  restart. A deleted entry is never delivered. The number of entries is bounded
+  encrypted. An entry is deleted from the store before the agent forgets it, and
+  writes of the queue reach the store in the order of the changes they record, also
+  when the step that asked for one is abandoned; so an interrupted deletion is made
+  again and a deleted entry cannot reappear after a restart. Once an entry is due, or
+  its pairing is revoked or halted, the agent begins no delivery of it and retries
+  none; the same holds after its deletion. This is a statement about what the agent
+  does, not about the network: a delivery that was already under way may have reached
+  the relay, and what the relay accepted cannot be recalled. The number of entries is bounded
   (64 in the reference implementation); at the bound nothing further is handed over,
   and replies stay held under G6 to G8. An entry that cannot be delivered MUST NOT stop
   the agent from receiving.
@@ -510,15 +515,26 @@ state, in this order, and yields exactly one result:
     or its pairing is revoked or halted, the item and its approval record are destroyed
     at that moment, with no action by the owner and whether or not the relay can be
     reached. Undelivered ciphertext is deleted from the store by the same timer at its
-    deadline, also while the agent is waiting for the relay in any other step. This is the way an agent is meant to be run; deletion at the deadline
+    deadline, also while the agent is waiting for the relay in any other step. The
+    timer follows what is held and stored as it changes: an item or entry that appears
+    in the middle of a step is still destroyed at its own deadline. A halt or
+    revocation takes effect when it is found, before any further request to the
+    relay: from that moment nothing held or stored for the pairing is sent, and both
+    are destroyed without waiting for the step in which it was found to finish.
+    Receiving does not wait for a delivery or a hand-over to finish. This is the way an agent is meant to be run; deletion at the deadline
     depends on it.
-  - G12b. **Not running.** An agent that is not running can do nothing at a deadline.
-    This states a limit; it does not permit running without the timer. When the agent
-    next starts, and before any held item is shown, approved, edited or otherwise used,
-    it MUST destroy every held item whose `expiresAt` has passed or whose pairing is no
-    longer active, and delete undelivered ciphertext under G10b; both before it asks
-    the relay anything, so that they happen with the relay unreachable. Such an item can never
-    be sent (G1, G2). Until that start, its text remains in the encrypted local store.
+  - G12b. **Not running.** In 0.1 held items and approval records exist only in the
+    memory of the running agent. Nothing held is written to disk. Stopping the agent,
+    or its failure, destroys every held item and every approval; the requester gets no
+    answer and has to ask again with a new request, and after a restart the owner has
+    no record of what was held. There is nothing held to restore or to delete at
+    start. This states a limit; it does not permit running without the timer. The
+    one thing that outlasts the process is undelivered ciphertext (G10b): an agent
+    that starts MUST delete every entry that is due or whose pairing is no longer
+    active before it asks the relay anything, so that this happens with the relay
+    unreachable. If the agent stops between a hand-over and its report to the owner,
+    the owner does not learn whether that reply was sent; the agent MUST NOT infer it
+    and MUST NOT compose the reply again from a repeated request (R6, R9).
 
 Once a reply is released it cannot be recalled; revocation stops everything after the
 commit point of the last release.
