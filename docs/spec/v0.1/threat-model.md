@@ -13,6 +13,7 @@ and pass on a named revision.
 | Question and reply text | Both owners' machines; ciphertext in transit and on the relay. |
 | Rules, approval records, pairing list | Each owner's machine. |
 | Device private keys | Each owner's machine. |
+| The owner's controls (terminal, approvals, pairing, rules, facts) and requester grants | The owner process ([agent requester interface](agent-requester.md)). |
 
 ## 2. Assumptions
 
@@ -23,6 +24,10 @@ and pass on a named revision.
   authenticity of content against the relay; this spec inherits their properties and
   their limits and adds none.
 - The relay may be curious or malicious. A paired peer may be malicious.
+- An AI agent harness that uses the [agent requester interface](agent-requester.md) is
+  **not** trusted by the inbox, even though it acts for the owner (section 3.4). "The
+  owner's machine is trusted" above means the owner process and the owner's account,
+  not every program the owner runs.
 
 ## 3. What each party can and cannot see
 
@@ -85,6 +90,53 @@ its events are dropped without reply (P6).
 
 Matrix push is not used, because a push gateway learns room and event IDs (8.6).
 
+### 3.4 Local agent harness (an AI agent that asks through the inbox)
+
+Not implemented yet; this is the contract for #46
+([agent requester interface](agent-requester.md)). The harness reaches the inbox only
+through the three tools of that document, over a local socket of the running owner
+process. What it can reach otherwise depends on the boundary configuration
+(agent-requester section 3):
+
+- **A, isolated** (a separate Unix account): the rows below hold. This is the only
+  configuration in which the inbox claims to protect the owner's private work from the
+  harness.
+- **B, a sandbox under the owner's account**: not claimed. A second process under the
+  same unrestricted account is not isolation, and no test here shows that a given
+  sandbox closes every path to the owner process.
+- **C, none**: the harness can read everything the owner can, including the store
+  directory, and can type into the owner's terminal if it reaches it. Nothing in the
+  rows below holds against it. Allowed with synthetic data only, and stated as `no
+  isolation` at start and in every tool result.
+
+| Can see (configuration A) | Cannot see |
+|---|---|
+| Its own live grants: peer pairing ID, type, project, purpose label, template text, asks left, expiry | Rules, facts, other pairings, pins, keys, the store, held replies, approval records |
+| Its own questions' answers: statement text and provenance, once each | Other requests (the owner's own questions, incoming requests, other sessions' asks), their IDs and answers |
+| Whether the inbox is running | The owner's terminal |
+
+| Can do | Limited by |
+|---|---|
+| Ask the granted peer, with a granted template, up to the grant's limits | Default deny; the grant is checked when the ask is made and again immediately before the request is taken for encryption (agent requester G3, G5). Inputs follow the template's grammar only (T1). The grant is the owner's decision and its use is visible on the owner's terminal (H5). A request whose ciphertext is already stored (a take alone is not storage) is undelivered ciphertext under protocol G10b: ending the grant early stops new asks, not its delivery before its deadline, which is never later than the grant's end; the grant's natural expiry and revoking the pairing stop it (G7). |
+| Spend a grant's asks, or keep questions open up to the owner's limit | Bounded by `maxAsks`, 24 hours and the existing limit of open questions. This can deny the owner's own questions for a while; the owner can end the grant. |
+| Use a handle it obtained elsewhere, or keep one across a reconnection or restart | Handles are bound to account and session, are checked again at hand-off, and never revive (agent requester AR6, H1 to H3, G7). |
+| Pose as the owner's endpoint to the bridge, or reach it from another account | Both sides check the other's kernel UID, and the endpoint lies in a directory only the owner can change (AR2, AR3). In configuration C both UIDs are the owner's, so this separates nothing. |
+| Act on peer text it receives | **Not controlled by the inbox.** See below. |
+
+**The reply is a peer-to-requester injection channel.** The answer text comes from the
+peer, who may be malicious (section 3.2). It reaches an agent that may hold the owner's
+private context, files and tools of its own, and that may be misled by text. The inbox
+cannot control what that agent does with what it reads: whether it follows instructions
+in it, repeats it elsewhere, or acts on it. The inbox only narrows what it hands over: the
+statements' text and provenance as plain, escaped strings marked untrusted, and nothing
+executable or structured that a harness might act on (H4). Marking text as untrusted does
+not make a model safe against it. An owner who gives an agent a grant accepts that the
+peer's answers reach that agent.
+
+What the peer learns does not change: a question asked through a template is an ordinary
+request (protocol section 6), and the template's text and the agent's inputs are disclosed
+to the peer, encrypted, as any question is.
+
 ## 4. Residual risks
 
 | # | Risk | Status |
@@ -100,6 +152,9 @@ Matrix push is not used, because a push gateway learns room and event IDs (8.6).
 | R-6 | An owner approves a reply they did not read carefully. | Out of scope; A1 ensures the exact reply is what is shown. |
 | R-7 | A provenance `source` label is itself revealing. | Owner guidance in section 7 of the protocol. |
 | R-8 | The relay denies service. | Not prevented. |
+| R-12 | Peer reply text reaches an agent harness that holds the owner's private context, and may steer it (3.4). | Not prevented. The agent receives only text and provenance, marked untrusted (agent requester H4). What the harness does with it is outside the inbox. |
+| R-13 | Under the owner's own account (configuration B or C), the harness is not separated from the owner's store, keys and terminal. | Accepted for synthetic data only (M2.2). Configuration A is required before the interface is used with anything else. |
+| R-14 | A granted agent discloses to the peer whatever the template text and its inputs say. | By design: the owner writes the templates and grants them, and is shown what each input may carry (agent requester T3, G1). An input's grammar limits its format, not its meaning: templates and grants do not guarantee that nothing sensitive is disclosed. |
 
 ## 5. Tests that must back these claims
 
@@ -146,3 +201,4 @@ is shown with a spy on the rule table; "no retrieval" with a spy on the fact sou
 | Undelivered ciphertext (G10b) | With the relay not accepting events: the entry exists after a restart; no file of the agent contains the reply text or the event in clear; receiving still works; the entry is deleted from the store at its deadline by the running agent while a relay call hangs, by a starting agent before it reaches the relay, and on revocation, each read from the store itself; no delivery of it is begun when the relay accepts events again. A write of the queue whose caller went away still completes and is not overtaken by a later one; nothing is left in the store that the agent no longer knows of. The agent's own request keeps its `expiresAt` as deadline, and an expired request is not encrypted. | #6 |
 | `no-facts` follows the release decision | Under `needs-approval`, `no-facts` is held until approved. | #6 |
 | Alerts are generic | The alert payload equals the fixed generic text and contains no field from the request. | #6 |
+| Agent requester interface (3.4) | The acceptance tests in [agent requester, section 9](agent-requester.md#9-acceptance-tests-for-m22-46): default deny, grant bounds checked again before send, templates only, no owner controls, responder untouched, handles, answer shape, caller identity, one lock holder and fail closed, no payloads in diagnostics, end to end. | #46 |
