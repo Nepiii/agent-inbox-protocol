@@ -22,5 +22,20 @@ requests, logs, screenshots) is public from the moment you push it.
   the full history. It does not read git-ignored directories; CI additionally
   scans its whole working directory.
 
+## Pull requests from outside the team
+
+Outside contributions are welcome, and they reach `main` in one way: the team ports them.
+
+- A pull request opened by someone outside the team, or from a fork, is reviewed like any
+  other, but it is not merged. If it is accepted, a team member opens a new pull request
+  with the change, credits you with a `Co-authored-by:` trailer, and closes yours with a
+  link to the port.
+- This is enforced, not just policy. `main` takes squash merges only. The website deploy
+  helper refuses to publish while any commit since the live site came in some other way:
+  through a pull request not opened by the team, from a fork, as a merge commit, or as a
+  direct push. Merging an outside pull request into `main` would block every later
+  website release until the owner rebaselines it
+  ([website-deploy-helper.md](docs/website-deploy-helper.md)).
+
 By contributing you agree your work is licensed under the Apache License 2.0
 (see [LICENSE](LICENSE)).

@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """Deploy the reviewed website build to Cloudflare as a Worker with static assets.
 
-Run by hand only, after the owner's recorded yes to go live; CI never runs it against
-Cloudflare (scripts/site-deploy-test.py exercises it against a local fake). Python standard
-library only, and only the documented direct-upload flow:
+In production it runs only inside the root-installed helper deploy/aip-site-deploy, which
+imports this file's verified bytes and calls deploy(); its command line is for tests and a
+manual run. CI never runs it against Cloudflare (scripts/site-deploy-test.py exercises it
+against a local fake). Python standard library only, and only the documented direct-upload
+flow:
   https://developers.cloudflare.com/workers/static-assets/direct-upload/
 
   1. Refuse unless site/dist matches the reviewed site/dist-manifest.json byte for byte.
@@ -85,7 +87,13 @@ class Refused(Exception):
 
 
 class RequestFailed(Exception):
-    """A Cloudflare request failed; the deploy stopped at that step."""
+    """A Cloudflare request failed; the deploy stopped at that step. `step` names it; `status` is
+    the HTTP status Cloudflare answered with, or None when no answer was read (the outcome of that
+    request is then unknown)."""
+
+    def __init__(self, message, step=None, status=None):
+        super().__init__(message)
+        self.step, self.status = step, status
 
 
 def check_manifest(reviewed):
@@ -166,7 +174,7 @@ class Client:
         bearer = bearer or self._token
         if not isinstance(bearer, str) or not BEARER_RE.fullmatch(bearer):
             # checked before any header is formed, so a malformed value never reaches an error message
-            raise RequestFailed(f"{step}: the credential or upload token is malformed")
+            raise RequestFailed(f"{step}: the credential or upload token is malformed", step, 0)  # nothing sent
         url = self.api_base + path.replace("{account_id}", self._account)
         headers = {"Authorization": f"Bearer {bearer}", "Accept": "application/json"}
         data = None
@@ -179,25 +187,27 @@ class Client:
             with self._opener.open(request, timeout=120) as resp:
                 status, raw = resp.status, resp.read()
         except _Redirected as exc:
-            raise RequestFailed(f"{step}: HTTP {exc.args[0]} redirect refused (not followed)") from None
+            raise RequestFailed(f"{step}: HTTP {exc.args[0]} redirect refused (not followed)", step, exc.args[0]) from None
         except urllib.error.HTTPError as exc:
             status, raw = exc.code, exc.read()
         except (urllib.error.URLError, OSError) as exc:
-            raise RequestFailed(f"{step}: request failed ({exc.__class__.__name__})") from None
+            raise RequestFailed(f"{step}: request failed ({exc.__class__.__name__})", step, None) from None
         try:
             payload = json.loads(raw)
         except ValueError:
-            raise RequestFailed(f"{step}: HTTP {status}, response is not JSON") from None
+            raise RequestFailed(f"{step}: HTTP {status}, response is not JSON", step, status) from None
         if status not in expect or not isinstance(payload, dict) or payload.get("success") is not True:
             errors = payload.get("errors") if isinstance(payload, dict) else None
             codes = [e["code"] for e in errors or [] if isinstance(e, dict) and type(e.get("code")) is int][:5]
             raise RequestFailed(f"{step}: HTTP {status}, not successful"
-                                + (f" (Cloudflare error codes {', '.join(map(str, codes))})" if codes else ""))
+                                + (f" (Cloudflare error codes {', '.join(map(str, codes))})" if codes else ""), step, status)
         return payload.get("result"), status
 
 
-def deploy(client, files, worker=None):
-    """`worker`: the Worker module's bytes, already verified by the caller; read from the checkout if None."""
+def deploy(client, files, worker=None, commit=None):
+    """`worker`: the Worker module's bytes, already verified by the caller; read from the checkout if None.
+    `commit`: recorded as the new version's message (a documented upload annotation), so the dashboard
+    and the deployments API show which commit a version came from."""
     manifest = {f"/{rel}": {"hash": asset_hash(data, rel), "size": len(data)} for rel, data in files.items()}
     by_hash = {entry["hash"]: rel for rel, entry in zip(files, manifest.values())}
     if len(by_hash) != len(files):
@@ -235,6 +245,8 @@ def deploy(client, files, worker=None):
     metadata = {"main_module": WORKER_MODULE, "compatibility_date": COMPATIBILITY_DATE,
                 "assets": {"jwt": completion, "config": ASSETS_CONFIG},
                 "bindings": [{"name": "ASSETS", "type": "assets"}]}
+    if commit is not None:
+        metadata["annotations"] = {"workers/message": f"aip-site-deploy {commit}"}
     if worker is None:
         worker = (REPO / "scripts" / "site-worker.mjs").read_bytes()
     client.call("script and assets", "PUT", f"/accounts/{{account_id}}/workers/scripts/{SCRIPT_NAME}",

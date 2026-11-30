@@ -86,6 +86,11 @@ class FakeCloudflare(http.server.BaseHTTPRequestHandler):
         if self.command == "PUT" and self.path == f"{acct}/workers/scripts/agentinboxprotocol":
             if cls.fail == "script":
                 return self.reply(500, None, success=False)
+            if cls.fail == "script-400":
+                return self.reply(400, None, success=False)
+            if cls.fail == "script-drop":   # the request arrives, then the connection closes with no answer
+                self.close_connection = True
+                return None
             return self.reply(200, {"id": "agentinboxprotocol"})
         self.reply(404, None, success=False)  # anything else, such as a domains or routes call, is not served
 
