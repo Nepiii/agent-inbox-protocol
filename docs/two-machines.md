@@ -37,16 +37,32 @@ this only between two machines of the same person.
    program built on A can be copied instead; compare `sha256sum target/release/agent-inbox`
    on both machines before using it. The program needs no relay of its own on B, and B
    needs nothing else from this repository.
-2. **The tunnel**, from B, in a terminal of its own:
+2. **The tunnel**, from B, in a terminal of its own. First check that nothing on B
+   already listens on the port (`ss -ltn 'sport = :8008'` prints nothing): otherwise the
+   agent could reach that listener instead. Then:
 
    ```
-   ssh -N -L 127.0.0.1:8008:<project folder on A>/.relay/dev/shared/relay.sock <account>@<A>
+   ssh -N -o ExitOnForwardFailure=yes -o StrictHostKeyChecking=yes \
+       -L 127.0.0.1:8008:<project folder on A>/.relay/dev/shared/relay.sock <account>@<A>
    ```
 
-   This forwards B's `127.0.0.1:8008` to the relay's socket on A (OpenSSH's forwarding to
-   a Unix socket, allowed by default; `AllowStreamLocalForwarding` in A's `sshd_config`
-   must not be `no`). It listens on B's loopback only; nothing is listening on any other
-   address of either machine. Closing this terminal ends the tunnel.
+   - `ExitOnForwardFailure=yes` makes `ssh` stop if it cannot listen on B's port, instead
+     of staying open without the tunnel.
+   - `StrictHostKeyChecking=yes` connects only to a host key already in B's
+     `known_hosts`: verify A's key fingerprint out of band before the first connection.
+   - This forwards B's `127.0.0.1:8008` to the relay's socket on A (OpenSSH's forwarding
+     to a Unix socket, allowed by default; `AllowStreamLocalForwarding` in A's
+     `sshd_config` must not be `no`). The listener it creates on B is on the loopback
+     only. Closing this terminal ends the tunnel.
+
+   Then check, on B, that the relay answers through it before using it:
+
+   ```
+   curl -fsS http://127.0.0.1:8008/_matrix/client/versions
+   ```
+
+   This shows that a Matrix server answers through the tunnel; with the two checks
+   above, the listener is the tunnel's.
 3. **The agent**, on B, exactly as on one machine, with the tunnel as its relay:
 
    ```
@@ -62,11 +78,13 @@ this only between two machines of the same person.
   threat model 3.1) is now seen on A for both owners, including who talks to whom and
   when. For the pilot this is accepted only with synthetic accounts; the threat model and
   the limits pages are updated once the hosting decision is made (#47).
-- **The relay still has no network**: owner B's traffic reaches it only through the SSH
-  tunnel and the socket. The sandbox, and the test that fails if anything in it reaches
-  the network, are described in decision 001 section 5c.
+- **The relay still has no IP network of its own**: owner B's traffic reaches it only
+  through the SSH tunnel and the socket. What the sandbox is, and what its tests show
+  and do not show, is in decision 001 section 5c.
 - **The traffic between B and A is protected by SSH**, not by TLS of the relay. The agent
   only accepts a relay at `http://127.0.0.1` (a loopback address of B, here the tunnel's
   end).
-- **Not tested here**: the two-machine path as a whole. The tests cover the sandbox, its
-  egress and the forwarder on one machine; a pilot across two machines is #48.
+- **Not tested here, and not decided here**: the two-machine path as a whole is not
+  tested (the tests cover the sandbox, its egress and the forwarder on one machine; the
+  acceptance across two machines is #48), and the second owner's account on A remains
+  the owner's decision (#47).

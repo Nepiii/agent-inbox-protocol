@@ -138,11 +138,15 @@ have its pinned SHA-256, checked again right before every start. An install that
 a check is refused and left as it is; the message gives the read-only check and your
 choices (`chmod go-w`, or set the install aside for a fresh one).
 
-**The relay has no network.** It runs in a sandbox (`scripts/relay-sandbox.sh`, using
-bubblewrap, which must be installed): a network namespace of its own with only its own
-loopback, so it cannot connect to anything, on this machine or elsewhere; an empty
-environment; and nothing of the machine but what it needs to run (no home directory,
-no store of yours). It listens only on a Unix socket in its own directory. A small
+**The relay has no IP network.** It runs in a sandbox (`scripts/relay-sandbox.sh`,
+using bubblewrap, which must be installed): a network namespace of its own with only
+its own loopback, so it has no IP route to this machine's network or beyond; an empty
+environment; and, of the machine's files, only what it needs to run (no home
+directory, no store of yours). Its one way in and out is a Unix socket in its own
+directory, private to you (mode 600), which it listens on. This is a network boundary,
+not a general isolation of processes: see decision 001, section 5c, for what is shown.
+Every relay the tests start is run this way; the optional Synapse cross-check for
+developers (`AGENT_INBOX_TEST_RELAY=synapse`) is not. A small
 forwarder (`scripts/relay-forward.py`, Python standard library only) offers that socket
 on `127.0.0.1` only (port 8008, or `--port <n>`): that is the address the agent uses.
 The script prints `local relay ready: http://127.0.0.1:<port>`: that URL is the

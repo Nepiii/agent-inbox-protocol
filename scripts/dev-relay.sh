@@ -207,8 +207,11 @@ for _ in $(seq 1 240); do
   sleep 0.25
 done
 [ -S "$socket" ] || { stop >/dev/null; fail "the relay did not open its socket"; }
-# The relay's only way in from this machine: 127.0.0.1:<port>, nothing else.
-python3 -I scripts/relay-forward.py --listen "127.0.0.1:$port" --socket "$socket" </dev/null &
+# The relay's only way in from this machine: 127.0.0.1:<port>, nothing else. The
+# forwarder does not hold the name's lock (fd 9 is closed for it), and it stops when this
+# script is gone however it ended, as the relay's sandbox does (--die-with-parent): after
+# an abrupt end, the name can be started or reset again once the relay has gone.
+python3 -I scripts/relay-forward.py --listen "127.0.0.1:$port" --socket "$socket" </dev/null 9>&- &
 fpid=$!
 
 url="http://127.0.0.1:$port"

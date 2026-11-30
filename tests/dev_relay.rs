@@ -16,7 +16,7 @@ use std::{
 };
 
 use common::process::{
-    dev_relay_once, environ_names, net_namespace, relay_pid_under, repo, DevRelay,
+    dev_relay_once, environ_names, listener_pid, net_namespace, relay_pid_under, repo, DevRelay,
 };
 
 fn leaf(name: &str) -> PathBuf {
@@ -741,4 +741,92 @@ fn the_forwarder_refuses_any_address_but_loopback() {
     // Nothing was bound: the port is still free on every address.
     TcpListener::bind(("0.0.0.0", port)).expect("the refused forwarder left a listener");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Waits (bounded) until no process `pid` is left, as seen in /proc (a zombie counts as
+/// gone). Returns how long it took.
+fn gone_within(pid: u32, bound: std::time::Duration) -> Option<std::time::Duration> {
+    let start = std::time::Instant::now();
+    while start.elapsed() < bound {
+        let state = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok();
+        let alive = state.is_some_and(|s| {
+            s.rsplit(')')
+                .next()
+                .and_then(|r| r.split_whitespace().next())
+                != Some("Z")
+        });
+        if !alive {
+            return Some(start.elapsed());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    None
+}
+
+/// The launcher is killed outright (no trap runs): the relay and its forwarder go with
+/// it, for both launch paths, and afterwards the name is free to start again.
+#[test]
+fn an_abruptly_ended_launcher_leaves_nothing_running() {
+    let bound = std::time::Duration::from_secs(20);
+    let n = name("abrupt");
+    let relay = DevRelay::start(&n);
+    let port: u16 = relay.url.rsplit(':').next().unwrap().parse().unwrap();
+    let script = relay.script.child.id();
+    let rpid = relay_pid_under(script).expect("the relay's process");
+    let fpid = listener_pid(port).expect("the forwarder's listener");
+    assert!(std::process::Command::new("kill")
+        .args(["-KILL", &script.to_string()])
+        .status()
+        .unwrap()
+        .success());
+    let mut relay = relay;
+    let _ = relay.script.child.wait();
+    let r = gone_within(rpid, bound).expect("dev-relay.sh: the relay outlived its launcher");
+    let f = gone_within(fpid, bound).expect("dev-relay.sh: the forwarder outlived its launcher");
+    eprintln!("dev-relay.sh: relay gone after {r:?}, forwarder after {f:?}");
+    assert!(
+        TcpListener::bind(("127.0.0.1", port)).is_ok(),
+        "the port is still held"
+    );
+    // The name's lock was released with them: it starts again, and stops and resets.
+    let again = DevRelay::start(&n);
+    again.stop();
+
+    let test_relay = common::start_relay("abrupt");
+    let tport: u16 = test_relay.base.rsplit(':').next().unwrap().parse().unwrap();
+    let rpid = relay_pid_under(test_relay.launcher_pid).expect("the relay's process");
+    let fpid = listener_pid(tport).expect("the forwarder's listener");
+    assert!(std::process::Command::new("kill")
+        .args(["-KILL", &test_relay.launcher_pid.to_string()])
+        .status()
+        .unwrap()
+        .success());
+    let r = gone_within(rpid, bound).expect("tests/common: the relay outlived its launcher");
+    let f = gone_within(fpid, bound).expect("tests/common: the forwarder outlived its launcher");
+    eprintln!("tests/common: relay gone after {r:?}, forwarder after {f:?}");
+}
+
+/// The relay's socket, which the SSH tunnel of docs/two-machines.md depends on, is the
+/// current user's and private to it (mode 600), for both launch paths.
+#[test]
+fn the_relay_socket_is_private_to_its_owner() {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    let me = std::fs::metadata("/proc/self").unwrap().uid();
+    let check = |path: &Path, what: &str| {
+        let meta = std::fs::symlink_metadata(path).unwrap_or_else(|_| panic!("{what}: no socket"));
+        assert!(meta.file_type().is_socket(), "{what}: not a socket");
+        assert_eq!(meta.uid(), me, "{what}: not the current user's");
+        assert_eq!(
+            meta.mode() & 0o777,
+            0o600,
+            "{what}: mode {:o}",
+            meta.mode() & 0o777
+        );
+    };
+    let n = name("socket");
+    let relay = DevRelay::start(&n);
+    check(&leaf(&n).join("relay.sock"), "dev-relay.sh");
+    relay.stop();
+    let test_relay = common::start_relay("sock");
+    check(&test_relay.dir.join("r.sock"), "tests/common");
 }

@@ -246,13 +246,17 @@ exact-head review hold the result.
 
 Section 5b recorded that a loopback bind limits where the relay listens, not where it
 connects. The relay now runs in a sandbox (`scripts/relay-sandbox.sh`, bubblewrap with
-every namespace unshared): a network namespace of its own with only its own loopback,
-an empty environment (bubblewrap sets `PWD`), and, of the machine, only `/usr`, the
-system CA bundle, the installed relay and its own directory, all read-only except that
-directory. It listens only on a Unix socket there (`http.listen.unix_socket_path`, no
-TCP address). `scripts/relay-forward.py` (Python standard library only) offers the
-socket on 127.0.0.1 and refuses any other address. Both `scripts/dev-relay.sh` and every
-relay test start it this way, so the evidence is produced on the setup that is shipped.
+every namespace unshared): a private network namespace with only its own loopback, so
+it has no IP route to this machine's network or beyond; an empty environment
+(bubblewrap sets `PWD`); and, of the machine's files, only `/usr`, the system CA
+bundle, the installed relay and its own directory, all read-only except that directory.
+It listens only on a Unix socket there (`http.listen.unix_socket_path`, no TCP address,
+mode 600): that socket is deliberately reachable from the host, by its owner, and
+`scripts/relay-forward.py` (Python standard library only) offers it on 127.0.0.1 and
+refuses any other address. The forwarder holds no lock and ends with the process that
+started it; the sandbox ends with its parent. Every supported Tuwunel launch behind the
+evidence, `scripts/dev-relay.sh` and every relay test, uses this setup; the optional
+developer cross-check with Synapse does not.
 
 Shown by tests (`tests/dev_relay.rs`): a probe started through the same sandbox reaches
 neither a TCP nor a UDP listener on the host's 127.0.0.1, while the same probe outside
@@ -260,8 +264,15 @@ it reaches both (the control); the running relay's network namespace differs fro
 host's, for both launch paths; and the forwarder refuses any address but 127.0.0.1,
 leaving nothing bound. With the network shared, the first two tests fail.
 
-Not shown: anything about a relay used from a second machine as a whole; that path is
-documented in [Two machines](../two-machines.md) and tested in the pilot of #48.
+Also shown: the socket is the current user's, mode 600, for both launch paths; and a
+launcher killed outright leaves neither the relay nor the forwarder running, and the
+name can be started again (`tests/dev_relay.rs`).
+
+Not shown: that a process in the sandbox can reach nothing at all on this machine (the
+Unix socket and the files it shares are local channels by design), or that the sandbox
+is a general boundary between processes beyond the network; and anything about a relay
+used from a second machine as a whole: that path is documented in
+[Two machines](../two-machines.md), and its acceptance is #48.
 
 ## 6. When to reopen
 

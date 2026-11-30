@@ -5,7 +5,9 @@ The relay runs with no network (scripts/relay-sandbox.sh) and listens only on a 
 socket in its own directory. This is how the agent on the same machine reaches it, at
 http://127.0.0.1:<port>. Standard library only. It listens on 127.0.0.1 and nowhere
 else: any other address is refused before anything is bound. It opens no connection
-except to the socket it was given, which must be a socket of the current user.
+except to the socket it was given, which must be a socket of the current user. It
+lives no longer than the process that started it: when that one is gone, however it
+ended, the forwarder stops too.
 
     python3 -I scripts/relay-forward.py --listen 127.0.0.1:<port> --socket <path>
 """
@@ -18,6 +20,8 @@ import sys
 
 # The most connections forwarded at once; a further one is closed at once.
 MAX_CONNECTIONS = 64
+# How often the forwarder checks that the process that started it is still there.
+PARENT_CHECK_SECONDS = 0.25
 CHUNK = 64 * 1024
 
 
@@ -81,9 +85,19 @@ async def serve(port, path):
             active -= 1
             client_writer.close()
 
+    parent = os.getppid()
+
+    async def orphaned():
+        # A process whose parent has gone is given another one: the forwarder then stops.
+        while os.getppid() == parent:
+            await asyncio.sleep(PARENT_CHECK_SECONDS)
+
     server = await asyncio.start_server(handle, host="127.0.0.1", port=port)
     async with server:
-        await server.serve_forever()
+        serving = asyncio.ensure_future(server.serve_forever())
+        watching = asyncio.ensure_future(orphaned())
+        await asyncio.wait({serving, watching}, return_when=asyncio.FIRST_COMPLETED)
+        serving.cancel()
 
 
 def main():
