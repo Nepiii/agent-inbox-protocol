@@ -59,9 +59,58 @@ Get the manifest digest from your own checkout:
   (`comms-inject`) reads only `/runtime`, so no seat can fetch these values, not even
   through the approved path.
 - Create a machine identity for the helper with read access to `/site-deploy` only.
-- Cloudflare token (My Profile, API Tokens, Custom token): one permission, Account,
-  Workers Scripts: Edit, restricted to your account, with an expiry of a few days.
-  That permission covers every Worker on the account, which is why the expiry is short.
+- Cloudflare token: see the next section.
+
+## The Cloudflare Worker and token
+
+Cloudflare's current permission model is described in
+[Roles and permissions](https://developers.cloudflare.com/workers/authorization/)
+(dated 2026-11-28) and
+[Workers roles and permissions](https://developers.cloudflare.com/workers/authorization/workers/)
+(dated 2026-11-25). The older "Workers Scripts" permission is now marked Legacy; do not
+use it. Under the current model:
+
+- only the `Admin` role across all Workers can create a Worker, and a token cannot be
+  scoped to a Worker that does not exist yet;
+- "Custom Domains do not currently support per-Worker roles" (the Limitations section
+  of the second page).
+
+So the uploader never touches domains or routes. You create the Worker and attach the
+domain yourself, and the token can only update that one Worker.
+
+### The first deploy, in order
+
+1. **You:** in the Cloudflare dashboard, create a Worker named exactly
+   `agentinboxprotocol`. The default starter code is fine: the deploy replaces it. This
+   is the name the uploader deploys to.
+2. **You:** in that Worker's settings, turn off the `workers.dev` URL and Preview
+   (Version) URLs. Then open the Worker's **Domains & Routes** and confirm it lists no
+   custom domain or route in any zone of the account, not only `agentinboxprotocol.com`.
+   The Worker then has no intended public HTTP route until step 6.
+3. **You:** install the helper with the release pins (the Install section below).
+4. **You:** create a custom API token with exactly one permission, and nothing else:
+   **Workers: Editor**, scoped to *Individual Workers*, `agentinboxprotocol` only, with
+   an expiry of a few days. Editor can update and deploy that Worker, but cannot create
+   or delete Workers or reach any other Worker on the account. No zone permission: the
+   token never manages domains. Store it in Infisical with the account ID (see above).
+5. **You:** mark the install row done. **The seat** runs the helper. Success is the line
+   `Worker agentinboxprotocol updated with the reviewed asset set; domains and routes
+   were not touched` and exit code 0. Any other result is a failure: the upload and the
+   publication stop there, and you go straight to step 8.
+6. **You:** in the dashboard, attach the custom domain `agentinboxprotocol.com` to the
+   Worker. Only now is the site public.
+7. **The seat** runs the read-only post-deploy check
+   (`scripts/site-postdeploy-check.py`) against `https://agentinboxprotocol.com` and the
+   reviewed manifest, then reviews the headers and host settings. If anything does not
+   match, you detach the domain and go to step 8.
+8. **You:** revoke the Cloudflare token (see below). This step is required whenever the
+   attempt ends: after success, after a failed helper run, after a failed check, or if
+   the attempt is abandoned at any point. A retry needs a separately approved attempt
+   with a fresh token. The token's short expiry is only a backstop.
+
+For a later release, steps 1, 2 and 6 are already done: install the new pins, create a
+token, and the seat deploys and checks. The domain stays attached, so the new version
+is public as soon as the helper's update succeeds. Step 8 applies in the same way.
 
 ## Install
 

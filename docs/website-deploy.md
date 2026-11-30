@@ -16,9 +16,18 @@ network namespace, so they never reach Cloudflare and use no token.
   flow, with Python's standard library and no npm package. (Cloudflare's own tool,
   wrangler, requires `sharp`, which the [licence policy](dependency-audit.md) keeps out
   of this project.) Each endpoint is cited in the script.
-- **Narrow, short-lived credentials.** The token has one permission: Account,
-  Workers Scripts: Edit. That permission covers every Worker on the account, so the
-  token is given an expiry of a few days and revoked after the deploy.
+- **Narrow, short-lived credentials.** The project owner creates the
+  `agentinboxprotocol` Worker and, after the first verified update, attaches
+  `agentinboxprotocol.com` to it in the dashboard; the uploader never touches domains
+  or routes. The token has one permission: Workers Editor on that one Worker
+  (Cloudflare's [Roles and permissions](https://developers.cloudflare.com/workers/authorization/),
+  dated 2026-11-28, and
+  [Workers roles and permissions](https://developers.cloudflare.com/workers/authorization/workers/),
+  dated 2026-11-25, whose Limitations say custom domains do not support per-Worker
+  roles). It cannot create, delete or reach any other Worker. It is given an expiry of
+  a few days and revoked after the deploy. The full order of the first deploy, who
+  does each step, is in
+  [website-deploy-helper.md](website-deploy-helper.md#the-first-deploy-in-order).
   The project owner chose the isolated helper (`/usr/local/bin/aip-site-deploy`,
   installed per [website-deploy-helper.md](website-deploy-helper.md)). Its account
   fetches the token and account ID from Infisical (`comms` / `dev` / `/site-deploy`,
@@ -34,10 +43,10 @@ network namespace, so they never reach Cloudflare and use no token.
   a loopback API) work only in test mode with a synthetic token. It refuses if the
   script, the Worker module or the manifest differs from the checked-out commit, and
   prints that commit and their SHA-256 before sending anything.
-- **No retries, and partial updates.** The first failed request stops the deploy and
-  names the step. The script step replaces the live Worker's code and assets. If a
-  later step, such as attaching the domain, fails, the Worker is already updated.
-  Running the whole deploy again from the start is safe.
+- **No retries.** The first failed request stops the deploy and names the step. The
+  script step, the last one, is the only step that changes what the Worker serves; a
+  failure before it leaves the Worker as it was. Running the whole deploy again from
+  the start is safe.
 
 ## Steps
 
@@ -56,9 +65,15 @@ network namespace, so they never reach Cloudflare and use no token.
    { printf '%s\n' "$COMMIT"; tar -C site/dist -cf - .; } | sudo -n -u aip-deploy /usr/local/bin/aip-site-deploy
    ```
    It prints the commit and the manifest digest. It refuses if the installed uploader or
-   Worker module differs from the owner's pinned digests.
+   Worker module differs from the owner's pinned digests. Success is the line
+   `Worker agentinboxprotocol updated with the reviewed asset set; domains and routes
+   were not touched` and exit code 0. Anything else is a failure: the upload and the
+   publication stop there, and you go straight to step 6.
+   On the first deploy, the project owner now attaches `agentinboxprotocol.com` to the
+   Worker in the dashboard. On later deploys it is already attached.
 5. Check the live site (read-only, no credentials):
-   `python3 -I scripts/site-postdeploy-check.py`.
+   `python3 -I scripts/site-postdeploy-check.py`. If anything does not match, the
+   project owner detaches the domain, and you go to step 6.
    - Before any request, it validates the reviewed manifest: not empty, canonical
      relative paths, SHA-256 values, and both the home page and the 404 page present.
    - Every reviewed file must be served with exactly the reviewed bytes and no cookie.
@@ -70,5 +85,7 @@ network namespace, so they never reach Cloudflare and use no token.
      enforce a header policy.
 6. Ask the project owner to revoke the token. Revoking means deleting it in the
    Cloudflare dashboard, as described in
-   [website-deploy-helper.md](website-deploy-helper.md). The token's short expiry is
-   the backstop.
+   [website-deploy-helper.md](website-deploy-helper.md). This is required whenever the
+   attempt ends: after success, after a failed helper run or check, or if the attempt
+   is abandoned. A retry needs a separately approved attempt with a fresh token. The
+   token's short expiry is only a backstop.
