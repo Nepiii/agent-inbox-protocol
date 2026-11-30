@@ -1,51 +1,61 @@
 #!/usr/bin/python3 -I
 """aip-site-deploy: the isolated website deploy helper.
 
-Installed once by the project owner (deploy/install.sh, docs/website-deploy-helper.md) and run
-by a seat only as
+Installed once by the project owner (deploy/install.sh, docs/website-deploy-helper.md). A seat
+runs it only as
     { printf '%s\n' "$COMMIT"; tar -C site/dist -cf - .; } | sudo -n -u aip-deploy /usr/local/bin/aip-site-deploy
-or, to settle a held attempt after the lead's decision (see the guide),
-    printf 'RESOLVE %s\n' "$COMMIT" | sudo -n -u aip-deploy /usr/local/bin/aip-site-deploy
-It takes no arguments. The seat never sees a credential and cannot choose an endpoint.
+It takes no arguments. The seat never sees a credential and cannot choose an endpoint. Two
+recovery commands exist for the owner only, run as root (never through the seat's sudo rule):
+    printf 'RESOLVE <attempt> <commit> published|not-published\n' | sudo /usr/local/bin/aip-site-deploy
+    printf 'REBASELINE <commit>\n' | sudo /usr/local/bin/aip-site-deploy
 
-What may be deployed: any commit on main's first-parent history that is the deployed commit
-or newer, never older, and whose every commit since the deployed one came in through a pull
-request opened by the team. Code never comes from the target commit: the uploader that holds
-the credential is the root-installed copy pinned in /etc/aip-site-deploy.json. From the target
-commit the helper takes only data (the reviewed manifest and the Worker module, which runs on
-Cloudflare, not here), each checked against the commit's Git tree.
+What may be deployed: any commit on main's first-parent history that is the live (confirmed)
+commit or newer, never older, and whose every commit since the live one (or since the owner's
+provenance rebaseline, if later) came in through a pull request opened by the team. Code never
+comes from the target commit: the uploader that holds the credential is the root-installed copy
+pinned in /etc/aip-site-deploy.json. From the target the helper takes only data (the reviewed
+manifest and the Worker module, which runs on Cloudflare, not here), each checked against the
+commit's Git tree.
 
 Before any credential is read:
   1. the environment is reduced to a fixed minimal set;
   2. the installed uploader must match its pinned digest;
-  3. one run at a time (an exclusive lock), and the deployment state must exist and hold no
-     unresolved attempt;
-  4. GitHub (verified TLS, no proxy, no redirects, bounded requests and sizes) must show:
-     the configured repository ID; main's head; the target on main's first-parent chain at or
-     after the deployed commit; for every commit after the deployed one up to the target,
-     exactly one parent and exactly one merged pull request whose merge commit it is, into main
-     of this repository, from a branch of this repository, opened by a team user ID;
+  3. one run at a time (an exclusive lock), and the deployment state must exist, be well formed
+     and hold no unresolved attempt;
+  4. GitHub (verified TLS, no proxy, no redirects, exact HTTP 200, no further pages, bounded
+     requests and sizes) must show: the configured repository ID; main's head; the target on
+     main's first-parent chain at or after the live commit and the provenance floor; for every
+     commit after the provenance floor up to the target, exactly one parent and exactly one
+     merged pull request whose merge commit it is, into main of this repository, from a branch
+     of this repository, opened by a team user ID;
   5. the manifest and Worker module fetched at the target must match the blob IDs in the
      target's Git tree, and the tar on standard input must hold exactly the manifest's files.
 Any failure, including GitHub being unreachable or rate-limited, refuses with nothing sent to
 Cloudflare and no state change.
 
-State (/var/lib/aip-deploy/state.json, written atomically): the confirmed commit, and a pending
-commit recorded durably before Cloudflare is contacted. If the outcome of the publishing request
-is unknown, or the confirmed state cannot be written, the attempt stays pending and every later
-run refuses until it is resolved. RESOLVE only raises the confirmed commit to the pending one;
-nothing lowers it.
+State (/var/lib/aip-deploy/state.json, written atomically under the lock): the confirmed (live)
+commit, the owner's provenance floor, and a pending attempt {attempt ID, target, prior confirmed,
+phase}. The 'prepare' phase is recorded before Cloudflare is contacted and covers only staging
+assets, which changes nothing live; a later seat run may redo an attempt left in it. The
+'publish' phase is made durable before the publishing request is sent. From then on an
+unconfirmed request may still complete later, even after a newer release (Cloudflare documents
+no fencing or completion guarantee for it), so the attempt holds: every later deploy refuses
+until the owner resolves it from authoritative evidence. Only a confirmed success, or
+Cloudflare's own JSON rejection of the publishing request, settles it without the owner. If a
+state write may or may not have reached disk, the run says so and to inspect the durable record.
 
-Exit 0 deployed (or already deployed), 1 refused (Cloudflare not contacted), 2 Cloudflare
-refused or failed before publishing (nothing published; state unchanged), 3 held (outcome
-unknown or state not recorded; resolve before the next deploy).
+Exit 0 deployed (or already live, or an owner command done), 1 refused (Cloudflare not
+contacted), 2 Cloudflare refused before or at publishing, certainly publishing nothing (state
+unchanged), 3 held.
 """
 import fcntl
 import hashlib
 import io
 import json
 import os
+import pwd
 import re
+import secrets
 import ssl
 import stat
 import subprocess
@@ -61,6 +71,7 @@ from pathlib import Path
 CONFIG = Path("/etc/aip-site-deploy.json")
 LIB = Path("/usr/local/lib/aip-site-deploy")
 STATE = Path("/var/lib/aip-deploy")
+ACCOUNT_NAME = "aip-deploy"
 GITHUB_API = "https://api.github.com"
 GITHUB_RAW = "https://raw.githubusercontent.com"
 INFISICAL = "/usr/bin/infisical"
@@ -68,17 +79,19 @@ INFISICAL_DOMAIN = "https://app.infisical.com"
 MANIFEST_PATH = "site/dist-manifest.json"
 WORKER_PATH = "scripts/site-worker.mjs"
 PUBLISH_STEP = "script and assets"   # the uploader's only step that changes what the Worker serves
-MAX_INPUT = 64 * 1024 * 1024  # the whole standard input: commit line, tar and any padding
+MAX_INPUT = 64 * 1024 * 1024  # the whole standard input: command line, tar and any padding
 MAX_FILE = 16 * 1024 * 1024
-MAX_WALK = 60       # commits walked back from main's head to the deployed commit
-MAX_RANGE = 25      # commits after the deployed commit up to the target, each checked for provenance
+MAX_WALK = 60       # commits walked back from main's head to the live commit
+MAX_RANGE = 25      # commits after the provenance floor up to the target, each checked
 MAX_REQUESTS = 120  # GitHub requests in one run
 SHA1_RE = re.compile(r"[0-9a-f]{40}")
+ATTEMPT_RE = re.compile(r"[0-9a-f]{32}")
 SHA256_RE = re.compile(r"[0-9a-f]{64}")
 REPO_RE = re.compile(r"[A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100}")
 TOKEN_RE = re.compile(r"[A-Za-z0-9._-]{20,512}")          # an Infisical or Cloudflare token: one plain word
 ACCOUNT_RE = re.compile(r"[0-9a-f]{32}")
 SAFE_ENV = {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"}
+STATE_VERSION = 2
 
 
 class Refused(Exception):
@@ -86,11 +99,19 @@ class Refused(Exception):
 
 
 class Failed(Exception):
-    """Cloudflare refused or failed before publishing; nothing was published, the state is unchanged."""
+    """Cloudflare certainly published nothing; the state is as it was before the run."""
 
 
 class Held(Exception):
-    """The attempt is pending: published or not is unknown, or the state could not be recorded."""
+    """The attempt is held, or a state write may or may not have reached disk."""
+
+
+class StateNotWritten(Exception):
+    """The state file was certainly not replaced."""
+
+
+class StateUncertain(Exception):
+    """The state file was replaced, but making that durable failed: inspect the record."""
 
 
 def minimal_environment(home):
@@ -103,6 +124,19 @@ def minimal_environment(home):
 
 # ---------------------------------------------------------------- owner configuration and code
 
+def valid_config(config):
+    return (isinstance(config, dict)
+            and set(config) == {"repo", "repo_id", "team_user_ids", "baseline_commit", "uploader_sha256", "infisical"}
+            and isinstance(config["repo"], str) and bool(REPO_RE.fullmatch(config["repo"]))
+            and type(config["repo_id"]) is int and config["repo_id"] > 0
+            and isinstance(config["team_user_ids"], list) and bool(config["team_user_ids"])
+            and all(type(u) is int and u > 0 for u in config["team_user_ids"])
+            and isinstance(config["baseline_commit"], str) and bool(SHA1_RE.fullmatch(config["baseline_commit"]))
+            and isinstance(config["uploader_sha256"], str) and bool(SHA256_RE.fullmatch(config["uploader_sha256"]))
+            and isinstance(config["infisical"], dict) and set(config["infisical"]) == {"project_id", "environment", "path"}
+            and all(isinstance(v, str) and bool(re.fullmatch(r"[A-Za-z0-9_/-]{1,128}", v)) for v in config["infisical"].values()))
+
+
 def load_config(path, owner=0):
     """The owner's root-controlled configuration."""
     try:
@@ -112,17 +146,7 @@ def load_config(path, owner=0):
         config = json.loads(path.read_text())
     except (OSError, ValueError):
         raise Refused(f"{path} is missing or unreadable") from None
-    ok = (isinstance(config, dict)
-          and set(config) == {"repo", "repo_id", "team_user_ids", "baseline_commit", "uploader_sha256", "infisical"}
-          and isinstance(config["repo"], str) and REPO_RE.fullmatch(config["repo"])
-          and type(config["repo_id"]) is int and config["repo_id"] > 0
-          and isinstance(config["team_user_ids"], list) and config["team_user_ids"]
-          and all(type(u) is int and u > 0 for u in config["team_user_ids"])
-          and isinstance(config["baseline_commit"], str) and SHA1_RE.fullmatch(config["baseline_commit"])
-          and isinstance(config["uploader_sha256"], str) and SHA256_RE.fullmatch(config["uploader_sha256"])
-          and isinstance(config["infisical"], dict) and set(config["infisical"]) == {"project_id", "environment", "path"}
-          and all(isinstance(v, str) and re.fullmatch(r"[A-Za-z0-9_/-]{1,128}", v) for v in config["infisical"].values()))
-    if not ok:
+    if not valid_config(config):
         raise Refused(f"{path} does not hold a complete, well-formed configuration")
     return config
 
@@ -150,16 +174,21 @@ def load_pinned(lib, config):
 
 # ---------------------------------------------------------------- lock and state
 
-def acquire_lock(state, uid):
-    """An exclusive lock held for the whole run; a second run refuses instead of waiting."""
+def acquire_lock(state, owner):
+    """An exclusive lock held for the whole run; a second run refuses instead of waiting.
+    `owner` is (uid, gid) of the helper's account; when root runs an owner command, a lock file
+    it had to create is handed to that account."""
     try:
         fd = os.open(state / "lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
     except OSError:
         raise Refused("the deploy lock is unavailable") from None
     st = os.fstat(fd)
-    if not stat.S_ISREG(st.st_mode) or st.st_uid != uid or st.st_mode & 0o077:
+    if os.geteuid() == 0 and st.st_uid == 0:
+        os.fchown(fd, *owner)
+        st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode) or st.st_uid != owner[0] or st.st_mode & 0o077:
         os.close(fd)
-        raise Refused("the deploy lock must be a private regular file the helper owns")
+        raise Refused("the deploy lock must be a private regular file of the helper's account")
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
@@ -168,9 +197,23 @@ def acquire_lock(state, uid):
     return fd
 
 
+def valid_state(record):
+    sha = lambda v: isinstance(v, str) and bool(SHA1_RE.fullmatch(v))  # noqa: E731
+    pending = record.get("pending") if isinstance(record, dict) else None
+    return (isinstance(record, dict)
+            and set(record) == {"version", "confirmed", "provenance_floor", "pending"}
+            and record["version"] == STATE_VERSION
+            and (record["confirmed"] is None or sha(record["confirmed"]))
+            and (record["provenance_floor"] is None or sha(record["provenance_floor"]))
+            and (pending is None or (isinstance(pending, dict) and set(pending) == {"attempt", "target", "prior", "phase"}
+                                     and isinstance(pending["attempt"], str) and bool(ATTEMPT_RE.fullmatch(pending["attempt"]))
+                                     and sha(pending["target"]) and pending["prior"] == record["confirmed"]
+                                     and pending["phase"] in ("prepare", "publish"))))
+
+
 def load_state(state, uid):
     """The deployment state. Missing or malformed is a refusal, never a fresh start: the
-    installer writes the initial record."""
+    installer writes the initial record, and recovery from a lost record is an owner step."""
     try:
         fd = os.open(state / "state.json", os.O_RDONLY | os.O_NOFOLLOW)
     except OSError:
@@ -178,7 +221,7 @@ def load_state(state, uid):
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode) or st.st_uid != uid or st.st_mode & 0o077 or st.st_nlink != 1:
-            raise Refused("the deployment state must be a private regular file the helper owns")
+            raise Refused("the deployment state must be a private regular file of the helper's account")
         data = os.read(fd, 4097)
     finally:
         os.close(fd)
@@ -186,34 +229,41 @@ def load_state(state, uid):
         record = json.loads(data) if len(data) <= 4096 else None
     except ValueError:
         record = None
-    ok = (isinstance(record, dict) and set(record) == {"version", "confirmed", "pending"} and record["version"] == 1
-          and all(v is None or (isinstance(v, str) and SHA1_RE.fullmatch(v)) for v in (record["confirmed"], record["pending"])))
-    if not ok:
+    if not valid_state(record):
         raise Refused("the deployment state is malformed")
     return record
 
 
-def write_state(state, confirmed, pending):
+def write_state(state, record, owner):
     """Atomically replace the state: write a temporary file, fsync it, rename, fsync the directory.
-    Raises OSError if any part fails."""
-    data = json.dumps({"version": 1, "confirmed": confirmed, "pending": pending}).encode()
+    Raises StateNotWritten if the file was certainly not replaced, StateUncertain if it was
+    replaced but the final directory fsync failed."""
+    assert valid_state(record)
     tmp = state / ".state.json.tmp"
     try:
-        os.unlink(tmp)
-    except FileNotFoundError:
-        pass
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        try:
+            os.unlink(tmp)
+        except FileNotFoundError:
+            pass
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        try:
+            if os.geteuid() == 0:
+                os.fchown(fd, *owner)
+            os.write(fd, json.dumps(record).encode())
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(tmp, state / "state.json")
+    except OSError:
+        raise StateNotWritten() from None
     try:
-        os.write(fd, data)
-        os.fsync(fd)
-    finally:
-        os.close(fd)
-    os.replace(tmp, state / "state.json")
-    dfd = os.open(state, os.O_RDONLY | os.O_DIRECTORY)
-    try:
-        os.fsync(dfd)
-    finally:
-        os.close(dfd)
+        dfd = os.open(state, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(dfd)
+        finally:
+            os.close(dfd)
+    except OSError:
+        raise StateUncertain() from None
 
 
 # ---------------------------------------------------------------- GitHub, read-only and bounded
@@ -224,15 +274,15 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 class GitHub:
-    """Unauthenticated, read-only GitHub requests: verified TLS, no proxy, no redirects, bounded
-    in number and size. Every failure is a refusal."""
+    """Unauthenticated, read-only GitHub requests: verified TLS, no proxy, no redirects, exact
+    HTTP 200, bounded in number and size. Every failure is a refusal."""
 
     def __init__(self, api, raw, repo):
         self.api, self.raw, self.repo, self.count = api, raw, repo, 0
         self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect(),
                                                    urllib.request.HTTPSHandler(context=ssl.create_default_context()))
 
-    def get(self, url, limit=1 << 20):
+    def get(self, url, limit=1 << 20, single_page=False):
         self.count += 1
         if self.count > MAX_REQUESTS:
             raise Refused(f"more than {MAX_REQUESTS} GitHub requests would be needed; nothing was deployed")
@@ -240,20 +290,25 @@ class GitHub:
                                                        "X-GitHub-Api-Version": "2022-11-28"})
         try:
             with self._opener.open(request, timeout=60) as resp:
-                data = resp.read(limit + 1)
+                status, link, data = resp.status, resp.headers.get("Link") or "", resp.read(limit + 1)
         except urllib.error.HTTPError as exc:
             if exc.code in (403, 429) and (exc.headers.get("x-ratelimit-remaining") == "0" or exc.headers.get("retry-after")):
                 raise Refused(f"GitHub rate limit reached; retry after {_reset_time(exc.headers)}") from None
             raise Refused(f"GitHub answered HTTP {exc.code}") from None
         except (urllib.error.URLError, OSError, ValueError):
             raise Refused("GitHub could not be reached over verified TLS") from None
+        if status != 200:
+            raise Refused(f"GitHub answered HTTP {status}, not 200")
+        if single_page and 'rel="next"' in link:
+            raise Refused("GitHub's answer has further pages; it was not read completely")
         if len(data) > limit:
             raise Refused("GitHub response too large")
         return data
 
-    def json(self, path, limit=1 << 20):
+    def json(self, path, limit=1 << 20, single_page=False):
+        url = f"{self.api}/repos/{self.repo}/{path}" if path else f"{self.api}/repos/{self.repo}"
         try:
-            return json.loads(self.get(f"{self.api}/repos/{self.repo}/{path}" if path else f"{self.api}/repos/{self.repo}", limit))
+            return json.loads(self.get(url, limit, single_page))
         except ValueError:
             raise Refused("a GitHub response is not JSON") from None
 
@@ -282,9 +337,9 @@ def git_blob_id(data):
     return hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
 
 
-def first_parent_chain(gh, config, floor):
-    """main's head, then its first-parent chain back to (not including) `floor`, newest first, as
-    (sha, parents, tree). Refuses if `floor` is not reached within MAX_WALK commits."""
+def first_parent_chain(gh, config, base):
+    """main's first-parent chain from its head back to (not including) `base`, newest first, as
+    (sha, parents, tree). Refuses if `base` is not reached within MAX_WALK commits."""
     repo = gh.json("")
     if not isinstance(repo, dict) or repo.get("id") != config["repo_id"] or repo.get("full_name") != config["repo"]:
         raise Refused("GitHub does not show the configured repository under its configured ID")
@@ -294,16 +349,22 @@ def first_parent_chain(gh, config, floor):
             or not SHA1_RE.fullmatch(head["sha"]):
         raise Refused("GitHub's record of main is malformed")
     chain, sha = [], head["sha"]
-    while sha != floor:
+    while sha != base:
         if len(chain) >= MAX_WALK:
-            raise Refused(f"the deployed commit is not within {MAX_WALK} commits of main's first-parent history; "
+            raise Refused(f"the live commit is not within {MAX_WALK} commits of main's first-parent history; "
                           "an owner rebaseline is needed")
         parents, tree = gh.commit(sha)
         chain.append((sha, parents, tree))
         if not parents:
-            raise Refused("main's first-parent history does not contain the deployed commit")
+            raise Refused("main's first-parent history does not contain the live commit")
         sha = parents[0]
-    return head["sha"], chain
+    return chain
+
+
+def position(chain, base, sha):
+    """Index of `sha` in the chain (0 = main's head), len(chain) for `base`, None if absent."""
+    shas = [s for s, _, _ in chain]
+    return len(chain) if sha == base else (shas.index(sha) if sha in shas else None)
 
 
 def check_provenance(gh, config, sha, parents):
@@ -312,10 +373,10 @@ def check_provenance(gh, config, sha, parents):
     user ID. A later, unrelated association with another pull request is not provenance."""
     if len(parents) != 1:
         raise Refused(f"commit {sha} has {len(parents)} parents; only squash-merged commits are deployed")
-    pulls = gh.json(f"commits/{sha}/pulls?per_page=100", limit=4 << 20)
-    if not isinstance(pulls, list) or len(pulls) >= 100:
+    pulls = gh.json(f"commits/{sha}/pulls?per_page=100", limit=4 << 20, single_page=True)
+    if not isinstance(pulls, list) or len(pulls) >= 100 or not all(isinstance(p, dict) for p in pulls):
         raise Refused(f"the pull requests of commit {sha} could not be read completely")
-    merged = [p for p in pulls if isinstance(p, dict) and p.get("merged_at") and p.get("merge_commit_sha") == sha]
+    merged = [p for p in pulls if p.get("merged_at") and p.get("merge_commit_sha") == sha]
     if len(merged) != 1:
         raise Refused(f"commit {sha} did not come in through exactly one merged pull request "
                       "(a direct push, or unknown provenance); later commits stay blocked until an owner rebaseline")
@@ -378,19 +439,26 @@ class _Bounded(io.RawIOBase):
         return len(data)
 
 
+COMMANDS = (
+    ("deploy", re.compile(rb"([0-9a-f]{40})\n")),
+    ("resolve", re.compile(rb"RESOLVE ([0-9a-f]{32}) ([0-9a-f]{40}) (published|not-published)\n")),
+    ("rebaseline", re.compile(rb"REBASELINE ([0-9a-f]{40})\n")),
+)
+
+
 def read_command(bounded):
-    """The first line: '<40-hex>' to deploy, or 'RESOLVE <40-hex>'. Read byte by byte so nothing
-    of the tar that follows is consumed."""
+    """The first line, read byte by byte so nothing of the tar that follows is consumed."""
     line = b""
-    while len(line) < 49 and not line.endswith(b"\n"):
+    while len(line) < 128 and not line.endswith(b"\n"):
         piece = bounded.read(1)
         if not piece:
             break
         line += piece
-    match = re.fullmatch(rb"(RESOLVE )?([0-9a-f]{40})\n", line)
-    if not match:
-        raise Refused("the first line of standard input must be exactly a 40-hex commit SHA (or RESOLVE and one) and a newline")
-    return ("resolve" if match.group(1) else "deploy"), match.group(2).decode()
+    for name, pattern in COMMANDS:
+        match = pattern.fullmatch(line)
+        if match:
+            return name, [g.decode() for g in match.groups()]
+    raise Refused("the first line of standard input must be exactly a 40-hex commit SHA and a newline")
 
 
 def unpack(stream, manifest, target):
@@ -469,85 +537,191 @@ def credentials(config, state, infisical, uid):
     return api_token, account
 
 
-# ---------------------------------------------------------------- the run
+# ---------------------------------------------------------------- owner commands
 
-def resolve(bounded, state, record, commit):
-    """Raise the confirmed commit to the pending one. Only ever raises: the pending commit was
-    checked to be at or after the confirmed one before it was recorded."""
+def record_of(confirmed, floor=None, pending=None):
+    return {"version": STATE_VERSION, "confirmed": confirmed, "provenance_floor": floor, "pending": pending}
+
+
+def commit_state(state, record, owner, done):
+    """Write an owner command's result; a write that may not have landed is reported, not hidden."""
+    try:
+        write_state(state, record, owner)
+    except StateNotWritten:
+        raise Refused("the deployment state could not be written; nothing changed") from None
+    except StateUncertain:
+        raise Held("the state file was replaced but not made durable; inspect the durable record") from None
+    print(f"aip-site-deploy: {done}")
+
+
+def resolve(bounded, state, record, owner, attempt, target, outcome):
+    """Settle a held attempt. Bound to its attempt ID, target and prior commit; single use (the
+    attempt is gone afterwards). 'published' raises the confirmed commit to the target, which
+    passed every check before it was recorded; 'not-published' keeps the prior commit."""
     if bounded.read(1):
         raise Refused("RESOLVE takes nothing after its line")
-    if record["pending"] != commit:
-        raise Refused(f"there is no held attempt for commit {commit}")
-    try:
-        write_state(state, commit, None)
-    except OSError:
-        raise Refused("the deployment state could not be written; nothing changed") from None
-    print(f"aip-site-deploy: held attempt resolved; {commit} is now the confirmed (deployed) commit")
+    pending = record["pending"]
+    if not pending or pending["attempt"] != attempt or pending["target"] != target:
+        raise Refused("there is no held attempt with that ID and commit")
+    if outcome == "published":
+        commit_state(state, record_of(target), owner, f"held attempt resolved as published; {target} is live")
+    else:
+        commit_state(state, record_of(pending["prior"], record["provenance_floor"]), owner,
+                     f"held attempt resolved as not published; {pending['prior']} stays live")
 
 
-def publish(uploader, client, files, worker, target, state, record):
-    """Record the attempt as pending, publish, then record it as confirmed. Every ambiguity holds."""
+def rebaseline(bounded, gh, config, state, record, owner, floor):
+    """Move the provenance floor forward to a commit the owner reviewed. It never changes the
+    live commit, and it refuses while an attempt is held."""
+    if bounded.read(1):
+        raise Refused("REBASELINE takes nothing after its line")
+    if record["pending"]:
+        raise Refused("an attempt is held; resolve it before a rebaseline")
+    base = record["confirmed"] or config["baseline_commit"]
+    chain = first_parent_chain(gh, config, base)
+    new, old = position(chain, base, floor), position(chain, base, record["provenance_floor"] or base)
+    if new is None or old is None or new > old:
+        raise Refused(f"{floor} is not on main's first-parent history at or after the current provenance floor")
+    commit_state(state, record_of(record["confirmed"], floor), owner,
+                 f"provenance floor moved to {floor}; the live commit is unchanged")
+
+
+# ---------------------------------------------------------------- publishing
+
+class _NotSent(Exception):
+    """The publish phase was certainly not recorded, so the publishing request was not sent."""
+
+
+class _MaybeRecordedNotSent(Exception):
+    """The publish phase may be on disk, but the publishing request was not sent."""
+
+
+def publish(uploader, client, files, worker, target, state, record, owner):
+    """Two durable phases. 'prepare' is recorded before Cloudflare is contacted: it covers only
+    staging assets, which changes nothing live, so a later seat run may redo an attempt left in
+    it. 'publish' is recorded and made durable before the publishing request is sent: from then
+    on an unconfirmed request may still complete later, even after a newer release, so the
+    attempt holds for the owner unless Cloudflare's answer settles it. The attempt's ID and target
+    are never overwritten while it is in the publish phase."""
+    attempt = secrets.token_hex(16)
+
+    def phase(name):
+        return record_of(record["confirmed"], record["provenance_floor"],
+                         {"attempt": attempt, "target": target, "prior": record["confirmed"], "phase": name})
+
     try:
-        write_state(state, record["confirmed"], target)
-    except OSError:
-        raise Refused("the pending attempt could not be recorded; Cloudflare was not contacted") from None
+        write_state(state, phase("prepare"), owner)
+    except StateNotWritten:
+        raise Refused("the attempt could not be recorded; Cloudflare was not contacted") from None
+    except StateUncertain:
+        raise Refused(f"attempt {attempt} was recorded but not made durable; Cloudflare was not contacted, and an "
+                      "attempt left in its prepare phase is redone by the next run") from None
+    print(f"aip-site-deploy: attempt {attempt} for {target} recorded (prepare phase)")
+
+    def before_publish():
+        try:
+            write_state(state, phase("publish"), owner)
+        except StateNotWritten:
+            raise _NotSent() from None
+        except StateUncertain:
+            raise _MaybeRecordedNotSent() from None
+        print(f"aip-site-deploy: attempt {attempt} entering its publish phase")
+
+    def clear(reason):
+        try:
+            write_state(state, record, owner)
+        except (StateNotWritten, StateUncertain):
+            return f"{reason}; clearing attempt {attempt} may not have reached disk; inspect the durable record"
+        return None
+
     try:
-        uploader.deploy(client, files, worker=worker, commit=target)
+        uploader.deploy(client, files, worker=worker, commit=target, before_publish=before_publish)
+    except _NotSent:
+        raise Failed(f"recording the publish phase of attempt {attempt}: the publishing request was not sent; nothing "
+                     "was published, and the attempt stays in its prepare phase for the next run to redo") from None
+    except _MaybeRecordedNotSent:
+        raise Held(f"attempt {attempt}: the publish phase may be recorded, but the publishing request was not sent; "
+                   "the owner resolves it as not-published after checking the durable record") from None
     except uploader.RequestFailed as exc:
-        definite = exc.step != PUBLISH_STEP or (isinstance(exc.status, int) and 400 <= exc.status < 500)
-        if definite:
-            try:
-                write_state(state, record["confirmed"], None)
-            except OSError:
-                raise Held(f"{exc}; nothing was published, but the state could not be reset, so the attempt "
-                           f"for {target} stays pending") from None
-            raise Failed(f"{exc}; nothing was published and the deployment state is unchanged") from None
-        raise Held(f"{exc}; whether Cloudflare published {target} is unknown, so the attempt stays pending") from None
+        if exc.step != PUBLISH_STEP:      # staging only; nothing live was touched
+            problem = clear(str(exc))
+            raise Failed(problem or f"{exc}; nothing was published and the deployment state is as before") from None
+        if exc.rejected:                  # Cloudflare's own rejection of the publishing request: terminal
+            problem = clear(str(exc))
+            if problem:
+                raise Held(problem) from None
+            raise Failed(f"{exc}; nothing was published and the deployment state is as before") from None
+        raise Held(f"{exc}; whether Cloudflare published {target} is unknown, and the request may still complete; "
+                   f"attempt {attempt} is held for the owner") from None
     try:
-        write_state(state, target, None)
-    except OSError:
-        raise Held(f"Cloudflare accepted {target}, but the deployment state could not be recorded; "
-                   "the attempt stays pending") from None
-    print(f"aip-site-deploy: {target} is the confirmed (deployed) commit")
+        write_state(state, record_of(target), owner)
+    except StateNotWritten:
+        raise Held(f"Cloudflare accepted {target}, but the confirmation was not recorded; attempt {attempt} is held") from None
+    except StateUncertain:
+        raise Held(f"Cloudflare accepted {target}, but the confirmation may not have reached disk; "
+                   "inspect the durable record") from None
+    print(f"aip-site-deploy: {target} is the confirmed (live) commit")
 
 
 def run(stdin, *, config=CONFIG, lib=LIB, state=STATE, github_api=GITHUB_API, github_raw=GITHUB_RAW,
-        cloudflare_api=None, infisical=INFISICAL, uid=None, config_owner=0):
+        cloudflare_api=None, infisical=INFISICAL, uid=None, gid=None, config_owner=0, is_owner=None):
     """The whole helper after the environment is reduced. Keyword arguments exist for the tests;
-    the command line passes none."""
-    uid = os.geteuid() if uid is None else uid
+    the command line passes none. `uid`/`gid`: the helper account that owns the state; `is_owner`:
+    whether the caller is the owner (root), the only caller of RESOLVE and REBASELINE."""
+    if is_owner is None:
+        is_owner = os.geteuid() == 0
+    if uid is None:
+        if os.geteuid() == 0:
+            try:
+                account = pwd.getpwnam(ACCOUNT_NAME)
+            except KeyError:
+                raise Refused(f"the {ACCOUNT_NAME} account does not exist") from None
+            uid, gid = account.pw_uid, account.pw_gid
+        else:
+            uid, gid = os.geteuid(), os.getegid()
+    owner = (uid, gid if gid is not None else os.getegid())
     config = load_config(config, config_owner)
     uploader = load_pinned(lib, config)
-    lock = acquire_lock(state, uid)
+    lock = acquire_lock(state, owner)
     try:
         record = load_state(state, uid)
         bounded = _Bounded(stdin, MAX_INPUT)
-        action, target = read_command(bounded)
-        if action == "resolve":
-            return resolve(bounded, state, record, target)
-        if record["pending"]:
-            raise Refused(f"an earlier attempt for {record['pending']} is held (its outcome is unknown); "
-                          "it must be resolved first (see the guide)")
-        if target == record["confirmed"]:
-            print(f"aip-site-deploy: {target} is already the deployed commit; nothing to do")
-            return None
-        floor = record["confirmed"] or config["baseline_commit"]
+        action, args = read_command(bounded)
+        if action != "deploy" and not is_owner:
+            raise Refused(f"{action.upper()} is an owner command: the owner runs it as root, not through the seat's sudo rule")
+        if action == "deploy" and is_owner:
+            raise Refused("deploys run as the helper's account through the seat's sudo rule, not as root")
         gh = GitHub(github_api, github_raw, config["repo"])
-        head, chain = first_parent_chain(gh, config, floor)
-        shas = [sha for sha, _, _ in chain]
-        if target == floor:            # only the first publication: the owner's baseline itself
-            tree = gh.commit(target)[1]
-            interval = []
-        elif target in shas:
-            interval = chain[shas.index(target):]
-            tree = interval[0][2]
-        else:
-            raise Refused(f"{target} is not on main's first-parent history after the deployed commit "
+        if action == "resolve":
+            return resolve(bounded, state, record, owner, *args)
+        if action == "rebaseline":
+            return rebaseline(bounded, gh, config, state, record, owner, args[0])
+        target = args[0]
+        pending = record["pending"]
+        if pending and pending["phase"] == "publish":
+            raise Refused(f"attempt {pending['attempt']} for {pending['target']} is held: its publishing request may "
+                          "still complete; the owner resolves it first (see the guide)")
+        if pending:   # left in its prepare phase: nothing live was touched, so it is redone from scratch
+            print(f"aip-site-deploy: attempt {pending['attempt']} never reached its publish phase; starting a new one")
+            record = record_of(record["confirmed"], record["provenance_floor"])
+        if target == record["confirmed"]:
+            print(f"aip-site-deploy: {target} is already the live commit; nothing to do")
+            return None
+        base = record["confirmed"] or config["baseline_commit"]
+        floor = record["provenance_floor"] or base
+        chain = first_parent_chain(gh, config, base)
+        t, f = position(chain, base, target), position(chain, base, floor)
+        if t is None or (t == len(chain) and record["confirmed"] is not None):
+            raise Refused(f"{target} is not on main's first-parent history after the live commit "
                           "(nothing older than the live site is deployed)")
+        if f is None or t > f:
+            raise Refused(f"{target} is older than the owner's provenance rebaseline")
+        interval = chain[t:f]
         if len(interval) > MAX_RANGE:
-            raise Refused(f"{len(interval)} commits since the deployed commit; at most {MAX_RANGE} are checked in one run")
+            raise Refused(f"{len(interval)} commits since the provenance floor; at most {MAX_RANGE} are checked in one run")
         for sha, parents, _ in interval:
             check_provenance(gh, config, sha, parents)
+        tree = chain[t][2] if t < len(chain) else gh.commit(target)[1]
         with tempfile.TemporaryDirectory(prefix="aip-site-deploy-") as tmp:
             work = Path(tmp)
             manifest_path, worker = fetch_data(gh, target, tree, work)
@@ -563,11 +737,12 @@ def run(stdin, *, config=CONFIG, lib=LIB, state=STATE, github_api=GITHUB_API, gi
                 files = uploader.reviewed_files(dist, manifest_path)
             except uploader.Refused as exc:
                 raise Refused(str(exc)) from None
-            print(f"aip-site-deploy: {target} is on main ({len(interval)} commit(s) since the deployed one, each a "
-                  f"team pull request); {len(files)} file(s) match its manifest; {gh.count} GitHub request(s)")
+            print(f"aip-site-deploy: {target} is on main ({len(interval)} commit(s) checked since the provenance "
+                  f"floor, each a team pull request); {len(files)} file(s) match its manifest; "
+                  f"{gh.count} GitHub request(s)")
             api_token, account = credentials(config, state, infisical, uid)
             client = uploader.Client(cloudflare_api or uploader.API_BASE, api_token, account)
-            publish(uploader, client, files, worker, target, state, record)
+            publish(uploader, client, files, worker, target, state, record, owner)
     finally:
         os.close(lock)
 
@@ -590,7 +765,7 @@ def main():
         return 3
     except Exception as exc:  # noqa: BLE001 - only fixed messages are printed
         print(f"aip-site-deploy FAILED: unexpected {exc.__class__.__name__} (details withheld)", file=sys.stderr)
-        return 3   # not known to be harmless: treat as held; the state shows whether an attempt is pending
+        return 3   # not known to be harmless: the state shows whether an attempt is pending
     return 0
 
 

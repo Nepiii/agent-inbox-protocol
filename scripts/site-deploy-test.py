@@ -38,7 +38,7 @@ def parse_form(headers, body):
 
 class FakeCloudflare(http.server.BaseHTTPRequestHandler):
     """The documented endpoints, recording every request. `fail` names a step to fail."""
-    requests, stored, fail, extra_bucket_hash, redirect_to = [], set(), None, None, None
+    requests, stored, fail, extra_bucket_hash, redirect_to, delay_put, active = [], set(), None, None, None, None, []
 
     def log_message(self, *args):
         pass
@@ -88,9 +88,21 @@ class FakeCloudflare(http.server.BaseHTTPRequestHandler):
                 return self.reply(500, None, success=False)
             if cls.fail == "script-400":
                 return self.reply(400, None, success=False)
+            if cls.fail == "script-408":    # Cloudflare-shaped JSON, but a timeout status: not proof
+                return self.reply(408, None, success=False)
+            if cls.fail == "script-403-html":   # a proxy's page, not Cloudflare's JSON: not proof
+                page = b"<html>forbidden</html>"
+                self.send_response(403)
+                self.send_header("Content-Length", str(len(page)))
+                self.end_headers()
+                self.wfile.write(page)
+                return None
             if cls.fail == "script-drop":   # the request arrives, then the connection closes with no answer
                 self.close_connection = True
                 return None
+            if cls.delay_put is not None:   # the request completes only when the test releases it
+                cls.delay_put.wait(30)
+            cls.active.append(body)         # this version is now the one served
             return self.reply(200, {"id": "agentinboxprotocol"})
         self.reply(404, None, success=False)  # anything else, such as a domains or routes call, is not served
 

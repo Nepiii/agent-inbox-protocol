@@ -30,10 +30,10 @@ Outside contributions are welcome, and they reach `main` in one way: the team po
   other, but it is not merged. If it is accepted, a team member opens a new pull request
   with the change, credits you with a `Co-authored-by:` trailer, and closes yours with a
   link to the port.
-- This is enforced, not just policy. `main` takes squash merges only. The website deploy
-  helper refuses to publish while any commit since the live site came in some other way:
-  through a pull request not opened by the team, from a fork, as a merge commit, or as a
-  direct push. Merging an outside pull request into `main` would block every later
+- This is enforced, not just policy. Team pull requests are squash-merged into `main`.
+  The website deploy helper refuses to publish while any commit since the live site came
+  in some other way: through a pull request not opened by the team, from a fork, as a
+  merge commit, or as a direct push. Merging an outside pull request into `main` would block every later
   website release until the owner rebaselines it
   ([website-deploy-helper.md](docs/website-deploy-helper.md)).
 

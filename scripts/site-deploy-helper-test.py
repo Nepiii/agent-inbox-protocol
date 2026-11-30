@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Tests for deploy/aip-site-deploy against local fakes: GitHub (repository, main, Git commits
-and trees, commit pull requests, raw files), the Cloudflare API from site-deploy-test.py, and an
-`infisical` stand-in, all local, with synthetic credentials. Run inside the loopback-only
-boundary in CI:
+"""Tests for deploy/aip-site-deploy and deploy/install-plan.py against local fakes: GitHub
+(repository, main, Git commits and trees, commit pull requests, raw files), the Cloudflare API
+from site-deploy-test.py, and an `infisical` stand-in, all local, with synthetic credentials.
+Nothing is installed and nothing runs as root. Run inside the loopback-only boundary in CI:
     scripts/loopback-only.sh python3 -I scripts/site-deploy-helper-test.py
 """
 import contextlib
@@ -43,6 +43,7 @@ REPO, REPO_ID, TEAM_ID, OUTSIDER_ID, FORK_ID = "Nepiii/agent-inbox-protocol", 14
 INFISICAL_TOKEN = "aip-test-infisical-" + "4be1c07d"   # synthetic
 MANIFEST = json.dumps({rel: hashlib.sha256(d).hexdigest() for rel, d in SITE.items()}).encode()
 WORKER = (SCRIPTS / "site-worker.mjs").read_bytes()
+OWNER = (os.geteuid(), os.getegid())
 
 
 def sha(label):
@@ -59,12 +60,12 @@ def blob_id(data):
 class FakeGitHub(http.server.BaseHTTPRequestHandler):
     """A repository whose main is a chain of commits, each with a tree holding the manifest and the
     Worker module, and each the squash merge of a team pull request unless a test changes it."""
-    requests, redirect, rate_limited = [], False, False
+    requests, redirect, rate_limited, status, link = [], False, False, 200, None
     repo, commits, head, pulls, trees, raw = {}, {}, None, {}, {}, {}
 
     @classmethod
     def reset(cls):
-        cls.requests, cls.redirect, cls.rate_limited = [], False, False
+        cls.requests, cls.redirect, cls.rate_limited, cls.status, cls.link = [], False, False, 200, None
         cls.repo = {"id": REPO_ID, "full_name": REPO}
         cls.commits, cls.pulls, cls.trees, cls.raw = {}, {}, {}, {}
         parent = None
@@ -105,7 +106,7 @@ class FakeGitHub(http.server.BaseHTTPRequestHandler):
             return self.send(403, b'{"message": "API rate limit exceeded"}',
                              [("x-ratelimit-remaining", "0"), ("x-ratelimit-reset", "1796025600")])
         api = f"/repos/{REPO}"
-        body = None
+        body, headers = None, []
         if self.path == api:
             body = cls.repo
         elif self.path == f"{api}/git/ref/heads/main":
@@ -116,6 +117,10 @@ class FakeGitHub(http.server.BaseHTTPRequestHandler):
             body = cls.trees.get(self.path.rsplit("/", 1)[1].split("?")[0])
         elif self.path.startswith(f"{api}/commits/") and self.path.endswith("/pulls?per_page=100"):
             body = cls.pulls.get(self.path.split("/")[5])
+            if body is not None:
+                if cls.link:
+                    headers.append(("Link", cls.link))
+                return self.send(cls.status, json.dumps(body).encode(), headers)
         elif self.path.startswith(f"/{REPO}/"):
             commit, _, path = self.path[len(REPO) + 2:].partition("/")
             data = cls.raw.get((commit, path))
@@ -156,7 +161,7 @@ class HelperTest(unittest.TestCase):
         token_file = self.state / "infisical-token"
         token_file.write_text(INFISICAL_TOKEN + "\n")
         token_file.chmod(0o600)
-        self.set_state(None, None)
+        self.set_state(None)
         # the infisical stand-in: checks its token, records its environment, prints one value
         self.secrets = {"CLOUDFLARE_API_TOKEN": TOKEN, "CLOUDFLARE_ACCOUNT_ID": ACCOUNT}
         (self.tmp / "secrets.json").write_text(json.dumps(self.secrets))
@@ -172,14 +177,17 @@ print(json.load(open({str(self.tmp / 'secrets.json')!r}))[sys.argv[3]])
         self.write_config()
         FakeGitHub.reset()
         FakeCloudflare.requests, FakeCloudflare.stored, FakeCloudflare.fail = [], set(), None
-        FakeCloudflare.extra_bucket_hash = FakeCloudflare.redirect_to = None
+        FakeCloudflare.extra_bucket_hash = FakeCloudflare.redirect_to = FakeCloudflare.delay_put = None
+        FakeCloudflare.active = []
         self.gh, gh_origin = fakes.serve(FakeGitHub)
         self.cf, cf_origin = fakes.serve(FakeCloudflare)
         self.kw = {"config": self.config, "lib": self.lib, "state": self.state, "github_api": gh_origin,
                    "github_raw": gh_origin, "cloudflare_api": cf_origin + "/client/v4", "infisical": str(self.infisical),
-                   "uid": os.geteuid(), "config_owner": os.geteuid()}
+                   "uid": OWNER[0], "gid": OWNER[1], "config_owner": os.geteuid(), "is_owner": False}
 
     def tearDown(self):
+        if FakeCloudflare.delay_put is not None:
+            FakeCloudflare.delay_put.set()
         self.gh.shutdown()
         self.cf.shutdown()
 
@@ -190,8 +198,8 @@ print(json.load(open({str(self.tmp / 'secrets.json')!r}))[sys.argv[3]])
         self.config.write_text(json.dumps(config))
         self.config.chmod(0o644)
 
-    def set_state(self, confirmed, pending):
-        helper.write_state(self.state, confirmed, pending)
+    def set_state(self, confirmed, floor=None, pending=None):
+        helper.write_state(self.state, helper.record_of(confirmed, floor, pending), OWNER)
 
     def get_state(self):
         return json.loads((self.state / "state.json").read_text())
@@ -220,6 +228,9 @@ print(json.load(open({str(self.tmp / 'secrets.json')!r}))[sys.argv[3]])
             self.assertNotIn(secret, text)
         return code, text
 
+    def owner(self, stdin):
+        return self.run_helper(stdin, is_owner=True)
+
     def refused(self, stdin, needle, credentials_read=False, **overrides):
         before = self.get_state()
         code, text = self.run_helper(stdin, **overrides)
@@ -234,22 +245,32 @@ print(json.load(open({str(self.tmp / 'secrets.json')!r}))[sys.argv[3]])
     def body(self, commit=C2, **tar):
         return commit.encode() + b"\n" + tar_of(SITE, **tar)
 
-    def published_message(self):
+    def published(self):
         m, p, auth, headers, body = next(r for r in FakeCloudflare.requests if r[0] == "PUT")
         form = fakes.parse_form(headers, body)
         return json.loads(form["metadata"][1]), form["worker.mjs"][1]
+
+    def held(self, target, phase="publish"):
+        state = self.get_state()
+        self.assertEqual((state["pending"]["target"], state["pending"]["phase"]), (target, phase))
+        return state["pending"]["attempt"]
+
+    def resolve_line(self, attempt, target, outcome):
+        return f"RESOLVE {attempt} {target} {outcome}\n".encode()
 
     # ------------------------------------------------------------ the normal path
 
     def test_first_publication_of_the_baseline(self):
         code, text = self.run_helper(self.body(BASE))
         self.assertEqual(code, 0, text)
-        self.assertEqual(self.get_state(), {"version": 1, "confirmed": BASE, "pending": None})
+        self.assertEqual(self.get_state(), helper.record_of(BASE))
         self.assertEqual([m for m, *_ in FakeCloudflare.requests], ["POST", "POST", "POST", "POST", "PUT"])
         self.assertFalse(any("/domains" in p or "/routes" in p for m, p, *_ in FakeCloudflare.requests))
-        metadata, worker = self.published_message()
+        metadata, worker = self.published()
         self.assertEqual(metadata["annotations"], {"workers/message": f"aip-site-deploy {BASE}"})
         self.assertEqual(worker, WORKER)    # the Worker module fetched at the target, blob-verified
+        self.assertIn("(prepare phase)", text)
+        self.assertIn("entering its publish phase", text)
         calls = self.infisical_calls()
         self.assertEqual([c["argv"][2] for c in calls], ["CLOUDFLARE_API_TOKEN", "CLOUDFLARE_ACCOUNT_ID"])
         self.assertIn("/site-deploy", calls[0]["argv"])
@@ -258,39 +279,37 @@ print(json.load(open({str(self.tmp / 'secrets.json')!r}))[sys.argv[3]])
                                                     "INFISICAL_DISABLE_UPDATE_CHECK", "LC_CTYPE"})
 
     def test_a_newer_commit_after_checking_every_commit_since(self):
-        self.set_state(BASE, None)
+        self.set_state(BASE)
         code, text = self.run_helper(self.body(C2))
         self.assertEqual(code, 0, text)
         self.assertIn("pull request #51, opened by team member Nepiii", text)
         self.assertIn("pull request #52, opened by team member Nepiii", text)
-        self.assertEqual(self.get_state()["confirmed"], C2)
-        self.assertIn(f"/repos/{REPO}/commits/{C1}/pulls?per_page=100", FakeGitHub.requests)
-        # a commit before the head can be the target; commits after it are walked, not required
-        self.set_state(BASE, None)
+        self.assertEqual(self.get_state(), helper.record_of(C2))
+        self.set_state(BASE)
         FakeCloudflare.requests = []
-        code, text = self.run_helper(self.body(C1))
+        code, text = self.run_helper(self.body(C1))   # a commit before main's head can be the target
         self.assertEqual(code, 0, text)
         self.assertEqual(self.get_state()["confirmed"], C1)
 
-    def test_the_deployed_commit_again_is_a_no_op(self):
-        self.set_state(C2, None)
+    def test_the_live_commit_again_is_a_no_op(self):
+        self.set_state(C2)
         code, text = self.run_helper(self.body(C2))
         self.assertEqual(code, 0, text)
-        self.assertIn("already the deployed commit", text)
+        self.assertIn("already the live commit", text)
         self.assertEqual((FakeGitHub.requests, FakeCloudflare.requests, self.infisical_calls()), ([], [], []))
 
     # ------------------------------------------------------------ no rollback
 
-    def test_nothing_older_than_the_deployed_commit(self):
-        self.set_state(C2, None)
-        self.refused(self.body(C1), "is not on main's first-parent history after the deployed commit")
-        self.refused(self.body(BASE), "is not on main's first-parent history after the deployed commit")
-        self.refused(self.body(sha("not on main")), "is not on main's first-parent history after the deployed commit")
+    def test_nothing_older_than_the_live_commit(self):
+        self.set_state(C2)
+        self.refused(self.body(C1), "is not on main's first-parent history after the live commit")
+        self.refused(self.body(BASE), "is not on main's first-parent history after the live commit")
+        self.refused(self.body(sha("not on main")), "is not on main's first-parent history after the live commit")
 
-    def test_deployed_commit_off_main_or_too_far_back(self):
-        self.set_state(sha("a commit main never had"), None)
-        self.refused(self.body(C2), "does not contain the deployed commit")
-        self.set_state(BASE, None)
+    def test_live_commit_off_main_or_too_far_back(self):
+        self.set_state(sha("a commit main never had"))
+        self.refused(self.body(C2), "does not contain the live commit")
+        self.set_state(BASE)
         with mock.patch.object(helper, "MAX_WALK", 1):
             self.refused(self.body(C2), "an owner rebaseline is needed")
         with mock.patch.object(helper, "MAX_RANGE", 1):
@@ -299,7 +318,7 @@ print(json.load(open({str(self.tmp / 'secrets.json')!r}))[sys.argv[3]])
     # ------------------------------------------------------------ provenance
 
     def test_every_commit_since_must_be_a_team_squash_merge(self):
-        self.set_state(BASE, None)
+        self.set_state(BASE)
         cases = {
             "outsider": ([pr(51, C1, user_id=OUTSIDER_ID)], "was opened outside the team"),
             "fork": ([pr(51, C1, head_repo=FORK_ID)], "came from a fork"),
@@ -311,25 +330,32 @@ print(json.load(open({str(self.tmp / 'secrets.json')!r}))[sys.argv[3]])
             "not merged": ([pr(51, C1, merged=False)], "did not come in through exactly one merged pull request"),
             "two claim it": ([pr(51, C1), pr(53, C1)], "did not come in through exactly one merged pull request"),
             "incomplete page": ([pr(51, C1)] + [pr(100 + i, sha(f"x{i}")) for i in range(99)], "could not be read completely"),
+            "not an object": ([pr(51, C1), "x"], "could not be read completely"),
         }
         for name, (pulls, needle) in cases.items():
             with self.subTest(name=name):
                 FakeGitHub.pulls[C1] = pulls
                 self.refused(self.body(C2), needle)
+        FakeGitHub.pulls[C1] = [pr(51, C1)]
+        FakeGitHub.link = '<https://api.github.com/x?page=2>; rel="next"'   # short body, but a further page
+        self.refused(self.body(C2), "has further pages")
+        FakeGitHub.link, FakeGitHub.status = None, 202
+        self.refused(self.body(C2), "GitHub answered HTTP 202, not 200")
+        FakeGitHub.status = 200
         # an unrelated association next to the real one is ignored: provenance is the merge commit's own pull request
         FakeGitHub.pulls[C1] = [pr(77, sha("elsewhere"), user_id=OUTSIDER_ID), pr(51, C1)]
         code, text = self.run_helper(self.body(C2))
         self.assertEqual(code, 0, text)
 
     def test_an_outside_pull_request_blocks_every_later_release(self):
-        self.set_state(BASE, None)
+        self.set_state(BASE)
         FakeGitHub.pulls[C1] = [pr(51, C1, user_id=OUTSIDER_ID)]
         FakeGitHub.add_commit(C3, [C2], 53)     # a later team port or revert does not clear it
         FakeGitHub.head = C3
         self.refused(self.body(C3), f"commit {C1}: pull request #51 was opened outside the team")
 
     def test_merge_commits_are_refused(self):
-        self.set_state(BASE, None)
+        self.set_state(BASE)
         FakeGitHub.commits[C2]["parents"].append({"sha": sha("side branch")})
         self.refused(self.body(C2), "has 2 parents; only squash-merged commits are deployed")
 
@@ -343,7 +369,7 @@ print(json.load(open({str(self.tmp / 'secrets.json')!r}))[sys.argv[3]])
     # ------------------------------------------------------------ data from the target
 
     def test_manifest_and_worker_must_match_the_target_tree(self):
-        self.set_state(BASE, None)
+        self.set_state(BASE)
         FakeGitHub.raw[(C2, helper.WORKER_PATH)] = b"// swapped worker\n"
         self.refused(self.body(C2), "scripts/site-worker.mjs fetched at the target does not match the target's Git tree")
         FakeGitHub.reset()
@@ -353,8 +379,7 @@ print(json.load(open({str(self.tmp / 'secrets.json')!r}))[sys.argv[3]])
         FakeGitHub.trees[sha("tree " + C2)]["tree"][1]["mode"] = "120000"   # a symlink, not a file
         self.refused(self.body(C2), "has no regular file site/dist-manifest.json")
         FakeGitHub.reset()
-        bad = b'{"index.html": "not a digest"}'
-        FakeGitHub.add_commit(C2, [C1], 52, manifest=bad)
+        FakeGitHub.add_commit(C2, [C1], 52, manifest=b'{"index.html": "not a digest"}')
         self.refused(self.body(C2), "not a valid reviewed manifest")
 
     def test_github_failures_refuse_before_anything_else(self):
@@ -368,7 +393,7 @@ print(json.load(open({str(self.tmp / 'secrets.json')!r}))[sys.argv[3]])
         self.refused(self.body(C2), "could not be reached over verified TLS",
                      github_api="http://127.0.0.1:9", github_raw="http://127.0.0.1:9")
 
-    # ------------------------------------------------------------ state, lock and held attempts
+    # ------------------------------------------------------------ state and lock
 
     def test_state_must_exist_and_be_well_formed(self):
         (self.state / "state.json").unlink()
@@ -376,13 +401,16 @@ print(json.load(open({str(self.tmp / 'secrets.json')!r}))[sys.argv[3]])
         self.assertEqual(code, 1, text)
         self.assertIn("created only by the installer", text)
         self.assertEqual((FakeGitHub.requests, FakeCloudflare.requests), ([], []))
-        (self.state / "state.json").write_text('{"version": 1, "confirmed": "main", "pending": null}')
-        (self.state / "state.json").chmod(0o600)
-        self.assertEqual(self.run_helper(self.body(BASE))[0], 1)
-        self.set_state(None, None)
+        for bad in ({"version": 2, "confirmed": "main", "provenance_floor": None, "pending": None},
+                    {"version": 1, "confirmed": None, "pending": None},
+                    helper.record_of(BASE, None, {"attempt": "a" * 32, "target": C2, "prior": C1, "phase": "publish"})):
+            with self.subTest(bad=bad):
+                (self.state / "state.json").write_text(json.dumps(bad))
+                (self.state / "state.json").chmod(0o600)
+                self.assertIn("malformed", self.run_helper(self.body(BASE))[1])
+        self.set_state(None)
         (self.state / "state.json").chmod(0o644)
-        code, text = self.run_helper(self.body(BASE))
-        self.assertIn("private regular file", text)
+        self.assertIn("private regular file", self.run_helper(self.body(BASE))[1])
 
     def test_one_run_at_a_time(self):
         import fcntl
@@ -390,38 +418,118 @@ print(json.load(open({str(self.tmp / 'secrets.json')!r}))[sys.argv[3]])
         try:
             fcntl.flock(fd, fcntl.LOCK_EX)
             self.refused(self.body(C2), "another deploy is running")
+            self.refused(self.resolve_line("a" * 32, C2, "published"), "another deploy is running", is_owner=True)
             self.assertEqual(FakeGitHub.requests, [])
         finally:
             os.close(fd)
         self.assertEqual(self.run_helper(self.body(BASE))[0], 0)
 
-    def test_unknown_outcome_holds_until_resolved(self):
-        self.set_state(BASE, None)
-        for fail in ("script", "script-drop"):        # a 5xx, or no answer after the request was sent
+    # ------------------------------------------------------------ the publish boundary
+
+    def test_unproven_publishing_outcomes_hold(self):
+        for fail in ("script", "script-drop", "script-408", "script-403-html"):
             with self.subTest(fail=fail):
-                self.set_state(BASE, None)
+                self.set_state(BASE)
                 FakeCloudflare.requests, FakeCloudflare.fail = [], fail
                 code, text = self.run_helper(self.body(C2))
                 self.assertEqual(code, 3, text)
-                self.assertIn("is unknown, so the attempt stays pending", text)
-                self.assertEqual(self.get_state(), {"version": 1, "confirmed": BASE, "pending": C2})
+                self.assertIn("is unknown, and the request may still complete", text)
+                self.held(C2)
+                self.assertEqual(self.get_state()["confirmed"], BASE)
+
+    def test_held_attempts_block_every_deploy_until_the_owner_resolves(self):
+        self.set_state(BASE)
+        FakeCloudflare.fail = "script"
+        self.assertEqual(self.run_helper(self.body(C1))[0], 3)
+        attempt = self.held(C1)
         FakeCloudflare.fail, FakeCloudflare.requests, FakeGitHub.requests = None, [], []
         (self.tmp / "infisical.log").unlink()
-        # while held: every deploy refuses, even of a newer or the same commit
-        self.refused(self.body(C2), f"an earlier attempt for {C2} is held")
-        # RESOLVE only for the held commit, and it only raises the confirmed commit
-        self.refused(b"RESOLVE " + C1.encode() + b"\n", f"there is no held attempt for commit {C1}")
-        self.refused(b"RESOLVE " + C2.encode() + b"\nextra", "RESOLVE takes nothing after its line")
-        code, text = self.run_helper(b"RESOLVE " + C2.encode() + b"\n")
+        for target in (C1, C2):    # the same commit or a newer one: a seat cannot republish
+            self.refused(self.body(target), f"attempt {attempt} for {C1} is held")
+        self.assertEqual(FakeGitHub.requests, [])
+        # RESOLVE is the owner's: never through the seat's sudo rule
+        self.refused(self.resolve_line(attempt, C1, "published"), "RESOLVE is an owner command")
+        # bound to the attempt ID and target
+        self.refused(self.resolve_line("b" * 32, C1, "published"), "no held attempt with that ID and commit", is_owner=True)
+        self.refused(self.resolve_line(attempt, C2, "published"), "no held attempt with that ID and commit", is_owner=True)
+        self.refused(self.resolve_line(attempt, C1, "published") + b"x", "takes nothing after its line", is_owner=True)
+        # the owner does not deploy as root
+        self.refused(self.body(C2), "not as root", is_owner=True)
+        code, text = self.owner(self.resolve_line(attempt, C1, "published"))
         self.assertEqual(code, 0, text)
-        self.assertEqual(self.get_state(), {"version": 1, "confirmed": C2, "pending": None})
-        self.assertEqual((self.infisical_calls(), FakeCloudflare.requests, FakeGitHub.requests), ([], [], []))
-        self.refused(b"RESOLVE " + C2.encode() + b"\n", f"there is no held attempt for commit {C2}")
+        self.assertEqual(self.get_state(), helper.record_of(C1))
+        # single use: a replay finds no held attempt
+        self.refused(self.resolve_line(attempt, C1, "published"), "no held attempt with that ID and commit", is_owner=True)
+        self.assertEqual((FakeCloudflare.requests, FakeGitHub.requests, self.infisical_calls()), ([], [], []))
+
+    def test_owner_resolves_not_published_and_keeps_the_prior_commit(self):
+        self.set_state(BASE)
+        FakeCloudflare.fail = "script-drop"
+        self.assertEqual(self.run_helper(self.body(C2))[0], 3)
+        attempt = self.held(C2)
+        self.assertEqual(self.owner(self.resolve_line(attempt, C2, "not-published"))[0], 0)
+        self.assertEqual(self.get_state(), helper.record_of(BASE))
+        FakeCloudflare.fail = None
+        self.assertEqual(self.run_helper(self.body(C2))[0], 0)
+
+    def test_delayed_completion_cannot_overwrite_a_newer_release(self):
+        """Review control: the publishing request for C1 times out but is still in flight. No newer
+        live write is made while it is unsettled, so its late completion cannot replace one."""
+        self.set_state(BASE)
+        FakeCloudflare.delay_put = threading.Event()
+        loaded = helper.load_pinned
+        with mock.patch.object(helper, "load_pinned", side_effect=lambda lib, cfg: self.short_timeout(loaded(lib, cfg))):
+            code, text = self.run_helper(self.body(C1))
+        self.assertEqual(code, 3, text)
+        attempt = self.held(C1)
+        FakeCloudflare.requests = []
+        (self.tmp / "infisical.log").unlink()
+        self.refused(self.body(C2), f"attempt {attempt} for {C1} is held")     # the newer release is not sent
+        self.assertEqual([r for r in FakeCloudflare.requests if r[0] == "PUT"], [])
+        FakeCloudflare.delay_put.set()                                          # the late request completes
+        for _ in range(100):
+            if FakeCloudflare.active:
+                break
+            threading.Event().wait(0.05)
+        self.assertEqual(len(FakeCloudflare.active), 1)                          # only C1's version, nothing after it
+        self.held(C1)                                                            # still held until the owner settles it
+
+    @staticmethod
+    def short_timeout(module):
+        module.Client.timeout = 1
+        return module
+
+    def test_definite_refusals_leave_nothing_pending(self):
+        self.set_state(BASE)
+        FakeCloudflare.fail = "script-400"     # Cloudflare's JSON rejection of the publishing request
+        code, text = self.run_helper(self.body(C2))
+        self.assertEqual(code, 2, text)
+        self.assertIn("nothing was published and the deployment state is as before", text)
+        self.assertEqual(self.get_state(), helper.record_of(BASE))
+        FakeCloudflare.fail, FakeCloudflare.requests, FakeCloudflare.stored = None, [], set()
+        with mock.patch.object(fakes, "UPLOAD_JWT", "bad upload jwt"):     # fails while staging
+            code, text = self.run_helper(self.body(C2))
+        self.assertEqual(code, 2, text)
+        self.assertIn("the credential or upload token is malformed", text)
+        self.assertEqual([m for m, *_ in FakeCloudflare.requests], ["POST"])  # the bad token was never sent
+        self.assertEqual(self.get_state(), helper.record_of(BASE))
+
+    def test_a_prepare_phase_attempt_is_redone_by_the_next_run(self):
+        self.set_state(BASE, None, {"attempt": "c" * 32, "target": C1, "prior": BASE, "phase": "prepare"})
+        code, text = self.run_helper(self.body(C2))
+        self.assertEqual(code, 0, text)
+        self.assertIn(f"attempt {'c' * 32} never reached its publish phase", text)
+        self.assertEqual(self.get_state(), helper.record_of(C2))
+        # ... but it is redone with every check: a refused target leaves the old record as it was
+        self.set_state(BASE, None, {"attempt": "c" * 32, "target": C1, "prior": BASE, "phase": "prepare"})
+        FakeCloudflare.requests = []
+        (self.tmp / "infisical.log").unlink()
+        FakeGitHub.pulls[C1] = [pr(51, C1, user_id=OUTSIDER_ID)]
+        self.refused(self.body(C2), "was opened outside the team")
 
     def test_resolve_cannot_raise_the_floor_to_an_unchecked_commit(self):
-        """The pending record is written only after every provenance, data, tar and credential
-        check passed, so a refused target is never pending and RESOLVE refuses it."""
-        self.set_state(BASE, None)
+        """No attempt is recorded until every provenance, data, tar and credential check passed."""
+        self.set_state(BASE)
         refusals = {
             "outsider": (lambda: FakeGitHub.pulls.__setitem__(C1, [pr(51, C1, user_id=OUTSIDER_ID)]), self.body(C2)),
             "swapped worker": (lambda: FakeGitHub.raw.__setitem__((C2, helper.WORKER_PATH), b"// swapped\n"), self.body(C2)),
@@ -435,46 +543,75 @@ print(json.load(open({str(self.tmp / 'secrets.json')!r}))[sys.argv[3]])
                 break_it()
                 code, text = self.run_helper(stdin)
                 self.assertEqual(code, 1, text)
-                self.assertEqual(self.get_state(), {"version": 1, "confirmed": BASE, "pending": None})
-                self.assertEqual(self.run_helper(b"RESOLVE " + C2.encode() + b"\n")[0], 1)
-                self.assertEqual(self.get_state()["confirmed"], BASE)
+                self.assertEqual(self.get_state(), helper.record_of(BASE))
+                self.assertIn("no held attempt", self.owner(self.resolve_line("a" * 32, C2, "published"))[1])
         self.assertEqual(FakeCloudflare.requests, [])
 
-    def test_definite_refusals_leave_nothing_pending(self):
-        self.set_state(BASE, None)
-        FakeCloudflare.fail = "script-400"
-        code, text = self.run_helper(self.body(C2))
-        self.assertEqual(code, 2, text)
-        self.assertIn("nothing was published and the deployment state is unchanged", text)
-        self.assertEqual(self.get_state(), {"version": 1, "confirmed": BASE, "pending": None})
-        FakeCloudflare.fail, FakeCloudflare.requests, FakeCloudflare.stored = None, [], set()
-        with mock.patch.object(fakes, "UPLOAD_JWT", "bad upload jwt"):     # fails before the publishing step
-            code, text = self.run_helper(self.body(C2))
-        self.assertEqual(code, 2, text)
-        self.assertIn("the credential or upload token is malformed", text)
-        self.assertEqual([m for m, *_ in FakeCloudflare.requests], ["POST"])  # the bad token was never sent
-        self.assertEqual(self.get_state()["pending"], None)
+    # ------------------------------------------------------------ state writes that may not land
 
-    def test_state_write_failures(self):
-        self.set_state(BASE, None)
-        real = helper.write_state
-        # the pending record cannot be written: Cloudflare is never contacted
-        with mock.patch.object(helper, "write_state", side_effect=OSError("disk full")):
-            self.refused(self.body(C2), "could not be recorded; Cloudflare was not contacted", credentials_read=True)
-        # published, but the confirmation cannot be written: held, pending stays
-        calls = []
+    def failing_writes(self, failures):
+        """Make the nth state write raise the given exception (1-based)."""
+        real, calls = helper.write_state, []
 
-        def second_fails(*args):
+        def write(*args):
             calls.append(args)
-            if len(calls) == 2:
-                raise OSError("disk full")
+            exc = failures.get(len(calls))
+            if exc is helper.StateUncertain:
+                real(*args)               # the rename happened; only the final fsync failed
+            if exc:
+                raise exc()
             return real(*args)
+        return mock.patch.object(helper, "write_state", side_effect=write)
 
-        with mock.patch.object(helper, "write_state", side_effect=second_fails):
-            code, text = self.run_helper(self.body(C2))
-        self.assertEqual(code, 3, text)
-        self.assertIn("could not be recorded; the attempt stays pending", text)
-        self.assertEqual(self.get_state(), {"version": 1, "confirmed": BASE, "pending": C2})
+    def test_state_writes_that_fail_or_may_not_land(self):
+        cases = [
+            ({1: helper.StateNotWritten}, 1, "could not be recorded; Cloudflare was not contacted", None),
+            ({1: helper.StateUncertain}, 1, "redone by the next run", "prepare"),
+            ({2: helper.StateNotWritten}, 2, "the publishing request was not sent", "prepare"),
+            ({2: helper.StateUncertain}, 3, "the publishing request was not sent; the owner resolves it", "publish"),
+            ({3: helper.StateNotWritten}, 3, "the confirmation was not recorded", "publish"),
+            ({3: helper.StateUncertain}, 3, "inspect the durable record", None),
+        ]
+        for failures, code_expected, needle, phase in cases:
+            with self.subTest(failures=failures):
+                self.set_state(BASE)
+                FakeCloudflare.requests, FakeCloudflare.active = [], []
+                with self.failing_writes(failures):
+                    code, text = self.run_helper(self.body(C2))
+                self.assertEqual(code, code_expected, text)
+                self.assertIn(needle, text)
+                pending = self.get_state()["pending"]
+                self.assertEqual(pending and pending["phase"], phase)
+                sent = [r for r in FakeCloudflare.requests if r[0] == "PUT"]
+                self.assertEqual(bool(sent), 3 in failures)     # the publishing request only after the publish phase landed
+
+    # ------------------------------------------------------------ owner rebaseline
+
+    def test_owner_rebaseline_moves_only_the_provenance_floor(self):
+        self.set_state(BASE)
+        FakeGitHub.pulls[C1] = [pr(51, C1, user_id=OUTSIDER_ID)]
+        self.refused(self.body(C2), "was opened outside the team")
+        self.refused(f"REBASELINE {C1}\n".encode(), "REBASELINE is an owner command")
+        code, text = self.owner(f"REBASELINE {C1}\n".encode())
+        self.assertEqual(code, 0, text)
+        self.assertEqual(self.get_state(), helper.record_of(BASE, C1))    # the live commit is unchanged
+        code, text = self.run_helper(self.body(C2))      # only C2 is checked now
+        self.assertEqual(code, 0, text)
+        self.assertNotIn("#51", text)
+        self.assertEqual(self.get_state(), helper.record_of(C2))
+        FakeCloudflare.requests = []
+        (self.tmp / "infisical.log").unlink()
+        # never backwards, never off main, never while an attempt is held
+        self.refused(f"REBASELINE {C1}\n".encode(), "at or after the current provenance floor", is_owner=True)
+        self.refused(f"REBASELINE {sha('elsewhere')}\n".encode(), "at or after the current provenance floor", is_owner=True)
+        self.set_state(BASE, None, {"attempt": "d" * 32, "target": C1, "prior": BASE, "phase": "publish"})
+        self.refused(f"REBASELINE {C2}\n".encode(), "an attempt is held", is_owner=True)
+
+    def test_a_target_older_than_the_rebaseline_is_refused(self):
+        self.set_state(BASE, C2)
+        FakeGitHub.add_commit(C3, [C2], 53)
+        FakeGitHub.head = C3
+        self.refused(self.body(C1), "older than the owner's provenance rebaseline")
 
     # ------------------------------------------------------------ owner configuration and code
 
@@ -519,8 +656,9 @@ print(json.load(open({str(self.tmp / 'secrets.json')!r}))[sys.argv[3]])
 
     def test_first_line_must_be_exact(self):
         for line in (b"a" * 39 + b"\n", b"A" * 40 + b"\n", b"a" * 40 + b" \n", b"a" * 40 + b"\r\n", b" " + b"a" * 40 + b"\n",
-                     b"main\n", b"", b"a" * 40, b"resolve " + b"a" * 40 + b"\n", b"RESOLVE  " + b"a" * 40 + b"\n"):
-            with self.subTest(line=line[:12]):
+                     b"main\n", b"", b"a" * 40, b"resolve " + b"a" * 40 + b"\n", b"RESOLVE " + b"a" * 40 + b"\n",
+                     b"RESOLVE " + b"a" * 32 + b" " + b"b" * 40 + b" maybe\n"):
+            with self.subTest(line=line[:16]):
                 FakeGitHub.requests = []
                 self.refused(line + tar_of(SITE) if line.endswith(b"\n") else line, "exactly a 40-hex commit SHA")
                 self.assertEqual(FakeGitHub.requests, [])
@@ -545,7 +683,6 @@ print(json.load(open({str(self.tmp / 'secrets.json')!r}))[sys.argv[3]])
         with mock.patch.object(helper, "MAX_INPUT", 4096):
             self.refused(self.body(BASE), "larger than the helper accepts")
             self.refused(self.body(BASE, trailer=b"\0" * 100000), "larger than the helper accepts")
-        # bytes after the archive are read for the bound and discarded unused
         code, text = self.run_helper(self.body(BASE, trailer=b"\0" * 20480 + b"trailing bytes that are never used"))
         self.assertEqual(code, 0, text)
         uploaded = set()
@@ -604,8 +741,7 @@ print(json.load(open({str(self.tmp / 'secrets.json')!r}))[sys.argv[3]])
             FakeGitHub.reset()
             FakeCloudflare.requests, FakeCloudflare.stored = [], set()
             (self.tmp / "infisical.log").unlink(missing_ok=True)
-            self.set_state(None, None)
-            # the helper's own reduction removes it, and every other inherited setting
+            self.set_state(None)
             os.environ.update(SSL_CERT_FILE=str(cert), SSLKEYLOGFILE=str(keylog), HTTPS_PROXY="http://127.0.0.1:9",
                               PYTHONPATH=str(self.tmp))
             helper.minimal_environment(self.state)
@@ -634,6 +770,63 @@ print(json.load(open({str(self.tmp / 'secrets.json')!r}))[sys.argv[3]])
             os.environ.update(saved)
         self.assertIn("unexpected RuntimeError (details withheld)", err.getvalue())
         self.assertNotIn(TOKEN, err.getvalue())
+
+
+class InstallPlanTest(unittest.TestCase):
+    """deploy/install-plan.py, the installer's decisions, on temporary files (no root, no install)."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.config, self.state, self.out = self.tmp / "config.json", self.tmp / "state.json", self.tmp / "out.json"
+
+    def plan(self, *args):
+        return subprocess.run([sys.executable, "-I", str(REPO_ROOT / "deploy" / "install-plan.py"), *map(str, args)],
+                              capture_output=True, text=True, timeout=60)
+
+    def fresh(self):
+        self.assertEqual(self.plan("config", self.config, "-", REPO, REPO_ID, TEAM_ID, BASE, "e" * 64, "proj").returncode, 0)
+        self.assertEqual(self.plan("state", self.state).returncode, 0)
+
+    def test_fresh_install_then_update_keeps_baseline_and_state(self):
+        self.assertEqual(self.plan("plan", self.config, self.state, 0).stdout.strip(), "fresh")
+        self.fresh()
+        self.assertEqual(json.loads(self.state.read_text()), helper.record_of(None))
+        live = helper.record_of(C2, None, {"attempt": "a" * 32, "target": C3, "prior": C2, "phase": "publish"})
+        self.state.write_text(json.dumps(live))
+        self.assertEqual(self.plan("plan", self.config, self.state, 1).stdout.strip(), "update")
+        result = self.plan("config", self.out, self.config, REPO, REPO_ID, TEAM_ID, C3, "f" * 64, "proj")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        updated = json.loads(self.out.read_text())
+        self.assertEqual((updated["baseline_commit"], updated["uploader_sha256"]), (BASE, "f" * 64))
+        self.assertEqual(json.loads(self.state.read_text()), live)   # the plan never writes the state on update
+        result = self.plan("config", self.out, self.config, REPO, REPO_ID, TEAM_ID, C3, "f" * 64, "other-project")
+        self.assertIn("project ID differs", result.stderr)
+
+    def test_partial_or_malformed_installs_stop_before_any_change(self):
+        self.fresh()
+        cases = {
+            "state missing": (lambda: self.state.unlink(), 1, "partial install"),
+            "config missing": (lambda: self.config.unlink(), 1, "partial install"),
+            "account missing": (lambda: None, 0, "partial install"),
+            "state malformed": (lambda: self.state.write_text('{"version": 2}'), 1, "malformed"),
+            "config malformed": (lambda: self.config.write_text("{"), 1, "malformed"),
+        }
+        for name, (break_it, account, needle) in cases.items():
+            with self.subTest(name=name):
+                self.fresh()
+                break_it()
+                result = self.plan("plan", self.config, self.state, account)
+                self.assertEqual(result.returncode, 1, result.stdout)
+                self.assertIn(needle, result.stderr)
+
+    def test_lost_state_is_recovered_only_from_an_explicit_live_commit(self):
+        self.fresh()
+        self.assertIn("only replaces a lost state", self.plan("recover", self.config, self.state, 1, C2, self.out).stderr)
+        self.state.unlink()
+        self.assertIn("existing install", self.plan("recover", self.config, self.state, 0, C2, self.out).stderr)
+        self.assertIn("40-hex", self.plan("recover", self.config, self.state, 1, "main", self.out).stderr)
+        self.assertEqual(self.plan("recover", self.config, self.state, 1, C2, self.out).returncode, 0)
+        self.assertEqual(json.loads(self.out.read_text()), helper.record_of(C2))
 
 
 if __name__ == "__main__":

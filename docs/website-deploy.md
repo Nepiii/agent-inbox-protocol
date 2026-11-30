@@ -32,8 +32,9 @@ and use no token.
     proxy settings are ignored, and any redirect fails the step without being followed.
   - A failed step reports the HTTP status and Cloudflare's numeric error codes only.
 - **No retries, no rollback, and held attempts.** The first failed request stops the run.
-  The helper records each attempt before publishing. If it cannot tell whether Cloudflare
-  published, the attempt is held, and nothing more is published until it is resolved.
+  The helper records each attempt in two durable phases: staging, then publishing. If it
+  cannot tell whether the publishing request took effect, the attempt is held, and nothing
+  more is published until the owner resolves it.
 
 ## Steps, for each release
 
@@ -52,11 +53,14 @@ and use no token.
    - **Exit 1, `REFUSED`:** nothing was sent to Cloudflare. Read the reason.
      - A rate limit names a time to retry after.
      - An outside or unknown commit needs the lead, and possibly an owner rebaseline.
-   - **Exit 2:** Cloudflare refused before publishing. Nothing changed. Report it to the
+   - **Exit 2:** Cloudflare certainly published nothing. The state is as before, and an
+     attempt that stopped while staging files is redone by the next run. Report it to the
      lead.
-   - **Exit 3, `HELD`:** the outcome is unknown. Run step 4 against the held commit's
-     manifest. The lead decides, and only on the lead's decision does the seat send
-     `RESOLVE <commit>` (see the helper guide).
+   - **Exit 3, `HELD`:** the publishing request's outcome is unknown, and it may still
+     complete, so the seat publishes nothing more. Tell the lead at once, with the attempt
+     ID and commit from the message. Run step 4 for evidence. The owner resolves the
+     attempt as root, from the Cloudflare dashboard's deployments (see the helper guide).
+     The seat cannot resolve it.
 4. Check the live site, read-only and without credentials:
    `python3 -I scripts/site-postdeploy-check.py`. If anything does not match, tell the
    lead at once. On the first publication, the owner detaches the domain.

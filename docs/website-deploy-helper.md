@@ -44,31 +44,56 @@ Only after every check passes does the helper read its Infisical token and fetch
 
 ## Records, and held attempts
 
-The helper keeps its state in `/var/lib/aip-deploy/state.json`. This holds the
-**confirmed** commit, which is the one live, and any **pending** attempt. The file is
-written atomically. Only one run happens at a time, enforced by a lock.
+The helper keeps its state in `/var/lib/aip-deploy/state.json`. The file is written
+atomically, and only one run happens at a time, enforced by a lock. It holds:
+- the **confirmed** commit, which is the one live;
+- your **provenance floor**, if you have rebaselined;
+- any **pending** attempt, with its random ID, its target, the commit live before it, and
+  its phase.
 
-Before it contacts Cloudflare, the helper records the attempt as pending. After
-Cloudflare accepts the new version, it records the commit as confirmed. If it cannot
-tell whether Cloudflare published the version, the attempt stays pending, the run ends
-with `HELD` (exit 3), and every later run refuses until the attempt is resolved. That
-happens on a timeout or a dropped connection on the publishing request, or when the
-confirmation cannot be written.
+Each attempt goes through two phases, each recorded on disk first:
+1. **prepare** is recorded before Cloudflare is contacted. It covers staging the files,
+   which changes nothing live. If a run stops in this phase, the next seat run starts a
+   new attempt, with every check again.
+2. **publish** is recorded, and made durable, before the request that makes the new
+   version live is sent. If that request's outcome is unknown (a timeout, a dropped
+   connection, an error page, an unexpected status), it may still complete later, even
+   after a newer release. Cloudflare documents no guarantee that rules this out. So the
+   attempt is **held**: the run ends with `HELD` (exit 3), and every later deploy refuses
+   until you resolve it.
 
-To resolve a held attempt, product-lead decides from the read-only live check
-(`scripts/site-postdeploy-check.py`). The seat then runs
-`printf 'RESOLVE %s\n' <commit> | sudo -n -u aip-deploy /usr/local/bin/aip-site-deploy`.
-That only raises the confirmed commit to the held one; nothing lowers it. Each version
-is uploaded with the message `aip-site-deploy <commit>`, visible in the Cloudflare
-dashboard under the Worker's deployments.
+Only a confirmed success, or Cloudflare's own rejection of that request, settles an
+attempt without you. If a state write may or may not have reached the disk, the run says
+so, and you inspect `state.json` before resolving.
+
+### Resolving a held attempt (you, as root)
+
+The `HELD` message names the attempt ID and the commit. To settle it, you need evidence
+of what is live:
+- In the Cloudflare dashboard, open the Worker's **Deployments**. Each version's message
+  reads `aip-site-deploy <commit>`. Check which version is active, and that no request is
+  still in progress.
+- product-lead runs the read-only live check (`scripts/site-postdeploy-check.py`).
+
+Then, on the machine:
+
+```sh
+printf 'RESOLVE <attempt ID> <commit> published\n' | sudo /usr/local/bin/aip-site-deploy       # it is live
+printf 'RESOLVE <attempt ID> <commit> not-published\n' | sudo /usr/local/bin/aip-site-deploy   # it is not
+```
+
+`RESOLVE` works only as root, never through the seat's sudo rule. It works only for the
+held attempt's exact ID and commit, and only once. "published" makes that commit the
+live one. That commit passed every check before it was recorded. "not-published" keeps
+the previous one.
 
 Exit codes:
 
 | Code | Meaning |
 |---|---|
-| 0 | Published, or already live |
+| 0 | Published, or already live, or an owner command done |
 | 1 | Refused; Cloudflare was not contacted |
-| 2 | Cloudflare refused before publishing; nothing changed |
+| 2 | Cloudflare certainly published nothing; the state is as before |
 | 3 | Held |
 
 ## One-time setup
@@ -109,16 +134,20 @@ Exit codes:
    sudo git -C /root/aip-src fetch origin
    sudo git -C /root/aip-src checkout --detach <approved commit>
    sudo less /root/aip-src/deploy/install.sh          # read it before running it
-   sudo sh /root/aip-src/deploy/install.sh <helper_sha256> <uploader_sha256> <comms project ID>
+   sudo sh /root/aip-src/deploy/install.sh <approved commit> <helper_sha256> <uploader_sha256> <comms project ID>
    ```
 
-   The script checks that the clone is clean and that the helper and uploader in that
-   commit match the two pins, and stops on any mismatch. It then:
+   The script first checks:
+   - the clone is clean and at the pinned commit;
+   - the helper and uploader in that commit match the two pins;
+   - this is a fresh install: no `aip-deploy` account, configuration or state yet.
+
+   It stops on any mismatch before changing anything. Then it:
    - creates the `aip-deploy` account;
-   - installs the helper and uploader and checks the installed copies;
-   - writes `/etc/aip-site-deploy.json`, whose baseline is this commit;
+   - installs the helper and uploader, and checks the installed copies;
+   - writes `/etc/aip-site-deploy.json`, whose baseline is the pinned commit;
    - writes the initial state;
-   - installs the one sudo rule after checking it with `visudo`.
+   - installs the one sudo rule, after checking it with `visudo`.
 
    At the end it prints all of this. Confirm that the sudo rule shown is the only
    `aip-site-deploy` rule.
@@ -167,26 +196,41 @@ removing the sudo rule.
 ## Updating the helper or uploader
 
 After a reviewed change to `deploy/aip-site-deploy` or `scripts/site-deploy.py`, run step 5
-again at the newly approved commit with the new pins. An update keeps the existing baseline
-and the deployment state. It never lowers what is live.
+again at the newly approved commit with the new pins. An update requires the existing
+account, configuration and state to be present and well formed. It replaces the helper
+and uploader and the uploader digest. It keeps the baseline and the deployment state
+exactly as they are, so it never lowers what is live and never clears a held attempt.
+Anything else stops before any change.
+
+## Lost state
+
+If `state.json` is ever lost on an existing install, the helper refuses, and an update
+refuses too. A missing state is never taken to mean "never deployed". To recover:
+1. In the Cloudflare dashboard, find the commit that is live: the active version's message
+   reads `aip-site-deploy <commit>`.
+2. Run `sudo sh /root/aip-src/deploy/install.sh --recover-state <that commit>`. It writes a
+   state confirming that commit, and only if the configuration and account exist and no
+   state is present.
 
 ## Owner recovery: rebaselining
 
 If a commit that the helper refuses ever reaches `main`, every later release stays refused.
-Examples are an outsider's pull request that was merged, or a direct push. To recover, you
-review `main` up to a newer commit `N`. Then you set it as the confirmed commit, so that
-the helper checks only what comes after it:
+Examples are an outsider's pull request that was merged, or a direct push. To recover:
+1. Review `main` up to a newer commit `N`.
+2. Move the provenance floor to it:
 
-```sh
-cd /root/aip-src && sudo git fetch origin
-OLD=$(sudo cat /var/lib/aip-deploy/state.json)   # note the current confirmed commit C
-sudo git -C /root/aip-src rev-list --first-parent origin/main | grep -n -x -e <N> -e <C>   # N must be listed before C
-printf '{"version": 1, "confirmed": "%s", "pending": null}' <N> | sudo -u aip-deploy sh -c \
-  'umask 077; cat > /var/lib/aip-deploy/.state.new && mv -f /var/lib/aip-deploy/.state.new /var/lib/aip-deploy/state.json'
-```
+   ```sh
+   printf 'REBASELINE <N>\n' | sudo /usr/local/bin/aip-site-deploy
+   ```
 
-A rebaseline only moves forward. It treats `N` as live, so the next release must be newer
-than `N`.
+The helper then checks provenance only for commits after `N`. The rebaseline:
+- works only as root;
+- runs under the same lock;
+- refuses while an attempt is held;
+- refuses unless `N` is on `main`'s first-parent history at or after the current floor.
+
+It never changes the live commit. Releases still cannot go back, and a target older than
+`N` is refused.
 
 ## Uninstall
 
