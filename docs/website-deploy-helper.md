@@ -59,9 +59,33 @@ Get the manifest digest from your own checkout:
   (`comms-inject`) reads only `/runtime`, so no seat can fetch these values, not even
   through the approved path.
 - Create a machine identity for the helper with read access to `/site-deploy` only.
-- Cloudflare token (My Profile, API Tokens, Custom token): one permission, Account,
-  Workers Scripts: Edit, restricted to your account, with an expiry of a few days.
-  That permission covers every Worker on the account, which is why the expiry is short.
+- Cloudflare token: see the next section.
+
+## The Cloudflare Worker and token
+
+Cloudflare's current permission model is described in
+[Workers roles and permissions](https://developers.cloudflare.com/workers/authorization/workers/)
+(page dated 2026-11-28 when this was written). The older "Workers Scripts" permission
+is now marked Legacy; do not use it. Under the current model, only the `Admin` role
+across all Workers can create a Worker, and a token cannot be scoped to a Worker that
+does not exist yet. So you create the Worker yourself once, and the token can then be
+limited to it:
+
+1. In the Cloudflare dashboard, create a Worker named exactly `agentinboxprotocol`.
+   The default starter code is fine: the first deploy replaces it. This is the name the
+   uploader deploys to.
+2. Create a custom API token with exactly two permissions, and nothing else:
+   - **Workers: Editor**, scoped to *Individual Workers*, `agentinboxprotocol` only.
+     Editor can update and deploy that Worker, but cannot create or delete Workers or
+     reach any other Worker on the account.
+   - **Zone, Workers Routes: Write**, scoped to the zone `agentinboxprotocol.com` only.
+     Attaching the custom domain needs it, in addition to Editor on the Worker.
+3. Give the token an expiry of a few days, and revoke it after the deploy (see below).
+
+The uploader makes four calls, in order: upload manifest, file upload, script and
+assets, custom domain. Any refused call stops the run. If the custom domain call is
+refused, the Worker has already been updated with the reviewed build, but nothing is
+attached to `agentinboxprotocol.com`; fix the token and run the helper again.
 
 ## Install
 

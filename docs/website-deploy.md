@@ -16,9 +16,13 @@ network namespace, so they never reach Cloudflare and use no token.
   flow, with Python's standard library and no npm package. (Cloudflare's own tool,
   wrangler, requires `sharp`, which the [licence policy](dependency-audit.md) keeps out
   of this project.) Each endpoint is cited in the script.
-- **Narrow, short-lived credentials.** The token has one permission: Account,
-  Workers Scripts: Edit. That permission covers every Worker on the account, so the
-  token is given an expiry of a few days and revoked after the deploy.
+- **Narrow, short-lived credentials.** The project owner creates the
+  `agentinboxprotocol` Worker once in the dashboard. The token then has two
+  permissions: Workers Editor on that one Worker, and Workers Routes Write on the
+  `agentinboxprotocol.com` zone for the custom domain (Cloudflare's
+  [Workers roles and permissions](https://developers.cloudflare.com/workers/authorization/workers/),
+  dated 2026-11-28). It cannot create, delete or reach any other Worker. It is given an
+  expiry of a few days and revoked after the deploy.
   The project owner chose the isolated helper (`/usr/local/bin/aip-site-deploy`,
   installed per [website-deploy-helper.md](website-deploy-helper.md)). Its account
   fetches the token and account ID from Infisical (`comms` / `dev` / `/site-deploy`,
