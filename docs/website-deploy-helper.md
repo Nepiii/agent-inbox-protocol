@@ -77,11 +77,17 @@ tied to that exact attempt, not just to the commit or to matching file bytes.
   dashboard list a version with this attempt's exact message. That request has taken
   effect, and product-lead's read-only live check (`scripts/site-postdeploy-check.py`)
   should agree.
-- **"not-published"** needs evidence that the request is finished and did not take
-  effect, from Cloudflare itself (for example, its support or an API record of that
-  request). The version's mere absence from the deployment list is **not** such evidence:
-  the request may still complete. Without terminal evidence, leave the attempt held and
-  tell product-lead. Deploys stay stopped, and the site stays as it is.
+- **"not-published"** is accepted only **24 hours** after the attempt started. The
+  `started` time is recorded in `state.json`, and the helper refuses earlier with the time
+  the wait ends. Cloudflare gives no evidence that a request has finished, so the project
+  bounds the wait: after 24 hours, a request still in flight is taken as no longer able to
+  take effect. Then decide from what is live:
+  - if the active version's message carries this attempt ID, and the live bytes match the
+    attempt's commit, it is "published";
+  - otherwise it is "not-published".
+
+  Before 24 hours, the version's absence from the deployment list is **not** evidence,
+  and the attempt stays held. Deploys stay stopped meanwhile, and the site stays as it is.
 
 Then, on the machine:
 

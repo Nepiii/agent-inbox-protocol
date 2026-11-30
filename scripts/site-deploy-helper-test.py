@@ -404,7 +404,7 @@ print(json.load(open({str(self.tmp / 'secrets.json')!r}))[sys.argv[3]])
         self.assertEqual((FakeGitHub.requests, FakeCloudflare.requests), ([], []))
         for bad in ({"version": 2, "confirmed": "main", "provenance_floor": None, "pending": None},
                     {"version": 1, "confirmed": None, "pending": None},
-                    helper.record_of(BASE, None, {"attempt": "a" * 32, "target": C2, "prior": C1, "phase": "publish"})):
+                    helper.record_of(BASE, None, {"attempt": "a" * 32, "target": C2, "prior": C1, "phase": "publish", "started": 1796025600})):
             with self.subTest(bad=bad):
                 (self.state / "state.json").write_text(json.dumps(bad))
                 (self.state / "state.json").chmod(0o600)
@@ -470,7 +470,17 @@ print(json.load(open({str(self.tmp / 'secrets.json')!r}))[sys.argv[3]])
         FakeCloudflare.fail = "script-drop"
         self.assertEqual(self.run_helper(self.body(C2))[0], 3)
         attempt = self.held(C2)
-        self.assertEqual(self.owner(self.resolve_line(attempt, C2, "not-published"))[0], 0)
+        started = self.get_state()["pending"]["started"]
+        FakeCloudflare.requests = []
+        (self.tmp / "infisical.log").unlink()
+        # not-published only after the fixed wait: before it, refused (and the hold stays)
+        with mock.patch.object(helper.time, "time", return_value=started + helper.HOLD_WAIT - 1):
+            self.refused(self.resolve_line(attempt, C2, "not-published"), "past its wait; it ends at", is_owner=True)
+        self.held(C2)
+        self.assertEqual(helper.HOLD_WAIT, 24 * 3600)    # the number stated in the guide
+        # 'published' rests on positive evidence and needs no wait (tested in the held-attempts test)
+        with mock.patch.object(helper.time, "time", return_value=started + helper.HOLD_WAIT):
+            self.assertEqual(self.owner(self.resolve_line(attempt, C2, "not-published"))[0], 0)
         self.assertEqual(self.get_state(), helper.record_of(BASE))
         FakeCloudflare.fail = None
         self.assertEqual(self.run_helper(self.body(C2))[0], 0)
@@ -512,7 +522,7 @@ print(json.load(open({str(self.tmp / 'secrets.json')!r}))[sys.argv[3]])
         self.assertEqual(self.get_state(), helper.record_of(BASE))
 
     def test_a_prepare_phase_attempt_is_redone_by_the_next_run(self):
-        self.set_state(BASE, None, {"attempt": "c" * 32, "target": C1, "prior": BASE, "phase": "prepare"})
+        self.set_state(BASE, None, {"attempt": "c" * 32, "target": C1, "prior": BASE, "phase": "prepare", "started": 1796025600})
         # the owner cannot resolve it, not even with the right ID and commit: nothing was sent
         for outcome in ("published", "not-published"):
             self.refused(self.resolve_line("c" * 32, C1, outcome), "never reached its publish phase", is_owner=True)
@@ -521,7 +531,7 @@ print(json.load(open({str(self.tmp / 'secrets.json')!r}))[sys.argv[3]])
         self.assertIn(f"attempt {'c' * 32} never reached its publish phase", text)
         self.assertEqual(self.get_state(), helper.record_of(C2))
         # ... but it is redone with every check: a refused target leaves the old record as it was
-        self.set_state(BASE, None, {"attempt": "c" * 32, "target": C1, "prior": BASE, "phase": "prepare"})
+        self.set_state(BASE, None, {"attempt": "c" * 32, "target": C1, "prior": BASE, "phase": "prepare", "started": 1796025600})
         FakeCloudflare.requests = []
         (self.tmp / "infisical.log").unlink()
         FakeGitHub.pulls[C1] = [pr(51, C1, user_id=OUTSIDER_ID)]
@@ -604,7 +614,7 @@ print(json.load(open({str(self.tmp / 'secrets.json')!r}))[sys.argv[3]])
         # never backwards, never off main, never while an attempt is held
         self.refused(f"REBASELINE {C1}\n".encode(), "at or after the current provenance floor", is_owner=True)
         self.refused(f"REBASELINE {sha('elsewhere')}\n".encode(), "at or after the current provenance floor", is_owner=True)
-        self.set_state(BASE, None, {"attempt": "d" * 32, "target": C1, "prior": BASE, "phase": "publish"})
+        self.set_state(BASE, None, {"attempt": "d" * 32, "target": C1, "prior": BASE, "phase": "publish", "started": 1796025600})
         self.refused(f"REBASELINE {C2}\n".encode(), "an attempt is held", is_owner=True)
 
     def test_a_target_older_than_the_rebaseline_is_refused(self):
@@ -791,7 +801,7 @@ class InstallPlanTest(unittest.TestCase):
         self.assertEqual(self.plan("plan", self.config, self.state, 0).stdout.strip(), "fresh")
         self.fresh()
         self.assertEqual(json.loads(self.state.read_text()), helper.record_of(None))
-        live = helper.record_of(C2, None, {"attempt": "a" * 32, "target": C3, "prior": C2, "phase": "publish"})
+        live = helper.record_of(C2, None, {"attempt": "a" * 32, "target": C3, "prior": C2, "phase": "publish", "started": 1796025600})
         self.state.write_text(json.dumps(live))
         self.assertEqual(self.plan("plan", self.config, self.state, 1).stdout.strip(), "update")
         result = self.plan("config", self.out, self.config, REPO, REPO_ID, TEAM_ID, C3, "f" * 64, "proj")
@@ -822,7 +832,7 @@ class InstallPlanTest(unittest.TestCase):
     def test_a_lost_state_is_never_rebuilt(self):
         """A held publish, then the state is lost: neither the plan nor any command rebuilds it."""
         self.fresh()
-        held = helper.record_of(C1, C1, {"attempt": "a" * 32, "target": C2, "prior": C1, "phase": "publish"})
+        held = helper.record_of(C1, C1, {"attempt": "a" * 32, "target": C2, "prior": C1, "phase": "publish", "started": 1796025600})
         self.state.write_text(json.dumps(held))
         self.state.unlink()
         result = self.plan("plan", self.config, self.state, 1)
