@@ -12,11 +12,9 @@
 # baseline set to <commit>. An update (all three exist and are well formed) replaces the helper
 # and uploader and the uploader digest, and keeps the baseline and the deployment state exactly as
 # they are. Anything in between (a partial install, a missing or malformed configuration or
-# state) stops before any change; a lost state is recovered separately:
-#
-#   sudo sh deploy/install.sh --recover-state <live commit>
-#
-# where <live commit> is the commit the owner verified as live in the Cloudflare dashboard.
+# state) stops before any change. A lost state is never rebuilt by this script: what is live
+# now cannot prove that an earlier publishing request has settled (docs/website-deploy-helper.md,
+# "Lost state").
 set -eu
 umask 022
 
@@ -41,15 +39,6 @@ PLAN="/usr/bin/python3 -I $SRC/deploy/install-plan.py"
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
 if id aip-deploy >/dev/null 2>&1; then ACCOUNT=1; else ACCOUNT=0; fi
-
-if [ "${1:-}" = "--recover-state" ]; then
-  [ $# -eq 2 ] || fail "usage: sh deploy/install.sh --recover-state <live commit>"
-  $PLAN recover "$CONFIG" "$STATE/state.json" "$ACCOUNT" "$2" "$TMP/state.json" || fail "recovery refused"
-  install -o aip-deploy -g aip-deploy -m 0600 "$TMP/state.json" "$STATE/state.json"
-  echo "Recovered: the deployment state now confirms $2 as live."
-  cat "$STATE/state.json"
-  exit 0
-fi
 
 [ $# -eq 4 ] || fail "usage: sh deploy/install.sh <commit> <helper_sha256> <uploader_sha256> <infisical_project_id>"
 C=$1 H=$2 U=$3 PROJECT=$4

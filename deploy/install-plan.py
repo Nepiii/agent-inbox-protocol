@@ -14,17 +14,15 @@ named as its output; install.sh installs that file with the right owner and mode
       is kept except the uploader digest; the Infisical project must be unchanged.
   state OUT
       Writes the initial state of a fresh install.
-  recover CONFIG STATE ACCOUNT_EXISTS(0|1) LIVE_COMMIT OUT
-      For an existing install whose state was lost: writes a state confirming LIVE_COMMIT, the
-      commit the owner verified as live in the Cloudflare dashboard (each version's message names
-      its commit). Refuses unless the configuration is well formed, the account exists and the
-      state is absent.
+
+There is deliberately no command that rebuilds a lost state: a snapshot of what is live cannot
+prove that an earlier publishing request has settled, so recovery is an owner decision outside
+this tool (docs/website-deploy-helper.md, "Lost state").
 """
 import importlib.machinery
 import importlib.util
 import json
 import os
-import re
 import sys
 from pathlib import Path
 
@@ -61,7 +59,7 @@ def plan(config, state, account):
         return print("fresh")
     if not all(exists):
         stop("this is a partial install (some of the account, configuration and state exist); nothing was changed. "
-             "If only the state is missing, recover it (the guide, 'Lost state'); otherwise fix by hand first")
+             "A missing state is never rebuilt by a tool (the guide, 'Lost state')")
     if not h.valid_config(read_json(config)):
         stop(f"{config} is malformed; nothing was changed")
     if not h.valid_state(read_json(state)):
@@ -91,19 +89,8 @@ def state_out(out):
     write(out, helper().record_of(None))
 
 
-def recover(config, state, account, live, out):
-    h = helper()
-    if account != "1" or not h.valid_config(read_json(config)):
-        stop("recovery needs an existing install with a well-formed configuration")
-    if Path(state).exists():
-        stop(f"{state} exists; recovery only replaces a lost state")
-    if not re.fullmatch(r"[0-9a-f]{40}", live):
-        stop("the live commit must be a 40-hex commit SHA")
-    write(out, h.record_of(live))
-
-
 def main(argv):
-    commands = {"plan": (plan, 3), "config": (config_out, 8), "state": (state_out, 1), "recover": (recover, 5)}
+    commands = {"plan": (plan, 3), "config": (config_out, 8), "state": (state_out, 1)}
     if not argv or argv[0] not in commands or len(argv) - 1 != commands[argv[0]][1]:
         stop("usage: see the docstring")
     func, _ = commands[argv[0]]

@@ -267,7 +267,8 @@ print(json.load(open({str(self.tmp / 'secrets.json')!r}))[sys.argv[3]])
         self.assertEqual([m for m, *_ in FakeCloudflare.requests], ["POST", "POST", "POST", "POST", "PUT"])
         self.assertFalse(any("/domains" in p or "/routes" in p for m, p, *_ in FakeCloudflare.requests))
         metadata, worker = self.published()
-        self.assertEqual(metadata["annotations"], {"workers/message": f"aip-site-deploy {BASE}"})
+        attempt = text.split("attempt ")[1].split()[0]
+        self.assertEqual(metadata["annotations"], {"workers/message": f"aip-site-deploy {BASE} attempt {attempt}"})
         self.assertEqual(worker, WORKER)    # the Worker module fetched at the target, blob-verified
         self.assertIn("(prepare phase)", text)
         self.assertIn("entering its publish phase", text)
@@ -427,7 +428,9 @@ print(json.load(open({str(self.tmp / 'secrets.json')!r}))[sys.argv[3]])
     # ------------------------------------------------------------ the publish boundary
 
     def test_unproven_publishing_outcomes_hold(self):
-        for fail in ("script", "script-drop", "script-408", "script-403-html"):
+        # a sent publishing request that does not succeed holds, whatever the answer: a 5xx, no
+        # answer, a timeout status, a proxy page, or Cloudflare-shaped JSON with a 400 and error codes
+        for fail in ("script", "script-drop", "script-408", "script-403-html", "script-400"):
             with self.subTest(fail=fail):
                 self.set_state(BASE)
                 FakeCloudflare.requests, FakeCloudflare.fail = [], fail
@@ -499,14 +502,8 @@ print(json.load(open({str(self.tmp / 'secrets.json')!r}))[sys.argv[3]])
         module.Client.timeout = 1
         return module
 
-    def test_definite_refusals_leave_nothing_pending(self):
+    def test_failures_while_staging_leave_nothing_pending(self):
         self.set_state(BASE)
-        FakeCloudflare.fail = "script-400"     # Cloudflare's JSON rejection of the publishing request
-        code, text = self.run_helper(self.body(C2))
-        self.assertEqual(code, 2, text)
-        self.assertIn("nothing was published and the deployment state is as before", text)
-        self.assertEqual(self.get_state(), helper.record_of(BASE))
-        FakeCloudflare.fail, FakeCloudflare.requests, FakeCloudflare.stored = None, [], set()
         with mock.patch.object(fakes, "UPLOAD_JWT", "bad upload jwt"):     # fails while staging
             code, text = self.run_helper(self.body(C2))
         self.assertEqual(code, 2, text)
@@ -516,6 +513,9 @@ print(json.load(open({str(self.tmp / 'secrets.json')!r}))[sys.argv[3]])
 
     def test_a_prepare_phase_attempt_is_redone_by_the_next_run(self):
         self.set_state(BASE, None, {"attempt": "c" * 32, "target": C1, "prior": BASE, "phase": "prepare"})
+        # the owner cannot resolve it, not even with the right ID and commit: nothing was sent
+        for outcome in ("published", "not-published"):
+            self.refused(self.resolve_line("c" * 32, C1, outcome), "never reached its publish phase", is_owner=True)
         code, text = self.run_helper(self.body(C2))
         self.assertEqual(code, 0, text)
         self.assertIn(f"attempt {'c' * 32} never reached its publish phase", text)
@@ -819,14 +819,17 @@ class InstallPlanTest(unittest.TestCase):
                 self.assertEqual(result.returncode, 1, result.stdout)
                 self.assertIn(needle, result.stderr)
 
-    def test_lost_state_is_recovered_only_from_an_explicit_live_commit(self):
+    def test_a_lost_state_is_never_rebuilt(self):
+        """A held publish, then the state is lost: neither the plan nor any command rebuilds it."""
         self.fresh()
-        self.assertIn("only replaces a lost state", self.plan("recover", self.config, self.state, 1, C2, self.out).stderr)
+        held = helper.record_of(C1, C1, {"attempt": "a" * 32, "target": C2, "prior": C1, "phase": "publish"})
+        self.state.write_text(json.dumps(held))
         self.state.unlink()
-        self.assertIn("existing install", self.plan("recover", self.config, self.state, 0, C2, self.out).stderr)
-        self.assertIn("40-hex", self.plan("recover", self.config, self.state, 1, "main", self.out).stderr)
-        self.assertEqual(self.plan("recover", self.config, self.state, 1, C2, self.out).returncode, 0)
-        self.assertEqual(json.loads(self.out.read_text()), helper.record_of(C2))
+        result = self.plan("plan", self.config, self.state, 1)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("never rebuilt by a tool", result.stderr)
+        self.assertEqual(self.plan("recover", self.config, self.state, 1, C2, self.out).returncode, 1)
+        self.assertFalse(self.state.exists() or self.out.exists())
 
 
 if __name__ == "__main__":

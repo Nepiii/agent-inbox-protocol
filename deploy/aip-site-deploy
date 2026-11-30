@@ -40,13 +40,14 @@ assets, which changes nothing live; a later seat run may redo an attempt left in
 'publish' phase is made durable before the publishing request is sent. From then on an
 unconfirmed request may still complete later, even after a newer release (Cloudflare documents
 no fencing or completion guarantee for it), so the attempt holds: every later deploy refuses
-until the owner resolves it from authoritative evidence. Only a confirmed success, or
-Cloudflare's own JSON rejection of the publishing request, settles it without the owner. If a
-state write may or may not have reached disk, the run says so and to inspect the durable record.
+until the owner resolves it from authoritative evidence bound to that attempt. Only a confirmed
+success settles it without the owner. If a state write may or may not have reached disk, the run
+says so and to inspect the durable record. A lost state is never rebuilt by a tool: the helper
+and the installer refuse, and recovery is an owner decision (see the guide).
 
 Exit 0 deployed (or already live, or an owner command done), 1 refused (Cloudflare not
-contacted), 2 Cloudflare refused before or at publishing, certainly publishing nothing (state
-unchanged), 3 held.
+contacted), 2 a failure while staging, or a publishing request never sent: certainly nothing published
+(state as before), 3 held.
 """
 import fcntl
 import hashlib
@@ -563,6 +564,8 @@ def resolve(bounded, state, record, owner, attempt, target, outcome):
     pending = record["pending"]
     if not pending or pending["attempt"] != attempt or pending["target"] != target:
         raise Refused("there is no held attempt with that ID and commit")
+    if pending["phase"] != "publish":
+        raise Refused("that attempt never reached its publish phase, so nothing was sent; the next seat run redoes it")
     if outcome == "published":
         commit_state(state, record_of(target), owner, f"held attempt resolved as published; {target} is live")
     else:
@@ -601,8 +604,10 @@ def publish(uploader, client, files, worker, target, state, record, owner):
     staging assets, which changes nothing live, so a later seat run may redo an attempt left in
     it. 'publish' is recorded and made durable before the publishing request is sent: from then
     on an unconfirmed request may still complete later, even after a newer release, so the
-    attempt holds for the owner unless Cloudflare's answer settles it. The attempt's ID and target
-    are never overwritten while it is in the publish phase."""
+    attempt holds for the owner unless the request was never sent or succeeded. Any answer to a
+    sent publishing request other than success holds: Cloudflare documents no rejection that proves
+    the request cannot take effect. The attempt's ID and target are never overwritten while it is
+    in the publish phase, and the version's message carries both."""
     attempt = secrets.token_hex(16)
 
     def phase(name):
@@ -635,7 +640,8 @@ def publish(uploader, client, files, worker, target, state, record, owner):
         return None
 
     try:
-        uploader.deploy(client, files, worker=worker, commit=target, before_publish=before_publish)
+        uploader.deploy(client, files, worker=worker, message=f"aip-site-deploy {target} attempt {attempt}",
+                        before_publish=before_publish)
     except _NotSent:
         raise Failed(f"recording the publish phase of attempt {attempt}: the publishing request was not sent; nothing "
                      "was published, and the attempt stays in its prepare phase for the next run to redo") from None
@@ -646,7 +652,7 @@ def publish(uploader, client, files, worker, target, state, record, owner):
         if exc.step != PUBLISH_STEP:      # staging only; nothing live was touched
             problem = clear(str(exc))
             raise Failed(problem or f"{exc}; nothing was published and the deployment state is as before") from None
-        if exc.rejected:                  # Cloudflare's own rejection of the publishing request: terminal
+        if exc.rejected:                  # the publishing request was never sent
             problem = clear(str(exc))
             if problem:
                 raise Held(problem) from None

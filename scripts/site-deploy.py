@@ -80,7 +80,6 @@ REVIEWED_PATHS = ("scripts/site-deploy.py", "scripts/site-worker.mjs", "site/dis
 PATH_RE = re.compile(r"[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)*")
 SHA256_RE = re.compile(r"[0-9a-f]{64}")
 BEARER_RE = re.compile(r"[A-Za-z0-9._-]{8,8192}")  # API tokens and upload JWTs: one plain word
-REJECTION_STATUSES = {400, 401, 403, 404, 405, 409, 413, 415, 422}  # not 408, 429 or any 5xx
 
 
 class Refused(Exception):
@@ -90,8 +89,8 @@ class Refused(Exception):
 class RequestFailed(Exception):
     """A Cloudflare request failed; the deploy stopped at that step. `step` names it; `status` is
     the HTTP status Cloudflare answered with, or None when no answer was read (the outcome of that
-    request is then unknown). `rejected` is True only when the request was certainly not acted on:
-    it was never sent, or Cloudflare answered with a rejection status and its own JSON error codes."""
+    request is then unknown). `rejected` is True only when the request was certainly not acted on
+    because it was never sent."""
 
     def __init__(self, message, step=None, status=None, rejected=False):
         super().__init__(message)
@@ -203,21 +202,18 @@ class Client:
         if status not in expect or not isinstance(payload, dict) or payload.get("success") is not True:
             errors = payload.get("errors") if isinstance(payload, dict) else None
             codes = [e["code"] for e in errors or [] if isinstance(e, dict) and type(e.get("code")) is int][:5]
-            # Certainly not acted on: a rejection status, with Cloudflare's own JSON saying success
-            # false and naming error codes. A timeout-like status, a proxy page or anything else is
-            # not proof.
-            rejected = (status in REJECTION_STATUSES and isinstance(payload, dict)
-                        and payload.get("success") is False and bool(codes))
+            # Any answer to a request that was sent leaves rejected False: Cloudflare documents no
+            # status or error code for this endpoint that proves the request cannot take effect.
             raise RequestFailed(f"{step}: HTTP {status}, not successful"
                                 + (f" (Cloudflare error codes {', '.join(map(str, codes))})" if codes else ""),
-                                step, status, rejected=rejected)
+                                step, status)
         return payload.get("result"), status
 
 
-def deploy(client, files, worker=None, commit=None, before_publish=None):
+def deploy(client, files, worker=None, message=None, before_publish=None):
     """`worker`: the Worker module's bytes, already verified by the caller; read from the checkout if None.
-    `commit`: recorded as the new version's message (a documented upload annotation), so the dashboard
-    and the deployments API show which commit a version came from.
+    `message`: recorded as the new version's message (a documented upload annotation), so the
+    dashboard and the deployments API show which commit and attempt a version came from.
     `before_publish`: called right before the publishing request is sent; if it raises, that
     request is not sent. Every earlier step only stages assets and changes nothing live."""
     manifest = {f"/{rel}": {"hash": asset_hash(data, rel), "size": len(data)} for rel, data in files.items()}
@@ -257,8 +253,8 @@ def deploy(client, files, worker=None, commit=None, before_publish=None):
     metadata = {"main_module": WORKER_MODULE, "compatibility_date": COMPATIBILITY_DATE,
                 "assets": {"jwt": completion, "config": ASSETS_CONFIG},
                 "bindings": [{"name": "ASSETS", "type": "assets"}]}
-    if commit is not None:
-        metadata["annotations"] = {"workers/message": f"aip-site-deploy {commit}"}
+    if message is not None:
+        metadata["annotations"] = {"workers/message": message}
     if worker is None:
         worker = (REPO / "scripts" / "site-worker.mjs").read_bytes()
     if before_publish is not None:

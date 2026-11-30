@@ -62,18 +62,26 @@ Each attempt goes through two phases, each recorded on disk first:
    attempt is **held**: the run ends with `HELD` (exit 3), and every later deploy refuses
    until you resolve it.
 
-Only a confirmed success, or Cloudflare's own rejection of that request, settles an
-attempt without you. If a state write may or may not have reached the disk, the run says
+Only a confirmed success settles an attempt without you. Any other answer to a sent
+publishing request holds, even a Cloudflare error: Cloudflare documents no error for this
+request that proves it cannot still take effect. If a state write may or may not have reached the disk, the run says
 so, and you inspect `state.json` before resolving.
 
 ### Resolving a held attempt (you, as root)
 
-The `HELD` message names the attempt ID and the commit. To settle it, you need evidence
-of what is live:
-- In the Cloudflare dashboard, open the Worker's **Deployments**. Each version's message
-  reads `aip-site-deploy <commit>`. Check which version is active, and that no request is
-  still in progress.
-- product-lead runs the read-only live check (`scripts/site-postdeploy-check.py`).
+The `HELD` message names the attempt ID and the commit. Each version the helper uploads
+carries the message `aip-site-deploy <commit> attempt <attempt ID>`, so the evidence is
+tied to that exact attempt, not just to the commit or to matching file bytes.
+
+- **"published"** needs positive evidence: the Worker's **Deployments** in the Cloudflare
+  dashboard list a version with this attempt's exact message. That request has taken
+  effect, and product-lead's read-only live check (`scripts/site-postdeploy-check.py`)
+  should agree.
+- **"not-published"** needs evidence that the request is finished and did not take
+  effect, from Cloudflare itself (for example, its support or an API record of that
+  request). The version's mere absence from the deployment list is **not** such evidence:
+  the request may still complete. Without terminal evidence, leave the attempt held and
+  tell product-lead. Deploys stay stopped, and the site stays as it is.
 
 Then, on the machine:
 
@@ -82,8 +90,8 @@ printf 'RESOLVE <attempt ID> <commit> published\n' | sudo /usr/local/bin/aip-sit
 printf 'RESOLVE <attempt ID> <commit> not-published\n' | sudo /usr/local/bin/aip-site-deploy   # it is not
 ```
 
-`RESOLVE` works only as root, never through the seat's sudo rule. It works only for the
-held attempt's exact ID and commit, and only once. "published" makes that commit the
+`RESOLVE` works only as root, never through the seat's sudo rule. It works only for a
+held attempt in its publish phase, with its exact ID and commit, and only once. "published" makes that commit the
 live one. That commit passed every check before it was recorded. "not-published" keeps
 the previous one.
 
@@ -205,12 +213,13 @@ Anything else stops before any change.
 ## Lost state
 
 If `state.json` is ever lost on an existing install, the helper refuses, and an update
-refuses too. A missing state is never taken to mean "never deployed". To recover:
-1. In the Cloudflare dashboard, find the commit that is live: the active version's message
-   reads `aip-site-deploy <commit>`.
-2. Run `sudo sh /root/aip-src/deploy/install.sh --recover-state <that commit>`. It writes a
-   state confirming that commit, and only if the configuration and account exist and no
-   state is present.
+refuses too. No tool rebuilds it. A missing state is never taken to mean "never
+deployed", and what is live now cannot prove that an earlier publishing request has
+settled. The lost record may also have held an attempt or a provenance floor.
+
+Deploys therefore stay stopped. Recovery is a decision for you and product-lead, made
+outside these tools and with Cloudflare's own evidence. Treat it like a fresh incident,
+not a routine step.
 
 ## Owner recovery: rebaselining
 
