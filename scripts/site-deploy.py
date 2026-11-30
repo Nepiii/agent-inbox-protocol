@@ -13,9 +13,12 @@ library only, and only the documented direct-upload flow:
      https://developers.cloudflare.com/api/resources/workers/subresources/assets/subresources/upload/methods/create/
   4. Script + assets:  PUT  /accounts/{account_id}/workers/scripts/{script_name}  (multipart, metadata part)
      https://developers.cloudflare.com/api/resources/workers/subresources/scripts/methods/update/
-  5. Custom domain:    PUT  /accounts/{account_id}/workers/domains
-     https://developers.cloudflare.com/api/resources/workers/subresources/domains/methods/update/
-All four accept a token with the account permission "Workers Scripts Write" alone.
+The Worker must already exist, and the script never touches domains or routes. The token
+needs only the Workers Editor role on that one Worker:
+  https://developers.cloudflare.com/workers/authorization/workers/
+The project owner creates the Worker and attaches the custom domain in the dashboard
+(Custom Domains do not support per-Worker roles), the first time only after this
+script's first update has succeeded.
 
 Credentials come only from the environment, injected from Infisical for this one command:
 CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID. The environment may hold nothing else
@@ -26,9 +29,9 @@ origin: TLS is verified, proxy settings in the environment are ignored, and any 
 fails the step without being followed, so a credential is never sent anywhere else. Nothing
 is retried: the first failure stops the deploy and names the step.
 
-A failure after step 4 leaves a partial update: step 4 already replaced the live Worker's
-code and assets, even if the domain attach in step 5 then failed. Running the whole deploy
-again from the start is safe (the session skips stored files; steps 4 and 5 are PUTs).
+Step 4 is the only step that changes what the Worker serves; a failure before it leaves the
+Worker as it was. Running the whole deploy again from the start is safe (the session skips
+stored files; step 4 is a PUT).
 
 Live mode (the default) uses the tracked site/dist-manifest.json and site/dist only, and
 refuses unless this script, the Worker module and the manifest are unmodified in the git
@@ -56,7 +59,6 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parent.parent
 API_BASE = "https://api.cloudflare.com/client/v4"
 SCRIPT_NAME = "agentinboxprotocol"
-HOSTNAME = "agentinboxprotocol.com"
 COMPATIBILITY_DATE = "2026-11-01"
 WORKER_MODULE = "worker.mjs"
 # Content-Type attached to each file when it is served (direct-upload docs, "Upload Static Assets").
@@ -238,11 +240,8 @@ def deploy(client, files, worker=None):
     client.call("script and assets", "PUT", f"/accounts/{{account_id}}/workers/scripts/{SCRIPT_NAME}",
                 form=[("metadata", None, "application/json", json.dumps(metadata).encode()),
                       (WORKER_MODULE, WORKER_MODULE, "application/javascript+module", worker)])
-    print(f"site deploy: Worker {SCRIPT_NAME} updated with the reviewed asset set")
-
-    client.call("custom domain", "PUT", "/accounts/{account_id}/workers/domains",
-                json_body={"hostname": HOSTNAME, "service": SCRIPT_NAME, "zone_name": HOSTNAME, "enabled": True})
-    print(f"site deploy: {HOSTNAME} routed to Worker {SCRIPT_NAME}; now run scripts/site-postdeploy-check.py")
+    print(f"site deploy: Worker {SCRIPT_NAME} updated with the reviewed asset set; domains and routes "
+          f"were not touched. Next: the read-only scripts/site-postdeploy-check.py on the live domain")
 
 
 def preflight_live():
@@ -296,8 +295,8 @@ def main(argv=None):
         print(f"site deploy REFUSED: {exc}", file=sys.stderr)
         return 1
     except RequestFailed as exc:
-        print(f"site deploy FAILED at {exc}. Nothing was retried. If the failure came after the script step, the "
-              "live Worker is already updated; running the whole deploy again is safe.", file=sys.stderr)
+        print(f"site deploy FAILED at {exc}. Nothing was retried. Running the whole deploy again is safe.",
+              file=sys.stderr)
         return 2
     return 0
 

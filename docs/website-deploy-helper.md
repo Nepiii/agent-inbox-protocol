@@ -75,39 +75,38 @@ use it. Under the current model:
 - "Custom Domains do not currently support per-Worker roles" (the Limitations section
   of the second page).
 
-So you create the Worker and attach the domain yourself, once, and the token is limited
-to updating that one Worker:
+So the uploader never touches domains or routes. You create the Worker and attach the
+domain yourself, and the token can only update that one Worker.
 
-1. In the Cloudflare dashboard, create a Worker named exactly `agentinboxprotocol`.
-   The default starter code is fine: the first deploy replaces it. This is the name the
-   uploader deploys to.
-2. Right before step 3, attach the custom domain `agentinboxprotocol.com` to that
-   Worker in the dashboard. From then until the first deploy, the domain serves
-   Cloudflare's starter page, so tell the seat as soon as the install is done; it
-   deploys soon after.
-3. Create a custom API token with exactly one permission, and nothing else:
-   **Workers: Editor**, scoped to *Individual Workers*, `agentinboxprotocol` only.
-   Editor can update and deploy that Worker, but cannot create or delete Workers or
-   reach any other Worker on the account. No zone permission is needed: the domain is
-   already attached, and a per-Worker token could not change it anyway.
-4. Give the token an expiry of a few days, and revoke it after the deploy (see below).
+### The first deploy, in order
 
-### What a successful deploy prints
+1. **You:** in the Cloudflare dashboard, create a Worker named exactly
+   `agentinboxprotocol`. The default starter code is fine: the deploy replaces it. This
+   is the name the uploader deploys to.
+2. **You:** in that Worker's settings, turn off the `workers.dev` URL and Preview URLs,
+   and confirm that the zone `agentinboxprotocol.com` has no existing route or custom
+   domain pointing at it. The Worker is then not reachable anywhere.
+3. **You:** install the helper with the release pins (the Install section below).
+4. **You:** create a custom API token with exactly one permission, and nothing else:
+   **Workers: Editor**, scoped to *Individual Workers*, `agentinboxprotocol` only, with
+   an expiry of a few days. Editor can update and deploy that Worker, but cannot create
+   or delete Workers or reach any other Worker on the account. No zone permission: the
+   token never manages domains. Store it in Infisical with the account ID (see above).
+5. **You:** mark the install row done. **The seat** runs the helper. Success is the line
+   `Worker agentinboxprotocol updated with the reviewed asset set; domains and routes
+   were not touched` and exit code 0. Any other result is a failure, and nothing
+   further happens.
+6. **You:** in the dashboard, attach the custom domain `agentinboxprotocol.com` to the
+   Worker. Only now is the site public.
+7. **The seat** runs the read-only post-deploy check
+   (`scripts/site-postdeploy-check.py`) against `https://agentinboxprotocol.com` and the
+   reviewed manifest, then reviews the headers and host settings. If anything does not
+   match, you detach the domain.
+8. **You:** revoke the Cloudflare token (see below).
 
-The uploader makes four calls, in order: upload manifest, file upload, script and
-assets, custom domain. Any refused call stops the run. With this token, the last call
-is expected to be refused, because the token cannot manage custom domains. A run
-counts as successful only if all three of these hold:
-
-1. the output includes the script and assets success line,
-   `site deploy: Worker agentinboxprotocol updated with the reviewed asset set`;
-2. it then ends with `aip-site-deploy FAILED at custom domain: ...` and exit code 2;
-3. the read-only post-deploy check (`scripts/site-postdeploy-check.py`) then finds the
-   manifest's exact bytes on `https://agentinboxprotocol.com`.
-
-Anything else is a real failure: any other failure message, a failure before the
-success line, or a post-deploy check that does not pass. Exit code 2 is the same for
-every failure, so always read the step name.
+For a later release, steps 1, 2 and 6 are already done: install the new pins, create a
+token, and the seat deploys and checks. The domain stays attached, so the new version
+is public as soon as the helper's update succeeds.
 
 ## Install
 
