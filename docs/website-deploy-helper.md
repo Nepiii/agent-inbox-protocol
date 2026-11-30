@@ -73,21 +73,28 @@ The `HELD` message names the attempt ID and the commit. Each version the helper 
 carries the message `aip-site-deploy <commit> attempt <attempt ID>`, so the evidence is
 tied to that exact attempt, not just to the commit or to matching file bytes.
 
-- **"published"** needs positive evidence: the Worker's **Deployments** in the Cloudflare
-  dashboard list a version with this attempt's exact message. That request has taken
-  effect, and product-lead's read-only live check (`scripts/site-postdeploy-check.py`)
-  should agree.
-- **"not-published"** is accepted only **24 hours** after the attempt started. The
-  `started` time is recorded in `state.json`, and the helper refuses earlier with the time
-  the wait ends. Cloudflare gives no evidence that a request has finished, so the project
-  bounds the wait: after 24 hours, a request still in flight is taken as no longer able to
-  take effect. Then decide from what is live:
-  - if the active version's message carries this attempt ID, and the live bytes match the
-    attempt's commit, it is "published";
-  - otherwise it is "not-published".
+- **"published"** requires both of these:
+  - the **active** deployment in the Worker's **Deployments** in the Cloudflare dashboard
+    is the version with this attempt's exact message. Being listed somewhere in the
+    history is not enough;
+  - product-lead's read-only live check (`scripts/site-postdeploy-check.py`) finds the
+    attempt commit's manifest bytes live.
 
-  Before 24 hours, the version's absence from the deployment list is **not** evidence,
-  and the attempt stays held. Deploys stay stopped meanwhile, and the site stays as it is.
+  If either check is unavailable or they disagree, the attempt stays held. That includes
+  the case where the version is active but the bytes do not match.
+- **"not-published"** requires terminal evidence for this exact attempt: something from
+  Cloudflare showing that this request has finished and did not take effect.
+  - The version being absent from the deployment list is **not** such evidence.
+  - Elapsed time is not such evidence either. A request still in flight could complete
+    later, even after a newer release.
+
+  The `started` time in `state.json` and in the refusal message (when the publishing
+  request was sent) is a reminder to escalate, not a deadline.
+
+Without the evidence for either outcome, the attempt stays held. Deploys stay stopped,
+the site stays as it is, and you and product-lead decide outside the tool, as for a lost
+state. This needs a timeout or a dropped connection on that one request, so it should be
+rare.
 
 Then, on the machine:
 

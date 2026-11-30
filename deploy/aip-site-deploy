@@ -85,7 +85,6 @@ MAX_FILE = 16 * 1024 * 1024
 MAX_WALK = 60       # commits walked back from main's head to the live commit
 MAX_RANGE = 25      # commits after the provenance floor up to the target, each checked
 MAX_REQUESTS = 120  # GitHub requests in one run
-HOLD_WAIT = 24 * 3600   # after this long, a publishing request still in flight is taken as no longer able to take effect
 SHA1_RE = re.compile(r"[0-9a-f]{40}")
 ATTEMPT_RE = re.compile(r"[0-9a-f]{32}")
 SHA256_RE = re.compile(r"[0-9a-f]{64}")
@@ -561,10 +560,10 @@ def commit_state(state, record, owner, done):
 def resolve(bounded, state, record, owner, attempt, target, outcome):
     """Settle a held attempt. Bound to its attempt ID, target and prior commit; single use (the
     attempt is gone afterwards). 'published' raises the confirmed commit to the target, which
-    passed every check before it was recorded; it rests on positive evidence (the active version's
-    message carries this attempt ID) and may be given at any time. 'not-published' keeps the prior
-    commit, and is accepted only once HOLD_WAIT has passed since the attempt started: Cloudflare
-    gives no evidence that a request has finished, so the project bounds the wait by time."""
+    passed every check before it was recorded; the owner gives it only when the active version's
+    message carries this attempt ID and the live bytes match. 'not-published' keeps the prior
+    commit; the owner gives it only on terminal evidence for this exact attempt. Elapsed time is
+    never evidence: a request still in flight can complete after a newer release."""
     if bounded.read(1):
         raise Refused("RESOLVE takes nothing after its line")
     pending = record["pending"]
@@ -575,10 +574,6 @@ def resolve(bounded, state, record, owner, attempt, target, outcome):
     if outcome == "published":
         commit_state(state, record_of(target), owner, f"held attempt resolved as published; {target} is live")
     else:
-        settled = pending["started"] + HOLD_WAIT
-        if time.time() < settled:
-            raise Refused("not-published needs the publishing request to be past its wait; it ends at "
-                          + time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(settled)))
         commit_state(state, record_of(pending["prior"], record["provenance_floor"]), owner,
                      f"held attempt resolved as not published; {pending['prior']} stays live")
 
@@ -618,12 +613,14 @@ def publish(uploader, client, files, worker, target, state, record, owner):
     sent publishing request other than success holds: Cloudflare documents no rejection that proves
     the request cannot take effect. The attempt's ID and target are never overwritten while it is
     in the publish phase, and the version's message carries both."""
-    attempt, started = secrets.token_hex(16), int(time.time())
+    attempt = secrets.token_hex(16)
 
     def phase(name):
+        # 'started' is when this phase was recorded: for the publish phase, just before the
+        # publishing request is sent. It is shown to people as a reminder, never used as evidence.
         return record_of(record["confirmed"], record["provenance_floor"],
                          {"attempt": attempt, "target": target, "prior": record["confirmed"], "phase": name,
-                          "started": started})
+                          "started": int(time.time())})
 
     try:
         write_state(state, phase("prepare"), owner)
@@ -716,8 +713,9 @@ def run(stdin, *, config=CONFIG, lib=LIB, state=STATE, github_api=GITHUB_API, gi
         target = args[0]
         pending = record["pending"]
         if pending and pending["phase"] == "publish":
-            raise Refused(f"attempt {pending['attempt']} for {pending['target']} is held: its publishing request may "
-                          "still complete; the owner resolves it first (see the guide)")
+            since = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(pending["started"]))
+            raise Refused(f"attempt {pending['attempt']} for {pending['target']} has been held since {since}: its "
+                          "publishing request may still complete; the owner resolves it first (see the guide)")
         if pending:   # left in its prepare phase: nothing live was touched, so it is redone from scratch
             print(f"aip-site-deploy: attempt {pending['attempt']} never reached its publish phase; starting a new one")
             record = record_of(record["confirmed"], record["provenance_floor"])

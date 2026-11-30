@@ -448,7 +448,7 @@ print(json.load(open({str(self.tmp / 'secrets.json')!r}))[sys.argv[3]])
         FakeCloudflare.fail, FakeCloudflare.requests, FakeGitHub.requests = None, [], []
         (self.tmp / "infisical.log").unlink()
         for target in (C1, C2):    # the same commit or a newer one: a seat cannot republish
-            self.refused(self.body(target), f"attempt {attempt} for {C1} is held")
+            self.refused(self.body(target), f"attempt {attempt} for {C1} has been held")
         self.assertEqual(FakeGitHub.requests, [])
         # RESOLVE is the owner's: never through the seat's sudo rule
         self.refused(self.resolve_line(attempt, C1, "published"), "RESOLVE is an owner command")
@@ -470,17 +470,8 @@ print(json.load(open({str(self.tmp / 'secrets.json')!r}))[sys.argv[3]])
         FakeCloudflare.fail = "script-drop"
         self.assertEqual(self.run_helper(self.body(C2))[0], 3)
         attempt = self.held(C2)
-        started = self.get_state()["pending"]["started"]
-        FakeCloudflare.requests = []
-        (self.tmp / "infisical.log").unlink()
-        # not-published only after the fixed wait: before it, refused (and the hold stays)
-        with mock.patch.object(helper.time, "time", return_value=started + helper.HOLD_WAIT - 1):
-            self.refused(self.resolve_line(attempt, C2, "not-published"), "past its wait; it ends at", is_owner=True)
-        self.held(C2)
-        self.assertEqual(helper.HOLD_WAIT, 24 * 3600)    # the number stated in the guide
-        # 'published' rests on positive evidence and needs no wait (tested in the held-attempts test)
-        with mock.patch.object(helper.time, "time", return_value=started + helper.HOLD_WAIT):
-            self.assertEqual(self.owner(self.resolve_line(attempt, C2, "not-published"))[0], 0)
+        # the owner's decision, on terminal evidence for this attempt (the guide); the tool records it
+        self.assertEqual(self.owner(self.resolve_line(attempt, C2, "not-published"))[0], 0)
         self.assertEqual(self.get_state(), helper.record_of(BASE))
         FakeCloudflare.fail = None
         self.assertEqual(self.run_helper(self.body(C2))[0], 0)
@@ -497,7 +488,7 @@ print(json.load(open({str(self.tmp / 'secrets.json')!r}))[sys.argv[3]])
         attempt = self.held(C1)
         FakeCloudflare.requests = []
         (self.tmp / "infisical.log").unlink()
-        self.refused(self.body(C2), f"attempt {attempt} for {C1} is held")     # the newer release is not sent
+        self.refused(self.body(C2), f"attempt {attempt} for {C1} has been held")     # the newer release is not sent
         self.assertEqual([r for r in FakeCloudflare.requests if r[0] == "PUT"], [])
         FakeCloudflare.delay_put.set()                                          # the late request completes
         for _ in range(100):
@@ -506,6 +497,31 @@ print(json.load(open({str(self.tmp / 'secrets.json')!r}))[sys.argv[3]])
             threading.Event().wait(0.05)
         self.assertEqual(len(FakeCloudflare.active), 1)                          # only C1's version, nothing after it
         self.held(C1)                                                            # still held until the owner settles it
+
+    def test_elapsed_time_never_releases_a_held_publish(self):
+        """Review regression: with the publishing request for C1 still in flight, even long after
+        it was sent no newer publishing request is made, and the hold stays until the owner settles it."""
+        self.set_state(BASE)
+        FakeCloudflare.delay_put = threading.Event()
+        loaded = helper.load_pinned
+        with mock.patch.object(helper, "load_pinned", side_effect=lambda lib, cfg: self.short_timeout(loaded(lib, cfg))):
+            self.assertEqual(self.run_helper(self.body(C1))[0], 3)
+        attempt = self.held(C1)
+        started = self.get_state()["pending"]["started"]
+        FakeCloudflare.requests = []
+        (self.tmp / "infisical.log").unlink()
+        for later in (24 * 3600, 30 * 24 * 3600):
+            with mock.patch.object(helper.time, "time", return_value=started + later):
+                self.refused(self.body(C2), f"attempt {attempt} for {C1} has been held since")
+        self.assertEqual([r for r in FakeCloudflare.requests if r[0] == "PUT"], [])
+        FakeCloudflare.delay_put.set()
+        for _ in range(100):
+            if FakeCloudflare.active:
+                break
+            threading.Event().wait(0.05)
+        self.assertEqual(len(FakeCloudflare.active), 1)     # the late C1 request is the last activation
+        self.held(C1)
+        self.assertFalse(hasattr(helper, "HOLD_WAIT"))     # no time-based release exists
 
     @staticmethod
     def short_timeout(module):
