@@ -418,6 +418,28 @@ print(json.load(open({str(self.tmp / 'secrets.json')!r}))[sys.argv[3]])
         self.assertEqual((self.infisical_calls(), FakeCloudflare.requests, FakeGitHub.requests), ([], [], []))
         self.refused(b"RESOLVE " + C2.encode() + b"\n", f"there is no held attempt for commit {C2}")
 
+    def test_resolve_cannot_raise_the_floor_to_an_unchecked_commit(self):
+        """The pending record is written only after every provenance, data, tar and credential
+        check passed, so a refused target is never pending and RESOLVE refuses it."""
+        self.set_state(BASE, None)
+        refusals = {
+            "outsider": (lambda: FakeGitHub.pulls.__setitem__(C1, [pr(51, C1, user_id=OUTSIDER_ID)]), self.body(C2)),
+            "swapped worker": (lambda: FakeGitHub.raw.__setitem__((C2, helper.WORKER_PATH), b"// swapped\n"), self.body(C2)),
+            "tar mismatch": (lambda: None, C2.encode() + b"\n" + tar_of({**SITE, "index.html": b"changed"})),
+            "credentials": (lambda: (self.state / "infisical-token").chmod(0o640), self.body(C2)),
+        }
+        for name, (break_it, stdin) in refusals.items():
+            with self.subTest(name=name):
+                FakeGitHub.reset()
+                (self.state / "infisical-token").chmod(0o600)
+                break_it()
+                code, text = self.run_helper(stdin)
+                self.assertEqual(code, 1, text)
+                self.assertEqual(self.get_state(), {"version": 1, "confirmed": BASE, "pending": None})
+                self.assertEqual(self.run_helper(b"RESOLVE " + C2.encode() + b"\n")[0], 1)
+                self.assertEqual(self.get_state()["confirmed"], BASE)
+        self.assertEqual(FakeCloudflare.requests, [])
+
     def test_definite_refusals_leave_nothing_pending(self):
         self.set_state(BASE, None)
         FakeCloudflare.fail = "script-400"
