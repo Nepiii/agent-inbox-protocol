@@ -199,9 +199,18 @@ stop() {
   kill -TERM "$pid" 2>/dev/null || true
   [ -z "$fpid" ] || wait "$fpid" 2>/dev/null || true
   wait "$pid" 2>/dev/null || true
+  # The sandbox has ended, but the relay in it is killed by the kernel when the sandbox
+  # ends (--die-with-parent) and can still be exiting, with the name's lock (fd 9).
+  # Stopped means gone: this script lets go of its own copy of the lock, then waits
+  # until the relay has let go of its copy too.
+  exec 9>&-
+  if ! flock -w 30 "$lock" true; then
+    echo "the relay has not ended after 30 s; '$name' stays locked until it does" >&2
+    return 1
+  fi
   echo "local relay stopped"
 }
-trap 'stop; exit 0' INT TERM HUP
+trap 'stop && exit 0; exit 1' INT TERM HUP
 
 for _ in $(seq 1 240); do
   kill -0 "$pid" 2>/dev/null || fail "the relay did not start"

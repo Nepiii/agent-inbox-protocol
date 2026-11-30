@@ -194,6 +194,19 @@ fn a_running_relay_cannot_be_reset_and_a_stopped_one_can() {
     assert!(!dir.exists(), "a stopped relay's data was not deleted");
 }
 
+/// "local relay stopped" means the relay has ended: a reset right after it is never
+/// refused because the relay in the sandbox still holds the name. Before the stop
+/// waited for that, about one stop in three was followed by a refused reset; five
+/// rounds make a return of that race very likely to show.
+#[test]
+fn a_stopped_relay_has_let_go_of_its_name() {
+    let n = name("stopped");
+    for _ in 0..5 {
+        // `stop` resets the name immediately after the stop and asserts it succeeds.
+        DevRelay::start(&n).stop();
+    }
+}
+
 /// A `.relay` that group or others can write is refused, and left as it is: the script
 /// changes neither its mode nor anything in it. In a synthetic repository of its own,
 /// so that the project's `.relay` is not touched.
