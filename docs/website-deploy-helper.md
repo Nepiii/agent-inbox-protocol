@@ -64,28 +64,50 @@ Get the manifest digest from your own checkout:
 ## The Cloudflare Worker and token
 
 Cloudflare's current permission model is described in
+[Roles and permissions](https://developers.cloudflare.com/workers/authorization/)
+(dated 2026-11-28) and
 [Workers roles and permissions](https://developers.cloudflare.com/workers/authorization/workers/)
-(page dated 2026-11-28 when this was written). The older "Workers Scripts" permission
-is now marked Legacy; do not use it. Under the current model, only the `Admin` role
-across all Workers can create a Worker, and a token cannot be scoped to a Worker that
-does not exist yet. So you create the Worker yourself once, and the token can then be
-limited to it:
+(dated 2026-11-25). The older "Workers Scripts" permission is now marked Legacy; do not
+use it. Under the current model:
+
+- only the `Admin` role across all Workers can create a Worker, and a token cannot be
+  scoped to a Worker that does not exist yet;
+- "Custom Domains do not currently support per-Worker roles" (the Limitations section
+  of the second page).
+
+So you create the Worker and attach the domain yourself, once, and the token is limited
+to updating that one Worker:
 
 1. In the Cloudflare dashboard, create a Worker named exactly `agentinboxprotocol`.
    The default starter code is fine: the first deploy replaces it. This is the name the
    uploader deploys to.
-2. Create a custom API token with exactly two permissions, and nothing else:
-   - **Workers: Editor**, scoped to *Individual Workers*, `agentinboxprotocol` only.
-     Editor can update and deploy that Worker, but cannot create or delete Workers or
-     reach any other Worker on the account.
-   - **Zone, Workers Routes: Write**, scoped to the zone `agentinboxprotocol.com` only.
-     Attaching the custom domain needs it, in addition to Editor on the Worker.
-3. Give the token an expiry of a few days, and revoke it after the deploy (see below).
+2. Right before step 3, attach the custom domain `agentinboxprotocol.com` to that
+   Worker in the dashboard. From then until the first deploy, the domain serves
+   Cloudflare's starter page, so tell the seat as soon as the install is done; it
+   deploys soon after.
+3. Create a custom API token with exactly one permission, and nothing else:
+   **Workers: Editor**, scoped to *Individual Workers*, `agentinboxprotocol` only.
+   Editor can update and deploy that Worker, but cannot create or delete Workers or
+   reach any other Worker on the account. No zone permission is needed: the domain is
+   already attached, and a per-Worker token could not change it anyway.
+4. Give the token an expiry of a few days, and revoke it after the deploy (see below).
+
+### What a successful deploy prints
 
 The uploader makes four calls, in order: upload manifest, file upload, script and
-assets, custom domain. Any refused call stops the run. If the custom domain call is
-refused, the Worker has already been updated with the reviewed build, but nothing is
-attached to `agentinboxprotocol.com`; fix the token and run the helper again.
+assets, custom domain. Any refused call stops the run. With this token, the last call
+is expected to be refused, because the token cannot manage custom domains. A run
+counts as successful only if all three of these hold:
+
+1. the output includes the script and assets success line,
+   `site deploy: Worker agentinboxprotocol updated with the reviewed asset set`;
+2. it then ends with `aip-site-deploy FAILED at custom domain: ...` and exit code 2;
+3. the read-only post-deploy check (`scripts/site-postdeploy-check.py`) then finds the
+   manifest's exact bytes on `https://agentinboxprotocol.com`.
+
+Anything else is a real failure: any other failure message, a failure before the
+success line, or a post-deploy check that does not pass. Exit code 2 is the same for
+every failure, so always read the step name.
 
 ## Install
 
