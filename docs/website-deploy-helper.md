@@ -83,9 +83,10 @@ domain yourself, and the token can only update that one Worker.
 1. **You:** in the Cloudflare dashboard, create a Worker named exactly
    `agentinboxprotocol`. The default starter code is fine: the deploy replaces it. This
    is the name the uploader deploys to.
-2. **You:** in that Worker's settings, turn off the `workers.dev` URL and Preview URLs,
-   and confirm that the zone `agentinboxprotocol.com` has no existing route or custom
-   domain pointing at it. The Worker is then not reachable anywhere.
+2. **You:** in that Worker's settings, turn off the `workers.dev` URL and Preview
+   (Version) URLs. Then open the Worker's **Domains & Routes** and confirm it lists no
+   custom domain or route in any zone of the account, not only `agentinboxprotocol.com`.
+   The Worker then has no intended public HTTP route until step 6.
 3. **You:** install the helper with the release pins (the Install section below).
 4. **You:** create a custom API token with exactly one permission, and nothing else:
    **Workers: Editor**, scoped to *Individual Workers*, `agentinboxprotocol` only, with
@@ -94,19 +95,22 @@ domain yourself, and the token can only update that one Worker.
    token never manages domains. Store it in Infisical with the account ID (see above).
 5. **You:** mark the install row done. **The seat** runs the helper. Success is the line
    `Worker agentinboxprotocol updated with the reviewed asset set; domains and routes
-   were not touched` and exit code 0. Any other result is a failure, and nothing
-   further happens.
+   were not touched` and exit code 0. Any other result is a failure: the upload and the
+   publication stop there, and you go straight to step 8.
 6. **You:** in the dashboard, attach the custom domain `agentinboxprotocol.com` to the
    Worker. Only now is the site public.
 7. **The seat** runs the read-only post-deploy check
    (`scripts/site-postdeploy-check.py`) against `https://agentinboxprotocol.com` and the
    reviewed manifest, then reviews the headers and host settings. If anything does not
-   match, you detach the domain.
-8. **You:** revoke the Cloudflare token (see below).
+   match, you detach the domain and go to step 8.
+8. **You:** revoke the Cloudflare token (see below). This step is required whenever the
+   attempt ends: after success, after a failed helper run, after a failed check, or if
+   the attempt is abandoned at any point. A retry needs a separately approved attempt
+   with a fresh token. The token's short expiry is only a backstop.
 
 For a later release, steps 1, 2 and 6 are already done: install the new pins, create a
 token, and the seat deploys and checks. The domain stays attached, so the new version
-is public as soon as the helper's update succeeds.
+is public as soon as the helper's update succeeds. Step 8 applies in the same way.
 
 ## Install
 

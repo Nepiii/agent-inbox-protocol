@@ -67,13 +67,13 @@ network namespace, so they never reach Cloudflare and use no token.
    It prints the commit and the manifest digest. It refuses if the installed uploader or
    Worker module differs from the owner's pinned digests. Success is the line
    `Worker agentinboxprotocol updated with the reviewed asset set; domains and routes
-   were not touched` and exit code 0; anything else is a failure, and nothing further
-   happens.
+   were not touched` and exit code 0. Anything else is a failure: the upload and the
+   publication stop there, and you go straight to step 6.
    On the first deploy, the project owner now attaches `agentinboxprotocol.com` to the
    Worker in the dashboard. On later deploys it is already attached.
 5. Check the live site (read-only, no credentials):
    `python3 -I scripts/site-postdeploy-check.py`. If anything does not match, the
-   project owner detaches the domain.
+   project owner detaches the domain, and you go to step 6.
    - Before any request, it validates the reviewed manifest: not empty, canonical
      relative paths, SHA-256 values, and both the home page and the 404 page present.
    - Every reviewed file must be served with exactly the reviewed bytes and no cookie.
@@ -85,5 +85,7 @@ network namespace, so they never reach Cloudflare and use no token.
      enforce a header policy.
 6. Ask the project owner to revoke the token. Revoking means deleting it in the
    Cloudflare dashboard, as described in
-   [website-deploy-helper.md](website-deploy-helper.md). The token's short expiry is
-   the backstop.
+   [website-deploy-helper.md](website-deploy-helper.md). This is required whenever the
+   attempt ends: after success, after a failed helper run or check, or if the attempt
+   is abandoned. A retry needs a separately approved attempt with a fresh token. The
+   token's short expiry is only a backstop.
