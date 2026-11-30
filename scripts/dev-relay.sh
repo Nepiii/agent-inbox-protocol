@@ -162,10 +162,12 @@ log = "warn"
 log_colors = false
 
 # No TCP listener: a Unix socket in the relay's own directory only. The sandbox has no
-# network, so a TCP listener there could not be reached anyway.
+# network, so a TCP listener there could not be reached anyway. The name is relative:
+# the sandbox runs the relay in its directory, so a deep project folder cannot make the
+# socket's path longer than a socket address allows.
 [global.http.listen]
 address = []
-unix_socket_path = "$socket"
+unix_socket_path = "relay.sock"
 unix_socket_perms = 600
 
 # The known outbound features of the loopback relay are off (#54): federation above;
@@ -211,7 +213,7 @@ done
 # forwarder does not hold the name's lock (fd 9 is closed for it), and it stops when this
 # script is gone however it ended, as the relay's sandbox does (--die-with-parent): after
 # an abrupt end, the name can be started or reset again once the relay has gone.
-python3 -I scripts/relay-forward.py --listen "127.0.0.1:$port" --socket "$socket" </dev/null 9>&- &
+python3 -I scripts/relay-forward.py --listen "127.0.0.1:$port" --socket "$socket" --parent "$$" </dev/null 9>&- &
 fpid=$!
 
 url="http://127.0.0.1:$port"

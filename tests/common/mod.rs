@@ -173,7 +173,7 @@ rocksdb_bottommost_compression = false
 # No TCP listener: a Unix socket in the relay's own directory only (#47).
 [global.http.listen]
 address = []
-unix_socket_path = "{d}/r.sock"
+unix_socket_path = "r.sock"
 unix_socket_perms = 600
 
 # The known outbound features of the loopback relay are off (#54): federation above;
@@ -197,7 +197,7 @@ enable = false
     format!(
         "'{sandbox}' '{d}' '{binary}' -c '{d}/tuwunel.toml' >'{d}/homeserver.log' 2>&1 & relay=$!; \
          n=0; while [ ! -S '{d}/r.sock' ] && [ $n -lt 240 ]; do sleep 0.25; n=$((n+1)); done; \
-         python3 -I '{forward}' --listen 127.0.0.1:{port} --socket '{d}/r.sock' >>'{d}/homeserver.log' 2>&1 & fwd=$!",
+         python3 -I '{forward}' --listen 127.0.0.1:{port} --socket '{d}/r.sock' --parent $$ >>'{d}/homeserver.log' 2>&1 & fwd=$!",
         sandbox = repo.join("scripts/relay-sandbox.sh").display(),
         forward = repo.join("scripts/relay-forward.py").display(),
         binary = binary.display(),

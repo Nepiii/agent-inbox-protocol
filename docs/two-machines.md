@@ -21,7 +21,10 @@ this only between two machines of the same person.
    ```
 
    The relay's socket is `.relay/dev/shared/relay.sock` in the project folder. Keep this
-   terminal open: Ctrl-C stops the relay.
+   terminal open: Ctrl-C stops the relay. SSH reaches the socket by its full path, and a
+   socket's path is limited to 107 bytes: check with
+   `printf %s "$PWD/.relay/dev/shared/relay.sock" | wc -c`, and if it is longer, keep the
+   project folder at a shorter path.
 2. Owner A uses it as before, at `http://127.0.0.1:8008` (see [the command](cli.md)).
 
 ## On the second machine (B)

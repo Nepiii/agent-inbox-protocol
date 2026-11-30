@@ -9,7 +9,7 @@ except to the socket it was given, which must be a socket of the current user. I
 lives no longer than the process that started it: when that one is gone, however it
 ended, the forwarder stops too.
 
-    python3 -I scripts/relay-forward.py --listen 127.0.0.1:<port> --socket <path>
+    python3 -I scripts/relay-forward.py --listen 127.0.0.1:<port> --socket <path> --parent <pid>
 """
 
 import argparse
@@ -34,19 +34,27 @@ def parse(argv):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--listen", required=True, help="127.0.0.1:<port>")
     parser.add_argument("--socket", required=True, help="the relay's Unix socket")
+    parser.add_argument(
+        "--parent", required=True, help="the pid of the process that starts it"
+    )
     args = parser.parse_args(argv)
     host, sep, port = args.listen.rpartition(":")
     if not sep or host != "127.0.0.1":
         refuse("it listens on 127.0.0.1 only; nothing was bound")
     if not port.isdigit() or not 1 <= int(port) <= 65535:
         refuse("the port is a number from 1 to 65535")
+    # The starter names itself before the forwarder exists. If it is not this process's
+    # parent now (it ended before this check, or another process started it), nothing is
+    # bound: an adoptive parent is never taken for the starter.
+    if not args.parent.isdigit() or int(args.parent) != os.getppid():
+        refuse("the process that started it is not the one named by --parent; nothing was bound")
     try:
         info = os.lstat(args.socket)
     except OSError:
         refuse("the relay's socket does not exist")
     if not stat.S_ISSOCK(info.st_mode) or info.st_uid != os.geteuid():
         refuse("the relay's socket is not a socket of the current user")
-    return int(port), args.socket
+    return int(port), args.socket, int(args.parent)
 
 
 async def pipe(reader, writer):
@@ -63,47 +71,64 @@ async def pipe(reader, writer):
         pass
 
 
-async def serve(port, path):
-    active = 0
+async def serve(port, path, parent):
+    # Every connection's two ends, so that they can be torn down at once.
+    open_streams = set()
+    handlers = set()
 
     async def handle(client_reader, client_writer):
-        nonlocal active
-        if active >= MAX_CONNECTIONS:
-            client_writer.close()
+        if len(handlers) >= MAX_CONNECTIONS:
+            client_writer.transport.abort()
             return
-        active += 1
+        task = asyncio.current_task()
+        handlers.add(task)
+        open_streams.add(client_writer)
+        relay_writer = None
         try:
             try:
                 relay_reader, relay_writer = await asyncio.open_unix_connection(path)
             except OSError:
                 return
+            open_streams.add(relay_writer)
             await asyncio.gather(
                 pipe(client_reader, relay_writer), pipe(relay_reader, client_writer)
             )
-            relay_writer.close()
         finally:
-            active -= 1
-            client_writer.close()
-
-    parent = os.getppid()
+            for writer in (client_writer, relay_writer):
+                if writer is not None:
+                    open_streams.discard(writer)
+                    writer.close()
+            handlers.discard(task)
 
     async def orphaned():
-        # A process whose parent has gone is given another one: the forwarder then stops.
+        # The parent named at start is gone once this process has another one.
         while os.getppid() == parent:
             await asyncio.sleep(PARENT_CHECK_SECONDS)
 
     server = await asyncio.start_server(handle, host="127.0.0.1", port=port)
-    async with server:
-        serving = asyncio.ensure_future(server.serve_forever())
-        watching = asyncio.ensure_future(orphaned())
-        await asyncio.wait({serving, watching}, return_when=asyncio.FIRST_COMPLETED)
+    serving = asyncio.ensure_future(server.serve_forever())
+    try:
+        await orphaned()
+    finally:
+        # The starter is gone: no new connection, and every open one is torn down on
+        # both sides at once (idle or half-open included), without waiting for a client.
+        server.close()
         serving.cancel()
+        for writer in list(open_streams):
+            writer.transport.abort()
+        for task in list(handlers):
+            task.cancel()
+        await asyncio.gather(serving, *handlers, return_exceptions=True)
 
 
 def main():
-    port, path = parse(sys.argv[1:])
+    port, path, parent = parse(sys.argv[1:])
+    # Connected to by its name inside its directory: a socket address is limited to 107
+    # bytes, and the project folder can be deeper than that.
+    os.chdir(os.path.dirname(os.path.abspath(path)))
+    path = os.path.basename(path)
     try:
-        asyncio.run(serve(port, path))
+        asyncio.run(serve(port, path, parent))
     except KeyboardInterrupt:
         pass
 
