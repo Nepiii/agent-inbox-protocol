@@ -136,19 +136,31 @@ The relay binary runs as you, so both scripts check it before running it: it, it
 directory and `.relay` must be yours and writable by you alone, and the binary must
 have its pinned SHA-256, checked again right before every start. An install that fails
 a check is refused and left as it is; the message gives the read-only check and your
-choices (`chmod go-w`, or set the install aside for a fresh one). It runs in the
-foreground of its own terminal, listens on `127.0.0.1` only (port 8008,
-or `--port <n>`), and prints `local relay ready: http://127.0.0.1:<port>`: that URL is
-the `--relay` of `init`. It prints that line only once the listener on that port is
-the relay it started; if another process has the port, it says so and stops, and
-nothing is announced. Ctrl-C stops it, as does closing its terminal. Its accounts and
-data are kept in `.relay/dev/default/` in the project folder (gitignored, private to
-you); `scripts/dev-relay.sh reset` deletes them while it is stopped, and refuses while
-it runs. The script uses and deletes only directories it made itself there: it
-refuses a link, or a directory it did not create, without writing to it. Federation is
-off.
+choices (`chmod go-w`, or set the install aside for a fresh one).
+
+**The relay has no IP network.** It runs in a sandbox (`scripts/relay-sandbox.sh`,
+using bubblewrap, which must be installed): a network namespace of its own with only
+its own loopback, so it has no IP route to this machine's network or beyond; an empty
+environment; and, of the machine's files, only what it needs to run (no home
+directory, no store of yours). Its one way in and out is a Unix socket in its own
+directory, private to you (mode 600), which it listens on. This is a network boundary,
+not a general isolation of processes: see decision 001, section 5c, for what is shown.
+Every relay the tests start is run this way; the optional Synapse cross-check for
+developers (`AGENT_INBOX_TEST_RELAY=synapse`) is not. A small
+forwarder (`scripts/relay-forward.py`, Python standard library only) offers that socket
+on `127.0.0.1` only (port 8008, or `--port <n>`): that is the address the agent uses.
+The script prints `local relay ready: http://127.0.0.1:<port>`: that URL is the
+`--relay` of `init`. It prints that line only once the listener on that port is the
+forwarder it started and the relay answers through it; if another process has the port,
+it says so and stops, and nothing is announced. Ctrl-C stops both, as does closing its
+terminal. Its accounts and data are kept in `.relay/dev/default/` in the project folder
+(gitignored, private to you); `scripts/dev-relay.sh reset` deletes them while it is
+stopped, and refuses while it runs. The script uses and deletes only directories it
+made itself there: it refuses a link, or a directory it did not create, without writing
+to it. Federation is off.
 Anyone on this machine can register an account on it: open registration is a property
-of this local pilot relay, not a recommendation for any other relay.
+of this local pilot relay, not a recommendation for any other relay. Using it from a
+second machine is described in [Two machines](two-machines.md).
 `tests/cli_binary.rs` starts the relay this way and drives the built program through
 the pilot path; the acceptance run does so with the release build.
 

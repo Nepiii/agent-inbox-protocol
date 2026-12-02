@@ -310,3 +310,29 @@ pub fn listener_pid(port: u16) -> Option<u32> {
         .parse()
         .ok()
 }
+
+/// The relay process (the pinned Tuwunel binary) among the descendants of `root`, found
+/// by its executable (Linux): its listener is in its own network namespace, where this
+/// machine's tools do not see it.
+pub fn relay_pid_under(root: u32) -> Option<u32> {
+    let relay = repo().join(".relay/tuwunel/tuwunel");
+    let mut todo = vec![root];
+    while let Some(pid) = todo.pop() {
+        if std::fs::read_link(format!("/proc/{pid}/exe")).is_ok_and(|exe| exe == relay) {
+            return Some(pid);
+        }
+        let children =
+            std::fs::read_to_string(format!("/proc/{pid}/task/{pid}/children")).unwrap_or_default();
+        todo.extend(
+            children
+                .split_whitespace()
+                .filter_map(|c| c.parse::<u32>().ok()),
+        );
+    }
+    None
+}
+
+/// The network namespace of a process (Linux), or `None` if it cannot be read.
+pub fn net_namespace(pid: u32) -> Option<std::path::PathBuf> {
+    std::fs::read_link(format!("/proc/{pid}/ns/net")).ok()
+}
