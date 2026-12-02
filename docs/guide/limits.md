@@ -15,6 +15,7 @@ right.
 | Approval of the exact reply, release gate, alerts | **Merged** (#23), independently reviewed at `ffb3a15` |
 | Command-line tool (`agent-inbox`) | **Merged** (#29, independently reviewed at `0efd9f7`; local relay start and end-to-end test of the built program in #35, reviewed at `5353e6d`) |
 | Test relay on Tuwunel 2.1.0 | **Merged** (#54, PR #56), independently reviewed at `2306451` |
+| Test relay sandboxed, with no route out; two-machine setup documented | **Merged** (#47, common part, PR #59), independently reviewed at `755575b` |
 | End-to-end pilot acceptance (issue #7) | **Independently verified** at `0efd9f7`, through the program, with synthetic data on the local test relay |
 | Release | **None.** There is nothing to install |
 
@@ -26,7 +27,7 @@ with real data has been verified, and nothing has been released.
 
 Sources: the `independent-review` status and the hosted `ci` and `acceptance` runs on
 each reviewed revision (#17: run 46247828166; #21: run 46249057633; #23: run
-46251392741; #29: run 46254395336; #35: run 46261908798; #54: run 46318136646); the
+46251392741; #29: run 46254395336; #35: run 46261908798; #54: run 46318136646; #47: run 46403235367); the
 [pilot acceptance on issue #7](https://github.com/Nepiii/agent-inbox-protocol/issues/7#issuecomment-7254958446);
 [decision 001](../decisions/001-transport.md) status line; [roadmap](../ROADMAP.md).
 
@@ -36,12 +37,22 @@ each reviewed revision (#17: run 46247828166; #21: run 46249057633; #23: run
   run by the pilot itself. A relay hosted by someone else would be a new recipient of
   metadata and is an owner decision that has not been taken (protocol section 12, Q3).
 - **Loopback relay.** Every test runs against exactly one relay setup: Tuwunel 2.1.0,
-  a pinned and checksum-verified release binary, bound to the local loopback address.
-  Nothing is claimed for any other server, for two different servers, or for a relay
-  reached over a network. Its known outbound features (federation, room policy servers,
-  Sentry) are turned off by configuration, and it starts with an empty environment. The
-  loopback bind limits where the relay listens, not where it can connect: nothing yet
-  enforces that it makes no outbound connections (decision 001, section 5b).
+  a pinned and checksum-verified release binary, reached only through the local loopback
+  address. Nothing is claimed for any other server, for two different servers, or for a
+  relay reached over a network. Its known outbound features (federation, room policy
+  servers, Sentry) are turned off by configuration.
+  - **How it runs.** The relay runs in a sandbox: a private network namespace with only
+    its own loopback, an empty environment, and read-only access to just the files it
+    needs. It listens only on a private Unix socket, which a small forwarder offers on
+    127.0.0.1 and nowhere else.
+  - **What the tests show.** A probe inside the sandbox reaches no TCP or UDP listener on
+    the host's 127.0.0.1, while the same probe outside reaches both.
+  - **What is not claimed.** That a process in the sandbox can reach nothing at all on
+    this machine: its socket and shared files are local channels by design. Nor is the
+    sandbox claimed as a general boundary between processes beyond the network.
+  - The optional developer cross-check with Synapse does not use the sandbox.
+
+  Source: decision 001, section 5c.
 - **Synthetic data only.** Every test, example and capture uses synthetic accounts and
   content. Nothing has been tried with real records.
 - **One device per agent, two parties per pairing.** A second device on an account is
@@ -90,10 +101,11 @@ model R-4.
 
 What follows is shown by the test suites on the main branch. Each implementation was
 independently reviewed at the revision named above, and its hosted `acceptance` job ran
-every suite on that exact revision with no test skipped. The latest such run, for #54 at
-`2306451`, ran 248 tests including every suite named below, none skipped. All of it uses
-`matrix-sdk-crypto` 0.20.0, synthetic accounts and content, and Tuwunel 2.1.0 on
-127.0.0.1 (runs before #54 used Tuwunel 1.9.4). A test shows behaviour
+every suite on that exact revision with no test skipped. The latest such run, for #47 at
+`755575b`, ran 256 tests including every suite named below, none skipped. All of it uses
+`matrix-sdk-crypto` 0.20.0, synthetic accounts and content, and Tuwunel 2.1.0 in its
+sandbox, reached on 127.0.0.1 (runs before #54 used Tuwunel 1.9.4, and before #47 the
+relay was not sandboxed). A test shows behaviour
 in that setting; it is not an assurance about other setups, a hosted relay or a release.
 
 ### Pairing and transport (#17)
