@@ -1,158 +1,261 @@
 # Installing the website deploy helper
 
-The project owner runs these steps on the build machine, as root. Afterwards a seat can
-deploy one approved release with `sudo -n -u aip-deploy /usr/local/bin/aip-site-deploy`.
-The seat never sees a credential, cannot choose an endpoint, and can deploy only the exact
-build the owner approved. The helper follows the pattern of the image helper
-`aip-gemini-image`: a dedicated account holds an Infisical machine-identity token and
-fetches the secret it needs at run time.
+The project owner installs the helper once, as root, on the build machine. After that, the
+seats publish each new version of the website from `main` without the owner. A root action
+is needed again only to update the helper or the uploader, which is rare.
 
-## What the helper enforces
+The seat never sees a credential and cannot choose an endpoint. The helper follows the
+pattern of the image helper `aip-gemini-image`: a dedicated account holds an Infisical
+machine-identity token and fetches the secret it needs at run time.
 
-The seat sends the commit SHA on the first line of standard input, followed by a tar of
-the built site. The helper takes no arguments. Before reading any credential it:
+## What may be published
 
-1. clears its environment down to a fixed minimal set, so no inherited TLS, proxy or
-   Python setting reaches it;
-2. checks the installed uploader and Worker module against the digests pinned in
-   `/etc/aip-site-deploy.json`;
-3. accepts only that file's pinned commit, given as exactly 40 lowercase hex
-   characters and a newline;
-4. asks GitHub whether that commit is in the history of `main`, and fetches
-   `site/dist-manifest.json` at that commit. The manifest must match the pinned
-   digest. Both requests use verified TLS, no proxy, and refuse redirects;
-5. requires the tar to hold exactly the manifest's files: regular files only, each
-   once, each matching its SHA-256. The whole input is limited to 64 MiB. Bytes after
-   the end of the archive count towards that limit and are discarded unused: only the
-   staged files that match the manifest are uploaded.
+The helper publishes a commit only if all of the following hold. It checks them itself:
+the rules are code, not a policy someone has to remember.
 
-Only then does it read its Infisical token and fetch `CLOUDFLARE_API_TOKEN` and
-`CLOUDFLARE_ACCOUNT_ID` from Infisical, passing that one command an explicit, minimal
-environment. It then runs the reviewed uploader. If any check fails, it stops before
-contacting Cloudflare. It prints fixed messages only, never a credential or the text of
-an error.
+- **It is on `main`, and not older than the live site.** The commit must be on `main`'s
+  first-parent history, at or after the commit that is live now. Nothing older is ever
+  published.
+- **Everything since the live site came from the team.** Every commit after the live one,
+  up to the target, must be a squash merge of a pull request:
+  - merged into `main` of this repository;
+  - from a branch of this repository, not a fork;
+  - opened by a team member, identified by GitHub's immutable user ID, not a name.
 
-## Approving a release: one edit per release, by design
+  A direct push, a merge commit, an unknown origin or an outsider's pull request blocks
+  the release, and it blocks every later release too, because later commits contain it.
+  So outside contributions are ported by the team, never merged
+  ([CONTRIBUTING.md](../CONTRIBUTING.md)).
+- **No code from GitHub runs on the machine.** The program that holds the credential is
+  the uploader you installed, checked against its pinned digest on every run. From the
+  target commit the helper takes only data: the reviewed manifest, and the Worker module
+  (which runs on Cloudflare, not here). Each is checked against the commit's Git tree.
+  The built site arrives as a tar that must match that manifest exactly.
 
-`/etc/aip-site-deploy.json` is your per-release publish approval. For each new version
-of the site, you edit `commit` and `manifest_sha256` to the reviewed commit on `main`
-and its `site/dist-manifest.json` digest. Until you do, the helper deploys nothing
-else, not even another reviewed commit.
+All the GitHub checks use the public API without a credential: verified TLS, no proxy,
+no redirects, and a bounded number and size of requests. If GitHub is unreachable or
+rate-limited, the helper refuses and nothing changes. A rate-limit refusal says when to
+retry. Releases follow each merge, so the number of commits to check stays small. The
+helper checks at most 25 commits in one run, and looks at most 60 commits back from
+`main`'s head.
 
-```json
-{
-  "commit": "<40-hex commit on main>",
-  "manifest_sha256": "<sha256 of site/dist-manifest.json at that commit>",
-  "uploader_sha256": "<sha256 of the installed site-deploy.py>",
-  "worker_sha256": "<sha256 of the installed site-worker.mjs>",
-  "infisical": {"project_id": "<the comms project ID>", "environment": "dev", "path": "/site-deploy"}
-}
-```
+Only after every check passes does the helper read its Infisical token and fetch
+`CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID`.
 
-Get the manifest digest from your own checkout:
-`sudo git -C /root/aip-src fetch origin && sudo git -C /root/aip-src show <commit>:site/dist-manifest.json | sha256sum`.
+## Records, and held attempts
 
-## Infisical
+The helper keeps its state in `/var/lib/aip-deploy/state.json`. The file is written
+atomically, and only one run happens at a time, enforced by a lock. It holds:
+- the **confirmed** commit, which is the one live;
+- your **provenance floor**, if you have rebaselined;
+- any **pending** attempt, with its random ID, its target, the commit live before it, and
+  its phase.
 
-- Store `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID` in their own folder,
-  `comms` / `dev` / `/site-deploy`, outside `/runtime`. The seats' approved injector
-  (`comms-inject`) reads only `/runtime`, so no seat can fetch these values, not even
-  through the approved path.
-- Create a machine identity for the helper with read access to `/site-deploy` only.
-- Cloudflare token (My Profile, API Tokens, Custom token): one permission, Account,
-  Workers Scripts: Edit, restricted to your account, with an expiry of a few days.
-  That permission covers every Worker on the account, which is why the expiry is short.
+Each attempt goes through two phases, each recorded on disk first:
+1. **prepare** is recorded before Cloudflare is contacted. It covers staging the files,
+   which changes nothing live. If a run stops in this phase, the next seat run starts a
+   new attempt, with every check again.
+2. **publish** is recorded, and made durable, before the request that makes the new
+   version live is sent. If that request's outcome is unknown (a timeout, a dropped
+   connection, an error page, an unexpected status), it may still complete later, even
+   after a newer release. Cloudflare documents no guarantee that rules this out. So the
+   attempt is **held**: the run ends with `HELD` (exit 3), and every later deploy refuses
+   until you resolve it.
 
-## Install
+Only a confirmed success settles an attempt without you. Any other answer to a sent
+publishing request holds, even a Cloudflare error: Cloudflare documents no error for this
+request that proves it cannot still take effect. If a state write may or may not have reached the disk, the run says
+so, and you inspect `state.json` before resolving.
 
-Install only from a source you control, at the exact commit review-security approved
-and product-lead named. The digests in the config come from that commit's Git objects,
-not from the installed copies. The installed copies are then compared with them before
-sudo is enabled.
+### Resolving a held attempt (you, as root)
 
-```sh
-# 0. Your own clean checkout of the approved commit (as root, outside any seat's reach).
-C=<approved 40-hex commit>
-sudo git clone --no-checkout https://github.com/Nepiii/agent-inbox-protocol.git /root/aip-src
-sudo git -C /root/aip-src checkout --detach "$C"
-sudo git -C /root/aip-src status --porcelain      # must print nothing
-git_sha() { sudo git -C /root/aip-src show "$C:$1" | sha256sum | cut -d' ' -f1; }
-H=$(git_sha deploy/aip-site-deploy); U=$(git_sha scripts/site-deploy.py); W=$(git_sha scripts/site-worker.mjs)
+The `HELD` message names the attempt ID and the commit. Each version the helper uploads
+carries the message `aip-site-deploy <commit> attempt <attempt ID>`, so the evidence is
+tied to that exact attempt, not just to the commit or to matching file bytes.
 
-# 1. A dedicated account with no login shell.
-sudo useradd --system --home-dir /var/lib/aip-deploy --create-home --shell /usr/sbin/nologin aip-deploy
-sudo chmod 0700 /var/lib/aip-deploy
+- **"published"** requires both of these:
+  - the **active** deployment in the Worker's **Deployments** in the Cloudflare dashboard
+    is the version with this attempt's exact message. Being listed somewhere in the
+    history is not enough;
+  - product-lead's read-only live check (`scripts/site-postdeploy-check.py`) finds the
+    attempt commit's manifest bytes live.
 
-# 2. The helper and the reviewed uploader, owned by root, from that checkout.
-sudo install -d -o root -g root -m 0755 /usr/local/lib/aip-site-deploy/scripts
-sudo install -o root -g root -m 0644 /root/aip-src/scripts/site-deploy.py /root/aip-src/scripts/site-worker.mjs /usr/local/lib/aip-site-deploy/scripts/
-sudo install -o root -g root -m 0755 /root/aip-src/deploy/aip-site-deploy /usr/local/bin/aip-site-deploy
+  If either check is unavailable or they disagree, the attempt stays held. That includes
+  the case where the version is active but the bytes do not match.
+- **"not-published"** requires terminal evidence for this exact attempt: something from
+  Cloudflare showing that this request has finished and did not take effect.
+  - The version being absent from the deployment list is **not** such evidence.
+  - Elapsed time is not such evidence either. A request still in flight could complete
+    later, even after a newer release.
 
-# 3. Compare every installed copy with the reviewed Git object. All three must say OK.
-for pair in "$H /usr/local/bin/aip-site-deploy" "$U /usr/local/lib/aip-site-deploy/scripts/site-deploy.py" \
-            "$W /usr/local/lib/aip-site-deploy/scripts/site-worker.mjs"; do
-  set -- $pair; [ "$(sudo sha256sum "$2" | cut -d' ' -f1)" = "$1" ] && echo "OK $2" || echo "MISMATCH $2"
-done
+  The `started` time in `state.json` and in the refusal message (when the publishing
+  request was sent) is a reminder to escalate, not a deadline.
 
-# 4. The release pin (root-owned, not writable by others): uploader_sha256=$U, worker_sha256=$W.
-sudo install -o root -g root -m 0644 /dev/null /etc/aip-site-deploy.json
-sudoedit /etc/aip-site-deploy.json
+Without the evidence for either outcome, the attempt stays held. Deploys stay stopped,
+the site stays as it is, and you and product-lead decide outside the tool, as for a lost
+state. This needs a timeout or a dropped connection on that one request, so it should be
+rare.
 
-# 5. Only now: the seat account may run that one command as aip-deploy, with no arguments,
-#    no preserved environment and no input or output logging.
-printf '%s\n' \
-  'Defaults!/usr/local/bin/aip-site-deploy env_reset, !setenv, !log_input, !log_output' \
-  'comms ALL=(aip-deploy) NOPASSWD: /usr/local/bin/aip-site-deploy ""' \
-  | sudo tee /etc/sudoers.d/aip-site-deploy >/dev/null
-sudo chmod 0440 /etc/sudoers.d/aip-site-deploy
-sudo visudo -cf /etc/sudoers.d/aip-site-deploy
-sudo -l -U comms | grep aip-site-deploy           # the one rule, as written
-```
-
-Before the first deploy, also confirm from the owner side:
-- the effective sudo rule, shown by `sudo -l -U comms`;
-- that the installed files still match the step 3 comparison;
-- in Infisical, that the helper's machine identity can read `/site-deploy` and
-  nothing else.
-
-The helper reads the uploader and the Worker module once, verifies those bytes against
-the pins, and then runs and uploads exactly those bytes. Replacing a file afterwards,
-or leaving a bytecode cache beside it, has no effect.
-
-## Store, rotate or revoke the helper's Infisical token
-
-The helper reads `/var/lib/aip-deploy/infisical-token` only if it is a regular,
-single-link file owned by `aip-deploy` with mode 0600; it never follows a symlink.
-Write the token so it stays out of shell history, process arguments and logs. The steps
-below replace the file in one move with explicit permissions, so rotation is atomic.
-Make sure your own sudo setup does not log input for these commands (no `log_input`
-in `/etc/sudoers` for your account).
+Then, on the machine:
 
 ```sh
-sudo -u aip-deploy sh -c '
-  umask 077
-  t=$(mktemp /var/lib/aip-deploy/.infisical-token.XXXXXX)
-  cat > "$t"          # paste the machine identity token, then Enter and Ctrl-D
-  chmod 0600 "$t"
-  mv -f "$t" /var/lib/aip-deploy/infisical-token'
-sudo ls -l /var/lib/aip-deploy/infisical-token   # -rw------- aip-deploy aip-deploy
+printf 'RESOLVE <attempt ID> <commit> published\n' | sudo /usr/local/bin/aip-site-deploy       # it is live
+printf 'RESOLVE <attempt ID> <commit> not-published\n' | sudo /usr/local/bin/aip-site-deploy   # it is not
 ```
 
-- **Rotate:** rerun that block with a new token, then revoke the old one in Infisical.
-  A new Cloudflare token goes into Infisical at `/site-deploy`; nothing on the machine
-  changes.
-- **Revoke after the deploy:** delete the Cloudflare token in the Cloudflare dashboard.
-  You can also disable the machine identity, or run
-  `sudo -u aip-deploy rm /var/lib/aip-deploy/infisical-token`. Afterwards the helper
-  refuses.
+`RESOLVE` works only as root, never through the seat's sudo rule. It works only for a
+held attempt in its publish phase, with its exact ID and commit, and only once. "published" makes that commit the
+live one. That commit passed every check before it was recorded. "not-published" keeps
+the previous one.
 
-## Update or uninstall
+Exit codes:
 
-- **Update:** after a reviewed change to `deploy/aip-site-deploy`,
-  `scripts/site-deploy.py` or `scripts/site-worker.mjs`, check out the newly approved
-  commit in `/root/aip-src` and rerun install steps 2 to 4, with the digests taken
-  from that commit.
-- **Uninstall:**
-  `sudo rm /etc/sudoers.d/aip-site-deploy /usr/local/bin/aip-site-deploy /etc/aip-site-deploy.json`,
-  then `sudo rm -r /usr/local/lib/aip-site-deploy`, then
-  `sudo userdel --remove aip-deploy`.
+| Code | Meaning |
+|---|---|
+| 0 | Published, or already live, or an owner command done |
+| 1 | Refused; Cloudflare was not contacted |
+| 2 | Cloudflare certainly published nothing; the state is as before |
+| 3 | Held |
+
+## One-time setup
+
+### In the Cloudflare and Infisical dashboards
+
+1. Create a Worker named exactly `agentinboxprotocol`. The starter code is fine.
+2. In its **Domains** settings, turn off the `workers.dev` URL and Preview URLs, and
+   confirm it has no custom domain or route in any zone. The Worker then has no intended
+   public HTTP route until step 7.
+3. Create a custom API token with exactly one permission:
+   - **Workers: Editor**, scoped to *Individual Workers* → `agentinboxprotocol` only;
+   - expiry: **90 days**.
+
+   Editor can update that one Worker. It cannot create or delete Workers, reach any other
+   Worker, or manage domains.
+
+   Background: Cloudflare's
+   [Roles and permissions](https://developers.cloudflare.com/workers/authorization/)
+   (dated 2026-11-28) and
+   [Workers roles and permissions](https://developers.cloudflare.com/workers/authorization/workers/)
+   (dated 2026-11-25). The older "Workers Scripts" permission is marked Legacy, and
+   custom domains do not support per-Worker roles, which is why you attach the domain
+   yourself.
+4. In Infisical, project `comms`, environment `dev`, create the folder `/site-deploy`,
+   outside `/runtime`. Store `CLOUDFLARE_API_TOKEN` (the token) and
+   `CLOUDFLARE_ACCOUNT_ID` there. The seats' injector (`comms-inject`) reads only
+   `/runtime`, so no seat can fetch these values. Create a machine identity for the
+   helper with read access to `/site-deploy` only.
+
+### On the machine, as root
+
+5. Run the reviewed install script from your own clean clone at the approved commit,
+   with the pins posted for this release:
+
+   ```sh
+   sudo git clone https://github.com/Nepiii/agent-inbox-protocol.git /root/aip-src   # first time only
+   sudo git -C /root/aip-src fetch origin
+   sudo git -C /root/aip-src checkout --detach <approved commit>
+   sudo less /root/aip-src/deploy/install.sh          # read it before running it
+   sudo sh /root/aip-src/deploy/install.sh <approved commit> <helper_sha256> <uploader_sha256> <comms project ID>
+   ```
+
+   The script first checks:
+   - the clone is clean and at the pinned commit;
+   - the helper and uploader in that commit match the two pins;
+   - this is a fresh install: no `aip-deploy` account, configuration or state yet.
+
+   It stops on any mismatch before changing anything. Then it:
+   - creates the `aip-deploy` account;
+   - installs the helper and uploader, and checks the installed copies;
+   - writes `/etc/aip-site-deploy.json`, whose baseline is the pinned commit;
+   - writes the initial state;
+   - installs the one sudo rule, after checking it with `visudo`.
+
+   At the end it prints all of this. Confirm that the sudo rule shown is the only
+   `aip-site-deploy` rule.
+6. Store the helper's Infisical machine-identity token so that it stays out of shell
+   history, process arguments and logs. Make sure your own sudo setup does not log
+   input for this command (no `log_input` for your account):
+
+   ```sh
+   sudo -u aip-deploy sh -c '
+     umask 077
+     t=$(mktemp /var/lib/aip-deploy/.infisical-token.XXXXXX)
+     cat > "$t"          # paste the machine identity token, then Enter and Ctrl-D
+     chmod 0600 "$t"
+     mv -f "$t" /var/lib/aip-deploy/infisical-token'
+   ```
+
+   Then tell the seat that the install is done. The seat publishes the baseline commit.
+
+### Once more in the dashboard
+
+7. When the seat reports the publish succeeded, attach the custom domain
+   `agentinboxprotocol.com` to the Worker. The seat then runs the read-only live check.
+   If anything does not match, detach the domain.
+
+From then on, each merge to `main` can be published by the seat. Because the domain stays
+attached, each new version is public as soon as its publish succeeds.
+
+## Rotating the Cloudflare token (every 90 days)
+
+1. Create a new token with the same single permission and a 90-day expiry.
+2. Replace `CLOUDFLARE_API_TOKEN` in Infisical at `/site-deploy`.
+3. Delete the old token in Cloudflare.
+
+Nothing on the machine changes. To rotate the helper's Infisical machine-identity token,
+rerun step 6 with the new one, then revoke the old one in Infisical.
+
+## Stopping deploys
+
+Any one of these stops all publishing at once. Each also works from a phone, except
+removing the sudo rule.
+
+- Delete the Cloudflare token in the Cloudflare dashboard.
+- Disable the helper's machine identity in Infisical.
+- On the machine: `sudo rm /etc/sudoers.d/aip-site-deploy`.
+
+## Updating the helper or uploader
+
+After a reviewed change to `deploy/aip-site-deploy` or `scripts/site-deploy.py`, run step 5
+again at the newly approved commit with the new pins. An update requires the existing
+account, configuration and state to be present and well formed. It replaces the helper
+and uploader and the uploader digest. It keeps the baseline and the deployment state
+exactly as they are, so it never lowers what is live and never clears a held attempt.
+Anything else stops before any change.
+
+## Lost state
+
+If `state.json` is ever lost on an existing install, the helper refuses, and an update
+refuses too. No tool rebuilds it. A missing state is never taken to mean "never
+deployed", and what is live now cannot prove that an earlier publishing request has
+settled. The lost record may also have held an attempt or a provenance floor.
+
+Deploys therefore stay stopped. Recovery is a decision for you and product-lead, made
+outside these tools and with Cloudflare's own evidence. Treat it like a fresh incident,
+not a routine step.
+
+## Owner recovery: rebaselining
+
+If a commit that the helper refuses ever reaches `main`, every later release stays refused.
+Examples are an outsider's pull request that was merged, or a direct push. To recover:
+1. Review `main` up to a newer commit `N`.
+2. Move the provenance floor to it:
+
+   ```sh
+   printf 'REBASELINE <N>\n' | sudo /usr/local/bin/aip-site-deploy
+   ```
+
+The helper then checks provenance only for commits after `N`. The rebaseline:
+- works only as root;
+- runs under the same lock;
+- refuses while an attempt is held;
+- refuses unless `N` is on `main`'s first-parent history at or after the current floor.
+
+It never changes the live commit. Releases still cannot go back, and a target older than
+`N` is refused.
+
+## Uninstall
+
+1. `sudo rm /etc/sudoers.d/aip-site-deploy /usr/local/bin/aip-site-deploy /etc/aip-site-deploy.json`
+2. `sudo rm -r /usr/local/lib/aip-site-deploy`
+3. `sudo userdel --remove aip-deploy`

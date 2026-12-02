@@ -38,7 +38,7 @@ def parse_form(headers, body):
 
 class FakeCloudflare(http.server.BaseHTTPRequestHandler):
     """The documented endpoints, recording every request. `fail` names a step to fail."""
-    requests, stored, fail, extra_bucket_hash, redirect_to = [], set(), None, None, None
+    requests, stored, fail, extra_bucket_hash, redirect_to, delay_put, active = [], set(), None, None, None, None, []
 
     def log_message(self, *args):
         pass
@@ -86,10 +86,25 @@ class FakeCloudflare(http.server.BaseHTTPRequestHandler):
         if self.command == "PUT" and self.path == f"{acct}/workers/scripts/agentinboxprotocol":
             if cls.fail == "script":
                 return self.reply(500, None, success=False)
+            if cls.fail == "script-400":
+                return self.reply(400, None, success=False)
+            if cls.fail == "script-408":    # Cloudflare-shaped JSON, but a timeout status: not proof
+                return self.reply(408, None, success=False)
+            if cls.fail == "script-403-html":   # a proxy's page, not Cloudflare's JSON: not proof
+                page = b"<html>forbidden</html>"
+                self.send_response(403)
+                self.send_header("Content-Length", str(len(page)))
+                self.end_headers()
+                self.wfile.write(page)
+                return None
+            if cls.fail == "script-drop":   # the request arrives, then the connection closes with no answer
+                self.close_connection = True
+                return None
+            if cls.delay_put is not None:   # the request completes only when the test releases it
+                cls.delay_put.wait(30)
+            cls.active.append(body)         # this version is now the one served
             return self.reply(200, {"id": "agentinboxprotocol"})
-        if self.command == "PUT" and self.path == f"{acct}/workers/domains":
-            return self.reply(200, {"hostname": json.loads(body)["hostname"]})
-        self.reply(404, None, success=False)
+        self.reply(404, None, success=False)  # anything else, such as a domains or routes call, is not served
 
     do_GET = do_POST = do_PUT = handle_any
 
@@ -166,8 +181,9 @@ class DeployTest(unittest.TestCase):
                                  ("POST", "/accounts/{a}/workers/assets/upload?base64=true"),
                                  ("POST", "/accounts/{a}/workers/assets/upload?base64=true"),
                                  ("POST", "/accounts/{a}/workers/assets/upload?base64=true"),
-                                 ("PUT", "/accounts/{a}/workers/scripts/agentinboxprotocol"),
-                                 ("PUT", "/accounts/{a}/workers/domains")])
+                                 ("PUT", "/accounts/{a}/workers/scripts/agentinboxprotocol")])
+        self.assertFalse(any("/domains" in p or "/routes" in p for m, p, *_ in FakeCloudflare.requests))
+        self.assertIn("domains and routes were not touched", run.stdout)
         manifest = json.loads(FakeCloudflare.requests[0][4])["manifest"]
         self.assertEqual(set(manifest), {"/" + rel for rel in SITE})
         for rel, data in SITE.items():  # the documented example's hash
@@ -188,16 +204,13 @@ class DeployTest(unittest.TestCase):
         self.assertEqual(metadata["assets"]["jwt"], COMPLETION_JWT)
         self.assertEqual(metadata["main_module"], "worker.mjs")
         self.assertEqual(form["worker.mjs"][1], (SCRIPTS / "site-worker.mjs").read_bytes())
-        self.assertEqual(json.loads(FakeCloudflare.requests[5][4]),
-                         {"hostname": "agentinboxprotocol.com", "service": "agentinboxprotocol",
-                          "zone_name": "agentinboxprotocol.com", "enabled": True})
 
     def test_second_run_uploads_nothing_new(self):
         self.assertEqual(self.deploy().returncode, 0)
         FakeCloudflare.requests = []
         run = self.deploy()
         self.assertEqual(run.returncode, 0, run.stderr)
-        self.assertEqual([m for m, *_ in FakeCloudflare.requests], ["POST", "PUT", "PUT"])
+        self.assertEqual([m for m, *_ in FakeCloudflare.requests], ["POST", "PUT"])
         self.assertIn("0 uploaded", run.stdout)
 
     def test_refuses_before_any_request(self):
@@ -240,8 +253,8 @@ class DeployTest(unittest.TestCase):
         # status and numeric codes only: the fake's error message, which echoes the token, is not reflected
         self.assertIn("FAILED at script and assets: HTTP 500, not successful (Cloudflare error codes 10000)", run.stderr)
         self.assertNotIn("failed; token", run.stderr)
-        self.assertIn("live Worker is already updated", run.stderr)
-        self.assertEqual(sum(1 for m, p, *_ in FakeCloudflare.requests if m == "PUT"), 1)  # not retried, domain not attached
+        self.assertIn("Nothing was retried", run.stderr)
+        self.assertEqual(sum(1 for m, p, *_ in FakeCloudflare.requests if m == "PUT"), 1)  # not retried
 
     def test_redirects_are_never_followed(self):
         class Second(http.server.BaseHTTPRequestHandler):

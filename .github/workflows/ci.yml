@@ -38,6 +38,24 @@ jobs:
       - name: Dependency audit (Rust and Python locks, advisories, sources, licences; fails closed)
         run: scripts/dependency-audit.sh
 
+      # The test relay runs in a bubblewrap sandbox with no network (#47): its egress is
+      # enforced, not only configured. Only the bubblewrap package is installed, from this
+      # runner's own Ubuntu archive; no repository or PPA is added. Its version and origin
+      # are printed below.
+      - name: Relay sandbox (bubblewrap from the runner's Ubuntu archive only)
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y --no-install-recommends bubblewrap
+          apt-cache policy bubblewrap
+          bwrap --version
+          if ! bwrap --unshare-all --ro-bind / / true; then
+            # This runner only, which is discarded after the job: Ubuntu's AppArmor setting
+            # blocks the unprivileged user namespace that bubblewrap needs to sandbox the
+            # relay. Nothing else on the runner is changed.
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+            bwrap --unshare-all --ro-bind / / true
+          fi
+
       - name: Agent build and tests (pinned toolchain, local test relay on 127.0.0.1)
         run: scripts/rust-check.sh
 
@@ -68,6 +86,24 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           persist-credentials: false
+
+      # The test relay runs in a bubblewrap sandbox with no network (#47): its egress is
+      # enforced, not only configured. Only the bubblewrap package is installed, from this
+      # runner's own Ubuntu archive; no repository or PPA is added. Its version and origin
+      # are printed below.
+      - name: Relay sandbox (bubblewrap from the runner's Ubuntu archive only)
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y --no-install-recommends bubblewrap
+          apt-cache policy bubblewrap
+          bwrap --version
+          if ! bwrap --unshare-all --ro-bind / / true; then
+            # This runner only, which is discarded after the job: Ubuntu's AppArmor setting
+            # blocks the unprivileged user namespace that bubblewrap needs to sandbox the
+            # relay. Nothing else on the runner is changed.
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+            bwrap --unshare-all --ro-bind / / true
+          fi
 
       - name: Agent build and tests on that commit
         env:

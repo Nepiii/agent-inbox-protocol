@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """Deploy the reviewed website build to Cloudflare as a Worker with static assets.
 
-Run by hand only, after the owner's recorded yes to go live; CI never runs it against
-Cloudflare (scripts/site-deploy-test.py exercises it against a local fake). Python standard
-library only, and only the documented direct-upload flow:
+In production it runs only inside the root-installed helper deploy/aip-site-deploy, which
+imports this file's verified bytes and calls deploy(); its command line is for tests and a
+manual run. CI never runs it against Cloudflare (scripts/site-deploy-test.py exercises it
+against a local fake). Python standard library only, and only the documented direct-upload
+flow:
   https://developers.cloudflare.com/workers/static-assets/direct-upload/
 
   1. Refuse unless site/dist matches the reviewed site/dist-manifest.json byte for byte.
@@ -13,9 +15,12 @@ library only, and only the documented direct-upload flow:
      https://developers.cloudflare.com/api/resources/workers/subresources/assets/subresources/upload/methods/create/
   4. Script + assets:  PUT  /accounts/{account_id}/workers/scripts/{script_name}  (multipart, metadata part)
      https://developers.cloudflare.com/api/resources/workers/subresources/scripts/methods/update/
-  5. Custom domain:    PUT  /accounts/{account_id}/workers/domains
-     https://developers.cloudflare.com/api/resources/workers/subresources/domains/methods/update/
-All four accept a token with the account permission "Workers Scripts Write" alone.
+The Worker must already exist, and the script never touches domains or routes. The token
+needs only the Workers Editor role on that one Worker:
+  https://developers.cloudflare.com/workers/authorization/workers/
+The project owner creates the Worker and attaches the custom domain in the dashboard
+(Custom Domains do not support per-Worker roles), the first time only after this
+script's first update has succeeded.
 
 Credentials come only from the environment, injected from Infisical for this one command:
 CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID. The environment may hold nothing else
@@ -26,9 +31,9 @@ origin: TLS is verified, proxy settings in the environment are ignored, and any 
 fails the step without being followed, so a credential is never sent anywhere else. Nothing
 is retried: the first failure stops the deploy and names the step.
 
-A failure after step 4 leaves a partial update: step 4 already replaced the live Worker's
-code and assets, even if the domain attach in step 5 then failed. Running the whole deploy
-again from the start is safe (the session skips stored files; steps 4 and 5 are PUTs).
+Step 4 is the only step that changes what the Worker serves; a failure before it leaves the
+Worker as it was. Running the whole deploy again from the start is safe (the session skips
+stored files; step 4 is a PUT).
 
 Live mode (the default) uses the tracked site/dist-manifest.json and site/dist only, and
 refuses unless this script, the Worker module and the manifest are unmodified in the git
@@ -56,7 +61,6 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parent.parent
 API_BASE = "https://api.cloudflare.com/client/v4"
 SCRIPT_NAME = "agentinboxprotocol"
-HOSTNAME = "agentinboxprotocol.com"
 COMPATIBILITY_DATE = "2026-11-01"
 WORKER_MODULE = "worker.mjs"
 # Content-Type attached to each file when it is served (direct-upload docs, "Upload Static Assets").
@@ -83,7 +87,14 @@ class Refused(Exception):
 
 
 class RequestFailed(Exception):
-    """A Cloudflare request failed; the deploy stopped at that step."""
+    """A Cloudflare request failed; the deploy stopped at that step. `step` names it; `status` is
+    the HTTP status Cloudflare answered with, or None when no answer was read (the outcome of that
+    request is then unknown). `rejected` is True only when the request was certainly not acted on
+    because it was never sent."""
+
+    def __init__(self, message, step=None, status=None, rejected=False):
+        super().__init__(message)
+        self.step, self.status, self.rejected = step, status, rejected
 
 
 def check_manifest(reviewed):
@@ -152,6 +163,8 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 class Client:
+    timeout = 120  # seconds per request
+
     def __init__(self, api_base, token, account_id):
         self.api_base, self._token, self._account = api_base, token, account_id
         context = ssl.create_default_context()  # certificate and host name verification on
@@ -164,7 +177,7 @@ class Client:
         bearer = bearer or self._token
         if not isinstance(bearer, str) or not BEARER_RE.fullmatch(bearer):
             # checked before any header is formed, so a malformed value never reaches an error message
-            raise RequestFailed(f"{step}: the credential or upload token is malformed")
+            raise RequestFailed(f"{step}: the credential or upload token is malformed", step, None, rejected=True)  # nothing sent
         url = self.api_base + path.replace("{account_id}", self._account)
         headers = {"Authorization": f"Bearer {bearer}", "Accept": "application/json"}
         data = None
@@ -174,28 +187,35 @@ class Client:
             headers["Content-Type"], data = multipart(form)
         request = urllib.request.Request(url, data=data, method=method, headers=headers)
         try:
-            with self._opener.open(request, timeout=120) as resp:
+            with self._opener.open(request, timeout=self.timeout) as resp:
                 status, raw = resp.status, resp.read()
         except _Redirected as exc:
-            raise RequestFailed(f"{step}: HTTP {exc.args[0]} redirect refused (not followed)") from None
+            raise RequestFailed(f"{step}: HTTP {exc.args[0]} redirect refused (not followed)", step, exc.args[0]) from None
         except urllib.error.HTTPError as exc:
             status, raw = exc.code, exc.read()
         except (urllib.error.URLError, OSError) as exc:
-            raise RequestFailed(f"{step}: request failed ({exc.__class__.__name__})") from None
+            raise RequestFailed(f"{step}: request failed ({exc.__class__.__name__})", step, None) from None
         try:
             payload = json.loads(raw)
         except ValueError:
-            raise RequestFailed(f"{step}: HTTP {status}, response is not JSON") from None
+            raise RequestFailed(f"{step}: HTTP {status}, response is not JSON", step, status) from None
         if status not in expect or not isinstance(payload, dict) or payload.get("success") is not True:
             errors = payload.get("errors") if isinstance(payload, dict) else None
             codes = [e["code"] for e in errors or [] if isinstance(e, dict) and type(e.get("code")) is int][:5]
+            # Any answer to a request that was sent leaves rejected False: Cloudflare documents no
+            # status or error code for this endpoint that proves the request cannot take effect.
             raise RequestFailed(f"{step}: HTTP {status}, not successful"
-                                + (f" (Cloudflare error codes {', '.join(map(str, codes))})" if codes else ""))
+                                + (f" (Cloudflare error codes {', '.join(map(str, codes))})" if codes else ""),
+                                step, status)
         return payload.get("result"), status
 
 
-def deploy(client, files, worker=None):
-    """`worker`: the Worker module's bytes, already verified by the caller; read from the checkout if None."""
+def deploy(client, files, worker=None, message=None, before_publish=None):
+    """`worker`: the Worker module's bytes, already verified by the caller; read from the checkout if None.
+    `message`: recorded as the new version's message (a documented upload annotation), so the
+    dashboard and the deployments API show which commit and attempt a version came from.
+    `before_publish`: called right before the publishing request is sent; if it raises, that
+    request is not sent. Every earlier step only stages assets and changes nothing live."""
     manifest = {f"/{rel}": {"hash": asset_hash(data, rel), "size": len(data)} for rel, data in files.items()}
     by_hash = {entry["hash"]: rel for rel, entry in zip(files, manifest.values())}
     if len(by_hash) != len(files):
@@ -233,16 +253,17 @@ def deploy(client, files, worker=None):
     metadata = {"main_module": WORKER_MODULE, "compatibility_date": COMPATIBILITY_DATE,
                 "assets": {"jwt": completion, "config": ASSETS_CONFIG},
                 "bindings": [{"name": "ASSETS", "type": "assets"}]}
+    if message is not None:
+        metadata["annotations"] = {"workers/message": message}
     if worker is None:
         worker = (REPO / "scripts" / "site-worker.mjs").read_bytes()
+    if before_publish is not None:
+        before_publish()
     client.call("script and assets", "PUT", f"/accounts/{{account_id}}/workers/scripts/{SCRIPT_NAME}",
                 form=[("metadata", None, "application/json", json.dumps(metadata).encode()),
                       (WORKER_MODULE, WORKER_MODULE, "application/javascript+module", worker)])
-    print(f"site deploy: Worker {SCRIPT_NAME} updated with the reviewed asset set")
-
-    client.call("custom domain", "PUT", "/accounts/{account_id}/workers/domains",
-                json_body={"hostname": HOSTNAME, "service": SCRIPT_NAME, "zone_name": HOSTNAME, "enabled": True})
-    print(f"site deploy: {HOSTNAME} routed to Worker {SCRIPT_NAME}; now run scripts/site-postdeploy-check.py")
+    print(f"site deploy: Worker {SCRIPT_NAME} updated with the reviewed asset set; domains and routes "
+          f"were not touched. Next: the read-only scripts/site-postdeploy-check.py on the live domain")
 
 
 def preflight_live():
@@ -296,8 +317,8 @@ def main(argv=None):
         print(f"site deploy REFUSED: {exc}", file=sys.stderr)
         return 1
     except RequestFailed as exc:
-        print(f"site deploy FAILED at {exc}. Nothing was retried. If the failure came after the script step, the "
-              "live Worker is already updated; running the whole deploy again is safe.", file=sys.stderr)
+        print(f"site deploy FAILED at {exc}. Nothing was retried. Running the whole deploy again is safe.",
+              file=sys.stderr)
         return 2
     return 0
 

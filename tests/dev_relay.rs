@@ -15,7 +15,9 @@ use std::{
     },
 };
 
-use common::process::{dev_relay_once, environ_names, listener_pid, repo, DevRelay};
+use common::process::{
+    dev_relay_once, environ_names, listener_pid, net_namespace, relay_pid_under, repo, DevRelay,
+};
 
 fn leaf(name: &str) -> PathBuf {
     repo().join(".relay/dev").join(name)
@@ -192,6 +194,19 @@ fn a_running_relay_cannot_be_reset_and_a_stopped_one_can() {
     assert!(!dir.exists(), "a stopped relay's data was not deleted");
 }
 
+/// "local relay stopped" means the relay has ended: a reset right after it is never
+/// refused because the relay in the sandbox still holds the name. Before the stop
+/// waited for that, about one stop in three was followed by a refused reset; five
+/// rounds make a return of that race very likely to show.
+#[test]
+fn a_stopped_relay_has_let_go_of_its_name() {
+    let n = name("stopped");
+    for _ in 0..5 {
+        // `stop` resets the name immediately after the stop and asserts it succeeds.
+        DevRelay::start(&n).stop();
+    }
+}
+
 /// A `.relay` that group or others can write is refused, and left as it is: the script
 /// changes neither its mode nor anything in it. In a synthetic repository of its own,
 /// so that the project's `.relay` is not touched.
@@ -272,7 +287,13 @@ fn synthetic_repo(name: &str) -> (PathBuf, PathBuf) {
         .unwrap()
         .success());
     std::fs::create_dir_all(dir.join("scripts")).unwrap();
-    for script in ["test-relay.sh", "dev-relay.sh", "relay-pins.sh"] {
+    for script in [
+        "test-relay.sh",
+        "dev-relay.sh",
+        "relay-pins.sh",
+        "relay-sandbox.sh",
+        "relay-forward.py",
+    ] {
         std::fs::copy(
             repo().join("scripts").join(script),
             dir.join("scripts").join(script),
@@ -480,11 +501,29 @@ fn an_unsafe_or_unverified_relay_install_is_refused_before_it_runs() {
 }
 
 /// The good case: a private install with the pinned binary is accepted by the installer
-/// without a download and started by the launcher, which then stops cleanly.
+/// without a download and started by the launcher, which then stops cleanly. Also from a
+/// project folder so deep that the relay's socket, by its full path, would be longer than
+/// a socket address allows (107 bytes): the socket is used by its name in its directory.
 #[test]
 fn a_verified_relay_install_starts() {
+    for name in [
+        "dev-relay-good".to_owned(),
+        format!("deep-{}", "d".repeat(80)),
+    ] {
+        verified_install_starts(&name);
+    }
+}
+
+fn verified_install_starts(name: &str) {
     let real = std::fs::read(repo().join(".relay/tuwunel/tuwunel")).unwrap();
-    let (dir, curl_ran) = synthetic_repo("dev-relay-good");
+    let (dir, curl_ran) = synthetic_repo(name);
+    if name.starts_with("deep-") {
+        let full = dir.join(".relay/dev/default/relay.sock");
+        assert!(
+            full.as_os_str().len() > 108,
+            "precondition: the deep folder must make the socket's full path too long"
+        );
+    }
     install_copy(&dir, &real);
     let install = run_in(&dir, "077", "scripts/test-relay.sh");
     assert!(
@@ -548,10 +587,11 @@ fn assert_contained(pid: u32, what: &str) {
         prefixed, 0,
         "{what}: the relay inherited {prefixed} configuration variable(s)"
     );
-    assert!(
-        names.is_empty(),
-        "{what}: the relay's environment has {} entries, not none",
-        names.len()
+    // The sandbox clears the environment; bubblewrap itself always sets PWD.
+    let others = names.iter().filter(|n| n.as_str() != "PWD").count();
+    assert_eq!(
+        others, 0,
+        "{what}: the relay's environment has {others} entries besides PWD"
     );
 }
 
@@ -575,8 +615,7 @@ fn assert_offered(pid: u32, what: &str) {
 fn the_dev_relay_starts_with_an_empty_environment() {
     let n = name("environment");
     let relay = DevRelay::start_with_env(&n, &INHERITED);
-    let port: u16 = relay.url.rsplit(':').next().unwrap().parse().unwrap();
-    let pid = listener_pid(port).expect("the relay's listener");
+    let pid = relay_pid_under(relay.script.child.id()).expect("the relay's process");
     assert_offered(relay.script.child.id(), "dev-relay.sh");
     assert_contained(pid, "dev-relay.sh");
     relay.stop();
@@ -586,9 +625,8 @@ fn the_dev_relay_starts_with_an_empty_environment() {
 /// its launcher only, not to this test process. Control: the launcher has them.
 #[test]
 fn the_test_relay_starts_with_an_empty_environment() {
-    let relay = common::start_relay_with_env("env-contained", &INHERITED);
-    let port: u16 = relay.base.rsplit(':').next().unwrap().parse().unwrap();
-    let pid = listener_pid(port).expect("the relay's listener");
+    let relay = common::start_relay_with_env("env-ctd", &INHERITED);
+    let pid = relay_pid_under(relay.launcher_pid).expect("the relay's process");
     assert_offered(relay.launcher_pid, "the relay's launcher");
     assert_contained(pid, "tests/common");
 }
@@ -604,4 +642,358 @@ fn an_unreadable_process_is_not_an_empty_environment() {
     assert!(environ_names(max + 1).is_err());
     // Control: this process can be read.
     assert!(environ_names(std::process::id()).is_ok());
+}
+
+// ---- enforced egress (#47) -----------------------------------------------------------
+
+/// A probe in the relay's own sandbox cannot reach this machine: neither a TCP listener
+/// nor a UDP listener on 127.0.0.1 hears from it (the sandbox's loopback is its own, and
+/// it has no other network). Control: the same probe outside the sandbox reaches both.
+/// This is the test that fails if the relay could make an unexpected outbound
+/// connection.
+#[test]
+fn nothing_in_the_relay_sandbox_reaches_the_network() {
+    use std::net::UdpSocket;
+    let tcp = TcpListener::bind("127.0.0.1:0").unwrap();
+    tcp.set_nonblocking(true).unwrap();
+    let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+    udp.set_nonblocking(true).unwrap();
+    let (tport, uport) = (
+        tcp.local_addr().unwrap().port(),
+        udp.local_addr().unwrap().port(),
+    );
+    let probe = format!(
+        "exec 3<>/dev/tcp/127.0.0.1/{tport} && echo tcp-reached; \
+         echo synthetic-probe >/dev/udp/127.0.0.1/{uport} && echo udp-sent; true"
+    );
+    let dir =
+        PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("sbx-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let heard = |tcp: &TcpListener, udp: &UdpSocket| {
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let mut buf = [0u8; 64];
+        (tcp.accept().is_ok(), udp.recv_from(&mut buf).is_ok())
+    };
+    // Control: outside the sandbox, both are reached.
+    let outside = std::process::Command::new("/usr/bin/bash")
+        .args(["-c", &probe])
+        .output()
+        .unwrap();
+    assert_eq!(
+        heard(&tcp, &udp),
+        (true, true),
+        "control: {}",
+        String::from_utf8_lossy(&outside.stdout)
+    );
+    // In the relay's sandbox, through the same launcher the relay uses: neither.
+    let inside = std::process::Command::new(repo().join("scripts/relay-sandbox.sh"))
+        .arg(&dir)
+        .args(["/usr/bin/bash", "-c", &probe])
+        .output()
+        .unwrap();
+    assert!(
+        inside.status.success(),
+        "the sandbox did not run: {}",
+        String::from_utf8_lossy(&inside.stderr)
+    );
+    let said = String::from_utf8_lossy(&inside.stdout).into_owned();
+    assert!(
+        !said.contains("tcp-reached"),
+        "a TCP connection left the sandbox"
+    );
+    assert_eq!(
+        heard(&tcp, &udp),
+        (false, false),
+        "something left the sandbox: {said}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The running relay is in a network namespace of its own, not this machine's, for both
+/// launch paths.
+#[test]
+fn the_relay_runs_in_a_network_namespace_of_its_own() {
+    let own = net_namespace(std::process::id()).unwrap();
+    let n = name("netns");
+    let relay = DevRelay::start(&n);
+    let pid = relay_pid_under(relay.script.child.id()).expect("the relay's process");
+    let ns = net_namespace(pid).expect("the relay's namespace");
+    assert_ne!(
+        ns, own,
+        "dev-relay.sh: the relay shares this machine's network"
+    );
+    relay.stop();
+    let test_relay = common::start_relay("netns");
+    let pid = relay_pid_under(test_relay.launcher_pid).expect("the relay's process");
+    assert_ne!(
+        net_namespace(pid).unwrap(),
+        own,
+        "tests/common: the relay shares this machine's network"
+    );
+}
+
+/// The forwarder listens on 127.0.0.1 only: any other address is refused before anything
+/// is bound.
+#[test]
+fn the_forwarder_refuses_any_address_but_loopback() {
+    let port = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let dir =
+        PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("fwd-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let socket = dir.join("r.sock");
+    let _listening = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    for listen in [
+        format!("0.0.0.0:{port}"),
+        format!("[::]:{port}"),
+        format!("::1:{port}"),
+        format!("localhost:{port}"),
+        format!("127.0.0.2:{port}"),
+        format!("192.0.2.1:{port}"),
+    ] {
+        let out = std::process::Command::new("python3")
+            .args(["-I"])
+            .arg(repo().join("scripts/relay-forward.py"))
+            .args(["--listen", &listen, "--socket"])
+            .arg(&socket)
+            .args(["--parent", &std::process::id().to_string()])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2), "{listen} was not refused");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("127.0.0.1 only"),
+            "{listen}"
+        );
+    }
+    // Nothing was bound: the port is still free on every address.
+    TcpListener::bind(("0.0.0.0", port)).expect("the refused forwarder left a listener");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Waits (bounded) until no process `pid` is left, as seen in /proc (a zombie counts as
+/// gone). Returns how long it took.
+fn gone_within(pid: u32, bound: std::time::Duration) -> Option<std::time::Duration> {
+    let start = std::time::Instant::now();
+    while start.elapsed() < bound {
+        let state = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok();
+        let alive = state.is_some_and(|s| {
+            s.rsplit(')')
+                .next()
+                .and_then(|r| r.split_whitespace().next())
+                != Some("Z")
+        });
+        if !alive {
+            return Some(start.elapsed());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    None
+}
+
+/// The launcher is killed outright (no trap runs): the relay and its forwarder go with
+/// it, for both launch paths, and afterwards the name is free to start again.
+#[test]
+fn an_abruptly_ended_launcher_leaves_nothing_running() {
+    let bound = std::time::Duration::from_secs(20);
+    let n = name("abrupt");
+    let relay = DevRelay::start(&n);
+    let port: u16 = relay.url.rsplit(':').next().unwrap().parse().unwrap();
+    let script = relay.script.child.id();
+    let rpid = relay_pid_under(script).expect("the relay's process");
+    let fpid = listener_pid(port).expect("the forwarder's listener");
+    assert!(std::process::Command::new("kill")
+        .args(["-KILL", &script.to_string()])
+        .status()
+        .unwrap()
+        .success());
+    let mut relay = relay;
+    let _ = relay.script.child.wait();
+    let r = gone_within(rpid, bound).expect("dev-relay.sh: the relay outlived its launcher");
+    let f = gone_within(fpid, bound).expect("dev-relay.sh: the forwarder outlived its launcher");
+    eprintln!("dev-relay.sh: relay gone after {r:?}, forwarder after {f:?}");
+    assert!(
+        TcpListener::bind(("127.0.0.1", port)).is_ok(),
+        "the port is still held"
+    );
+    // The name's lock was released with them: it starts again, and stops and resets.
+    let again = DevRelay::start(&n);
+    again.stop();
+
+    let test_relay = common::start_relay("abrupt");
+    let tport: u16 = test_relay.base.rsplit(':').next().unwrap().parse().unwrap();
+    let rpid = relay_pid_under(test_relay.launcher_pid).expect("the relay's process");
+    let fpid = listener_pid(tport).expect("the forwarder's listener");
+    assert!(std::process::Command::new("kill")
+        .args(["-KILL", &test_relay.launcher_pid.to_string()])
+        .status()
+        .unwrap()
+        .success());
+    let r = gone_within(rpid, bound).expect("tests/common: the relay outlived its launcher");
+    let f = gone_within(fpid, bound).expect("tests/common: the forwarder outlived its launcher");
+    eprintln!("tests/common: relay gone after {r:?}, forwarder after {f:?}");
+}
+
+/// The relay's socket, which the SSH tunnel of docs/two-machines.md depends on, is the
+/// current user's and private to it (mode 600), for both launch paths.
+#[test]
+fn the_relay_socket_is_private_to_its_owner() {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    let me = std::fs::metadata("/proc/self").unwrap().uid();
+    let check = |path: &Path, what: &str| {
+        let meta = std::fs::symlink_metadata(path).unwrap_or_else(|_| panic!("{what}: no socket"));
+        assert!(meta.file_type().is_socket(), "{what}: not a socket");
+        assert_eq!(meta.uid(), me, "{what}: not the current user's");
+        assert_eq!(
+            meta.mode() & 0o777,
+            0o600,
+            "{what}: mode {:o}",
+            meta.mode() & 0o777
+        );
+    };
+    let n = name("socket");
+    let relay = DevRelay::start(&n);
+    check(&leaf(&n).join("relay.sock"), "dev-relay.sh");
+    relay.stop();
+    let test_relay = common::start_relay("sock");
+    check(&test_relay.dir.join("r.sock"), "tests/common");
+}
+
+/// The forwarder starts only for the process named as its starter, and only while that one
+/// is its parent: otherwise nothing is bound (an adoptive parent is never taken for the
+/// starter). Control: named correctly, it listens.
+#[test]
+fn the_forwarder_starts_only_for_its_named_parent() {
+    let dir =
+        PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("fwp-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let socket = dir.join("r.sock");
+    let _listening = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    let port = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let forward = |parent: &str| {
+        std::process::Command::new("python3")
+            .arg("-I")
+            .arg(repo().join("scripts/relay-forward.py"))
+            .args(["--listen", &format!("127.0.0.1:{port}"), "--socket"])
+            .arg(&socket)
+            .args(["--parent", parent])
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    for wrong in ["1", "0", "not-a-pid"] {
+        let out = forward(wrong).wait_with_output().unwrap();
+        assert_eq!(out.status.code(), Some(2), "--parent {wrong} was accepted");
+        assert!(
+            TcpListener::bind(("127.0.0.1", port)).is_ok(),
+            "--parent {wrong}: something was bound"
+        );
+    }
+    // Control: this process is its parent.
+    let mut good = forward(&std::process::id().to_string());
+    let started = std::time::Instant::now();
+    while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(20),
+            "control: it never listened"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let _ = good.kill();
+    let _ = good.wait();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The starter dies while a client holds an established, idle connection: the forwarder
+/// closes both sides of it at once, without the client doing anything, and releases its
+/// port. The client sees the end, and so does the relay's side.
+#[test]
+fn the_forwarder_tears_down_open_connections_when_its_starter_dies() {
+    use std::io::Read;
+    let dir =
+        PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("fwt-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let socket = dir.join("r.sock");
+    // A synthetic stand-in for the relay: it accepts and then stays silent.
+    let relay = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    let port = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let mut starter = std::process::Command::new("sh")
+        .arg("-c")
+        .arg(format!(
+            "python3 -I '{}' --listen 127.0.0.1:{port} --socket '{}' --parent $$ & wait",
+            repo().join("scripts/relay-forward.py").display(),
+            socket.display()
+        ))
+        .spawn()
+        .unwrap();
+    let started = std::time::Instant::now();
+    let mut client = loop {
+        if let Ok(c) = std::net::TcpStream::connect(("127.0.0.1", port)) {
+            break c;
+        }
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(20),
+            "it never listened"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    let (mut relay_side, _) = relay.accept().unwrap();
+    // The connection is established and idle on both sides.
+    client
+        .set_read_timeout(Some(std::time::Duration::from_millis(300)))
+        .unwrap();
+    let mut buf = [0u8; 16];
+    assert!(
+        client.read(&mut buf).is_err(),
+        "control: an idle connection has nothing to read"
+    );
+    // The starter is killed outright.
+    starter.kill().unwrap();
+    let _ = starter.wait();
+    let bound = std::time::Duration::from_secs(10);
+    client.set_read_timeout(Some(bound)).unwrap();
+    relay_side.set_read_timeout(Some(bound)).unwrap();
+    let ended = std::time::Instant::now();
+    let client_end = client.read(&mut buf);
+    assert!(
+        matches!(client_end, Ok(0))
+            || client_end
+                .as_ref()
+                .is_err_and(|e| e.kind() != std::io::ErrorKind::WouldBlock
+                    && e.kind() != std::io::ErrorKind::TimedOut),
+        "the client's connection was not closed: {client_end:?}"
+    );
+    let relay_end = relay_side.read(&mut buf);
+    assert!(
+        matches!(relay_end, Ok(0))
+            || relay_end
+                .as_ref()
+                .is_err_and(|e| e.kind() != std::io::ErrorKind::WouldBlock
+                    && e.kind() != std::io::ErrorKind::TimedOut),
+        "the relay's side was not closed: {relay_end:?}"
+    );
+    eprintln!(
+        "both ends closed {:?} after the starter died",
+        ended.elapsed()
+    );
+    let released = std::time::Instant::now();
+    while TcpListener::bind(("127.0.0.1", port)).is_err() {
+        assert!(released.elapsed() < bound, "the port was not released");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }

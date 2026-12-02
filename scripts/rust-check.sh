@@ -30,6 +30,11 @@ if [ -n "${EXPECTED_HEAD:-}" ]; then
   echo "HEAD is the expected commit"
 fi
 
+# The test relay runs in a bubblewrap sandbox with no network (#47).
+command -v bwrap >/dev/null \
+  || { echo "bubblewrap (bwrap) is needed: the test relay runs in its sandbox (scripts/relay-sandbox.sh)" >&2; exit 1; }
+echo "relay sandbox: $(bwrap --version)"
+
 # The build directory and the relay the tests use, fixed.
 case "${AGENT_INBOX_TEST_RELAY:-tuwunel}" in
   tuwunel) ;;
