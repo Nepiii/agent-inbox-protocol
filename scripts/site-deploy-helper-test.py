@@ -718,6 +718,25 @@ print(json.load(open({str(self.tmp / 'secrets.json')!r}))[sys.argv[3]])
 
     # ------------------------------------------------------------ credentials and environment
 
+    def test_a_jwt_length_infisical_token_is_accepted(self):
+        """Infisical Token Auth access tokens are JWTs; the installed one is 896 characters. A
+        synthetic three-part token of that length is read and used; over 4096 is refused."""
+        jwt = "aip-test-jwt." + "e" * 870 + "." + "s" * 12        # 896 characters, synthetic
+        self.assertEqual(len(jwt), 896)
+        token_file = self.state / "infisical-token"
+        token_file.write_text(jwt + "\n")
+        script = self.infisical.read_text().replace(repr(INFISICAL_TOKEN), repr(jwt))
+        self.infisical.write_text(script)
+        code, text = self.run_helper(self.body(BASE))
+        self.assertEqual(code, 0, text)
+        self.assertNotIn(jwt, text)
+        self.assertEqual(len(self.infisical_calls()), 2)
+        token_file.write_text("a" * 4097 + "\n")
+        self.set_state(None)
+        FakeCloudflare.requests = []
+        (self.tmp / "infisical.log").unlink()
+        self.refused(self.body(BASE), "Infisical credential is malformed")
+
     def test_credentials_are_checked_and_never_echoed(self):
         token_file = self.state / "infisical-token"
         token_file.chmod(0o640)
