@@ -15,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from unittest import mock
 from pathlib import Path
@@ -131,7 +132,7 @@ class FakeCloudflare(http.server.BaseHTTPRequestHandler):
 
 class FakeSite(http.server.BaseHTTPRequestHandler):
     """Serves a dist as Cloudflare's assets would (auto-trailing-slash, 404 page); `tamper` alters it."""
-    dist, tamper = None, None
+    dist, tamper, fresh_at = None, None, 0.0
 
     def log_message(self, *args):
         pass
@@ -154,6 +155,13 @@ class FakeSite(http.server.BaseHTTPRequestHandler):
             status, body = 200, (FakeSite.dist / "index.html").read_bytes()
         if FakeSite.tamper == "missing" and rel == "_astro/app.js":
             status, body = 404, (FakeSite.dist / "404.html").read_bytes()
+        # An edge still serving the previous state for a while: a new file answering 404, a
+        # page its previous bytes, until fresh_at.
+        if FakeSite.tamper == "stale" and time.monotonic() < FakeSite.fresh_at:
+            if rel == "_astro/app.js":
+                status, body = 404, (FakeSite.dist / "404.html").read_bytes()
+            if rel == "docs/index.html":
+                body = b"<!doctype html><title>previous docs</title>"
         self.send_response(status)
         for k, v in headers.items():
             self.send_header(k, v)
@@ -381,9 +389,9 @@ class PostDeployCheckTest(unittest.TestCase):
     def tearDown(self):
         self.server.shutdown()
 
-    def check(self, origin=None):
-        return subprocess.run([sys.executable, "-I", str(CHECK), origin or self.origin, str(self.manifest), str(FakeSite.dist)],
-                              capture_output=True, text=True, timeout=120)
+    def check(self, origin=None, bound="1"):
+        return subprocess.run([sys.executable, "-I", str(CHECK), "--stale-bound", bound, origin or self.origin,
+                               str(self.manifest), str(FakeSite.dist)], capture_output=True, text=True, timeout=120)
 
     def test_clean_site_passes_and_reports_headers(self):
         run = self.check()
@@ -422,6 +430,38 @@ class PostDeployCheckTest(unittest.TestCase):
         run = self.check()
         self.assertEqual(run.returncode, 1)
         self.assertIn(f"/aip-postdeploy-check-missing-path/: HTTP 200, expected 404", run.stderr)
+
+    def test_a_path_that_becomes_right_within_the_bound_passes_and_is_reported(self):
+        FakeSite.tamper, FakeSite.fresh_at = "stale", time.monotonic() + 2
+        started = time.monotonic()
+        run = self.check(bound="12")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertIn("2 path(s) not yet the reviewed state at first; retried every 2 s for up to 12 s", run.stdout)
+        self.assertRegex(run.stdout, r"/_astro/app\.js right after \d+ s")
+        self.assertRegex(run.stdout, r"/docs/ right after \d+ s")
+        self.assertLess(time.monotonic() - started, 12)
+
+    def test_a_path_still_stale_at_the_bound_fails(self):
+        FakeSite.tamper, FakeSite.fresh_at = "stale", time.monotonic() + 3600
+        started = time.monotonic()
+        run = self.check(bound="3")
+        self.assertEqual(run.returncode, 1, run.stdout)
+        self.assertIn("/_astro/app.js: HTTP 404, expected 200 (still, after 3 s of retries)", run.stderr)
+        self.assertIn("/docs/: bytes differ from the reviewed build (still, after 3 s of retries)", run.stderr)
+        self.assertIn("/_astro/app.js still not right", run.stdout)
+        self.assertLess(time.monotonic() - started, 3 + 10)
+
+    def test_a_clean_site_is_not_retried(self):
+        run = self.check(bound="600")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertIn("every path was the reviewed state at the first request", run.stdout)
+
+    def test_the_bound_is_limited(self):
+        for bad in ("601", "-1", "x"):
+            with self.subTest(bound=bad):
+                run = self.check(bound=bad)
+                self.assertEqual(run.returncode, 2)
+                self.assertIn("--stale-bound must be 0 to 600 seconds", run.stderr)
 
     def test_only_the_live_site_or_loopback(self):
         run = self.check("https://example.com")

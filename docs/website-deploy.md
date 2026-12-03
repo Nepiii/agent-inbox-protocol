@@ -68,6 +68,11 @@ and use no token.
      relative paths, SHA-256 values, and both the home page and the 404 page present.
    - Every reviewed file must be served with exactly the reviewed bytes and no cookie.
    - A missing path must answer 404 with the reviewed 404 page.
+   - Right after a deploy the edge can serve a path's previous state for a short time. A
+     path whose status or bytes are not yet the reviewed ones is fetched again until it is
+     right or 180 seconds have passed; the report names each such path and how long it
+     took, and one still wrong at the bound fails. Do not rerun the check to get a pass:
+     its verdict is the result.
    - Any script the host injects fails the check: Web Analytics, email obfuscation,
      Rocket Loader, Zaraz.
    - Each checked path, meaning every manifest file and the custom 404, must carry each
