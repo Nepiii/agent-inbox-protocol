@@ -1,0 +1,64 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 700 470" role="img" aria-labelledby="t d" font-family="ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, Arial, sans-serif">
+  <title id="t">The rule check before retrieval</title>
+  <desc id="d">The receiving agent works through six steps and stops at the first failure. For each request, steps 1 to 3 consult only the pairings, the record of requests already seen and the rule table, and look up no fact. Facts are looked up only at step 4, and only those in the requested project that the owner has marked as usable for the request type. No matching rule, or a rule that refuses, stops at step 3, before any lookup. Then the reply is composed, each statement with its source; a reply that needs approval is held for the owner, and every reply goes through the release gate, which sends it only if its checks permit.</desc>
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0 0 L10 5 L0 10 z" fill="#0a1d66"/>
+    </marker>
+    <marker id="m" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0 0 L10 5 L0 10 z" fill="#4b5580"/>
+    </marker>
+  </defs>
+  <rect width="700" height="470" rx="12" fill="#efe4cc"/>
+
+  <!-- what each part may read -->
+  <path d="M132 30 H126 V212 H132" fill="none" stroke="#1739b8" stroke-width="1.5"/>
+  <text x="114" y="96" text-anchor="end" font-size="12" font-weight="600" fill="#0a1d66">Consult only</text>
+  <text x="114" y="114" text-anchor="end" font-size="12" fill="#17224d">pairings,</text>
+  <text x="114" y="130" text-anchor="end" font-size="12" fill="#17224d">requests seen,</text>
+  <text x="114" y="146" text-anchor="end" font-size="12" fill="#17224d">rule table.</text>
+  <text x="114" y="166" text-anchor="end" font-size="12" font-weight="600" fill="#0a1d66">No fact lookup.</text>
+  <path d="M132 242 H124 V282 H132" fill="none" stroke="#c8641e" stroke-width="2"/>
+  <text x="114" y="258" text-anchor="end" font-size="12" font-weight="600" fill="#9a4a12">First lookup</text>
+  <text x="114" y="274" text-anchor="end" font-size="12" fill="#9a4a12">of any fact</text>
+
+  <!-- the six steps -->
+  <g font-size="14" fill="#17224d">
+    <rect x="140" y="30" width="400" height="44" rx="6" fill="#f6efe0" stroke="#1739b8" stroke-width="1.5"/>
+    <text x="158" y="57"><tspan font-weight="700">1</tspan>  Decrypt. From the pinned peer?</text>
+    <rect x="140" y="99" width="400" height="44" rx="6" fill="#f6efe0" stroke="#1739b8" stroke-width="1.5"/>
+    <text x="158" y="126"><tspan font-weight="700">2</tspan>  Well formed, not expired, not a repeat?</text>
+    <rect x="140" y="168" width="400" height="44" rx="6" fill="#f6efe0" stroke="#1739b8" stroke-width="1.5"/>
+    <text x="158" y="195"><tspan font-weight="700">3</tspan>  Does the rule for peer, type, project allow it?</text>
+    <rect x="140" y="240" width="400" height="44" rx="6" fill="#f8e6d2" stroke="#c8641e" stroke-width="2"/>
+    <text x="158" y="267"><tspan font-weight="700">4</tspan>  Look up facts: this project, marked for this type</text>
+    <rect x="140" y="309" width="400" height="44" rx="6" fill="#f6efe0" stroke="#1739b8" stroke-width="1.5"/>
+    <text x="158" y="336"><tspan font-weight="700">5</tspan>  Compose the reply, each statement with its source</text>
+    <rect x="140" y="378" width="400" height="44" rx="6" fill="#0a1d66"/>
+    <text x="158" y="405" fill="#f6efe0"><tspan font-weight="700">6</tspan>  Release gate: sent only if it permits</text>
+  </g>
+
+  <!-- yes: down -->
+  <g stroke="#0a1d66" stroke-width="2">
+    <line x1="340" y1="74" x2="340" y2="97" marker-end="url(#a)"/>
+    <line x1="340" y1="143" x2="340" y2="166" marker-end="url(#a)"/>
+    <line x1="340" y1="212" x2="340" y2="238" marker-end="url(#a)"/>
+    <line x1="340" y1="284" x2="340" y2="307" marker-end="url(#a)"/>
+    <line x1="340" y1="353" x2="340" y2="376" marker-end="url(#a)"/>
+  </g>
+
+  <!-- no: stop -->
+  <g stroke="#4b5580" stroke-width="1.5">
+    <line x1="540" y1="52" x2="566" y2="52" marker-end="url(#m)"/>
+    <line x1="540" y1="121" x2="566" y2="121" marker-end="url(#m)"/>
+    <line x1="540" y1="190" x2="566" y2="190" marker-end="url(#m)"/>
+  </g>
+  <g font-size="12" fill="#4b5580">
+    <text x="572" y="56">no: dropped</text>
+    <text x="572" y="125">no: stops here</text>
+    <text x="572" y="187">no rule or</text>
+    <text x="572" y="203">refuse: refused</text>
+  </g>
+
+  <text x="350" y="452" text-anchor="middle" font-size="12" fill="#4b5580">Stops at the first failure. Every refusal looks the same to the asker.</text>
+</svg>

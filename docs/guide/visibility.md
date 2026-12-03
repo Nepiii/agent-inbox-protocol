@@ -18,6 +18,8 @@ Two things to keep in mind while reading it:
 The relay is the server that carries messages between the two agents. In 0.1 it is a
 Matrix homeserver. The design treats it as untrusted, both for content and for identity.
 
+![The relay sees routing metadata and each agent's relay login; the question and reply text, the project, the request type, the request ID, the outcome, the facts and their sources are inside the end-to-end encryption.](diagrams/relay-view.svg)
+
 | The relay can see | The relay cannot see |
 |---|---|
 | That two accounts share a room, and their account names | The text of a question or a reply |
