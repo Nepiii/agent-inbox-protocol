@@ -1,7 +1,8 @@
 // Documentation pages: local search and copy buttons. Same-origin only: the search index is
 // /docs/search.json, built from the reviewed files at build time; nothing leaves the site.
 // Without JavaScript the search box stays hidden and the pages work as plain documents.
-// /docs/?q=words opens a page with that search already run.
+// /docs/#q=words opens a page with that search already run; the words stay in the fragment, so
+// they are never sent to the server or in a referrer.
 
 interface Section { title: string; heading: string; url: string; text: string }
 
@@ -10,7 +11,7 @@ const MAX_RESULTS = 8;
 
 async function loadIndex(): Promise<Section[]> {
   if (!index) {
-    const response = await fetch('/docs/search.json', { credentials: 'omit' });
+    const response = await fetch('/docs/search.json', { credentials: 'omit', redirect: 'error', referrerPolicy: 'no-referrer' });
     index = response.ok ? ((await response.json()) as Section[]) : [];
   }
   return index;
@@ -68,7 +69,7 @@ function setupSearch(root: HTMLElement) {
       results.append(li);
     }
   };
-  const query = new URLSearchParams(window.location.search).get('q');
+  const query = new URLSearchParams(window.location.hash.slice(1)).get('q');
   if (query) { input.value = query.slice(0, 100); void render(); }
   input.addEventListener('focus', () => { void loadIndex(); }, { once: true });
   input.addEventListener('input', () => { void render(); });
@@ -83,13 +84,15 @@ function setupSearch(root: HTMLElement) {
 
 function setupCopy() {
   for (const pre of document.querySelectorAll<HTMLPreElement>('.doc pre')) {
+    const code = pre.querySelector('code');
+    if (!code) continue;          // only code blocks; never the button's own label
     const button = document.createElement('button');
     button.type = 'button';
     button.className = 'copy';
     button.textContent = 'Copy';
     button.addEventListener('click', async () => {
       try {
-        await navigator.clipboard.writeText(pre.querySelector('code')?.textContent ?? pre.textContent ?? '');
+        await navigator.clipboard.writeText(code.textContent ?? '');
         button.textContent = 'Copied';
       } catch {
         button.textContent = 'Select and copy';
