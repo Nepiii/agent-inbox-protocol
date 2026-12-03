@@ -30,9 +30,11 @@ and no row in the profile's cookie database after Chrome exits (persistent cooki
 Other browser storage (localStorage, IndexedDB) is not checked.
 
 Layout: no page is wider than the window (no horizontal scroll). The home page is also loaded
-in a phone-sized window and with reduced motion. Headless Chrome makes no window narrower
-than 500 px, so the phone load asks for 390 px and must get at most 500 (the width it got is
-reported); narrower phones are not covered by this check. Each time its protocol scene must have
+in a 390 px phone viewport (set through Chrome's DevTools protocol, because headless Chrome
+makes no window narrower than 500 px; the page must report 390 as its own width), with
+reduced motion, and with WebGL disabled. Its scene must draw in full motion at 390 px and as
+its one still frame with reduced motion. Without WebGL the step bar must not switch on, and all
+five step captions must stay visible. Each time its protocol scene must have
 drawn (WebGL in software), in full motion or, with reduced motion, as its one still frame.
 
 Before the site, the same instrument runs on a synthetic control page that requests an
@@ -46,6 +48,7 @@ Usage: loopback-only.sh site-browser-check.py [--no-site-headers] DIST_DIR   (CH
 Exit 0 clean, 1 findings, 2 the instrument could not run or failed its control.
 """
 import errno
+import fcntl
 import functools
 import html
 import http.server
@@ -62,6 +65,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from pathlib import Path
 
 CHROME_FLAGS = [
@@ -87,12 +91,15 @@ PROBE_JS = (b"(function(){var v=[],c={expected:null,copied:null};"
             b"cookie:document.cookie,href:location.href,csp:v,copy:c,"
             b"sw:document.documentElement.scrollWidth,iw:window.innerWidth,"
             b"hero:(function(){var h=document.querySelector('.protocol-hero');"
-            b"return h?{ready:h.dataset.ready||null,motion:h.dataset.motion||null,step:h.dataset.step||null}:null})()"
+            b"return h?{ready:h.dataset.ready||null,motion:h.dataset.motion||null,step:h.dataset.step||null,"
+            b"live:h.classList.contains('live'),caps:[].filter.call(h.querySelectorAll('.steps p'),function(p){"
+            b"var r=p.getBoundingClientRect();return r.width>2&&r.height>2}).length}:null})()"
             b"}))},12000)})();")
 HOME_SCENE = "/_astro/protocol-scene"
-PHONE = ["--window-size=390,844"]
-PHONE_MAX = 500
+PHONE_WIDTH = 390
 REDUCED = ["--force-prefers-reduced-motion"]
+NO_WEBGL = ["--disable-webgl", "--disable-3d-apis"]
+STEPS = 5
 STILL_STEP = "4"  # the reduced-motion still frame: Bob's rules have let the request in
 REPO = Path(__file__).resolve().parent.parent
 PROBE_RE = re.compile(r'data-aip-probe="([^"]*)"')
@@ -197,6 +204,93 @@ def load(chrome, url, work, extra=()):
                           "--dump-dom", url], capture_output=True, text=True, timeout=120, check=False)
     if run.returncode != 0:
         raise InstrumentFailure(f"{url}: Chrome exited with status {run.returncode}")
+    return collect(url, run.stdout, log, profile)
+
+
+class Pipe:
+    """Chrome's DevTools protocol over --remote-debugging-pipe: commands on fd 3, replies on fd 4,
+    each a JSON message ended by a NUL byte."""
+
+    def __init__(self, chrome, flags, work):
+        high = lambda fd: fcntl.fcntl(fd, fcntl.F_DUPFD, 10)
+        cmd_r, cmd_w = os.pipe()
+        res_r, res_w = os.pipe()
+        self.child_in, self.child_out = high(cmd_r), high(res_w)
+        os.close(cmd_r), os.close(res_w)
+        self.write, self.read, self.buffer, self.next_id = cmd_w, res_r, b"", 0
+
+        def child():
+            os.dup2(self.child_in, 3)
+            os.dup2(self.child_out, 4)
+        self.proc = subprocess.Popen([chrome, *flags, "--remote-debugging-pipe", "about:blank"], preexec_fn=child,
+                                     pass_fds=(3, 4), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        os.close(self.child_in), os.close(self.child_out)
+
+    def call(self, method, params=None, session=None, timeout=30):
+        self.next_id += 1
+        message = {"id": self.next_id, "method": method, "params": params or {}}
+        if session:
+            message["sessionId"] = session
+        os.write(self.write, json.dumps(message).encode() + b"\0")
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            while b"\0" in self.buffer:
+                raw, self.buffer = self.buffer.split(b"\0", 1)
+                reply = json.loads(raw)
+                if reply.get("id") == self.next_id:
+                    if "error" in reply:
+                        raise InstrumentFailure(f"DevTools {method}: {reply['error'].get('message')}")
+                    return reply.get("result", {})
+            chunk = os.read(self.read, 65536)
+            if not chunk:
+                break
+            self.buffer += chunk
+        raise InstrumentFailure(f"DevTools {method}: no reply")
+
+    def close(self):
+        try:
+            self.call("Browser.close", timeout=10)
+        except (InstrumentFailure, OSError):
+            pass
+        try:
+            self.proc.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            self.proc.kill()
+            self.proc.wait()
+        os.close(self.write), os.close(self.read)
+
+
+def load_viewport(chrome, url, work, width, height=844):
+    """Load one page in a phone viewport of `width` CSS pixels (DevTools device emulation), with the
+    same network log, probe and cookie database as `load`."""
+    log, profile = work / "net.json", work / "profile"
+    shutil.rmtree(profile, ignore_errors=True)
+    log.unlink(missing_ok=True)
+    Handler.served = []
+    flags = [f for f in CHROME_FLAGS if not f.startswith("--virtual-time-budget")]
+    pipe = Pipe(chrome, [*flags, f"--user-data-dir={profile}", f"--log-net-log={log}"], work)
+    try:
+        target = pipe.call("Target.createTarget", {"url": "about:blank"})["targetId"]
+        session = pipe.call("Target.attachToTarget", {"targetId": target, "flatten": True})["sessionId"]
+        pipe.call("Emulation.setDeviceMetricsOverride",
+                  {"width": width, "height": height, "deviceScaleFactor": 2, "mobile": True}, session)
+        pipe.call("Page.navigate", {"url": url}, session)
+        dom, deadline = "", time.monotonic() + 40
+        while time.monotonic() < deadline:
+            time.sleep(0.5)
+            done = pipe.call("Runtime.evaluate", {"expression": "document.documentElement.hasAttribute('data-aip-probe')",
+                                                  "returnByValue": True}, session)
+            if done.get("result", {}).get("value") is True:
+                dom = pipe.call("Runtime.evaluate", {"expression": "document.documentElement.outerHTML",
+                                                     "returnByValue": True}, session)["result"]["value"]
+                break
+    finally:
+        pipe.close()
+    return collect(url, dom, log, profile)
+
+
+def collect(url, dom, log, profile):
+    """Everything a load produced: the network log, the rendered DOM and the cookie database."""
     try:
         data = json.loads(log.read_text())
         start_job = data["constants"]["logEventTypes"]["URL_REQUEST_START_JOB"]
@@ -212,8 +306,8 @@ def load(chrome, url, work, extra=()):
         for header in params.get("headers", []) if isinstance(params.get("headers"), list) else []:
             if isinstance(header, str) and header.lower().startswith(("set-cookie:", "cookie:")):
                 cookie_headers.append(header.split(":", 1)[0])
-    probe = PROBE_RE.search(run.stdout)
-    title = TITLE_RE.search(run.stdout)
+    probe = PROBE_RE.search(dom)
+    title = TITLE_RE.search(dom)
     rows = []
     db = profile / "Default" / "Cookies"
     if db.exists():
@@ -222,7 +316,7 @@ def load(chrome, url, work, extra=()):
     return {"requests": requests, "cookie_headers": cookie_headers,
             "probe": json.loads(html.unescape(probe.group(1))) if probe else None,
             "title": html.unescape(title.group(1)).strip() if title else None,
-            "cookie_rows": rows, "served": list(Handler.served), "dom": run.stdout}
+            "cookie_rows": rows, "served": list(Handler.served), "dom": dom}
 
 
 def page_problems(label, path, url, got, origin, expected_title):
@@ -287,28 +381,55 @@ def scene_problems(label, got, motion, step=None):
         problems.append(f"{label}: the protocol scene ran with motion {hero.get('motion')!r}, expected {motion!r}")
     if step and hero.get("step") != step:
         problems.append(f"{label}: the still frame shows step {hero.get('step')!r}, expected {step!r}")
+    if hero.get("live") is not True:
+        problems.append(f"{label}: the step bar did not switch on after the scene drew")
+    return problems
+
+
+def static_steps_problems(label, got):
+    """Without WebGL the scene cannot start: the step bar must stay off, all captions visible."""
+    hero = (got["probe"] or {}).get("hero")
+    if not hero:
+        return [f"{label}: no protocol scene on the home page"]
+    problems = []
+    if hero.get("ready") == "true" or hero.get("live") is not False:
+        problems.append(f"{label}: the step bar switched on although the scene could not start")
+    if hero.get("caps") != STEPS:
+        problems.append(f"{label}: {hero.get('caps')} of the {STEPS} step captions are visible")
     return problems
 
 
 def check_home_variants(chrome, origin, work, dist):
-    """The home page at phone width, and with reduced motion: every ordinary assertion, plus the scene."""
+    """The home page in a 390 px phone viewport, with reduced motion and without WebGL: every
+    ordinary assertion, plus what the scene must do in each."""
     if b"protocol-hero" not in (dist / "index.html").read_bytes():
         return []
     title = TITLE_RE.search((dist / "index.html").read_text())
+    url = origin + "/"
     problems = []
-    widths = []
-    for label, extra, motion, step in (("index.html in a phone-sized window", PHONE, "full", None),
-                                       ("index.html with reduced motion", REDUCED, "reduced", STILL_STEP)):
-        got = load(chrome, origin + "/", work, extra)
-        if extra is PHONE:
-            iw = (got["probe"] or {}).get("iw")
-            widths.append(iw)
-            if not isinstance(iw, int) or iw > PHONE_MAX:
-                problems.append(f"{label}: the window was {iw} px wide, not a phone width (at most {PHONE_MAX})")
-        problems += page_problems(label, "/", origin + "/", got, origin, title)
-        problems += scene_problems(label, got, motion, step)
-    if widths and not problems:
-        print(f"site browser check: home page in a {widths[0]} px window and with reduced motion: scene drawn, no sideways scroll")
+
+    label = f"index.html at {PHONE_WIDTH} px"
+    got = load_viewport(chrome, url, work, PHONE_WIDTH)
+    iw = (got["probe"] or {}).get("iw")
+    if iw != PHONE_WIDTH:
+        problems.append(f"{label}: the page's own width was {iw} px, not {PHONE_WIDTH}: something wider than the "
+                        f"phone widened it, or the viewport was not applied")
+    problems += page_problems(label, "/", url, got, origin, title)
+    problems += scene_problems(label, got, "full")
+
+    label = "index.html with reduced motion"
+    got = load(chrome, url, work, REDUCED)
+    problems += page_problems(label, "/", url, got, origin, title)
+    problems += scene_problems(label, got, "reduced", STILL_STEP)
+
+    label = "index.html without WebGL"
+    got = load(chrome, url, work, NO_WEBGL)
+    problems += page_problems(label, "/", url, got, origin, title)
+    problems += static_steps_problems(label, got)
+
+    if not problems:
+        print(f"site browser check: home page at {PHONE_WIDTH} px and with reduced motion: scene drawn, no sideways "
+              f"scroll; without WebGL: all {STEPS} step captions visible, step bar off")
     return problems
 
 
@@ -418,7 +539,7 @@ def main():
         return 1
     print(f"site browser check: {len(pages)} page(s), each served with 200 and rendered with its own title; "
           f"{total} request(s) initiated by pages, all to the local server and answered 200; deferred home page "
-          f"code loaded and its scene drawn (also in a phone-sized window, and as a still frame with reduced motion); no page wider "
+          f"code loaded and its scene drawn (also at 390 px, and as a still frame with reduced motion; without WebGL the static steps stay); no page wider "
           f"than its window; no cookie headers, empty document.cookie and no stored cookie on every page; served with "
           f"the site's {len(headers)} header(s), no Content-Security-Policy violation")
     return 0

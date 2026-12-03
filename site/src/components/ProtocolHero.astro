@@ -2,14 +2,16 @@
 // The home page's scene and its captions. The captions are the content: an ordered list
 // that reads in order without JavaScript, WebGL or CSS. The scene illustrates the step
 // the list marks as current; choosing a step shows it and pauses. Reduced motion: one
-// still frame, and the steps still switch it. Every caption restates
-// docs/guide/how-it-works.md and docs/guide/visibility.md (the relay's view).
+// still frame, and the steps still switch it. Until the scene has started (and if it never
+// does: no JavaScript, no WebGL, a failed import), the list stays as it is, all five
+// captions visible. Every caption restates docs/guide/how-it-works.md and
+// docs/guide/visibility.md; the scene shows a request that the rules allow.
 const STEPS = [
   { id: 'seal', title: 'Sealed', text: "Alice's agent encrypts one question about one project." },
-  { id: 'relay', title: 'Relayed', text: 'The relay carries it. It sees who, when and how big, never the text.' },
+  { id: 'relay', title: 'Relayed', text: 'The relay routes it. It sees routing metadata, such as the agent accounts, network addresses, timing and message size, but cannot read the encrypted question.' },
   { id: 'rules', title: 'Rules first', text: "Bob's rules check the peer, the request type and the project." },
-  { id: 'read', title: 'Allowed only', text: 'Only the facts the rule allows are looked up. Bob approves the exact reply if the rule asks.' },
-  { id: 'reply', title: 'Sealed reply', text: 'The answer goes back encrypted, each fact with its source.' },
+  { id: 'read', title: 'Allowed only', text: 'Only the facts Bob marked for this project and this request type are looked up. If the rule asks, Bob approves the exact reply.' },
+  { id: 'reply', title: 'Sealed reply', text: 'The answer goes back encrypted, each statement with its source.' },
 ];
 ---
 <div class="protocol-hero" data-step="1">
@@ -22,10 +24,10 @@ const STEPS = [
     <span class="tag" data-anchor="answerer">Bob's agent</span>
   </div>
   <div class="steps-bar">
-    <ol class="steps" aria-label="One request, step by step">
+    <ol class="steps" aria-label="One allowed request, step by step">
       {STEPS.map((step, i) => (
         <li>
-          <button type="button" data-seek={i} aria-current={i === 0 ? 'step' : undefined}>
+          <button type="button" data-seek={i} disabled>
             <span class="n">{i + 1}</span>
             <span class="t">{step.title}</span>
           </button>
@@ -36,6 +38,7 @@ const STEPS = [
     <p class="caption" aria-hidden="true">{STEPS[0].text}</p>
     <button type="button" class="pause" aria-pressed="false" hidden>Pause</button>
   </div>
+  <p class="more">An allowed request. Every party's full view, including the relay's: <a href="/docs/visibility/">who sees what</a>.</p>
 </div>
 
 <script>
@@ -48,12 +51,10 @@ const STEPS = [
 
   const caption = host?.querySelector<HTMLElement>('.caption');
   const texts = [...(host?.querySelectorAll<HTMLElement>('.steps p') ?? [])];
-  host?.classList.add('live');
   const mark = (step: number) => {
     buttons.forEach((b, i) => (i + 1 === step ? b.setAttribute('aria-current', 'step') : b.removeAttribute('aria-current')));
     if (caption && texts[step - 1]) caption.textContent = texts[step - 1].textContent;
   };
-  if (host) new MutationObserver(() => mark(Number(host.dataset.step))).observe(host, { attributes: true, attributeFilter: ['data-step'] });
 
   const start = () => import('../lib/protocol-scene').then(({ mountProtocolScene }) => {
     if (!host || !canvas) return;
@@ -72,7 +73,12 @@ const STEPS = [
       pause.hidden = false;
       pause.addEventListener('click', () => setPaused(pause.getAttribute('aria-pressed') !== 'true'));
     }
-  });
+    // Only now, with the scene drawn and every control wired, does the list become the step bar.
+    buttons.forEach(b => { b.disabled = false; });
+    mark(Number(host.dataset.step) || 1);
+    new MutationObserver(() => mark(Number(host.dataset.step))).observe(host, { attributes: true, attributeFilter: ['data-step'] });
+    host.classList.add('live');
+  }).catch(() => { /* the static list stays */ });
   if (canvas && 'IntersectionObserver' in window) {
     if ('requestIdleCallback' in window) requestIdleCallback(() => void start(), { timeout: 1500 });
     else setTimeout(() => void start(), 300);
@@ -118,6 +124,7 @@ const STEPS = [
   }
   .steps p { margin: 3px 0 0 28px; font-size: .9rem; line-height: 1.45; color: var(--text); }
   .caption, .pause { display: none; }
+  .more { margin: 0; font-size: .86rem; color: var(--muted); }
 
   /* With JavaScript: five step buttons in a row, the current one's text below. */
   .live .steps-bar { display: grid; grid-template-columns: 1fr auto; gap: 4px 12px; align-items: start; }

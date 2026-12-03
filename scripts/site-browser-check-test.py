@@ -9,11 +9,17 @@ import tempfile
 from pathlib import Path
 
 CHECK = Path(__file__).resolve().parent / "site-browser-check.py"
-HOME = ('<!doctype html><html><head><title>Home</title></head><body><div class="protocol-hero"></div>{body}'
+HOME = ('<!doctype html><html><head><title>Home</title><meta name="viewport" content="width=device-width, initial-scale=1">'
+        '<link rel="stylesheet" href="/_astro/home.css"></head><body><div class="protocol-hero"><ol class="steps">'
+        + ''.join(f'<li><p>Step {n}</p></li>' for n in range(1, 6)) + '</ol></div>{body}'
         '<script type="module" src="/_astro/protocol-scene.js"></script></body></html>')
-# A stand-in for the scene: marks itself drawn, in the motion mode the browser asks for.
+HOME_CSS = ".live .steps p { display: none; }\n"
+# A stand-in for the scene: only with WebGL does it mark itself drawn, in the motion mode the
+# browser asks for, and switch the step bar on.
 SCENE = ("const h = document.querySelector('.protocol-hero'); const r = matchMedia('(prefers-reduced-motion: reduce)').matches;"
-         " if (h) { h.dataset.motion = r ? 'reduced' : 'full'; h.dataset.step = r ? '4' : '1'; h.dataset.ready = 'true'; }\n")
+         " const gl = document.createElement('canvas').getContext('webgl');"
+         " if (h && gl) { h.dataset.motion = r ? 'reduced' : 'full'; h.dataset.step = r ? '4' : '1'; h.dataset.ready = 'true';"
+         " h.classList.add('live'); }\n")
 DOCS = ('<!doctype html><html><head><title>Docs</title></head><body><div data-docs-search><ol class="results"></ol></div>'
         '<article class="doc"><pre><code>agent-inbox pair invite</code></pre></article>'
         '<script type="module" src="/_astro/docs.js"></script></body></html>')
@@ -39,7 +45,11 @@ CASES = {
     "reduced motion ignored": ({"_astro/protocol-scene.js": SCENE.replace("const r = matchMedia", "const r = false && matchMedia")},
                                1, "index.html with reduced motion: the protocol scene ran with motion 'full'"),
     "page wider than a phone": ({"index.html": HOME.format(body='<div style="width:600px">wide</div>')},
-                                1, "index.html in a phone-sized window: the page is wider than the window"),
+                                1, "index.html at 390 px: the page's own width was 608 px, not 390"),
+    "step bar on without WebGL": ({"_astro/protocol-scene.js": SCENE.replace("if (h && gl)", "if (h)")},
+                                  1, "index.html without WebGL: the step bar switched on although the scene could not start"),
+    "captions hidden without WebGL": ({"_astro/home.css": HOME_CSS + ".steps li:nth-child(n+2) p { display: none; }\n"},
+                                      1, "index.html without WebGL: 1 of the 5 step captions are visible"),
     # Docs search and copy: a leak that happens only in search mode, a search box without an
     # index, and copy buttons that write something else than the code.
     "search-mode leak": ({"docs/index.html": DOCS, "docs/search.json": "[]",
@@ -67,7 +77,7 @@ HEADER_CASES = {
 
 
 def site(root, overrides):
-    files = {"index.html": HOME.format(body="<p>home</p>"), "_astro/protocol-scene.js": SCENE,
+    files = {"index.html": HOME.format(body="<p>home</p>"), "_astro/protocol-scene.js": SCENE, "_astro/home.css": HOME_CSS,
              "docs/index.html": '<!doctype html><html><head><title>Docs</title></head><body><p>docs</p></body></html>'}
     files.update(overrides)
     for rel, text in files.items():
