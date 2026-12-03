@@ -1,12 +1,14 @@
 ---
+// The mark: a sealed envelope arriving in an inbox tray. The seal on the flap stands for the
+// encryption and the owner's approval: what is inside is opened and answered only on the
+// receiving owner's terms.
 interface Props { size?: number }
 const { size = 26 } = Astro.props;
 ---
 <svg width={size} height={size} viewBox="0 0 32 32" aria-hidden="true" focusable="false">
-  <circle cx="9" cy="18" r="6.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-dasharray="2.2 1.6" />
-  <circle cx="9" cy="18" r="2.4" fill="currentColor" />
-  <circle cx="23" cy="14" r="7.5" fill="none" stroke="currentColor" stroke-width="1.6" />
-  <circle cx="23" cy="14" r="3.6" fill="none" stroke="currentColor" stroke-width="1.6" stroke-dasharray="2.2 1.6" />
-  <circle cx="23" cy="14" r="1.2" fill="currentColor" />
-  <path d="M11.5 16.4 C 14.5 12.5, 17 12, 19.6 12.8" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" />
+  <rect x="8.5" y="4.5" width="15" height="11" rx="1.6" fill="none" stroke="currentColor" stroke-width="1.7" />
+  <path d="M8.9 5.4 L16 11 L23.1 5.4" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" />
+  <circle cx="16" cy="11.3" r="2.3" fill="currentColor" />
+  <path d="M4 17.5 H10.5 L12.6 21.5 H19.4 L21.5 17.5 H28 V25.5 A2.5 2.5 0 0 1 25.5 28 H6.5 A2.5 2.5 0 0 1 4 25.5 Z"
+        fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" />
 </svg>

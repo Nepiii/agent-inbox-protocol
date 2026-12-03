@@ -1,6 +1,8 @@
-// Ink field: two stippled spirals on a paper plane, one per owner's agent, and
-// a thread of ink that travels from the asking agent to the answering one,
-// passing a gate ring first. Decorative only: the page never depends on it.
+// Ink field: two stippled spirals on a paper plane, one per owner's agent. A thread of
+// ink, the sealed request, travels from the asking agent through the relay's ring to the
+// answering one and narrows at its gate (the owner's rules, and approval when required); a
+// fainter thread carries the reply back. Labels are placed on the scene from the camera.
+// The page never depends on it: the protocol diagram below says the same in text.
 import {
   BufferAttribute, BufferGeometry, NormalBlending,
   PerspectiveCamera, Points, Scene, ShaderMaterial, Vector3, WebGLRenderer,
@@ -68,17 +70,20 @@ const threadVertex = /* glsl */ `
   uniform vec3 from;
   uniform vec3 to;
   uniform float pixelRatio;
+  uniform float arc;      // height of the arc between the spirals
+  uniform float speed;
+  uniform float gated;    // 1.0: narrows at the answering agent's gate
   varying float vFade;
   void main() {
-    float t = fract(seed.x + time * 0.045);
+    float t = fract(seed.x + time * speed);
     vec3 p = mix(from, to, t);
-    p.y += sin(t * 3.14159) * 4.2;          // a raised arc between the spirals
+    p.y += sin(t * 3.14159) * arc;          // a raised arc between the spirals
     p.x += seed.y * (1.0 - t) * 0.9;
     p.z += seed.y * 0.6;
     vec4 mv = modelViewMatrix * vec4(p, 1.0);
     gl_Position = projectionMatrix * mv;
     // The thread narrows as it reaches the gate ring of the answering agent.
-    float gate = smoothstep(0.78, 0.98, t);
+    float gate = smoothstep(0.78, 0.98, t) * gated;
     gl_PointSize = seed.z * pixelRatio * (70.0 / -mv.z) * (1.0 - gate * 0.85);
     vFade = smoothstep(0.0, 0.06, t) * (1.0 - smoothstep(0.92, 1.0, t));
   }
@@ -86,15 +91,41 @@ const threadVertex = /* glsl */ `
 
 const threadFragment = /* glsl */ `
   uniform vec3 ink;
+  uniform float alpha;
   varying float vFade;
   void main() {
     vec2 c = gl_PointCoord - 0.5;
     if (length(c) > 0.5) discard;
-    gl_FragColor = vec4(ink, vFade * 0.9);
+    gl_FragColor = vec4(ink, vFade * alpha);
   }
 `;
 
-export function mountInkField(canvas: HTMLCanvasElement): () => void {
+// The relay's ring: static points around the request's path, half way across.
+const ringVertex = /* glsl */ `
+  uniform float pixelRatio;
+  void main() {
+    vec4 mv = modelViewMatrix * vec4(position, 1.0);
+    gl_Position = projectionMatrix * mv;
+    gl_PointSize = 1.6 * pixelRatio * (70.0 / -mv.z);
+  }
+`;
+const ringFragment = /* glsl */ `
+  uniform vec3 ink;
+  void main() {
+    vec2 c = gl_PointCoord - 0.5;
+    if (length(c) > 0.5) discard;
+    gl_FragColor = vec4(ink, 0.75);
+  }
+`;
+const ARC = 2.6;
+
+/** A point on the request's arc, t from 0 (asking agent) to 1 (answering agent). */
+function onArc(t: number): Vector3 {
+  const a = CENTRES[0], b = CENTRES[1];
+  return new Vector3(a.x + (b.x - a.x) * t, 0.2 + Math.sin(t * Math.PI) * ARC, a.z + (b.z - a.z) * t);
+}
+
+export function mountInkField(canvas: HTMLCanvasElement, labels: HTMLElement[] = []): () => void {
   const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
   const small = window.matchMedia('(max-width: 720px)').matches;
 
@@ -157,6 +188,10 @@ export function mountInkField(canvas: HTMLCanvasElement): () => void {
     ink: { value: INK_DEEP },
     from: { value: [CENTRES[0].x, 0.2, CENTRES[0].z] },
     to: { value: [CENTRES[1].x, 0.2, CENTRES[1].z] },
+    arc: { value: ARC },
+    speed: { value: 0.045 },
+    gated: { value: 1 },
+    alpha: { value: 0.9 },
   };
   const thread = new Points(threadGeometry, new ShaderMaterial({
     vertexShader: threadVertex, fragmentShader: threadFragment, uniforms: threadUniforms,
@@ -164,6 +199,64 @@ export function mountInkField(canvas: HTMLCanvasElement): () => void {
   }));
   thread.frustumCulled = false;
   scene.add(thread);
+
+  // The reply: a fainter, lower thread from the answering agent back to the asking one.
+  const replyGeometry = new BufferGeometry();
+  replyGeometry.setAttribute('position', new BufferAttribute(new Float32Array(threadCount * 3), 3));
+  replyGeometry.setAttribute('seed', new BufferAttribute(seeds.slice(), 3));
+  const reply = new Points(replyGeometry, new ShaderMaterial({
+    vertexShader: threadVertex, fragmentShader: threadFragment,
+    uniforms: {
+      time: uniforms.time, pixelRatio: uniforms.pixelRatio, ink: { value: INK },
+      from: { value: threadUniforms.to.value }, to: { value: threadUniforms.from.value },
+      arc: { value: 1.6 }, speed: { value: 0.03 }, gated: { value: 0 }, alpha: { value: 0.45 },
+    },
+    transparent: true, depthWrite: false, blending: NormalBlending,
+  }));
+  reply.frustumCulled = false;
+  scene.add(reply);
+
+  // The relay's ring around the half-way point of the request's arc, facing along the path.
+  const mid = onArc(0.5);
+  const along = onArc(0.52).sub(onArc(0.48)).normalize();
+  const up = new Vector3(0, 1, 0);
+  const side = new Vector3().crossVectors(along, up).normalize();
+  const ringPoints = small ? 110 : 180;
+  const ringPositions = new Float32Array(ringPoints * 3);
+  for (let i = 0; i < ringPoints; i++) {
+    const a = (i / ringPoints) * Math.PI * 2;
+    if (Math.floor(i / 6) % 2) continue;                       // dashed
+    const r = 1.5 + (rand() - 0.5) * 0.12;
+    const p = mid.clone().addScaledVector(up, Math.cos(a) * r).addScaledVector(side, Math.sin(a) * r);
+    ringPositions.set([p.x, p.y, p.z], i * 3);
+  }
+  const ringGeometry = new BufferGeometry();
+  ringGeometry.setAttribute('position', new BufferAttribute(ringPositions, 3));
+  const ring = new Points(ringGeometry, new ShaderMaterial({
+    vertexShader: ringVertex, fragmentShader: ringFragment,
+    uniforms: { pixelRatio: uniforms.pixelRatio, ink: { value: INK_DEEP } },
+    transparent: true, depthWrite: false, blending: NormalBlending,
+  }));
+  ring.frustumCulled = false;
+  scene.add(ring);
+
+  // Label anchors in the scene; each label element names its anchor in data-anchor.
+  const anchors: Record<string, Vector3> = {
+    asker: new Vector3(CENTRES[0].x, 0, CENTRES[0].z),
+    relay: mid.clone().add(new Vector3(0, 2.4, 0)),
+    gate: onArc(0.84).add(new Vector3(0, 1.0, 0)),
+    answerer: new Vector3(CENTRES[1].x, 0, CENTRES[1].z),
+  };
+  const placeLabels = (w: number, h: number) => {
+    for (const label of labels) {
+      const anchor = anchors[label.dataset.anchor ?? ''];
+      if (!anchor) continue;
+      const p = anchor.clone().project(camera);
+      const visible = p.z < 1 && Math.abs(p.x) < 1.05 && Math.abs(p.y) < 1.05;
+      label.style.transform = `translate(${((p.x + 1) / 2) * w}px, ${((1 - p.y) / 2) * h}px) translate(-50%, -50%)`;
+      label.dataset.placed = visible ? 'true' : 'false';
+    }
+  };
 
   const resize = () => {
     const { clientWidth: w, clientHeight: h } = canvas;
@@ -174,6 +267,7 @@ export function mountInkField(canvas: HTMLCanvasElement): () => void {
     if (w < 720) { camera.fov = 62; camera.position.set(0, 26, 20); camera.lookAt(0, 0, -3); }
     else { camera.fov = 34; camera.position.set(0, 10, 27); camera.lookAt(0, -1.5, -5); }
     camera.updateProjectionMatrix();
+    placeLabels(w, h);
     renderer.render(scene, camera);
   };
   const observer = new ResizeObserver(resize);
@@ -204,8 +298,8 @@ export function mountInkField(canvas: HTMLCanvasElement): () => void {
     cancelAnimationFrame(frame);
     observer.disconnect();
     io.disconnect();
-    geometry.dispose(); threadGeometry.dispose();
-    (spirals.material as ShaderMaterial).dispose(); (thread.material as ShaderMaterial).dispose();
+    geometry.dispose(); threadGeometry.dispose(); replyGeometry.dispose(); ringGeometry.dispose();
+    for (const m of [spirals, thread, reply, ring]) (m.material as ShaderMaterial).dispose();
     renderer.dispose();
   };
 }
