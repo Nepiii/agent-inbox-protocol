@@ -64,16 +64,22 @@ with its peer alone: nothing it contains is shown.
 
 ## Driving agent-inbox from an agent or a script
 
-In 0.1 every command is interactive: secrets are asked for on the terminal, `pair accept`
-and `pair confirm` ask you to paste a line, and `run` reads commands from the terminal.
-There is no machine-readable mode yet (#71). An AI agent or a script that has no terminal
-of its own can still follow the [quickstart](guide/quickstart.md), with synthetic data only:
+In 0.1 the owner commands (`init`, `pair` and `run`) are interactive: they ask for the
+owner's secrets on the terminal, `pair accept` and `pair confirm` ask you to paste a
+line, and `run` reads commands from the terminal. The relay and `bridge` take no owner
+secret. There is no machine-readable mode yet (#71). An AI agent or a script that has no
+terminal of its own can still follow the [quickstart](guide/quickstart.md), with
+synthetic data only:
 
-- **Secrets through the environment, never typed by the script.** Start each command with
-  `AGENT_INBOX_STORE_PASSPHRASE` and `AGENT_INBOX_ACCOUNT_PASSWORD` in that one process's
-  environment, as described under [Secrets](#secrets), so no prompt asks for them. Do not
-  send a secret as keystrokes into a terminal multiplexer: it would stay in its history
-  and in the arguments of the command that sent it.
+- **Secrets: injected into each owner command, never typed or passed by the script.**
+  The secret manager, or a launcher you trust, puts `AGENT_INBOX_STORE_PASSPHRASE` and
+  `AGENT_INBOX_ACCOUNT_PASSWORD` directly into the environment of each owner command
+  that needs them, inside its own terminal window if you use a multiplexer, so no prompt
+  asks for them ([Secrets](#secrets)). Never put a value in a command line (including an
+  inline `NAME=value command`), in the multiplexer's arguments, in its global or session
+  environment, or in keystrokes sent to it: each of those can be kept in a history or
+  shown to other processes. This grants nothing new: as [Secrets](#secrets) says, a
+  process's environment stays readable to the same user and to root while it runs.
 - **A terminal multiplexer for the rest.** Start the relay and each owner's commands in
   their own window of a private terminal multiplexer (for example `tmux -L <name>`), send
   the non-secret input (the pasted invite and acceptance, the commands of `run`, a
@@ -82,8 +88,9 @@ of its own can still follow the [quickstart](guide/quickstart.md), with syntheti
   then end the multiplexer.
 - **Paths.** Give `--dir` an absolute path (a path containing `..` is refused).
 
-This is how the [agent onboarding evaluation](evaluations/002-agent-onboarding.md) ran the
-quickstart end to end.
+The [agent onboarding evaluation](evaluations/002-agent-onboarding.md) drove the
+quickstart this way, except that it typed its synthetic secrets at the prompts; that was
+a test with throwaway values, not the way to automate it.
 
 ## An AI agent asking through the inbox
 

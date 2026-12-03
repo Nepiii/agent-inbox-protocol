@@ -1,9 +1,9 @@
 # Evaluation 002: can an agent adopt the protocol from the public docs alone?
 
-Status: run 1 done, 2026-12-03; fixes in progress; run 2 to follow once the fixes are
-live. Result of run 1: **yes, after one script fix**. A fresh agent completed the whole
-exchange from the website and the repository, but the relay would not start until it
-changed one line of a script.
+Status: run 1 done, 2026-12-03; fixes in progress; run 2 pending, to be run once the
+fixes are live. Result of run 1: **yes, but only after an undocumented change to the
+source**. A fresh agent completed the whole exchange from the website and the
+repository, after it changed a script in its clone because the relay would not start.
 
 ## What was tested
 
@@ -25,8 +25,9 @@ on one machine, with nothing but the public material.
 
 ## Run 1 (before the fixes)
 
-**Outcome.** The exchange completed in about 7 minutes of work, including a 1 min 38 s
-release build:
+**Outcome, as the agent reported it.** After its change to the clone's sandbox script
+(F1), the exchange completed in about 7 minutes of work, including a 1 min 38 s release
+build:
 
 - pairing;
 - an automatic `fact.lookup` answer;
@@ -38,14 +39,16 @@ A stale approval (`approve 1 2` after the edit) was refused as documented.
 
 **Path taken.** `/llms.txt` → `/docs/quickstart/` → `/docs/cli/` (secrets and the
 relay). The agent fetched the pages as HTML and converted them to text. It drove the
-relay and the two owners through a private `tmux` server and typed the synthetic
-secrets at the prompts.
+relay and the two owners through a private `tmux` server. It typed its synthetic,
+throwaway secrets at the prompts; that was the observed test path, not the recommended
+way to automate it (see the CLI reference, "Driving agent-inbox from an agent or a
+script").
 
 **Findings, worst first.**
 
 | # | Finding | Effect | Fix |
 |---|---|---|---|
-| F1 | `scripts/relay-sandbox.sh` mounted the sandbox's private `/tmp` after the relay and its directory, so for a project folder under `/tmp` the later mount hid them: `bwrap: Can't chdir to …/.relay/dev/default: No such file or directory`. | **Blocking.** The agent read the script and reordered the mounts (about 2 minutes); a less sandbox-aware agent would have stopped. | Script fix and a regression test, #72. |
+| F1 | With the project folder under `/tmp`, the local relay did not start. A startup failure only: nothing was exposed. | **Blocking.** The agent read the sandbox script and changed it in its clone, which no documentation describes; an agent that did not would have stopped there. | Fixed in the sandbox script, with a regression test, by #72. |
 | F2 | Every command asks for its secrets on the terminal, `pair accept` and `pair confirm` ask for a pasted line, and `run` reads commands from the terminal. Nothing says how an agent without a terminal drives that. | The main practical hurdle for an agent; this one knew `tmux`. | A section in the CLI reference, "Driving agent-inbox from an agent or a script": secrets through the environment, a private terminal multiplexer for the rest, absolute paths. A machine-readable mode is #71. |
 | F3 | `--dir` refuses a path containing `..`; the docs did not say so. | Under a minute: the error is clear. | The quickstart says to give an absolute path. |
 | F4 | The docs did not name where the build and the relay are downloaded from; the agent grepped the scripts to check them against its network rules. `info: skipping toolchain installation` read like nothing was installed. | A cautious agent cannot decide up front whether the build is allowed. | The quickstart names `static.rust-lang.org`, crates.io and the relay's GitHub releases, and says the `skipping` line is expected. |
