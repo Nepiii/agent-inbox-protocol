@@ -28,8 +28,10 @@ Before any credential is read:
      commit after the provenance floor up to the target, exactly one parent and exactly one
      merged pull request whose merge commit it is, into main of this repository, from a branch
      of this repository, opened by a team user ID;
-  5. the manifest and Worker module fetched at the target must match the blob IDs in the
-     target's Git tree, and the tar on standard input must hold exactly the manifest's files.
+  5. the manifest, Worker module and site/headers fetched at the target must match the blob
+     IDs in the target's Git tree; site/headers must also pass a strict grammar and header-name
+     allowlist (parse_site_headers), and only its canonical form is sent; and the tar on
+     standard input must hold exactly the manifest's files.
 Any failure, including GitHub being unreachable or rate-limited, refuses with nothing sent to
 Cloudflare and no state change.
 
@@ -79,6 +81,7 @@ INFISICAL = "/usr/bin/infisical"
 INFISICAL_DOMAIN = "https://app.infisical.com"
 MANIFEST_PATH = "site/dist-manifest.json"
 WORKER_PATH = "scripts/site-worker.mjs"
+HEADERS_PATH = "site/headers"
 PUBLISH_STEP = "script and assets"   # the uploader's only step that changes what the Worker serves
 MAX_INPUT = 64 * 1024 * 1024  # the whole standard input: command line, tar and any padding
 MAX_FILE = 16 * 1024 * 1024
@@ -399,26 +402,67 @@ def check_provenance(gh, config, sha, parents):
     print(f"aip-site-deploy: {sha[:12]} is pull request #{number}, opened by team member {login}")
 
 
+HEADERS_ALLOWED = ("Content-Security-Policy", "X-Content-Type-Options", "Referrer-Policy", "Permissions-Policy",
+                   "Strict-Transport-Security")
+HEADERS_MAX = 4096
+_HEADER_LINE = re.compile(r"  ([A-Za-z-]{1,64}): ([\x21-\x7e][\x20-\x7e]{0,1498}[\x21-\x7e]|[\x21-\x7e])")
+
+
+def parse_site_headers(data):
+    """site/headers, untrusted input to the credentialed process. Grammar, strictly:
+    ASCII, at most HEADERS_MAX bytes, LF line ends, ending with a newline; lines that are blank
+    or start with '#' are ignored; then exactly one rule line '/*', followed only by header lines
+    of exactly two spaces, a name from HEADERS_ALLOWED (exact spelling), ': ' and a value of
+    printable ASCII without leading or trailing space, each name at most once, at least one.
+    Anything else refuses. Returns [(name, value)] and the canonical text for Cloudflare, rebuilt
+    from what was parsed (comments never reach Cloudflare)."""
+    if not isinstance(data, bytes) or len(data) > HEADERS_MAX or not data.endswith(b"\n"):
+        raise Refused("site/headers must be at most 4096 bytes and end with a newline")
+    try:
+        text = data.decode("ascii")
+    except UnicodeDecodeError:
+        raise Refused("site/headers must be ASCII") from None
+    if "\r" in text or "\t" in text:
+        raise Refused("site/headers must use LF line ends and no tabs")
+    lines = [line for line in text.split("\n")[:-1] if line.strip() and not line.startswith("#")]
+    if not lines or lines[0] != "/*":
+        raise Refused("site/headers must have exactly one rule, '/*', first")
+    headers = []
+    for line in lines[1:]:
+        match = _HEADER_LINE.fullmatch(line)
+        if not match or match.group(1) not in HEADERS_ALLOWED:
+            raise Refused("site/headers has a line that is not an allowed header (only "
+                          + ", ".join(HEADERS_ALLOWED) + ")")
+        if match.group(1) in (name for name, _ in headers):
+            raise Refused(f"site/headers names {match.group(1)} twice")
+        headers.append((match.group(1), match.group(2)))
+    if not headers:
+        raise Refused("site/headers has no header")
+    return headers, "/*\n" + "".join(f"  {name}: {value}\n" for name, value in headers)
+
+
 def fetch_data(gh, target, tree, workdir):
-    """The manifest and Worker module at `target`, each matching its blob ID in the target's tree."""
+    """The manifest, Worker module and site headers at `target`, each matching its blob ID in the
+    target's tree. Returns the manifest's path, the Worker bytes and the canonical headers text."""
     listing = gh.json(f"git/trees/{tree}?recursive=1", limit=8 << 20)
     entries = listing.get("tree") if isinstance(listing, dict) else None
     if not isinstance(entries, list) or listing.get("truncated") is not False or listing.get("sha") != tree:
         raise Refused("the target's Git tree could not be read completely")
     blobs = {e.get("path"): e for e in entries if isinstance(e, dict)}
     out = {}
-    for path in (MANIFEST_PATH, WORKER_PATH):
+    for path in (MANIFEST_PATH, WORKER_PATH, HEADERS_PATH):
         entry = blobs.get(path)
         if not entry or entry.get("type") != "blob" or entry.get("mode") != "100644" \
                 or not isinstance(entry.get("sha"), str) or not SHA1_RE.fullmatch(entry["sha"]):
             raise Refused(f"the target has no regular file {path}")
-        data = gh.get(f"{gh.raw}/{gh.repo}/{target}/{path}", limit=MAX_FILE)
+        data = gh.get(f"{gh.raw}/{gh.repo}/{target}/{path}", limit=HEADERS_MAX if path == HEADERS_PATH else MAX_FILE)
         if git_blob_id(data) != entry["sha"]:
             raise Refused(f"{path} fetched at the target does not match the target's Git tree")
         out[path] = data
     manifest_path = workdir / "dist-manifest.json"
     manifest_path.write_bytes(out[MANIFEST_PATH])
-    return manifest_path, out[WORKER_PATH]
+    _, headers = parse_site_headers(out[HEADERS_PATH])
+    return manifest_path, out[WORKER_PATH], headers
 
 
 # ---------------------------------------------------------------- standard input
@@ -604,7 +648,7 @@ class _MaybeRecordedNotSent(Exception):
     """The publish phase may be on disk, but the publishing request was not sent."""
 
 
-def publish(uploader, client, files, worker, target, state, record, owner):
+def publish(uploader, client, files, worker, headers, target, state, record, owner):
     """Two durable phases. 'prepare' is recorded before Cloudflare is contacted: it covers only
     staging assets, which changes nothing live, so a later seat run may redo an attempt left in
     it. 'publish' is recorded and made durable before the publishing request is sent: from then
@@ -648,7 +692,7 @@ def publish(uploader, client, files, worker, target, state, record, owner):
         return None
 
     try:
-        uploader.deploy(client, files, worker=worker, message=f"aip-site-deploy {target} attempt {attempt}",
+        uploader.deploy(client, files, worker=worker, headers=headers, message=f"aip-site-deploy {target} attempt {attempt}",
                         before_publish=before_publish)
     except _NotSent:
         raise Failed(f"recording the publish phase of attempt {attempt}: the publishing request was not sent; nothing "
@@ -739,7 +783,7 @@ def run(stdin, *, config=CONFIG, lib=LIB, state=STATE, github_api=GITHUB_API, gi
         tree = chain[t][2] if t < len(chain) else gh.commit(target)[1]
         with tempfile.TemporaryDirectory(prefix="aip-site-deploy-") as tmp:
             work = Path(tmp)
-            manifest_path, worker = fetch_data(gh, target, tree, work)
+            manifest_path, worker, headers = fetch_data(gh, target, tree, work)
             try:
                 manifest = json.loads(manifest_path.read_text())
                 uploader.check_manifest(manifest)
@@ -757,7 +801,7 @@ def run(stdin, *, config=CONFIG, lib=LIB, state=STATE, github_api=GITHUB_API, gi
                   f"{gh.count} GitHub request(s)")
             api_token, account = credentials(config, state, infisical, uid)
             client = uploader.Client(cloudflare_api or uploader.API_BASE, api_token, account)
-            publish(uploader, client, files, worker, target, state, record, owner)
+            publish(uploader, client, files, worker, headers, target, state, record, owner)
     finally:
         os.close(lock)
 

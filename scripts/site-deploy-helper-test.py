@@ -43,6 +43,7 @@ REPO, REPO_ID, TEAM_ID, OUTSIDER_ID, FORK_ID = "Nepiii/agent-inbox-protocol", 14
 INFISICAL_TOKEN = "aip-test-infisical-" + "4be1c07d"   # synthetic
 MANIFEST = json.dumps({rel: hashlib.sha256(d).hexdigest() for rel, d in SITE.items()}).encode()
 WORKER = (SCRIPTS / "site-worker.mjs").read_bytes()
+HEADERS = (REPO_ROOT / "site" / "headers").read_bytes()
 OWNER = (os.geteuid(), os.getegid())
 
 
@@ -75,15 +76,17 @@ class FakeGitHub(http.server.BaseHTTPRequestHandler):
         cls.head = C2
 
     @classmethod
-    def add_commit(cls, commit, parents, number, manifest=MANIFEST, worker=WORKER):
+    def add_commit(cls, commit, parents, number, manifest=MANIFEST, worker=WORKER, headers=HEADERS):
         tree = sha("tree " + commit)
         cls.commits[commit] = {"sha": commit, "parents": [{"sha": p} for p in parents], "tree": {"sha": tree}}
         cls.trees[tree] = {"sha": tree, "truncated": False, "tree": [
             {"path": "site", "type": "tree", "mode": "040000", "sha": sha("site " + commit)},
             {"path": helper.MANIFEST_PATH, "type": "blob", "mode": "100644", "sha": blob_id(manifest)},
-            {"path": helper.WORKER_PATH, "type": "blob", "mode": "100644", "sha": blob_id(worker)}]}
+            {"path": helper.WORKER_PATH, "type": "blob", "mode": "100644", "sha": blob_id(worker)},
+            {"path": helper.HEADERS_PATH, "type": "blob", "mode": "100644", "sha": blob_id(headers)}]}
         cls.raw[(commit, helper.MANIFEST_PATH)] = manifest
         cls.raw[(commit, helper.WORKER_PATH)] = worker
+        cls.raw[(commit, helper.HEADERS_PATH)] = headers
         cls.pulls[commit] = [pr(number, commit)]
 
     def log_message(self, *args):
@@ -370,6 +373,56 @@ print(json.load(open({str(self.tmp / 'secrets.json')!r}))[sys.argv[3]])
         self.refused(self.body(C2), f"GitHub's record of commit {C2} is malformed")
 
     # ------------------------------------------------------------ data from the target
+
+    def test_site_headers_are_sent_in_canonical_form(self):
+        code, text = self.run_helper(self.body(BASE))
+        self.assertEqual(code, 0, text)
+        metadata, _ = self.published()
+        sent = metadata["assets"]["config"]["_headers"]
+        self.assertEqual(sent.splitlines()[0], "/*")
+        self.assertNotIn("#", sent)                                        # comments never reach Cloudflare
+        self.assertEqual([line.split(":", 1)[0].strip() for line in sent.splitlines()[1:]],
+                         ["Content-Security-Policy", "X-Content-Type-Options", "Referrer-Policy", "Permissions-Policy",
+                          "Strict-Transport-Security"])
+        self.assertEqual(metadata["assets"]["config"]["not_found_handling"], "404-page")   # the rest unchanged
+
+    def test_site_headers_must_pass_the_grammar_and_allowlist(self):
+        """site/headers is untrusted input to the credentialed process: anything outside the grammar
+        or the allowlist refuses before any credential is read."""
+        self.set_state(BASE)
+        good = b"/*\n  X-Content-Type-Options: nosniff\n"
+        cases = {
+            "set-cookie": (good + b"  Set-Cookie: a=b\n", "not an allowed header"),
+            "location": (good + b"  Location: https://example.com/\n", "not an allowed header"),
+            "link": (good + b"  Link: <https://example.com/x>; rel=preload\n", "not an allowed header"),
+            "lowercase name": (b"/*\n  x-content-type-options: nosniff\n", "not an allowed header"),
+            "another rule": (good + b"/docs/*\n  Referrer-Policy: no-referrer\n", "not an allowed header"),
+            "rule not first": (b"  X-Content-Type-Options: nosniff\n/*\n", "exactly one rule, '/*', first"),
+            "other rule": (b"/x/*\n  X-Content-Type-Options: nosniff\n", "exactly one rule, '/*', first"),
+            "duplicate": (good + b"  X-Content-Type-Options: nosniff\n", "names X-Content-Type-Options twice"),
+            "no header": (b"/*\n", "has no header"),
+            "tab indent": (b"/*\n\tX-Content-Type-Options: nosniff\n", "no tabs"),
+            "one space": (b"/*\n X-Content-Type-Options: nosniff\n", "not an allowed header"),
+            "crlf": (b"/*\r\n  X-Content-Type-Options: nosniff\r\n", "LF line ends"),
+            "header injection": (b"/*\n  X-Content-Type-Options: nosniff\x0bSet-Cookie: a\n", "not an allowed header"),
+            "non-ascii": ("/*\n  Referrer-Policy: nö\n".encode(), "must be ASCII"),
+            "trailing space": (b"/*\n  Referrer-Policy: no-referrer \n", "not an allowed header"),
+            "no final newline": (good[:-1], "end with a newline"),
+            "too large": (b"/*\n  Content-Security-Policy: " + b"a" * 4100 + b"\n", "too large"),
+        }
+        for name, (headers, needle) in cases.items():
+            with self.subTest(name=name):
+                FakeGitHub.reset()
+                FakeGitHub.add_commit(C2, [C1], 52, headers=headers)
+                self.refused(self.body(C2), needle)
+        FakeGitHub.reset()
+        tree = FakeGitHub.trees[sha("tree " + C2)]["tree"]
+        FakeGitHub.trees[sha("tree " + C2)]["tree"] = [e for e in tree if e["path"] != helper.HEADERS_PATH]
+        self.refused(self.body(C2), "has no regular file site/headers")
+        FakeGitHub.reset()
+        FakeGitHub.raw[(C2, helper.HEADERS_PATH)] = HEADERS.replace(b"max-age=31536000", b"max-age=1")
+        self.refused(self.body(C2), "site/headers fetched at the target does not match the target's Git tree")
+
 
     def test_manifest_and_worker_must_match_the_target_tree(self):
         self.set_state(BASE)

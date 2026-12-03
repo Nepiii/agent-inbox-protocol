@@ -70,6 +70,7 @@ and use no token.
    - A missing path must answer 404 with the reviewed 404 page.
    - Any script the host injects fails the check: Web Analytics, email obfuscation,
      Rocket Loader, Zaraz.
+   - Every response must carry each header in `site/headers` with exactly its value.
    - It prints the response headers. Reviewing those headers and the host-side settings
      is a separate step before an announcement; this check does not enforce a header
      policy.

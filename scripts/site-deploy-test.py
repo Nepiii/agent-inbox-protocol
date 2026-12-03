@@ -30,6 +30,20 @@ SITE = {"index.html": b"<!doctype html><title>Home</title><h1>Home</h1>",
         "_astro/app.js": b"export const x = 1;\n", "favicon.svg": b"<svg xmlns='http://www.w3.org/2000/svg'/>"}
 
 
+def _site_headers():
+    """The reviewed site/headers, parsed by the deploy helper, as the live site serves them."""
+    import importlib.machinery
+    import importlib.util
+    loader = importlib.machinery.SourceFileLoader("aip_site_deploy", str(SCRIPTS.parent / "deploy" / "aip-site-deploy"))
+    spec = importlib.util.spec_from_loader("aip_site_deploy", loader)
+    helper = importlib.util.module_from_spec(spec)
+    loader.exec_module(helper)
+    return helper.parse_site_headers((SCRIPTS.parent / "site" / "headers").read_bytes())[0]
+
+
+SITE_HEADERS = _site_headers()
+
+
 def parse_form(headers, body):
     msg = email.parser.BytesParser(policy=email.policy.HTTP).parsebytes(
         b"Content-Type: " + headers["Content-Type"].encode() + b"\r\n\r\n" + body)
@@ -127,7 +141,11 @@ class FakeSite(http.server.BaseHTTPRequestHandler):
         rel = "index.html" if path == "/" else path.lstrip("/") + ("index.html" if path.endswith("/") else "")
         file = FakeSite.dist / rel
         status, body = (200, file.read_bytes()) if file.is_file() else (404, (FakeSite.dist / "404.html").read_bytes())
-        headers = {"Content-Type": "text/html"}
+        headers = {"Content-Type": "text/html", **dict(SITE_HEADERS)}
+        if FakeSite.tamper == "no-csp":
+            del headers["Content-Security-Policy"]
+        if FakeSite.tamper == "weak-csp" and rel == "docs/index.html":
+            headers["Content-Security-Policy"] = "default-src *"
         if FakeSite.tamper == "beacon" and rel == "index.html":
             body = body + b'<script defer src="https://static.cloudflareinsights.com/beacon.min.js" data-cf-beacon="{}"></script>'
         if FakeSite.tamper == "cookie" and rel == "docs/index.html":
@@ -376,7 +394,9 @@ class PostDeployCheckTest(unittest.TestCase):
     def test_each_host_change_fails(self):
         for tamper, needle in (("beacon", "/: bytes differ from the reviewed build (Cloudflare Web Analytics beacon)"),
                                ("cookie", "/docs/: sets a cookie (__cf_bm)"),
-                               ("missing", "/_astro/app.js: HTTP 404, expected 200")):
+                               ("missing", "/_astro/app.js: HTTP 404, expected 200"),
+                               ("no-csp", "/: Content-Security-Policy is absent, not the reviewed value"),
+                               ("weak-csp", "/docs/: Content-Security-Policy is default-src *, not the reviewed value")):
             with self.subTest(tamper=tamper):
                 FakeSite.tamper = tamper
                 run = self.check()
