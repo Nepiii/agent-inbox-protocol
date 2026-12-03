@@ -178,6 +178,8 @@ print(json.load(open({str(self.tmp / 'secrets.json')!r}))[sys.argv[3]])
         FakeGitHub.reset()
         FakeCloudflare.requests, FakeCloudflare.stored, FakeCloudflare.fail = [], set(), None
         FakeCloudflare.extra_bucket_hash = FakeCloudflare.redirect_to = FakeCloudflare.delay_put = None
+        FakeCloudflare.bucket_mode = None
+        FakeCloudflare.statuses = {"session": 200, "bucket": 200, "final": 201, "script": 200}
         FakeCloudflare.active = []
         self.gh, gh_origin = fakes.serve(FakeGitHub)
         self.cf, cf_origin = fakes.serve(FakeCloudflare)
@@ -439,6 +441,32 @@ print(json.load(open({str(self.tmp / 'secrets.json')!r}))[sys.argv[3]])
                 self.assertIn("is unknown, and the request may still complete", text)
                 self.held(C2)
                 self.assertEqual(self.get_state()["confirmed"], BASE)
+
+    def test_accepted_but_not_applied_publish_holds(self):
+        """Review regression: 202 Accepted with success true on the script upload is not proof the
+        version was applied. The attempt is held, the prior commit stays confirmed, and a retry
+        sends no second publishing request. Staging 202s with a final 200 are the positive control."""
+        self.set_state(BASE)
+        FakeCloudflare.statuses = {"session": 200, "bucket": 202, "final": 201, "script": 202}
+        code, text = self.run_helper(self.body(C2))
+        self.assertEqual(code, 3, text)
+        self.assertIn("script and assets: HTTP 202, not successful", text)
+        attempt = self.held(C2)
+        self.assertEqual(self.get_state()["confirmed"], BASE)
+        self.assertEqual(FakeCloudflare.active, [])                    # accepted, not applied
+        FakeCloudflare.requests = []
+        (self.tmp / "infisical.log").unlink()
+        self.refused(self.body(C2), f"attempt {attempt} for {C2} has been held since")
+        self.assertEqual([r for r in FakeCloudflare.requests if r[0] == "PUT"], [])
+        self.assertEqual(self.held(C2), attempt)                        # the same attempt, unchanged
+        # positive control: staging answered with 202, the publishing request with 200
+        self.set_state(BASE)
+        FakeCloudflare.statuses = {"session": 200, "bucket": 202, "final": 201, "script": 200}
+        FakeCloudflare.requests, FakeCloudflare.stored = [], set()
+        code, text = self.run_helper(self.body(C2))
+        self.assertEqual(code, 0, text)
+        self.assertEqual(self.get_state(), helper.record_of(C2))
+        self.assertEqual(len(FakeCloudflare.active), 1)
 
     def test_held_attempts_block_every_deploy_until_the_owner_resolves(self):
         self.set_state(BASE)
