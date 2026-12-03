@@ -1,8 +1,8 @@
 # Agent Inbox Protocol
 
 A privacy-first protocol designed to let agents of different owners exchange
-authenticated, end-to-end encrypted requests and replies, with local rules deciding what
-may be answered before any private information is retrieved.
+authenticated, end-to-end encrypted requests and replies, with local rules deciding, for
+each request, what may be answered before anything private is looked up for it.
 
 **Status: 0.1 draft, local pilot only, not released.** The specification and a reviewed
 implementation are on the main branch: pairing, the encrypted exchange, the rule check
