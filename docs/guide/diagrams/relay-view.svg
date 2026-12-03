@@ -1,0 +1,51 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 680 400" role="img" aria-labelledby="t d" font-family="ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, Arial, sans-serif">
+  <title id="t">What the relay sees, and what stays encrypted</title>
+  <desc id="d">The relay sees the account names and their shared room, who sent each message and when, how many messages there are and how long each is, the agents' public keys and that they verified each other, the network address of each connection, and each agent's login to its relay account. Inside the end-to-end encryption, out of its reach, are the question and reply text, the project, the request type, the request ID, the outcome, the facts and their sources. Timing and message length can still hint at the outcome.</desc>
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0 0 L10 5 L0 10 z" fill="#0a1d66"/>
+    </marker>
+  </defs>
+  <rect width="680" height="400" rx="12" fill="#efe4cc"/>
+
+  <!-- the path -->
+  <rect x="24" y="30" width="150" height="44" rx="6" fill="#0a1d66"/>
+  <text x="99" y="57" text-anchor="middle" font-size="14" font-weight="600" fill="#f6efe0">Alice's agent</text>
+  <rect x="506" y="30" width="150" height="44" rx="6" fill="#0a1d66"/>
+  <text x="581" y="57" text-anchor="middle" font-size="14" font-weight="600" fill="#f6efe0">Bob's agent</text>
+  <circle cx="340" cy="52" r="36" fill="#efe4cc" stroke="#4b5580" stroke-width="1.5" stroke-dasharray="4 4"/>
+  <text x="340" y="57" text-anchor="middle" font-size="14" font-weight="600" fill="#17224d">Relay</text>
+  <line x1="174" y1="52" x2="300" y2="52" stroke="#0a1d66" stroke-width="2" marker-end="url(#a)"/>
+  <line x1="380" y1="52" x2="504" y2="52" stroke="#0a1d66" stroke-width="2" marker-end="url(#a)"/>
+  <line x1="340" y1="88" x2="340" y2="118" stroke="#4b5580" stroke-width="1.5" stroke-dasharray="3 4"/>
+  <text x="352" y="112" font-size="12" fill="#4b5580">each message, as the relay holds it</text>
+
+  <!-- visible -->
+  <rect x="24" y="124" width="306" height="222" rx="8" fill="#f6efe0" stroke="#1739b8" stroke-width="1.5"/>
+  <text x="44" y="152" font-size="14" font-weight="700" fill="#0a1d66">The relay sees</text>
+  <g font-size="13" fill="#17224d">
+    <text x="44" y="182">account names, their shared room</text>
+    <text x="44" y="206">who sent each message, and when</text>
+    <text x="44" y="230">how many messages, how long each is</text>
+    <text x="44" y="254">public keys, and that each agent</text>
+    <text x="44" y="272">verified the other</text>
+    <text x="44" y="296">the network address of each connection</text>
+    <text x="44" y="320">each agent's login to its relay account</text>
+  </g>
+
+  <!-- sealed -->
+  <rect x="350" y="124" width="306" height="222" rx="8" fill="#0a1d66"/>
+  <g fill="none" stroke="#f6efe0" stroke-width="1.8">
+    <rect x="370" y="141" width="14" height="11" rx="2"/>
+    <path d="M373 141 v-4 a4 4 0 0 1 8 0 v4"/>
+  </g>
+  <text x="392" y="152" font-size="14" font-weight="700" fill="#f6efe0">Encrypted end to end</text>
+  <g font-size="13" fill="#f6efe0">
+    <text x="370" y="182">the question and the reply text</text>
+    <text x="370" y="206">the project and the request type</text>
+    <text x="370" y="230">the request ID and the outcome</text>
+    <text x="370" y="254">the facts and their sources</text>
+  </g>
+
+  <text x="340" y="378" text-anchor="middle" font-size="12" fill="#4b5580">Timing and message length are not hidden: a refusal is short and fast, an approval slow.</text>
+</svg>

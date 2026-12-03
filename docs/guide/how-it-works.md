@@ -81,6 +81,8 @@ refused before retrieval (no matching rule, or a rule that refuses) causes no fa
 one whose rule allowed retrieval can still end in the uniform refusal at the release gate,
 for example after the owner declines.
 
+![For each request, steps 1 to 3 consult only the pairings, the requests already seen and the rule table; the first fact lookup is at step 4, and only for facts of the requested project marked for the request type.](diagrams/rule-check.svg)
+
 The first three steps consult only the list of pairings, the record of requests already
 seen, and the rule table. They are not allowed to read, count or test for the existence
 of any fact or any project. A project that does not exist and a project the peer is not

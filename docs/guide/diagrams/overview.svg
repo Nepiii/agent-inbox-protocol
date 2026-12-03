@@ -1,0 +1,46 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 290" role="img" aria-labelledby="t d" font-family="ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, Arial, sans-serif">
+  <title id="t">Pairing once, then encrypted messages through an untrusted relay</title>
+  <desc id="d">Two owners pair their agents once, by passing an invite and an acceptance to each other outside the protocol. After that, each request and each reply crosses the relay end-to-end encrypted. The relay is treated as untrusted. Each agent's keys and state, and the answering owner's rules and facts, are kept on that owner's machine.</desc>
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0 0 L10 5 L0 10 z" fill="#0a1d66"/>
+    </marker>
+    <marker id="m" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0 0 L10 5 L0 10 z" fill="#4b5580"/>
+    </marker>
+  </defs>
+  <rect width="720" height="290" rx="12" fill="#efe4cc"/>
+
+  <!-- pairing, outside the protocol -->
+  <text x="360" y="34" text-anchor="middle" font-size="13" fill="#4b5580">Once: the owners pass an invite and an acceptance themselves, outside the protocol</text>
+  <path d="M110 96 C 160 46, 560 46, 610 96" fill="none" stroke="#4b5580" stroke-width="1.5" stroke-dasharray="5 5" marker-start="url(#m)" marker-end="url(#m)"/>
+
+  <!-- the two machines -->
+  <rect x="20" y="100" width="180" height="150" rx="8" fill="none" stroke="#1739b8" stroke-width="1.5"/>
+  <text x="36" y="124" font-size="13" font-weight="600" fill="#4b5580">Alice's machine</text>
+  <rect x="36" y="134" width="148" height="44" rx="6" fill="#0a1d66"/>
+  <text x="110" y="161" text-anchor="middle" font-size="14" font-weight="600" fill="#f6efe0">Alice's agent</text>
+  <text x="36" y="206" font-size="12" fill="#17224d">her agent's keys and state</text>
+
+  <rect x="520" y="100" width="180" height="150" rx="8" fill="none" stroke="#1739b8" stroke-width="1.5"/>
+  <text x="536" y="124" font-size="13" font-weight="600" fill="#4b5580">Bob's machine</text>
+  <rect x="536" y="134" width="148" height="44" rx="6" fill="#0a1d66"/>
+  <text x="610" y="161" text-anchor="middle" font-size="14" font-weight="600" fill="#f6efe0">Bob's agent</text>
+  <text x="536" y="206" font-size="12" fill="#17224d">his agent's keys and state,</text>
+  <text x="536" y="224" font-size="12" fill="#17224d">his rules and his facts</text>
+
+  <!-- the relay -->
+  <circle cx="360" cy="156" r="42" fill="#efe4cc" stroke="#4b5580" stroke-width="1.5" stroke-dasharray="4 4"/>
+  <text x="360" y="153" text-anchor="middle" font-size="14" font-weight="600" fill="#17224d">Relay</text>
+  <text x="360" y="171" text-anchor="middle" font-size="11" fill="#4b5580">untrusted</text>
+
+  <!-- request and reply -->
+  <line x1="184" y1="146" x2="316" y2="146" stroke="#0a1d66" stroke-width="2" marker-end="url(#a)"/>
+  <line x1="404" y1="146" x2="534" y2="146" stroke="#0a1d66" stroke-width="2" marker-end="url(#a)"/>
+  <line x1="534" y1="168" x2="404" y2="168" stroke="#0a1d66" stroke-width="2" marker-end="url(#a)"/>
+  <line x1="316" y1="168" x2="186" y2="168" stroke="#0a1d66" stroke-width="2" marker-end="url(#a)"/>
+  <text x="250" y="138" text-anchor="middle" font-size="12" fill="#0a1d66">encrypted request</text>
+  <text x="470" y="190" text-anchor="middle" font-size="12" fill="#0a1d66">encrypted reply</text>
+
+  <text x="360" y="272" text-anchor="middle" font-size="12" fill="#4b5580">Every request and reply is end-to-end encrypted between the two agents.</text>
+</svg>
