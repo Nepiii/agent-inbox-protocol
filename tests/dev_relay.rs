@@ -710,6 +710,66 @@ fn nothing_in_the_relay_sandbox_reaches_the_network() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A project folder under /tmp works: the sandbox's private /tmp is mounted first, so the
+/// installed relay and the relay's directory, bound after it, stay visible inside. What the
+/// command writes to /tmp itself stays private. Fails if /tmp is mounted after the binds.
+#[test]
+fn the_relay_sandbox_works_for_a_project_under_tmp() {
+    let project = PathBuf::from("/tmp").join(format!("aip-sbx-project-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&project);
+    let scripts = project.join("scripts");
+    let relay = project.join(".relay/tuwunel");
+    let dir = project.join(".relay/dev/default");
+    for d in [&scripts, &relay, &dir] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    std::fs::copy(
+        repo().join("scripts/relay-sandbox.sh"),
+        scripts.join("relay-sandbox.sh"),
+    )
+    .unwrap();
+    std::fs::write(relay.join("synthetic-relay-marker"), "synthetic").unwrap();
+    let private = format!("/tmp/aip-sbx-private-{}", std::process::id());
+    let _ = std::fs::remove_file(&private);
+    let probe = format!(
+        "pwd; test -f {}/synthetic-relay-marker && echo relay-visible; echo x > {private} && echo tmp-written",
+        relay.display()
+    );
+    let inside = std::process::Command::new("/usr/bin/bash")
+        .arg(scripts.join("relay-sandbox.sh"))
+        .arg(&dir)
+        .args(["/usr/bin/bash", "-c", &probe])
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&inside.stdout).into_owned();
+    let _ = std::fs::remove_dir_all(&project);
+    assert!(
+        inside.status.success(),
+        "the sandbox did not run for a project under /tmp: {}",
+        String::from_utf8_lossy(&inside.stderr)
+    );
+    let canonical = std::fs::canonicalize("/tmp")
+        .unwrap()
+        .join(format!("aip-sbx-project-{}", std::process::id()));
+    assert!(
+        said.lines().next() == Some(canonical.join(".relay/dev/default").to_str().unwrap())
+            || said.lines().next() == Some(dir.to_str().unwrap()),
+        "not in its own directory: {said}"
+    );
+    assert!(
+        said.contains("relay-visible"),
+        "the installed relay is hidden: {said}"
+    );
+    assert!(
+        said.contains("tmp-written"),
+        "the private /tmp is not writable: {said}"
+    );
+    assert!(
+        !std::path::Path::new(&private).exists(),
+        "a write to /tmp inside the sandbox reached this machine's /tmp"
+    );
+}
+
 /// The running relay is in a network namespace of its own, not this machine's, for both
 /// launch paths.
 #[test]
