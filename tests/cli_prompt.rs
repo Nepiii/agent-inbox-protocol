@@ -4,7 +4,8 @@
 //! in the environment that `stty` (or any other process the program starts) inherits,
 //! also when one secret is injected and the other typed; and an injected value that is
 //! not valid text is refused by name, without being shown or prompted for.
-#![cfg(target_os = "linux")]
+// Also on macOS, where the owner runs the program in the two-machine pilot (#47).
+#![cfg(any(target_os = "linux", target_os = "macos"))]
 
 use std::{net::TcpListener, path::Path, process::Command};
 

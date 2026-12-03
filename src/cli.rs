@@ -615,7 +615,12 @@ async fn run_with<R: AsyncBufRead + Unpin, W: Write + Clone + 'static>(
         || format!("task-{}", ruma::TransactionId::new()),
     );
     // The endpoint is served only once everything else has started; it ends with `run`.
-    let _endpoint = match (endpoint, templates) {
+    // Off Linux there is no endpoint (#68): only `None` is possible, so the type is named.
+    #[cfg(target_os = "linux")]
+    type Served = crate::endpoint::Endpoint;
+    #[cfg(not(target_os = "linux"))]
+    type Served = std::convert::Infallible;
+    let _endpoint: Option<Served> = match (endpoint, templates) {
         (Some(endpoint), Some((templates, rejected))) => {
             #[cfg(target_os = "linux")]
             {

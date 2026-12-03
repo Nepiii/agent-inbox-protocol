@@ -1,14 +1,15 @@
 ---
-// The mark: a sealed envelope arriving in an inbox tray. The seal on the flap stands for the
-// encryption and the owner's approval: what is inside is opened and answered only on the
-// receiving owner's terms.
+// The mark: two owners' agents as ink spirals, the asking one smaller, joined by a single
+// thread that reaches the answering one at its inner ring (its owner's rules).
 interface Props { size?: number }
 const { size = 26 } = Astro.props;
 ---
-<svg width={size} height={size} viewBox="0 0 32 32" aria-hidden="true" focusable="false">
-  <rect x="8.5" y="4.5" width="15" height="11" rx="1.6" fill="none" stroke="currentColor" stroke-width="1.7" />
-  <path d="M8.9 5.4 L16 11 L23.1 5.4" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" />
-  <circle cx="16" cy="11.3" r="2.3" fill="currentColor" />
-  <path d="M4 17.5 H10.5 L12.6 21.5 H19.4 L21.5 17.5 H28 V25.5 A2.5 2.5 0 0 1 25.5 28 H6.5 A2.5 2.5 0 0 1 4 25.5 Z"
-        fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" />
+<svg width={size} height={size} viewBox="0 0 32 32" aria-hidden="true" focusable="false"
+     fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round">
+  <circle cx="9" cy="19" r="6" stroke-dasharray="2.4 2" />
+  <circle cx="9" cy="19" r="2.2" fill="currentColor" stroke="none" />
+  <circle cx="22.5" cy="13.5" r="7.5" />
+  <circle cx="22.5" cy="13.5" r="3.6" stroke-dasharray="2.1 1.7" />
+  <circle cx="22.5" cy="13.5" r="1.25" fill="currentColor" stroke="none" />
+  <path d="M11.4 17.2 C 14 13.6, 16.6 12.6, 18.9 13.1" />
 </svg>

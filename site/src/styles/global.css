@@ -79,7 +79,7 @@ a:hover { color: var(--ink-3); }
 .prose blockquote p { margin: .4em 0; }
 .prose p:has(> img[src^='/docs/diagrams/']) { overflow-x: auto; margin: 1.6em 0; }
 .prose img[src^='/docs/diagrams/'] { display: block; width: 100%; min-width: 600px; max-width: 720px; height: auto; }
-.prose code { font: .88em var(--mono); background: rgba(23, 57, 184, 0.08); padding: .1em .35em; border-radius: 3px; }
+.prose code { font: .88em var(--mono); background: rgba(23, 57, 184, 0.08); padding: .1em .35em; border-radius: 3px; overflow-wrap: anywhere; }
 .prose pre { background: var(--ink-3); color: var(--on-ink); padding: 16px; border-radius: var(--radius); overflow-x: auto; }
 .prose pre code { background: none; padding: 0; color: inherit; }
 .prose table { width: 100%; border-collapse: collapse; margin: 1.4em 0; font-size: .95rem; display: block; overflow-x: auto; }

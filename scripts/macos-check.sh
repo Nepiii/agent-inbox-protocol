@@ -1,0 +1,94 @@
+#!/usr/bin/env bash
+# The macOS build for the two-machine pilot (#47, #48): on an Apple silicon runner, the
+# tests that apply on macOS, the release program, checks of that program, and a tar that
+# holds only it. Run by CI on GitHub's arm64 macOS runner (.github/workflows/ci.yml).
+#
+# On macOS the program runs the owner's side only (`init`, `pair`, `run`): the agent
+# endpoint and the MCP bridge are Linux-only (#68), and the relay stays on Linux. The tests
+# here are the ones that do not need the Linux relay or its sandbox: the library's own,
+# the owner runtime, retrieval and release, the bundled SQLite's version and the secret
+# prompt on a real terminal. The path between two machines is tested in #48, not here.
+#
+# The SHA-256 printed here is of the program this job built. It lets whoever downloads
+# the artifact check that what they have is what this job made; it is not a signature,
+# a notarization or an attestation. The program is unsigned and not notarized.
+#
+# Usage: EXPECTED_HEAD=<commit> scripts/macos-check.sh
+set -euo pipefail
+cd "$(git rev-parse --show-toplevel)"
+fail() { echo "macos-check: $*" >&2; exit 1; }
+
+[ "$(uname -s)" = Darwin ] && [ "$(uname -m)" = arm64 ] || fail "needs macOS on Apple silicon (arm64)"
+[ -n "${EXPECTED_HEAD:-}" ] || fail "EXPECTED_HEAD is not set"
+
+# The checkout: exactly the expected commit, with nothing changed or added.
+echo "== checkout"
+head="$(git rev-parse HEAD)"
+[ "$head" = "$EXPECTED_HEAD" ] || fail "HEAD is $head, expected $EXPECTED_HEAD"
+[ -z "$(git status --porcelain --untracked-files=all)" ] || fail "the checkout is not clean"
+echo "HEAD $head, clean; macOS $(sw_vers -productVersion) $(uname -m)"
+
+# The advertised deployment target: the oldest macOS the program is built for. The tests
+# here run on the runner's own macOS (printed above), not on that oldest version.
+export MACOSX_DEPLOYMENT_TARGET=14.0
+
+echo "== toolchain"
+scripts/dev-toolchain.sh
+
+# Every suite listed runs, and runs tests: five suites (the library and four test files),
+# each with tests passed and none ignored or filtered out.
+echo "== tests that apply on macOS"
+suites=target/macos-tests.txt
+mkdir -p target
+scripts/cargo.sh test --locked --lib --test owner --test inbox --test release --test cli_prompt 2>&1 \
+  | tee "$suites"
+results="$(grep -E '^test result: ' "$suites" || true)"
+[ "$(printf '%s\n' "$results" | grep -c '^test result: ok\. [1-9][0-9]* passed; 0 failed; 0 ignored; 0 measured; 0 filtered out')" = 5 ] \
+  && [ "$(printf '%s\n' "$results" | grep -c .)" = 5 ] \
+  || fail "not all five suites ran tests with none ignored or filtered out"
+scripts/cargo.sh test --locked --features test-support --test sqlite_version -- --nocapture 2>/dev/null \
+  | grep -E '^linked SQLite ' || fail "the linked SQLite version was not reported"
+
+echo "== release build"
+scripts/cargo.sh build --locked --release --bin agent-inbox
+bin=target/release/agent-inbox
+archs="$(lipo -archs "$bin")"
+echo "architectures: $archs"
+[ "$archs" = arm64 ] || fail "the program is not arm64 only"
+minos="$(vtool -show-build "$bin" | awk '$1 == "minos" { print $2 }')"
+echo "minimum macOS (advertised deployment target): $minos"
+[ "$minos" = "$MACOSX_DEPLOYMENT_TARGET" ] || fail "minimum macOS is '$minos', expected $MACOSX_DEPLOYMENT_TARGET"
+"$bin" --help >/dev/null || fail "the program does not run"
+
+# As on Linux (scripts/rust-check.sh): the program as shipped has none of the test-only
+# entry points, and the test build that uses one does (control).
+control="$(scripts/cargo.sh test --locked --features test-support --test cli --no-run --message-format=json 2>/dev/null \
+  | python3 -I -c 'import json, sys
+for line in sys.stdin:
+    try:
+        m = json.loads(line)
+    except ValueError:
+        continue
+    if m.get("reason") == "compiler-artifact" and m.get("executable") and m["target"]["name"] == "cli":
+        print(m["executable"])')"
+scripts/test-only-scan.sh "$bin" "$control"
+
+# The tar: one regular file, agent-inbox, mode 755, no owner names and no macOS metadata
+# (no ._ files, no extended attributes). It is checked after it is written.
+echo "== artifact"
+out=target/macos-artifact
+rm -rf "$out"
+mkdir -p "$out/files"
+cp "$bin" "$out/files/agent-inbox"
+chmod 755 "$out/files/agent-inbox"
+COPYFILE_DISABLE=1 tar --format ustar --no-mac-metadata --no-xattrs --uid 0 --gid 0 --uname "" --gname "" \
+  -cf "$out/agent-inbox-macos-arm64.tar" -C "$out/files" agent-inbox
+listing="$(tar -tvf "$out/agent-inbox-macos-arm64.tar")"
+echo "$listing"
+[ "$(printf '%s\n' "$listing" | wc -l | tr -d ' ')" = 1 ] || fail "the tar holds more than one entry"
+case "$listing" in
+  -rwxr-xr-x*" agent-inbox") ;;
+  *) fail "the tar's entry is not the executable agent-inbox" ;;
+esac
+echo "agent-inbox sha256: $(shasum -a 256 "$out/files/agent-inbox" | cut -d' ' -f1)"
+echo "commit: $head"
