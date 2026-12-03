@@ -62,9 +62,9 @@ CI builds and tests the program on GitHub's Apple silicon runner, with macOS 14 
 advertised deployment target (the oldest macOS it is built for). Its tests run on that
 runner's own macOS version, which the job's log names, not on macOS 14. For each commit
 pushed to `main`, and only then, CI uploads the program as an artifact of that commit's
-`ci` run: a tar holding only `agent-inbox`, kept 14 days. The SHA-256 of the program is
-printed in the `macos` job's log. A pull request's build is never uploaded. If the
-artifact has expired, a re-run of that `main` commit's `ci` run builds the same commit
+`macos` workflow run: a tar holding only `agent-inbox`, kept 14 days. The SHA-256 of the
+program is printed in that run's log. A pull request's build is never uploaded. If the
+artifact has expired, a re-run of that `main` commit's `macos` run builds the same commit
 again.
 
 The program is **unsigned and not notarized**. The SHA-256 shows that the program you
@@ -79,7 +79,7 @@ for the pilot (`<commit>` below):
    commit, and its conclusion `success`:
 
    ```
-   gh run list -R Nepiii/agent-inbox-protocol --workflow ci --commit <commit> --event push \
+   gh run list -R Nepiii/agent-inbox-protocol --workflow macos --commit <commit> --event push \
      --json databaseId,headSha,event,conclusion
    ```
 
