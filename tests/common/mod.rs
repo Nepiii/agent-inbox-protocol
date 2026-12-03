@@ -26,6 +26,46 @@ pub struct Relay {
     pub launcher_pid: u32,
 }
 
+impl Relay {
+    /// Stops the Tuwunel relay the way an operator would (SIGTERM to the relay process
+    /// itself, its graceful shutdown) and returns once that process has exited and has
+    /// logged a clean shutdown, so that its files can be searched as a settled snapshot.
+    /// The pinned Tuwunel runs RocksDB with `manual_wal_flush=true` (its OPTIONS file):
+    /// while it runs, the latest writes can still be in its memory, and a graceful
+    /// shutdown writes them out. What the snapshot then holds is checked by the caller's
+    /// positive control, not assumed here. Tuwunel's "Received SIGTERM" and "Shutdown
+    /// complete." log lines are required: a stop that did not complete cleanly fails.
+    /// Signalling the sandbox (bwrap) instead would end the relay with SIGKILL, which is not
+    /// a clean stop. The optional Synapse relay is not stopped here (see below).
+    pub fn stop_cleanly(&self) {
+        // Only the pinned Tuwunel (the default and CI's relay) is stopped here; the
+        // optional Synapse path (AGENT_INBOX_TEST_RELAY=synapse) keeps its earlier behaviour.
+        if relay_is_synapse() {
+            return;
+        }
+        let pid = process::relay_pid_under(self.launcher_pid)
+            .expect("the relay process was not found under its launcher");
+        assert!(Command::new("kill")
+            .args(["-TERM", &pid.to_string()])
+            .status()
+            .unwrap()
+            .success());
+        // Waits for the event (the process is gone), not for a time; the bound only
+        // turns a hang into a failure.
+        let gone = (0..240).any(|_| {
+            std::thread::sleep(Duration::from_millis(250));
+            !Path::new(&format!("/proc/{pid}")).exists()
+        });
+        assert!(gone, "the relay did not exit within 60 s of SIGTERM");
+        let log = std::fs::read_to_string(self.dir.join("homeserver.log")).unwrap_or_default();
+        assert!(
+            log.contains("Received SIGTERM") && log.contains("Shutdown complete."),
+            "the relay did not log a clean shutdown; see {}/homeserver.log",
+            self.dir.display()
+        );
+    }
+}
+
 static RELAY: OnceLock<Relay> = OnceLock::new();
 
 fn repo() -> PathBuf {
@@ -835,6 +875,50 @@ pub fn files_under(dir: &Path) -> Vec<PathBuf> {
         }
     }
     out
+}
+
+/// Whether the tests' relay is the optional local Synapse (`AGENT_INBOX_TEST_RELAY=synapse`)
+/// rather than the pinned Tuwunel, the default and CI's relay.
+pub fn relay_is_synapse() -> bool {
+    std::env::var("AGENT_INBOX_TEST_RELAY").as_deref() == Ok("synapse")
+}
+
+/// The positive control of a search of what the tests' relay stored: `needle` is found in
+/// a readable regular file of that relay's database. See [`found_in_store`].
+pub fn found_in_database(relay_dir: &Path, needle: &str) -> bool {
+    found_in_store(relay_dir, needle, relay_is_synapse())
+}
+
+/// `needle` is in a readable regular file of the relay's database, by backend:
+/// - Tuwunel: any file under `<relay_dir>/db`, its RocksDB directory;
+/// - Synapse: its SQLite database `<relay_dir>/homeserver.db` and that database's own
+///   companion files beside it (`-wal`, `-journal`, `-shm`).
+///
+/// A hit anywhere else (a log, the configuration, or the other backend's layout) does not
+/// count: the control is about what the database holds.
+pub fn found_in_store(relay_dir: &Path, needle: &str, synapse: bool) -> bool {
+    let files: Vec<PathBuf> = if synapse {
+        [
+            "homeserver.db",
+            "homeserver.db-wal",
+            "homeserver.db-journal",
+            "homeserver.db-shm",
+        ]
+        .iter()
+        .map(|name| relay_dir.join(name))
+        .collect()
+    } else {
+        let db = relay_dir.join("db");
+        if db.is_dir() {
+            files_under(&db)
+        } else {
+            Vec::new()
+        }
+    };
+    files.iter().any(|path| {
+        std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file())
+            && std::fs::read(path).is_ok_and(|bytes| contains(&bytes, needle))
+    })
 }
 
 pub fn contains(haystack: &[u8], needle: &str) -> bool {
