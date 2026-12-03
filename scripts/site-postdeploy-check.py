@@ -6,9 +6,10 @@ e.g. docs/index.html as /docs/) with no cookies and no compression, without foll
 redirects, and require: status 200, the exact reviewed bytes (SHA-256), and no Set-Cookie.
 A missing path must answer 404 with the reviewed 404 page. Anything the host adds to a page
 (an analytics beacon, email obfuscation, Rocket Loader, any other script) changes the bytes
-and fails; known injections are named. Every response must also carry each header of the
-reviewed site/headers with exactly its value (parsed with the deploy helper's own
-parse_site_headers). The response headers are reported for review.
+and fails; known injections are named. Each checked path (every manifest file, and the
+missing path's custom 404) must also carry each header listed in the reviewed site/headers
+with exactly its value (parsed with the deploy helper's own parse_site_headers). Headers not
+listed there are not enforced; they are reported for manual review with the host settings.
 
 Usage: site-postdeploy-check.py [ORIGIN [MANIFEST DIST [HEADERS]]]   (default https://agentinboxprotocol.com
 and the repository's site/dist-manifest.json and site/dist; a loopback http origin and other
@@ -145,8 +146,8 @@ def main(argv):
         return 1
     print(f"site postdeploy check: {len(checks)} path(s) serve the reviewed bytes exactly "
           f"(manifest sha256 {hashlib.sha256(manifest_path.read_bytes()).hexdigest()}); "
-          f"the missing path gives the reviewed 404 page; no cookie set; every response carries the "
-          f"{len(expected_headers)} reviewed header(s) exactly")
+          f"the missing path gives the reviewed 404 page; no cookie set; each checked path carries the "
+          f"{len(expected_headers)} header(s) listed in site/headers exactly")
     return 0
 
 

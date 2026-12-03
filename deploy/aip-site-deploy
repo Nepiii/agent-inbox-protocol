@@ -406,6 +406,11 @@ HEADERS_ALLOWED = ("Content-Security-Policy", "X-Content-Type-Options", "Referre
                    "Strict-Transport-Security")
 HEADERS_MAX = 4096
 _HEADER_LINE = re.compile(r"  ([A-Za-z-]{1,64}): ([\x21-\x7e][\x20-\x7e]{0,1498}[\x21-\x7e]|[\x21-\x7e])")
+# Cloudflare's _headers syntax substitutes placeholders taken from the matched URL into values
+# (":splat", and named ones such as ":name"; Workers static assets "Headers", "Match a path").
+# Values here are literal, as reviewed and as both checks compare them: a ':' directly followed
+# by a letter or '_' is refused. URLs ("https://...") and CSP sources such as "data:" still pass.
+_PLACEHOLDER = re.compile(r":[A-Za-z_]")
 
 
 def parse_site_headers(data):
@@ -413,7 +418,9 @@ def parse_site_headers(data):
     ASCII, at most HEADERS_MAX bytes, LF line ends, ending with a newline; lines that are blank
     or start with '#' are ignored; then exactly one rule line '/*', followed only by header lines
     of exactly two spaces, a name from HEADERS_ALLOWED (exact spelling), ': ' and a value of
-    printable ASCII without leading or trailing space, each name at most once, at least one.
+    printable ASCII without leading or trailing space and without a placeholder (':' followed by
+    a letter or '_', which Cloudflare would expand from the URL), each name at most once, at
+    least one.
     Anything else refuses. Returns [(name, value)] and the canonical text for Cloudflare, rebuilt
     from what was parsed (comments never reach Cloudflare)."""
     if not isinstance(data, bytes) or len(data) > HEADERS_MAX or not data.endswith(b"\n"):
@@ -435,6 +442,9 @@ def parse_site_headers(data):
                           + ", ".join(HEADERS_ALLOWED) + ")")
         if match.group(1) in (name for name, _ in headers):
             raise Refused(f"site/headers names {match.group(1)} twice")
+        if _PLACEHOLDER.search(match.group(2)):
+            raise Refused(f"site/headers: the {match.group(1)} value holds a placeholder (':' then a letter); "
+                          "values are literal")
         headers.append((match.group(1), match.group(2)))
     if not headers:
         raise Refused("site/headers has no header")

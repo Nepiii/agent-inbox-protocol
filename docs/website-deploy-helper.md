@@ -43,8 +43,11 @@ the rules are code, not a policy someone has to remember.
   Anything else refuses, including `Set-Cookie`, `Location` or `Link`. Only the parsed
   lines are sent, as `assets.config._headers`, never the file's comments. A change to the
   headers is an ordinary reviewed release. The browser check loads every page with them
-  and fails on any Content-Security-Policy violation. The post-deploy check requires every
-  live response to carry each header exactly.
+  and fails on any Content-Security-Policy violation. The post-deploy check requires each
+  checked path (every manifest file and the custom 404) to carry each header listed in the
+  file with exactly its value. Header values are literal: Cloudflare's placeholder syntax
+  (`:splat`, `:name`) is refused. The file is an allowlist, not a required baseline: a
+  header left out of it is simply not sent.
 
 All the GitHub checks use the public API without a credential: verified TLS, no proxy,
 no redirects, and a bounded number and size of requests. If GitHub is unreachable or
@@ -223,9 +226,9 @@ rerun step 6 with the new one, then revoke the old one in Infisical.
 
 A second, separate Cloudflare token lets the seats change the zone's own settings, such as
 "Always Use HTTPS" and Network Error Logging, without you.
-- **Name:** `CLOUDFLARE_ZONE_TOKEN`, in Infisical `comms` / `dev` / `/runtime`. Seats
-  receive it only through the approved injector (`comms-inject`), into the environment of
-  the one process that calls the API, never in arguments, files or logs.
+- **Delivery:** it is kept in the project's secret store. A seat receives it only through
+  the approved delivery path, into the environment of the one process that calls the API,
+  never in arguments, files or logs.
 - **Scope:** `Zone Settings: Edit` and `Zone: Read`, on the zone `agentinboxprotocol.com`
   only, with a 90-day expiry.
 - **What it may change:** the settings of this one zone. It cannot touch the Worker, its

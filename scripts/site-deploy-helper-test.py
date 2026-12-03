@@ -409,12 +409,25 @@ print(json.load(open({str(self.tmp / 'secrets.json')!r}))[sys.argv[3]])
             "trailing space": (b"/*\n  Referrer-Policy: no-referrer \n", "not an allowed header"),
             "no final newline": (good[:-1], "end with a newline"),
             "too large": (b"/*\n  Content-Security-Policy: " + b"a" * 4100 + b"\n", "too large"),
+            "splat placeholder": (b"/*\n  Referrer-Policy: :splat\n", "holds a placeholder"),
+            "named placeholder": (b"/*\n  Content-Security-Policy: default-src :name\n", "holds a placeholder"),
+            "placeholder in a URL": (b"/*\n  Content-Security-Policy: img-src https://x.example/:_x\n",
+                                     "holds a placeholder"),
         }
         for name, (headers, needle) in cases.items():
             with self.subTest(name=name):
                 FakeGitHub.reset()
                 FakeGitHub.add_commit(C2, [C1], 52, headers=headers)
                 self.refused(self.body(C2), needle)
+        # literal URLs and scheme sources still pass
+        FakeGitHub.reset()
+        FakeGitHub.add_commit(C2, [C1], 52, headers=b"/*\n  Content-Security-Policy: default-src 'self'; "
+                              b"img-src 'self' data: https://x.example:8443/a\n")
+        self.set_state(BASE)
+        self.assertEqual(self.run_helper(self.body(C2))[0], 0)
+        self.set_state(BASE)
+        FakeCloudflare.requests = []
+        (self.tmp / "infisical.log").unlink()
         FakeGitHub.reset()
         tree = FakeGitHub.trees[sha("tree " + C2)]["tree"]
         FakeGitHub.trees[sha("tree " + C2)]["tree"] = [e for e in tree if e["path"] != helper.HEADERS_PATH]
