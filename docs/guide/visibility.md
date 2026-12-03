@@ -24,7 +24,8 @@ Matrix homeserver. The design treats it as untrusted, both for content and for i
 | Who sent each message, and when | Any field naming the project, the request type, the request ID or the outcome |
 | How many messages there are and how long each encrypted message is | Where facts came from, the facts themselves, the rules, the approval records |
 | The public keys of each agent, and that each agent has verified the other | Private keys |
-| The network addresses of both agents | The invite and acceptance, which the owners pass outside the protocol |
+| The network address of each connection it receives | The invite and acceptance, which the owners pass outside the protocol |
+| Each agent's login to its relay account: the account password and then an access token (plain HTTP on one machine; across two machines, an SSH tunnel protects the connection between the machines, and on each end it is still plain HTTP (the intended two-machine setup, to be tested by #48)) | The store passphrase |
 
 So the relay learns **who talks to whom, how often and when**. The design accepts this
 for 0.1. It also notes that message length can hint at the outcome, because a refusal is
@@ -90,7 +91,19 @@ Specified in: protocol section 8.6; threat model 3.3.
 ## What is out of scope
 
 The design assumes each owner's own machine is trusted by that owner. Whoever holds an
-agent's local store and its passphrase can act as that agent. A compromised owner machine
+agent's local store and its passphrase can act as that agent.
+
+What an agent keeps on disk, in its directory (made for its owner only, mode 700):
+
+- **Plain JSON, protected only by the directory's permissions:** `config.json` (relay,
+  user ID, device ID), `rules.json`, `facts.json`, `markers.json`, `templates.json` if
+  used, and `state.json` (pairings, replay and sync state, and `state.json.tmp` while it
+  is written or if a write was interrupted). Anyone who can act as the owner's account can read them, including any
+  program run under that account.
+- **Encrypted with the passphrase:** the Matrix crypto store in `crypto/`, whose stored key material and queued outgoing records the library encrypts with the passphrase (the database itself is not an encrypted volume).
+- **Not written by the program:** held replies, approvals, the passphrase, the account
+  password and the access token. This is not a promise about swap, crash reports, backups
+  or recorded terminals. A compromised owner machine
 is outside what the protocol protects against; the other owner's only remedy is to revoke
 the pairing.
 
