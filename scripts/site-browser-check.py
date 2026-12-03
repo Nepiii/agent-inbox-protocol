@@ -48,6 +48,7 @@ Usage: loopback-only.sh site-browser-check.py [--no-site-headers] DIST_DIR   (CH
 Exit 0 clean, 1 findings, 2 the instrument could not run or failed its control.
 """
 import errno
+import fcntl
 import functools
 import html
 import http.server
@@ -215,17 +216,26 @@ class Pipe:
     def __init__(self, chrome, flags):
         cmd_r, self.write = os.pipe()
         self.read, res_w = os.pipe()
+        # The child's ends move to descriptors 10 and up before the launch, so the redirections
+        # below never read from or close 3 or 4, whatever numbers os.pipe() returned.
+        cmd_r, res_w = (Pipe._high(fd) for fd in (cmd_r, res_w))
         os.set_blocking(self.write, False)
         os.set_blocking(self.read, False)
         self.buffer, self.next_id = b"", 0
-        # The child's fds 3 and 4 are set by explicit redirections in a shell that then execs the
+        # The child's fds 3 and 4 are set by explicit redirections in bash (multi-digit fds) that then execs the
         # browser: no Python code runs in the forked child (no preexec_fn).
         shell = f"exec 3<&{cmd_r} 4>&{res_w} {cmd_r}<&- {res_w}>&- \"$@\""
-        self.proc = subprocess.Popen(["/bin/sh", "-c", shell, "sh", chrome, *flags, "--remote-debugging-pipe",
+        self.proc = subprocess.Popen(["/bin/bash", "-c", shell, "bash", chrome, *flags, "--remote-debugging-pipe",
                                       "about:blank"], pass_fds=(cmd_r, res_w),
                                      stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         os.close(cmd_r)
         os.close(res_w)
+
+    @staticmethod
+    def _high(fd):
+        high = fcntl.fcntl(fd, fcntl.F_DUPFD_CLOEXEC, 10)
+        os.close(fd)
+        return high
 
     def call(self, method, params=None, session=None, timeout=30):
         deadline = time.monotonic() + timeout

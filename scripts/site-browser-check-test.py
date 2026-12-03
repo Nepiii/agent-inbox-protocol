@@ -116,7 +116,51 @@ def silent_browser_checks():
                 failures.append(f"{name} browser: call failed after {failed_after:.1f} s, closed after {closed_after:.1f} s")
             print(f"{'ok' if not failures else 'FAIL'}: {name} browser: the call failed after {failed_after:.1f} s, "
                   f"closed after {closed_after:.1f} s")
+    failures += round_trip_check()
     return failures
+
+
+# A fake browser that answers one DevTools command correctly: reads fd 3 up to the NUL, writes
+# the matching reply on fd 4, then waits to be closed.
+FAKE_BROWSER = """import json, os, sys, time
+buf = b""
+while b"\\0" not in buf:
+    chunk = os.read(3, 65536)
+    if not chunk:
+        sys.exit(1)
+    buf += chunk
+msg = json.loads(buf.split(b"\\0", 1)[0])
+os.write(4, json.dumps({"id": msg["id"], "result": {"product": "fake"}}).encode() + b"\\0")
+time.sleep(30)
+"""
+ROUND_TRIP = """import importlib.machinery, importlib.util, os, sys
+fds = sorted(int(n) for n in os.listdir("/proc/self/fd"))
+loader = importlib.machinery.SourceFileLoader("c", sys.argv[1])
+spec = importlib.util.spec_from_loader("c", loader)
+check = importlib.util.module_from_spec(spec)
+loader.exec_module(check)
+pipe = check.Pipe(sys.argv[2], [])
+try:
+    print("fds-before", fds, "reply", pipe.call("Browser.getVersion", timeout=10))
+finally:
+    pipe.close(grace=1)
+"""
+
+
+def round_trip_check():
+    """A successful command and reply through the pipe, from a fresh process whose first free
+    descriptors are 3 and 4 (the numbers the browser's channel uses)."""
+    with tempfile.TemporaryDirectory() as tmp:
+        fake = Path(tmp) / "browser.py"
+        fake.write_text(FAKE_BROWSER)
+        launcher = Path(tmp) / "browser"
+        launcher.write_text(f"#!/bin/sh\nexec {sys.executable} -I {fake}\n")
+        launcher.chmod(0o700)
+        run = subprocess.run([sys.executable, "-I", "-c", ROUND_TRIP, str(CHECK), str(launcher)],
+                             capture_output=True, text=True, timeout=60, close_fds=True)
+        ok = run.returncode == 0 and "'product': 'fake'" in run.stdout and "fds-before [0, 1, 2" in run.stdout
+        print(f"{'ok' if ok else 'FAIL'}: round trip from a fresh process: {run.stdout.strip()[:120]}")
+        return [] if ok else [f"round trip: {run.stdout[-300:]} {run.stderr[-300:]}"]
 
 
 def main():
