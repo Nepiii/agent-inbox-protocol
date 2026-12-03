@@ -8,6 +8,7 @@ export const SITE = {
 };
 
 export const NAV = [
+  { href: '/docs/', label: 'Docs' },
   { href: '/docs/how-it-works/', label: 'How it works' },
   { href: '/docs/visibility/', label: 'Who sees what' },
   { href: '/docs/limits/', label: 'Limits' },

@@ -200,7 +200,23 @@ def load(chrome, url, work):
     return {"requests": requests, "cookie_headers": cookie_headers,
             "probe": json.loads(html.unescape(probe.group(1))) if probe else None,
             "title": html.unescape(title.group(1)).strip() if title else None,
-            "cookie_rows": rows, "served": list(Handler.served)}
+            "cookie_rows": rows, "served": list(Handler.served), "dom": run.stdout}
+
+
+def check_docs_search(chrome, origin, work, dist):
+    """The documentation search runs in the page under the site's headers: /docs/?q=... must
+    fetch the same-origin index and render results linking into the docs."""
+    if not (dist / "docs" / "search.json").is_file():
+        return []
+    got = load(chrome, origin + "/docs/?q=relay", work)
+    problems = []
+    if ("/docs/search.json", 200) not in got["served"]:
+        problems.append("docs search: the same-origin index /docs/search.json was not fetched")
+    if not re.search(r'<ol class="results[^"]*"[^>]*>\s*<li><a href="/docs/', got["dom"]):
+        problems.append("docs search: /docs/?q=relay rendered no results")
+    for violation in (got["probe"] or {}).get("csp", []):
+        problems.append(f"docs search: Content-Security-Policy violation: {violation}")
+    return problems
 
 
 def foreign(requests, origin):
@@ -309,6 +325,10 @@ def main():
                         problems.append(f"{page}: {len(got['cookie_rows'])} cookie(s) in the browser's cookie database")
                     if page == "index.html" and not any("/_astro/ink-field" in u for u in got["requests"]):
                         problems.append("index.html: the deferred ink-field code was not loaded, so late requests were not observed")
+                    if b"<pre" in (dist / page).read_bytes() and b"data-docs-search" in (dist / page).read_bytes() \
+                            and 'class="copy"' not in got["dom"]:
+                        problems.append(f"{page}: the documentation copy buttons were not added")
+                problems += check_docs_search(chrome, origin, work, dist)
             finally:
                 server.shutdown()
     except InstrumentFailure as exc:

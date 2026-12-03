@@ -12,7 +12,12 @@ export default defineConfig({
   site,
   output: 'static',
   // Records which modules went into which output, for scripts/check-build.mjs.
-  vite: { plugins: [provenancePlugin(fileURLToPath(new URL('.', import.meta.url)))] },
+  // assetsInlineLimit 0: every client script is its own same-origin file, never inlined into a
+  // page, so the Content-Security-Policy (script-src 'self', site/headers) allows it.
+  vite: {
+    plugins: [provenancePlugin(fileURLToPath(new URL('.', import.meta.url)))],
+    build: { assetsInlineLimit: 0 },
+  },
   trailingSlash: 'always',
   // No runtime or build-time image processing: images are committed as files.
   image: { service: passthroughImageService() },
