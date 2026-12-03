@@ -43,6 +43,7 @@ REPO, REPO_ID, TEAM_ID, OUTSIDER_ID, FORK_ID = "Nepiii/agent-inbox-protocol", 14
 INFISICAL_TOKEN = "aip-test-infisical-" + "4be1c07d"   # synthetic
 MANIFEST = json.dumps({rel: hashlib.sha256(d).hexdigest() for rel, d in SITE.items()}).encode()
 WORKER = (SCRIPTS / "site-worker.mjs").read_bytes()
+HEADERS = (REPO_ROOT / "site" / "headers").read_bytes()
 OWNER = (os.geteuid(), os.getegid())
 
 
@@ -75,15 +76,17 @@ class FakeGitHub(http.server.BaseHTTPRequestHandler):
         cls.head = C2
 
     @classmethod
-    def add_commit(cls, commit, parents, number, manifest=MANIFEST, worker=WORKER):
+    def add_commit(cls, commit, parents, number, manifest=MANIFEST, worker=WORKER, headers=HEADERS):
         tree = sha("tree " + commit)
         cls.commits[commit] = {"sha": commit, "parents": [{"sha": p} for p in parents], "tree": {"sha": tree}}
         cls.trees[tree] = {"sha": tree, "truncated": False, "tree": [
             {"path": "site", "type": "tree", "mode": "040000", "sha": sha("site " + commit)},
             {"path": helper.MANIFEST_PATH, "type": "blob", "mode": "100644", "sha": blob_id(manifest)},
-            {"path": helper.WORKER_PATH, "type": "blob", "mode": "100644", "sha": blob_id(worker)}]}
+            {"path": helper.WORKER_PATH, "type": "blob", "mode": "100644", "sha": blob_id(worker)},
+            {"path": helper.HEADERS_PATH, "type": "blob", "mode": "100644", "sha": blob_id(headers)}]}
         cls.raw[(commit, helper.MANIFEST_PATH)] = manifest
         cls.raw[(commit, helper.WORKER_PATH)] = worker
+        cls.raw[(commit, helper.HEADERS_PATH)] = headers
         cls.pulls[commit] = [pr(number, commit)]
 
     def log_message(self, *args):
@@ -178,6 +181,8 @@ print(json.load(open({str(self.tmp / 'secrets.json')!r}))[sys.argv[3]])
         FakeGitHub.reset()
         FakeCloudflare.requests, FakeCloudflare.stored, FakeCloudflare.fail = [], set(), None
         FakeCloudflare.extra_bucket_hash = FakeCloudflare.redirect_to = FakeCloudflare.delay_put = None
+        FakeCloudflare.bucket_mode = None
+        FakeCloudflare.statuses = {"session": 200, "bucket": 200, "final": 201, "script": 200}
         FakeCloudflare.active = []
         self.gh, gh_origin = fakes.serve(FakeGitHub)
         self.cf, cf_origin = fakes.serve(FakeCloudflare)
@@ -369,6 +374,69 @@ print(json.load(open({str(self.tmp / 'secrets.json')!r}))[sys.argv[3]])
 
     # ------------------------------------------------------------ data from the target
 
+    def test_site_headers_are_sent_in_canonical_form(self):
+        code, text = self.run_helper(self.body(BASE))
+        self.assertEqual(code, 0, text)
+        metadata, _ = self.published()
+        sent = metadata["assets"]["config"]["_headers"]
+        self.assertEqual(sent.splitlines()[0], "/*")
+        self.assertNotIn("#", sent)                                        # comments never reach Cloudflare
+        self.assertEqual([line.split(":", 1)[0].strip() for line in sent.splitlines()[1:]],
+                         ["Content-Security-Policy", "X-Content-Type-Options", "Referrer-Policy", "Permissions-Policy",
+                          "Strict-Transport-Security"])
+        self.assertEqual(metadata["assets"]["config"]["not_found_handling"], "404-page")   # the rest unchanged
+
+    def test_site_headers_must_pass_the_grammar_and_allowlist(self):
+        """site/headers is untrusted input to the credentialed process: anything outside the grammar
+        or the allowlist refuses before any credential is read."""
+        self.set_state(BASE)
+        good = b"/*\n  X-Content-Type-Options: nosniff\n"
+        cases = {
+            "set-cookie": (good + b"  Set-Cookie: a=b\n", "not an allowed header"),
+            "location": (good + b"  Location: https://example.com/\n", "not an allowed header"),
+            "link": (good + b"  Link: <https://example.com/x>; rel=preload\n", "not an allowed header"),
+            "lowercase name": (b"/*\n  x-content-type-options: nosniff\n", "not an allowed header"),
+            "another rule": (good + b"/docs/*\n  Referrer-Policy: no-referrer\n", "not an allowed header"),
+            "rule not first": (b"  X-Content-Type-Options: nosniff\n/*\n", "exactly one rule, '/*', first"),
+            "other rule": (b"/x/*\n  X-Content-Type-Options: nosniff\n", "exactly one rule, '/*', first"),
+            "duplicate": (good + b"  X-Content-Type-Options: nosniff\n", "names X-Content-Type-Options twice"),
+            "no header": (b"/*\n", "has no header"),
+            "tab indent": (b"/*\n\tX-Content-Type-Options: nosniff\n", "no tabs"),
+            "one space": (b"/*\n X-Content-Type-Options: nosniff\n", "not an allowed header"),
+            "crlf": (b"/*\r\n  X-Content-Type-Options: nosniff\r\n", "LF line ends"),
+            "header injection": (b"/*\n  X-Content-Type-Options: nosniff\x0bSet-Cookie: a\n", "not an allowed header"),
+            "non-ascii": ("/*\n  Referrer-Policy: nö\n".encode(), "must be ASCII"),
+            "trailing space": (b"/*\n  Referrer-Policy: no-referrer \n", "not an allowed header"),
+            "no final newline": (good[:-1], "end with a newline"),
+            "too large": (b"/*\n  Content-Security-Policy: " + b"a" * 4100 + b"\n", "too large"),
+            "splat placeholder": (b"/*\n  Referrer-Policy: :splat\n", "holds a placeholder"),
+            "named placeholder": (b"/*\n  Content-Security-Policy: default-src :name\n", "holds a placeholder"),
+            "placeholder in a URL": (b"/*\n  Content-Security-Policy: img-src https://x.example/:_x\n",
+                                     "holds a placeholder"),
+        }
+        for name, (headers, needle) in cases.items():
+            with self.subTest(name=name):
+                FakeGitHub.reset()
+                FakeGitHub.add_commit(C2, [C1], 52, headers=headers)
+                self.refused(self.body(C2), needle)
+        # literal URLs and scheme sources still pass
+        FakeGitHub.reset()
+        FakeGitHub.add_commit(C2, [C1], 52, headers=b"/*\n  Content-Security-Policy: default-src 'self'; "
+                              b"img-src 'self' data: https://x.example:8443/a\n")
+        self.set_state(BASE)
+        self.assertEqual(self.run_helper(self.body(C2))[0], 0)
+        self.set_state(BASE)
+        FakeCloudflare.requests = []
+        (self.tmp / "infisical.log").unlink()
+        FakeGitHub.reset()
+        tree = FakeGitHub.trees[sha("tree " + C2)]["tree"]
+        FakeGitHub.trees[sha("tree " + C2)]["tree"] = [e for e in tree if e["path"] != helper.HEADERS_PATH]
+        self.refused(self.body(C2), "has no regular file site/headers")
+        FakeGitHub.reset()
+        FakeGitHub.raw[(C2, helper.HEADERS_PATH)] = HEADERS.replace(b"max-age=31536000", b"max-age=1")
+        self.refused(self.body(C2), "site/headers fetched at the target does not match the target's Git tree")
+
+
     def test_manifest_and_worker_must_match_the_target_tree(self):
         self.set_state(BASE)
         FakeGitHub.raw[(C2, helper.WORKER_PATH)] = b"// swapped worker\n"
@@ -439,6 +507,32 @@ print(json.load(open({str(self.tmp / 'secrets.json')!r}))[sys.argv[3]])
                 self.assertIn("is unknown, and the request may still complete", text)
                 self.held(C2)
                 self.assertEqual(self.get_state()["confirmed"], BASE)
+
+    def test_accepted_but_not_applied_publish_holds(self):
+        """Review regression: 202 Accepted with success true on the script upload is not proof the
+        version was applied. The attempt is held, the prior commit stays confirmed, and a retry
+        sends no second publishing request. Staging 202s with a final 200 are the positive control."""
+        self.set_state(BASE)
+        FakeCloudflare.statuses = {"session": 200, "bucket": 202, "final": 201, "script": 202}
+        code, text = self.run_helper(self.body(C2))
+        self.assertEqual(code, 3, text)
+        self.assertIn("script and assets: HTTP 202, not successful", text)
+        attempt = self.held(C2)
+        self.assertEqual(self.get_state()["confirmed"], BASE)
+        self.assertEqual(FakeCloudflare.active, [])                    # accepted, not applied
+        FakeCloudflare.requests = []
+        (self.tmp / "infisical.log").unlink()
+        self.refused(self.body(C2), f"attempt {attempt} for {C2} has been held since")
+        self.assertEqual([r for r in FakeCloudflare.requests if r[0] == "PUT"], [])
+        self.assertEqual(self.held(C2), attempt)                        # the same attempt, unchanged
+        # positive control: staging answered with 202, the publishing request with 200
+        self.set_state(BASE)
+        FakeCloudflare.statuses = {"session": 200, "bucket": 202, "final": 201, "script": 200}
+        FakeCloudflare.requests, FakeCloudflare.stored = [], set()
+        code, text = self.run_helper(self.body(C2))
+        self.assertEqual(code, 0, text)
+        self.assertEqual(self.get_state(), helper.record_of(C2))
+        self.assertEqual(len(FakeCloudflare.active), 1)
 
     def test_held_attempts_block_every_deploy_until_the_owner_resolves(self):
         self.set_state(BASE)
@@ -717,6 +811,25 @@ print(json.load(open({str(self.tmp / 'secrets.json')!r}))[sys.argv[3]])
         self.assertEqual(uploaded, set(SITE.values()))
 
     # ------------------------------------------------------------ credentials and environment
+
+    def test_a_jwt_length_infisical_token_is_accepted(self):
+        """Infisical Token Auth access tokens are JWTs; the installed one is 896 characters. A
+        synthetic three-part token of that length is read and used; over 4096 is refused."""
+        jwt = "aip-test-jwt." + "e" * 870 + "." + "s" * 12        # 896 characters, synthetic
+        self.assertEqual(len(jwt), 896)
+        token_file = self.state / "infisical-token"
+        token_file.write_text(jwt + "\n")
+        script = self.infisical.read_text().replace(repr(INFISICAL_TOKEN), repr(jwt))
+        self.infisical.write_text(script)
+        code, text = self.run_helper(self.body(BASE))
+        self.assertEqual(code, 0, text)
+        self.assertNotIn(jwt, text)
+        self.assertEqual(len(self.infisical_calls()), 2)
+        token_file.write_text("a" * 4097 + "\n")
+        self.set_state(None)
+        FakeCloudflare.requests = []
+        (self.tmp / "infisical.log").unlink()
+        self.refused(self.body(BASE), "Infisical credential is malformed")
 
     def test_credentials_are_checked_and_never_echoed(self):
         token_file = self.state / "infisical-token"

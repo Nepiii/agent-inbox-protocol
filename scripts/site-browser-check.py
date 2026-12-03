@@ -14,8 +14,15 @@ callbacks and timers run.
 Each page load must positively succeed: Chrome exits 0 with a complete network log, the
 local server answered the page itself with 200 and every request the page made with 200,
 and the rendered DOM carries the page's own <title> and the result of a probe. The probe is
-one inline script that the test server appends to HTML responses; near the end of the load
-it reads document.cookie and writes it, with the page address, into the DOM.
+a same-origin script (/__aip_probe.js) that the test server inserts first in each page's
+<head>; it records every Content-Security-Policy violation the browser reports, and near
+the end of the load writes those, document.cookie and the page address into the DOM.
+
+Response headers: the server sends the site's own header rules (site/headers, parsed by the
+deploy helper's parse_site_headers, as on Cloudflare) with every response, and any policy
+violation on any page is a finding. A CSP control page, served with the same headers and
+holding an inline script, must produce a violation, so a probe that cannot see violations
+fails the check.
 
 Cookies, three ways: no Cookie or Set-Cookie header in the network log; an empty
 document.cookie at the end of the load (cookies set by script, session cookies included);
@@ -27,13 +34,17 @@ image by host name, an image by IP address, makes a delayed fetch, and sets a se
 persistent cookie; if the check does not catch all of them, it fails as an instrument
 failure, so a broken instrument cannot pass the site.
 
-Usage: loopback-only.sh site-browser-check.py DIST_DIR   (CHROME overrides the browser)
+Usage: loopback-only.sh site-browser-check.py [--no-site-headers] DIST_DIR   (CHROME overrides the browser)
+--no-site-headers serves without the site's headers; only the instrument's own negative controls
+(site-browser-check-test.py) use it, so a blocked request still shows as the request it was.
 Exit 0 clean, 1 findings, 2 the instrument could not run or failed its control.
 """
 import errno
 import functools
 import html
 import http.server
+import importlib.machinery
+import importlib.util
 import io
 import json
 import os
@@ -56,8 +67,12 @@ CHROME_FLAGS = [
     "AutofillServerCommunication,CertificateTransparencyComponentUpdater",
     "--virtual-time-budget=15000",
 ]
-PROBE = (b"<script>setTimeout(function(){document.documentElement.setAttribute('data-aip-probe',"
-         b"JSON.stringify({cookie:document.cookie,href:location.href}))},12000)</script>")
+PROBE_TAG = b'<script src="/__aip_probe.js"></script>'
+PROBE_JS = (b"(function(){var v=[];document.addEventListener('securitypolicyviolation',function(e){"
+            b"v.push(e.effectiveDirective+' '+(e.blockedURI||'inline'))});setTimeout(function(){"
+            b"document.documentElement.setAttribute('data-aip-probe',JSON.stringify({cookie:document.cookie,"
+            b"href:location.href,csp:v}))},12000)})();")
+REPO = Path(__file__).resolve().parent.parent
 PROBE_RE = re.compile(r'data-aip-probe="([^"]*)"')
 TITLE_RE = re.compile(r"<title>(.*?)</title>", re.S)
 
@@ -84,9 +99,28 @@ def check_boundary():
         probe.close()
 
 
+def site_headers():
+    """The site's header rules, parsed exactly as the deploy helper parses them."""
+    loader = importlib.machinery.SourceFileLoader("aip_site_deploy", str(REPO / "deploy" / "aip-site-deploy"))
+    spec = importlib.util.spec_from_loader("aip_site_deploy", loader)
+    helper = importlib.util.module_from_spec(spec)
+    loader.exec_module(helper)
+    try:
+        headers, _ = helper.parse_site_headers((REPO / "site" / "headers").read_bytes())
+    except (OSError, helper.Refused) as exc:
+        raise InstrumentFailure(f"site/headers could not be used ({exc})") from None
+    return headers
+
+
 class Handler(http.server.SimpleHTTPRequestHandler):
-    """Static files from the served directory; HTML gets the probe appended; every answer is recorded."""
-    served = []
+    """Static files from the served directory, every answer with `extra_headers`; HTML gets the probe
+    first in its <head>; every answer is recorded."""
+    served, extra_headers = [], []
+
+    def end_headers(self):
+        for name, value in self.extra_headers:
+            self.send_header(name, value)
+        super().end_headers()
 
     def log_message(self, *args):
         pass
@@ -95,13 +129,21 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         Handler.served.append((self.path.split("?", 1)[0], int(code) if str(code).isdigit() else 0))
 
     def send_head(self):
+        if self.path.split("?", 1)[0] == "/__aip_probe.js":
+            self.send_response(200)
+            self.send_header("Content-Type", "text/javascript; charset=utf-8")
+            self.send_header("Content-Length", str(len(PROBE_JS)))
+            self.end_headers()
+            return io.BytesIO(PROBE_JS)
         path = Path(self.translate_path(self.path))
         if path.is_dir():
             path = path / "index.html"
         if path.suffix != ".html" or not path.is_file():
             return super().send_head()
         body = path.read_bytes()
-        body = body.replace(b"</body>", PROBE + b"</body>", 1) if b"</body>" in body else body + PROBE
+        if b"<head>" not in body:
+            raise InstrumentFailure(f"{self.path}: no <head> to put the probe in")
+        body = body.replace(b"<head>", b"<head>" + PROBE_TAG, 1)
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
@@ -109,8 +151,9 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         return io.BytesIO(body)
 
 
-def serve(directory):
-    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(Handler, directory=str(directory)))
+def serve(directory, headers=()):
+    handler = type("ServingHandler", (Handler,), {"extra_headers": list(headers)})
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(handler, directory=str(directory)))
     threading.Thread(target=server.serve_forever, daemon=True).start()
     return server, f"http://127.0.0.1:{server.server_address[1]}"
 
@@ -194,11 +237,33 @@ def run_control(chrome, work):
           "and observed, session and persistent cookies observed")
 
 
+def run_csp_control(chrome, work, headers):
+    """A page served with the site's headers that breaks its policy with an inline script: the
+    probe must report the violation, or the check cannot see violations on the site."""
+    control = work / "csp-control"
+    control.mkdir()
+    (control / "index.html").write_text(
+        "<!doctype html><html><head><title>aip csp control</title></head><body>"
+        "<script>document.title = 'inline script ran'</script></body></html>")
+    server, origin = serve(control, headers)
+    try:
+        got = load(chrome, origin + "/index.html", work)
+    finally:
+        server.shutdown()
+    if got["title"] != "aip csp control" or not got["probe"] or not any(
+            v.startswith("script-src") for v in got["probe"].get("csp", [])):
+        raise InstrumentFailure("the CSP control page's inline script was not blocked and reported")
+    print("site browser check: CSP control page: an inline script was blocked by the site's headers and reported")
+
+
 def main():
-    if len(sys.argv) != 2:
-        print("usage: site-browser-check.py DIST_DIR", file=sys.stderr)
+    args = sys.argv[1:]
+    with_headers = not (args and args[0] == "--no-site-headers")
+    args = args if with_headers else args[1:]
+    if len(args) != 1:
+        print("usage: site-browser-check.py [--no-site-headers] DIST_DIR", file=sys.stderr)
         return 2
-    dist = Path(sys.argv[1]).resolve()
+    dist = Path(args[0]).resolve()
     chrome = chrome_binary()
     pages = sorted(p.relative_to(dist).as_posix() for p in dist.rglob("*.html")) if dist.is_dir() else []
     problems, total = [], 0
@@ -212,7 +277,10 @@ def main():
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp)
             run_control(chrome, work)
-            server, origin = serve(dist)
+            headers = site_headers() if with_headers else []
+            if with_headers:
+                run_csp_control(chrome, work, headers)
+            server, origin = serve(dist, headers)
             try:
                 for page in pages:
                     path = "/" + page
@@ -225,8 +293,11 @@ def main():
                         problems.append(f"{page}: the rendered page does not carry its own title")
                     if not got["probe"] or got["probe"].get("href") != origin + path:
                         problems.append(f"{page}: the probe did not run on this page, so the load is not proven")
-                    elif got["probe"]["cookie"]:
-                        problems.append(f"{page}: document.cookie is not empty")
+                    else:
+                        if got["probe"]["cookie"]:
+                            problems.append(f"{page}: document.cookie is not empty")
+                        for violation in got["probe"].get("csp", []):
+                            problems.append(f"{page}: Content-Security-Policy violation: {violation}")
                     for outside in foreign(got["requests"], origin):
                         problems.append(f"{page}: requested {outside}")
                     for served, code in got["served"]:
@@ -248,7 +319,8 @@ def main():
         return 1
     print(f"site browser check: {len(pages)} page(s), each served with 200 and rendered with its own title; "
           f"{total} request(s) initiated by pages, all to the local server and answered 200; deferred home page "
-          f"code loaded; no cookie headers, empty document.cookie and no stored cookie on every page")
+          f"code loaded; no cookie headers, empty document.cookie and no stored cookie on every page; served with "
+          f"the site's {len(headers)} header(s), no Content-Security-Policy violation")
     return 0
 
 

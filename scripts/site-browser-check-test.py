@@ -30,6 +30,18 @@ CASES = {
     "deferred code not loaded": ({"index.html": '<!doctype html><html><head><title>Home</title></head><body></body></html>'},
                                  1, "deferred ink-field code was not loaded"),
 }
+# With the site's own headers (site/headers), as the check runs on the real build: a clean site
+# passes, and a page breaking the Content-Security-Policy is a finding.
+HEADER_CASES = {
+    "clean, with the site's headers": ({}, 0, None),
+    "inline script, with the site's headers": (
+        {"docs/index.html": '<!doctype html><html><head><title>Docs</title></head><body>'
+                            "<script>document.body.dataset.x = '1'</script></body></html>"},
+        1, "docs/index.html: Content-Security-Policy violation: script-src-elem inline"),
+    "outside image, with the site's headers": (
+        {"index.html": HOME.format(body='<img src="https://example.com/x.png">')},
+        1, "index.html: Content-Security-Policy violation: img-src https://example.com/x.png"),
+}
 
 
 def site(root, overrides):
@@ -44,11 +56,14 @@ def site(root, overrides):
 
 def main():
     failures = []
-    for name, (overrides, code, needle) in CASES.items():
+    runs = [(name, case, ["--no-site-headers"]) for name, case in CASES.items()]
+    runs += [(name, case, []) for name, case in HEADER_CASES.items()]
+    for name, (overrides, code, needle), flags in runs:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             site(root, overrides)
-            run = subprocess.run([sys.executable, "-I", str(CHECK), str(root)], capture_output=True, text=True, timeout=600)
+            run = subprocess.run([sys.executable, "-I", str(CHECK), *flags, str(root)], capture_output=True, text=True,
+                                 timeout=600)
             ok = run.returncode == code and (needle is None or needle in run.stderr)
             print(f"{'ok' if ok else 'FAIL'}: {name}: exit {run.returncode}")
             if not ok:
@@ -56,7 +71,7 @@ def main():
     if failures:
         print("site browser check controls FAILED:\n- " + "\n- ".join(failures), file=sys.stderr)
         return 1
-    print(f"site browser check controls: {len(CASES)} synthetic site(s), each condition caught")
+    print(f"site browser check controls: {len(runs)} synthetic site(s), each condition caught")
     return 0
 
 
