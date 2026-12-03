@@ -572,7 +572,11 @@ import hashlib  # noqa: E402
 import http.server  # noqa: E402
 import io  # noqa: E402
 import tarfile  # noqa: E402
+import socket  # noqa: E402
+import struct  # noqa: E402
 import threading  # noqa: E402
+import time  # noqa: E402
+import urllib.error  # noqa: E402
 
 
 def npm_tarball(name, version, licence="MIT", extra=None, members=None):
@@ -599,10 +603,30 @@ class _Registry(http.server.BaseHTTPRequestHandler):
     files: dict = {}
     redirects: dict = {}
     requests: list = []
+    # path -> network faults for its next requests, one per request, in order:
+    # "stall" (no response), "stall-body" (headers, then no body), "reset" (TCP RST).
+    faults: dict = {}
+    STALL = 1.5  # seconds; longer than the client timeout the fault tests set
 
     def do_GET(self):  # noqa: N802
         _Registry.requests.append(self.path)
-        if self.path in self.redirects:
+        pending = self.faults.get(self.path)
+        fault = pending.pop(0) if pending else None
+        if fault == "stall":
+            time.sleep(self.STALL)
+            self.close_connection = True
+        elif fault == "stall-body":
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(self.files[self.path])))
+            self.end_headers()
+            self.wfile.flush()
+            time.sleep(self.STALL)
+            self.close_connection = True
+        elif fault == "reset":
+            self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+            self.connection.close()
+            self.close_connection = True
+        elif self.path in self.redirects:
             self.send_response(302)
             self.send_header("Location", self.redirects[self.path])
             self.end_headers()
@@ -790,6 +814,74 @@ class NpmGateTest(unittest.TestCase):
             self.expect(2, "redirect", self.files(manifest, lock))
         finally:
             del _Registry.redirects[path]
+
+    # --- transient network errors: a bounded number of tries, then a tool failure
+    def with_faults(self, lock, faults, files=None):
+        """Gate the graph with these faults on aip-c's tarball; return (code, message, tries of it)."""
+        path = "/" + lock["packages"]["node_modules/aip-c"]["resolved"][len(self.registry):]
+        saved = da.NPM_TIMEOUT, da.NPM_RETRY_DELAYS
+        da.NPM_TIMEOUT, da.NPM_RETRY_DELAYS = 0.5, (0, 0)
+        _Registry.faults[path] = list(faults)
+        _Registry.requests.clear()
+        try:
+            code, message = self.gate(files)
+        finally:
+            da.NPM_TIMEOUT, da.NPM_RETRY_DELAYS = saved
+            _Registry.faults.pop(path, None)
+        return code, message, _Registry.requests.count(path)
+
+    def test_a_transient_network_error_then_success_passes(self):
+        for fault in ("stall", "stall-body", "reset"):
+            with self.subTest(fault=fault):
+                manifest, lock = self.graph()
+                code, message, tries = self.with_faults(lock, [fault], self.files(manifest, lock))
+                self.assertEqual((code, tries), (0, 2), message)
+        manifest, lock = self.graph()
+        code, message, tries = self.with_faults(lock, ["reset", "stall"], self.files(manifest, lock))
+        self.assertEqual((code, tries), (0, 3), message)
+
+    def test_three_transient_network_errors_fail_closed(self):
+        manifest, lock = self.graph()
+        code, message, tries = self.with_faults(lock, ["stall", "reset", "stall-body"], self.files(manifest, lock))
+        self.assertEqual((code, tries), (2, 3), message)
+        self.assertIn("download failed after 3 tries", message)
+
+    def test_a_retried_download_still_gets_the_integrity_check(self):
+        # The bytes of the try that succeeds are checked against the locked sha512 like any.
+        manifest, lock = self.graph()
+        lock["packages"]["node_modules/aip-c"]["integrity"] = sri(b"other bytes")
+        code, message, tries = self.with_faults(lock, ["stall"], self.files(manifest, lock))
+        self.assertEqual((code, tries), (1, 2), message)
+        self.assertIn("does not match the locked sha512", message)
+
+    def test_other_failures_are_not_retried(self):
+        manifest, lock = self.graph()
+        # An integrity mismatch: one download, no second try.
+        lock["packages"]["node_modules/aip-c"]["integrity"] = sri(b"other bytes")
+        code, message, tries = self.with_faults(lock, [], self.files(manifest, lock))
+        self.assertEqual((code, tries), (1, 1), message)
+        # An HTTP error (here 404): one try, a tool failure.
+        manifest, lock = self.graph()
+        path = "/" + lock["packages"]["node_modules/aip-c"]["resolved"][len(self.registry):]
+        del _Registry.files[path]
+        code, message, tries = self.with_faults(lock, [], self.files(manifest, lock))
+        self.assertEqual((code, tries), (2, 1), message)
+        self.assertIn("HTTP 404", message)
+
+    def test_which_errors_are_transient(self):
+        handshake = TimeoutError("_ssl.c:994: The handshake operation timed out")
+        for exc, transient in (
+            (urllib.error.URLError(handshake), True),  # the TLS handshake, as urllib wraps it
+            (TimeoutError("The read operation timed out"), True),
+            (ConnectionResetError(104, "Connection reset by peer"), True),
+            (urllib.error.URLError(ConnectionAbortedError()), True),
+            (urllib.error.URLError(ConnectionRefusedError()), False),
+            (urllib.error.URLError(socket.gaierror(-2, "Name or service not known")), False),
+            (urllib.error.HTTPError("https://registry.npmjs.org/x", 503, "unavailable", {}, None), False),
+            (ValueError("unknown url type"), False),
+        ):
+            with self.subTest(exc=repr(exc)):
+                self.assertEqual(da.transient_network_error(exc), transient)
 
     def test_digest_and_tarball_checks(self):
         manifest, lock = self.graph()
