@@ -30,7 +30,7 @@ person's own rules allowed. In the design:
   owner has approved **that exact reply**, or refuse.
 - Every fact in a reply says **where it came from** and which project it belongs to.
 
-![Two owners pair their agents once, by passing an invite and an acceptance outside the protocol; after that, every request and reply crosses the untrusted relay end-to-end encrypted.](diagrams/overview.svg)
+![Two owners pair their agents once, by passing an invite and an acceptance out of band; after that, every request and reply crosses the untrusted relay end-to-end encrypted.](diagrams/overview.svg)
 
 Specified in: protocol sections 1, 4, 8.
 

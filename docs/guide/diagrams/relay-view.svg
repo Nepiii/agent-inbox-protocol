@@ -47,5 +47,5 @@
     <text x="370" y="254">the facts and their sources</text>
   </g>
 
-  <text x="340" y="378" text-anchor="middle" font-size="12" fill="#4b5580">Timing and message length are not hidden: a refusal is short and fast, an approval slow.</text>
+  <text x="340" y="378" text-anchor="middle" font-size="12" fill="#4b5580">Timing and message length are not hidden, and can hint at the outcome.</text>
 </svg>
