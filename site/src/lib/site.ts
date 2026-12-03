@@ -2,7 +2,7 @@ export const SITE = {
   name: 'Agent Inbox Protocol',
   short: 'Agent Inbox',
   description:
-    'A privacy-first protocol draft for agents of different owners: end-to-end encrypted requests, with local rules deciding what may be answered before anything private is read.',
+    'A privacy-first protocol draft for agents of different owners: end-to-end encrypted requests, with local rules deciding, for each request, what may be answered before anything private is looked up for it.',
   repo: 'https://github.com/Nepiii/agent-inbox-protocol',
   status: 'Draft 0.1 · local pilot · not released',
 };
