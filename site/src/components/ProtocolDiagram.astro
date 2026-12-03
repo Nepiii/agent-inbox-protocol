@@ -14,8 +14,8 @@ const { compact = false } = Astro.props;
   <div class="pair" role="note">
     <span class="pair-line" aria-hidden="true"></span>
     <p><strong>0 · Pair once.</strong> Alice and Bob exchange an invite and an acceptance themselves, outside
-    the protocol. They hold public values only; each agent then accepts messages only from the pinned
-    identity and device.</p>
+    the protocol, over a channel they already trust not to alter them. These hold public values only; each
+    agent then accepts messages only from the pinned identity and device.</p>
   </div>
 
   <ol class="lanes">
@@ -33,7 +33,7 @@ const { compact = false } = Astro.props;
         <p><span class="k">Sees</span> the two accounts, who sends each message and when, how many and how
         long they are, network addresses, public keys.</p>
         <p><span class="k no">Cannot read</span> the question or reply, the project, the request type or the
-        outcome.</p>
+        outcome field. How long a reply takes and how long it is can still hint at the outcome.</p>
       </div>
       <span class="flow" aria-hidden="true"><span></span></span>
     </li>
@@ -43,8 +43,10 @@ const { compact = false } = Astro.props;
       <ol class="steps">
         <li><strong>3 · Pinned sender?</strong> If not, dropped silently.</li>
         <li><strong>4 · Well formed,</strong> not expired, not a repeat.</li>
-        <li><strong>5 · Bob's rule</strong> for this peer, type and project. No rule: refuse.</li>
-        <li class="key"><strong>6 · Only now, read</strong> the facts Bob allowed for this type and project.</li>
+        <li><strong>5 · Bob's rule</strong> for this peer, type and project. No rule, or a rule that refuses:
+        refuse, and nothing private is read.</li>
+        <li class="key"><strong>6 · Only if the rule allows it, read</strong> the facts Bob permitted for this
+        project and type.</li>
         <li><strong>7 · Compose</strong> the reply; every fact says where it came from.</li>
         <li class="key"><strong>8 · Bob approves the exact reply</strong> when his rule requires it.</li>
         <li><strong>9 · Release gate</strong> re-checks pairing, expiry, rule and facts just before sending.</li>
@@ -52,11 +54,12 @@ const { compact = false } = Astro.props;
     </li>
   </ol>
 
-  <p class="back"><span class="arrow" aria-hidden="true">←</span> <strong>10 · Back through the relay, encrypted:</strong>{' '}
-  an answer with its sources, or the same refusal every time, with no reason given.</p>
+  <p class="back"><span class="arrow" aria-hidden="true">←</span> <strong>10 · If the gate releases it, back through
+  the relay, encrypted:</strong>{' '}an answer with its sources, or the same refusal every time, with no reason
+  given. If the pairing was revoked or the request has expired, nothing is sent at all.</p>
 
-  <p class="foot">The 0.1 draft design, for a local pilot with synthetic data. How long a reply takes and
-  how long each message is are not hidden.{' '}<a href="/docs/how-it-works/">How it works</a>{' · '}
+  <p class="foot">An example of one request in the 0.1 draft design, for a local pilot with synthetic data.
+  How long a reply takes and how long each message is are not hidden.{' '}<a href="/docs/how-it-works/">How it works</a>{' · '}
   <a href="/docs/visibility/">Who sees what</a>{' · '}<a href="/docs/limits/">Limits</a></p>
 </figure>
 
