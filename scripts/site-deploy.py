@@ -172,8 +172,11 @@ class Client:
         self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect(),
                                                    urllib.request.HTTPSHandler(context=context))
 
-    def call(self, step, method, path, *, bearer=None, json_body=None, form=None, expect=(200,)):
-        """One request, never retried. Returns the parsed `result` and the status."""
+    def call(self, step, method, path, *, bearer=None, json_body=None, form=None):
+        """One request, never retried. Returns the parsed `result` and the status. Success is a 2xx
+        answer whose JSON says "success": true, as Cloudflare's own client judges it (workers-sdk,
+        cfetch fetchResultBase): the API answers 200, 201 or 202 depending on the endpoint and step.
+        Redirects are never followed; every other answer is a failure."""
         bearer = bearer or self._token
         if not isinstance(bearer, str) or not BEARER_RE.fullmatch(bearer):
             # checked before any header is formed, so a malformed value never reaches an error message
@@ -199,7 +202,7 @@ class Client:
             payload = json.loads(raw)
         except ValueError:
             raise RequestFailed(f"{step}: HTTP {status}, response is not JSON", step, status) from None
-        if status not in expect or not isinstance(payload, dict) or payload.get("success") is not True:
+        if not 200 <= status < 300 or not isinstance(payload, dict) or payload.get("success") is not True:
             errors = payload.get("errors") if isinstance(payload, dict) else None
             codes = [e["code"] for e in errors or [] if isinstance(e, dict) and type(e.get("code")) is int][:5]
             # Any answer to a request that was sent leaves rejected False: Cloudflare documents no
@@ -238,13 +241,21 @@ def deploy(client, files, worker=None, message=None, before_publish=None):
             rel = by_hash[h]
             ext = rel.rsplit(".", 1)[-1].lower()
             form.append((h, h, CONTENT_TYPES[ext], base64.b64encode(files[rel])))
-        result, status = client.call(f"file upload {index}/{len(buckets)}", "POST",
-                                     "/accounts/{account_id}/workers/assets/upload?base64=true",
-                                     bearer=session["jwt"], form=form, expect=(200, 201))
-        if status == 201:
-            if index != len(buckets) or not isinstance(result, dict) or not isinstance(result.get("jwt"), str):
-                raise RequestFailed(f"file upload {index}/{len(buckets)}: unexpected completion")
-            completion = result["jwt"]
+        result, _ = client.call(f"file upload {index}/{len(buckets)}", "POST",
+                                "/accounts/{account_id}/workers/assets/upload?base64=true",
+                                bearer=session["jwt"], form=form)
+        # The completion token comes only with the last bucket's answer (direct-upload docs:
+        # "Once every file in the manifest has been uploaded ... the jwt field present"); an
+        # intermediate answer carries none, whatever its 2xx status.
+        token = result.get("jwt") if isinstance(result, dict) else None
+        if (result is not None and not isinstance(result, dict)) or (token is not None and not isinstance(token, str)):
+            raise RequestFailed(f"file upload {index}/{len(buckets)}: unexpected response")
+        if token and index != len(buckets):
+            raise RequestFailed(f"file upload {index}/{len(buckets)}: a completion token before the last bucket")
+        if index == len(buckets):
+            if not token:
+                raise RequestFailed("file upload: every bucket was sent but no completion token was returned")
+            completion = token
     if completion is None:
         raise RequestFailed("file upload: every bucket was sent but no completion token was returned")
     print(f"site deploy: {len(files)} file(s) in the asset set, {len(requested)} uploaded "

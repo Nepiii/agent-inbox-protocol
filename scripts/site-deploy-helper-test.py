@@ -178,6 +178,8 @@ print(json.load(open({str(self.tmp / 'secrets.json')!r}))[sys.argv[3]])
         FakeGitHub.reset()
         FakeCloudflare.requests, FakeCloudflare.stored, FakeCloudflare.fail = [], set(), None
         FakeCloudflare.extra_bucket_hash = FakeCloudflare.redirect_to = FakeCloudflare.delay_put = None
+        FakeCloudflare.bucket_mode = None
+        FakeCloudflare.statuses = {"session": 200, "bucket": 200, "final": 201, "script": 200}
         FakeCloudflare.active = []
         self.gh, gh_origin = fakes.serve(FakeGitHub)
         self.cf, cf_origin = fakes.serve(FakeCloudflare)

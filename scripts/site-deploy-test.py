@@ -16,6 +16,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from unittest import mock
 from pathlib import Path
 
 SCRIPTS = Path(__file__).resolve().parent
@@ -39,6 +40,9 @@ def parse_form(headers, body):
 class FakeCloudflare(http.server.BaseHTTPRequestHandler):
     """The documented endpoints, recording every request. `fail` names a step to fail."""
     requests, stored, fail, extra_bucket_hash, redirect_to, delay_put, active = [], set(), None, None, None, None, []
+    # the status of each kind of successful answer; `bucket_mode` "early-jwt" puts a completion token
+    # on an intermediate bucket's answer, "no-final-jwt" leaves it off the last one
+    statuses, bucket_mode = {"session": 200, "bucket": 200, "final": 201, "script": 200}, None
 
     def log_message(self, *args):
         pass
@@ -72,7 +76,7 @@ class FakeCloudflare(http.server.BaseHTTPRequestHandler):
             buckets = [missing[i:i + 2] for i in range(0, len(missing), 2)]
             if cls.extra_bucket_hash:
                 buckets.append([cls.extra_bucket_hash])
-            return self.reply(200, {"jwt": UPLOAD_JWT if buckets else COMPLETION_JWT, "buckets": buckets})
+            return self.reply(cls.statuses["session"], {"jwt": UPLOAD_JWT if buckets else COMPLETION_JWT, "buckets": buckets})
         if self.command == "POST" and self.path == f"{acct}/workers/assets/upload?base64=true":
             if self.headers.get("Authorization") != f"Bearer {UPLOAD_JWT}":
                 return self.reply(403, None, success=False)
@@ -81,8 +85,8 @@ class FakeCloudflare(http.server.BaseHTTPRequestHandler):
             done = sum(1 for m, p, *_ in cls.requests if p.endswith("/assets/upload?base64=true"))
             session = json.loads(next(b for m, p, a, h, b in cls.requests if p.endswith("/assets-upload-session")))
             if len(cls.stored & {e["hash"] for e in session["manifest"].values()}) == len(session["manifest"]):
-                return self.reply(201, {"jwt": COMPLETION_JWT})
-            return self.reply(200, {}) if done else self.reply(200, {})
+                return self.reply(cls.statuses["final"], {} if cls.bucket_mode == "no-final-jwt" else {"jwt": COMPLETION_JWT})
+            return self.reply(cls.statuses["bucket"], {"jwt": COMPLETION_JWT} if cls.bucket_mode == "early-jwt" else {})
         if self.command == "PUT" and self.path == f"{acct}/workers/scripts/agentinboxprotocol":
             if cls.fail == "script":
                 return self.reply(500, None, success=False)
@@ -103,7 +107,7 @@ class FakeCloudflare(http.server.BaseHTTPRequestHandler):
             if cls.delay_put is not None:   # the request completes only when the test releases it
                 cls.delay_put.wait(30)
             cls.active.append(body)         # this version is now the one served
-            return self.reply(200, {"id": "agentinboxprotocol"})
+            return self.reply(cls.statuses["script"], {"id": "agentinboxprotocol"})
         self.reply(404, None, success=False)  # anything else, such as a domains or routes call, is not served
 
     do_GET = do_POST = do_PUT = handle_any
@@ -154,7 +158,8 @@ class DeployTest(unittest.TestCase):
         self.manifest = self.tmp / "dist-manifest.json"
         self.manifest.write_text(json.dumps({rel: hashlib.sha256(d).hexdigest() for rel, d in SITE.items()}))
         FakeCloudflare.requests, FakeCloudflare.stored, FakeCloudflare.fail = [], set(), None
-        FakeCloudflare.extra_bucket_hash = FakeCloudflare.redirect_to = None
+        FakeCloudflare.extra_bucket_hash = FakeCloudflare.redirect_to = FakeCloudflare.bucket_mode = None
+        FakeCloudflare.statuses = {"session": 200, "bucket": 200, "final": 201, "script": 200}
         self.server, origin = serve(FakeCloudflare)
         self.api = origin + "/client/v4"
 
@@ -204,6 +209,45 @@ class DeployTest(unittest.TestCase):
         self.assertEqual(metadata["assets"]["jwt"], COMPLETION_JWT)
         self.assertEqual(metadata["main_module"], "worker.mjs")
         self.assertEqual(form["worker.mjs"][1], (SCRIPTS / "site-worker.mjs").read_bytes())
+
+    def test_any_successful_2xx_as_cloudflare_answers(self):
+        """The live API answered an intermediate bucket with 202 (2026-12-03). Success is a 2xx
+        with "success": true, as in Cloudflare's own client; the completion token is the last
+        bucket's, whatever its status."""
+        for statuses in ({"session": 200, "bucket": 202, "final": 201, "script": 200},   # as observed
+                         {"session": 201, "bucket": 202, "final": 200, "script": 202},
+                         {"session": 202, "bucket": 200, "final": 202, "script": 201}):
+            with self.subTest(statuses=statuses):
+                FakeCloudflare.requests, FakeCloudflare.stored, FakeCloudflare.statuses = [], set(), statuses
+                run = self.deploy()
+                self.assertEqual(run.returncode, 0, run.stderr)
+                m, p, auth, headers, body = FakeCloudflare.requests[-1]
+                self.assertEqual(json.loads(parse_form(headers, body)["metadata"][1])["assets"]["jwt"], COMPLETION_JWT)
+
+    def test_the_completion_token_comes_only_with_the_last_bucket(self):
+        for mode, needle in (("early-jwt", "file upload 1/3: a completion token before the last bucket"),
+                             ("no-final-jwt", "every bucket was sent but no completion token was returned")):
+            with self.subTest(mode=mode):
+                FakeCloudflare.requests, FakeCloudflare.stored, FakeCloudflare.bucket_mode = [], set(), mode
+                FakeCloudflare.statuses = {"session": 200, "bucket": 202, "final": 201, "script": 200}
+                run = self.deploy()
+                self.assertEqual(run.returncode, 2, run.stdout)
+                self.assertIn(needle, run.stderr)
+                self.assertNotIn("PUT", [m for m, *_ in FakeCloudflare.requests])   # never published
+
+    def test_a_success_status_without_success_true_still_fails(self):
+        """A 2xx is not enough on its own: the answer must also say "success": true."""
+        FakeCloudflare.statuses = {"session": 200, "bucket": 202, "final": 201, "script": 200}
+        real = FakeCloudflare.reply
+
+        def unsuccessful_202(handler, status, result, success=True):
+            return real(handler, status, result, success=False if status == 202 else success)
+
+        with mock.patch.object(FakeCloudflare, "reply", unsuccessful_202):
+            run = self.deploy()
+        self.assertEqual(run.returncode, 2, run.stdout)
+        self.assertIn("file upload 1/3: HTTP 202, not successful", run.stderr)
+        self.assertNotIn("PUT", [m for m, *_ in FakeCloudflare.requests])
 
     def test_second_run_uploads_nothing_new(self):
         self.assertEqual(self.deploy().returncode, 0)
