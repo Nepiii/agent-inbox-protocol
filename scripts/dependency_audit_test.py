@@ -558,6 +558,38 @@ class GateTest(unittest.TestCase):
         self.assertNotEqual(res.returncode, 0)
         self.assertIn("checksum mismatch", res.stderr)
 
+    def test_tool_download_retries_are_bounded_and_still_hash_checked(self):
+        # A fake curl on PATH records its arguments and writes chosen bytes: the retry
+        # it is asked for is bounded, and what it delivers is accepted only if it
+        # matches the pinned SHA-256, whatever the retries did.
+        import hashlib
+        bin_dir = Path(tempfile.mkdtemp(dir=self.base))
+        args_file = bin_dir / "args"
+        (bin_dir / "curl").write_text(
+            '#!/usr/bin/env bash\nprintf "%s\\n" "$@" > "$FAKE_ARGS"\n'
+            'out=""; while [ $# -gt 0 ]; do [ "$1" = -o ] && out="$2"; shift; done\n'
+            'printf %s "$FAKE_BYTES" > "$out"\n')
+        (bin_dir / "curl").chmod(0o755)
+        pinned = hashlib.sha256(b"x").hexdigest()
+        for delivered, ok in (("x", True), ("y", False)):
+            with self.subTest(delivered=delivered):
+                tools = tempfile.mkdtemp(dir=self.base)
+                script = (f'source "{da.SCRIPTS}/tools.sh"; '
+                          f'fetch_verified "https://example.invalid/tool" {pinned} "$TOOLS_DIR/out"')
+                env = dict(os.environ, TOOLS_DIR=tools, FAKE_ARGS=str(args_file),
+                           FAKE_BYTES=delivered, PATH=f"{bin_dir}:{os.environ['PATH']}")
+                res = subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True)
+                args = args_file.read_text().split("\n")
+                for flag in (["--retry", "3"], ["--retry-max-time", "60"]):
+                    i = args.index(flag[0])
+                    self.assertEqual(args[i:i + 2], flag)
+                self.assertIn("--retry-all-errors", args)
+                if ok:
+                    self.assertEqual(res.returncode, 0, res.stderr)
+                else:
+                    self.assertNotEqual(res.returncode, 0)
+                    self.assertIn("checksum mismatch", res.stderr)
+
     def test_cli_exit_codes(self):
         root = self.repo({"package.json": "{}"})
         self.assertEqual(da.main(["--root", str(root), "--tools-dir", str(self.tools)]), 1)

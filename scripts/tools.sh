@@ -23,7 +23,11 @@ fetch_verified() {
   if [ -n "$cached" ] && [ -f "$cached" ] && [ ! -L "$cached" ]; then
     cp -- "$cached" "$3"
   else
-    curl -fsSL --retry 3 -o "$3" "$1"
+    # A failed transfer (including a reset connection, which --retry alone does not
+    # retry) is tried again, at most 3 times and for at most 60 s in all. Retrying never
+    # widens what is accepted: whatever arrives is checked against the pinned SHA-256
+    # below, exactly as a first try is.
+    curl -fsSL --retry 3 --retry-all-errors --retry-max-time 60 -o "$3" "$1"
   fi
   echo "$2  $3" | sha256sum -c - >/dev/null || { echo "checksum mismatch for $1" >&2; exit 1; }
   if [ -n "$cached" ] && [ ! -e "$cached" ]; then cp -- "$3" "$cached"; fi
