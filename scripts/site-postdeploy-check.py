@@ -14,9 +14,15 @@ listed there are not enforced; they are reported for manual review with the host
 Right after a deploy the edge can still serve a path's previous state for a short time (a
 new file answering 404, a page its previous bytes). So a path whose status or bytes are not
 the reviewed ones is fetched again, every few seconds, until it is right or a stated bound
-has passed (180 s unless --stale-bound says otherwise, at most 600). The report names every
-path that needed this and how long it took; a path still wrong at the bound fails as before.
-Every other requirement (cookies, headers) is checked on each path's final response.
+has passed (180 s unless --stale-bound says otherwise, at most 600). The bound starts when
+the first pass over every path has ended. No retry starts after it, each retry's whole
+request and read must finish within what is left of it, and a response that does not is
+discarded. The report names every path that needed retries and how long it actually waited;
+a path still wrong at the bound fails as before.
+
+Only an old state is retried. What a response shows about the host is kept, whatever later
+responses show: a cookie, a known injected script, or an enforced header that is missing or
+different, on any response for any path, is a finding even if a later response is clean.
 
 Usage: site-postdeploy-check.py [--stale-bound SECONDS] [ORIGIN [MANIFEST DIST [HEADERS]]]
 (default https://agentinboxprotocol.com and the repository's site/dist-manifest.json and
@@ -30,6 +36,7 @@ import importlib.util
 import json
 import re
 import ssl
+import socket
 import sys
 import time
 import urllib.parse
@@ -84,18 +91,54 @@ def route(rel):
     return "/" + rel
 
 
-def fetch(origin, path):
+class Late(Exception):
+    """A retry's response did not finish within the retry bound."""
+
+
+def fetch(origin, path, deadline=None):
+    """GET one path. With a deadline (time.monotonic()), the whole request and read must end
+    before it: every socket operation gets only the time left, and Late is raised otherwise."""
+    def left():
+        if deadline is None:
+            return 60
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise Late()
+        return remaining
     parts = urllib.parse.urlsplit(origin)
     if parts.scheme == "https":
-        conn = http.client.HTTPSConnection(parts.netloc, timeout=60, context=ssl.create_default_context())
+        conn = http.client.HTTPSConnection(parts.netloc, timeout=left(), context=ssl.create_default_context())
     else:
-        conn = http.client.HTTPConnection(parts.netloc, timeout=60)
+        conn = http.client.HTTPConnection(parts.netloc, timeout=left())
     try:
         conn.request("GET", path, headers={"Accept-Encoding": "identity", "User-Agent": "aip-postdeploy-check"})
+        sock = conn.sock  # kept: the connection may drop its own reference once the response begins
+        sock.settimeout(left())
         resp = conn.getresponse()
-        return resp.status, [(k.lower(), v) for k, v in resp.getheaders()], resp.read()
+        chunks = []
+        while True:
+            remaining = left()
+            if sock.fileno() >= 0:  # closed once the whole body has arrived; nothing left to wait for
+                sock.settimeout(remaining)
+            chunk = resp.read(65536)
+            if not chunk:
+                break
+            chunks.append(chunk)
+        left()  # a response that ended after the deadline is not accepted
+        return resp.status, [(k.lower(), v) for k, v in resp.getheaders()], b"".join(chunks)
+    except socket.timeout:
+        if deadline is None:
+            raise
+        raise Late() from None
     finally:
         conn.close()
+
+
+def injected(rel, body, dist):
+    """The known host injections in a response's body that the reviewed file does not contain."""
+    text = body.decode("utf-8", "replace")
+    own = (dist / rel).read_text("utf-8", "replace") if (dist / rel).exists() else ""
+    return sorted({name for marker, name in INJECTION_MARKERS.items() if marker in text and marker not in own})
 
 
 def stale(rel, want, reviewed, response):
@@ -104,25 +147,34 @@ def stale(rel, want, reviewed, response):
     return status != want or hashlib.sha256(body).hexdigest() != reviewed[rel]
 
 
-def findings(rel, path, want, reviewed, response, dist, expected_headers):
-    """Every requirement on one path's response."""
+def host_findings(rel, path, response, dist, expected_headers):
+    """What one response shows about the host, whether or not the path is in its final state:
+    a cookie, a known injected script, an enforced header missing or different. Kept even if a
+    later response for the path is clean."""
+    status, headers, body = response
+    found = []
+    if any(k == "set-cookie" for k, _ in headers):
+        found.append(f"{path}: sets a cookie ({', '.join(v.split('=', 1)[0] for k, v in headers if k == 'set-cookie')})")
+    named = injected(rel, body, dist)
+    if named:
+        found.append(f"{path}: the host injected {', '.join(named)}")
+    for name, value in expected_headers:
+        got = [v for k, v in headers if k == name.lower()]
+        if got != [value]:
+            found.append(f"{path}: {name} is {got[0] if len(got) == 1 else got or 'absent'}, not the reviewed value")
+    return found
+
+
+def state_findings(rel, path, want, reviewed, response, dist):
+    """Whether the final response is the reviewed state: the status, then the exact bytes."""
     status, headers, body = response
     if status != want:
         where = dict(headers).get("location")
         return [f"{path}: HTTP {status}, expected {want}" + (f" (redirect to {where})" if where else "")]
-    problems = []
-    if any(k == "set-cookie" for k, _ in headers):
-        problems.append(f"{path}: sets a cookie ({', '.join(v.split('=', 1)[0] for k, v in headers if k == 'set-cookie')})")
     if hashlib.sha256(body).hexdigest() != reviewed[rel]:
-        text = body.decode("utf-8", "replace")
-        named = sorted({name for marker, name in INJECTION_MARKERS.items() if marker in text
-                        and marker not in (dist / rel).read_text("utf-8", "replace")}) if (dist / rel).exists() else []
-        problems.append(f"{path}: bytes differ from the reviewed build" + (f" ({', '.join(named)})" if named else ""))
-    for name, value in expected_headers:
-        got = [v for k, v in headers if k == name.lower()]
-        if got != [value]:
-            problems.append(f"{path}: {name} is {got[0] if len(got) == 1 else got or 'absent'}, not the reviewed value")
-    return problems
+        named = injected(rel, body, dist)
+        return [f"{path}: bytes differ from the reviewed build" + (f" ({', '.join(named)})" if named else "")]
+    return []
 
 
 def main(argv):
@@ -160,40 +212,58 @@ def main(argv):
         return 2
     checks = [(rel, route(rel), 200) for rel in sorted(reviewed) if rel != "404.html"]
     checks.append(("404.html", MISSING, 404))
-    responses, settled = {}, {}
+    responses, settled, sticky, seen_headers = {}, {}, [], {}
+
+    def observe(rel, path, response, when):
+        responses[path] = response
+        for found in host_findings(rel, path, response, dist, expected_headers):
+            label = f"{found} (on {when})"
+            if label not in sticky:
+                sticky.append(label)
+        for k, v in response[1]:
+            if k in REPORTED_HEADERS:
+                seen_headers.setdefault(k, set()).add(v)
+
     try:
-        start = time.monotonic()
         for rel, path, want in checks:
-            responses[path] = fetch(origin, path)
-        waiting = [c for c in checks if stale(c[0], c[2], reviewed, responses[c[1]])]
-        first_stale = [c[1] for c in waiting]
-        while waiting and time.monotonic() - start + interval <= bound:
-            time.sleep(interval)
-            for rel, path, want in waiting:
-                responses[path] = fetch(origin, path)
-                if not stale(rel, want, reviewed, responses[path]):
-                    settled[path] = time.monotonic() - start
-            waiting = [c for c in waiting if c[1] not in settled]
+            observe(rel, path, fetch(origin, path), "the first request")
     except (OSError, http.client.HTTPException) as exc:
         print(f"site postdeploy check: could not reach {origin} ({exc.__class__.__name__})", file=sys.stderr)
         return 2
-    problems, seen_headers = [], {}
+    waiting = [c for c in checks if stale(c[0], c[2], reviewed, responses[c[1]])]
+    first_stale = [c[1] for c in waiting]
+    retry_start = time.monotonic()  # the bound starts when the first pass has ended
+    deadline = retry_start + bound
+    while waiting and time.monotonic() + interval < deadline:
+        time.sleep(interval)
+        for rel, path, want in waiting:
+            try:
+                response = fetch(origin, path, deadline)
+            except Late:
+                break  # the bound has passed: nothing more is started or accepted
+            except (OSError, http.client.HTTPException):
+                continue  # this path stays as it was; another try may follow within the bound
+            observe(rel, path, response, f"a retry at {time.monotonic() - retry_start:.1f} s")
+            if not stale(rel, want, reviewed, response):
+                settled[path] = time.monotonic() - retry_start
+        waiting = [c for c in waiting if c[1] not in settled]
+        if time.monotonic() >= deadline:
+            break
+    waited = time.monotonic() - retry_start
+    problems = list(sticky)
     still = {c[1] for c in waiting}
     for rel, path, want in checks:
-        found = findings(rel, path, want, reviewed, responses[path], dist, expected_headers)
+        found = state_findings(rel, path, want, reviewed, responses[path], dist)
         if path in still:
-            found = [f"{f} (still, after {bound:g} s of retries)" for f in found]
+            found = [f"{f} (still, after waiting {waited:.1f} s of a {bound:g} s bound)" for f in found]
         problems += found
-        for k, v in responses[path][1]:
-            if k in REPORTED_HEADERS:
-                seen_headers.setdefault(k, set()).add(v)
     print("site postdeploy check: response headers seen:")
     for k in REPORTED_HEADERS:
         print(f"  {k}: {' | '.join(sorted(seen_headers[k])) if k in seen_headers else '(absent)'}")
     if first_stale:
         print(f"site postdeploy check: {len(first_stale)} path(s) not yet the reviewed state at first; retried every "
-              f"{interval:g} s for up to {bound:g} s: " + ", ".join(
-                  f"{p} right after {settled[p]:.0f} s" if p in settled else f"{p} still not right" for p in first_stale))
+              f"{interval:g} s, bound {bound:g} s from the end of the first pass, {waited:.1f} s waited: " + ", ".join(
+                  f"{p} right after {settled[p]:.1f} s" if p in settled else f"{p} still not right" for p in first_stale))
     else:
         print("site postdeploy check: every path was the reviewed state at the first request")
     if problems:

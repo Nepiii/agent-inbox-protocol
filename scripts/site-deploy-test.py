@@ -132,7 +132,7 @@ class FakeCloudflare(http.server.BaseHTTPRequestHandler):
 
 class FakeSite(http.server.BaseHTTPRequestHandler):
     """Serves a dist as Cloudflare's assets would (auto-trailing-slash, 404 page); `tamper` alters it."""
-    dist, tamper, fresh_at = None, None, 0.0
+    dist, tamper, fresh_at, seen, lock, delay = None, None, 0.0, {}, threading.Lock(), 0.0
 
     def log_message(self, *args):
         pass
@@ -140,6 +140,8 @@ class FakeSite(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         path = self.path
         rel = "index.html" if path == "/" else path.lstrip("/") + ("index.html" if path.endswith("/") else "")
+        with FakeSite.lock:
+            FakeSite.seen[rel] = n = FakeSite.seen.get(rel, 0) + 1  # this path's request number
         file = FakeSite.dist / rel
         status, body = (200, file.read_bytes()) if file.is_file() else (404, (FakeSite.dist / "404.html").read_bytes())
         headers = {"Content-Type": "text/html", **dict(SITE_HEADERS)}
@@ -162,6 +164,22 @@ class FakeSite(http.server.BaseHTTPRequestHandler):
                 status, body = 404, (FakeSite.dist / "404.html").read_bytes()
             if rel == "docs/index.html":
                 body = b"<!doctype html><title>previous docs</title>"
+        # The first response for / shows the host's own changes (an injected beacon, a cookie,
+        # no CSP) on old bytes; every later one is clean.
+        if FakeSite.tamper in ("dirty-then-clean", "dirty-and-stale") and rel == "index.html" and n == 1:
+            body = b"<!doctype html><title>old</title>"
+            body += b'<script src="https://static.cloudflareinsights.com/beacon.min.js" data-cf-beacon="{}"></script>'
+            headers["Set-Cookie"] = "__cf_bm=x; path=/"
+            del headers["Content-Security-Policy"]
+        if FakeSite.tamper == "dirty-and-stale" and rel == "_astro/app.js" and n == 1:
+            status, body = 404, (FakeSite.dist / "404.html").read_bytes()
+        # Old bytes first; every later response for the path is right but slow to arrive.
+        if FakeSite.tamper in ("slow-late", "slow-many") and rel in (("index.html",) if FakeSite.tamper == "slow-late"
+                                                                    else ("index.html", "docs/index.html")):
+            if n == 1:
+                body = b"<!doctype html><title>old</title>"
+            else:
+                time.sleep(FakeSite.delay)
         self.send_response(status)
         for k, v in headers.items():
             self.send_header(k, v)
@@ -383,7 +401,7 @@ class PostDeployCheckTest(unittest.TestCase):
             (dist / rel).write_bytes(data)
         self.manifest = self.tmp / "dist-manifest.json"
         self.manifest.write_text(json.dumps({rel: hashlib.sha256(d).hexdigest() for rel, d in SITE.items()}))
-        FakeSite.dist, FakeSite.tamper = dist, None
+        FakeSite.dist, FakeSite.tamper, FakeSite.seen, FakeSite.delay = dist, None, {}, 0.0
         self.server, self.origin = serve(FakeSite)
 
     def tearDown(self):
@@ -436,9 +454,9 @@ class PostDeployCheckTest(unittest.TestCase):
         started = time.monotonic()
         run = self.check(bound="12")
         self.assertEqual(run.returncode, 0, run.stderr)
-        self.assertIn("2 path(s) not yet the reviewed state at first; retried every 2 s for up to 12 s", run.stdout)
-        self.assertRegex(run.stdout, r"/_astro/app\.js right after \d+ s")
-        self.assertRegex(run.stdout, r"/docs/ right after \d+ s")
+        self.assertIn("2 path(s) not yet the reviewed state at first; retried every 2 s, bound 12 s from the end of the first pass", run.stdout)
+        self.assertRegex(run.stdout, r"/_astro/app\.js right after [0-9.]+ s")
+        self.assertRegex(run.stdout, r"/docs/ right after [0-9.]+ s")
         self.assertLess(time.monotonic() - started, 12)
 
     def test_a_path_still_stale_at_the_bound_fails(self):
@@ -446,10 +464,52 @@ class PostDeployCheckTest(unittest.TestCase):
         started = time.monotonic()
         run = self.check(bound="3")
         self.assertEqual(run.returncode, 1, run.stdout)
-        self.assertIn("/_astro/app.js: HTTP 404, expected 200 (still, after 3 s of retries)", run.stderr)
-        self.assertIn("/docs/: bytes differ from the reviewed build (still, after 3 s of retries)", run.stderr)
+        self.assertRegex(run.stderr, r"/_astro/app\.js: HTTP 404, expected 200 \(still, after waiting [23]\.\d s of a 3 s bound\)")
+        self.assertRegex(run.stderr, r"/docs/: bytes differ from the reviewed build \(still, after waiting [23]\.\d s of a 3 s bound\)")
         self.assertIn("/_astro/app.js still not right", run.stdout)
         self.assertLess(time.monotonic() - started, 3 + 10)
+
+    def test_what_a_response_shows_about_the_host_is_kept_after_a_clean_retry(self):
+        FakeSite.tamper = "dirty-then-clean"
+        run = self.check(bound="5")
+        self.assertEqual(run.returncode, 1, run.stdout)
+        for needle in ("/: sets a cookie (__cf_bm) (on the first request)",
+                       "/: the host injected Cloudflare Web Analytics beacon (on the first request)",
+                       "/: Content-Security-Policy is absent, not the reviewed value (on the first request)"):
+            self.assertIn(needle, run.stderr)
+        self.assertRegex(run.stdout, r"/ right after [0-9.]+ s")  # the bytes did settle; the findings stay
+
+    def test_a_host_finding_on_one_path_and_harmless_staleness_on_another(self):
+        FakeSite.tamper = "dirty-and-stale"
+        run = self.check(bound="5")
+        self.assertEqual(run.returncode, 1, run.stdout)
+        self.assertIn("/: sets a cookie (__cf_bm) (on the first request)", run.stderr)
+        self.assertNotIn("/_astro/app.js", run.stderr)  # its old 404 alone is staleness, and it settled
+        self.assertRegex(run.stdout, r"/_astro/app\.js right after [0-9.]+ s")
+
+    def test_a_retry_that_ends_after_the_bound_is_not_accepted(self):
+        FakeSite.tamper, FakeSite.delay = "slow-late", 1.5
+        started = time.monotonic()
+        run = self.check(bound="1")
+        took = time.monotonic() - started
+        self.assertEqual(run.returncode, 1, run.stdout)
+        self.assertRegex(run.stderr, r"/: bytes differ from the reviewed build \(still, after waiting (0\.\d|1\.[0-2]) s of a 1 s bound\)")
+        self.assertIn("/ still not right", run.stdout)
+        self.assertLess(took, 5)
+
+    def test_several_slow_paths_stop_at_the_bound(self):
+        FakeSite.tamper, FakeSite.delay = "slow-many", 0.8
+        run = self.check(bound="1")
+        self.assertEqual(run.returncode, 1, run.stdout)
+        self.assertRegex(run.stdout, r"bound 1 s from the end of the first pass, (0\.\d|1\.[0-2]) s waited")
+        self.assertIn("/docs/ still not right", run.stdout)
+
+    def test_slow_paths_that_arrive_within_the_bound_pass(self):
+        FakeSite.tamper, FakeSite.delay = "slow-many", 0.3
+        run = self.check(bound="6")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertRegex(run.stdout, r"/ right after [0-9.]+ s")
+        self.assertRegex(run.stdout, r"/docs/ right after [0-9.]+ s")
 
     def test_a_clean_site_is_not_retried(self):
         run = self.check(bound="600")
