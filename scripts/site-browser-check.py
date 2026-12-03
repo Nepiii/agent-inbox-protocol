@@ -7,7 +7,7 @@ network interface is loopback and a connection to an outside address fails as un
 so a request to another host is attempted at most, never sent. Chrome's network log
 records each attempted request with the origin that initiated it. Requests initiated by a
 page (its scripts, styles, images, fetches, including code loaded late, such as the home
-page's ink field) must all go to the local server. Chrome's own background traffic is
+page's protocol scene) must all go to the local server. Chrome's own background traffic is
 initiated by no origin and is not the page's. Each page gets a virtual time budget so idle
 callbacks and timers run.
 
@@ -29,6 +29,14 @@ document.cookie at the end of the load (cookies set by script, session cookies i
 and no row in the profile's cookie database after Chrome exits (persistent cookies).
 Other browser storage (localStorage, IndexedDB) is not checked.
 
+Layout: no page is wider than the window (no horizontal scroll). The home page is also loaded
+in a 390 px phone viewport (set through Chrome's DevTools protocol, because headless Chrome
+makes no window narrower than 500 px; the page must report 390 as its own width), with
+reduced motion, and with WebGL disabled. Its scene must draw in full motion at 390 px and as
+its one still frame with reduced motion. Without WebGL the step bar must not switch on, and all
+five step captions must stay visible. Each time its protocol scene must have
+drawn (WebGL in software), in full motion or, with reduced motion, as its one still frame.
+
 Before the site, the same instrument runs on a synthetic control page that requests an
 image by host name, an image by IP address, makes a delayed fetch, and sets a session and a
 persistent cookie; if the check does not catch all of them, it fails as an instrument
@@ -40,6 +48,7 @@ Usage: loopback-only.sh site-browser-check.py [--no-site-headers] DIST_DIR   (CH
 Exit 0 clean, 1 findings, 2 the instrument could not run or failed its control.
 """
 import errno
+import fcntl
 import functools
 import html
 import http.server
@@ -49,6 +58,7 @@ import io
 import json
 import os
 import re
+import select
 import shutil
 import socket
 import sqlite3
@@ -56,6 +66,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from pathlib import Path
 
 CHROME_FLAGS = [
@@ -78,7 +89,19 @@ PROBE_JS = (b"(function(){var v=[],c={expected:null,copied:null};"
             b"setTimeout(function(){var b=document.querySelector('pre .copy');if(b){var k=b.parentNode.querySelector('code');"
             b"c.expected=k?k.textContent:null;b.click()}},11000);"
             b"setTimeout(function(){document.documentElement.setAttribute('data-aip-probe',JSON.stringify({"
-            b"cookie:document.cookie,href:location.href,csp:v,copy:c}))},12000)})();")
+            b"cookie:document.cookie,href:location.href,csp:v,copy:c,"
+            b"sw:document.documentElement.scrollWidth,iw:window.innerWidth,"
+            b"hero:(function(){var h=document.querySelector('.protocol-hero');"
+            b"return h?{ready:h.dataset.ready||null,motion:h.dataset.motion||null,step:h.dataset.step||null,"
+            b"live:h.classList.contains('live'),caps:[].filter.call(h.querySelectorAll('.steps p'),function(p){"
+            b"var r=p.getBoundingClientRect();return r.width>2&&r.height>2}).length}:null})()"
+            b"}))},12000)})();")
+HOME_SCENE = "/_astro/protocol-scene"
+PHONE_WIDTH = 390
+REDUCED = ["--force-prefers-reduced-motion"]
+NO_WEBGL = ["--disable-webgl", "--disable-3d-apis"]
+STEPS = 5
+STILL_STEP = "4"  # the reduced-motion still frame: Bob's rules have let the request in
 REPO = Path(__file__).resolve().parent.parent
 PROBE_RE = re.compile(r'data-aip-probe="([^"]*)"')
 TITLE_RE = re.compile(r"<title>(.*?)</title>", re.S)
@@ -172,16 +195,131 @@ def chrome_binary():
     return None
 
 
-def load(chrome, url, work):
+def load(chrome, url, work, extra=()):
     """Load one page. Returns a dict: page-initiated requests, cookie headers, probe, title, cookie rows, served."""
     log, profile = work / "net.json", work / "profile"
     shutil.rmtree(profile, ignore_errors=True)
     log.unlink(missing_ok=True)
     Handler.served = []
-    run = subprocess.run([chrome, *CHROME_FLAGS, f"--user-data-dir={profile}", f"--log-net-log={log}",
+    run = subprocess.run([chrome, *CHROME_FLAGS, *extra, f"--user-data-dir={profile}", f"--log-net-log={log}",
                           "--dump-dom", url], capture_output=True, text=True, timeout=120, check=False)
     if run.returncode != 0:
         raise InstrumentFailure(f"{url}: Chrome exited with status {run.returncode}")
+    return collect(url, run.stdout, log, profile)
+
+
+class Pipe:
+    """Chrome's DevTools protocol over --remote-debugging-pipe: commands on fd 3, replies on fd 4,
+    each a JSON message ended by a NUL byte. Every wait is bounded: a browser that stays alive but
+    never answers makes a call fail at its deadline, and closing ends the process within a bound."""
+
+    def __init__(self, chrome, flags):
+        cmd_r, self.write = os.pipe()
+        self.read, res_w = os.pipe()
+        # The child's ends move to descriptors 10 and up before the launch, so the redirections
+        # below never read from or close 3 or 4, whatever numbers os.pipe() returned.
+        cmd_r, res_w = (Pipe._high(fd) for fd in (cmd_r, res_w))
+        os.set_blocking(self.write, False)
+        os.set_blocking(self.read, False)
+        self.buffer, self.next_id = b"", 0
+        # The child's fds 3 and 4 are set by explicit redirections in bash (multi-digit fds) that then execs the
+        # browser: no Python code runs in the forked child (no preexec_fn).
+        shell = f"exec 3<&{cmd_r} 4>&{res_w} {cmd_r}<&- {res_w}>&- \"$@\""
+        self.proc = subprocess.Popen(["/bin/bash", "-c", shell, "bash", chrome, *flags, "--remote-debugging-pipe",
+                                      "about:blank"], pass_fds=(cmd_r, res_w),
+                                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        os.close(cmd_r)
+        os.close(res_w)
+
+    @staticmethod
+    def _high(fd):
+        high = fcntl.fcntl(fd, fcntl.F_DUPFD_CLOEXEC, 10)
+        os.close(fd)
+        return high
+
+    def call(self, method, params=None, session=None, timeout=30):
+        deadline = time.monotonic() + timeout
+        self.next_id += 1
+        message = {"id": self.next_id, "method": method, "params": params or {}}
+        if session:
+            message["sessionId"] = session
+        pending = json.dumps(message).encode() + b"\0"
+        while pending:
+            left = deadline - time.monotonic()
+            if left <= 0 or not select.select([], [self.write], [], left)[1]:
+                raise InstrumentFailure(f"DevTools {method}: the browser did not take the command in {timeout} s")
+            try:
+                pending = pending[os.write(self.write, pending):]
+            except BlockingIOError:
+                continue
+            except BrokenPipeError:
+                raise InstrumentFailure(f"DevTools {method}: the browser closed its end") from None
+        while True:
+            while b"\0" in self.buffer:
+                raw, self.buffer = self.buffer.split(b"\0", 1)
+                reply = json.loads(raw)
+                if reply.get("id") == self.next_id:
+                    if "error" in reply:
+                        raise InstrumentFailure(f"DevTools {method}: {reply['error'].get('message')}")
+                    return reply.get("result", {})
+            left = deadline - time.monotonic()
+            if left <= 0 or not select.select([self.read], [], [], left)[0]:
+                raise InstrumentFailure(f"DevTools {method}: no reply in {timeout} s")
+            try:
+                chunk = os.read(self.read, 65536)
+            except BlockingIOError:
+                continue
+            if not chunk:
+                raise InstrumentFailure(f"DevTools {method}: the browser closed its end")
+            self.buffer += chunk
+
+    def close(self, grace=10):
+        """Ask the browser to close; whatever happens, the process is gone within about 2 * grace s."""
+        try:
+            self.call("Browser.close", timeout=grace)
+        except (InstrumentFailure, OSError):
+            pass
+        try:
+            self.proc.wait(timeout=grace)
+        except subprocess.TimeoutExpired:
+            self.proc.kill()
+            self.proc.wait(timeout=grace)
+        finally:
+            os.close(self.write)
+            os.close(self.read)
+
+
+def load_viewport(chrome, url, work, width, height=844):
+    """Load one page in a phone viewport of `width` CSS pixels (DevTools device emulation), with the
+    same network log, probe and cookie database as `load`."""
+    log, profile = work / "net.json", work / "profile"
+    shutil.rmtree(profile, ignore_errors=True)
+    log.unlink(missing_ok=True)
+    Handler.served = []
+    flags = [f for f in CHROME_FLAGS if not f.startswith("--virtual-time-budget")]
+    pipe = Pipe(chrome, [*flags, f"--user-data-dir={profile}", f"--log-net-log={log}"])
+    try:
+        target = pipe.call("Target.createTarget", {"url": "about:blank"})["targetId"]
+        session = pipe.call("Target.attachToTarget", {"targetId": target, "flatten": True})["sessionId"]
+        pipe.call("Emulation.setDeviceMetricsOverride",
+                  {"width": width, "height": height, "deviceScaleFactor": 2, "mobile": True}, session)
+        pipe.call("Page.navigate", {"url": url}, session)
+        dom, deadline = "", time.monotonic() + 40
+        while time.monotonic() < deadline:
+            time.sleep(0.5)
+            done = pipe.call("Runtime.evaluate", {"expression": "document.documentElement.hasAttribute('data-aip-probe')",
+                                                  "returnByValue": True}, session)
+            if done.get("result", {}).get("value") is True:
+                dom = pipe.call("Runtime.evaluate", {"expression": "document.documentElement.outerHTML",
+                                                     "returnByValue": True}, session)["result"]["value"]
+                break
+    finally:
+        pipe.close()
+    return collect(url, dom, log, profile)
+
+
+def collect(url, dom, log, profile):
+    """Everything a load produced: the network log, the rendered DOM and the cookie database."""
     try:
         data = json.loads(log.read_text())
         start_job = data["constants"]["logEventTypes"]["URL_REQUEST_START_JOB"]
@@ -197,8 +335,8 @@ def load(chrome, url, work):
         for header in params.get("headers", []) if isinstance(params.get("headers"), list) else []:
             if isinstance(header, str) and header.lower().startswith(("set-cookie:", "cookie:")):
                 cookie_headers.append(header.split(":", 1)[0])
-    probe = PROBE_RE.search(run.stdout)
-    title = TITLE_RE.search(run.stdout)
+    probe = PROBE_RE.search(dom)
+    title = TITLE_RE.search(dom)
     rows = []
     db = profile / "Default" / "Cookies"
     if db.exists():
@@ -207,7 +345,7 @@ def load(chrome, url, work):
     return {"requests": requests, "cookie_headers": cookie_headers,
             "probe": json.loads(html.unescape(probe.group(1))) if probe else None,
             "title": html.unescape(title.group(1)).strip() if title else None,
-            "cookie_rows": rows, "served": list(Handler.served), "dom": run.stdout}
+            "cookie_rows": rows, "served": list(Handler.served), "dom": dom}
 
 
 def page_problems(label, path, url, got, origin, expected_title):
@@ -224,6 +362,9 @@ def page_problems(label, path, url, got, origin, expected_title):
             problems.append(f"{label}: document.cookie is not empty")
         for violation in got["probe"].get("csp", []):
             problems.append(f"{label}: Content-Security-Policy violation: {violation}")
+        sw, iw = got["probe"].get("sw"), got["probe"].get("iw")
+        if not isinstance(sw, int) or not isinstance(iw, int) or sw > iw:
+            problems.append(f"{label}: the page is wider than the window ({sw} > {iw}): it scrolls sideways")
     for outside in foreign(got["requests"], origin):
         problems.append(f"{label}: requested {outside}")
     for served, code in got["served"]:
@@ -254,6 +395,70 @@ def check_docs_search(chrome, origin, work, dist):
         problems.append("docs search: the same-origin index /docs/search.json was not fetched")
     if not re.search(r'<ol class="results[^"]*"[^>]*>\s*<li><a href="/docs/', got["dom"]):
         problems.append("docs search: /docs/#q=relay rendered no results")
+    return problems
+
+
+def scene_problems(label, got, motion, step=None):
+    """The home page's protocol scene drew, in the expected motion mode (and at the expected step)."""
+    hero = (got["probe"] or {}).get("hero")
+    if not hero:
+        return [f"{label}: no protocol scene on the home page"]
+    problems = []
+    if hero.get("ready") != "true":
+        problems.append(f"{label}: the protocol scene did not draw")
+    if hero.get("motion") != motion:
+        problems.append(f"{label}: the protocol scene ran with motion {hero.get('motion')!r}, expected {motion!r}")
+    if step and hero.get("step") != step:
+        problems.append(f"{label}: the still frame shows step {hero.get('step')!r}, expected {step!r}")
+    if hero.get("live") is not True:
+        problems.append(f"{label}: the step bar did not switch on after the scene drew")
+    return problems
+
+
+def static_steps_problems(label, got):
+    """Without WebGL the scene cannot start: the step bar must stay off, all captions visible."""
+    hero = (got["probe"] or {}).get("hero")
+    if not hero:
+        return [f"{label}: no protocol scene on the home page"]
+    problems = []
+    if hero.get("ready") == "true" or hero.get("live") is not False:
+        problems.append(f"{label}: the step bar switched on although the scene could not start")
+    if hero.get("caps") != STEPS:
+        problems.append(f"{label}: {hero.get('caps')} of the {STEPS} step captions are visible")
+    return problems
+
+
+def check_home_variants(chrome, origin, work, dist):
+    """The home page in a 390 px phone viewport, with reduced motion and without WebGL: every
+    ordinary assertion, plus what the scene must do in each."""
+    if b"protocol-hero" not in (dist / "index.html").read_bytes():
+        return []
+    title = TITLE_RE.search((dist / "index.html").read_text())
+    url = origin + "/"
+    problems = []
+
+    label = f"index.html at {PHONE_WIDTH} px"
+    got = load_viewport(chrome, url, work, PHONE_WIDTH)
+    iw = (got["probe"] or {}).get("iw")
+    if iw != PHONE_WIDTH:
+        problems.append(f"{label}: the page's own width was {iw} px, not {PHONE_WIDTH}: something wider than the "
+                        f"phone widened it, or the viewport was not applied")
+    problems += page_problems(label, "/", url, got, origin, title)
+    problems += scene_problems(label, got, "full")
+
+    label = "index.html with reduced motion"
+    got = load(chrome, url, work, REDUCED)
+    problems += page_problems(label, "/", url, got, origin, title)
+    problems += scene_problems(label, got, "reduced", STILL_STEP)
+
+    label = "index.html without WebGL"
+    got = load(chrome, url, work, NO_WEBGL)
+    problems += page_problems(label, "/", url, got, origin, title)
+    problems += static_steps_problems(label, got)
+
+    if not problems:
+        print(f"site browser check: home page at {PHONE_WIDTH} px and with reduced motion: scene drawn, no sideways "
+              f"scroll; without WebGL: all {STEPS} step captions visible, step bar off")
     return problems
 
 
@@ -342,14 +547,17 @@ def main():
                     got = load(chrome, origin + path, work)
                     total += len(got["requests"])
                     problems += page_problems(page, path, origin + path, got, origin, expected_title)
-                    if page == "index.html" and not any("/_astro/ink-field" in u for u in got["requests"]):
-                        problems.append("index.html: the deferred ink-field code was not loaded, so late requests were not observed")
+                    if page == "index.html":
+                        if not any(HOME_SCENE in u for u in got["requests"]):
+                            problems.append("index.html: the deferred scene code was not loaded, so late requests were not observed")
+                        problems += scene_problems("index.html", got, "full")
                     source = (dist / page).read_bytes()
                     if b"data-docs-search" in source and re.search(rb"<pre[^>]*>\s*<code", source):
                         copy = (got["probe"] or {}).get("copy") or {}
                         if not copy.get("expected") or copy.get("copied") != copy.get("expected"):
                             problems.append(f"{page}: clicking a copy button did not copy exactly that code block's text")
                 problems += check_docs_search(chrome, origin, work, dist)
+                problems += check_home_variants(chrome, origin, work, dist)
             finally:
                 server.shutdown()
     except InstrumentFailure as exc:
@@ -360,7 +568,8 @@ def main():
         return 1
     print(f"site browser check: {len(pages)} page(s), each served with 200 and rendered with its own title; "
           f"{total} request(s) initiated by pages, all to the local server and answered 200; deferred home page "
-          f"code loaded; no cookie headers, empty document.cookie and no stored cookie on every page; served with "
+          f"code loaded and its scene drawn (also at 390 px, and as a still frame with reduced motion; without WebGL the static steps stay); no page wider "
+          f"than its window; no cookie headers, empty document.cookie and no stored cookie on every page; served with "
           f"the site's {len(headers)} header(s), no Content-Security-Policy violation")
     return 0
 
