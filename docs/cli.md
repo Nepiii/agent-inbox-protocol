@@ -93,30 +93,32 @@ synthetic data only:
   passphrase opens the store `init` created, and the password logs in to the account it
   registered.
 - **Without a secret manager, for a synthetic test only**, a launcher can make
-  throwaway secrets in memory and run all of one owner's commands in turn with them,
-  one launcher per owner, in that owner's terminal window. For example:
+  throwaway secrets in memory and run all of one owner's commands in turn with them:
+  one launcher per owner, in that owner's terminal window, on a new owner directory
+  holding synthetic data only, with the program given as an absolute path you trust.
+  The commands get the two secrets and nothing else from the launcher's environment
+  (they need no other variable), and it stops at the first step that fails. For
+  example:
 
   ```python
-  # owner.py <agent-inbox> <absolute dir> <step>...   e.g. 'init --relay ... --user alice' 'pair invite' run
-  # Throwaway secrets for a synthetic test: made in memory, never printed or written.
-  import os, secrets, shlex, subprocess, sys
+  # owner.py /abs/path/agent-inbox /abs/new-dir 'init --relay http://127.0.0.1:8008 --user alice' 'pair invite' run
+  # Synthetic tests only: throwaway secrets made in memory, never printed or written.
+  import secrets, shlex, subprocess, sys
   binary, directory, *steps = sys.argv[1:]
-  env = dict(os.environ, AGENT_INBOX_STORE_PASSPHRASE=secrets.token_urlsafe(24),
-             AGENT_INBOX_ACCOUNT_PASSWORD=secrets.token_urlsafe(24))
+  env = {"AGENT_INBOX_STORE_PASSPHRASE": secrets.token_urlsafe(24),
+         "AGENT_INBOX_ACCOUNT_PASSWORD": secrets.token_urlsafe(24)}
   for step in steps:
       input(f"Press Enter to run: {step}")
-      subprocess.run([binary, "--dir", directory, *shlex.split(step)], env=env)
+      code = subprocess.run([binary, "--dir", directory, *shlex.split(step)], env=env).returncode
+      if code != 0:
+          sys.exit(f"stopped: {step!r} exited with {code}")
   ```
 
-  The secrets end with the launcher, so the owner's store cannot be opened again: use
-  it only for a test you finish in one go.
-- **A terminal multiplexer for the rest.** Start the relay and each owner's commands in
-  their own window of a private terminal multiplexer (for example `tmux -L <name>`), send
-  the non-secret input (the pasted invite and acceptance, the commands of `run`, a
-  question) as keystrokes, and read the window's output. The lines to expect are the
-  ones in the quickstart's tables. Stop the agents with `quit` and the relay with Ctrl-C,
-  then end the multiplexer.
-- **Paths.** Give `--dir` an absolute path (a path containing `..` is refused).
+  Each step argument, and everything typed or pasted into the window (the invite, the
+  acceptance, the commands of `run`), is non-secret text only. While it runs, the
+  values are in the launcher's memory and in each command's environment, readable to
+  the same user and to root as [Secrets](#secrets) says. The launcher keeps no copy
+  for reopening the store afterwards, so use it only for a test you finish in one go.
 
 The [agent onboarding evaluation](evaluations/002-agent-onboarding.md) drove the
 quickstart this way. Its first run typed its synthetic secrets at the prompts, which was

@@ -73,7 +73,11 @@ quickstart, is that page.
 ## Run 2 (after the fixes)
 
 The same brief, a new agent and a new scratch directory, against the website as
-published on 2026-12-03 after #72 and #74, and the repository at `c9fd5ef`.
+published on 2026-12-03 after #72 and #74 (commit `c9fd5ef`; the post-deploy check found
+all 32 published files byte-identical to the build whose manifest has SHA-256
+`60a9aff21579cd7391a8ef18f283ad0d8a2feb5df887f8a1f064b0001a27d4d6`), and the repository
+at `c9fd5ef`. What follows is from the agent's report; the run's transcript is not
+published.
 
 **Outcome, as the agent reported it.** The exchange completed in about 6.5 minutes,
 including a 2 min 12 s release build: the automatic `fact.lookup` answer, the
