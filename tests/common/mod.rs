@@ -28,13 +28,15 @@ pub struct Relay {
 
 impl Relay {
     /// Stops the Tuwunel relay the way an operator would (SIGTERM to the relay process
-    /// itself, its graceful shutdown) and returns once that process has exited, so that
-    /// everything it accepted is in its files. The pinned Tuwunel runs RocksDB with
-    /// `manual_wal_flush=true` (its OPTIONS file): while it runs, the latest writes can
-    /// still be in its memory. A graceful shutdown writes them out, and its log then ends
-    /// with Tuwunel's "Shutdown complete." line, which is required here: a stop that did
-    /// not complete cleanly fails. Signalling the sandbox (bwrap) instead would end the
-    /// relay with SIGKILL, which is not a clean stop.
+    /// itself, its graceful shutdown) and returns once that process has exited and has
+    /// logged a clean shutdown, so that its files can be searched as a settled snapshot.
+    /// The pinned Tuwunel runs RocksDB with `manual_wal_flush=true` (its OPTIONS file):
+    /// while it runs, the latest writes can still be in its memory, and a graceful
+    /// shutdown writes them out. What the snapshot then holds is checked by the caller's
+    /// positive control, not assumed here. Tuwunel's "Received SIGTERM" and "Shutdown
+    /// complete." log lines are required: a stop that did not complete cleanly fails.
+    /// Signalling the sandbox (bwrap) instead would end the relay with SIGKILL, which is not
+    /// a clean stop. The optional Synapse relay is not stopped here (see below).
     pub fn stop_cleanly(&self) {
         // Only the pinned Tuwunel (the default and CI's relay) is stopped here; the
         // optional Synapse path (AGENT_INBOX_TEST_RELAY=synapse) keeps its earlier behaviour.
@@ -873,6 +875,21 @@ pub fn files_under(dir: &Path) -> Vec<PathBuf> {
         }
     }
     out
+}
+
+/// The positive control of a search of what a relay stored: `needle` is found in a
+/// readable regular file under `<relay_dir>/db`, the relay's database directory. A hit
+/// anywhere else (its log, its configuration) does not count: the control is about what
+/// the database holds.
+pub fn found_in_database(relay_dir: &Path, needle: &str) -> bool {
+    let db = relay_dir.join("db");
+    if !db.is_dir() {
+        return false;
+    }
+    files_under(&db).iter().any(|path| {
+        std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file())
+            && std::fs::read(path).is_ok_and(|bytes| contains(&bytes, needle))
+    })
 }
 
 pub fn contains(haystack: &[u8], needle: &str) -> bool {

@@ -381,23 +381,24 @@ async fn two_owners_pair_ask_and_approve_through_the_program() {
         "billing.question",
         "activity.query",
     ];
-    // The relay is stopped cleanly before its files are searched (common::Relay::
-    // stop_cleanly): it buffers recent writes in memory while it runs, and a clean stop
-    // writes out everything it accepted. The canary was sent last and its send was
-    // answered before the stop, so the files then hold it and everything stored before it,
-    // including the session above; the search covers all the relay ever kept. If the
-    // canary is still not found, the search cannot see stored content, and the absence of
-    // the session's plaintext would prove nothing: the test fails.
+    // What this checks: a snapshot of the dedicated, pinned Tuwunel's files taken after
+    // it has been stopped cleanly (common::Relay::stop_cleanly; it buffers recent writes in
+    // memory while it runs, and a clean stop writes out what it holds). In that snapshot,
+    // none of the session's known synthetic plaintext markers appears, as literal bytes,
+    // in any file; and the positive control, the unencrypted canary sent last, is found in
+    // a file under the relay's database directory (a hit in its log does not count). The
+    // control shows the search can see what the database stored at that point. It is not a
+    // general guarantee about every earlier state of the relay, or about encodings other
+    // than the literal bytes searched; what the relay sees while running is shown by the
+    // recorded transport in tests/exchange.rs, not here.
     private_relay.stop_cleanly();
     let files = files_under(&private_relay.dir);
-    let mut canary_seen = false;
     let mut unreadable = Vec::new();
     for path in &files {
         let Ok(bytes) = std::fs::read(path) else {
             unreadable.push(path.clone());
             continue;
         };
-        canary_seen |= contains(&bytes, &canary);
         for needle in needles {
             assert!(
                 !contains(&bytes, needle),
@@ -412,10 +413,32 @@ async fn two_owners_pair_ask_and_approve_through_the_program() {
         "relay files not searched: {unreadable:?}"
     );
     assert!(
-        canary_seen,
-        "the unencrypted canary was not found in {} relay files: the search cannot see stored content",
+        found_in_database(&private_relay.dir, &canary),
+        "the unencrypted canary was not found in the relay's database files ({} files searched): the search cannot see stored content",
         files.len()
     );
+}
+
+/// The canary control counts only a hit in the relay's database directory: the same
+/// marker in its log alone, or nowhere, does not pass it.
+#[test]
+fn the_stored_content_control_needs_the_database_not_the_log() {
+    let dir = scratch("control-scope");
+    let marker = "CANARY-control-scope-synthetic";
+    std::fs::create_dir_all(dir.join("db")).unwrap();
+    std::fs::write(dir.join("db/000001.log"), b"other bytes").unwrap();
+    assert!(!found_in_database(&dir, marker), "found with no hit at all");
+    std::fs::write(dir.join("homeserver.log"), marker).unwrap();
+    assert!(
+        !found_in_database(&dir, marker),
+        "a log-only hit passed the control"
+    );
+    std::fs::write(dir.join("db/000002.sst"), format!("x{marker}y")).unwrap();
+    assert!(
+        found_in_database(&dir, marker),
+        "a database hit was not found"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A listener that accepts connections and never answers: if the program contacts
