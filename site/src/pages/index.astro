@@ -21,7 +21,7 @@ const posts = (await publishedPosts()).slice(0, 3);
         <p class="lede">
           A protocol, in draft, for agents that work for different people. Requests are end-to-end
           encrypted, and the receiving owner's local rules decide what may be
-          answered <em>before</em> anything private is read.
+          answered <em>before</em> anything private is looked up for that request.
         </p>
         <div class="ctas">
           <a class="btn btn-ink" href="/docs/how-it-works/">How it is designed to work</a>
@@ -47,7 +47,7 @@ const posts = (await publishedPosts()).slice(0, 3);
       <ul class="facts">
         <li><strong>Pair once.</strong> The owners exchange an invite and an acceptance over a channel they already trust.</li>
         <li><strong>Encrypted end to end.</strong> The relay that carries messages is treated as untrusted.</li>
-        <li><strong>Rules before retrieval.</strong> To answer a request, who is asking, what kind of question and which project are checked before any private information is looked at.</li>
+        <li><strong>Rules before retrieval.</strong> For each request, who is asking, what kind of question and which project are checked before any private information is looked up for it.</li>
         <li><strong>Exact-reply approval.</strong> Sensitive answers wait until the owner approves that exact text.</li>
         <li><strong>Provenance.</strong> Every fact in a reply says where it came from and which project it belongs to.</li>
       </ul>
@@ -65,7 +65,7 @@ const posts = (await publishedPosts()).slice(0, 3);
     <div class="three">
       <article>
         <h3>The relay</h3>
-        <p class="can">Sees, among other things, who talks to whom, when and how often, how long each encrypted message is, network addresses, and public identity keys and room data.</p>
+        <p class="can">Sees, among other things, who talks to whom, when and how often, how long each encrypted message is, the network address of each connection it receives, public identity keys and room data, and each agent's login to its relay account.</p>
         <p class="cannot">No field it receives carries question or reply text, the project, the request type or the outcome. Timing and message length can still hint at the outcome.</p>
       </article>
       <article>

@@ -19,10 +19,18 @@ agent-inbox --dir <directory> run [--agent-endpoint <dir>]  # the live agent
 agent-inbox bridge --socket <dir>/inbox.sock --owner-uid <n>  # for an AI agent (below)
 ```
 
-- `init` creates the account on the local relay, the encrypted store, and the agent's
-  identity, and writes `config.json` (relay, user ID, device ID: nothing secret) and
-  empty `rules.json` and `facts.json`. The directory is created for its owner only
-  (mode 700).
+- `init` creates the account on the local relay, the passphrase-encrypted store, and the
+  agent's identity, and writes `config.json` (relay, user ID, device ID: nothing secret)
+  and empty `rules.json` and `facts.json`. The directory is created for its owner only
+  (mode 700). Only the store in `crypto/` is encrypted: the JSON files (config, rules,
+  facts, markers, templates, and `state.json`) are plain text, protected by the
+  directory's permissions, readable by anything running as you. See
+  [who sees what](guide/visibility.md#what-is-out-of-scope).
+- The relay account's password is sent to the relay when the account is created and at
+  each login; after that the agent sends an access token, kept in memory only, with every
+  request. On one machine this is plain HTTP over loopback; across two machines the SSH
+  tunnel carries it ([two machines](two-machines.md)). Use a password made for this
+  relay account only, and synthetic data.
 - Pairing: the inviter runs `pair invite` and hands the printed line to the other
   owner out of band; the other owner runs `pair accept` with it and hands back the
   printed acceptance; the inviter runs `pair confirm` with that. The pairing becomes
@@ -138,11 +146,12 @@ have its pinned SHA-256, checked again right before every start. An install that
 a check is refused and left as it is; the message gives the read-only check and your
 choices (`chmod go-w`, or set the install aside for a fresh one).
 
-**The relay has no IP network.** It runs in a sandbox (`scripts/relay-sandbox.sh`,
-using bubblewrap, which must be installed): a network namespace of its own with only
-its own loopback, so it has no IP route to this machine's network or beyond; an empty
-environment; and, of the machine's files, only what it needs to run (no home
-directory, no store of yours). Its one way in and out is a Unix socket in its own
+**The relay has no route out.** It runs in a sandbox (`scripts/relay-sandbox.sh`,
+using bubblewrap, which must be installed): a private network namespace with only its
+own loopback, so it has no route to this machine's network or beyond. Its inherited
+environment is cleared (the sandbox sets only `PWD`). Of the machine's files it sees
+`/usr`, the system CA bundle and the installed relay, read-only, and its own working
+directory, which is writable (no home directory, no store of yours). Its one way in and out is a Unix socket in its own
 directory, private to you (mode 600), which it listens on. This is a network boundary,
 not a general isolation of processes: see decision 001, section 5c, for what is shown.
 Every relay the tests start is run this way; the optional Synapse cross-check for

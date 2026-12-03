@@ -17,13 +17,14 @@ Two owners pair their agents. One agent sends a request; the other decides local
 to answer, and with what. The contract fixes five things:
 
 1. **Transport.** Matrix end-to-end encryption (Olm and Megolm) carries every message. The
-   relay is a Matrix homeserver and sees only ciphertext and the metadata in section 9.
-   This spec defines no cryptography.
+   relay is a Matrix homeserver. Of the messages it sees only ciphertext and the metadata in
+   section 9; separately, each agent authenticates to its relay account, which the relay
+   also sees (section 9). This spec defines no cryptography.
 2. **Identity.** A peer is the account whose cross-signing identity the owner verified
    at pairing, speaking through the one device pinned with it. Nothing inside a message
    can assert identity.
-3. **Order of checks.** Peer, request type and project are checked against local rules
-   **before** any private source is touched.
+3. **Order of checks.** For each request, peer, request type and project are checked
+   against local rules **before** that request causes any private source to be consulted.
 4. **Release.** A rule gives one of three decisions: `auto`, `needs-approval`, `refuse`.
    Approval binds to the exact reply.
 5. **Provenance.** Every fact in a reply names its source and project.
@@ -405,6 +406,10 @@ The receiver MUST perform these steps in this order and stop at the first failur
 | 5 | Compose the reply. Every statement used carries provenance in the same project (F1). | no |
 | 6 | Release through the gate in 8.5: `auto` goes straight to the gate, `needs-approval` is held for the owner first (8.4). | no |
 
+"Touches private sources" means what the request causes to be looked up. Loading the owner's
+fact file when the agent starts (F4) is independent of any request, and a refused request
+causes no lookup.
+
 Steps 1 to 3 consult only the pairing list, the replay markers and the rule table. They
 MUST NOT read, count or test the existence of any fact **or any project**, in any store:
 a project that does not exist and a project with no rule for this peer take the same
@@ -606,7 +611,8 @@ What the relay necessarily sees for each message ([example](examples/relay-view.
 | Event type `m.room.encrypted`, algorithm, Megolm session ID. Also the sender's device ID and Curve25519 key if the library sends the deprecated `device_id` and `sender_key` fields (Matrix: SHOULD still be sent) | Required by [`m.room.encrypted`](https://spec.matrix.org/v1.19/client-server-api/#mroomencrypted). |
 | Ciphertext length; time and frequency of messages | Unavoidable without padding or cover traffic. |
 | Room membership and state; device public keys; account data the agent uploads | Stored by the homeserver in cleartext. |
-| IP addresses of both agents | Network layer. |
+| The network address of each connection it receives | Network layer. In the pilot the relay is local, so this is the local machine or the end of an SSH tunnel. |
+| The agent's relay-account authentication: the account password at registration and at each login, then an access token on every request | Matrix account authentication, separate from end-to-end encryption. In the pilot it travels as plain HTTP on the local machine; across two machines, an SSH tunnel carries that connection. The store passphrase and the agent's private keys are never sent. |
 
 In addition, once per agent and once per pairing, not per message:
 

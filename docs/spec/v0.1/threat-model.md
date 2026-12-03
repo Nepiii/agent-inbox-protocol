@@ -28,6 +28,15 @@ and pass on a named revision.
   **not** trusted by the inbox, even though it acts for the owner (section 3.4). "The
   owner's machine is trusted" above means the owner process and the owner's account,
   not every program the owner runs.
+- At rest, only the store in `crypto/` (keys and already-encrypted outgoing messages) is
+  encrypted, with the passphrase. The agent's other files are plain JSON, protected only
+  by the directory's owner-only permissions (mode 700): `config.json`, `rules.json`,
+  `facts.json`, `markers.json`, `templates.json` if used, and `state.json` (pairings,
+  replay and sync state, and its temporary copy while written). Anything running as the
+  owner's account can read them, which is why a harness must run under a separate account
+  before anything but synthetic data (section 3.4). The program does not write held
+  replies, approvals, the passphrase, the account password or the access token; this is
+  not a promise about swap, crash reports, backups or recorded terminals.
 
 ## 3. What each party can and cannot see
 
@@ -44,7 +53,8 @@ they may reveal is listed under residual risks (R-1 to R-3).
 | Time, count and ciphertext length of every message | Any field naming the project, request type, request ID or outcome (length may still hint at the outcome, R-2) |
 | Sender of each event, event ID, Megolm session ID, and the sending device if the library emits the deprecated fields | Provenance, facts, rules, approval records |
 | Public cross-signing keys, and each agent's signature over its peer's master key (so: that A verified B) | Which owner stands behind an account, beyond what the account name says |
-| Device public keys, room state, IP addresses | Private keys |
+| Device public keys, room state, the network address of each connection it receives | Private keys |
+| The agent's account authentication: its relay-account password at registration and login, and its access token on every request (account authentication, not the encrypted messages; in the pilot, plain HTTP on one machine or through an SSH tunnel across two) | The store passphrase |
 | Invites to the pairing room | The out-of-band invite and acceptance |
 
 | Can do | Limited by |
@@ -163,7 +173,7 @@ is shown with a spy on the rule table; "no retrieval" with a spy on the fact sou
 
 | Claim | Test | Ticket |
 |---|---|---|
-| Relay sees only ciphertext and section 9 metadata | Capture everything the relay stores and logs during setup, pairing, a request and a reply. No plaintext, project or type appears; the cleartext fields of message events are exactly the list recorded for the pinned library version; the cross-signing and peer-verification uploads are captured and match section 9. | #4 |
+| Relay sees only ciphertext and section 9 metadata of the messages | Capture what the relay stores and logs during setup, pairing, a request and a reply. No question or reply plaintext, project or type appears in message events; the cleartext fields of message events are exactly the list recorded for the pinned library version; the cross-signing and peer-verification uploads are captured and match section 9. Account authentication (password, access token) is outside this capture's claim. | #4 |
 | Pairing binds to the pin (B1) | A pin with a wrong master key, device key or device ID pairs nobody: no identity is verified, no room is created, no key is sent. The same when the relay answers with another account's identity and keys, and for an account with no cross-signing identity. | #4 |
 | Session binding (B2 to B4, B6) | Each of these is dropped before rule lookup, with no response: an event from a second device of the peer's account that the relay hides (not signed by the pinned identity); a valid event moved into another pairing's room, with and without its sender relabelled; an unpaired sender; modified ciphertext; an unencrypted event. | #4 |
 | Direct provenance (B3) | A session whose key was imported or forwarded is refused. | #4 |

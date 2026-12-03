@@ -66,6 +66,9 @@ each reviewed revision (#17: run 46247828166; #21: run 46249057633; #23: run
   section 12, Q1).
 - **No key backup.** Losing an agent's local store means a new identity and pairing
   again (protocol P8).
+- **Most files on disk are plain text.** Only the store in `crypto/` is encrypted; rules,
+  facts and the agent's state are plain JSON protected by the directory's permissions
+  ([what is on disk](visibility.md#what-is-out-of-scope)).
 
 ## Compatibility
 
