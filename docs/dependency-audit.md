@@ -46,7 +46,10 @@ With no manifests at all the gate says so explicitly and passes.
   tarball URL for that name and version, with exactly one SHA-512 integrity
   digest. Links, aliases, bundled entries and dependency declarations that name
   a file, link, git, URL, GitHub or `npm:` source are refused. The gate
-  downloads each tarball without following redirects, checks its SHA-512, and
+  downloads each tarball without following redirects (a download that times
+  out or whose connection is reset is tried again, at most three times in all,
+  2 and 4 seconds apart; any other download error ends the gate at once, and
+  after the third such error it ends as a tool failure), checks its SHA-512, and
   reads name, version, bundled dependencies, licence and dependency
   declarations from the tarball's own top-level `package.json`, without
   extracting or running anything. Each lock entry's `dependencies`,
