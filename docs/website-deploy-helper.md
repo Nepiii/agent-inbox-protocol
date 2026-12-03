@@ -28,9 +28,26 @@ the rules are code, not a policy someone has to remember.
   ([CONTRIBUTING.md](../CONTRIBUTING.md)).
 - **No code from GitHub runs on the machine.** The program that holds the credential is
   the uploader you installed, checked against its pinned digest on every run. From the
-  target commit the helper takes only data: the reviewed manifest, and the Worker module
-  (which runs on Cloudflare, not here). Each is checked against the commit's Git tree.
-  The built site arrives as a tar that must match that manifest exactly.
+  target commit the helper takes only data: the reviewed manifest, the Worker module
+  (which runs on Cloudflare, not here) and `site/headers`. Each is checked against the
+  commit's Git tree. The built site arrives as a tar that must match that manifest
+  exactly.
+- **Response headers come only from `site/headers`, through a strict filter.** The helper
+  treats that file as untrusted input:
+  - at most 4096 bytes of ASCII;
+  - exactly one rule, `/*`;
+  - two-space-indented lines whose header name is one of `Content-Security-Policy`,
+    `X-Content-Type-Options`, `Referrer-Policy`, `Permissions-Policy` and
+    `Strict-Transport-Security`, each at most once.
+
+  Anything else refuses, including `Set-Cookie`, `Location` or `Link`. Only the parsed
+  lines are sent, as `assets.config._headers`, never the file's comments. A change to the
+  headers is an ordinary reviewed release. The browser check loads every page with them
+  and fails on any Content-Security-Policy violation. The post-deploy check requires each
+  checked path (every manifest file and the custom 404) to carry each header listed in the
+  file with exactly its value. Header values are literal: Cloudflare's placeholder syntax
+  (`:splat`, `:name`) is refused. The file is an allowlist, not a required baseline: a
+  header left out of it is simply not sent.
 
 All the GitHub checks use the public API without a credential: verified TLS, no proxy,
 no redirects, and a bounded number and size of requests. If GitHub is unreachable or
@@ -204,6 +221,26 @@ attached, each new version is public as soon as its publish succeeds.
 
 Nothing on the machine changes. To rotate the helper's Infisical machine-identity token,
 rerun step 6 with the new one, then revoke the old one in Infisical.
+
+## The zone-settings token (every 90 days)
+
+A second, separate Cloudflare token lets the seats change the zone's own settings, such as
+"Always Use HTTPS" and Network Error Logging, without you.
+- **Delivery:** it is kept in the project's secret store. A seat receives it only through
+  the approved delivery path, into the environment of the one process that calls the API,
+  never in arguments, files or logs.
+- **Scope:** `Zone Settings: Edit` and `Zone: Read`, on the zone `agentinboxprotocol.com`
+  only, with a 90-day expiry.
+- **What it may change:** the settings of this one zone. It cannot touch the Worker, its
+  code or files, DNS, or any other zone. A seat changes a setting only after telling
+  product-lead, and records each change with the API's response.
+- **Guard:** the read-only post-deploy check (`scripts/site-postdeploy-check.py`) fails if a
+  setting makes Cloudflare add anything to the pages, such as an analytics beacon or
+  injected script, or changes a reviewed header.
+- **Rotate:** create a new token with the same scope and expiry, replace the value in
+  Infisical, then delete the old token in Cloudflare. **Stop it:** delete the token.
+
+Settings changed so far (2026-12-03): "Always Use HTTPS" on, and Network Error Logging off.
 
 ## Stopping deploys
 

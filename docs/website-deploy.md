@@ -70,8 +70,10 @@ and use no token.
    - A missing path must answer 404 with the reviewed 404 page.
    - Any script the host injects fails the check: Web Analytics, email obfuscation,
      Rocket Loader, Zaraz.
-   - It prints the response headers. Reviewing those headers and the host-side settings
-     is a separate step before an announcement; this check does not enforce a header
-     policy.
+   - Each checked path, meaning every manifest file and the custom 404, must carry each
+     header listed in `site/headers` with exactly its value.
+   - It prints the response headers. Headers not listed in `site/headers`, and the
+     host-side settings, are reviewed by hand before an announcement; the check does not
+     enforce them.
 5. If anything in a run suggests the token or the helper's account is being misused,
    ask the owner to stop deploys at once (see the helper guide, "Stopping deploys").

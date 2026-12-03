@@ -6,15 +6,20 @@ e.g. docs/index.html as /docs/) with no cookies and no compression, without foll
 redirects, and require: status 200, the exact reviewed bytes (SHA-256), and no Set-Cookie.
 A missing path must answer 404 with the reviewed 404 page. Anything the host adds to a page
 (an analytics beacon, email obfuscation, Rocket Loader, any other script) changes the bytes
-and fails; known injections are named. The response headers are reported for review.
+and fails; known injections are named. Each checked path (every manifest file, and the
+missing path's custom 404) must also carry each header listed in the reviewed site/headers
+with exactly its value (parsed with the deploy helper's own parse_site_headers). Headers not
+listed there are not enforced; they are reported for manual review with the host settings.
 
-Usage: site-postdeploy-check.py [ORIGIN [MANIFEST DIST]]   (default https://agentinboxprotocol.com
+Usage: site-postdeploy-check.py [ORIGIN [MANIFEST DIST [HEADERS]]]   (default https://agentinboxprotocol.com
 and the repository's site/dist-manifest.json and site/dist; a loopback http origin and other
 files are accepted for tests)
 Exit 0 the live site is the reviewed build, 1 findings, 2 the check could not run.
 """
 import hashlib
 import http.client
+import importlib.machinery
+import importlib.util
 import json
 import re
 import ssl
@@ -32,6 +37,15 @@ INJECTION_MARKERS = {  # named only to explain a byte mismatch; the mismatch its
 }
 REPORTED_HEADERS = ("content-type", "cache-control", "content-security-policy", "strict-transport-security",
                     "x-content-type-options", "referrer-policy", "permissions-policy", "server", "nel", "report-to")
+
+
+def reviewed_headers(path):
+    """The site's header rules, parsed exactly as the deploy helper parses them."""
+    loader = importlib.machinery.SourceFileLoader("aip_site_deploy", str(REPO / "deploy" / "aip-site-deploy"))
+    spec = importlib.util.spec_from_loader("aip_site_deploy", loader)
+    helper = importlib.util.module_from_spec(spec)
+    loader.exec_module(helper)
+    return helper.parse_site_headers(path.read_bytes())[0]
 
 
 PATH_RE = re.compile(r"[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)*")
@@ -91,6 +105,11 @@ def main(argv):
     if invalid:  # checked before any request: an empty or partial manifest cannot pass
         print(f"site postdeploy check: invalid reviewed manifest: {invalid}", file=sys.stderr)
         return 2
+    try:
+        expected_headers = reviewed_headers(Path(argv[4]) if len(argv) > 4 else REPO / "site" / "headers")
+    except Exception as exc:  # noqa: BLE001 - a missing or invalid file means the check cannot run
+        print(f"site postdeploy check: no valid reviewed site/headers ({exc.__class__.__name__})", file=sys.stderr)
+        return 2
     problems, seen_headers = [], {}
     checks = [(rel, route(rel), 200) for rel in sorted(reviewed) if rel != "404.html"]
     checks.append(("404.html", MISSING, 404))
@@ -108,6 +127,11 @@ def main(argv):
                 named = sorted({name for marker, name in INJECTION_MARKERS.items() if marker in text
                                 and marker not in (dist / rel).read_text("utf-8", "replace")}) if (dist / rel).exists() else []
                 problems.append(f"{path}: bytes differ from the reviewed build" + (f" ({', '.join(named)})" if named else ""))
+            for name, value in expected_headers:
+                got = [v for k, v in headers if k == name.lower()]
+                if got != [value]:
+                    problems.append(f"{path}: {name} is {got[0] if len(got) == 1 else got or 'absent'}, "
+                                    f"not the reviewed value")
             for k, v in headers:
                 if k in REPORTED_HEADERS:
                     seen_headers.setdefault(k, set()).add(v)
@@ -122,7 +146,8 @@ def main(argv):
         return 1
     print(f"site postdeploy check: {len(checks)} path(s) serve the reviewed bytes exactly "
           f"(manifest sha256 {hashlib.sha256(manifest_path.read_bytes()).hexdigest()}); "
-          f"the missing path gives the reviewed 404 page; no cookie set")
+          f"the missing path gives the reviewed 404 page; no cookie set; each checked path carries the "
+          f"{len(expected_headers)} header(s) listed in site/headers exactly")
     return 0
 
 

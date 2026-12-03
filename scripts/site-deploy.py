@@ -216,8 +216,11 @@ class Client:
         return payload.get("result"), status
 
 
-def deploy(client, files, worker=None, message=None, before_publish=None):
+def deploy(client, files, worker=None, message=None, before_publish=None, headers=None):
     """`worker`: the Worker module's bytes, already verified by the caller; read from the checkout if None.
+    `headers`: the response-header rules for the assets, already validated by the caller (the
+    helper's parse_site_headers), sent as assets.config._headers ("The contents of a _headers
+    file", script upload API). None sends no custom headers.
     `message`: recorded as the new version's message (a documented upload annotation), so the
     dashboard and the deployments API show which commit and attempt a version came from.
     `before_publish`: called right before the publishing request is sent; if it raises, that
@@ -265,7 +268,8 @@ def deploy(client, files, worker=None, message=None, before_publish=None):
           f"(the rest were already stored)")
 
     metadata = {"main_module": WORKER_MODULE, "compatibility_date": COMPATIBILITY_DATE,
-                "assets": {"jwt": completion, "config": ASSETS_CONFIG},
+                "assets": {"jwt": completion,
+                           "config": ASSETS_CONFIG if headers is None else {**ASSETS_CONFIG, "_headers": headers}},
                 "bindings": [{"name": "ASSETS", "type": "assets"}]}
     if message is not None:
         metadata["annotations"] = {"workers/message": message}

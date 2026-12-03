@@ -1,0 +1,13 @@
+# Response headers for every page and file of the website, applied by Cloudflare
+# (assets.config._headers). Reviewed like the site: the deploy helper accepts only one "/*"
+# rule and these header names (deploy/aip-site-deploy, parse_site_headers), and the browser
+# check loads every page with them and fails on any policy violation.
+# Strict-Transport-Security: "Always Use HTTPS" is on for the zone (2026-12-03), so plain HTTP
+# redirects to HTTPS. One year, this host only: no includeSubDomains and no preload, which are
+# hard to undo.
+/*
+  Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; font-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'
+  X-Content-Type-Options: nosniff
+  Referrer-Policy: strict-origin-when-cross-origin
+  Permissions-Policy: camera=(), microphone=(), geolocation=(), payment=(), usb=()
+  Strict-Transport-Security: max-age=31536000
