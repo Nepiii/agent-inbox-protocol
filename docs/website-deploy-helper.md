@@ -235,8 +235,9 @@ A second, separate Cloudflare token lets the seats change the zone's own setting
   code or files, DNS, or any other zone. A seat changes a setting only after telling
   product-lead, and records each change with the API's response.
 - **Guard:** the read-only post-deploy check (`scripts/site-postdeploy-check.py`) fails if a
-  setting makes Cloudflare add anything to the pages, such as an analytics beacon or
-  injected script, or changes a reviewed header.
+  setting makes Cloudflare change a page's bytes on the final response, inject one of the
+  scripts it recognises by their markers (an analytics beacon, email obfuscation, Rocket
+  Loader, Zaraz) on any response, or change a reviewed header.
 - **Rotate:** create a new token with the same scope and expiry, replace the value in
   Infisical, then delete the old token in Cloudflare. **Stop it:** delete the token.
 

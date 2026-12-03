@@ -4,9 +4,9 @@
 For every file in site/dist-manifest.json, GET it from the site (pages by their route,
 e.g. docs/index.html as /docs/) with no cookies and no compression, without following
 redirects, and require: status 200, the exact reviewed bytes (SHA-256), and no Set-Cookie.
-A missing path must answer 404 with the reviewed 404 page. Anything the host adds to a page
-(an analytics beacon, email obfuscation, Rocket Loader, any other script) changes the bytes
-and fails; known injections are named. Each checked path (every manifest file, and the
+A missing path must answer 404 with the reviewed 404 page. A change the host makes to a
+page's final response fails as a byte difference; the known host injections (an analytics
+beacon, email obfuscation, Rocket Loader, Zaraz) are recognised by their markers and named. Each checked path (every manifest file, and the
 missing path's custom 404) must also carry each header listed in the reviewed site/headers
 with exactly its value (parsed with the deploy helper's own parse_site_headers). Headers not
 listed there are not enforced; they are reported for manual review with the host settings.

@@ -77,8 +77,9 @@ and use no token.
      (recognised by its markers) or a wrong enforced header stays a finding even if a
      later response is clean. Any other byte change fails if it is still on the final
      response. Do not rerun the check to get a pass: its verdict is the result.
-   - Any script the host injects fails the check: Web Analytics, email obfuscation,
-     Rocket Loader, Zaraz.
+   - The known host injections it recognises by their markers are Web Analytics, email
+     obfuscation, Rocket Loader and Zaraz. Any other change the host makes to a page is
+     caught as a byte difference only if it is still on the final response.
    - Each checked path, meaning every manifest file and the custom 404, must carry each
      header listed in `site/headers` with exactly its value.
    - It prints the response headers. Headers not listed in `site/headers`, and the
