@@ -584,7 +584,9 @@ class GateTest(unittest.TestCase):
                     i = args.index(flag[0])
                     self.assertEqual(args[i:i + 2], flag)
                 # The retries are the script's own, with fixed waits: curl is not asked to
-                # retry (its retries follow a server's Retry-After).
+                # retry (its retries follow a server's Retry-After), and skips any user
+                # configuration (-q, which must come first).
+                self.assertEqual(args[0], "-q")
                 for flag in ("--retry", "--retry-all-errors", "--retry-max-time"):
                     self.assertNotIn(flag, args)
                 if ok:
@@ -665,10 +667,15 @@ class GateTest(unittest.TestCase):
             url = f"http://127.0.0.1:{server.server_address[1]}/tool"
             script = (f'source "{da.SCRIPTS}/tools.sh"; '
                       f'fetch_verified "{url}" {"0" * 64} "$TOOLS_DIR/out"')
-            env = dict(os.environ, TOOLS_DIR=tempfile.mkdtemp(dir=self.base), TOOLS_FETCH_MAX_TIME="1")
+            # A user curl configuration asking for curl's own retries must not take effect:
+            # the downloader skips it (curl -q), so the fixed schedule still holds.
+            curl_home = Path(tempfile.mkdtemp(dir=self.base))
+            (curl_home / ".curlrc").write_text("retry = 3\nretry-all-errors\n")
+            env = dict(os.environ, TOOLS_DIR=tempfile.mkdtemp(dir=self.base), TOOLS_FETCH_MAX_TIME="1",
+                       CURL_HOME=str(curl_home))
             start = tm.monotonic()
             res = subprocess.run(["bash", "-c", script], env=env, capture_output=True,
-                                 text=True, timeout=60)
+                                 text=True, timeout=120)
             elapsed = tm.monotonic() - start
         finally:
             server.shutdown()

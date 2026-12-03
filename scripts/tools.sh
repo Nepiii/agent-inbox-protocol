@@ -36,7 +36,9 @@ fetch_verified() {
       exit 1
     fi
     for try in 1 2 3 4; do
-      if curl -fsSL --connect-timeout 30 --max-time "$max_time" -o "$3" "$1"; then
+      # -q first: no user curl configuration (.curlrc), which could otherwise add curl's
+      # own retries back, with the server's Retry-After, inside this loop.
+      if curl -q -fsSL --connect-timeout 30 --max-time "$max_time" -o "$3" "$1"; then
         break
       fi
       if [ "$try" = 4 ]; then
