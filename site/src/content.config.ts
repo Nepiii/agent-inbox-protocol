@@ -2,8 +2,8 @@ import { defineCollection, z } from 'astro:content';
 import { glob } from 'astro/loaders';
 import { guideLoader } from './lib/guide-loader';
 
-// The plain-language guide lives in the repository (docs/guide) and is reviewed
-// there. The site renders it as-is, so the site says exactly what the guide says.
+// The documentation lives in the repository (the files listed in lib/docs-map.ts) and is
+// reviewed there. The site renders it as-is, so the site says exactly what the files say.
 const docs = defineCollection({
   loader: guideLoader(),
 });

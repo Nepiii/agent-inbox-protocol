@@ -68,10 +68,17 @@ CHROME_FLAGS = [
     "--virtual-time-budget=15000",
 ]
 PROBE_TAG = b'<script src="/__aip_probe.js"></script>'
-PROBE_JS = (b"(function(){var v=[];document.addEventListener('securitypolicyviolation',function(e){"
-            b"v.push(e.effectiveDirective+' '+(e.blockedURI||'inline'))});setTimeout(function(){"
-            b"document.documentElement.setAttribute('data-aip-probe',JSON.stringify({cookie:document.cookie,"
-            b"href:location.href,csp:v}))},12000)})();")
+# The probe also stands in for the clipboard (so nothing reaches the real one) and, near the end,
+# clicks the first code-copy button, recording the code it should copy and what was written.
+PROBE_JS = (b"(function(){var v=[],c={expected:null,copied:null};"
+            b"document.addEventListener('securitypolicyviolation',function(e){"
+            b"v.push(e.effectiveDirective+' '+(e.blockedURI||'inline'))});"
+            b"try{Object.defineProperty(navigator,'clipboard',{configurable:true,value:{writeText:function(t){"
+            b"c.copied=t;return Promise.resolve()}}})}catch(e){}"
+            b"setTimeout(function(){var b=document.querySelector('pre .copy');if(b){var k=b.parentNode.querySelector('code');"
+            b"c.expected=k?k.textContent:null;b.click()}},11000);"
+            b"setTimeout(function(){document.documentElement.setAttribute('data-aip-probe',JSON.stringify({"
+            b"cookie:document.cookie,href:location.href,csp:v,copy:c}))},12000)})();")
 REPO = Path(__file__).resolve().parent.parent
 PROBE_RE = re.compile(r'data-aip-probe="([^"]*)"')
 TITLE_RE = re.compile(r"<title>(.*?)</title>", re.S)
@@ -200,7 +207,54 @@ def load(chrome, url, work):
     return {"requests": requests, "cookie_headers": cookie_headers,
             "probe": json.loads(html.unescape(probe.group(1))) if probe else None,
             "title": html.unescape(title.group(1)).strip() if title else None,
-            "cookie_rows": rows, "served": list(Handler.served)}
+            "cookie_rows": rows, "served": list(Handler.served), "dom": run.stdout}
+
+
+def page_problems(label, path, url, got, origin, expected_title):
+    """Every assertion an ordinary page load must pass."""
+    problems = []
+    if (path, 200) not in got["served"]:
+        problems.append(f"{label}: the page itself was not served with 200")
+    if not expected_title or got["title"] != html.unescape(expected_title.group(1)).strip():
+        problems.append(f"{label}: the rendered page does not carry its own title")
+    if not got["probe"] or got["probe"].get("href") != url:
+        problems.append(f"{label}: the probe did not run on this page, so the load is not proven")
+    else:
+        if got["probe"]["cookie"]:
+            problems.append(f"{label}: document.cookie is not empty")
+        for violation in got["probe"].get("csp", []):
+            problems.append(f"{label}: Content-Security-Policy violation: {violation}")
+    for outside in foreign(got["requests"], origin):
+        problems.append(f"{label}: requested {outside}")
+    for served, code in got["served"]:
+        if code != 200 and served != "/favicon.ico":
+            problems.append(f"{label}: {served} answered {code}")
+    if got["cookie_headers"]:
+        problems.append(f"{label}: cookie header(s) seen: {', '.join(sorted(set(got['cookie_headers'])))}")
+    if got["cookie_rows"]:
+        problems.append(f"{label}: {len(got['cookie_rows'])} cookie(s) in the browser's cookie database")
+    return problems
+
+
+def check_docs_search(chrome, origin, work, dist):
+    """Where a page carries the docs search, a seeded search (/docs/#q=relay: the words stay in the
+    fragment, never in a request) must pass every ordinary page assertion, fetch the same-origin
+    index and render results linking into the docs."""
+    if not (dist / "docs" / "index.html").is_file() or b"data-docs-search" not in (dist / "docs" / "index.html").read_bytes():
+        return []
+    if not (dist / "docs" / "search.json").is_file():
+        return ["docs search: the page has a search box but the build has no /docs/search.json"]
+    url = origin + "/docs/#q=relay"
+    got = load(chrome, url, work)
+    problems = page_problems("docs search", "/docs/", url, got, origin,
+                             TITLE_RE.search((dist / "docs" / "index.html").read_text()))
+    if any("q=relay" in s for s, _ in got["served"]) or any("q=relay" in u for u in got["requests"]):
+        problems.append("docs search: the search words were sent in a request")
+    if ("/docs/search.json", 200) not in got["served"]:
+        problems.append("docs search: the same-origin index /docs/search.json was not fetched")
+    if not re.search(r'<ol class="results[^"]*"[^>]*>\s*<li><a href="/docs/', got["dom"]):
+        problems.append("docs search: /docs/#q=relay rendered no results")
+    return problems
 
 
 def foreign(requests, origin):
@@ -287,28 +341,15 @@ def main():
                     expected_title = TITLE_RE.search((dist / page).read_text())
                     got = load(chrome, origin + path, work)
                     total += len(got["requests"])
-                    if (path, 200) not in got["served"]:
-                        problems.append(f"{page}: the page itself was not served with 200")
-                    if not expected_title or got["title"] != html.unescape(expected_title.group(1)).strip():
-                        problems.append(f"{page}: the rendered page does not carry its own title")
-                    if not got["probe"] or got["probe"].get("href") != origin + path:
-                        problems.append(f"{page}: the probe did not run on this page, so the load is not proven")
-                    else:
-                        if got["probe"]["cookie"]:
-                            problems.append(f"{page}: document.cookie is not empty")
-                        for violation in got["probe"].get("csp", []):
-                            problems.append(f"{page}: Content-Security-Policy violation: {violation}")
-                    for outside in foreign(got["requests"], origin):
-                        problems.append(f"{page}: requested {outside}")
-                    for served, code in got["served"]:
-                        if code != 200 and served != "/favicon.ico":
-                            problems.append(f"{page}: {served} answered {code}")
-                    if got["cookie_headers"]:
-                        problems.append(f"{page}: cookie header(s) seen: {', '.join(sorted(set(got['cookie_headers'])))}")
-                    if got["cookie_rows"]:
-                        problems.append(f"{page}: {len(got['cookie_rows'])} cookie(s) in the browser's cookie database")
+                    problems += page_problems(page, path, origin + path, got, origin, expected_title)
                     if page == "index.html" and not any("/_astro/ink-field" in u for u in got["requests"]):
                         problems.append("index.html: the deferred ink-field code was not loaded, so late requests were not observed")
+                    source = (dist / page).read_bytes()
+                    if b"data-docs-search" in source and re.search(rb"<pre[^>]*>\s*<code", source):
+                        copy = (got["probe"] or {}).get("copy") or {}
+                        if not copy.get("expected") or copy.get("copied") != copy.get("expected"):
+                            problems.append(f"{page}: clicking a copy button did not copy exactly that code block's text")
+                problems += check_docs_search(chrome, origin, work, dist)
             finally:
                 server.shutdown()
     except InstrumentFailure as exc:
