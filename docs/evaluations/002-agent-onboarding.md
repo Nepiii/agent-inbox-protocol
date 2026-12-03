@@ -1,9 +1,10 @@
 # Evaluation 002: can an agent adopt the protocol from the public docs alone?
 
-Status: run 1 done, 2026-12-03; fixes in progress; run 2 pending, to be run once the
-fixes are live. Result of run 1: **yes, but only after an undocumented change to the
-source**. A fresh agent completed the whole exchange from the website and the
-repository, after it changed a script in its clone because the relay would not start.
+Status: done, 2026-12-03, two runs. Run 1: **yes, but only after an undocumented change
+to the source**; a fresh agent completed the whole exchange from the website and the
+repository after it changed a script in its clone because the relay would not start.
+Run 2, after the fixes were live: **yes, from the docs alone**, with no change to the
+source and no code, test or script read.
 
 ## What was tested
 
@@ -71,5 +72,40 @@ quickstart, is that page.
 
 ## Run 2 (after the fixes)
 
-To be run once the fixes above are live, with the same brief, a new agent and a new
-scratch directory, and recorded here against run 1.
+The same brief, a new agent and a new scratch directory, against the website as
+published on 2026-12-03 after #72 and #74, and the repository at `c9fd5ef`.
+
+**Outcome, as the agent reported it.** The exchange completed in about 6.5 minutes,
+including a 2 min 12 s release build: the automatic `fact.lookup` answer, the
+`billing.question` reply held, edited and approved (with the stale approval refused as
+documented) and received exactly, and the refused `activity.query`. The agent read no
+code, test or script, and changed nothing in its clone.
+
+**Path taken.** `/llms.txt` → `/docs/quickstart/` → its link to "Driving agent-inbox
+from an agent or a script" in the CLI reference. The agent followed that section: a
+private `tmux` server, non-secret input as keystrokes, absolute `--dir` paths. Having
+no secret manager, it wrote a small launcher that made throwaway secrets in memory and
+put them into each owner command's environment; no prompt asked for a secret.
+
+**Run 1 against run 2.**
+
+| | Run 1 | Run 2 |
+|---|---|---|
+| Exchange completed | Yes, after changing a script in the clone | Yes, from the docs alone |
+| Code, tests or scripts read | The sandbox script (F1) and two download scripts (F4) | None |
+| Secrets | Typed at the prompts | Through each owner command's environment |
+| Time | About 7 minutes | About 6.5 minutes |
+| Blocking findings | F1 | None |
+
+**Findings.**
+
+| # | Finding | Effect | Fix |
+|---|---|---|---|
+| G1 | The recipe says a launcher you trust puts the secrets into each command's environment, but shows none, and does not say that all of one owner's commands need the same secrets. | About 3 minutes to design one; a less careful agent might fall back to typing secrets or an inline `NAME=value`. | The CLI section says every command on a directory needs that owner's same secrets, and shows a short launcher for synthetic tests. |
+| G2 | After a question, `ask` also prints `Done.`, which the quickstart's table did not list. | None. | The table lists it. |
+
+The agent also noted that it could not tell from the relay's visible output whether
+the relay was downloaded on that start; nothing depended on it.
+
+**Entry point.** Again `/llms.txt`, then the quickstart, whose pointer to the CLI
+section on driving the program from an agent served as the start-here path for agents.

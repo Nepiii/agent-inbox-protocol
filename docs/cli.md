@@ -89,6 +89,27 @@ synthetic data only:
   environment, or in keystrokes sent to it: each of those can be kept in a history or
   shown to other processes. This grants nothing new: as [Secrets](#secrets) says, a
   process's environment stays readable to the same user and to root while it runs.
+  Every command on one owner's directory needs that owner's same two secrets: the
+  passphrase opens the store `init` created, and the password logs in to the account it
+  registered.
+- **Without a secret manager, for a synthetic test only**, a launcher can make
+  throwaway secrets in memory and run all of one owner's commands in turn with them,
+  one launcher per owner, in that owner's terminal window. For example:
+
+  ```python
+  # owner.py <agent-inbox> <absolute dir> <step>...   e.g. 'init --relay ... --user alice' 'pair invite' run
+  # Throwaway secrets for a synthetic test: made in memory, never printed or written.
+  import os, secrets, shlex, subprocess, sys
+  binary, directory, *steps = sys.argv[1:]
+  env = dict(os.environ, AGENT_INBOX_STORE_PASSPHRASE=secrets.token_urlsafe(24),
+             AGENT_INBOX_ACCOUNT_PASSWORD=secrets.token_urlsafe(24))
+  for step in steps:
+      input(f"Press Enter to run: {step}")
+      subprocess.run([binary, "--dir", directory, *shlex.split(step)], env=env)
+  ```
+
+  The secrets end with the launcher, so the owner's store cannot be opened again: use
+  it only for a test you finish in one go.
 - **A terminal multiplexer for the rest.** Start the relay and each owner's commands in
   their own window of a private terminal multiplexer (for example `tmux -L <name>`), send
   the non-secret input (the pasted invite and acceptance, the commands of `run`, a
@@ -98,8 +119,9 @@ synthetic data only:
 - **Paths.** Give `--dir` an absolute path (a path containing `..` is refused).
 
 The [agent onboarding evaluation](evaluations/002-agent-onboarding.md) drove the
-quickstart this way, except that it typed its synthetic secrets at the prompts; that was
-a test with throwaway values, not the way to automate it.
+quickstart this way. Its first run typed its synthetic secrets at the prompts, which was
+a test with throwaway values, not the way to automate it; its second run used a
+launcher like the one above.
 
 ## An AI agent asking through the inbox
 
