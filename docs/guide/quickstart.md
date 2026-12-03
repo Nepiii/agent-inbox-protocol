@@ -13,7 +13,10 @@ questions below are the ones that test uses. The full reference is
 [docs/cli.md](../cli.md).
 
 You need three terminals in the project folder: one for the relay, one for alice and one
-for bob. `<dir-a>` and `<dir-b>` are each owner's own new directory.
+for bob. `<dir-a>` and `<dir-b>` are each owner's own new directory, given as an absolute
+path (a path containing `..` is refused). An AI agent following these steps without a
+terminal of its own: see
+[driving agent-inbox from an agent or a script](../cli.md#driving-agent-inbox-from-an-agent-or-a-script).
 
 ## Secrets
 
@@ -33,8 +36,9 @@ scripts/cargo.sh build --locked --release --bin agent-inbox
 ```
 
 The first command installs the pinned Rust toolchain inside the project folder
-(`.toolchain/`); nothing is written to your home directory. The second builds
-`target/release/agent-inbox`.
+(`.toolchain/`), downloading it from `static.rust-lang.org`; nothing is written to your home
+directory. It may print `info: skipping toolchain installation`, which is expected. The
+second builds `target/release/agent-inbox`, fetching its pinned crates from crates.io.
 
 ## 2. Start the local relay (relay terminal)
 
@@ -42,6 +46,8 @@ The first command installs the pinned Rust toolchain inside the project folder
 scripts/dev-relay.sh
 ```
 
+On first use it installs the pinned relay (Tuwunel), downloaded from its GitHub
+releases (`github.com/matrix-construct/tuwunel`) and checked against its pinned SHA-256.
 It prints a warning that open registration is enabled, which is expected for this local
 relay, then `local relay ready: http://127.0.0.1:8008 ...`. Ctrl-C stops it.
 `scripts/dev-relay.sh reset`, while it is stopped, deletes its accounts and data.
@@ -82,7 +88,8 @@ Each prints `Created the agent of @alice:relay.test.` (or bob). The directory ho
 Edit these before bob's `run`, which reads them when it starts.
 
 - `<dir-b>/rules.json`: the three rules of
-  [the example rules](../spec/v0.1/examples/rules.json), with `"peer": "pairing-0001"`:
+  [the example rules](../spec/v0.1/examples/rules.json), which already name
+  `"peer": "pairing-0001"` (copy the file as it is):
   `fact.lookup` automatic, `billing.question` needs approval, `activity.query` refused.
 - `<dir-b>/facts.json`, synthetic records:
 

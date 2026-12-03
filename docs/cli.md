@@ -62,6 +62,29 @@ its request ID, peer, type and project only. A request refused before your rules
 consulted (malformed, outside its validity, or older than the replay barrier) is shown
 with its peer alone: nothing it contains is shown.
 
+## Driving agent-inbox from an agent or a script
+
+In 0.1 every command is interactive: secrets are asked for on the terminal, `pair accept`
+and `pair confirm` ask you to paste a line, and `run` reads commands from the terminal.
+There is no machine-readable mode yet (#71). An AI agent or a script that has no terminal
+of its own can still follow the [quickstart](guide/quickstart.md), with synthetic data only:
+
+- **Secrets through the environment, never typed by the script.** Start each command with
+  `AGENT_INBOX_STORE_PASSPHRASE` and `AGENT_INBOX_ACCOUNT_PASSWORD` in that one process's
+  environment, as described under [Secrets](#secrets), so no prompt asks for them. Do not
+  send a secret as keystrokes into a terminal multiplexer: it would stay in its history
+  and in the arguments of the command that sent it.
+- **A terminal multiplexer for the rest.** Start the relay and each owner's commands in
+  their own window of a private terminal multiplexer (for example `tmux -L <name>`), send
+  the non-secret input (the pasted invite and acceptance, the commands of `run`, a
+  question) as keystrokes, and read the window's output. The lines to expect are the
+  ones in the quickstart's tables. Stop the agents with `quit` and the relay with Ctrl-C,
+  then end the multiplexer.
+- **Paths.** Give `--dir` an absolute path (a path containing `..` is refused).
+
+This is how the [agent onboarding evaluation](evaluations/002-agent-onboarding.md) ran the
+quickstart end to end.
+
 ## An AI agent asking through the inbox
 
 **Synthetic data only, and no isolation.** The AI agent runs as you, so it can read

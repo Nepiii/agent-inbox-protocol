@@ -13,6 +13,9 @@ export const GET: APIRoute = async ({ site }) => {
     `> ${SITE.description} Status: ${SITE.status}.`,
     '',
     ...DOC_GROUPS.flatMap(g => ['## ' + g.label, ...g.pages.map(p => `- [${p.label}](${url(routeFor(p.id))}): ${p.description}`), '']),
+    '## Full text',
+    `- [All documentation as Markdown](${url('/llms-full.txt')}): every page above in one file, unchanged from the repository`,
+    '',
     '## Source',
     `- [Repository](${SITE.repo}): every page above is rendered unchanged from a reviewed file there`,
   ];
