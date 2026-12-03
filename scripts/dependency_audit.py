@@ -28,6 +28,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import tomllib
 import urllib.error
 import urllib.parse
@@ -800,18 +801,45 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         raise urllib.error.HTTPError(req.full_url, code, "redirect refused", headers, fp)
 
 
+# A registry download is tried at most NPM_ATTEMPTS times, waiting NPM_RETRY_DELAYS seconds
+# before each further try, and only after a transient network error: a timeout (the TLS
+# handshake, the response or the body) or a connection reset or aborted by the other end.
+# Anything else (an HTTP status, a redirect, a size limit) fails at once, and the bytes
+# of the try that succeeds get the same checks as before (the locked sha512 first).
+NPM_TIMEOUT = 120
+NPM_ATTEMPTS = 3
+NPM_RETRY_DELAYS = (2, 4)
+
+
+def transient_network_error(exc):
+    """A timeout or a reset/aborted connection, raised directly or wrapped by urllib."""
+    if isinstance(exc, urllib.error.HTTPError):
+        return False
+    if isinstance(exc, urllib.error.URLError):
+        exc = exc.reason
+    return isinstance(exc, (TimeoutError, ConnectionResetError, ConnectionAbortedError))
+
+
 def npm_get(opts, url):
     if not url.startswith(opts.npm_registry):
         raise Finding(f"refusing a tarball outside the registry: {url}")
     opener = urllib.request.build_opener(_NoRedirect)
-    try:
-        with opener.open(url, timeout=120) as resp:
-            data = resp.read(NPM_TARBALL_LIMIT + 1)
-    except urllib.error.HTTPError as exc:
-        raise ToolFailure(f"download failed or redirected: {url}: HTTP {exc.code}"
-                          + (" (redirect refused)" if 300 <= exc.code < 400 else "")) from exc
-    except Exception as exc:  # noqa: BLE001
-        raise ToolFailure(f"download failed: {url}: {exc}") from exc
+    for attempt in range(1, NPM_ATTEMPTS + 1):
+        try:
+            with opener.open(url, timeout=NPM_TIMEOUT) as resp:
+                data = resp.read(NPM_TARBALL_LIMIT + 1)
+            break
+        except urllib.error.HTTPError as exc:
+            raise ToolFailure(f"download failed or redirected: {url}: HTTP {exc.code}"
+                              + (" (redirect refused)" if 300 <= exc.code < 400 else "")) from exc
+        except Exception as exc:  # noqa: BLE001
+            if not transient_network_error(exc):
+                raise ToolFailure(f"download failed: {url}: {exc}") from exc
+            if attempt == NPM_ATTEMPTS:
+                raise ToolFailure(f"download failed after {NPM_ATTEMPTS} tries: {url}: {exc}") from exc
+            print(f"dependency audit: {url}: {exc}; trying again ({attempt + 1} of {NPM_ATTEMPTS})",
+                  file=sys.stderr)
+            time.sleep(NPM_RETRY_DELAYS[attempt - 1])
     if len(data) > NPM_TARBALL_LIMIT:
         raise ToolFailure(f"tarball too large: {url}")
     return data
