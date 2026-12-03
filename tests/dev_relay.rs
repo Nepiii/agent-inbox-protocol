@@ -710,16 +710,46 @@ fn nothing_in_the_relay_sandbox_reaches_the_network() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A fresh project directory under /tmp, created exclusively (mode 0700) under a new name,
+/// and removed on drop. Nothing that already exists is reused or deleted.
+struct FreshTmpProject(PathBuf);
+
+impl FreshTmpProject {
+    fn new() -> Self {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        for attempt in 0..64u32 {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .subsec_nanos();
+            let path = PathBuf::from("/tmp").join(format!(
+                "aip-sbx-project-{}-{nanos:09}-{attempt}",
+                std::process::id()
+            ));
+            if std::fs::DirBuilder::new().mode(0o700).create(&path).is_ok() {
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+                return FreshTmpProject(path);
+            }
+        }
+        panic!("could not create a fresh project directory under /tmp");
+    }
+}
+
+impl Drop for FreshTmpProject {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 /// A project folder under /tmp works: the sandbox's private /tmp is mounted first, so the
 /// installed relay and the relay's directory, bound after it, stay visible inside. What the
 /// command writes to /tmp itself stays private. Fails if /tmp is mounted after the binds.
 #[test]
 fn the_relay_sandbox_works_for_a_project_under_tmp() {
-    let project = PathBuf::from("/tmp").join(format!("aip-sbx-project-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&project);
-    let scripts = project.join("scripts");
-    let relay = project.join(".relay/tuwunel");
-    let dir = project.join(".relay/dev/default");
+    let project = FreshTmpProject::new();
+    let scripts = project.0.join("scripts");
+    let relay = project.0.join(".relay/tuwunel");
+    let dir = project.0.join(".relay/dev/default");
     for d in [&scripts, &relay, &dir] {
         std::fs::create_dir_all(d).unwrap();
     }
@@ -729,8 +759,13 @@ fn the_relay_sandbox_works_for_a_project_under_tmp() {
     )
     .unwrap();
     std::fs::write(relay.join("synthetic-relay-marker"), "synthetic").unwrap();
-    let private = format!("/tmp/aip-sbx-private-{}", std::process::id());
-    let _ = std::fs::remove_file(&private);
+    // A synthetic name derived from the fresh project: it must not exist on this machine,
+    // before or after; nothing here is deleted.
+    let private = format!("{}-private-marker", project.0.display());
+    assert!(
+        !std::path::Path::new(&private).exists(),
+        "{private} already exists; nothing was changed"
+    );
     let probe = format!(
         "pwd; test -f {}/synthetic-relay-marker && echo relay-visible; echo x > {private} && echo tmp-written",
         relay.display()
@@ -742,18 +777,15 @@ fn the_relay_sandbox_works_for_a_project_under_tmp() {
         .output()
         .unwrap();
     let said = String::from_utf8_lossy(&inside.stdout).into_owned();
-    let _ = std::fs::remove_dir_all(&project);
     assert!(
         inside.status.success(),
         "the sandbox did not run for a project under /tmp: {}",
         String::from_utf8_lossy(&inside.stderr)
     );
-    let canonical = std::fs::canonicalize("/tmp")
-        .unwrap()
-        .join(format!("aip-sbx-project-{}", std::process::id()));
-    assert!(
-        said.lines().next() == Some(canonical.join(".relay/dev/default").to_str().unwrap())
-            || said.lines().next() == Some(dir.to_str().unwrap()),
+    let canonical = std::fs::canonicalize(&dir).unwrap();
+    assert_eq!(
+        said.lines().next(),
+        Some(canonical.to_str().unwrap()),
         "not in its own directory: {said}"
     );
     assert!(
