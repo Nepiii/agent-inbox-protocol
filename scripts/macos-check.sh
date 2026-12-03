@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # The macOS build for the two-machine pilot (#47, #48): on an Apple silicon runner, the
 # tests that apply on macOS, the release program, checks of that program, and a tar that
-# holds only it. Run by CI on GitHub's arm64 macOS runner (.github/workflows/ci.yml).
+# holds only it. Run by CI on GitHub's arm64 macOS runner (.github/workflows/macos.yml).
 #
 # On macOS the program runs the owner's side only (`init`, `pair`, `run`): the agent
 # endpoint and the MCP bridge are Linux-only (#68), and the relay stays on Linux. The tests

@@ -230,9 +230,11 @@ for _ in $(seq 1 240); do
   kill -0 "$pid" 2>/dev/null || { stop >/dev/null; fail "the relay stopped"; }
   kill -0 "$fpid" 2>/dev/null || { stop >/dev/null; fail "the forwarder did not start (is port $port in use?)"; }
   # Ready only when the listener on 127.0.0.1:<port> is the forwarder started here,
-  # nothing else listens on that port, and the relay answers through it. Each try is
-  # limited (--max-time), so a connection that is accepted and never answered counts as
-  # not ready yet instead of holding this loop, and the loop's own bound still applies.
+  # nothing else listens on that port, and the relay answers through it. Each probe is
+  # limited (--max-time 5), so a connection that is accepted and never answered counts
+  # as not ready yet instead of holding this loop. The loop makes at most 240 tries, so
+  # it ends; that is a count, not a fixed time (240 probes that each time out take far
+  # longer than 240 x 0.25 s).
   found="$(listeners)"
   if [ -n "$found" ] && ! grep -qv "pid=$fpid," <<<"$found" \
      && grep -q "127.0.0.1:$port " <<<"$found" \

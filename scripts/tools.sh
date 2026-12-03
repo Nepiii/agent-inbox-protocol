@@ -23,11 +23,19 @@ fetch_verified() {
   if [ -n "$cached" ] && [ -f "$cached" ] && [ ! -L "$cached" ]; then
     cp -- "$cached" "$3"
   else
-    # A failed transfer (including a reset connection, which --retry alone does not
-    # retry) is tried again, at most 3 times and for at most 60 s in all. Retrying never
-    # widens what is accepted: whatever arrives is checked against the pinned SHA-256
-    # below, exactly as a first try is.
-    curl -fsSL --retry 3 --retry-all-errors --retry-max-time 60 -o "$3" "$1"
+    # Each try is limited: 30 s to connect, and TOOLS_FETCH_MAX_TIME seconds in all
+    # (600 by default), so a stalled transfer ends. A failed try, including a reset
+    # connection (which --retry alone does not retry), is retried at most 3 times, after
+    # curl's waits of 1, 2 and 4 s. So a download takes at most 4 tries: about
+    # 4 x 600 s + 7 s by default. Retrying never widens what is accepted: whatever
+    # arrives is checked against the pinned SHA-256 below, exactly as a first try is, and
+    # a download that fails or never finishes fails this script.
+    local max_time="${TOOLS_FETCH_MAX_TIME:-600}"
+    case "$max_time" in
+      ''|*[!0-9]*|0) echo "TOOLS_FETCH_MAX_TIME must be a positive number of seconds" >&2; exit 1 ;;
+    esac
+    curl -fsSL --connect-timeout 30 --max-time "$max_time" --retry 3 --retry-all-errors \
+      -o "$3" "$1"
   fi
   echo "$2  $3" | sha256sum -c - >/dev/null || { echo "checksum mismatch for $1" >&2; exit 1; }
   if [ -n "$cached" ] && [ ! -e "$cached" ]; then cp -- "$3" "$cached"; fi

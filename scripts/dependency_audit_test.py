@@ -580,15 +580,73 @@ class GateTest(unittest.TestCase):
                            FAKE_BYTES=delivered, PATH=f"{bin_dir}:{os.environ['PATH']}")
                 res = subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True)
                 args = args_file.read_text().split("\n")
-                for flag in (["--retry", "3"], ["--retry-max-time", "60"]):
+                for flag in (["--retry", "3"], ["--max-time", "600"], ["--connect-timeout", "30"]):
                     i = args.index(flag[0])
                     self.assertEqual(args[i:i + 2], flag)
                 self.assertIn("--retry-all-errors", args)
+                self.assertNotIn("--retry-max-time", args)
                 if ok:
                     self.assertEqual(res.returncode, 0, res.stderr)
                 else:
                     self.assertNotEqual(res.returncode, 0)
                     self.assertIn("checksum mismatch", res.stderr)
+
+    def test_a_stalled_tool_download_ends_within_its_bound_and_fails(self):
+        # A loopback-only server that sends headers and one byte of a promised kilobyte,
+        # then stalls. With a 1 s limit per try, the download must fail (no checksum step
+        # reached), be retried (4 tries: the first and 3 retries), and end within the
+        # documented bound: 4 tries x 1 s + curl's waits of 1, 2 and 4 s, with slack.
+        import http.server as hs
+        import threading as th
+        import time as tm
+        seen = []
+
+        class Stall(hs.BaseHTTPRequestHandler):
+            def do_GET(self):  # noqa: N802
+                seen.append(self.path)
+                self.send_response(200)
+                self.send_header("Content-Length", "1024")
+                self.end_headers()
+                self.wfile.write(b"x")
+                self.wfile.flush()
+                tm.sleep(5)
+
+            def log_message(self, *args):
+                pass
+
+        server = hs.ThreadingHTTPServer(("127.0.0.1", 0), Stall)
+        server.daemon_threads = True
+        th.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            url = f"http://127.0.0.1:{server.server_address[1]}/tool"
+            tools = tempfile.mkdtemp(dir=self.base)
+            script = (f'source "{da.SCRIPTS}/tools.sh"; '
+                      f'fetch_verified "{url}" {"0" * 64} "$TOOLS_DIR/out"')
+            env = dict(os.environ, TOOLS_DIR=tools, TOOLS_FETCH_MAX_TIME="1")
+            start = tm.monotonic()
+            res = subprocess.run(["bash", "-c", script], env=env, capture_output=True,
+                                 text=True, timeout=60)
+            elapsed = tm.monotonic() - start
+        finally:
+            server.shutdown()
+            server.server_close()
+        self.assertNotEqual(res.returncode, 0, "a stalled download was accepted")
+        self.assertNotIn("checksum mismatch", res.stderr, "a partial download reached the checksum")
+        self.assertEqual(len(seen), 4, f"expected the first try and 3 retries, saw {len(seen)}")
+        self.assertLess(elapsed, 4 * 1 + 7 + 8, f"took {elapsed:.1f} s")
+
+    def test_tool_download_time_limit_must_be_a_positive_number(self):
+        for value in ("", "0", "-1", "1.5", "60s"):
+            with self.subTest(value=value):
+                script = f'source "{da.SCRIPTS}/tools.sh"; fetch_verified "http://127.0.0.1:9/x" {"0" * 64} "$TOOLS_DIR/out"'
+                env = dict(os.environ, TOOLS_DIR=tempfile.mkdtemp(dir=self.base), TOOLS_FETCH_MAX_TIME=value)
+                res = subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True, timeout=30)
+                if value == "":
+                    # Unset-equivalent: the default applies, and the closed port fails the download.
+                    self.assertNotEqual(res.returncode, 0)
+                    continue
+                self.assertNotEqual(res.returncode, 0)
+                self.assertIn("TOOLS_FETCH_MAX_TIME must be a positive number", res.stderr)
 
     def test_cli_exit_codes(self):
         root = self.repo({"package.json": "{}"})
