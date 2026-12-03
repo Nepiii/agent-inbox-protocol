@@ -24,6 +24,10 @@ required-features = ["test-support"]
 name = "cli"
 required-features = ["test-support"]
 
+[[test]]
+name = "cli_machine"
+required-features = ["test-support"]
+
 [dependencies]
 # Encryption is done only by the matrix-sdk crates (spec T6). Exact pins; evidence and
 # limits are in docs/decisions/001-transport.md.

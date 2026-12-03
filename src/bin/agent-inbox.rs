@@ -33,10 +33,18 @@ fn main() -> ExitCode {
     };
     match runtime.block_on(command(&args, secrets)) {
         Ok(()) => ExitCode::SUCCESS,
-        // A `Failure` never carries reply, fact or question text, or a secret.
-        Err(Failure(message)) => {
-            eprintln!("agent-inbox: {message}");
-            ExitCode::FAILURE
+        // A `Failure` never carries reply, fact or question text, or a secret. Its class
+        // is the exit code (cli::Exit); with --json it is also printed as one JSON object.
+        Err(Failure(message, exit)) => {
+            if args.iter().any(|a| a == "--json") {
+                eprintln!(
+                    "{}",
+                    serde_json::json!({ "error": message, "exit": exit as u8 })
+                );
+            } else {
+                eprintln!("agent-inbox: {message}");
+            }
+            ExitCode::from(exit as u8)
         }
     }
 }
@@ -45,7 +53,7 @@ fn main() -> ExitCode {
 fn bridge(args: &[String]) -> ExitCode {
     let (socket, owner_uid) = match cli::parse_bridge(args) {
         Ok(parsed) => parsed,
-        Err(Failure(message)) => {
+        Err(Failure(message, _)) => {
             eprintln!("agent-inbox bridge: {message}");
             return ExitCode::FAILURE;
         }
@@ -69,9 +77,9 @@ fn bridge(_args: &[String]) -> ExitCode {
 /// It is read before any secret is asked for, so on a terminal it is asked for by name:
 /// without that, an owner waiting for the passphrase prompt would type the passphrase
 /// here, with echo on.
-fn line_from_stdin(what: &str) -> Result<String, Failure> {
+fn line_from_stdin(what: &str, mode: cli::Mode) -> Result<String, Failure> {
     use std::io::IsTerminal;
-    if std::io::stdin().is_terminal() {
+    if !mode.non_interactive && !mode.json && std::io::stdin().is_terminal() {
         eprintln!("Paste the {what}, then press Enter:");
     }
     let mut line = String::new();
@@ -79,8 +87,18 @@ fn line_from_stdin(what: &str) -> Result<String, Failure> {
     Ok(line)
 }
 
-async fn command(args: &[String], mut secrets: EnvOrTerminal) -> Result<(), Failure> {
-    let (dir, invocation) = cli::parse(args)?;
+async fn command(args: &[String], secrets: EnvOrTerminal) -> Result<(), Failure> {
+    let (dir, invocation, mode) = cli::parse(args)?;
+    // --non-interactive: the terminal is never opened, for secrets or anything else.
+    let mut secrets = if mode.non_interactive {
+        secrets.non_interactive()
+    } else {
+        secrets
+    };
+    // With --json, standard output carries exactly one JSON object: the result. It is
+    // trusted owner automation (it can name the pairing and the owner's account); it is
+    // not for an agent requester (docs/cli.md).
+    let json = |value: serde_json::Value| println!("{value}");
     match invocation {
         Invocation::Init {
             relay,
@@ -88,25 +106,49 @@ async fn command(args: &[String], mut secrets: EnvOrTerminal) -> Result<(), Fail
             device,
         } => {
             let config = cli::init(&dir, &relay, &user, &device, &mut secrets).await?;
-            println!("Created the agent of {}.", config.user_id);
-            println!("Its rules are in rules.json and its facts in facts.json, in that directory.");
+            if mode.json {
+                json(serde_json::json!({
+                    "userId": config.user_id,
+                    "deviceId": config.device_id,
+                    "relay": config.relay,
+                }));
+            } else {
+                println!("Created the agent of {}.", config.user_id);
+                println!(
+                    "Its rules are in rules.json and its facts in facts.json, in that directory."
+                );
+            }
         }
         Invocation::PairInvite { minutes } => {
             let invite = cli::pair_invite(&dir, minutes, &mut secrets).await?;
-            println!("{}", serde_json::to_string(&invite)?);
+            if mode.json {
+                json(serde_json::json!({ "invite": invite }));
+            } else {
+                println!("{}", serde_json::to_string(&invite)?);
+            }
         }
         Invocation::PairAccept => {
-            let invite = serde_json::from_str(&line_from_stdin("invite")?)
-                .map_err(|_| Failure("that is not an invite".into()))?;
+            let invite = serde_json::from_str(&line_from_stdin("invite", mode)?)
+                .map_err(|_| Failure::refused("that is not an invite"))?;
             let (pairing, acceptance) = cli::pair_accept(&dir, &invite, &mut secrets).await?;
-            eprintln!("Paired as {pairing}. Give this acceptance to the inviter:");
-            println!("{}", serde_json::to_string(&acceptance)?);
+            if mode.json {
+                json(
+                    serde_json::json!({ "pairing": pairing.to_string(), "acceptance": acceptance }),
+                );
+            } else {
+                eprintln!("Paired as {pairing}. Give this acceptance to the inviter:");
+                println!("{}", serde_json::to_string(&acceptance)?);
+            }
         }
         Invocation::PairConfirm => {
-            let acceptance = serde_json::from_str(&line_from_stdin("acceptance")?)
-                .map_err(|_| Failure("that is not an acceptance".into()))?;
+            let acceptance = serde_json::from_str(&line_from_stdin("acceptance", mode)?)
+                .map_err(|_| Failure::refused("that is not an acceptance"))?;
             let pairing = cli::pair_confirm(&dir, &acceptance, &mut secrets).await?;
-            println!("Paired as {pairing}. The pairing becomes active when 'run' is started.");
+            if mode.json {
+                json(serde_json::json!({ "pairing": pairing.to_string() }));
+            } else {
+                println!("Paired as {pairing}. The pairing becomes active when 'run' is started.");
+            }
         }
         Invocation::Run { agent_endpoint } => {
             let input = tokio::io::BufReader::new(tokio::io::stdin());

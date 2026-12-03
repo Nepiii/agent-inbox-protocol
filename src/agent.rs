@@ -71,6 +71,9 @@ pub enum AgentError {
     Crypto(String),
     #[error("the store does not open with this passphrase: it is not the store's passphrase, or the store is damaged")]
     StorePassphrase,
+    /// Another process holds this store (one writer per store).
+    #[error("this agent's store is already open elsewhere")]
+    StoreBusy,
     #[error("local state: {0}")]
     State(String),
     #[error("invite is unknown or already used")]
@@ -464,9 +467,7 @@ impl Claimed {
             .write(true)
             .open(dir.join("agent.lock"))
             .map_err(state_err)?;
-        lock.try_lock().map_err(|_| {
-            AgentError::State("this agent's store is already open elsewhere".into())
-        })?;
+        lock.try_lock().map_err(|_| AgentError::StoreBusy)?;
         Ok(Self {
             dir,
             had_keys,
