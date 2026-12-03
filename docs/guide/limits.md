@@ -42,9 +42,11 @@ each reviewed revision (#17: run 46247828166; #21: run 46249057633; #23: run
   relay reached over a network. Its known outbound features (federation, room policy
   servers, Sentry) are turned off by configuration.
   - **How it runs.** The relay runs in a sandbox: a private network namespace with only
-    its own loopback, an empty environment, and read-only access to just the files it
-    needs. It listens only on a private Unix socket, which a small forwarder offers on
-    127.0.0.1 and nowhere else.
+    its own loopback, and an inherited environment that is cleared (the sandbox sets only
+    `PWD`). Of the machine's files it sees `/usr`, the system CA bundle and the installed
+    relay, all read-only, and its own working directory, which is writable. It listens
+    only on a private Unix socket there, which a small forwarder offers on 127.0.0.1 and
+    nowhere else.
   - **What the tests show.** A probe inside the sandbox reaches no TCP or UDP listener on
     the host's 127.0.0.1, while the same probe outside reaches both.
   - **What is not claimed.** That a process in the sandbox can reach nothing at all on
