@@ -381,6 +381,14 @@ async fn two_owners_pair_ask_and_approve_through_the_program() {
         "billing.question",
         "activity.query",
     ];
+    // The relay is stopped cleanly before its files are searched (common::Relay::
+    // stop_cleanly): it buffers recent writes in memory while it runs, and a clean stop
+    // writes out everything it accepted. The canary was sent last and its send was
+    // answered before the stop, so the files then hold it and everything stored before it,
+    // including the session above; the search covers all the relay ever kept. If the
+    // canary is still not found, the search cannot see stored content, and the absence of
+    // the session's plaintext would prove nothing: the test fails.
+    private_relay.stop_cleanly();
     let files = files_under(&private_relay.dir);
     let mut canary_seen = false;
     let mut unreadable = Vec::new();

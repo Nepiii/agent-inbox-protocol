@@ -26,6 +26,44 @@ pub struct Relay {
     pub launcher_pid: u32,
 }
 
+impl Relay {
+    /// Stops the Tuwunel relay the way an operator would (SIGTERM to the relay process
+    /// itself, its graceful shutdown) and returns once that process has exited, so that
+    /// everything it accepted is in its files. The pinned Tuwunel runs RocksDB with
+    /// `manual_wal_flush=true` (its OPTIONS file): while it runs, the latest writes can
+    /// still be in its memory. A graceful shutdown writes them out, and its log then ends
+    /// with Tuwunel's "Shutdown complete." line, which is required here: a stop that did
+    /// not complete cleanly fails. Signalling the sandbox (bwrap) instead would end the
+    /// relay with SIGKILL, which is not a clean stop.
+    pub fn stop_cleanly(&self) {
+        // Only the pinned Tuwunel (the default and CI's relay) is stopped here; the
+        // optional Synapse path (AGENT_INBOX_TEST_RELAY=synapse) keeps its earlier behaviour.
+        if std::env::var("AGENT_INBOX_TEST_RELAY").as_deref() == Ok("synapse") {
+            return;
+        }
+        let pid = process::relay_pid_under(self.launcher_pid)
+            .expect("the relay process was not found under its launcher");
+        assert!(Command::new("kill")
+            .args(["-TERM", &pid.to_string()])
+            .status()
+            .unwrap()
+            .success());
+        // Waits for the event (the process is gone), not for a time; the bound only
+        // turns a hang into a failure.
+        let gone = (0..240).any(|_| {
+            std::thread::sleep(Duration::from_millis(250));
+            !Path::new(&format!("/proc/{pid}")).exists()
+        });
+        assert!(gone, "the relay did not exit within 60 s of SIGTERM");
+        let log = std::fs::read_to_string(self.dir.join("homeserver.log")).unwrap_or_default();
+        assert!(
+            log.contains("Received SIGTERM") && log.contains("Shutdown complete."),
+            "the relay did not log a clean shutdown; see {}/homeserver.log",
+            self.dir.display()
+        );
+    }
+}
+
 static RELAY: OnceLock<Relay> = OnceLock::new();
 
 fn repo() -> PathBuf {
