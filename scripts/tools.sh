@@ -23,19 +23,29 @@ fetch_verified() {
   if [ -n "$cached" ] && [ -f "$cached" ] && [ ! -L "$cached" ]; then
     cp -- "$cached" "$3"
   else
-    # Each try is limited: 30 s to connect, and TOOLS_FETCH_MAX_TIME seconds in all
-    # (600 by default), so a stalled transfer ends. A failed try, including a reset
-    # connection (which --retry alone does not retry), is retried at most 3 times, after
-    # curl's waits of 1, 2 and 4 s. So a download takes at most 4 tries: about
-    # 4 x 600 s + 7 s by default. Retrying never widens what is accepted: whatever
-    # arrives is checked against the pinned SHA-256 below, exactly as a first try is, and
-    # a download that fails or never finishes fails this script.
-    local max_time="${TOOLS_FETCH_MAX_TIME:-600}"
-    case "$max_time" in
-      ''|*[!0-9]*|0) echo "TOOLS_FETCH_MAX_TIME must be a positive number of seconds" >&2; exit 1 ;;
-    esac
-    curl -fsSL --connect-timeout 30 --max-time "$max_time" --retry 3 --retry-all-errors \
-      -o "$3" "$1"
+    # At most 4 tries. Each is limited (30 s to connect, TOOLS_FETCH_MAX_TIME seconds in
+    # all, 600 by default, at most 3600), so a stalled transfer ends; the waits between
+    # tries are fixed here (1, 2 and 4 s) and do not follow anything the server asks for
+    # (curl's own retries, which honour Retry-After, are not used). So a download ends
+    # within 4 x TOOLS_FETCH_MAX_TIME + 7 s. Retrying never widens what is accepted:
+    # whatever arrives is checked against the pinned SHA-256 below, exactly as a first try
+    # is, and a download that fails every try fails this script.
+    local max_time="${TOOLS_FETCH_MAX_TIME:-600}" try wait_s
+    if ! [[ "$max_time" =~ ^[1-9][0-9]{0,3}$ ]] || [ "$max_time" -gt 3600 ]; then
+      echo "TOOLS_FETCH_MAX_TIME must be a whole number of seconds from 1 to 3600" >&2
+      exit 1
+    fi
+    for try in 1 2 3 4; do
+      if curl -fsSL --connect-timeout 30 --max-time "$max_time" -o "$3" "$1"; then
+        break
+      fi
+      if [ "$try" = 4 ]; then
+        echo "download failed after 4 tries: $1" >&2
+        exit 1
+      fi
+      wait_s=$((1 << (try - 1)))
+      sleep "$wait_s"
+    done
   fi
   echo "$2  $3" | sha256sum -c - >/dev/null || { echo "checksum mismatch for $1" >&2; exit 1; }
   if [ -n "$cached" ] && [ ! -e "$cached" ]; then cp -- "$3" "$cached"; fi

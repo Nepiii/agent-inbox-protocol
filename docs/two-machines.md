@@ -86,12 +86,12 @@ for the pilot (`<commit>` below):
      --jq '.artifacts[] | "\(.workflow_run.id) \(.workflow_run.head_sha) \(.expired)"'
    ```
 
-   Then check that run: its head must be the commit, its event `push`, its conclusion
-   `success`, and its workflow `macos` (or `ci`, for a commit from before the `macos`
-   workflow existed):
+   Then check that run: its head must be the commit, its branch `main`, its event `push`,
+   its conclusion `success`, and its workflow `macos` (or `ci`, for a commit from before
+   the `macos` workflow existed):
 
    ```
-   gh run view <run ID> -R Nepiii/agent-inbox-protocol --json headSha,event,conclusion,workflowName
+   gh run view <run ID> -R Nepiii/agent-inbox-protocol --json headSha,headBranch,event,conclusion,workflowName
    ```
 
    If there is no line, or more than one, or any value differs, stop.
