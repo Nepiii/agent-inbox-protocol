@@ -28,13 +28,12 @@ and pass on a named revision.
   **not** trusted by the inbox, even though it acts for the owner (section 3.4). "The
   owner's machine is trusted" above means the owner process and the owner's account,
   not every program the owner runs.
-- At rest, only the store in `crypto/` (keys and already-encrypted outgoing messages) is
-  encrypted, with the passphrase. The agent's other files are plain JSON, protected only
+- At rest, the Matrix crypto store in `crypto/`, whose stored key material and queued outgoing records the library encrypts with the passphrase (the database itself is not an encrypted volume). The agent's other files are plain JSON, protected only
   by the directory's owner-only permissions (mode 700): `config.json`, `rules.json`,
   `facts.json`, `markers.json`, `templates.json` if used, and `state.json` (pairings,
-  replay and sync state, and its temporary copy while written). Anything running as the
-  owner's account can read them, which is why a harness must run under a separate account
-  before anything but synthetic data (section 3.4). The program does not write held
+  replay and sync state, and `state.json.tmp` while it is written or if a write was
+  interrupted). Anything running as the owner's account can read them; a harness under a
+  separate account is the only configuration with a protection claim (section 3.4). The program does not write held
   replies, approvals, the passphrase, the account password or the access token; this is
   not a promise about swap, crash reports, backups or recorded terminals.
 
@@ -54,7 +53,7 @@ they may reveal is listed under residual risks (R-1 to R-3).
 | Sender of each event, event ID, Megolm session ID, and the sending device if the library emits the deprecated fields | Provenance, facts, rules, approval records |
 | Public cross-signing keys, and each agent's signature over its peer's master key (so: that A verified B) | Which owner stands behind an account, beyond what the account name says |
 | Device public keys, room state, the network address of each connection it receives | Private keys |
-| The agent's account authentication: its relay-account password at registration and login, and its access token on every request (account authentication, not the encrypted messages; in the pilot, plain HTTP on one machine or through an SSH tunnel across two) | The store passphrase |
+| The agent's account authentication: its relay-account password at registration and login, and its access token on every request (account authentication, not the encrypted messages; in the pilot, plain HTTP on one machine; across two machines, an SSH tunnel protects the connection between the machines, and on each end it is still plain HTTP (the intended two-machine setup, to be tested by #48)) | The store passphrase |
 | Invites to the pairing room | The out-of-band invite and acceptance |
 
 | Can do | Limited by |
@@ -64,7 +63,8 @@ they may reveal is listed under residual risks (R-1 to R-3).
 | Tamper with ciphertext or cleartext fields, or move an event to another room | Megolm authentication; sender, room and session must match the pairing; `sender_key` and `device_id` are never trusted (4.1 B4, B5). |
 | Infer activity from traffic volume and timing | Not prevented (R-1, R-2). |
 
-If the peers use different homeservers, each relay sees the above.
+Peers on different homeservers are out of scope for 0.1; nothing in this section is
+claimed for that case.
 
 ### 3.2 Peer (the other owner's paired agent)
 

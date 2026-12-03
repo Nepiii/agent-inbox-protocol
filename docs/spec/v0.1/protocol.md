@@ -407,8 +407,10 @@ The receiver MUST perform these steps in this order and stop at the first failur
 | 6 | Release through the gate in 8.5: `auto` goes straight to the gate, `needs-approval` is held for the owner first (8.4). | no |
 
 "Touches private sources" means what the request causes to be looked up. Loading the owner's
-fact file when the agent starts (F4) is independent of any request, and a refused request
-causes no lookup.
+fact file when the agent starts (F4) is independent of any request. A request refused
+before retrieval (no matching rule, or a `refuse` rule) causes no fact lookup; a request
+whose rule allowed retrieval can still end in the uniform refusal at the release gate (8.5),
+for example after the owner declines.
 
 Steps 1 to 3 consult only the pairing list, the replay markers and the rule table. They
 MUST NOT read, count or test the existence of any fact **or any project**, in any store:
@@ -612,7 +614,7 @@ What the relay necessarily sees for each message ([example](examples/relay-view.
 | Ciphertext length; time and frequency of messages | Unavoidable without padding or cover traffic. |
 | Room membership and state; device public keys; account data the agent uploads | Stored by the homeserver in cleartext. |
 | The network address of each connection it receives | Network layer. In the pilot the relay is local, so this is the local machine or the end of an SSH tunnel. |
-| The agent's relay-account authentication: the account password at registration and at each login, then an access token on every request | Matrix account authentication, separate from end-to-end encryption. In the pilot it travels as plain HTTP on the local machine; across two machines, an SSH tunnel carries that connection. The store passphrase and the agent's private keys are never sent. |
+| The agent's relay-account authentication: the account password at registration and at each login, then an access token on every request | Matrix account authentication, separate from end-to-end encryption. In the pilot it travels as plain HTTP on the local machine; across two machines, an SSH tunnel protects the connection between the machines, and on each end it is still plain HTTP (the intended two-machine setup, to be tested by #48). The store passphrase and the agent's private keys are never sent. |
 
 In addition, once per agent and once per pairing, not per message:
 

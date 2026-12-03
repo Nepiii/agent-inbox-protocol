@@ -19,17 +19,18 @@ agent-inbox --dir <directory> run [--agent-endpoint <dir>]  # the live agent
 agent-inbox bridge --socket <dir>/inbox.sock --owner-uid <n>  # for an AI agent (below)
 ```
 
-- `init` creates the account on the local relay, the passphrase-encrypted store, and the
+- `init` creates the account on the local relay, the Matrix crypto store with
+  passphrase-protected values, and the
   agent's identity, and writes `config.json` (relay, user ID, device ID: nothing secret)
   and empty `rules.json` and `facts.json`. The directory is created for its owner only
-  (mode 700). Only the store in `crypto/` is encrypted: the JSON files (config, rules,
-  facts, markers, templates, and `state.json`) are plain text, protected by the
-  directory's permissions, readable by anything running as you. See
+  (mode 700). Of what is on disk, only the Matrix crypto store in `crypto/`, whose stored key material and queued outgoing records the library encrypts with the passphrase (the database itself is not an encrypted volume) is protected by the passphrase. The JSON
+  files (config, rules, facts, markers, templates, and `state.json`) are plain text,
+  protected by the directory's permissions, readable by anything running as you. See
   [who sees what](guide/visibility.md#what-is-out-of-scope).
 - The relay account's password is sent to the relay when the account is created and at
   each login; after that the agent sends an access token, kept in memory only, with every
-  request. On one machine this is plain HTTP over loopback; across two machines the SSH
-  tunnel carries it ([two machines](two-machines.md)). Use a password made for this
+  request. On one machine this is plain HTTP over loopback; across two machines, an SSH tunnel protects the connection between the machines, and on each end it is still plain HTTP (the intended two-machine setup, to be tested by #48)
+  ([two machines](two-machines.md)). Use a password made for this
   relay account only, and synthetic data.
 - Pairing: the inviter runs `pair invite` and hands the printed line to the other
   owner out of band; the other owner runs `pair accept` with it and hands back the
@@ -151,7 +152,9 @@ using bubblewrap, which must be installed): a private network namespace with onl
 own loopback, so it has no route to this machine's network or beyond. Its inherited
 environment is cleared (the sandbox sets only `PWD`). Of the machine's files it sees
 `/usr`, the system CA bundle and the installed relay, read-only, and its own working
-directory, which is writable (no home directory, no store of yours). Its one way in and out is a Unix socket in its own
+directory, which is writable, plus a minimal `/dev`, its own `/proc` (which still shows
+kernel-wide information) and an empty `/tmp`; its `/etc/resolv.conf` is written by the
+sandbox, not taken from the machine (no home directory, no store of yours). Its one way in and out is a Unix socket in its own
 directory, private to you (mode 600), which it listens on. This is a network boundary,
 not a general isolation of processes: see decision 001, section 5c, for what is shown.
 Every relay the tests start is run this way; the optional Synapse cross-check for
@@ -187,10 +190,11 @@ the pilot path; the acceptance run does so with the release build.
 - The program **never logs out**. In Matrix, logging out deletes the device together
   with its keys ([Client-Server API v1.19, `POST /logout`](https://spec.matrix.org/v1.19/client-server-api/#post_matrixclientv3logout)),
   which would destroy the agent's identity on the relay. The device therefore stays
-  registered on the relay, and the access token of the most recent start stays valid
-  there until the next start: a login with the same device ID makes the relay
-  invalidate the tokens it gave that device before (same specification,
-  "Relationship between access tokens and devices"). For the pilot's local relay with
+  registered on the relay. When the program stops it drops its in-memory token without
+  logging out; whether the relay still accepts that token is up to the relay. The Matrix
+  specification says a login with the same device ID makes the relay invalidate the
+  tokens it gave that device before (same specification, "Relationship between access
+  tokens and devices"); that was not separately tested on the pinned relay. For the pilot's local relay with
   synthetic accounts this is accepted; for any shared relay it is part of the decision
   about hosting a relay.
 
