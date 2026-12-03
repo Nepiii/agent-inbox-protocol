@@ -66,8 +66,11 @@ pub struct HttpTransport {
 }
 
 impl HttpTransport {
-    /// `base` must be `http://127.0.0.1:<port>`, `http://[::1]:<port>` or
-    /// `http://localhost:<port>`, with nothing after the port.
+    /// `base` must be `http://127.0.0.1:<port>` or `http://[::1]:<port>`, with nothing
+    /// after the port. The host is a literal loopback address, never a name: a name would
+    /// be resolved by the system when connecting, and its answer is not checked here, so
+    /// the address a request (with the account password or the access token) is sent to
+    /// would not be fixed by this check. With a literal address no name is resolved.
     pub fn new(
         base: impl Into<String>,
         access_token: impl Into<String>,
@@ -79,9 +82,9 @@ impl HttpTransport {
         let (host, port) = authority
             .rsplit_once(':')
             .ok_or(TransportError::NotApproved("a port is required"))?;
-        if !matches!(host, "127.0.0.1" | "[::1]" | "localhost") {
+        if !matches!(host, "127.0.0.1" | "[::1]") {
             return Err(TransportError::NotApproved(
-                "the host is not a loopback address",
+                "the host is not 127.0.0.1 or [::1] (a loopback address, written as such)",
             ));
         }
         if port.is_empty()
@@ -154,11 +157,7 @@ mod tests {
 
     #[test]
     fn only_a_loopback_relay_over_plain_http_is_approved() {
-        for ok in [
-            "http://127.0.0.1:8008",
-            "http://[::1]:8008",
-            "http://localhost:1",
-        ] {
+        for ok in ["http://127.0.0.1:8008", "http://[::1]:8008"] {
             assert!(HttpTransport::new(ok, "t").is_ok(), "{ok}");
         }
         for bad in [
@@ -175,6 +174,21 @@ mod tests {
             "http://127.0.0.1:99999",
             "ftp://127.0.0.1:21",
             "",
+            // Names, even ones that usually mean this machine: a name is resolved by the
+            // system when connecting, so the address would not be fixed by this check.
+            "http://localhost:8008",
+            "http://LOCALHOST:8008",
+            "http://localhost.:8008",
+            "http://ip6-localhost:8008",
+            "http://127.0.0.1.nip.io:8008",
+            // Other spellings of a loopback address, which some parsers resolve or widen.
+            "http://127.1:8008",
+            "http://127.0.0.2:8008",
+            "http://2130706433:8008",
+            "http://0x7f.0.0.1:8008",
+            "http://[::ffff:127.0.0.1]:8008",
+            "http://[0:0:0:0:0:0:0:1]:8008",
+            "http://[::1%lo]:8008",
         ] {
             assert!(
                 matches!(
@@ -183,6 +197,23 @@ mod tests {
                 ),
                 "{bad}"
             );
+        }
+    }
+
+    /// Every host that is approved is a literal loopback address, so the HTTP connector
+    /// (hyper-util, as locked) connects to it as written and resolves no name: it only
+    /// asks the system's resolver for a host that does not parse as an IP address.
+    #[test]
+    fn every_approved_host_is_a_literal_loopback_address() {
+        for ok in ["http://127.0.0.1:8008", "http://[::1]:8008"] {
+            assert!(HttpTransport::new(ok, "t").is_ok(), "{ok}");
+            let authority = ok.strip_prefix("http://").unwrap();
+            let (host, _) = authority.rsplit_once(':').unwrap();
+            let literal = host.trim_start_matches('[').trim_end_matches(']');
+            let ip: std::net::IpAddr = literal
+                .parse()
+                .unwrap_or_else(|_| panic!("{host} is not an IP literal"));
+            assert!(ip.is_loopback(), "{ip}");
         }
     }
 
