@@ -85,3 +85,13 @@ a:hover { color: var(--ink-3); }
 .prose th { font-weight: 650; color: var(--ink-3); background: rgba(23, 57, 184, 0.05); }
 .prose hr { border: 0; border-top: 1px solid var(--line); margin: 2.4em 0; }
 .prose img { border-radius: var(--radius); margin: 1.6em 0; }
+
+/* Documentation: elements created by lib/docs-client.ts (search results, copy buttons). */
+.results li a { display: block; text-decoration: none; padding: 8px 10px; border-radius: var(--radius); color: var(--text); }
+.results li a:hover, .results li a:focus { background: rgba(23, 57, 184, 0.08); outline: none; }
+.results li strong { display: block; font: 650 .88rem/1.3 var(--sans); color: var(--ink-3); }
+.results li span { display: block; font-size: .8rem; color: var(--muted); line-height: 1.4; margin-top: 2px; }
+.results li.none { font-size: .85rem; color: var(--muted); padding: 6px 2px; }
+.prose pre.has-copy { position: relative; padding-top: 40px; }
+.prose pre .copy { position: absolute; top: 8px; right: 8px; font: 600 .75rem var(--sans); color: var(--on-ink); background: rgba(246, 239, 224, 0.12); border: 1px solid rgba(246, 239, 224, 0.3); border-radius: 3px; padding: 4px 8px; cursor: pointer; }
+.prose pre .copy:hover { background: rgba(246, 239, 224, 0.22); }

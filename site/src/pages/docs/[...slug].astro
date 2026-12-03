@@ -2,62 +2,130 @@
 import { getCollection, render } from 'astro:content';
 import Base from '../../layouts/Base.astro';
 import { SITE } from '../../lib/site';
+import { DOC_GROUPS, DOC_PAGES, SPEC_VERSION, groupOf, routeFor } from '../../lib/docs-map';
+import { entryId } from '../../lib/guide-loader';
 
 export async function getStaticPaths() {
-  const pages = await getCollection('docs');
-  return pages.map(page => ({
-    params: { slug: page.id === 'readme' ? undefined : page.id },
-    props: { page },
+  const entries = new Map((await getCollection('docs')).map(e => [e.id, e]));
+  return DOC_PAGES.map((page, index) => ({
+    params: { slug: page.id || undefined },
+    props: { page, index, entry: entries.get(entryId(page.id)) },
   }));
 }
 
-const { page } = Astro.props;
-const { Content, headings } = await render(page);
-const title = headings.find(h => h.depth === 1)?.text ?? 'Guide';
-const ORDER = ['readme', 'how-it-works', 'visibility', 'limits', 'quickstart'];
-const LABEL: Record<string, string> = {
-  readme: 'Overview', 'how-it-works': 'How it works', visibility: 'Who sees what', limits: 'Limits', quickstart: 'Quickstart',
-};
-const DESCRIPTION: Record<string, string> = {
-  readme: 'What the Agent Inbox Protocol 0.1 draft is designed to do, who it is for, and how it relates to A2A and ACP.',
-  'how-it-works': 'Pairing, a request, the rule check before any private information is read, approval of the exact reply, and the release gate.',
-  visibility: 'What the relay, the other owner\'s agent and a notification service can and cannot see in the 0.1 design.',
-  limits: 'What Agent Inbox Protocol 0.1 is not, what has been demonstrated on reviewed revisions, and what has not been shown.',
-  quickstart: 'Two owners and a local relay, step by step: build, pair, write rules and facts, ask, approve and refuse. Local pilot with synthetic data only.',
-};
-const source = `${SITE.repo}/blob/main/docs/guide/${page.id === 'readme' ? 'README' : page.id}.md`;
+const { page, index, entry } = Astro.props;
+const { Content, headings } = await render(entry);
+const title = headings.find(h => h.depth === 1)?.text ?? page.label;
+const contents = headings.filter(h => h.depth === 2 || h.depth === 3);
+const prev = DOC_PAGES[index - 1];
+const next = DOC_PAGES[index + 1];
+const group = groupOf(page.id);
+const isSpec = page.id.startsWith('spec/');
+const source = `${SITE.repo}/blob/main/${page.file}`;
 ---
-<Base title={page.id === 'readme' ? 'Guide' : title} description={DESCRIPTION[page.id]}>
-  <div class="wrap layout">
-    <nav class="toc" aria-label="Guide">
-      <p class="eyebrow">Guide</p>
-      <ul>
-        {ORDER.map(id => (
-          <li><a href={id === 'readme' ? '/docs/' : `/docs/${id}/`} aria-current={id === page.id ? 'page' : undefined}>{LABEL[id]}</a></li>
+<Base title={page.id ? title : 'Documentation'} description={page.description}>
+  <div class="wrap docs">
+    <aside class="side" aria-label="Documentation">
+      <div class="search" data-docs-search hidden>
+        <label class="sr" for="docs-search-input">Search the documentation</label>
+        <input id="docs-search-input" type="search" placeholder="Search the docs" autocomplete="off" spellcheck="false" />
+        <ol class="results" aria-live="polite"></ol>
+      </div>
+      <nav class="groups desktop">
+        {DOC_GROUPS.map(g => (
+          <section>
+            <p class="group">{g.label}</p>
+            <ul>
+              {g.pages.map(p => (
+                <li><a href={routeFor(p.id)} aria-current={p.id === page.id ? 'page' : undefined}>{p.label}</a></li>
+              ))}
+            </ul>
+          </section>
         ))}
-      </ul>
-    </nav>
-    <article class="prose">
+      </nav>
+      <details class="groups mobile">
+        <summary>Documentation menu <span>{group} · {page.label}</span></summary>
+        {DOC_GROUPS.map(g => (
+          <section>
+            <p class="group">{g.label}</p>
+            <ul>
+              {g.pages.map(p => (
+                <li><a href={routeFor(p.id)} aria-current={p.id === page.id ? 'page' : undefined}>{p.label}</a></li>
+              ))}
+            </ul>
+          </section>
+        ))}
+      </details>
+    </aside>
+
+    <article class="prose doc">
+      <p class="status" role="note">
+        <strong>Version {SPEC_VERSION}, draft</strong> · a local pilot with synthetic data, not for production use.
+        See <a href={routeFor('limits')}>Limits</a>.
+      </p>
+      <p class="crumb">{group}{isSpec && <span class="ver">Specification {SPEC_VERSION} draft</span>}</p>
       <Content />
-      <hr />
+      <nav class="pager" aria-label="Previous and next page">
+        {prev ? <a class="prev" href={routeFor(prev.id)}><span>Previous</span>{prev.label}</a> : <span />}
+        {next ? <a class="next" href={routeFor(next.id)}><span>Next</span>{next.label}</a> : <span />}
+      </nav>
       <p class="src">
-        This page is rendered from <a href={source} rel="noopener">docs/guide on GitHub</a>, where it is reviewed.
-        The <a href={`${SITE.repo}/blob/main/docs/spec/v0.1/protocol.md`} rel="noopener">specification</a> is normative.
+        This page is rendered unchanged from <a href={source} rel="noopener">{page.file}</a> in the repository, where
+        it is reviewed. The <a href={routeFor('spec/0.1')}>specification</a> is normative.
       </p>
     </article>
+
+    {contents.length > 1 && (
+      <nav class="onpage" aria-label="On this page">
+        <p class="group">On this page</p>
+        <ul>
+          {contents.map(h => <li class={`d${h.depth}`}><a href={`#${h.slug}`}>{h.text}</a></li>)}
+        </ul>
+      </nav>
+    )}
   </div>
 </Base>
 
+<script>
+  import '../../lib/docs-client';
+</script>
+
 <style>
-  .layout { display: grid; grid-template-columns: 200px minmax(0, 1fr); gap: 56px; padding-top: 56px; }
-  .toc { position: sticky; top: 24px; align-self: start; }
-  .toc ul { list-style: none; padding: 0; margin: 14px 0 0; display: grid; gap: 8px; }
-  .toc a { text-decoration: none; color: var(--muted); }
-  .toc a[aria-current='page'] { color: var(--ink-3); font-weight: 650; }
-  .src { font-size: .92rem; color: var(--muted); }
+  .docs { display: grid; grid-template-columns: 230px minmax(0, 1fr) 200px; gap: 48px; padding-top: 40px; align-items: start; }
+  .doc { min-width: 0; }
+  .side, .onpage { position: sticky; top: 20px; max-height: calc(100vh - 40px); overflow-y: auto; font-size: .93rem; }
+  .group { font: 650 .74rem/1.2 var(--sans); letter-spacing: .08em; text-transform: uppercase; color: var(--ink); margin: 22px 0 8px; }
+  .groups ul, .onpage ul { list-style: none; padding: 0; margin: 0; display: grid; gap: 6px; }
+  .groups a, .onpage a { text-decoration: none; color: var(--muted); display: block; line-height: 1.35; }
+  .groups a:hover, .onpage a:hover { color: var(--ink-2); }
+  .groups a[aria-current='page'] { color: var(--ink-3); font-weight: 650; box-shadow: inset 2px 0 0 var(--ink); padding-left: 10px; }
+  .onpage li.d3 { padding-left: 12px; font-size: .88rem; }
+  .mobile { display: none; }
+  .status { font: .9rem/1.45 var(--sans); border: 1px solid var(--line); background: rgba(23, 57, 184, 0.06); padding: 10px 14px; border-radius: var(--radius); margin: 0 0 18px; }
+  .crumb { font: 650 .78rem/1 var(--sans); letter-spacing: .06em; text-transform: uppercase; color: var(--muted); margin: 0 0 10px; display: flex; gap: 12px; align-items: center; }
+  .ver { color: var(--on-ink); background: var(--ink); padding: 4px 8px; border-radius: 999px; letter-spacing: .02em; text-transform: none; }
+  .pager { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; margin: 3em 0 1.5em; }
+  .pager a { border: 1px solid var(--line); border-radius: var(--radius); padding: 12px 16px; text-decoration: none; color: var(--ink-3); font-weight: 650; }
+  .pager a span { display: block; font: 400 .8rem var(--sans); color: var(--muted); }
+  .pager .next { text-align: right; }
+  .src { font-size: .9rem; color: var(--muted); }
+  .search { position: relative; }
+  .search input { width: 100%; font: .95rem var(--sans); padding: 9px 12px; border: 1px solid var(--line); border-radius: var(--radius); background: rgba(255, 255, 255, .5); color: var(--text); }
+  .search input:focus { outline: 2px solid var(--ink); outline-offset: 1px; }
+  .results { list-style: none; margin: 6px 0 0; padding: 0; display: grid; gap: 4px; }
+  .results:empty { display: none; }
+  .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+  @media (max-width: 1100px) {
+    .docs { grid-template-columns: 220px minmax(0, 1fr); }
+    .onpage { display: none; }
+  }
   @media (max-width: 860px) {
-    .layout { grid-template-columns: 1fr; gap: 24px; padding-top: 32px; }
-    .toc { position: static; }
-    .toc ul { display: flex; flex-wrap: wrap; gap: 8px 18px; }
+    .docs { grid-template-columns: minmax(0, 1fr); gap: 20px; padding-top: 24px; }
+    .side { position: static; max-height: none; overflow: visible; }
+    .desktop { display: none; }
+    .mobile { display: block; border: 1px solid var(--line); border-radius: var(--radius); padding: 10px 14px; }
+    .mobile summary { cursor: pointer; font-weight: 650; color: var(--ink-3); }
+    .mobile summary span { display: block; font-weight: 400; color: var(--muted); font-size: .88rem; }
+    .pager { grid-template-columns: 1fr; }
   }
 </style>

@@ -63,7 +63,7 @@ export function checkModules(provenance, buildOnlyPackages) {
   return problems;
 }
 
-const PAGE_OUTPUT = /(^|\/)index\.html$|^404\.html$|^sitemap-[a-z0-9-]+\.xml$|^(rss\.xml|robots\.txt|llms\.txt)$/;
+const PAGE_OUTPUT = /(^|\/)index\.html$|^404\.html$|^sitemap-[a-z0-9-]+\.xml$|^(rss\.xml|robots\.txt|llms\.txt|docs\/search\.json)$/;
 
 /**
  * Every file in dist must be accounted for: a client output of the bundler, a byte-for-byte

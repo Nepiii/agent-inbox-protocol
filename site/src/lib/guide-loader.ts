@@ -1,53 +1,50 @@
-// Content loader for the repository's plain-language guide (docs/guide).
-// The site renders those files as-is, so it says exactly what the reviewed guide
-// says. Only relative links change: links between guide pages become site
-// routes, and links to other repository files (spec, threat model, decisions,
-// SECURITY.md) point to GitHub.
+// Content loader for the repository's documentation (the files listed in docs-map.ts).
+// The site renders those files as-is, so it says exactly what the reviewed files say. Only
+// relative links change: links between listed files become site routes, and links to other
+// repository files (decisions, examples, source) point to GitHub.
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import type { Loader } from 'astro/loaders';
+import { DOC_PAGES, routeFor } from './docs-map';
 
 export const REPO_URL = 'https://github.com/Nepiii/agent-inbox-protocol';
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
-const guideDir = path.join(repoRoot, 'docs/guide');
+const routes = new Map(DOC_PAGES.map(p => [path.join(repoRoot, p.file), routeFor(p.id)]));
 
-const idFor = (file: string) => {
-  const name = path.basename(file, '.md');
-  return name === 'README' ? 'readme' : name;
-};
-const routeFor = (id: string) => (id === 'readme' ? '/docs/' : `/docs/${id}/`);
+/** The content-collection id of a page ('index' for the overview, whose slug is empty). */
+export const entryId = (id: string) => id || 'index';
 
 export function rewriteLink(url: string, fromFile: string): string {
   if (/^[a-z][a-z0-9+.-]*:/i.test(url) || url.startsWith('#') || url.startsWith('/')) return url;
   const [target, hash] = url.split('#');
   const anchor = hash ? `#${hash}` : '';
   const absolute = path.resolve(path.dirname(fromFile), target);
-  if (path.dirname(absolute) === guideDir && absolute.endsWith('.md')) return routeFor(idFor(absolute)) + anchor;
+  const route = routes.get(absolute);
+  if (route) return route + anchor;
   const rel = path.relative(repoRoot, absolute);
   if (rel.startsWith('..')) return url;
   const kind = target.endsWith('/') ? 'tree' : 'blob';
   return `${REPO_URL}/${kind}/main/${rel.split(path.sep).join('/')}${anchor}`;
 }
 
-/** Rewrites inline Markdown links `[text](target)`; the guide uses no other link form. */
+/** Rewrites inline Markdown links `[text](target)`; the documentation uses no other link form. */
 export function rewriteLinks(markdown: string, fromFile: string): string {
   return markdown.replace(/(\]\()([^)\s]+)(\))/g, (_, open, target, close) => open + rewriteLink(target, fromFile) + close);
 }
 
 export function guideLoader(): Loader {
   return {
-    name: 'guide-loader',
+    name: 'docs-loader',
     async load({ store, renderMarkdown, generateDigest, watcher }) {
       const sync = async () => {
         store.clear();
-        const files = (await fs.readdir(guideDir)).filter(f => f.endsWith('.md')).sort();
-        for (const name of files) {
-          const filePath = path.join(guideDir, name);
+        for (const page of DOC_PAGES) {
+          const filePath = path.join(repoRoot, page.file);
           const raw = await fs.readFile(filePath, 'utf8');
           const body = rewriteLinks(raw, filePath);
           store.set({
-            id: idFor(filePath),
+            id: entryId(page.id),
             data: {},
             body,
             filePath: path.relative(process.cwd(), filePath),
@@ -57,8 +54,8 @@ export function guideLoader(): Loader {
         }
       };
       await sync();
-      watcher?.add(guideDir);
-      watcher?.on('change', file => { if (file.startsWith(guideDir)) void sync(); });
+      for (const page of DOC_PAGES) watcher?.add(path.join(repoRoot, page.file));
+      watcher?.on('change', file => { if (routes.has(file)) void sync(); });
     },
   };
 }
