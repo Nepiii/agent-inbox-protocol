@@ -28,14 +28,24 @@ head="$(git rev-parse HEAD)"
 [ -z "$(git status --porcelain --untracked-files=all)" ] || fail "the checkout is not clean"
 echo "HEAD $head, clean; macOS $(sw_vers -productVersion) $(uname -m)"
 
-# The oldest macOS the program runs on (Jean's Mac runs 27; see docs/two-machines.md).
+# The advertised deployment target: the oldest macOS the program is built for. The tests
+# here run on the runner's own macOS (printed above), not on that oldest version.
 export MACOSX_DEPLOYMENT_TARGET=14.0
 
 echo "== toolchain"
 scripts/dev-toolchain.sh
 
+# Every suite listed runs, and runs tests: five suites (the library and four test files),
+# each with tests passed and none ignored or filtered out.
 echo "== tests that apply on macOS"
-scripts/cargo.sh test --locked --lib --test owner --test inbox --test release --test cli_prompt
+suites=target/macos-tests.txt
+mkdir -p target
+scripts/cargo.sh test --locked --lib --test owner --test inbox --test release --test cli_prompt 2>&1 \
+  | tee "$suites"
+results="$(grep -E '^test result: ' "$suites" || true)"
+[ "$(printf '%s\n' "$results" | grep -c '^test result: ok\. [1-9][0-9]* passed; 0 failed; 0 ignored; 0 measured; 0 filtered out')" = 5 ] \
+  && [ "$(printf '%s\n' "$results" | grep -c .)" = 5 ] \
+  || fail "not all five suites ran tests with none ignored or filtered out"
 scripts/cargo.sh test --locked --features test-support --test sqlite_version -- --nocapture 2>/dev/null \
   | grep -E '^linked SQLite ' || fail "the linked SQLite version was not reported"
 
@@ -46,15 +56,12 @@ archs="$(lipo -archs "$bin")"
 echo "architectures: $archs"
 [ "$archs" = arm64 ] || fail "the program is not arm64 only"
 minos="$(vtool -show-build "$bin" | awk '$1 == "minos" { print $2 }')"
-echo "minimum macOS: $minos"
+echo "minimum macOS (advertised deployment target): $minos"
 [ "$minos" = "$MACOSX_DEPLOYMENT_TARGET" ] || fail "minimum macOS is '$minos', expected $MACOSX_DEPLOYMENT_TARGET"
 "$bin" --help >/dev/null || fail "the program does not run"
 
 # As on Linux (scripts/rust-check.sh): the program as shipped has none of the test-only
 # entry points, and the test build that uses one does (control).
-test_only='run_observed|send_unguarded|stage_unsupported|plant_stored_ciphertext|stored_ciphertext_in|serve_with_write_barrier'
-found="$(nm -C "$bin" | grep -cE "$test_only" || true)"
-echo "test-only symbols in the release binary: $found"
 control="$(scripts/cargo.sh test --locked --features test-support --test cli --no-run --message-format=json 2>/dev/null \
   | python3 -I -c 'import json, sys
 for line in sys.stdin:
@@ -64,10 +71,7 @@ for line in sys.stdin:
         continue
     if m.get("reason") == "compiler-artifact" and m.get("executable") and m["target"]["name"] == "cli":
         print(m["executable"])')"
-in_test="$(nm -C "$control" | grep -cE "$test_only" || true)"
-echo "test-only symbols in the test build of tests/cli.rs (control): $in_test"
-[ "$found" = 0 ] || fail "the release binary contains test-only code"
-[ "$in_test" -gt 0 ] || fail "the control found no test-only symbol: the check cannot see them"
+scripts/test-only-scan.sh "$bin" "$control"
 
 # The tar: one regular file, agent-inbox, mode 755, no owner names and no macOS metadata
 # (no ._ files, no extended attributes). It is checked after it is written.

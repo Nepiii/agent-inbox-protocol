@@ -29,6 +29,8 @@ python3 -I "$here/spec-examples-check.py" || fail=1
 "$here/spec-examples-check-test.sh" || fail=1
 # The acceptance run's check of the release test summary refuses every other shape.
 "$here/release-summary-check-test.sh" || fail=1
+# The test-only symbol scan fails closed when a program cannot be read.
+"$here/test-only-scan-test.sh" || fail=1
 
 # Disk guard tests: failure summary, JSON line, entry points, nothing started.
 "$here/disk-guard-test.sh" || fail=1
