@@ -172,11 +172,13 @@ class Client:
         self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect(),
                                                    urllib.request.HTTPSHandler(context=context))
 
-    def call(self, step, method, path, *, bearer=None, json_body=None, form=None):
-        """One request, never retried. Returns the parsed `result` and the status. Success is a 2xx
-        answer whose JSON says "success": true, as Cloudflare's own client judges it (workers-sdk,
-        cfetch fetchResultBase): the API answers 200, 201 or 202 depending on the endpoint and step.
-        Redirects are never followed; every other answer is a failure."""
+    def call(self, step, method, path, *, bearer=None, json_body=None, form=None, exact_200=False):
+        """One request, never retried. Returns the parsed `result` and the status. For staging
+        calls, success is a 2xx answer whose JSON says "success": true, as Cloudflare's own client
+        judges it (workers-sdk, cfetch fetchResultBase): the API answers 200, 201 or 202 there.
+        `exact_200` (the publishing request): only HTTP 200 with success true counts; any other
+        2xx, such as 202 Accepted, does not prove the new version was applied, so it is a failure
+        and the helper holds the attempt. Redirects are never followed; every other answer fails."""
         bearer = bearer or self._token
         if not isinstance(bearer, str) or not BEARER_RE.fullmatch(bearer):
             # checked before any header is formed, so a malformed value never reaches an error message
@@ -202,7 +204,8 @@ class Client:
             payload = json.loads(raw)
         except ValueError:
             raise RequestFailed(f"{step}: HTTP {status}, response is not JSON", step, status) from None
-        if not 200 <= status < 300 or not isinstance(payload, dict) or payload.get("success") is not True:
+        ok_status = status == 200 if exact_200 else 200 <= status < 300
+        if not ok_status or not isinstance(payload, dict) or payload.get("success") is not True:
             errors = payload.get("errors") if isinstance(payload, dict) else None
             codes = [e["code"] for e in errors or [] if isinstance(e, dict) and type(e.get("code")) is int][:5]
             # Any answer to a request that was sent leaves rejected False: Cloudflare documents no
@@ -272,7 +275,7 @@ def deploy(client, files, worker=None, message=None, before_publish=None):
         before_publish()
     client.call("script and assets", "PUT", f"/accounts/{{account_id}}/workers/scripts/{SCRIPT_NAME}",
                 form=[("metadata", None, "application/json", json.dumps(metadata).encode()),
-                      (WORKER_MODULE, WORKER_MODULE, "application/javascript+module", worker)])
+                      (WORKER_MODULE, WORKER_MODULE, "application/javascript+module", worker)], exact_200=True)
     print(f"site deploy: Worker {SCRIPT_NAME} updated with the reviewed asset set; domains and routes "
           f"were not touched. Next: the read-only scripts/site-postdeploy-check.py on the live domain")
 

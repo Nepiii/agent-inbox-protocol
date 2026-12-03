@@ -106,7 +106,9 @@ class FakeCloudflare(http.server.BaseHTTPRequestHandler):
                 return None
             if cls.delay_put is not None:   # the request completes only when the test releases it
                 cls.delay_put.wait(30)
-            cls.active.append(body)         # this version is now the one served
+            if cls.statuses["script"] == 200:
+                cls.active.append(body)     # applied: this version is now the one served
+            # any other success status (e.g. 202 Accepted) is accepted but not yet applied here
             return self.reply(cls.statuses["script"], {"id": "agentinboxprotocol"})
         self.reply(404, None, success=False)  # anything else, such as a domains or routes call, is not served
 
@@ -210,19 +212,32 @@ class DeployTest(unittest.TestCase):
         self.assertEqual(metadata["main_module"], "worker.mjs")
         self.assertEqual(form["worker.mjs"][1], (SCRIPTS / "site-worker.mjs").read_bytes())
 
-    def test_any_successful_2xx_as_cloudflare_answers(self):
-        """The live API answered an intermediate bucket with 202 (2026-12-03). Success is a 2xx
-        with "success": true, as in Cloudflare's own client; the completion token is the last
-        bucket's, whatever its status."""
+    def test_staging_accepts_any_successful_2xx(self):
+        """The live API answered an intermediate bucket with 202 (2026-12-03). For staging calls,
+        success is a 2xx with "success": true, as in Cloudflare's own client; the completion token
+        is the last bucket's, whatever its status. The publishing request stays at exactly 200."""
         for statuses in ({"session": 200, "bucket": 202, "final": 201, "script": 200},   # as observed
-                         {"session": 201, "bucket": 202, "final": 200, "script": 202},
-                         {"session": 202, "bucket": 200, "final": 202, "script": 201}):
+                         {"session": 201, "bucket": 202, "final": 200, "script": 200},
+                         {"session": 202, "bucket": 200, "final": 202, "script": 200}):
             with self.subTest(statuses=statuses):
                 FakeCloudflare.requests, FakeCloudflare.stored, FakeCloudflare.statuses = [], set(), statuses
+                FakeCloudflare.active = []
                 run = self.deploy()
                 self.assertEqual(run.returncode, 0, run.stderr)
                 m, p, auth, headers, body = FakeCloudflare.requests[-1]
                 self.assertEqual(json.loads(parse_form(headers, body)["metadata"][1])["assets"]["jwt"], COMPLETION_JWT)
+                self.assertEqual(len(FakeCloudflare.active), 1)
+
+    def test_the_publishing_request_needs_exactly_200(self):
+        """202 Accepted (or any other 2xx) to the script upload does not prove the version was
+        applied: it is a failure at the publishing step, never treated as definite."""
+        for script in (201, 202, 204):
+            with self.subTest(script=script):
+                FakeCloudflare.requests, FakeCloudflare.stored, FakeCloudflare.active = [], set(), []
+                FakeCloudflare.statuses = {"session": 200, "bucket": 202, "final": 201, "script": script}
+                run = self.deploy()
+                self.assertEqual(run.returncode, 2, run.stdout)
+                self.assertIn(f"FAILED at script and assets: HTTP {script}", run.stderr)
 
     def test_the_completion_token_comes_only_with_the_last_bucket(self):
         for mode, needle in (("early-jwt", "file upload 1/3: a completion token before the last bucket"),
