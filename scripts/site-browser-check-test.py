@@ -3,9 +3,12 @@
 condition and must fail with exit 1; a clean one must pass. Run inside the boundary:
     scripts/loopback-only.sh python3 -I scripts/site-browser-check-test.py
 """
+import importlib.machinery
+import importlib.util
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 CHECK = Path(__file__).resolve().parent / "site-browser-check.py"
@@ -86,8 +89,38 @@ def site(root, overrides):
         path.write_text(text)
 
 
-def main():
+def silent_browser_checks():
+    """The DevTools pipe must fail promptly, and close within its bound, when the browser stays
+    alive and never answers, and when it exits at once."""
+    loader = importlib.machinery.SourceFileLoader("aip_browser_check", str(CHECK))
+    spec = importlib.util.spec_from_loader("aip_browser_check", loader)
+    check = importlib.util.module_from_spec(spec)
+    loader.exec_module(check)
     failures = []
+    with tempfile.TemporaryDirectory() as tmp:
+        for name, body in (("silent", "exec sleep 60"), ("gone", "exit 0")):
+            fake = Path(tmp) / name
+            fake.write_text(f"#!/bin/sh\n{body}\n")
+            fake.chmod(0o700)
+            start = time.monotonic()
+            pipe = check.Pipe(str(fake), [])
+            try:
+                pipe.call("Browser.getVersion", timeout=0.5)
+                failures.append(f"{name} browser: a call returned without a reply")
+            except check.InstrumentFailure:
+                pass
+            failed_after = time.monotonic() - start
+            pipe.close(grace=1)
+            closed_after = time.monotonic() - start
+            if failed_after > 2 or closed_after > 5 or pipe.proc.poll() is None:
+                failures.append(f"{name} browser: call failed after {failed_after:.1f} s, closed after {closed_after:.1f} s")
+            print(f"{'ok' if not failures else 'FAIL'}: {name} browser: the call failed after {failed_after:.1f} s, "
+                  f"closed after {closed_after:.1f} s")
+    return failures
+
+
+def main():
+    failures = silent_browser_checks()
     runs = [(name, case, ["--no-site-headers"]) for name, case in CASES.items()]
     runs += [(name, case, []) for name, case in HEADER_CASES.items()]
     for name, (overrides, code, needle), flags in runs:

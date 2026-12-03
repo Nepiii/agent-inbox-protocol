@@ -48,7 +48,6 @@ Usage: loopback-only.sh site-browser-check.py [--no-site-headers] DIST_DIR   (CH
 Exit 0 clean, 1 findings, 2 the instrument could not run or failed its control.
 """
 import errno
-import fcntl
 import functools
 import html
 import http.server
@@ -58,6 +57,7 @@ import io
 import json
 import os
 import re
+import select
 import shutil
 import socket
 import sqlite3
@@ -209,31 +209,42 @@ def load(chrome, url, work, extra=()):
 
 class Pipe:
     """Chrome's DevTools protocol over --remote-debugging-pipe: commands on fd 3, replies on fd 4,
-    each a JSON message ended by a NUL byte."""
+    each a JSON message ended by a NUL byte. Every wait is bounded: a browser that stays alive but
+    never answers makes a call fail at its deadline, and closing ends the process within a bound."""
 
-    def __init__(self, chrome, flags, work):
-        high = lambda fd: fcntl.fcntl(fd, fcntl.F_DUPFD, 10)
-        cmd_r, cmd_w = os.pipe()
-        res_r, res_w = os.pipe()
-        self.child_in, self.child_out = high(cmd_r), high(res_w)
-        os.close(cmd_r), os.close(res_w)
-        self.write, self.read, self.buffer, self.next_id = cmd_w, res_r, b"", 0
-
-        def child():
-            os.dup2(self.child_in, 3)
-            os.dup2(self.child_out, 4)
-        self.proc = subprocess.Popen([chrome, *flags, "--remote-debugging-pipe", "about:blank"], preexec_fn=child,
-                                     pass_fds=(3, 4), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        os.close(self.child_in), os.close(self.child_out)
+    def __init__(self, chrome, flags):
+        cmd_r, self.write = os.pipe()
+        self.read, res_w = os.pipe()
+        os.set_blocking(self.write, False)
+        os.set_blocking(self.read, False)
+        self.buffer, self.next_id = b"", 0
+        # The child's fds 3 and 4 are set by explicit redirections in a shell that then execs the
+        # browser: no Python code runs in the forked child (no preexec_fn).
+        shell = f"exec 3<&{cmd_r} 4>&{res_w} {cmd_r}<&- {res_w}>&- \"$@\""
+        self.proc = subprocess.Popen(["/bin/sh", "-c", shell, "sh", chrome, *flags, "--remote-debugging-pipe",
+                                      "about:blank"], pass_fds=(cmd_r, res_w),
+                                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        os.close(cmd_r)
+        os.close(res_w)
 
     def call(self, method, params=None, session=None, timeout=30):
+        deadline = time.monotonic() + timeout
         self.next_id += 1
         message = {"id": self.next_id, "method": method, "params": params or {}}
         if session:
             message["sessionId"] = session
-        os.write(self.write, json.dumps(message).encode() + b"\0")
-        deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
+        pending = json.dumps(message).encode() + b"\0"
+        while pending:
+            left = deadline - time.monotonic()
+            if left <= 0 or not select.select([], [self.write], [], left)[1]:
+                raise InstrumentFailure(f"DevTools {method}: the browser did not take the command in {timeout} s")
+            try:
+                pending = pending[os.write(self.write, pending):]
+            except BlockingIOError:
+                continue
+            except BrokenPipeError:
+                raise InstrumentFailure(f"DevTools {method}: the browser closed its end") from None
+        while True:
             while b"\0" in self.buffer:
                 raw, self.buffer = self.buffer.split(b"\0", 1)
                 reply = json.loads(raw)
@@ -241,23 +252,31 @@ class Pipe:
                     if "error" in reply:
                         raise InstrumentFailure(f"DevTools {method}: {reply['error'].get('message')}")
                     return reply.get("result", {})
-            chunk = os.read(self.read, 65536)
+            left = deadline - time.monotonic()
+            if left <= 0 or not select.select([self.read], [], [], left)[0]:
+                raise InstrumentFailure(f"DevTools {method}: no reply in {timeout} s")
+            try:
+                chunk = os.read(self.read, 65536)
+            except BlockingIOError:
+                continue
             if not chunk:
-                break
+                raise InstrumentFailure(f"DevTools {method}: the browser closed its end")
             self.buffer += chunk
-        raise InstrumentFailure(f"DevTools {method}: no reply")
 
-    def close(self):
+    def close(self, grace=10):
+        """Ask the browser to close; whatever happens, the process is gone within about 2 * grace s."""
         try:
-            self.call("Browser.close", timeout=10)
+            self.call("Browser.close", timeout=grace)
         except (InstrumentFailure, OSError):
             pass
         try:
-            self.proc.wait(timeout=30)
+            self.proc.wait(timeout=grace)
         except subprocess.TimeoutExpired:
             self.proc.kill()
-            self.proc.wait()
-        os.close(self.write), os.close(self.read)
+            self.proc.wait(timeout=grace)
+        finally:
+            os.close(self.write)
+            os.close(self.read)
 
 
 def load_viewport(chrome, url, work, width, height=844):
@@ -268,7 +287,7 @@ def load_viewport(chrome, url, work, width, height=844):
     log.unlink(missing_ok=True)
     Handler.served = []
     flags = [f for f in CHROME_FLAGS if not f.startswith("--virtual-time-budget")]
-    pipe = Pipe(chrome, [*flags, f"--user-data-dir={profile}", f"--log-net-log={log}"], work)
+    pipe = Pipe(chrome, [*flags, f"--user-data-dir={profile}", f"--log-net-log={log}"])
     try:
         target = pipe.call("Target.createTarget", {"url": "about:blank"})["targetId"]
         session = pipe.call("Target.attachToTarget", {"targetId": target, "flatten": True})["sessionId"]
