@@ -40,7 +40,7 @@ impl Relay {
     pub fn stop_cleanly(&self) {
         // Only the pinned Tuwunel (the default and CI's relay) is stopped here; the
         // optional Synapse path (AGENT_INBOX_TEST_RELAY=synapse) keeps its earlier behaviour.
-        if std::env::var("AGENT_INBOX_TEST_RELAY").as_deref() == Ok("synapse") {
+        if relay_is_synapse() {
             return;
         }
         let pid = process::relay_pid_under(self.launcher_pid)
@@ -877,16 +877,45 @@ pub fn files_under(dir: &Path) -> Vec<PathBuf> {
     out
 }
 
-/// The positive control of a search of what a relay stored: `needle` is found in a
-/// readable regular file under `<relay_dir>/db`, the relay's database directory. A hit
-/// anywhere else (its log, its configuration) does not count: the control is about what
-/// the database holds.
+/// Whether the tests' relay is the optional local Synapse (`AGENT_INBOX_TEST_RELAY=synapse`)
+/// rather than the pinned Tuwunel, the default and CI's relay.
+pub fn relay_is_synapse() -> bool {
+    std::env::var("AGENT_INBOX_TEST_RELAY").as_deref() == Ok("synapse")
+}
+
+/// The positive control of a search of what the tests' relay stored: `needle` is found in
+/// a readable regular file of that relay's database. See [`found_in_store`].
 pub fn found_in_database(relay_dir: &Path, needle: &str) -> bool {
-    let db = relay_dir.join("db");
-    if !db.is_dir() {
-        return false;
-    }
-    files_under(&db).iter().any(|path| {
+    found_in_store(relay_dir, needle, relay_is_synapse())
+}
+
+/// `needle` is in a readable regular file of the relay's database, by backend:
+/// - Tuwunel: any file under `<relay_dir>/db`, its RocksDB directory;
+/// - Synapse: its SQLite database `<relay_dir>/homeserver.db` and that database's own
+///   companion files beside it (`-wal`, `-journal`, `-shm`).
+///
+/// A hit anywhere else (a log, the configuration, or the other backend's layout) does not
+/// count: the control is about what the database holds.
+pub fn found_in_store(relay_dir: &Path, needle: &str, synapse: bool) -> bool {
+    let files: Vec<PathBuf> = if synapse {
+        [
+            "homeserver.db",
+            "homeserver.db-wal",
+            "homeserver.db-journal",
+            "homeserver.db-shm",
+        ]
+        .iter()
+        .map(|name| relay_dir.join(name))
+        .collect()
+    } else {
+        let db = relay_dir.join("db");
+        if db.is_dir() {
+            files_under(&db)
+        } else {
+            Vec::new()
+        }
+    };
+    files.iter().any(|path| {
         std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file())
             && std::fs::read(path).is_ok_and(|bytes| contains(&bytes, needle))
     })

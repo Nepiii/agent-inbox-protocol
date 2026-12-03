@@ -381,16 +381,21 @@ async fn two_owners_pair_ask_and_approve_through_the_program() {
         "billing.question",
         "activity.query",
     ];
-    // What this checks: a snapshot of the dedicated, pinned Tuwunel's files taken after
-    // it has been stopped cleanly (common::Relay::stop_cleanly; it buffers recent writes in
-    // memory while it runs, and a clean stop writes out what it holds). In that snapshot,
-    // none of the session's known synthetic plaintext markers appears, as literal bytes,
-    // in any file; and the positive control, the unencrypted canary sent last, is found in
-    // a file under the relay's database directory (a hit in its log does not count). The
-    // control shows the search can see what the database stored at that point. It is not a
-    // general guarantee about every earlier state of the relay, or about encodings other
-    // than the literal bytes searched; what the relay sees while running is shown by the
-    // recorded transport in tests/exchange.rs, not here.
+    // What this checks depends on the relay, and is limited to it:
+    // - The pinned Tuwunel (the default and CI's relay): a snapshot of its files taken
+    //   after it has been stopped cleanly (common::Relay::stop_cleanly; it buffers recent
+    //   writes in memory while it runs, and a clean stop writes out what it holds). The
+    //   positive control, the unencrypted canary sent last, must be in a file under its
+    //   RocksDB directory.
+    // - The optional local Synapse (AGENT_INBOX_TEST_RELAY=synapse): it is not stopped
+    //   here, and its files are read while it runs, with no claim of a settled snapshot.
+    //   The control must be in its SQLite database files (homeserver.db and companions).
+    // In both, none of the session's known synthetic plaintext markers appears, as literal
+    // bytes, in any file of the relay's directory, and a control hit outside the database
+    // (a log) does not count. The control shows the search can see what the database held
+    // at that point. It is not a general guarantee about every earlier state of the relay,
+    // or about encodings other than the literal bytes searched; what the relay sees while
+    // running is shown by the recorded transport in tests/exchange.rs, not here.
     private_relay.stop_cleanly();
     let files = files_under(&private_relay.dir);
     let mut unreadable = Vec::new();
@@ -419,24 +424,64 @@ async fn two_owners_pair_ask_and_approve_through_the_program() {
     );
 }
 
-/// The canary control counts only a hit in the relay's database directory: the same
-/// marker in its log alone, or nowhere, does not pass it.
+/// The canary control counts only a hit in the relay's database files, for each backend's
+/// own layout: the same marker in a log alone, in the other backend's layout, or nowhere,
+/// does not pass it.
 #[test]
 fn the_stored_content_control_needs_the_database_not_the_log() {
-    let dir = scratch("control-scope");
     let marker = "CANARY-control-scope-synthetic";
+    // Tuwunel: its RocksDB directory, db/.
+    let dir = scratch("control-scope-tuwunel");
     std::fs::create_dir_all(dir.join("db")).unwrap();
     std::fs::write(dir.join("db/000001.log"), b"other bytes").unwrap();
-    assert!(!found_in_database(&dir, marker), "found with no hit at all");
+    assert!(
+        !found_in_store(&dir, marker, false),
+        "found with no hit at all"
+    );
     std::fs::write(dir.join("homeserver.log"), marker).unwrap();
     assert!(
-        !found_in_database(&dir, marker),
+        !found_in_store(&dir, marker, false),
         "a log-only hit passed the control"
+    );
+    std::fs::write(dir.join("homeserver.db"), marker).unwrap();
+    assert!(
+        !found_in_store(&dir, marker, false),
+        "a hit in the other backend's layout passed the control"
     );
     std::fs::write(dir.join("db/000002.sst"), format!("x{marker}y")).unwrap();
     assert!(
-        found_in_database(&dir, marker),
+        found_in_store(&dir, marker, false),
         "a database hit was not found"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+    // Synapse: its SQLite database homeserver.db and companions; there is no db/.
+    let dir = scratch("control-scope-synapse");
+    std::fs::write(dir.join("homeserver.db"), b"other bytes").unwrap();
+    assert!(
+        !found_in_store(&dir, marker, true),
+        "found with no hit at all"
+    );
+    std::fs::write(dir.join("homeserver.log"), marker).unwrap();
+    assert!(
+        !found_in_store(&dir, marker, true),
+        "a log-only hit passed the control"
+    );
+    std::fs::create_dir_all(dir.join("db")).unwrap();
+    std::fs::write(dir.join("db/000001.sst"), marker).unwrap();
+    assert!(
+        !found_in_store(&dir, marker, true),
+        "a hit in the other backend's layout passed the control"
+    );
+    std::fs::write(dir.join("homeserver.db-wal"), format!("x{marker}y")).unwrap();
+    assert!(
+        found_in_store(&dir, marker, true),
+        "a hit in the SQLite write-ahead log was not found"
+    );
+    std::fs::remove_file(dir.join("homeserver.db-wal")).unwrap();
+    std::fs::write(dir.join("homeserver.db"), format!("x{marker}y")).unwrap();
+    assert!(
+        found_in_store(&dir, marker, true),
+        "a hit in the SQLite database was not found"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
