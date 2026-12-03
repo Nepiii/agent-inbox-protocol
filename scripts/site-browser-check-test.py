@@ -9,8 +9,11 @@ import tempfile
 from pathlib import Path
 
 CHECK = Path(__file__).resolve().parent / "site-browser-check.py"
-HOME = ('<!doctype html><html><head><title>Home</title></head><body>{body}'
-        '<script type="module" src="/_astro/ink-field.js"></script></body></html>')
+HOME = ('<!doctype html><html><head><title>Home</title></head><body><div class="protocol-hero"></div>{body}'
+        '<script type="module" src="/_astro/protocol-scene.js"></script></body></html>')
+# A stand-in for the scene: marks itself drawn, in the motion mode the browser asks for.
+SCENE = ("const h = document.querySelector('.protocol-hero'); const r = matchMedia('(prefers-reduced-motion: reduce)').matches;"
+         " if (h) { h.dataset.motion = r ? 'reduced' : 'full'; h.dataset.step = r ? '4' : '1'; h.dataset.ready = 'true'; }\n")
 DOCS = ('<!doctype html><html><head><title>Docs</title></head><body><div data-docs-search><ol class="results"></ol></div>'
         '<article class="doc"><pre><code>agent-inbox pair invite</code></pre></article>'
         '<script type="module" src="/_astro/docs.js"></script></body></html>')
@@ -31,7 +34,12 @@ CASES = {
                                   "<script>location.replace('/')</script></body></html>"},
                                  1, "docs/index.html: the rendered page does not carry its own title"),
     "deferred code not loaded": ({"index.html": '<!doctype html><html><head><title>Home</title></head><body></body></html>'},
-                                 1, "deferred ink-field code was not loaded"),
+                                 1, "deferred scene code was not loaded"),
+    "scene that does not draw": ({"_astro/protocol-scene.js": "export {};\n"}, 1, "index.html: the protocol scene did not draw"),
+    "reduced motion ignored": ({"_astro/protocol-scene.js": SCENE.replace("const r = matchMedia", "const r = false && matchMedia")},
+                               1, "index.html with reduced motion: the protocol scene ran with motion 'full'"),
+    "page wider than a phone": ({"index.html": HOME.format(body='<div style="width:600px">wide</div>')},
+                                1, "index.html in a phone-sized window: the page is wider than the window"),
     # Docs search and copy: a leak that happens only in search mode, a search box without an
     # index, and copy buttons that write something else than the code.
     "search-mode leak": ({"docs/index.html": DOCS, "docs/search.json": "[]",
@@ -59,7 +67,7 @@ HEADER_CASES = {
 
 
 def site(root, overrides):
-    files = {"index.html": HOME.format(body="<p>home</p>"), "_astro/ink-field.js": "export {};\n",
+    files = {"index.html": HOME.format(body="<p>home</p>"), "_astro/protocol-scene.js": SCENE,
              "docs/index.html": '<!doctype html><html><head><title>Docs</title></head><body><p>docs</p></body></html>'}
     files.update(overrides)
     for rel, text in files.items():

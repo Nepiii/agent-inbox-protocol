@@ -7,7 +7,7 @@ network interface is loopback and a connection to an outside address fails as un
 so a request to another host is attempted at most, never sent. Chrome's network log
 records each attempted request with the origin that initiated it. Requests initiated by a
 page (its scripts, styles, images, fetches, including code loaded late, such as the home
-page's ink field) must all go to the local server. Chrome's own background traffic is
+page's protocol scene) must all go to the local server. Chrome's own background traffic is
 initiated by no origin and is not the page's. Each page gets a virtual time budget so idle
 callbacks and timers run.
 
@@ -28,6 +28,12 @@ Cookies, three ways: no Cookie or Set-Cookie header in the network log; an empty
 document.cookie at the end of the load (cookies set by script, session cookies included);
 and no row in the profile's cookie database after Chrome exits (persistent cookies).
 Other browser storage (localStorage, IndexedDB) is not checked.
+
+Layout: no page is wider than the window (no horizontal scroll). The home page is also loaded
+in a phone-sized window and with reduced motion. Headless Chrome makes no window narrower
+than 500 px, so the phone load asks for 390 px and must get at most 500 (the width it got is
+reported); narrower phones are not covered by this check. Each time its protocol scene must have
+drawn (WebGL in software), in full motion or, with reduced motion, as its one still frame.
 
 Before the site, the same instrument runs on a synthetic control page that requests an
 image by host name, an image by IP address, makes a delayed fetch, and sets a session and a
@@ -78,7 +84,16 @@ PROBE_JS = (b"(function(){var v=[],c={expected:null,copied:null};"
             b"setTimeout(function(){var b=document.querySelector('pre .copy');if(b){var k=b.parentNode.querySelector('code');"
             b"c.expected=k?k.textContent:null;b.click()}},11000);"
             b"setTimeout(function(){document.documentElement.setAttribute('data-aip-probe',JSON.stringify({"
-            b"cookie:document.cookie,href:location.href,csp:v,copy:c}))},12000)})();")
+            b"cookie:document.cookie,href:location.href,csp:v,copy:c,"
+            b"sw:document.documentElement.scrollWidth,iw:window.innerWidth,"
+            b"hero:(function(){var h=document.querySelector('.protocol-hero');"
+            b"return h?{ready:h.dataset.ready||null,motion:h.dataset.motion||null,step:h.dataset.step||null}:null})()"
+            b"}))},12000)})();")
+HOME_SCENE = "/_astro/protocol-scene"
+PHONE = ["--window-size=390,844"]
+PHONE_MAX = 500
+REDUCED = ["--force-prefers-reduced-motion"]
+STILL_STEP = "4"  # the reduced-motion still frame: Bob's rules have let the request in
 REPO = Path(__file__).resolve().parent.parent
 PROBE_RE = re.compile(r'data-aip-probe="([^"]*)"')
 TITLE_RE = re.compile(r"<title>(.*?)</title>", re.S)
@@ -172,13 +187,13 @@ def chrome_binary():
     return None
 
 
-def load(chrome, url, work):
+def load(chrome, url, work, extra=()):
     """Load one page. Returns a dict: page-initiated requests, cookie headers, probe, title, cookie rows, served."""
     log, profile = work / "net.json", work / "profile"
     shutil.rmtree(profile, ignore_errors=True)
     log.unlink(missing_ok=True)
     Handler.served = []
-    run = subprocess.run([chrome, *CHROME_FLAGS, f"--user-data-dir={profile}", f"--log-net-log={log}",
+    run = subprocess.run([chrome, *CHROME_FLAGS, *extra, f"--user-data-dir={profile}", f"--log-net-log={log}",
                           "--dump-dom", url], capture_output=True, text=True, timeout=120, check=False)
     if run.returncode != 0:
         raise InstrumentFailure(f"{url}: Chrome exited with status {run.returncode}")
@@ -224,6 +239,9 @@ def page_problems(label, path, url, got, origin, expected_title):
             problems.append(f"{label}: document.cookie is not empty")
         for violation in got["probe"].get("csp", []):
             problems.append(f"{label}: Content-Security-Policy violation: {violation}")
+        sw, iw = got["probe"].get("sw"), got["probe"].get("iw")
+        if not isinstance(sw, int) or not isinstance(iw, int) or sw > iw:
+            problems.append(f"{label}: the page is wider than the window ({sw} > {iw}): it scrolls sideways")
     for outside in foreign(got["requests"], origin):
         problems.append(f"{label}: requested {outside}")
     for served, code in got["served"]:
@@ -254,6 +272,43 @@ def check_docs_search(chrome, origin, work, dist):
         problems.append("docs search: the same-origin index /docs/search.json was not fetched")
     if not re.search(r'<ol class="results[^"]*"[^>]*>\s*<li><a href="/docs/', got["dom"]):
         problems.append("docs search: /docs/#q=relay rendered no results")
+    return problems
+
+
+def scene_problems(label, got, motion, step=None):
+    """The home page's protocol scene drew, in the expected motion mode (and at the expected step)."""
+    hero = (got["probe"] or {}).get("hero")
+    if not hero:
+        return [f"{label}: no protocol scene on the home page"]
+    problems = []
+    if hero.get("ready") != "true":
+        problems.append(f"{label}: the protocol scene did not draw")
+    if hero.get("motion") != motion:
+        problems.append(f"{label}: the protocol scene ran with motion {hero.get('motion')!r}, expected {motion!r}")
+    if step and hero.get("step") != step:
+        problems.append(f"{label}: the still frame shows step {hero.get('step')!r}, expected {step!r}")
+    return problems
+
+
+def check_home_variants(chrome, origin, work, dist):
+    """The home page at phone width, and with reduced motion: every ordinary assertion, plus the scene."""
+    if b"protocol-hero" not in (dist / "index.html").read_bytes():
+        return []
+    title = TITLE_RE.search((dist / "index.html").read_text())
+    problems = []
+    widths = []
+    for label, extra, motion, step in (("index.html in a phone-sized window", PHONE, "full", None),
+                                       ("index.html with reduced motion", REDUCED, "reduced", STILL_STEP)):
+        got = load(chrome, origin + "/", work, extra)
+        if extra is PHONE:
+            iw = (got["probe"] or {}).get("iw")
+            widths.append(iw)
+            if not isinstance(iw, int) or iw > PHONE_MAX:
+                problems.append(f"{label}: the window was {iw} px wide, not a phone width (at most {PHONE_MAX})")
+        problems += page_problems(label, "/", origin + "/", got, origin, title)
+        problems += scene_problems(label, got, motion, step)
+    if widths and not problems:
+        print(f"site browser check: home page in a {widths[0]} px window and with reduced motion: scene drawn, no sideways scroll")
     return problems
 
 
@@ -342,14 +397,17 @@ def main():
                     got = load(chrome, origin + path, work)
                     total += len(got["requests"])
                     problems += page_problems(page, path, origin + path, got, origin, expected_title)
-                    if page == "index.html" and not any("/_astro/ink-field" in u for u in got["requests"]):
-                        problems.append("index.html: the deferred ink-field code was not loaded, so late requests were not observed")
+                    if page == "index.html":
+                        if not any(HOME_SCENE in u for u in got["requests"]):
+                            problems.append("index.html: the deferred scene code was not loaded, so late requests were not observed")
+                        problems += scene_problems("index.html", got, "full")
                     source = (dist / page).read_bytes()
                     if b"data-docs-search" in source and re.search(rb"<pre[^>]*>\s*<code", source):
                         copy = (got["probe"] or {}).get("copy") or {}
                         if not copy.get("expected") or copy.get("copied") != copy.get("expected"):
                             problems.append(f"{page}: clicking a copy button did not copy exactly that code block's text")
                 problems += check_docs_search(chrome, origin, work, dist)
+                problems += check_home_variants(chrome, origin, work, dist)
             finally:
                 server.shutdown()
     except InstrumentFailure as exc:
@@ -360,7 +418,8 @@ def main():
         return 1
     print(f"site browser check: {len(pages)} page(s), each served with 200 and rendered with its own title; "
           f"{total} request(s) initiated by pages, all to the local server and answered 200; deferred home page "
-          f"code loaded; no cookie headers, empty document.cookie and no stored cookie on every page; served with "
+          f"code loaded and its scene drawn (also in a phone-sized window, and as a still frame with reduced motion); no page wider "
+          f"than its window; no cookie headers, empty document.cookie and no stored cookie on every page; served with "
           f"the site's {len(headers)} header(s), no Content-Security-Policy violation")
     return 0
 
