@@ -180,6 +180,31 @@ class FakeSite(http.server.BaseHTTPRequestHandler):
                 body = b"<!doctype html><title>old</title>"
             else:
                 time.sleep(FakeSite.delay)
+        # A retry that keeps making progress, slowly: one header line, or one body byte, every
+        # 0.22 s. Each piece arrives well within any socket timeout.
+        if FakeSite.tamper in ("trickle-body", "trickle-headers") and rel == "index.html":
+            if n == 1:
+                body = b"<!doctype html><title>old</title>"
+            else:
+                lines = [f"HTTP/1.1 {status} OK\r\n".encode()]
+                lines += [f"{k}: {v}\r\n".encode() for k, v in headers.items()]
+                lines += [f"Content-Length: {len(body)}\r\n\r\n".encode()]
+                try:
+                    if FakeSite.tamper == "trickle-headers":
+                        for line in lines:
+                            self.wfile.write(line)
+                            self.wfile.flush()
+                            time.sleep(0.22)
+                        self.wfile.write(body)
+                    else:
+                        self.wfile.write(b"".join(lines))
+                        for i in range(len(body)):
+                            self.wfile.write(body[i:i + 1])
+                            self.wfile.flush()
+                            time.sleep(0.22)
+                except OSError:
+                    pass  # the check stopped listening
+                return
         self.send_response(status)
         for k, v in headers.items():
             self.send_header(k, v)
@@ -503,6 +528,18 @@ class PostDeployCheckTest(unittest.TestCase):
         self.assertEqual(run.returncode, 1, run.stdout)
         self.assertRegex(run.stdout, r"bound 1 s from the end of the first pass, (0\.\d|1\.[0-2]) s waited")
         self.assertIn("/docs/ still not right", run.stdout)
+
+    def test_a_retry_that_keeps_trickling_is_cut_off_at_the_bound(self):
+        for tamper in ("trickle-body", "trickle-headers"):
+            with self.subTest(tamper=tamper):
+                FakeSite.tamper, FakeSite.seen = tamper, {}
+                started = time.monotonic()
+                run = self.check(bound="1")
+                took = time.monotonic() - started
+                self.assertEqual(run.returncode, 1, run.stdout)
+                self.assertRegex(run.stdout, r"bound 1 s from the end of the first pass, (0\.\d|1\.[01]) s waited")
+                self.assertIn("/ still not right", run.stdout)
+                self.assertLess(took, 2.5)  # the first pass, then at most the 1 s bound and the report
 
     def test_slow_paths_that_arrive_within_the_bound_pass(self):
         FakeSite.tamper, FakeSite.delay = "slow-many", 0.3

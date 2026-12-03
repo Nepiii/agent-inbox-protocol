@@ -15,14 +15,18 @@ Right after a deploy the edge can still serve a path's previous state for a shor
 new file answering 404, a page its previous bytes). So a path whose status or bytes are not
 the reviewed ones is fetched again, every few seconds, until it is right or a stated bound
 has passed (180 s unless --stale-bound says otherwise, at most 600). The bound starts when
-the first pass over every path has ended. No retry starts after it, each retry's whole
-request and read must finish within what is left of it, and a response that does not is
-discarded. The report names every path that needed retries and how long it actually waited;
+the first pass over every path has ended. No retry starts after it, and each retry (name
+lookup, connection and the whole response) runs in a worker that is waited for only until
+the bound: one still running then is abandoned, its response is not used, and nothing more
+is retried. The report names every path that needed retries and how long it actually waited;
 a path still wrong at the bound fails as before.
 
-Only an old state is retried. What a response shows about the host is kept, whatever later
-responses show: a cookie, a known injected script, or an enforced header that is missing or
-different, on any response for any path, is a finding even if a later response is clean.
+Only an old state is retried. Two kinds of evidence are kept separately. On every completed
+response, first or retried, for any path: a cookie, a known host injection (recognised by
+its markers, listed below), or an enforced header that is missing or different, stays a
+finding even if a later response is clean. Any other byte change fails if it is still there
+on the final response; in an intermediate old response it cannot be told apart from the
+path's previous bytes.
 
 Usage: site-postdeploy-check.py [--stale-bound SECONDS] [ORIGIN [MANIFEST DIST [HEADERS]]]
 (default https://agentinboxprotocol.com and the repository's site/dist-manifest.json and
@@ -38,6 +42,7 @@ import re
 import ssl
 import socket
 import sys
+import threading
 import time
 import urllib.parse
 from pathlib import Path
@@ -93,6 +98,30 @@ def route(rel):
 
 class Late(Exception):
     """A retry's response did not finish within the retry bound."""
+
+
+def within(deadline, work):
+    """Run `work` in a worker thread and wait for it only until `deadline` (time.monotonic()).
+    Returns its result, re-raises its exception, or raises Late if it is still running then; a
+    late worker is abandoned (a daemon thread, ended with the process) and its result unused."""
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise Late()
+    box = {}
+
+    def run():
+        try:
+            box["result"] = work()
+        except BaseException as exc:  # noqa: BLE001 - handed to the caller
+            box["error"] = exc
+    worker = threading.Thread(target=run, daemon=True)
+    worker.start()
+    worker.join(remaining)
+    if worker.is_alive() or time.monotonic() > deadline:
+        raise Late()
+    if "error" in box:
+        raise box["error"]
+    return box["result"]
 
 
 def fetch(origin, path, deadline=None):
@@ -238,7 +267,7 @@ def main(argv):
         time.sleep(interval)
         for rel, path, want in waiting:
             try:
-                response = fetch(origin, path, deadline)
+                response = within(deadline, lambda: fetch(origin, path, deadline))
             except Late:
                 break  # the bound has passed: nothing more is started or accepted
             except (OSError, http.client.HTTPException):

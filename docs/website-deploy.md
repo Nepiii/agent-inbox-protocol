@@ -71,11 +71,12 @@ and use no token.
    - Right after a deploy the edge can serve a path's previous state for a short time. A
      path whose status or bytes are not yet the reviewed ones is fetched again until it is
      right or 180 seconds have passed since the first pass ended; no retry starts, or is
-     accepted, after that. The report names each such path and how long it actually
-     waited, and one still wrong at the bound fails. A cookie, an injected script or a
-     wrong enforced header seen on any response, first or retried, is a finding even if a
-     later response is clean. Do not rerun the check to get a pass: its verdict is the
-     result.
+     accepted, after that; a retry still running then is abandoned. The report names each
+     such path and how long it actually waited, and one still wrong at the bound fails.
+     On any completed response, first or retried, a cookie, a known host injection
+     (recognised by its markers) or a wrong enforced header stays a finding even if a
+     later response is clean. Any other byte change fails if it is still on the final
+     response. Do not rerun the check to get a pass: its verdict is the result.
    - Any script the host injects fails the check: Web Analytics, email obfuscation,
      Rocket Loader, Zaraz.
    - Each checked path, meaning every manifest file and the custom 404, must carry each
