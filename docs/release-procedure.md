@@ -7,7 +7,7 @@ How a release of `agent-inbox` is prepared, built, checked and published, with
 build provenance attestation the tag's run makes. Both wait for the owner's go, like
 publishing the release itself. The owner decides after the two-machine pilot (#48) and
 after review-security's verification of the candidate. No seat pushes a version tag or
-publishes a release on its own.
+publishes a release.
 
 **Status: the release path is not enabled yet.** The workflow has no tag trigger, so every
 run is a dry run. It is enabled only together with the owner gate described in
@@ -15,18 +15,32 @@ run is a dry run. It is enabled only together with the owner gate described in
 
 ## Before release is enabled
 
-The seats act through the owner's own GitHub account, so a rule that only the owner may
-create a tag would not stop them. The gate is therefore:
+Three parts, all required:
 
-1. **A repository ruleset on `refs/tags/v*`**, set by the owner (it needs the
-   Administration permission, which the seats' token does not have): tag creation,
-   update and deletion blocked for everyone, with no bypass list. To release, the owner
-   turns the rule off, pushes the one tag for the approved candidate, and turns it back on.
-2. **A check in `plan`** that the tagged commit has a successful dry run of this
-   workflow: a `push` run on `main` whose head is exactly that commit. It reads the Actions
-   API with `actions: read` in `plan` only, and fails closed if it cannot confirm one.
+1. **Version tags cannot be made or moved except for the approved candidate.** A
+   repository ruleset on `refs/tags/v*`:
+   - update and deletion of a version tag are blocked for everyone, always;
+   - creation is blocked as well, and any exception allows only the exact tag being
+     released, briefly, and is never usable by the token the seats use.
+
+   The seats currently act through the owner's own GitHub account, so neither a rule that
+   only the owner may create tags, nor lifting the block for one tag, excludes them on its
+   own. A creation exception is acceptable only with either a genuinely separate
+   authorized actor and credential that the seats cannot use (for example, if the agents
+   get their own GitHub identity), or, for a temporary exact-tag exception, separately
+   verified exclusion of the seats' credential for the whole window. Update and deletion
+   stay blocked throughout. Which of these applies is still to be decided. Rulesets need
+   the Administration permission, which the seats' token does not have: the owner sets
+   them.
+2. **The tagged commit must be a proven candidate.** For a tag run, `plan` confirms
+   through the Actions API (with `actions: read`, in `plan` only) that this workflow ran
+   on exactly that commit as a dry run, on a push to `main`, and succeeded; if it cannot
+   confirm that, for any reason, it fails and nothing is built or released. This check is
+   in the workflow already; it has no effect until part 3.
 3. **Then the tag trigger is added back**, in a reviewed change that review-security
-   verifies against the ruleset as configured.
+   verifies against the ruleset as configured: who exactly can create a version tag, that
+   the seats' credential cannot, and that the authorized tag can only be bound to an
+   approved candidate commit.
 
 Until all three are in place, the steps below up to step 4 can be followed, and the rest
 cannot.
@@ -94,8 +108,9 @@ and each run records its commit, its runners and its SHA-256 values in its log.
 
    If any of these is missing, failed, or names another commit, C is not a candidate. If
    anything merges after C, the new head of `main` is not the candidate until it has all
-   of them itself: merge a change to the release notes, or have someone with permission
-   run the workflow by hand on it (optional).
+   of them itself, from its own push to `main`: merge a change to the release notes. A run
+   by hand (workflow_dispatch) gives extra diagnostics only; it does not make a candidate,
+   and the tag check in `plan` does not accept it.
 3. **Review:** review-security checks the candidate:
    - the exact commit C and the tag name to be used;
    - step 2's checks, each on C;
@@ -107,8 +122,9 @@ and each run records its commit, its runners and its SHA-256 values in its log.
 
 ## The tag and the draft
 
-5. **The owner, or a seat with the owner's explicit go for this commit and tag, makes an
-   annotated tag and pushes it:**
+5. **The actor authorized under the gate (part 1 of "Before release is enabled") makes
+   the annotated tag and pushes it.** No seat does, whatever its instructions: approval
+   does not give the seats' shared credential the right to create a version tag.
 
    ```
    git tag -a v0.1.0 <candidate commit> -m "agent-inbox v0.1.0"
@@ -116,8 +132,9 @@ and each run records its commit, its runners and its SHA-256 values in its log.
    ```
 
 6. **The release workflow runs for the tag.** If `plan` refuses (the tag is not annotated,
-   the commit is not on `main`, or the notes are missing or unfinished), nothing is built
-   and nothing is released. The tag is already public: see "If something fails".
+   the commit is not on `main`, the notes are missing or unfinished, or the commit has no
+   successful dry run of its own from a push to `main`: part 2 of "Before release is
+   enabled"), nothing is built and nothing is released. The tag is already public: see "If something fails".
 7. **Check the draft** as a user would, with the tag and the candidate commit:
 
    ```
