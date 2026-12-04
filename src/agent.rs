@@ -467,7 +467,14 @@ impl Claimed {
             .write(true)
             .open(dir.join("agent.lock"))
             .map_err(state_err)?;
-        lock.try_lock().map_err(|_| AgentError::StoreBusy)?;
+        lock.try_lock().map_err(|e| match e {
+            // Another process holds the lock: the store is busy (one writer per store).
+            std::fs::TryLockError::WouldBlock => AgentError::StoreBusy,
+            // Anything else is a local failure, not a busy store.
+            std::fs::TryLockError::Error(e) => {
+                AgentError::State(format!("the store's lock could not be taken: {e}"))
+            }
+        })?;
         Ok(Self {
             dir,
             had_keys,

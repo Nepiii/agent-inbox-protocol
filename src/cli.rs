@@ -1407,6 +1407,27 @@ pub struct Mode {
     pub non_interactive: bool,
 }
 
+/// The mode the arguments ask for, by exactly the rules of [`parse`] (a valued option's
+/// value is never an option), also when the arguments are otherwise refused: `main` uses
+/// it to print a failure as JSON or as text.
+pub fn requested_mode(args: &[String]) -> Mode {
+    let mut mode = Mode::default();
+    let mut rest = args.iter().peekable();
+    while let Some(arg) = rest.next() {
+        match arg.as_str() {
+            "--json" => mode.json = true,
+            "--non-interactive" => mode.non_interactive = true,
+            "--dir" | "--relay" | "--user" | "--device" | "--minutes" | "--agent-endpoint"
+                if rest.peek().is_some_and(|v| !v.starts_with("--")) =>
+            {
+                rest.next();
+            }
+            _ => {}
+        }
+    }
+    mode
+}
+
 pub fn parse(args: &[String]) -> Result<(PathBuf, Invocation, Mode), Failure> {
     let mut dir = None;
     let mut options = std::collections::BTreeMap::new();
@@ -1418,8 +1439,12 @@ pub fn parse(args: &[String]) -> Result<(PathBuf, Invocation, Mode), Failure> {
             "--json" => mode.json = true,
             "--non-interactive" => mode.non_interactive = true,
             "--dir" | "--relay" | "--user" | "--device" | "--minutes" | "--agent-endpoint" => {
-                let Some(value) = rest.next() else {
-                    return fail(format!("{arg} needs a value"));
+                // A value never starts with "--": otherwise a missing value would take
+                // the next option (--json, --non-interactive) as data and lose it.
+                let Some(value) = rest.next().filter(|v| !v.starts_with("--")) else {
+                    return fail(format!(
+                        "{arg} needs a value (a value cannot start with --; for such a path, write ./--name)"
+                    ));
                 };
                 if arg == "--dir" {
                     dir = Some(PathBuf::from(value));
@@ -1847,6 +1872,36 @@ mod tests {
 
     /// The command line has no place for a secret: unknown options are refused, and
     /// the refusal does not repeat a value given with one.
+    /// A missing value never takes the next option as data: `--dir --json ...` and
+    /// `--dir --non-interactive ...` are refused (not a directory named "--json"), for
+    /// every valued option, and the requested mode is read by the same rule.
+    #[test]
+    fn a_missing_value_never_takes_an_option() {
+        for line in [
+            "--dir --non-interactive init --relay http://127.0.0.1:9 --user synthetic",
+            "--dir --json init --relay http://127.0.0.1:9 --user synthetic",
+            "--dir a init --relay --json --user synthetic",
+            "--dir a init --relay http://127.0.0.1:9 --user --non-interactive",
+            "--dir a pair invite --minutes --json",
+            "--dir a run --agent-endpoint --json",
+        ] {
+            let Failure(message, exit) = parse(&args(line)).unwrap_err();
+            assert_eq!(exit, Exit::Refused, "{line}");
+            assert!(message.contains("needs a value"), "{line}: {message}");
+        }
+        // The mode main prints a failure in follows the same rule.
+        assert!(requested_mode(&args("--dir --json init")).json);
+        assert!(requested_mode(&args("--dir --non-interactive init")).non_interactive);
+        assert!(!requested_mode(&args("--dir a init")).json);
+        // A directory that starts with dashes is still possible, written as a path.
+        assert_eq!(
+            parse(&args("--dir ./--json run"))
+                .map(|(d, _, _)| d)
+                .unwrap(),
+            PathBuf::from("./--json")
+        );
+    }
+
     #[test]
     fn the_command_line_takes_no_secrets() {
         assert_eq!(

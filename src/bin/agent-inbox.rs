@@ -36,7 +36,7 @@ fn main() -> ExitCode {
         // A `Failure` never carries reply, fact or question text, or a secret. Its class
         // is the exit code (cli::Exit); with --json it is also printed as one JSON object.
         Err(Failure(message, exit)) => {
-            if args.iter().any(|a| a == "--json") {
+            if cli::requested_mode(&args).json {
                 eprintln!(
                     "{}",
                     serde_json::json!({ "error": message, "exit": exit as u8 })
@@ -79,7 +79,16 @@ fn bridge(_args: &[String]) -> ExitCode {
 /// here, with echo on.
 fn line_from_stdin(what: &str, mode: cli::Mode) -> Result<String, Failure> {
     use std::io::IsTerminal;
-    if !mode.non_interactive && !mode.json && std::io::stdin().is_terminal() {
+    if std::io::stdin().is_terminal() {
+        // A script's line comes from a pipe or a file. On a terminal, the cue above is
+        // what keeps a person from typing a secret here; with --json or
+        // --non-interactive there is no cue, so a terminal is refused before anything is
+        // read from it.
+        if mode.json || mode.non_interactive {
+            return Err(Failure::refused(format!(
+                "with --json or --non-interactive, give the {what} on standard input from a pipe or a file, not a terminal"
+            )));
+        }
         eprintln!("Paste the {what}, then press Enter:");
     }
     let mut line = String::new();

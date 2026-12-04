@@ -153,11 +153,11 @@ fn failures_have_their_exit_code_and_a_json_error() {
     }
 }
 
-/// With `--non-interactive`, nothing is asked even when a terminal is there: run on a
-/// pseudo-terminal, the program fails at once (exit 3) and shows no prompt. Control: the
-/// same command without the flag does ask for the store passphrase on that terminal.
-#[test]
-fn non_interactive_never_asks_on_a_terminal() {
+/// Runs the program on a pseudo-terminal (its controlling terminal), in `cwd`, with no
+/// secret in its environment; stops at the first prompt it shows (a secret's or the paste
+/// cue) or when it ends. Returns what the terminal showed and the exit code (-9 if it was
+/// stopped at a prompt).
+fn on_terminal(args: &[&str], cwd: &Path) -> (String, i32) {
     let helper = r#"
 import os, pty, select, sys, time
 args = sys.argv[1:]
@@ -167,6 +167,7 @@ if pid == 0:
         os.environ.pop(k, None)
     os.execv(args[0], args)
 seen = b""
+status = None
 end = time.monotonic() + 15
 while time.monotonic() < end:
     r, _, _ = select.select([fd], [], [], 0.2)
@@ -178,32 +179,52 @@ while time.monotonic() < end:
         if not chunk:
             break
         seen += chunk
-        # Stop at a prompt ("Store passphrase: "), not at a message that only names the
-        # passphrase variable.
-        if b"passphrase:" in seen.lower():
+        # A prompt ("Store passphrase: ", "Paste the invite, then press Enter:"), not
+        # a message that only names the passphrase variable.
+        if b"passphrase:" in seen.lower() or b"paste the" in seen.lower():
             break
-    done, status = os.waitpid(pid, os.WNOHANG)
+    done, st = os.waitpid(pid, os.WNOHANG)
     if done:
+        status = st
         break
-else:
-    status = None
-try:
-    os.kill(pid, 9)
-except ProcessLookupError:
-    pass
-try:
-    _, status = os.waitpid(pid, 0)
-except ChildProcessError:
-    pass
+if status is None:
+    try:
+        os.kill(pid, 9)
+    except ProcessLookupError:
+        pass
+    try:
+        _, status = os.waitpid(pid, 0)
+    except ChildProcessError:
+        pass
 code = os.waitstatus_to_exitcode(status) if status is not None else -1
 print(repr(seen.decode(errors="replace")))
 print(code)
 "#;
+    let mut full = vec![BIN];
+    full.extend_from_slice(args);
+    let out = Command::new("python3")
+        .args(["-I", "-c", helper])
+        .args(&full)
+        .current_dir(cwd)
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    let mut lines = text.lines();
+    let screen = lines.next().unwrap_or_default().to_owned();
+    let code: i32 = lines.next().unwrap_or("-1").parse().unwrap_or(-1);
+    (screen, code)
+}
+
+/// With `--non-interactive`, nothing is asked even when a terminal is there: run on a
+/// pseudo-terminal, the program fails at once (exit 3) and shows no prompt. Control: the
+/// same command without the flag does ask for the store passphrase on that terminal.
+#[test]
+fn non_interactive_never_asks_on_a_terminal() {
     let d = dir("machine-tty");
-    let drive = |extra: &[&str]| {
-        let mut args = vec![BIN];
-        args.extend_from_slice(extra);
-        args.extend_from_slice(&[
+    let cwd = scratch("machine-tty-cwd");
+    let init = |extra: &[&str]| {
+        let mut a: Vec<&str> = extra.to_vec();
+        a.extend_from_slice(&[
             "--dir",
             &d,
             "init",
@@ -212,18 +233,9 @@ print(code)
             "--user",
             "machine-tty",
         ]);
-        let out = Command::new("python3")
-            .args(["-I", "-c", helper])
-            .args(&args)
-            .output()
-            .unwrap();
-        let text = String::from_utf8_lossy(&out.stdout).into_owned();
-        let mut lines = text.lines();
-        let screen = lines.next().unwrap_or_default().to_owned();
-        let code: i32 = lines.next().unwrap_or("-1").parse().unwrap_or(-1);
-        (screen, code)
+        on_terminal(&a, &cwd)
     };
-    let (screen, code) = drive(&["--non-interactive"]);
+    let (screen, code) = init(&["--non-interactive"]);
     assert_eq!(code, 3, "{screen}");
     assert!(
         !screen.to_lowercase().contains("passphrase:"),
@@ -231,11 +243,77 @@ print(code)
     );
     assert!(screen.contains("is not set"), "{screen}");
     // Control: without the flag, the same terminal is asked.
-    let (screen, _) = drive(&[]);
+    let (screen, _) = init(&[]);
     assert!(
         screen.contains("Store passphrase:"),
         "the control saw no prompt: {screen}"
     );
+}
+
+/// With `--json` or `--non-interactive`, `pair accept` and `pair confirm` refuse a terminal
+/// on standard input before reading anything from it (there is no paste cue in those
+/// modes, so nothing may be read from a terminal). Control: without either, the paste cue
+/// is shown on the terminal. Piped input is shown working in the pairing test below.
+#[test]
+fn pairing_lines_are_not_read_from_a_terminal_in_machine_mode() {
+    let d = dir("machine-pair-tty");
+    let cwd = scratch("machine-pair-tty-cwd");
+    for step in ["accept", "confirm"] {
+        for flag in ["--json", "--non-interactive"] {
+            let (screen, code) = on_terminal(&[flag, "--dir", &d, "pair", step], &cwd);
+            assert_eq!(code, 1, "pair {step} {flag}: {screen}");
+            assert!(
+                screen.contains("not a terminal"),
+                "pair {step} {flag}: {screen}"
+            );
+            assert!(
+                !screen.contains("Paste the"),
+                "pair {step} {flag}: {screen}"
+            );
+        }
+        let (screen, _) = on_terminal(&["--dir", &d, "pair", step], &cwd);
+        let what = if step == "accept" {
+            "invite"
+        } else {
+            "acceptance"
+        };
+        assert!(
+            screen.contains(&format!("Paste the {what}")),
+            "control, pair {step}: {screen}"
+        );
+    }
+}
+
+/// A missing option value is refused before anything is touched: `--dir
+/// --non-interactive init ...` exits 1 on a terminal without asking anything and without
+/// creating a directory named "--non-interactive" (nor one for "--json").
+#[test]
+fn a_missing_value_touches_nothing() {
+    let cwd = scratch("machine-missing-value");
+    for flag in ["--non-interactive", "--json"] {
+        let (screen, code) = on_terminal(
+            &[
+                "--dir",
+                flag,
+                "init",
+                "--relay",
+                "http://127.0.0.1:9",
+                "--user",
+                "synthetic",
+            ],
+            &cwd,
+        );
+        assert_eq!(code, 1, "{flag}: {screen}");
+        assert!(screen.contains("needs a value"), "{flag}: {screen}");
+        assert!(
+            !screen.to_lowercase().contains("passphrase:"),
+            "{flag}: {screen}"
+        );
+        assert!(
+            !cwd.join(flag).exists(),
+            "a directory named {flag} was created"
+        );
+    }
 }
 
 /// `init` and the three pairing steps as JSON, on the local test relay; then a wrong
