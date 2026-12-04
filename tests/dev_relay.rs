@@ -1175,3 +1175,37 @@ fn a_failed_test_stops_a_program_on_a_terminal_that_ignores_sigterm() {
         "the program on the terminal was left running"
     );
 }
+
+/// --port takes 0 (any free port) or 1024 to 65535, written plainly; anything else is
+/// refused with the usage before any setup, including digit strings too large for the
+/// shell's integers. (`reset` on a name that was never started only checks and returns.)
+#[test]
+fn the_port_argument_is_0_or_1024_to_65535() {
+    let n = name("port-arg");
+    for port in ["0", "1024", "8008", "65535"] {
+        let (status, text) = dev_relay_once(&["--port", port, "--name", &n, "reset"]);
+        assert!(status.success(), "--port {port} was refused: {text}");
+        assert!(!text.contains("usage:"), "--port {port}: {text}");
+    }
+    for port in [
+        "1",
+        "1023",
+        "65536",
+        "99999",
+        "01024",
+        "00",
+        "99999999999999999999999",
+        "-1",
+        "x",
+        "",
+    ] {
+        let (status, text) = dev_relay_once(&["--port", port, "--name", &n, "reset"]);
+        assert_eq!(
+            status.code(),
+            Some(2),
+            "--port {port:?} was accepted: {text}"
+        );
+        assert!(text.contains("usage:"), "--port {port:?}: {text}");
+    }
+    forget(&n);
+}

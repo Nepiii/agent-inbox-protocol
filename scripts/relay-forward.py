@@ -12,8 +12,9 @@ ended, the forwarder stops too.
     python3 -I scripts/relay-forward.py --listen 127.0.0.1:<port> --socket <path> --parent <pid>
         [--port-file <path>]
 
-With --port-file, the port it listens on is written to that file once it listens, by
-an atomic rename, so the file never holds a partial number. Port 0 (which needs
+With --port-file, the port it listens on is written to that file once it listens: into
+a fresh private temporary file, then renamed over it, so the file never holds a partial
+number and is never an existing file reused. Port 0 (which needs
 --port-file) lets the system choose a free port: nothing picks a port and releases it
 for another process to take first.
 """
@@ -23,6 +24,7 @@ import asyncio
 import os
 import stat
 import sys
+import tempfile
 
 # The most connections forwarded at once; a further one is closed at once.
 MAX_CONNECTIONS = 64
@@ -85,13 +87,21 @@ async def pipe(reader, writer):
 
 
 def announce(port_file, port):
-    """Writes the port to port_file by an atomic rename: a reader sees no file, or the
-    whole number."""
-    partial = f"{port_file}.partial"
-    fd = os.open(partial, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
-    with os.fdopen(fd, "w") as f:
-        f.write(f"{port}\n")
-    os.replace(partial, port_file)
+    """Writes the port to port_file: into a fresh private temporary file of its own in the
+    same directory (created exclusively, mode 0600, never an existing file), then renamed
+    over port_file. A reader sees no file, or the whole number in a private file. On any
+    failure the temporary file is removed."""
+    fd, temp = tempfile.mkstemp(prefix=".forward-port-", dir=os.path.dirname(port_file))
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(f"{port}\n")
+        os.replace(temp, port_file)
+    except BaseException:
+        try:
+            os.unlink(temp)
+        except OSError:
+            pass
+        raise
 
 
 async def serve(port, path, parent, port_file):

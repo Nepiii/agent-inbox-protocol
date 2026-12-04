@@ -37,7 +37,10 @@ reset=no
 while [ $# -gt 0 ]; do
   case "$1" in
     --port)
-      if ! { [ $# -ge 2 ] && [[ "$2" =~ ^[0-9]+$ ]]; }; then usage; fi
+      # 0, or 1024 to 65535 written plainly. The string is checked first (at most five
+      # digits, no leading zero), so no comparison below ever sees a number too large for
+      # the shell, and nothing malformed gets past this.
+      if [ $# -lt 2 ] || ! [[ "$2" =~ ^(0|[1-9][0-9]{0,4})$ ]]; then usage; fi
       if [ "$2" -ne 0 ] && { [ "$2" -lt 1024 ] || [ "$2" -gt 65535 ]; }; then usage; fi
       port="$2"; shift 2 ;;
     --name)

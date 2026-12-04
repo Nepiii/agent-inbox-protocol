@@ -6,7 +6,8 @@
 # show that nothing expensive starts when the guard blocks. The journal tests run in a
 # disposable repository with its own git config and journal. Every run against this
 # repository sets AIP_FAILURE_JOURNAL=off, so its deliberate failures never reach this
-# repository's journal; the last check shows that they did not.
+# repository's journal; the disposable repository shows that the override writes nothing
+# (2c). The tests never read this repository's journal.
 set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 root="$(cd "$here/.." && pwd -P)"
@@ -16,28 +17,6 @@ fail=0
 cases=0
 huge=999999999999
 
-# This repository's journal, shared by all its worktrees. Other worktrees' runs may prune
-# it or add real entries meanwhile, and it may already be full of old entries, so the
-# check is on this suite's own signatures (an entry expecting $huge KiB, or one whose free
-# space was unreadable: the fake df) written since the suite started. There must be none.
-real_journal="$(git -C "$root" rev-parse --path-format=absolute --git-common-dir)/aip-failures.jsonl"
-suite_start="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-own_entries() {
-  [ -e "$real_journal" ] || { echo 0; return; }
-  python3 -I -c '
-import json, sys
-n = 0
-for line in open(sys.argv[1], errors="replace"):
-    try:
-        rec = json.loads(line)
-    except ValueError:
-        continue
-    if (isinstance(rec, dict) and str(rec.get("ts", "")) >= sys.argv[3]
-            and (rec.get("expected_min_free_mib") == int(sys.argv[2]) // 1024
-                 or rec.get("code") == "infra.disk.free_space_unreadable")):
-        n += 1
-print(n)' "$real_journal" "$huge" "$suite_start"
-}
 
 mkdir "$base/stubs"
 for tool in cargo rustup npm node; do
@@ -159,10 +138,29 @@ check "local false: no journal" no_journal
 local_key true
 run "local true, success" "${G_OFF[@]}" AIP_DISK_GUARD_MIN_KIB=1 -- scripts/disk-guard.sh ci-check.sh
 check "local true, success: appends nothing and creates no journal" no_journal
-run "local true, opted out" "${G_OFF[@]}" AIP_FAILURE_JOURNAL=off AIP_DISK_GUARD_MIN_KIB=$huge -- scripts/disk-guard.sh ci-check.sh
+# 2c. AIP_FAILURE_JOURNAL=off on an opted-in repository with a journal: a blocked run
+# still blocks and reports, and neither it, a passing run nor --prune-journal changes a
+# byte of the journal (seeded with a synthetic entry and an old one that pruning would
+# otherwise remove).
+python3 -I -c '
+import datetime, json, sys
+now = datetime.datetime.now(datetime.timezone.utc)
+def rec(age):
+    return json.dumps({"ts": (now - age).strftime("%Y-%m-%dT%H:%M:%SZ"), "code": "infra.disk.low_space",
+                       "check": "disk-guard", "entry": "ci-check.sh", "expected_min_free_mib": 1,
+                       "observed_free_mib": 0, "worktree": "synthetic-seed"})
+open(sys.argv[1], "w").write(rec(datetime.timedelta(days=20)) + "\n" + rec(datetime.timedelta(hours=1)) + "\n")' "$journal"
+cp "$journal" "$base/seeded.jsonl"
+run "local true, opted out, blocked" "${G_OFF[@]}" AIP_FAILURE_JOURNAL=off AIP_DISK_GUARD_MIN_KIB=$huge -- scripts/disk-guard.sh ci-check.sh
 check "local true, opted out: still blocks" test "$rc" -eq 1
 check "local true, opted out: still prints the summary" json_quiet
-check "local true, opted out: writes no journal" no_journal
+check "local true, opted out, blocked: journal bytes unchanged" cmp -s "$journal" "$base/seeded.jsonl"
+run "local true, opted out, success" "${G_OFF[@]}" AIP_FAILURE_JOURNAL=off AIP_DISK_GUARD_MIN_KIB=1 -- scripts/disk-guard.sh ci-check.sh
+check "local true, opted out, success: exits 0" test "$rc" -eq 0
+check "local true, opted out, success: journal bytes unchanged" cmp -s "$journal" "$base/seeded.jsonl"
+run "local true, opted out, prune" "${G_OFF[@]}" AIP_FAILURE_JOURNAL=off -- scripts/disk-guard.sh --prune-journal
+check "local true, opted out, prune: journal bytes unchanged" cmp -s "$journal" "$base/seeded.jsonl"
+rm -f "$journal"
 run "local true, blocked" "${G_OFF[@]}" AIP_DISK_GUARD_MIN_KIB=$huge -- scripts/disk-guard.sh ci-check.sh
 check "local true, blocked: exits 1" test "$rc" -eq 1
 check "local true, blocked: exactly one allowlisted entry" journal_ok 1
@@ -321,11 +319,6 @@ check "CI skip exits 0" test "$rc" -eq 0
 run "bad override" AIP_DISK_GUARD_MIN_KIB=3G -- scripts/disk-guard.sh
 check "bad override exits 2" test "$rc" -eq 2
 check "bad override names the variable" grep -q 'AIP_DISK_GUARD_MIN_KIB must be a whole number' "$base/err"
-
-# This repository's journal got none of this suite's deliberate failures.
-own_after="$(own_entries)"
-check "the real journal got no entry from these tests ($own_after since $suite_start)" \
-  test "$own_after" -eq 0
 
 [ "$fail" -eq 0 ] && echo "disk-guard tests: $cases runs passed"
 exit "$fail"
