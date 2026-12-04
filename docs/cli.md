@@ -113,22 +113,22 @@ are: every owner command (`show`, `approve`, `refuse`, `edit`, `ask`, `grant`, `
 `revoke`, `quit`) is read only from the controlling terminal.
 
 - **`run --json`:** standard input must be a pipe or a file, never a terminal. It carries
-  read-only listing requests, one JSON object per line: `{"command": "held" | "rules" |
-  "peers" | "grants", "id": "<optional>"}`. Standard output carries only the answers, one
-  JSON object per line, `{"type": <the command>, "items": [...], "id": ...}`, each item
-  with exactly these fields:
-  - `held`: `pairing`, `requestId`, `type`, `project`, `revision`, `expiresAt`, `decided`;
-  - `rules`: `peer`, `type`, `project`, `decision`, `requireReviewed`;
-  - `peers`: `pairing`, `state`;
-  - `grants`: `grant`, `peer`, `type`, `project`, `templates`, `asksLeft`, `expiresAt`.
+  read-only listing requests, one JSON object per line, with a `command` field (`held`,
+  `rules`, `peers` or `grants`) and an optional `id` field, and nothing else. Standard output carries only the answers, one
+  JSON object per line: `run --json` gives `type`, `items` and `id` (`type` is the
+  command, `id` only if the request had a valid one). Each item has exactly these fields:
+  `held` gives `pairing`, `requestId`, `type`, `project`, `revision`, `expiresAt` and
+  `decided`; `rules` gives `peer`, `type`, `project`, `decision` and `requireReviewed`;
+  `peers` gives `pairing` and `state`; `grants` gives `grant`, `peer`, `type`, `project`,
+  `templates`, `asksLeft` and `expiresAt`.
 
   No listing carries a question, a reply, a fact, provenance or a grant's purpose, nor
-  any request refused before your rules. Any other command, owner commands included, is
-  answered `{"type": "error", "error": "refused"}` and changes nothing. A line that is not
-  exactly such a request (not JSON, an unknown or repeated field, an id other than 1 to
-  64 of `A-Z a-z 0-9 . _ -`, longer than 64 KiB) is answered `{"type": "error", "error":
-  "malformed"}` and closes standard input; the owner is told on the terminal. An `id` is
-  echoed only when it is valid. Nothing else is printed on standard output; nothing of
+  any request refused before your rules. A request that is not answered with a listing
+  gets `{"type": "error", "error": …, "id": …}` instead, and changes nothing: `error` is
+  `refused` for any other command (owner commands included), and `malformed` for a line
+  that is not exactly such a request (not JSON, an unknown or repeated field, an id other
+  than 1 to 64 of `A-Z a-z 0-9 . _ -`, longer than 64 KiB), which also closes standard
+  input; the owner is told on the terminal. `id` is there only when it was valid. Nothing else is printed on standard output; nothing of
   the owner's own text goes to standard error. Without a controlling terminal, run's
   notices are then not printed at all. Events (a new held reply, a reply sent) are not
   offered yet (#98): ask for `held` when you need it.

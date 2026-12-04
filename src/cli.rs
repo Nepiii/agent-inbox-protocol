@@ -2203,6 +2203,22 @@ pub fn help_json() -> Value {
             "about": c.about,
         })
     };
+    // run --json answers in the loop as well: a refused or malformed request, and each
+    // listing with exactly its fields (the constants the answers are built and tested
+    // against).
+    let command = |c: &CliCommand, dir: bool| {
+        let mut v = command(c, dir);
+        if c.path == ["run"] && c.modes {
+            v["json"]["requestError"] = json!(["type", "error", "id"]);
+            v["json"]["listings"] = json!({
+                "held": HELD_FIELDS,
+                "rules": RULE_FIELDS,
+                "peers": PEER_FIELDS,
+                "grants": GRANT_FIELDS,
+            });
+        }
+        v
+    };
     json!({
         "program": "agent-inbox",
         "version": env!("CARGO_PKG_VERSION"),
@@ -2958,6 +2974,19 @@ mod tests {
             help["environment"],
             json!([STORE_PASSPHRASE, ACCOUNT_PASSWORD])
         );
+        // run --json: its loop answers and each listing's fields are the constants the
+        // answers are built from (pinned against the answers in the JSON channel's tests).
+        let run = help["commands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["path"] == json!(["run"]))
+            .unwrap();
+        assert_eq!(run["json"]["requestError"], json!(["type", "error", "id"]));
+        assert_eq!(run["json"]["listings"]["held"], json!(HELD_FIELDS));
+        assert_eq!(run["json"]["listings"]["rules"], json!(RULE_FIELDS));
+        assert_eq!(run["json"]["listings"]["peers"], json!(PEER_FIELDS));
+        assert_eq!(run["json"]["listings"]["grants"], json!(GRANT_FIELDS));
         // The prose usage names every command and option of the tables.
         for c in COMMANDS.iter().chain(std::iter::once(&BRIDGE)) {
             let path = c.path.join(" ");
