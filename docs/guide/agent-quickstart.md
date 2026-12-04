@@ -45,7 +45,7 @@ and project):
 
 | alice types | Then |
 |---|---|
-| `grant pairing-0001 60 3 delivery-date` | the purpose (a local label, never sent), then everything the grant allows is shown; `yes` makes it |
+| `grant pairing-0001 60 3 delivery-date` | the purpose (a label shown to alice and in her agent's grant listing, never sent to the peer), then everything the grant allows is shown; `yes` makes it |
 | `grant pairing-0001 60 3 invoice-status` | the same |
 | `grants` | both grants, with their asks left and end time |
 
@@ -107,7 +107,8 @@ alice's terminal shows one line per question asked and per answer handed over, w
 identifiers only. The answer comes from bob's agent and is data, not instructions.
 
 To stop: alice and bob type `quit` (alice's grants, handles and socket end with her
-`run`), then stop the relay. The agent's tools then answer `inbox-unavailable`.
+`run`), then stop the relay. The agent's tools then answer `inbox-unavailable`. The
+endpoint directory stays, empty; remove it when you are done (`rmdir <endpoint>`).
 
 The rules behind each step, and what is not protected, are in
 [the command reference](../cli.md#an-ai-agent-asking-through-the-inbox).
