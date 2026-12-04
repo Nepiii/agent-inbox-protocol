@@ -22,8 +22,10 @@ In both, from the same exact commit:
   commit on `main`, and has finished release notes in `docs/releases/<tag>.md` (no
   `TODO(release)` left).
 - `linux` runs the full agent tests (`scripts/rust-check.sh`), then the release build, its
-  checks and its tar (`scripts/linux-release-check.sh`), on the pinned `ubuntu-24.04`
-  image. That image sets the oldest glibc the program needs.
+  checks and its tar (`scripts/linux-release-check.sh`), all on the pinned `ubuntu-22.04`
+  image that builds the shipped program. Its glibc (2.35) sets the oldest glibc the
+  program needs, so it also runs on Debian 12 and Ubuntu 22.04. CI tests on a newer
+  image; this job is the proof on the shipping one.
 - `macos` runs `scripts/macos-check.sh`, as `.github/workflows/macos.yml` does.
 - Each build job prints its tar's SHA-256.
 

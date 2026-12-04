@@ -80,12 +80,15 @@ jobs:
           { echo "commit=$COMMIT"; echo "tag=$tag"; echo "release=$release"; } >> "$GITHUB_OUTPUT"
 
   # The Linux program: the full agent tests on the exact commit (scripts/rust-check.sh), then
-  # the release build, its checks and the tar (scripts/linux-release-check.sh). The runner
-  # image is pinned because it sets the oldest glibc the program needs.
+  # the release build, its checks and the tar (scripts/linux-release-check.sh), all on the
+  # image that builds the shipped program. That image is pinned because its glibc sets the
+  # oldest glibc the program needs: ubuntu-22.04 (glibc 2.35), so that the program runs on
+  # Debian 12 and Ubuntu 22.04 too. CI tests on a newer image; this job is the proof on the
+  # shipping one.
   linux:
     name: linux x86_64 (tests, release build, checks, tar)
     needs: plan
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-22.04
     timeout-minutes: 45
     outputs:
       tar_sha256: ${{ steps.tar.outputs.sha256 }}
@@ -95,6 +98,11 @@ jobs:
         with:
           ref: ${{ needs.plan.outputs.commit }}
           persist-credentials: false
+
+      - name: Set up pinned Python (as in ci.yml; this image's own python3 is older)
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12.16"
 
       # As in ci.yml: the test relay runs in a bubblewrap sandbox with no network (#47).
       - name: Relay sandbox (bubblewrap from the runner's Ubuntu archive only)
