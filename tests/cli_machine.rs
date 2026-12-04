@@ -94,16 +94,22 @@ fn failures_have_their_exit_code_and_a_json_error() {
         .as_str()
         .unwrap()
         .contains("unknown command"));
-    // 1: run does not take --json or --non-interactive yet.
-    for flag in ["--json", "--non-interactive"] {
-        let r = run(&[flag, "--dir", &d, "run"], &[], "");
-        assert_eq!(r.code, 1, "{}", r.stderr);
-        assert!(
-            r.stderr.contains("not available for run yet"),
-            "{}",
-            r.stderr
-        );
-    }
+    // run takes --json and --non-interactive; on a directory with no agent it stops at
+    // the store (exit 1), and with --json the failure is one JSON object on stderr.
+    let r = run(&["--json", "--dir", &d, "run"], &[], "");
+    assert_eq!(r.code, 1, "{}", r.stderr);
+    assert!(json_error(&r)["error"]
+        .as_str()
+        .unwrap()
+        .contains("no agent in this directory"));
+    assert!(r.stdout.is_empty(), "{}", r.stdout);
+    let r = run(&["--non-interactive", "--dir", &d, "run"], &[], "");
+    assert_eq!(r.code, 1, "{}", r.stderr);
+    assert!(
+        r.stderr.contains("no agent in this directory"),
+        "{}",
+        r.stderr
+    );
     // 3: a secret that is not set, with --non-interactive: refused at once, by name.
     let r = run(
         &[
