@@ -119,6 +119,9 @@ synthetic data only:
   values are in the launcher's memory and in each command's environment, readable to
   the same user and to root as [Secrets](#secrets) says. The launcher keeps no copy
   for reopening the store afterwards, so use it only for a test you finish in one go.
+  Once the launcher has ended, for whatever reason (including a failed step), start
+  that owner again in a new directory (`init`), pair again, and use the new pairing ID
+  on both sides (see the [quickstart](guide/quickstart.md#4-pair)).
 
 The [agent onboarding evaluation](evaluations/002-agent-onboarding.md) drove the
 quickstart this way. Its first run typed its synthetic secrets at the prompts, which was
@@ -126,6 +129,9 @@ a test with throwaway values, not the way to automate it; its second run used a
 launcher like the one above.
 
 ## An AI agent asking through the inbox
+
+Step by step, with the messages the bridge exchanges:
+[quickstart for an AI agent](guide/agent-quickstart.md).
 
 **Synthetic data only, and no isolation.** The AI agent runs as you, so it can read
 everything you can, including this directory; nothing here protects your private work
@@ -135,7 +141,13 @@ supported yet (#48), and a harness account other than yours is refused.
 
 - `run --agent-endpoint <dir>` serves a local socket, `<dir>/inbox.sock`, beside the
   terminal. Choose a short path: a socket's full path has at most 107 bytes, and a
-  longer one is refused. The directory is made for you only (mode 700) and locked while `run` runs; a
+  longer one is refused, after `run` has started. A directory under your runtime
+  directory fits and is private to you, for example
+  `--agent-endpoint "$XDG_RUNTIME_DIR/agent-inbox-alice"` (often `/run/user/<UID>`); a
+  path inside a deep project or scratch directory often does not. As for the store,
+  the directories above it must be yours or root's and not writable by group or others
+  (sticky ones excepted), up to a private directory of yours, which shields everything
+  below it. The directory is made for you only (mode 700) and locked while `run` runs; a
   second `run` on the same directory is refused. `run` prints
   `no isolation: the agent runs as you and can read everything you can`, and the number
   of templates it read from `templates.json` in your store directory
