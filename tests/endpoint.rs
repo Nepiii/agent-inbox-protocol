@@ -597,10 +597,25 @@ fn the_bridge_sends_nothing_to_an_endpoint_of_another_account() {
         let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
         let passive = std::thread::spawn(move || {
             let (stream, _) = listener.accept().unwrap();
-            stream.set_read_timeout(Some(BOUND)).unwrap();
+            // Bounded by poll, not by a socket option: macOS refuses socket options
+            // (EINVAL) on a socket that can neither receive nor send any more, which is
+            // what the bridge's close leaves when it refuses the owner at once.
+            {
+                use std::os::fd::AsRawFd;
+                let mut fd = libc::pollfd {
+                    fd: stream.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                // SAFETY: one valid `pollfd`, for the duration of the call.
+                let n = unsafe { libc::poll(&mut fd, 1, BOUND.as_millis() as libc::c_int) };
+                assert_eq!(n, 1, "nothing came and the bridge did not close");
+            }
             let mut lines = BufReader::new(stream.try_clone().unwrap());
             let mut line = String::new();
-            lines.read_line(&mut line).expect("closed, not timed out");
+            lines
+                .read_line(&mut line)
+                .expect("readable: a line or the end");
             if !line.is_empty() {
                 let mut out = stream;
                 let _ = out
@@ -750,10 +765,11 @@ fn access_control_entries_that_allow_are_refused() {
     assert!(!listed(&d).contains(" allow ") && !listed(&d).contains(" deny "));
     drop(Endpoint::serve(&d, me()).unwrap());
 
-    // Deny entries only.
+    // Deny entries only: two, for two principals (`chmod +a` merges entries of the same
+    // principal and kind into one).
     let d = private("acl-deny");
     chmod(&["+a", "everyone deny delete"], &d);
-    chmod(&["+a", "everyone deny chown"], &d);
+    chmod(&["+a", "group:staff deny delete"], &d);
     assert_eq!(listed(&d).matches(" deny ").count(), 2, "{}", listed(&d));
     let served = Endpoint::serve(&d, me());
     chmod(&["-N"], &d);
