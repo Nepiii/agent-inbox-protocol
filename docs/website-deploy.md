@@ -68,8 +68,18 @@ and use no token.
      relative paths, SHA-256 values, and both the home page and the 404 page present.
    - Every reviewed file must be served with exactly the reviewed bytes and no cookie.
    - A missing path must answer 404 with the reviewed 404 page.
-   - Any script the host injects fails the check: Web Analytics, email obfuscation,
-     Rocket Loader, Zaraz.
+   - Right after a deploy the edge can serve a path's previous state for a short time. A
+     path whose status or bytes are not yet the reviewed ones is fetched again until it is
+     right or 180 seconds have passed since the first pass ended; no retry starts, or is
+     accepted, after that; a retry still running then is abandoned. The report names each
+     such path and how long it actually waited, and one still wrong at the bound fails.
+     On any completed response, first or retried, a cookie, a known host injection
+     (recognised by its markers) or a wrong enforced header stays a finding even if a
+     later response is clean. Any other byte change fails if it is still on the final
+     response. Do not rerun the check to get a pass: its verdict is the result.
+   - The known host injections it recognises by their markers are Web Analytics, email
+     obfuscation, Rocket Loader and Zaraz. Any other change the host makes to a page is
+     caught as a byte difference only if it is still on the final response.
    - Each checked path, meaning every manifest file and the custom 404, must carry each
      header listed in `site/headers` with exactly its value.
    - It prints the response headers. Headers not listed in `site/headers`, and the
