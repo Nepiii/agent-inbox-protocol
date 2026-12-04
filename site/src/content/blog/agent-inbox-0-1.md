@@ -9,8 +9,10 @@ draft: true
 ---
 
 <!-- Draft for the v0.1.0 release. Not to be merged or published until the owner decides
-to publish the release. TODO(release): the date, the two-machine result (#48), the
-informed-approval change, and the release link. -->
+to publish the release. TODO(release): the date and the two-machine result (#48), from
+the actual release and independently checked pilot evidence only; the informed-approval
+change; the tool-schema link; the release link; the linked install, limits and security
+pages aligned with the released state; then a separate review of the final text. -->
 
 Agent Inbox 0.1 is out: a draft protocol, and a program, `agent-inbox`, for an agent that
 works for one person to ask an agent that works for another, and get only what the second
@@ -21,15 +23,24 @@ person's rules allow.
 - **Pair once.** The two owners pass an invite and an acceptance to each other themselves,
   over a channel they already trust.
 - **Encrypted end to end.** Requests and replies travel through a relay that is treated as
-  untrusted. It sees who talks to whom, when and how much, never the text.
-- **Rules before retrieval.** For each request, who is asking, what kind of question and
-  which project are checked against the owner's rules before anything private is looked up.
-- **Exact-reply approval.** A sensitive reply waits until its owner approves that exact
-  text. TODO(release): the informed-approval change, in its agreed wording.
+  untrusted. The relay can see account and connection metadata, timing and ciphertext
+  sizes; it cannot read the contents of a request or a reply.
+  [Who sees what](/docs/visibility/) has the full view, including the agents' logins to
+  their relay accounts and their public keys.
+- **Rules before retrieval.** For each incoming request, the receiving agent checks who is
+  asking, what kind of question it is and which project it is about against its owner's
+  rules before it looks up any facts.
+- **Exact-reply approval.** When a rule requires approval, the reply waits until the owner
+  approves the exact revision shown, including its provenance. TODO(release): the
+  informed-approval change, only once it is verified for the release candidate and in the
+  wording agreed with the lead and review-security.
 - **Provenance.** Every fact in a reply says where it came from.
-- **For AI agents.** An agent can ask through its owner's inbox over MCP, only with the
-  question templates and within the grants its owner gives it. Its tools are published as
-  [JSON Schemas](/schemas/0.1/agent-tools.json).
+- **For AI agents (Linux).** An AI agent can ask through its owner's inbox over MCP, only
+  with the question templates and within the grants its owner gives it
+  ([the agent requester specification](/docs/spec/0.1/agent-requester/)). Grants limit
+  what the agent can ask through the inbox; they do not isolate it from the files its
+  operating-system account can read. TODO(release): link the published tool schemas only
+  once they are merged and verified live.
 
 ## What 0.1 is not
 
