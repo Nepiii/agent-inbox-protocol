@@ -59,6 +59,16 @@ minos="$(vtool -show-build "$bin" | awk '$1 == "minos" { print $2 }')"
 echo "minimum macOS (advertised deployment target): $minos"
 [ "$minos" = "$MACOSX_DEPLOYMENT_TARGET" ] || fail "minimum macOS is '$minos', expected $MACOSX_DEPLOYMENT_TARGET"
 "$bin" --help >/dev/null || fail "the program does not run"
+# The command line as data describes this build: on macOS, no bridge and no
+# --agent-endpoint (both exist on Linux only).
+"$bin" --help --json | python3 -I -c 'import json, sys
+h = json.load(sys.stdin)
+paths = [" ".join(c["path"]) for c in h["commands"]]
+flags = [o["flag"] for c in h["commands"] for o in c["options"]]
+assert h["platform"] == "macos", h["platform"]
+assert "bridge" not in paths and "--agent-endpoint" not in flags, (paths, flags)
+assert "run" in paths and "init" in paths, paths
+print("help --json on macOS: " + ", ".join(paths))' || fail "--help --json does not describe the macOS build"
 
 # As on Linux (scripts/rust-check.sh): the program as shipped has none of the test-only
 # entry points, and the test build that uses one does (control).

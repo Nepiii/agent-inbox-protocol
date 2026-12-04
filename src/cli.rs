@@ -856,8 +856,9 @@ enum Waiting {
 
 /// One command of `run`'s loop: its name, its arguments as shown, whether standard input
 /// (the machine channel) may give it, and what it does. The owner's parser refuses any
-/// word not here, `help` prints this table, and `--help --json` lists it, so the three
-/// cannot drift apart. The machine channel's own allowlist is pinned to `machine` by a test.
+/// word not here, `help` prints this table and `--help --json` lists it. `args` and
+/// `machine` are descriptions: the parsers' own arms check arguments, and the machine
+/// channel keeps its explicit allowlist; tests check both against this table.
 #[derive(Debug, Clone, Copy)]
 pub struct RunCommand {
     pub name: &'static str,
@@ -1764,21 +1765,26 @@ pub fn parse_bridge(args: &[String]) -> Result<(PathBuf, u32), Failure> {
     }
 }
 
-/// One option of a command: its flag, the kind of value it takes, if any, and whether it
-/// must be given.
+/// One option of a command: its flag, the kind of value it takes, if any, whether it must
+/// be given, and whether it exists on Linux only.
 #[derive(Debug, Clone, Copy)]
 pub struct CliOption {
     pub flag: &'static str,
     pub value: Option<&'static str>,
     pub required: bool,
+    pub linux_only: bool,
 }
 
-/// One command of the program. The parser accepts exactly these commands and options, and
-/// `--help --json` lists them, so the two cannot drift apart. `json` names the fields of
-/// the command's `--json` result (a test runs the program and compares).
+/// One command of the program. The command-line parser validates commands, options,
+/// required options, valued flags and modes against these tables, and `--help --json`
+/// prints them. `bridge` has its own parser (`parse_bridge`), which a test checks against
+/// its entry. `stdin`, `json` and `about` are descriptions: `json`, the fields of the
+/// command's `--json` result, is checked by a test that runs the program.
 #[derive(Debug, Clone, Copy)]
 pub struct CliCommand {
     pub path: &'static [&'static str],
+    /// Whether the command exists on Linux only (off Linux it is refused).
+    pub linux_only: bool,
     pub options: &'static [CliOption],
     /// Whether `--json` and `--non-interactive` apply.
     pub modes: bool,
@@ -1793,27 +1799,17 @@ pub const DIR: CliOption = CliOption {
     flag: "--dir",
     value: Some("<directory>"),
     required: true,
+    linux_only: false,
 };
 
 pub const COMMANDS: &[CliCommand] = &[
     CliCommand {
         path: &["init"],
+        linux_only: false,
         options: &[
-            CliOption {
-                flag: "--relay",
-                value: Some("<http://127.0.0.1:port>"),
-                required: true,
-            },
-            CliOption {
-                flag: "--user",
-                value: Some("<name>"),
-                required: true,
-            },
-            CliOption {
-                flag: "--device",
-                value: Some("<ID>"),
-                required: false,
-            },
+            CliOption { flag: "--relay", value: Some("<http://127.0.0.1:port>"), required: true, linux_only: false },
+            CliOption { flag: "--user", value: Some("<name>"), required: true, linux_only: false },
+            CliOption { flag: "--device", value: Some("<ID>"), required: false, linux_only: false },
         ],
         modes: true,
         stdin: None,
@@ -1822,11 +1818,8 @@ pub const COMMANDS: &[CliCommand] = &[
     },
     CliCommand {
         path: &["pair", "invite"],
-        options: &[CliOption {
-            flag: "--minutes",
-            value: Some("<n>"),
-            required: false,
-        }],
+        linux_only: false,
+        options: &[CliOption { flag: "--minutes", value: Some("<n>"), required: false, linux_only: false }],
         modes: true,
         stdin: None,
         json: &["invite"],
@@ -1834,27 +1827,30 @@ pub const COMMANDS: &[CliCommand] = &[
     },
     CliCommand {
         path: &["pair", "accept"],
+        linux_only: false,
         options: &[],
         modes: true,
-        stdin: Some("the invite, one line"),
+        stdin: Some(
+            "the invite, one line; with --json or --non-interactive, from a pipe or a file, never a terminal",
+        ),
         json: &["pairing", "acceptance"],
         about: "accepts an invite; prints the acceptance to give back",
     },
     CliCommand {
         path: &["pair", "confirm"],
+        linux_only: false,
         options: &[],
         modes: true,
-        stdin: Some("the acceptance, one line"),
+        stdin: Some(
+            "the acceptance, one line; with --json or --non-interactive, from a pipe or a file, never a terminal",
+        ),
         json: &["pairing"],
         about: "confirms the pairing with the acceptance",
     },
     CliCommand {
         path: &["run"],
-        options: &[CliOption {
-            flag: "--agent-endpoint",
-            value: Some("<dir>"),
-            required: false,
-        }],
+        linux_only: false,
+        options: &[CliOption { flag: "--agent-endpoint", value: Some("<dir>"), required: false, linux_only: true }],
         modes: false,
         stdin: Some("listings only (held, rules, peers, grants, help), when it is not a terminal"),
         json: &[],
@@ -1865,16 +1861,19 @@ pub const COMMANDS: &[CliCommand] = &[
 /// `bridge`, the MCP bridge an agent harness starts: no `--dir`, no secret.
 pub const BRIDGE: CliCommand = CliCommand {
     path: &["bridge"],
+    linux_only: true,
     options: &[
         CliOption {
             flag: "--socket",
             value: Some("<path>"),
             required: true,
+            linux_only: false,
         },
         CliOption {
             flag: "--owner-uid",
             value: Some("<n>"),
             required: true,
+            linux_only: false,
         },
     ],
     modes: false,
@@ -1905,6 +1904,7 @@ fn takes_value(flag: &str) -> bool {
 /// and the secret variables, from the same tables the parsers use. Needs no directory,
 /// store or network.
 pub fn help_json() -> Value {
+    let here = |linux_only: bool| !linux_only || cfg!(target_os = "linux");
     let option = |o: &CliOption| {
         let mut v = json!({ "flag": o.flag, "required": o.required });
         if let Some(value) = o.value {
@@ -1916,7 +1916,7 @@ pub fn help_json() -> Value {
         json!({
             "path": c.path,
             "dir": dir,
-            "options": c.options.iter().map(option).collect::<Vec<_>>(),
+            "options": c.options.iter().filter(|o| here(o.linux_only)).map(option).collect::<Vec<_>>(),
             "modes": c.modes,
             "stdin": c.stdin,
             "json": if c.modes { json!({ "ok": c.json, "error": ["error", "exit"] }) } else { Value::Null },
@@ -1926,6 +1926,9 @@ pub fn help_json() -> Value {
     json!({
         "program": "agent-inbox",
         "version": env!("CARGO_PKG_VERSION"),
+        // What this build offers: commands and options that exist on Linux only are left
+        // out elsewhere.
+        "platform": std::env::consts::OS,
         "dir": option(&DIR),
         "modes": [
             { "flag": "--json", "about": "the result as one JSON object on standard output; a failure as one JSON object on standard error" },
@@ -1933,8 +1936,10 @@ pub fn help_json() -> Value {
         ],
         "commands": COMMANDS
             .iter()
-            .map(|c| command(c, true))
-            .chain(std::iter::once(command(&BRIDGE, false)))
+            .map(|c| (c, true))
+            .chain(std::iter::once((&BRIDGE, false)))
+            .filter(|(c, _)| here(c.linux_only))
+            .map(|(c, dir)| command(c, dir))
             .collect::<Vec<_>>(),
         "runCommands": RUN_COMMANDS
             .iter()
@@ -2446,10 +2451,38 @@ mod tests {
         );
         // The JSON lists all of it.
         let help = help_json();
-        assert_eq!(
-            help["commands"].as_array().unwrap().len(),
-            COMMANDS.len() + 1
-        );
+        let listed: Vec<String> = help["commands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| {
+                c["path"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|w| w.as_str().unwrap())
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .collect();
+        let run_options = help["commands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["path"] == json!(["run"]))
+            .unwrap()["options"]
+            .to_string();
+        assert_eq!(help["platform"], std::env::consts::OS);
+        if cfg!(target_os = "linux") {
+            assert_eq!(listed.len(), COMMANDS.len() + 1);
+            assert!(listed.contains(&"bridge".to_owned()));
+            assert!(run_options.contains("--agent-endpoint"));
+        } else {
+            // Off Linux, bridge and --agent-endpoint are refused, so they are not listed.
+            assert_eq!(listed.len(), COMMANDS.len());
+            assert!(!listed.contains(&"bridge".to_owned()));
+            assert!(!run_options.contains("--agent-endpoint"));
+        }
         assert_eq!(
             help["runCommands"].as_array().unwrap().len(),
             RUN_COMMANDS.len()

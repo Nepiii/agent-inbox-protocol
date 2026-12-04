@@ -92,9 +92,15 @@ with its peer alone: nothing it contains is shown.
   value, whether required), whether it takes `--json` and `--non-interactive`, what it
   reads from standard input and the fields of its `--json` result; `run`'s own commands,
   with their arguments and whether standard input may give them; the exit codes; and the
-  secret variables. It comes from the same tables the program parses its command line and
-  `run`'s commands with, so it cannot describe a command or option the program does not
-  take, or miss one it does.
+  secret variables. It describes the build it comes from: `bridge` and
+  `run --agent-endpoint`, which exist on Linux only, are left out elsewhere, and
+  `platform` names the system. The command-line part comes from the tables the program's
+  parser checks commands and options against, so it cannot list a command or option the
+  parser refuses, or leave out one it takes. `run`'s commands come from the table its
+  parser refuses any other word against. Some parts are declarations that tests check
+  against the code rather than the code itself: `bridge`'s options (it has its own
+  parser), `run`'s argument forms, which `run` commands standard input may give, and each
+  command's `--json` fields.
 
 This JSON is the owner's own automation: it names the owner's account, the pairing and
 the acceptance. It is not for an AI agent asking through the inbox, which gets nothing

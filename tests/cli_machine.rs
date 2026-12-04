@@ -401,6 +401,15 @@ fn init_and_pairing_as_json_and_the_store_codes() {
     let help = run(&["--help", "--json"], &[], "");
     assert_eq!(help.code, 0, "{}", help.stderr);
     let help: Value = serde_json::from_str(help.stdout.trim()).unwrap();
+    // On Linux, the real program lists bridge and run's --agent-endpoint (macOS leaves
+    // them out: scripts/macos-check.sh checks that on the macOS build).
+    assert_eq!(help["platform"], "linux");
+    assert!(help["commands"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|c| c["path"] == serde_json::json!(["bridge"])));
+    assert!(help.to_string().contains("--agent-endpoint"));
     let declared = |path: &[&str]| -> Vec<String> {
         let c = help["commands"]
             .as_array()
