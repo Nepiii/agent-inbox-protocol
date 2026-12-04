@@ -1233,9 +1233,7 @@ mod tests {
                 outcome: Outcome::Answer,
                 snapshot,
                 decision: Decision::Auto,
-                question: crate::inbox::AskedQuestion(vec![
-                    "When is the seed order due?".into(),
-                ]),
+                question: crate::inbox::AskedQuestion(vec!["When is the seed order due?".into()]),
             },
         }
     }
