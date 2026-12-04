@@ -653,6 +653,26 @@ fn an_agent_asks_a_peer_through_a_grant_with_the_built_program() {
         .wait_for(at, "(2 template(s), 0 template record(s) rejected)")
         .1;
 
+    // After `pair confirm`, Alice's pairing awaits Bob's room. It becomes active once her
+    // `run` has joined that room, on a sync after it started, and a grant is refused
+    // before then. So `peers` is asked until the pairing is active: waiting for that
+    // event rather than for the start alone, which a slow runner showed is a race.
+    let start = std::time::Instant::now();
+    at = loop {
+        a.type_line("peers");
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        if let Some(next) = a.seen(at, |l| {
+            l.contains("pairing-0001:") && l.contains("(active)")
+        }) {
+            break next;
+        }
+        assert!(
+            start.elapsed() < common::process::WAIT,
+            "pairing-0001 never became active; the output is:\n{}",
+            a.text()
+        );
+    };
+
     // Alice grants her agent one template for Bob, after seeing what it allows.
     const PURPOSE: &str = "Plan the planting week (synthetic purpose marker)";
     a.type_line("grant pairing-0001 60 2 delivery-date");
