@@ -73,15 +73,19 @@ with its peer alone: nothing it contains is shown.
 
 ## Driving agent-inbox from an agent or a script
 
-What a script can do, and what only the owner can:
+What `--non-interactive` and `--json` cover, and what is read only at `run`'s terminal:
 
 | | |
 |---|---|
 | **A script** (`--non-interactive`, `--json`) | `init`; `pair invite`, `pair accept`, `pair confirm`; inside `run`, the listings `held`, `rules`, `peers` and `grants` |
-| **Only the owner, typed at the terminal where `run` started** | every decision and action inside `run`: `ask`, `grant`, `show`, `approve`, `refuse`, `edit`, `ungrant`, `revoke`, `quit` |
+| **Typed by the operator at `run`'s controlling terminal; `run`'s standard input and the bridge do not accept them** | every decision and action inside `run`: `ask`, `grant`, `show`, `approve`, `refuse`, `edit`, `ungrant`, `revoke`, `quit` |
 
-So a script can set up and pair the inboxes and find a held reply with `held`, but cannot
-approve it: the owner does, at the terminal (`show <n>`, then `approve <n> <revision>`).
+So a script can set up and pair the inboxes and find a held reply with `held`, but
+cannot approve it through `run`'s standard input or the bridge: the operator does, at
+`run`'s terminal (`show <n>`, then `approve <n> <revision>`). This is a boundary of the
+program's inputs, not proof of who typed: a process running as the same user that can
+drive that terminal is outside it (see what the terminal rule does and does not do,
+below).
 An AI agent sends its requests through the bridge, under a grant its owner typed
 ([below](#an-ai-agent-asking-through-the-inbox)); `ask` is the owner's own question.
 
@@ -98,10 +102,10 @@ An AI agent sends its requests through the bridge, under a grant its owner typed
   secret. `invite` and `acceptance` are JSON objects: give each to the other side's
   `pair accept` or `pair confirm` as one line of compact JSON on standard input (in
   Python, `json.dumps(result["invite"])`).
-- **A failed `init`** leaves a partial directory: start again in a new, empty one. With
-  the development relay, `relay returned HTTP 400` from `init` usually means the user name
-  is already registered: choose another, or clear the relay with
-  `scripts/dev-relay.sh reset`.
+- **A failed `init`** can leave a partial owner directory behind: start again in a new,
+  empty one. `relay returned HTTP 400` means the relay refused the registration; one
+  known cause is a user name already registered on that relay, for example by an earlier
+  attempt ([evaluation 004](evaluations/004-agent-first-cli.md)): choose an unused name.
 - **Exit codes:** 0 done; 1 refused (usage, input, a rule); 2 the relay cannot be
   reached; 3 a secret is missing, empty, not valid text or does not open the store; 4 the
   store is in use by another process (for example a running `run`).

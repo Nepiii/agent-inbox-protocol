@@ -15,8 +15,8 @@ questions below are the ones that test uses. The full reference is
 You need three terminals in the project folder: one for the relay, one for alice and one
 for bob. `<dir-a>` and `<dir-b>` are each owner's own new directory, given as an absolute
 path (a path containing `..` is refused). An AI agent or a script can do the setup and
-pairing without a terminal and list held replies, but not decide anything: `ask`,
-`grant` and every decision are typed by the owner, at the owner's terminal. See
+pairing without a terminal and list held replies; `ask`, `grant` and every decision are
+typed at `run`'s terminal, and `run`'s standard input does not accept them. See
 [driving agent-inbox from an agent or a script](../cli.md#driving-agent-inbox-from-an-agent-or-a-script).
 
 ## Secrets
