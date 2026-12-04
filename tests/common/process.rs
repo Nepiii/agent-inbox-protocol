@@ -155,6 +155,18 @@ impl Running {
         self.lines.lock().unwrap().join("\n")
     }
 
+    /// The index after the first line from `from` on that `matches` accepts, if one has
+    /// come yet. Unlike [`Running::wait_for`], it never waits.
+    pub fn seen(&self, from: usize, matches: impl Fn(&str) -> bool) -> Option<usize> {
+        let lines = self.lines.lock().unwrap();
+        lines
+            .iter()
+            .enumerate()
+            .skip(from)
+            .find(|(_, l)| matches(l))
+            .map(|(i, _)| i + 1)
+    }
+
     pub fn count(&self) -> usize {
         self.lines.lock().unwrap().len()
     }
