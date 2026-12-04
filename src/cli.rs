@@ -295,11 +295,10 @@ fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T, Failure> 
     })
 }
 
+/// A new file of the owner's (config, rules, facts): owner-only whatever the umask, and
+/// never over an existing one.
 fn write_new(path: &Path, content: &[u8]) -> Result<(), Failure> {
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)?;
+    let mut file = crate::ownerfile::create(path)?;
     file.write_all(content)?;
     Ok(file.sync_all()?)
 }

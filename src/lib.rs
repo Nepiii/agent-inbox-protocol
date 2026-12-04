@@ -47,6 +47,7 @@ pub mod endpoint;
 pub mod envelope;
 pub mod inbox;
 pub mod owner;
+pub(crate) mod ownerfile;
 pub mod pairing;
 mod queue;
 pub mod release;

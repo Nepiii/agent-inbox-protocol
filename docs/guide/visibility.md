@@ -101,7 +101,8 @@ What an agent keeps on disk, in its directory (made for its owner only, mode 700
   user ID, device ID), `rules.json`, `facts.json`, `markers.json`, `templates.json` if
   used, and `state.json` (pairings, replay and sync state, and `state.json.tmp` while it
   is written or if a write was interrupted). Anyone who can act as the owner's account can read them, including any
-  program run under that account.
+  program run under that account. The files the program makes are mode 600 too,
+  whatever the umask, so they stay private if they are copied or moved elsewhere.
 - **Encrypted with the passphrase:** the Matrix crypto store in `crypto/`, whose stored key material and queued outgoing records the library encrypts with the passphrase (the database itself is not an encrypted volume).
 - **Not written by the program:** held replies, approvals, the passphrase, the account
   password and the access token. This is not a promise about swap, crash reports, backups
