@@ -80,15 +80,15 @@ for (const file of files.filter(f => f.endsWith('.css') || f.endsWith('.js'))) {
 // Drafts: allowed only in dev; a production build must not contain any.
 if (drafts.size) for (const f of drafts) fail(f, 'draft post in a production build');
 
-// Release-time placeholders (TODO(release), docs/release-procedure.md) never reach the built
-// site or the repository's front page: text prepared for a release that does not exist yet
+// Release-time placeholders (TODO(release), docs/release-procedure.md) never reach any built
+// file or the repository's front page: text prepared for a release that does not exist yet
 // stays in its unmerged pull request until every placeholder is filled.
+const placeholder = Buffer.from('TODO(release)');
 for (const f of walk(dist)) {
-  if (/\.(html|txt|xml|json)$/.test(f) && fs.readFileSync(f, 'utf8').includes('TODO(release)')) {
-    fail(f, 'contains a TODO(release) placeholder');
-  }
+  // Every built file, as bytes: pages, styles, scripts, images, data.
+  if (fs.readFileSync(f).includes(placeholder)) fail(f, 'contains a TODO(release) placeholder');
 }
-if (fs.readFileSync(path.resolve('..', 'README.md'), 'utf8').includes('TODO(release)')) {
+if (fs.readFileSync(path.resolve('..', 'README.md')).includes(placeholder)) {
   errors.push('README.md: contains a TODO(release) placeholder');
 }
 for (const name of ['sitemap-0.xml', 'rss.xml', 'llms.txt', 'robots.txt']) {

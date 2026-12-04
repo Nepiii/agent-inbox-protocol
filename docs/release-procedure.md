@@ -155,8 +155,8 @@ and each run records its commit, its runners and its SHA-256 values in its log.
 
 Until a release is published, the site and the docs say that none exists. The pages that
 change when one is are prepared in advance in an unmerged draft pull request, with
-`TODO(release)` markers. The site's build refuses any `TODO(release)` in its output or in
-`README.md`, so that pull request cannot be merged while a placeholder remains. After step 8,
+`TODO(release)` markers. The site's build refuses `TODO(release)` in any built file (pages,
+styles, scripts, images, data) or in `README.md`, so that pull request cannot be merged while a placeholder remains. After step 8,
 fill in every marker from the published release, have it reviewed, merge it, and publish
 the site.
 
