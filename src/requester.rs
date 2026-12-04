@@ -719,7 +719,10 @@ impl Requester {
                 "Grant for your agent: ask {} ({} / {}), at most {} time(s), for {} minute(s).",
                 spec.peer, first.request_type, first.project, spec.max_asks, spec.minutes
             ),
-            format!("Purpose (kept here, never sent): {}", spec.purpose),
+            format!(
+                "Purpose (shown to you and in your agent's grant listing, never sent to the peer): {}",
+                spec.purpose
+            ),
         ];
         for id in &spec.templates {
             let Some(t) = self.templates.get(id) else {
@@ -1653,6 +1656,11 @@ mod tests {
         assert!(lines.contains("Has invoice <invoice> from <date> been paid"));
         assert!(lines.contains("a whole number from 1 to 3"));
         assert!(lines.contains("Every input value your agent chooses is sent to the peer"));
+        // The purpose reaches the agent's grant listing (AR5.2); only the peer never gets it.
+        assert!(lines.contains(
+            "Purpose (shown to you and in your agent's grant listing, never sent to the peer): "
+        ));
+        assert!(!lines.contains("kept here"));
     }
 
     #[test]
