@@ -1926,7 +1926,13 @@ pub fn help_json() -> Value {
             .collect::<Vec<_>>(),
         "runCommands": RUN_COMMANDS
             .iter()
-            .map(|c| json!({ "name": c.name, "args": c.args, "standardInput": c.machine, "about": c.about }))
+            .map(|c| {
+                // As for the commands above: what standard input does with it, or null.
+                let stdin = c
+                    .machine
+                    .then_some("may also be given on standard input; answered on standard output");
+                json!({ "name": c.name, "args": c.args, "stdin": stdin, "about": c.about })
+            })
             .collect::<Vec<_>>(),
         "exitCodes": EXIT_CODES
             .iter()
