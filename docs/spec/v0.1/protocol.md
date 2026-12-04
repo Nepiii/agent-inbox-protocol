@@ -467,6 +467,20 @@ A reply is an A2A `Task` ([example](examples/reply.json),
 ### 8.4 Approval
 
 - A1. The owner is shown the complete reply that will be sent: text and provenance.
+  The owner is also shown the question it answers, so that the decision is informed:
+  - The question is the request's text parts exactly as admitted. It is shown as
+    untrusted data from the peer: labelled as such, set apart from the reply and the
+    agent's own labels, each part on its own quoted line, with every character that
+    could change the layout or hide text (controls, line and paragraph separators,
+    bidirectional marks, zero-width and other invisible characters) written as a
+    visible escape. Showing it changes nothing in the rule decision or the scope (R4).
+  - The question is kept only in memory, with the held item, and is discarded with it
+    (sent, declined, expired, revoked or at stop). It is never written to the store,
+    an approval record, an alert, a listing, an error or a log, and nothing new is sent.
+  - The display is bounded. A question that cannot be shown completely within the
+    bound (16 parts, 4000 characters as escaped) is not shown in part: the reply
+    cannot be approved, and the owner can still decline it. A display that was not
+    written completely does not count as shown.
 - A2. On approval the agent writes a local approval record
   ([example](examples/approval-record.json)) with the request ID, `pairingId`, type,
   project, decision and `replySha256`: SHA-256 over the reply `task` object serialised

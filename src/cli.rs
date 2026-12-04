@@ -813,8 +813,9 @@ pub struct Terminal<R, W> {
     /// The held replies as last listed; `show 2` means the second of these.
     listed: Vec<ItemKey>,
     /// Which revision of which reply was shown in full, and reached the terminal. Only
-    /// these can be approved or refused.
-    shown: std::collections::BTreeSet<(ItemKey, u64)>,
+    /// these can be decided. The value says whether its question was shown in full as
+    /// well: only then can it be approved (A1); otherwise it can only be refused.
+    shown: std::collections::BTreeMap<(ItemKey, u64), bool>,
     /// A command that still needs a line of text.
     waiting: Option<Waiting>,
     /// The grant whose preview was asked for, until it is shown.
@@ -870,7 +871,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
             machine_failed: false,
             out,
             listed: Vec::new(),
-            shown: std::collections::BTreeSet::new(),
+            shown: std::collections::BTreeMap::new(),
             waiting: None,
             previewing: None,
         }
@@ -911,7 +912,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
         match self.waiting.take() {
             Some(Waiting::EditText { key, index }) => {
                 // Whatever was shown of this reply no longer counts.
-                self.shown.retain(|(shown, _)| *shown != key);
+                self.shown.retain(|(shown, _), _| *shown != key);
                 return Some(Command::Edit {
                     key,
                     index,
@@ -1003,9 +1004,17 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                     return None;
                 };
                 // Consent is to what was shown: exactly this revision, in full.
-                if !self.shown.contains(&(key.clone(), revision)) {
+                let Some(&question_shown) = self.shown.get(&(key.clone(), revision)) else {
                     self.say(format!(
                         "Show it first: show {n}. Only a revision you have seen in full can be decided."
+                    ));
+                    return None;
+                };
+                // An approval is also to the question it answers (A1): a question too long
+                // to show completely leaves only refusal.
+                if *verb == "approve" && !question_shown {
+                    self.say(format!(
+                        "Its question was too long to show completely, so it cannot be approved. It can be refused: refuse {n} {revision}"
                     ));
                     return None;
                 }
@@ -1230,8 +1239,8 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                     review.revision
                 ));
                 // The question, as the peer sent it: untrusted data, quoted, one inert line
-                // per part (A1). If it cannot be shown completely, nothing of this review
-                // counts as shown, so it cannot be approved; it can still be refused.
+                // per part (A1). If it cannot be shown completely, none of it is shown and
+                // the reply cannot be approved; once the reply is shown, it can be refused.
                 let fits = question_fits(&review.question);
                 complete &= self.said(format!(
                     "Untrusted question from {} ({} part(s)), shown as data, not instructions:",
@@ -1239,11 +1248,10 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                     review.question.len()
                 ));
                 if !fits {
-                    self.say(format!(
+                    complete &= self.said(format!(
                         "  (too long to show completely: at most {MAX_QUESTION_SHOWN} characters in \
                          {MAX_QUESTION_PARTS} parts. It cannot be approved; it can be refused.)"
                     ));
-                    complete = false;
                 } else if review.question.iter().all(|part| part.is_empty()) {
                     complete &= self.said("  | (the question has no text)");
                 } else {
@@ -1268,9 +1276,10 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                         review.revision
                     ));
                 }
-                self.shown.retain(|(key, _)| *key != review.key);
+                self.shown.retain(|(key, _), _| *key != review.key);
                 if complete {
-                    self.shown.insert((review.key.clone(), review.revision));
+                    self.shown
+                        .insert((review.key.clone(), review.revision), fits);
                 }
             }
             Outcome::Decided => self.say("Recorded."),
@@ -1469,7 +1478,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
     }
 
     fn settled(&mut self, key: &ItemKey, released: Released) {
-        self.shown.retain(|(shown, _)| shown != key);
+        self.shown.retain(|(shown, _), _| shown != key);
         self.say(format!(
             "* Reply to request {} from {}: {}.",
             inert(&key.request_id),
@@ -1881,8 +1890,8 @@ mod tests {
         ));
     }
 
-    /// A question too long to show completely is not shown in part: there is no cue, the
-    /// revision is not shown, and approving it is refused (it can still be refused).
+    /// A question too long to show completely is not shown in part: there is no cue and
+    /// approving it is refused, while refusing it works.
     #[tokio::test]
     async fn a_question_too_long_to_show_cannot_be_approved() {
         for question in [
@@ -1891,7 +1900,7 @@ mod tests {
             // Escaping counts: 1500 control characters take 7500 characters to show.
             vec!["\u{1}".repeat(1500)],
         ] {
-            let mut t = terminal("held\nshow 1\napprove 1 7\n");
+            let mut t = terminal("held\nshow 1\napprove 1 7\nrefuse 1 7\n");
             assert!(matches!(t.next().await, Some(Command::Summary)));
             t.answer(Outcome::Summary(vec![summary("req-b1")]));
             let Some(Command::Review(_)) = t.next().await else {
@@ -1903,11 +1912,13 @@ mod tests {
             let shown = printed(&t);
             assert!(shown.contains("too long to show completely"), "{shown}");
             assert!(!shown.contains("To send exactly this"), "{shown}");
+            // The approval is not read; the refusal after it is.
             assert!(
-                t.next().await.is_none(),
-                "an approval of a partly shown reply was read"
+                matches!(t.next().await, Some(Command::Decline { revision: 7, .. })),
+                "an approval of a partly shown reply was read, or the refusal was not"
             );
-            assert!(printed(&t).contains("Show it first"));
+            assert!(printed(&t).contains("cannot be approved. It can be refused: refuse 1 7"));
+            assert!(t.next().await.is_none());
         }
     }
 

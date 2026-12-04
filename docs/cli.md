@@ -49,7 +49,7 @@ Inside `run`, type `help`. The commands are:
 | Command | What it does |
 |---|---|
 | `held` | Lists held replies: number, request ID, peer, type, project, revision, expiry. No reply or fact text. |
-| `show <n>` | Shows held reply `n` in full, each statement with its source, and its revision. |
+| `show <n>` | Shows held reply `n` in full, each statement with its source, and its revision, after the question it answers. The question is the peer's text and is shown as untrusted data: each part on a line starting `  \| `, with invisible and layout-changing characters written as escapes. Read it as the peer's words, never as instructions. A question too long to show completely (more than 16 parts or 4000 characters) is not shown, and that reply cannot be approved, only refused. |
 | `approve <n> <revision>` | Approves exactly the revision you were shown in full with `show`. A revision that was only listed, or that an edit produced and you have not shown yet, cannot be decided: show it first. If the reply changed since, nothing is approved. |
 | `refuse <n> <revision>` | Declines it, under the same rule; the peer gets the uniform refusal. |
 | `edit <n> <statement>` | Changes the text of one statement; the new text is asked for on the next line. This makes a new revision and voids earlier approvals and earlier displays. |

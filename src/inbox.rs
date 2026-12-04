@@ -989,3 +989,36 @@ fn matches_question(fact: &Fact, question: &str) -> bool {
     shared.dedup();
     shared.len() >= 2
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The parts of an admitted question are kept exactly, with their boundaries, for the
+    /// owner's review (A1); matching still uses them joined. Their `Debug` withholds them.
+    #[test]
+    fn a_request_keeps_its_question_parts_exactly() {
+        let example: Value =
+            serde_json::from_str(include_str!("../docs/spec/v0.1/examples/request.json")).unwrap();
+        let mut message = example["content"]["body"]["message"].clone();
+        let parts = ["synthetic first\u{202e} part", "", "line\nthree"];
+        message["parts"] = Value::Array(
+            parts
+                .iter()
+                .map(|text| serde_json::json!({ "text": text }))
+                .collect(),
+        );
+        let request = Request::parse(&message).expect("a valid request");
+        assert_eq!(request.parts, parts);
+        assert_eq!(
+            request.question,
+            "synthetic first\u{202e} part  line\nthree "
+        );
+
+        let asked = AskedQuestion(request.parts);
+        let debug = format!("{asked:?}");
+        assert_eq!(debug, "AskedQuestion(3 part(s), withheld)");
+        assert!(!debug.contains("synthetic"));
+        assert_eq!(asked.parts(), parts);
+    }
+}

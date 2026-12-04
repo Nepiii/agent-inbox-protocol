@@ -79,6 +79,7 @@ claimed for that case.
 |---|---|
 | Ask for any project or type, or label a question with a more permissive type | Default refuse; exact-match rules checked before retrieval (8.1, 8.2). The type is not trusted as a description of the question: only facts the owner listed for that type can be read (F3). An owner who lists a fact under two types accepts the more permissive rule (F5). |
 | Put instructions in the question text | Text does not affect the decision or scope (R4). Retrieval is limited to the facts the owner listed for that project and request type (F3), even if the agent's language model is misled. A misled model could still phrase in-scope facts badly, which is why sensitive types use `needs-approval`. |
+| Mislead the owner reviewing a held reply, through the question it shows | The question is shown only in `show`, labelled as untrusted text from the peer, quoted line by line apart from the reply and the agent's labels, with layout-changing and invisible characters escaped (A1). A question too long to show completely is not shown in part, and the reply cannot be approved. The owner still reads text the peer wrote: plain words can still persuade or mislead, and the inbox does not judge them. The question is kept in memory only, with the held item (A1). |
 | Replay or flood requests | Durable replay markers, bounded validity and a per-pairing limit that refuses instead of evicting (R3, R6 to R8). |
 | Forward what it legitimately received | Not prevented. Release is the owner's decision. |
 | Send a crafted reply to the requester | Requester treats reply text as untrusted input and accepts one reply per request from the pinned peer (D4). |
@@ -102,8 +103,8 @@ Matrix push is not used, because a push gateway learns room and event IDs (8.6).
 
 ### 3.4 Local agent harness (an AI agent that asks through the inbox)
 
-Not implemented yet; this is the contract for #46
-([agent requester interface](agent-requester.md)). The harness reaches the inbox only
+This is the contract for #46
+([agent requester interface](agent-requester.md)), which implements it. The harness reaches the inbox only
 through the three tools of that document, over a local socket of the running owner
 process. What it can reach otherwise depends on the boundary configuration
 (agent-requester section 3):
@@ -211,4 +212,5 @@ is shown with a spy on the rule table; "no retrieval" with a spy on the fact sou
 | Undelivered ciphertext (G10b) | With the relay not accepting events: the entry exists after a restart; no file of the agent contains the reply text or the event in clear; receiving still works; the entry is deleted from the store at its deadline by the running agent while a relay call hangs, by a starting agent before it reaches the relay, and on revocation, each read from the store itself; no delivery of it is begun when the relay accepts events again. A write of the queue whose caller went away still completes and is not overtaken by a later one; nothing is left in the store that the agent no longer knows of. The agent's own request keeps its `expiresAt` as deadline, and an expired request is not encrypted. | #6 |
 | `no-facts` follows the release decision | Under `needs-approval`, `no-facts` is held until approved. | #6 |
 | Alerts are generic | The alert payload equals the fixed generic text and contains no field from the request. | #6 |
+| The question is shown as untrusted data, and approval fails closed (A1) | `show` prints the question's parts after the untrusted-data label, each on a quoted line apart from the reply, with control, separator, bidirectional and invisible characters escaped. A question that does not fit the bound (parts, or escaped length) is not shown, and approving that revision is refused while refusing it works. `held` and the terminal's other lines never contain the question (a synthetic marker, with a positive control in `show`). | #49 |
 | Agent requester interface (3.4) | The acceptance tests in [agent requester, section 9](agent-requester.md#9-acceptance-tests-for-m22-46): default deny, grant bounds checked again before send, templates only, no owner controls, responder untouched, handles, answer shape, caller identity, one lock holder and fail closed, no payloads in diagnostics, end to end. | #46 |
