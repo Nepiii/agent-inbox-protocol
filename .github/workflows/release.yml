@@ -55,6 +55,9 @@ jobs:
     name: plan (exact commit; tag checks)
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read # tag runs: to find the tagged commit's green dry run
     outputs:
       commit: ${{ steps.plan.outputs.commit }}
       tag: ${{ steps.plan.outputs.tag }}
@@ -92,6 +95,23 @@ jobs:
           fi
           echo "commit $COMMIT; event $EVENT; tag ${tag:-none}; release $release"
           { echo "commit=$COMMIT"; echo "tag=$tag"; echo "release=$release"; } >> "$GITHUB_OUTPUT"
+
+      # A tag releases only a commit that is already a proven candidate: this workflow must
+      # have run on that exact commit as a dry run, on a push to main, and succeeded. If that
+      # cannot be confirmed, for any reason, nothing is built or released.
+      - name: The tagged commit's green dry run (tag runs only)
+        if: steps.plan.outputs.release == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          COMMIT: ${{ steps.plan.outputs.commit }}
+        run: |
+          set -euo pipefail
+          runs="$(gh api "repos/$REPO/actions/workflows/release.yml/runs?event=push&branch=main&status=success&head_sha=$COMMIT&per_page=20" \
+            --jq "[.workflow_runs[] | select(.head_sha == \"$COMMIT\" and .event == \"push\" and .head_branch == \"main\" and .conclusion == \"success\") | .id] | join(\" \")")" \
+            || { echo "could not read this workflow's runs; refusing" >&2; exit 1; }
+          [ -n "$runs" ] || { echo "no successful dry run of this workflow on main for $COMMIT; refusing" >&2; exit 1; }
+          echo "green dry run(s) on main for $COMMIT: $runs"
 
   # The Linux program: the full agent tests on the exact commit (scripts/rust-check.sh), then
   # the release build, its checks and the tar (scripts/linux-release-check.sh), all on the
