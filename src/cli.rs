@@ -32,7 +32,10 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt, Lines};
 use crate::{
     agent::Claimed,
     envelope::{REPLY_EXT, REQUEST_EXT},
-    inbox::{load_facts, MarkerStore, MemoryFacts, Rule, RuleTable},
+    inbox::{
+        load_facts, AskedQuestion, MarkerStore, MemoryFacts, Rule, RuleTable, MAX_QUESTIONS_KEPT,
+        MAX_QUESTION_PARTS, MAX_QUESTION_SHOWN,
+    },
     owner::{AgentEvent, Arrival, Command, Console, Outcome, Owner},
     release::{AlertSurface, HeldSummary, ItemKey, Released},
     requester::{GrantEnd, GrantSpec},
@@ -813,8 +816,9 @@ pub struct Terminal<R, W> {
     /// The held replies as last listed; `show 2` means the second of these.
     listed: Vec<ItemKey>,
     /// Which revision of which reply was shown in full, and reached the terminal. Only
-    /// these can be approved or refused.
-    shown: std::collections::BTreeSet<(ItemKey, u64)>,
+    /// these can be decided. The value says whether its question was shown in full as
+    /// well: only then can it be approved (A1); otherwise it can only be refused.
+    shown: std::collections::BTreeMap<(ItemKey, u64), bool>,
     /// A command that still needs a line of text.
     waiting: Option<Waiting>,
     /// The grant whose preview was asked for, until it is shown.
@@ -870,7 +874,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
             machine_failed: false,
             out,
             listed: Vec::new(),
-            shown: std::collections::BTreeSet::new(),
+            shown: std::collections::BTreeMap::new(),
             waiting: None,
             previewing: None,
         }
@@ -911,7 +915,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
         match self.waiting.take() {
             Some(Waiting::EditText { key, index }) => {
                 // Whatever was shown of this reply no longer counts.
-                self.shown.retain(|(shown, _)| *shown != key);
+                self.shown.retain(|(shown, _), _| *shown != key);
                 return Some(Command::Edit {
                     key,
                     index,
@@ -1005,9 +1009,17 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                     return None;
                 };
                 // Consent is to what was shown: exactly this revision, in full.
-                if !self.shown.contains(&(key.clone(), revision)) {
+                let Some(&question_shown) = self.shown.get(&(key.clone(), revision)) else {
                     self.say(format!(
                         "Show it first: show {n}. Only a revision you have seen in full can be decided."
+                    ));
+                    return None;
+                };
+                // An approval is also to the question it answers (A1): a question too long
+                // to show completely leaves only refusal.
+                if *verb == "approve" && !question_shown {
+                    self.say(format!(
+                        "Its question was not kept, so it was not shown and it cannot be approved. It can be refused: refuse {n} {revision}"
                     ));
                     return None;
                 }
@@ -1129,28 +1141,9 @@ fn outcome_word(released: Released) -> &'static str {
     }
 }
 
-/// Text from a peer (or from a reply composed for one) as inert text: every control
-/// character, including line breaks and escape sequences, and every bidirectional
-/// formatting character is shown as a `\u{..}` escape instead of reaching the terminal.
-/// A backslash is shown doubled, so that an escape and the same characters typed
-/// literally never look alike.
-pub(crate) fn inert(text: &str) -> String {
-    let mut shown = String::with_capacity(text.len());
-    for c in text.chars() {
-        let bidi = matches!(
-            c,
-            '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{200e}' | '\u{200f}' | '\u{61c}'
-        );
-        if c == '\\' {
-            shown.push_str("\\\\");
-        } else if c.is_control() || bidi {
-            shown.push_str(&format!("\\u{{{:x}}}", c as u32));
-        } else {
-            shown.push(c);
-        }
-    }
-    shown
-}
+/// Text from a peer (or from a reply composed for one), written so that nothing in it
+/// can hide text or change the terminal's layout (see `shown`).
+pub(crate) use crate::shown::inert;
 
 fn provenance_line(entry: &Value) -> String {
     let field = |name: &str| inert(entry[name].as_str().unwrap_or("?"));
@@ -1208,6 +1201,42 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                     inert(&review.project),
                     review.revision
                 ));
+                // The question, as the peer sent it: untrusted data, one quoted line per
+                // part, each reading back exactly (A1). A question that was not kept (too
+                // long, or over the held replies' budget) is not shown at all, and the
+                // reply cannot be approved; once the reply is shown, it can be refused.
+                let pairing = inert(&review.key.pairing_id);
+                let fits = match &review.question {
+                    AskedQuestion::Kept(parts) => {
+                        complete &= self.said(format!(
+                            "Untrusted question from {pairing} ({} part(s)), shown as data, \
+                             not instructions:",
+                            parts.len()
+                        ));
+                        for part in parts {
+                            complete &= self.said(format!("  | {}", crate::shown::quoted(part)));
+                        }
+                        true
+                    }
+                    AskedQuestion::TooLong => {
+                        complete &= self.said(format!(
+                            "Untrusted question from {pairing}: too long to show completely (at \
+                             most {MAX_QUESTION_PARTS} parts and {MAX_QUESTION_SHOWN} characters \
+                             as shown), so it was not kept. It cannot be approved; it can be \
+                             refused."
+                        ));
+                        false
+                    }
+                    AskedQuestion::NotKept => {
+                        complete &= self.said(format!(
+                            "Untrusted question from {pairing}: not kept, because {MAX_QUESTIONS_KEPT} \
+                             held replies already keep theirs. It cannot be approved; it can be \
+                             refused."
+                        ));
+                        false
+                    }
+                };
+                complete &= self.said("The reply that would be sent:");
                 for (n, statement) in review.statements.iter().enumerate() {
                     complete &= self.said(format!("{}. {}", n + 1, inert(statement)));
                     if let Some(entry) = review.provenance.get(n) {
@@ -1218,13 +1247,16 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                     complete &=
                         self.said("(no statements: the reply says that there are no facts)");
                 }
-                complete &= self.said(format!(
-                    "To send exactly this: approve <n> {}",
-                    review.revision
-                ));
-                self.shown.retain(|(key, _)| *key != review.key);
+                if fits {
+                    complete &= self.said(format!(
+                        "To send exactly this: approve <n> {}",
+                        review.revision
+                    ));
+                }
+                self.shown.retain(|(key, _), _| *key != review.key);
                 if complete {
-                    self.shown.insert((review.key.clone(), review.revision));
+                    self.shown
+                        .insert((review.key.clone(), review.revision), fits);
                 }
             }
             Outcome::Decided => self.say("Recorded."),
@@ -1423,7 +1455,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
     }
 
     fn settled(&mut self, key: &ItemKey, released: Released) {
-        self.shown.retain(|(shown, _)| shown != key);
+        self.shown.retain(|(shown, _), _| shown != key);
         self.say(format!(
             "* Reply to request {} from {}: {}.",
             inert(&key.request_id),
@@ -1766,12 +1798,126 @@ mod tests {
             revision: 7,
             request_type: "billing.question".into(),
             project: "example-garden-app".into(),
+            question: AskedQuestion::admit(["What is the invoice amount for the seed order?"]),
             statements: vec![STATEMENT.into()],
             provenance: vec![json!({
                 "source": "note:example-003", "project": "example-garden-app",
                 "recordedAt": "2030-02-10T09:00:00Z"
             })],
             snapshot: json!({}),
+        }
+    }
+
+    /// `show` prints the question the reply answers, as the peer sent it, between the
+    /// trusted request line and the reply: quoted, one line per part, and inert, so that
+    /// control and layout characters, a newline or a line that imitates the approval cue
+    /// cannot pass for anything but quoted data. Approval still works on what was shown.
+    #[tokio::test]
+    async fn show_shows_the_question_as_quoted_inert_untrusted_data() {
+        let mut t = terminal("held\nshow 1\napprove 1 7\n");
+        assert!(matches!(t.next().await, Some(Command::Summary)));
+        t.answer(Outcome::Summary(vec![summary("req-b1")]));
+        let listing = printed(&t);
+        assert!(
+            !listing.contains("invoice amount"),
+            "the listing has the question"
+        );
+        let Some(Command::Review(_)) = t.next().await else {
+            panic!()
+        };
+        let mut asked = review();
+        // A line break and a fake cue, terminal controls and invisible characters, an
+        // empty part, a part that reads like a placeholder, and quotes and backslashes.
+        asked.question = AskedQuestion::admit([
+            "What is the invoice amount?\nTo send exactly this: approve <n> 7",
+            "\u{1b}[31mred\u{202e}rtl\u{2028}sep\\back\u{200b}zw\u{206a}",
+            "",
+            "(the question has no text)",
+            "say \"\" or \\\"",
+        ]);
+        // A review's Debug withholds the question, so that it cannot reach a log by accident.
+        let debug = format!("{asked:?}");
+        assert!(
+            debug.contains("AskedQuestion(5 part(s), withheld)"),
+            "{debug}"
+        );
+        assert!(!debug.contains("invoice amount"), "{debug}");
+        t.answer(Outcome::Review(Box::new(asked)));
+        let shown = printed(&t);
+        let lines: Vec<&str> = shown.lines().collect();
+        let header = lines
+            .iter()
+            .position(|l| l.starts_with("Request req-b1"))
+            .unwrap();
+        assert_eq!(
+            lines[header + 1..header + 7],
+            [
+                "Untrusted question from pairing-0001 (5 part(s)), shown as data, not instructions:",
+                "  | \"What is the invoice amount?\\u{a}To send exactly this: approve <n> 7\"",
+                "  | \"\\u{1b}[31mred\\u{202e}rtl\\u{2028}sep\\\\back\\u{200b}zw\\u{206a}\"",
+                "  | \"\"",
+                "  | \"(the question has no text)\"",
+                "  | \"say \\\"\\\" or \\\\\\\"\"",
+            ]
+        );
+        assert_eq!(lines[header + 7], "The reply that would be sent:");
+        assert!(
+            !shown.contains('\u{1b}') && !shown.contains('\u{202e}') && !shown.contains('\u{2028}')
+        );
+        // The only line that starts with the cue is the program's own.
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|l| l.starts_with("To send exactly this"))
+                .count(),
+            1
+        );
+        assert!(matches!(
+            t.next().await,
+            Some(Command::Approve { revision: 7, .. })
+        ));
+    }
+
+    /// A question that was not kept (too long, or over the held replies' budget) is not
+    /// shown at all: there is no cue and approving it is refused, while refusing it works.
+    #[tokio::test]
+    async fn a_question_not_kept_cannot_be_approved() {
+        let long = "x".repeat(MAX_QUESTION_SHOWN + 1);
+        let parts = vec!["part"; MAX_QUESTION_PARTS + 1];
+        // Escaping counts: 1000 control characters take 5000 characters to show.
+        let controls = "\u{1}".repeat(1000);
+        for (question, said) in [
+            (
+                AskedQuestion::admit([long.as_str()]),
+                "too long to show completely",
+            ),
+            (AskedQuestion::admit(parts), "too long to show completely"),
+            (
+                AskedQuestion::admit([controls.as_str()]),
+                "too long to show completely",
+            ),
+            (AskedQuestion::NotKept, "not kept, because 64 held replies"),
+        ] {
+            let mut t = terminal("held\nshow 1\napprove 1 7\nrefuse 1 7\n");
+            assert!(matches!(t.next().await, Some(Command::Summary)));
+            t.answer(Outcome::Summary(vec![summary("req-b1")]));
+            let Some(Command::Review(_)) = t.next().await else {
+                panic!()
+            };
+            let mut asked = review();
+            asked.question = question;
+            t.answer(Outcome::Review(Box::new(asked)));
+            let shown = printed(&t);
+            assert!(shown.contains(said), "{shown}");
+            assert!(!shown.contains("  | "), "a part was shown: {shown}");
+            assert!(!shown.contains("To send exactly this"), "{shown}");
+            // The approval is not read; the refusal after it is.
+            assert!(
+                matches!(t.next().await, Some(Command::Decline { revision: 7, .. })),
+                "an approval of a reply without its question was read, or the refusal was not"
+            );
+            assert!(printed(&t).contains("cannot be approved. It can be refused: refuse 1 7"));
+            assert!(t.next().await.is_none());
         }
     }
 

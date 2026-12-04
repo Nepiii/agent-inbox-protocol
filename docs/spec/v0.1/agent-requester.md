@@ -261,7 +261,11 @@ name gives `invalid-input` with no name, so nothing the caller made up is echoed
   own grants; any search or export; approval or refusal of anything.
 - AR8. **No payloads in diagnostics.** Template inputs, question text and answer text
   never appear in an error, a log line, a line on the owner's terminal or the bridge's
-  output other than the tool result itself.
+  output other than the tool result itself. This is about the asking side's
+  diagnostics. On the answering side, an incoming question is shown to that owner
+  only on an explicit `show` of a held reply, as untrusted data (protocol A1). That
+  is the owner reviewing a reply, not a diagnostic. Nothing else on either side
+  carries the question.
 
 ## 7. Handles and answers
 
@@ -332,7 +336,7 @@ deliberate call.
 | Answer shape | The answer result has only the fields of section 6: text and provenance as strings, `untrusted: true`. A peer reply containing control characters, bidirectional formatting and JSON-looking text arrives as escaped plain text. |
 | Endpoint identity | In configuration C: the owner's account is accepted, every result says `"isolation": "none"` and the start line says `no isolation`. The bridge sends no call and accepts no result when the process it reached does not have the expected owner UID (shown with a stand-in endpoint and a configured UID that differs, and the credential decisions of both sides tested on their own); the owner process refuses to serve an endpoint whose directory or a parent is writable by others, is a link, or is not the owner's. A broken connection ends the session; the reconnection is verified again. Distinct accounts are not claimed here (configuration A is #48). |
 | One lock holder; fail closed | With the owner process stopped, every tool returns `inbox-unavailable` and no process opens the store (shown by the store lock and by a spy on store opening). The bridge cannot start `run`. |
-| No payloads in diagnostics | Over a full run, the owner's terminal output, the bridge's standard error and every error result contain none of the synthetic inputs, question text or answer text, and none of a marker placed in an extra, unknown input name and value and in an extra field of a peer reply (markers searched for, with a deliberate positive control). `invalid-input` names only inputs the template declares. |
+| No payloads in diagnostics | Over a full run, the owner's terminal output, the bridge's standard error and every error result contain none of the synthetic inputs, question text or answer text, and none of a marker placed in an extra, unknown input name and value and in an extra field of a peer reply (markers searched for, with a deliberate positive control). `invalid-input` names only inputs the template declares. On the answering side, a needs-approval reply to such a question shows the question only in the lines of `show`, as untrusted data (protocol A1). The question appears there (positive control) and in no other line, listing, alert or error. |
 | End to end | An MCP client starts the bridge, lists its grant, asks a paired peer through a granted template and receives the reply, over the local relay. |
 
 Configuration A is not tested in M2.2. It is required before the interface is used with
