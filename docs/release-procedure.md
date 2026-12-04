@@ -44,28 +44,34 @@ and each run records its commit, its runners and its SHA-256 values in its log.
 
 ## Before the tag
 
-1. **The candidate:** one commit on `main`, with `ci` and `acceptance` green on it.
-2. **A dry run at the candidate:** run the workflow by hand on `main` (Actions, release,
-   Run workflow). This needs permission to run workflows. Record:
+1. **The release notes:** finish `docs/releases/<tag>.md`: the two-machine result from
+   #48, and no `TODO(release)` left. The minimum glibc they state is the floor declared in
+   `scripts/linux-release-check.sh`, which the check enforces. Merge them through review
+   like any change.
+2. **The candidate and its dry run:** that merge commit on `main` is the candidate. Its
+   push to `main` changes the release notes, so the release workflow runs on it by itself,
+   as a dry run; nobody needs to start it. The candidate needs `ci` and `acceptance` green,
+   and that dry run green. From the dry run, record:
    - the run;
    - both tars' SHA-256;
-   - the line `newest glibc symbol: GLIBC_<x.y> (floor <x.y>)` from the Linux job.
-3. **The release notes:** finish `docs/releases/<tag>.md`. Fill in the minimum glibc from
-   that line, and the two-machine result from #48, and remove every `TODO(release)`. Merge
-   that through review like any change. The merge commit becomes the candidate: repeat
-   step 2 on it.
-4. **Review:** review-security checks the candidate:
+   - the line `newest glibc symbol: GLIBC_<x.y> (floor <x.y>)` from the Linux job, which
+     must agree with the notes.
+
+   If anything merges after it, the new head of `main` is not the candidate until it has
+   its own dry run: merge a change to the release notes, or have someone with permission
+   run the workflow by hand on it (optional).
+3. **Review:** review-security checks the candidate:
    - the exact commit and the tag name to be used;
    - green checks;
    - the documented build inputs;
    - the dry run's per-platform checksums;
    - the workflow as reviewed and pinned;
    - `SECURITY.md`'s reporting path and supported versions.
-5. **The owner's go:** for this exact commit and tag name.
+4. **The owner's go:** for this exact commit and tag name.
 
 ## The tag and the draft
 
-6. **The owner, or a seat with the owner's explicit go for this commit and tag, makes an
+5. **The owner, or a seat with the owner's explicit go for this commit and tag, makes an
    annotated tag and pushes it:**
 
    ```
@@ -73,10 +79,10 @@ and each run records its commit, its runners and its SHA-256 values in its log.
    git push origin v0.1.0
    ```
 
-7. **The release workflow runs for the tag.** If `plan` refuses (the tag is not annotated,
+6. **The release workflow runs for the tag.** If `plan` refuses (the tag is not annotated,
    the commit is not on `main`, or the notes are missing or unfinished), nothing is built
    and nothing is released. The tag is already public: see "If something fails".
-8. **Check the draft** as a user would, with the tag and the candidate commit:
+7. **Check the draft** as a user would, with the tag and the candidate commit:
 
    ```
    gh release download v0.1.0 --repo Nepiii/agent-inbox-protocol --dir draft-check
@@ -89,7 +95,7 @@ and each run records its commit, its runners and its SHA-256 values in its log.
    Do the same for the macOS tar. Unpack each tar: it must hold exactly one file,
    `agent-inbox`. On a matching machine, run `agent-inbox --help`. review-security makes
    the final verification of the candidate here.
-9. **The owner publishes the draft** (the release page, Publish release). Only then is the
+8. **The owner publishes the draft** (the release page, Publish release). Only then is the
    release public.
 
 ## If something fails
