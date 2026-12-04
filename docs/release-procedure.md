@@ -1,0 +1,103 @@
+# Release procedure
+
+How a release of `agent-inbox` is prepared, built, checked and published, with
+`.github/workflows/release.yml`. Users' side: [Install from a release](install.md).
+
+**Who decides.** Pushing the release tag is public the moment it happens, and so is the
+build provenance attestation the tag's run makes. Both wait for the owner's go, like
+publishing the release itself. The owner decides after the two-machine pilot (#48) and
+after review-security's verification of the candidate. No seat pushes a version tag or
+publishes a release on its own.
+
+## What the workflow does
+
+| Run | Trigger | Builds and checks | Uploads, attests, releases |
+|---|---|---|---|
+| Dry run | A pull request that changes the workflow or the release build scripts; or a manual run (workflow_dispatch) | Yes | No: the log says each was skipped |
+| Release | A pushed tag `vX.Y.Z` or `vX.Y.Z-suffix` | Yes | A **draft** release only |
+
+In both, from the same exact commit:
+
+- `plan` checks the commit. For a tag, it also checks that the tag is annotated, points at a
+  commit on `main`, and has finished release notes in `docs/releases/<tag>.md` (no
+  `TODO(release)` left).
+- `linux` runs the full agent tests (`scripts/rust-check.sh`), then the release build, its
+  checks and its tar (`scripts/linux-release-check.sh`), on the pinned `ubuntu-24.04`
+  image. That image sets the oldest glibc the program needs.
+- `macos` runs `scripts/macos-check.sh`, as CI does.
+- Each build job prints its tar's SHA-256.
+
+Only for a tag, the `release` job then runs. It is the only job with write permissions:
+`contents` for the draft, and `id-token` and `attestations` for the provenance. It:
+
+1. checks each tar against the SHA-256 its build job printed;
+2. names the tars with the tag and writes `SHA256SUMS`;
+3. makes a build provenance attestation for both tars;
+4. creates the draft release with the notes.
+
+A draft is visible only to the repository's writers until it is published by hand.
+
+The builds are not claimed to be bit-for-bit reproducible. The procedure is repeatable,
+and each run records its commit, its runners and its SHA-256 values in its log.
+
+## Before the tag
+
+1. **The candidate:** one commit on `main`, with `ci` and `acceptance` green on it.
+2. **A dry run at the candidate:** run the workflow by hand on `main` (Actions, release,
+   Run workflow). This needs permission to run workflows. Record:
+   - the run;
+   - both tars' SHA-256;
+   - the line `newest glibc symbol: GLIBC_<x.y> (floor <x.y>)` from the Linux job.
+3. **The release notes:** finish `docs/releases/<tag>.md`. Fill in the minimum glibc from
+   that line, and the two-machine result from #48, and remove every `TODO(release)`. Merge
+   that through review like any change. The merge commit becomes the candidate: repeat
+   step 2 on it.
+4. **Review:** review-security checks the candidate:
+   - the exact commit and the tag name to be used;
+   - green checks;
+   - the documented build inputs;
+   - the dry run's per-platform checksums;
+   - the workflow as reviewed and pinned;
+   - `SECURITY.md`'s reporting path and supported versions.
+5. **The owner's go:** for this exact commit and tag name.
+
+## The tag and the draft
+
+6. **The owner, or a seat with the owner's explicit go for this commit and tag, makes an
+   annotated tag and pushes it:**
+
+   ```
+   git tag -a v0.1.0 <candidate commit> -m "agent-inbox v0.1.0"
+   git push origin v0.1.0
+   ```
+
+7. **The release workflow runs for the tag.** If `plan` refuses (the tag is not annotated,
+   the commit is not on `main`, or the notes are missing or unfinished), nothing is built
+   and nothing is released. The tag is already public: see "If something fails".
+8. **Check the draft** as a user would, with the tag and the candidate commit:
+
+   ```
+   gh release download v0.1.0 --repo Nepiii/agent-inbox-protocol --dir draft-check
+   cd draft-check && sha256sum --check SHA256SUMS
+   gh attestation verify agent-inbox-v0.1.0-linux-x86_64.tar --repo Nepiii/agent-inbox-protocol \
+     --signer-workflow Nepiii/agent-inbox-protocol/.github/workflows/release.yml \
+     --source-ref refs/tags/v0.1.0 --source-digest <candidate commit> --deny-self-hosted-runners
+   ```
+
+   Do the same for the macOS tar. Unpack each tar: it must hold exactly one file,
+   `agent-inbox`. On a matching machine, run `agent-inbox --help`. review-security makes
+   the final verification of the candidate here.
+9. **The owner publishes the draft** (the release page, Publish release). Only then is the
+   release public.
+
+## If something fails
+
+- **Before the tag:** fix it on `main` through review, and start again at step 1.
+- **After the tag, before publishing:**
+  - Delete the draft (`gh release delete v0.1.0 --yes`, which keeps the tag).
+  - The tag, and any attestation already made, stay public and cannot be taken back.
+  - Do not move or reuse the tag. The fix is released under the next version (for
+    example `v0.1.1`), from step 1.
+  - Say in that release's notes what happened to the previous tag.
+- **After publishing:** a release is not changed. A fix is a new release, and `SECURITY.md`
+  says which versions receive fixes.

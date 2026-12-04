@@ -1,0 +1,249 @@
+name: release
+
+# Builds a release of agent-inbox from one exact commit (docs/release-procedure.md).
+#
+# - A pushed version tag (vX.Y.Z or vX.Y.Z-suffix) is the only trigger that produces anything:
+#   the two programs, SHA256SUMS, build provenance attestations, and a DRAFT release. A
+#   draft is visible only to the repository's writers; publishing it is a separate, manual
+#   step. Pushing the tag is itself public and waits for the owner's decision.
+# - workflow_dispatch, and a pull request that changes this file or the release build
+#   scripts, run the same builds and checks as a dry run: nothing is uploaded, attested or
+#   released, and the log shows each of those steps skipped.
+#
+# Only the release job can write: contents (the draft release), id-token and attestations
+# (the provenance attestation). Every other job reads only. Actions are pinned by commit.
+
+on:
+  push:
+    tags:
+      - "v[0-9]+.[0-9]+.[0-9]+"
+      - "v[0-9]+.[0-9]+.[0-9]+-*"
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - scripts/linux-release-check.sh
+      - scripts/macos-check.sh
+      - scripts/rust-check.sh
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  # What is being built, and whether this run may release: only a tag push may. For a tag,
+  # the tag must be annotated, point at a commit on main, and have its finished release
+  # notes (no TODO(release) left) in docs/releases/<tag>.md at that commit.
+  plan:
+    name: plan (exact commit; tag checks)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      commit: ${{ steps.plan.outputs.commit }}
+      tag: ${{ steps.plan.outputs.tag }}
+      release: ${{ steps.plan.outputs.release }}
+    steps:
+      - name: Check out (full history, to check the tag against main)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Plan
+        id: plan
+        env:
+          EVENT: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          [[ "$COMMIT" =~ ^[0-9a-f]{40}$ ]] || { echo "not a commit: $COMMIT" >&2; exit 1; }
+          [ "$(git rev-parse HEAD)" = "$COMMIT" ] || { echo "checkout is not $COMMIT" >&2; exit 1; }
+          release=false
+          tag=""
+          if [ "$EVENT" = push ] && [ "$REF_TYPE" = tag ]; then
+            tag="$REF_NAME"
+            [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || { echo "not a version tag: $tag" >&2; exit 1; }
+            [ "$(git cat-file -t "refs/tags/$tag")" = tag ] || { echo "$tag is not an annotated tag" >&2; exit 1; }
+            [ "$(git rev-parse "refs/tags/$tag^{commit}")" = "$COMMIT" ] || { echo "$tag does not point at $COMMIT" >&2; exit 1; }
+            git merge-base --is-ancestor "$COMMIT" origin/main || { echo "$COMMIT is not on main" >&2; exit 1; }
+            [ -f "docs/releases/$tag.md" ] || { echo "no release notes at docs/releases/$tag.md" >&2; exit 1; }
+            ! grep -n 'TODO(release)' "docs/releases/$tag.md" || { echo "the release notes still have TODO(release)" >&2; exit 1; }
+            release=true
+          fi
+          echo "commit $COMMIT; event $EVENT; tag ${tag:-none}; release $release"
+          { echo "commit=$COMMIT"; echo "tag=$tag"; echo "release=$release"; } >> "$GITHUB_OUTPUT"
+
+  # The Linux program: the full agent tests on the exact commit (scripts/rust-check.sh), then
+  # the release build, its checks and the tar (scripts/linux-release-check.sh). The runner
+  # image is pinned because it sets the oldest glibc the program needs.
+  linux:
+    name: linux x86_64 (tests, release build, checks, tar)
+    needs: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    outputs:
+      tar_sha256: ${{ steps.tar.outputs.sha256 }}
+    steps:
+      - name: Check out the exact commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.plan.outputs.commit }}
+          persist-credentials: false
+
+      # As in ci.yml: the test relay runs in a bubblewrap sandbox with no network (#47).
+      - name: Relay sandbox (bubblewrap from the runner's Ubuntu archive only)
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y --no-install-recommends bubblewrap
+          apt-cache policy bubblewrap
+          bwrap --version
+          if ! bwrap --unshare-all --ro-bind / / true; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+            bwrap --unshare-all --ro-bind / / true
+          fi
+
+      - name: Agent tests on that commit (scripts/rust-check.sh)
+        env:
+          EXPECTED_HEAD: ${{ needs.plan.outputs.commit }}
+        run: scripts/rust-check.sh
+
+      - name: Release build, checks and tar (scripts/linux-release-check.sh)
+        env:
+          EXPECTED_HEAD: ${{ needs.plan.outputs.commit }}
+        run: scripts/linux-release-check.sh
+
+      - name: SHA-256 of the tar
+        id: tar
+        run: |
+          sum="$(sha256sum target/linux-artifact/agent-inbox-linux-x86_64.tar | cut -d' ' -f1)"
+          echo "agent-inbox-linux-x86_64.tar sha256: $sum"
+          echo "sha256=$sum" >> "$GITHUB_OUTPUT"
+
+      - name: Hand the tar to the release job (tag runs only; kept 1 day)
+        if: needs.plan.outputs.release == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: linux-x86_64
+          path: target/linux-artifact/agent-inbox-linux-x86_64.tar
+          if-no-files-found: error
+          retention-days: 1
+
+  # The macOS program, exactly as ci.yml builds it (scripts/macos-check.sh): tests, release
+  # build, arm64 only, minimum macOS 14.0, test-only scan, tar. Unsigned, not notarized.
+  macos:
+    name: macos arm64 (tests, release build, checks, tar)
+    needs: plan
+    runs-on: macos-26
+    timeout-minutes: 45
+    outputs:
+      tar_sha256: ${{ steps.tar.outputs.sha256 }}
+    steps:
+      - name: Check out the exact commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.plan.outputs.commit }}
+          persist-credentials: false
+
+      - name: Tests, release build, checks and tar (scripts/macos-check.sh)
+        env:
+          EXPECTED_HEAD: ${{ needs.plan.outputs.commit }}
+        run: scripts/macos-check.sh
+
+      - name: SHA-256 of the tar
+        id: tar
+        run: |
+          sum="$(shasum -a 256 target/macos-artifact/agent-inbox-macos-arm64.tar | cut -d' ' -f1)"
+          echo "agent-inbox-macos-arm64.tar sha256: $sum"
+          echo "sha256=$sum" >> "$GITHUB_OUTPUT"
+
+      - name: Hand the tar to the release job (tag runs only; kept 1 day)
+        if: needs.plan.outputs.release == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: macos-arm64
+          path: target/macos-artifact/agent-inbox-macos-arm64.tar
+          if-no-files-found: error
+          retention-days: 1
+
+  # Dry runs end here, saying so.
+  dry-run:
+    name: dry run (nothing uploaded, attested or released)
+    needs: [plan, linux, macos]
+    if: needs.plan.outputs.release != 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Summary
+        env:
+          COMMIT: ${{ needs.plan.outputs.commit }}
+          LINUX: ${{ needs.linux.outputs.tar_sha256 }}
+          MACOS: ${{ needs.macos.outputs.tar_sha256 }}
+        run: |
+          echo "dry run of $COMMIT: both programs built and checked."
+          echo "agent-inbox-linux-x86_64.tar sha256: $LINUX"
+          echo "agent-inbox-macos-arm64.tar sha256: $MACOS"
+          echo "skipped: artifact upload, SHA256SUMS, provenance attestation, draft release"
+
+  # The only job that writes. It checks the two tars against the SHA-256 their build jobs
+  # printed, names them with the version, writes SHA256SUMS, attests both tars, and creates
+  # a draft release. It runs no code from the repository except reading the release notes.
+  release:
+    name: release (checksums, provenance attestation, draft release)
+    needs: [plan, linux, macos]
+    if: needs.plan.outputs.release == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Check out the release notes only
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.plan.outputs.commit }}
+          persist-credentials: false
+          sparse-checkout: docs/releases
+          sparse-checkout-cone-mode: false
+
+      - name: Download the two tars
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: built
+
+      - name: Check, name and sum them
+        env:
+          TAG: ${{ needs.plan.outputs.tag }}
+          LINUX: ${{ needs.linux.outputs.tar_sha256 }}
+          MACOS: ${{ needs.macos.outputs.tar_sha256 }}
+        run: |
+          set -euo pipefail
+          check() { [ "$(sha256sum "$1" | cut -d' ' -f1)" = "$2" ] || { echo "$1 is not what its build job made" >&2; exit 1; }; }
+          check built/linux-x86_64/agent-inbox-linux-x86_64.tar "$LINUX"
+          check built/macos-arm64/agent-inbox-macos-arm64.tar "$MACOS"
+          mkdir dist
+          cp built/linux-x86_64/agent-inbox-linux-x86_64.tar "dist/agent-inbox-$TAG-linux-x86_64.tar"
+          cp built/macos-arm64/agent-inbox-macos-arm64.tar "dist/agent-inbox-$TAG-macos-arm64.tar"
+          (cd dist && sha256sum agent-inbox-*.tar > SHA256SUMS)
+          cat dist/SHA256SUMS
+
+      - name: Build provenance attestation for both tars
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/agent-inbox-*.tar
+
+      - name: Draft release (not public until published by hand)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.plan.outputs.tag }}
+        run: |
+          gh release create "$TAG" --draft --verify-tag --title "agent-inbox $TAG" \
+            --notes-file "docs/releases/$TAG.md" dist/agent-inbox-*.tar dist/SHA256SUMS
+          echo "draft release $TAG created; it stays a draft until it is published by hand"
