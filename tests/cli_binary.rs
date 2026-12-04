@@ -197,14 +197,50 @@ fn the_owner_terminal_and_standard_input_are_kept_apart() {
     bt = b.wait_for(bt, "T| 1. request ").1;
     b.type_terminal("show 1");
     let (header, next) = b.wait_for(bt, "T| Request ");
+    // The question the reply answers is shown, as untrusted data, before the reply.
+    let next = b
+        .wait_for(next, "T| Untrusted question from pairing-0001 (1 part(s))")
+        .1;
+    let next = b
+        .wait_for(
+            next,
+            "T|   | What is the invoice amount for the seed order?",
+        )
+        .1;
     bt = b.wait_for(next, &format!("T| 1. {BILLING}")).1;
     b.type_terminal(&format!("approve 1 {}", revision(&header)));
     bt = b.wait_for(bt, ": sent.").1;
-    a.wait_for(at, "T| * Reply to ");
+    at = a.wait_for(at, "T| * Reply to ").1;
+
+    // A second question in the same scope, which no fact answers: its review shows its own
+    // question, not the first one.
+    a.type_terminal("ask pairing-0001 billing.question example-garden-app");
+    a.wait_for(at, "T| Your question (one line):");
+    a.type_terminal("What colour is the synthetic barn?");
+    a.wait_for(at, "T| Asked as ");
+    bt = b
+        .wait_for(bt, "T| * A reply is waiting for your review. Type: held")
+        .1;
+    b.type_terminal("held");
+    bt = b.wait_for(bt, "T| 1. request ").1;
+    b.type_terminal("show 1");
+    let next = b.wait_for(bt, "T| Untrusted question from pairing-0001").1;
+    let (asked, next) = b.wait_for(next, "T|   | ");
+    assert_eq!(asked, "T|   | What colour is the synthetic barn?");
+    bt = b
+        .wait_for(
+            next,
+            "T| (no statements: the reply says that there are no facts)",
+        )
+        .1;
     let text = b.text();
     for line in text.lines().filter(|l| l.starts_with("O| ")) {
         assert!(
-            !line.contains(BILLING) && !line.contains("Revision ") && !line.contains("note:"),
+            !line.contains(BILLING)
+                && !line.contains("Revision ")
+                && !line.contains("note:")
+                && !line.contains("invoice amount")
+                && !line.contains("barn"),
             "the review reached standard output: {line}"
         );
     }

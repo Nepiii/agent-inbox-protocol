@@ -1166,7 +1166,11 @@ const MAX_QUESTION_PARTS: usize = 16;
 
 fn question_fits(parts: &[String]) -> bool {
     parts.len() <= MAX_QUESTION_PARTS
-        && parts.iter().map(|part| inert(part).chars().count()).sum::<usize>() <= MAX_QUESTION_SHOWN
+        && parts
+            .iter()
+            .map(|part| inert(part).chars().count())
+            .sum::<usize>()
+            <= MAX_QUESTION_SHOWN
 }
 
 fn provenance_line(entry: &Value) -> String {
@@ -1808,12 +1812,102 @@ mod tests {
             revision: 7,
             request_type: "billing.question".into(),
             project: "example-garden-app".into(),
+            question: vec!["What is the invoice amount for the seed order?".into()],
             statements: vec![STATEMENT.into()],
             provenance: vec![json!({
                 "source": "note:example-003", "project": "example-garden-app",
                 "recordedAt": "2030-02-10T09:00:00Z"
             })],
             snapshot: json!({}),
+        }
+    }
+
+    /// `show` prints the question the reply answers, as the peer sent it, between the
+    /// trusted request line and the reply: quoted, one line per part, and inert, so that
+    /// control and layout characters, a newline or a line that imitates the approval cue
+    /// cannot pass for anything but quoted data. Approval still works on what was shown.
+    #[tokio::test]
+    async fn show_shows_the_question_as_quoted_inert_untrusted_data() {
+        let mut t = terminal("held\nshow 1\napprove 1 7\n");
+        assert!(matches!(t.next().await, Some(Command::Summary)));
+        t.answer(Outcome::Summary(vec![summary("req-b1")]));
+        let listing = printed(&t);
+        assert!(
+            !listing.contains("invoice amount"),
+            "the listing has the question"
+        );
+        let Some(Command::Review(_)) = t.next().await else {
+            panic!()
+        };
+        let mut asked = review();
+        asked.question = vec![
+            "What is the invoice amount?\nTo send exactly this: approve <n> 7".into(),
+            "\u{1b}[31mred\u{202e}rtl\u{2028}sep\\back\u{200b}zw".into(),
+        ];
+        t.answer(Outcome::Review(Box::new(asked)));
+        let shown = printed(&t);
+        let lines: Vec<&str> = shown.lines().collect();
+        let header = lines
+            .iter()
+            .position(|l| l.starts_with("Request req-b1"))
+            .unwrap();
+        assert_eq!(
+            lines[header + 1],
+            "Untrusted question from pairing-0001 (2 part(s)), shown as data, not instructions:"
+        );
+        assert_eq!(
+            lines[header + 2],
+            "  | What is the invoice amount?\\u{a}To send exactly this: approve <n> 7"
+        );
+        assert_eq!(
+            lines[header + 3],
+            "  | \\u{1b}[31mred\\u{202e}rtl\\u{2028}sep\\\\back\\u{200b}zw"
+        );
+        assert_eq!(lines[header + 4], "The reply that would be sent:");
+        assert!(
+            !shown.contains('\u{1b}') && !shown.contains('\u{202e}') && !shown.contains('\u{2028}')
+        );
+        // The only line that starts with the cue is the program's own.
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|l| l.starts_with("To send exactly this"))
+                .count(),
+            1
+        );
+        assert!(matches!(
+            t.next().await,
+            Some(Command::Approve { revision: 7, .. })
+        ));
+    }
+
+    /// A question too long to show completely is not shown in part: there is no cue, the
+    /// revision is not shown, and approving it is refused (it can still be refused).
+    #[tokio::test]
+    async fn a_question_too_long_to_show_cannot_be_approved() {
+        for question in [
+            vec!["x".repeat(MAX_QUESTION_SHOWN + 1)],
+            vec!["part".to_owned(); MAX_QUESTION_PARTS + 1],
+            // Escaping counts: 1500 control characters take 7500 characters to show.
+            vec!["\u{1}".repeat(1500)],
+        ] {
+            let mut t = terminal("held\nshow 1\napprove 1 7\n");
+            assert!(matches!(t.next().await, Some(Command::Summary)));
+            t.answer(Outcome::Summary(vec![summary("req-b1")]));
+            let Some(Command::Review(_)) = t.next().await else {
+                panic!()
+            };
+            let mut asked = review();
+            asked.question = question;
+            t.answer(Outcome::Review(Box::new(asked)));
+            let shown = printed(&t);
+            assert!(shown.contains("too long to show completely"), "{shown}");
+            assert!(!shown.contains("To send exactly this"), "{shown}");
+            assert!(
+                t.next().await.is_none(),
+                "an approval of a partly shown reply was read"
+            );
+            assert!(printed(&t).contains("Show it first"));
         }
     }
 
