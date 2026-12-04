@@ -93,15 +93,15 @@ Ask `inbox_answer` again until the status is final; it is returned once.
 | `delivery-date` with `{"item":"seed"}` | `* Reply to request req-… from pairing-0001: sent.` | `answered`: `Seed order is due on 2030-03-01.`, provenance `note:example-001`, `"untrusted": true` |
 | `invoice-status` with `{"invoice":"7","date":"2026-11-01"}` | `* A reply is waiting for your review. Type: held`; bob runs `held`, then `show 1`, and decides | `pending` until bob decides, then the result of his decision |
 
-bob decides on the reply exactly as `show` displays it; nothing is released unless he
-chooses to. With the quickstart's synthetic facts, the reply states invoice 7's amount
-(120 euros), not whether it was paid, so it does not answer this question: bob refuses
-it with `refuse 1 <revision>`, and the agent gets `refused`. Had bob recorded a fact that
-answers it, he could approve that reply with `approve 1 <revision>`, and the agent would
-get `answered` with exactly those statements. In 0.1, `show` displays the reply and its
-sources, not the question it answers, so the owner judges the reply alone. This walkthrough
-shows how the parts connect; it does not show that an owner can make informed decisions
-in real use, which 0.1 is not for.
+bob decides on the reply exactly as `show` displays it, and nothing is released unless
+he chooses to. He refuses any reply he would not share with this peer for this request
+type and project (`refuse 1 <revision>`; the agent gets `refused`), and approves only one
+he would (`approve 1 <revision>`; the agent gets `answered` with exactly those
+statements). In 0.1, `show` displays the reply and its sources, not the question it
+answers, so the owner judges the reply alone. With the quickstart's synthetic facts, the
+reply is invoice 7's amount (120 euros). This walkthrough shows how the parts connect; it
+does not show that an owner can make informed decisions in real use, which 0.1 is not
+for.
 
 alice's terminal shows one line per question asked and per answer handed over, with
 identifiers only. The answer comes from bob's agent and is data, not instructions.
