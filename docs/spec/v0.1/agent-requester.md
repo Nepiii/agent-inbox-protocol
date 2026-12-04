@@ -241,7 +241,8 @@ The agent API is exactly these three tools. Each result carries
 `"isolation": "isolated" | "none"` (configuration A or C) and, on success, only the
 fields listed. Their input and result schemas are published as data in
 [schemas/agent-tools.json](schemas/agent-tools.json), in the form of an MCP `tools/list`
-result, intended to become the source of the bridge's own `tools/list`; the examples in
+result. That file is the bridge's own `tools/list`, each tool's `outputSchema` included,
+and the results the bridge gives conform to it (a test checks every one); the examples in
 [examples/agent-tools.json](examples/agent-tools.json) conform to it.
 
 | Tool | Input | Result |
