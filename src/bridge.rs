@@ -368,7 +368,7 @@ impl Mcp {
 /// (AR6). The process at the other end must run as `owner_uid` (AR3); if it does not, no
 /// call is sent and no result accepted. A broken connection ends the session; the next
 /// call connects and verifies again, as a new session.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub struct Socket {
     path: std::path::PathBuf,
     owner_uid: u32,
@@ -379,7 +379,7 @@ pub struct Socket {
     next_id: u64,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 impl Socket {
     pub fn new(path: std::path::PathBuf, owner_uid: u32) -> Self {
         Socket {
@@ -410,7 +410,7 @@ impl Socket {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 impl Upstream for Socket {
     fn call(&mut self, tool: &str, arguments: &Map<String, Value>) -> Option<Value> {
         self.connect()?;
@@ -790,7 +790,7 @@ mod tests {
         }
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn the_bridge_accepts_only_the_expected_owner() {
         assert!(Socket::owner_accepted(1000, 1000));

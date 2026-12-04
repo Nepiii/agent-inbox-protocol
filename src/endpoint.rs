@@ -4,8 +4,9 @@
 //! - AR2: the socket lies in a directory this process makes for its owner only, checked
 //!   like a store directory (`storedir::prepare_socket_dir`), at a path configured on
 //!   both sides. It is removed when the endpoint is dropped.
-//! - AR3: every connection's peer UID is read from the kernel (`SO_PEERCRED`) and must be
-//!   the configured harness UID; any other connection is closed with nothing sent.
+//! - AR3: every connection's peer UID is read from the kernel (`SO_PEERCRED` on Linux,
+//!   `getpeereid` on macOS) and must be the configured harness UID; any other connection
+//!   is closed with nothing sent.
 //! - AR1: each call is handed to the owner loop as an [`AgentCall`], one at a time; the
 //!   owner loop is the only holder of the store. This module never opens a store.
 //! - AR5: when the owner loop is gone, every call is answered `inbox-unavailable`.
@@ -53,9 +54,12 @@ type BeforeWrite = Option<Arc<dyn Fn(&'static str) + Send + Sync>>;
 
 /// The socket's name inside the endpoint directory.
 pub const SOCKET_NAME: &str = "inbox.sock";
-/// The longest socket path a Unix socket address holds on Linux (108 bytes, with the
-/// closing NUL).
+/// The longest socket path a Unix socket address holds: `sun_path` has 108 bytes on
+/// Linux and 104 on macOS, the closing NUL included.
+#[cfg(target_os = "linux")]
 pub const MAX_SOCKET_PATH: usize = 107;
+#[cfg(target_os = "macos")]
+pub const MAX_SOCKET_PATH: usize = 103;
 
 /// The socket path `dir` gives, if it fits a socket address. `run` checks this first,
 /// before the store is opened or any secret is asked for or used, so that an endpoint
@@ -101,7 +105,21 @@ impl Endpoint {
         dir: &Path,
         harness_uid: u32,
     ) -> Result<(Endpoint, tokio::sync::mpsc::UnboundedReceiver<AgentCall>), String> {
-        Self::serve_inner(dir, harness_uid, None)
+        Self::serve_inner(dir, harness_uid, harness_uid, None, false)
+    }
+
+    /// For tests only, and absent from a normal build: [`Endpoint::serve`] for the
+    /// current user, except that AR3 accepts a connection only from a peer whose
+    /// kernel-recorded UID is `expected_peer`. The peer's UID is still read from the
+    /// kernel; this only lets a test with one account see a mismatch refused.
+    #[cfg(feature = "test-support")]
+    pub fn serve_with_expected_peer(
+        dir: &Path,
+        expected_peer: u32,
+    ) -> Result<(Endpoint, tokio::sync::mpsc::UnboundedReceiver<AgentCall>), String> {
+        // SAFETY: `geteuid` has no preconditions and cannot fail.
+        let me = unsafe { libc::geteuid() };
+        Self::serve_inner(dir, me, expected_peer, None, false)
     }
 
     /// For tests only, and absent from a normal build: [`Endpoint::serve`], with
@@ -112,13 +130,28 @@ impl Endpoint {
         harness_uid: u32,
         barrier: Arc<dyn Fn(&'static str) + Send + Sync>,
     ) -> Result<(Endpoint, tokio::sync::mpsc::UnboundedReceiver<AgentCall>), String> {
-        Self::serve_inner(dir, harness_uid, Some(barrier))
+        Self::serve_inner(dir, harness_uid, harness_uid, Some(barrier), false)
+    }
+
+    /// For tests only, and absent from a normal build: [`Endpoint::serve`] for the
+    /// current user, except that setting up each connection's close watcher fails (on
+    /// macOS, by registering a descriptor that is not open, so the kernel refuses it).
+    /// Every connection must then be refused before it is admitted.
+    #[cfg(feature = "test-support")]
+    pub fn serve_with_failing_watcher(
+        dir: &Path,
+    ) -> Result<(Endpoint, tokio::sync::mpsc::UnboundedReceiver<AgentCall>), String> {
+        // SAFETY: `geteuid` has no preconditions and cannot fail.
+        let me = unsafe { libc::geteuid() };
+        Self::serve_inner(dir, me, me, None, true)
     }
 
     fn serve_inner(
         dir: &Path,
         harness_uid: u32,
+        accepted_peer: u32,
         before_write: BeforeWrite,
+        failing_watcher: bool,
     ) -> Result<(Endpoint, tokio::sync::mpsc::UnboundedReceiver<AgentCall>), String> {
         // SAFETY: `geteuid` has no preconditions and cannot fail.
         let me = unsafe { libc::geteuid() };
@@ -144,7 +177,17 @@ impl Endpoint {
         let (calls, received) = tokio::sync::mpsc::unbounded_channel();
         let stop = Arc::new(AtomicBool::new(false));
         let stopped = stop.clone();
-        std::thread::spawn(move || accept(listener, harness_uid, calls, stopped, before_write));
+        std::thread::spawn(move || {
+            accept(
+                listener,
+                harness_uid,
+                accepted_peer,
+                calls,
+                stopped,
+                before_write,
+                failing_watcher,
+            )
+        });
         Ok((
             Endpoint {
                 socket,
@@ -169,6 +212,7 @@ impl Drop for Endpoint {
 
 /// The UID of the process at the other end of `stream`, as the kernel recorded it when
 /// the connection was made (`SO_PEERCRED`, Linux).
+#[cfg(target_os = "linux")]
 pub fn peer_uid(stream: &UnixStream) -> std::io::Result<u32> {
     use std::os::fd::AsRawFd;
     let mut cred = libc::ucred {
@@ -194,6 +238,20 @@ pub fn peer_uid(stream: &UnixStream) -> std::io::Result<u32> {
     Ok(cred.uid)
 }
 
+/// The effective UID of the process at the other end of `stream`, as the kernel recorded
+/// it when the connection was made (`getpeereid`, macOS).
+#[cfg(target_os = "macos")]
+pub fn peer_uid(stream: &UnixStream) -> std::io::Result<u32> {
+    use std::os::fd::AsRawFd;
+    let (mut uid, mut gid): (libc::uid_t, libc::gid_t) = (0, 0);
+    // SAFETY: `uid` and `gid` are valid for writes, and the file descriptor belongs to
+    // `stream` for the duration of the call.
+    if unsafe { libc::getpeereid(stream.as_raw_fd(), &mut uid, &mut gid) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(uid)
+}
+
 /// The decision of AR3 on the owner's side: only the configured harness account.
 pub fn caller_accepted(peer: u32, harness_uid: u32) -> bool {
     peer == harness_uid
@@ -202,9 +260,11 @@ pub fn caller_accepted(peer: u32, harness_uid: u32) -> bool {
 fn accept(
     listener: UnixListener,
     harness_uid: u32,
+    accepted_peer: u32,
     calls: tokio::sync::mpsc::UnboundedSender<AgentCall>,
     stop: Arc<AtomicBool>,
     before_write: BeforeWrite,
+    failing_watcher: bool,
 ) {
     let sessions = AtomicU64::new(0);
     let open = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -219,7 +279,7 @@ fn accept(
         };
         // AR3: a connection from any other account gets no tool and no information.
         match peer_uid(&stream) {
-            Ok(uid) if caller_accepted(uid, harness_uid) => {}
+            Ok(uid) if caller_accepted(uid, accepted_peer) => {}
             _ => continue,
         }
         // Bounded: a further session is closed at once.
@@ -231,7 +291,9 @@ fn accept(
         {
             continue;
         }
-        let Ok(watched) = stream.try_clone() else {
+        // AR6: the close watcher is set up before the session is admitted. If it cannot
+        // be, the connection is refused: no opening, no call, nothing written.
+        let Ok(watch) = Watch::new(&stream, failing_watcher) else {
             continue;
         };
         let session = sessions.fetch_add(1, Ordering::SeqCst) + 1;
@@ -267,8 +329,12 @@ fn accept(
         };
         let end_watched = end.clone();
         std::thread::spawn(move || {
-            wait_for_close(&watched);
+            watch.wait();
+            // Whatever ended the wait (the close, or a failure of the watcher after it
+            // was set up), the session ends, once, and its connection with it: nothing
+            // more is read from it or written to it.
             end_watched();
+            watch.shut();
         });
         let calls = calls.clone();
         let stop = stop.clone();
@@ -289,23 +355,126 @@ fn accept(
     }
 }
 
-/// Returns when the other end has closed the connection (or it failed). Data waiting to
-/// be read does not wake it: only the close.
-fn wait_for_close(stream: &UnixStream) {
-    use std::os::fd::AsRawFd;
-    let mut fd = libc::pollfd {
-        fd: stream.as_raw_fd(),
-        events: libc::POLLRDHUP,
-        revents: 0,
-    };
-    loop {
-        // SAFETY: one valid `pollfd`, for the duration of the call.
-        let n = unsafe { libc::poll(&mut fd, 1, -1) };
-        if n > 0
-            || (n < 0 && std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted)
-        {
-            return;
+/// The close watcher of one connection (AR6), set up before its session is admitted.
+/// Data waiting to be read never ends its wait: only the close (or a failure).
+struct Watch {
+    stream: UnixStream,
+    /// macOS: the kernel queue holding the connection's read filter.
+    #[cfg(target_os = "macos")]
+    queue: std::os::fd::OwnedFd,
+}
+
+impl Watch {
+    /// Linux: `POLLRDHUP` needs nothing registered; only the connection is duplicated.
+    #[cfg(target_os = "linux")]
+    fn new(stream: &UnixStream, failing: bool) -> std::io::Result<Watch> {
+        if failing {
+            return Err(std::io::Error::other("the watcher was made to fail"));
         }
+        Ok(Watch {
+            stream: stream.try_clone()?,
+        })
+    }
+
+    /// macOS: a kernel queue with an edge-triggered read filter (`EV_CLEAR`) on the
+    /// connection, registered here, so that a failure refuses the connection.
+    #[cfg(target_os = "macos")]
+    fn new(stream: &UnixStream, failing: bool) -> std::io::Result<Watch> {
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        let stream = stream.try_clone()?;
+        // SAFETY: `kqueue` has no preconditions.
+        let raw = unsafe { libc::kqueue() };
+        if raw < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: `raw` was just opened here and is owned by nothing else.
+        let queue = unsafe { OwnedFd::from_raw_fd(raw) };
+        // A test can make registration fail for real: a descriptor that is not open.
+        let ident = if failing { -1 } else { stream.as_raw_fd() };
+        let watch = libc::kevent {
+            ident: ident as libc::uintptr_t,
+            filter: libc::EVFILT_READ,
+            flags: libc::EV_ADD | libc::EV_CLEAR,
+            fflags: 0,
+            data: 0,
+            udata: std::ptr::null_mut(),
+        };
+        // SAFETY: one valid change and no event list; both descriptors stay open.
+        let added = unsafe {
+            libc::kevent(
+                queue.as_raw_fd(),
+                &watch,
+                1,
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null(),
+            )
+        };
+        if added != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(Watch { stream, queue })
+    }
+
+    /// Returns when the other end has closed the connection, or the wait failed.
+    #[cfg(target_os = "linux")]
+    fn wait(&self) {
+        use std::os::fd::AsRawFd;
+        let mut fd = libc::pollfd {
+            fd: self.stream.as_raw_fd(),
+            events: libc::POLLRDHUP,
+            revents: 0,
+        };
+        loop {
+            // SAFETY: one valid `pollfd`, for the duration of the call.
+            let n = unsafe { libc::poll(&mut fd, 1, -1) };
+            if n > 0
+                || (n < 0
+                    && std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted)
+            {
+                return;
+            }
+        }
+    }
+
+    /// Returns when the other end has closed the connection (`EV_EOF`), or on an error.
+    /// Unread data wakes the edge-triggered filter once; the wait then goes on, without
+    /// reading and without spinning, until the next change.
+    #[cfg(target_os = "macos")]
+    fn wait(&self) {
+        use std::os::fd::AsRawFd;
+        loop {
+            let mut seen = libc::kevent {
+                ident: 0,
+                filter: 0,
+                flags: 0,
+                fflags: 0,
+                data: 0,
+                udata: std::ptr::null_mut(),
+            };
+            // SAFETY: room for one event, no changes and no timeout.
+            let n = unsafe {
+                libc::kevent(
+                    self.queue.as_raw_fd(),
+                    std::ptr::null(),
+                    0,
+                    &mut seen,
+                    1,
+                    std::ptr::null(),
+                )
+            };
+            if n < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            if n < 0 || (n > 0 && seen.flags & (libc::EV_EOF | libc::EV_ERROR) != 0) {
+                return;
+            }
+        }
+    }
+
+    /// Ends the connection both ways.
+    fn shut(&self) {
+        let _ = self.stream.shutdown(std::net::Shutdown::Both);
     }
 }
 
@@ -587,7 +756,8 @@ fn result(reply: AgentReply) -> Value {
 mod tests {
     use super::*;
 
-    /// 107 bytes fit, 108 do not; a relative directory is measured as its absolute path.
+    /// `MAX_SOCKET_PATH` bytes fit (107 on Linux, 103 on macOS), one more does not; a
+    /// relative directory is measured as its absolute path.
     #[test]
     fn a_socket_path_must_fit_a_socket_address() {
         let fits = format!(
@@ -600,7 +770,10 @@ mod tests {
         let refused = socket_path(Path::new(&over)).unwrap_err();
         assert_eq!(
             refused,
-            "its socket path would be 108 bytes, and at most 107 fit. Choose a shorter directory."
+            format!(
+                "its socket path would be {} bytes, and at most {MAX_SOCKET_PATH} fit. Choose a shorter directory.",
+                MAX_SOCKET_PATH + 1
+            )
         );
         // A relative directory is measured as the absolute path the socket gets: here the
         // relative part alone fits, and the working directory's prefix is what crosses.

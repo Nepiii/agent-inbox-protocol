@@ -42,7 +42,7 @@ pub mod agent;
 pub mod bridge;
 pub mod cli;
 pub mod digest;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod endpoint;
 pub mod envelope;
 pub mod inbox;

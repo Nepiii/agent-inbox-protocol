@@ -3,11 +3,13 @@
 # tests that apply on macOS, the release program, checks of that program, and a tar that
 # holds only it. Run by CI on GitHub's arm64 macOS runner (.github/workflows/macos.yml).
 #
-# On macOS the program runs the owner's side only (`init`, `pair`, `run`): the agent
-# endpoint and the MCP bridge are Linux-only (#68), and the relay stays on Linux. The tests
-# here are the ones that do not need the Linux relay or its sandbox: the library's own,
-# the owner runtime, retrieval and release, the bundled SQLite's version and the secret
-# prompt on a real terminal. The path between two machines is tested in #48, not here.
+# On macOS the program runs the owner's side only (`init`, `pair`, `run`): the program's
+# agent endpoint and MCP bridge are not enabled there yet (#68), and the relay stays on
+# Linux. The tests here are the ones that do not need the Linux relay or its sandbox: the
+# library's own, the owner runtime (with the agent endpoint over real sockets), the
+# endpoint itself (disconnects, peer credentials, path bound, links, access-control
+# lists), retrieval and release, the bundled SQLite's version and the secret prompt on a
+# real terminal. The path between two machines is tested in #48, not here.
 #
 # The SHA-256 printed here is of the program this job built. It lets whoever downloads
 # the artifact check that what they have is what this job made; it is not a signature,
@@ -35,17 +37,18 @@ export MACOSX_DEPLOYMENT_TARGET=14.0
 echo "== toolchain"
 scripts/dev-toolchain.sh
 
-# Every suite listed runs, and runs tests: five suites (the library and four test files),
-# each with tests passed and none ignored or filtered out.
+# Every suite listed runs, and runs tests: six suites (the library and five test files),
+# each with tests passed and none ignored or filtered out. The test-only seams they use
+# are checked absent from the release program below.
 echo "== tests that apply on macOS"
 suites=target/macos-tests.txt
 mkdir -p target
-scripts/cargo.sh test --locked --lib --test owner --test inbox --test release --test cli_prompt 2>&1 \
+scripts/cargo.sh test --locked --features test-support --lib --test owner --test endpoint --test inbox --test release --test cli_prompt 2>&1 \
   | tee "$suites"
 results="$(grep -E '^test result: ' "$suites" || true)"
-[ "$(printf '%s\n' "$results" | grep -c '^test result: ok\. [1-9][0-9]* passed; 0 failed; 0 ignored; 0 measured; 0 filtered out')" = 5 ] \
-  && [ "$(printf '%s\n' "$results" | grep -c .)" = 5 ] \
-  || fail "not all five suites ran tests with none ignored or filtered out"
+[ "$(printf '%s\n' "$results" | grep -c '^test result: ok\. [1-9][0-9]* passed; 0 failed; 0 ignored; 0 measured; 0 filtered out')" = 6 ] \
+  && [ "$(printf '%s\n' "$results" | grep -c .)" = 6 ] \
+  || fail "not all six suites ran tests with none ignored or filtered out"
 scripts/cargo.sh test --locked --features test-support --test sqlite_version -- --nocapture 2>/dev/null \
   | grep -E '^linked SQLite ' || fail "the linked SQLite version was not reported"
 
