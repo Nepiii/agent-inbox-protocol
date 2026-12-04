@@ -1131,15 +1131,34 @@ pub(crate) fn inert(text: &str) -> String {
             c,
             '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{200e}' | '\u{200f}' | '\u{61c}'
         );
+        // Characters that change layout or are invisible: line and paragraph separators,
+        // zero-width characters and joiners, invisible operators, the BOM, the soft
+        // hyphen, interlinear annotations and tag characters.
+        let format = matches!(
+            c,
+            '\u{2028}' | '\u{2029}' | '\u{200b}'..='\u{200d}' | '\u{2060}'..='\u{2064}'
+                | '\u{feff}' | '\u{ad}' | '\u{180e}' | '\u{fff9}'..='\u{fffb}'
+                | '\u{e0001}' | '\u{e0020}'..='\u{e007f}'
+        );
         if c == '\\' {
             shown.push_str("\\\\");
-        } else if c.is_control() || bidi {
+        } else if c.is_control() || bidi || format {
             shown.push_str(&format!("\\u{{{:x}}}", c as u32));
         } else {
             shown.push(c);
         }
     }
     shown
+}
+
+/// The most of a question `show` displays, after `inert`, and the most parts. A question
+/// beyond either is not shown in part: its reply cannot be approved (A1).
+const MAX_QUESTION_SHOWN: usize = 4000;
+const MAX_QUESTION_PARTS: usize = 16;
+
+fn question_fits(parts: &[String]) -> bool {
+    parts.len() <= MAX_QUESTION_PARTS
+        && parts.iter().map(|part| inert(part).chars().count()).sum::<usize>() <= MAX_QUESTION_SHOWN
 }
 
 fn provenance_line(entry: &Value) -> String {
@@ -1198,6 +1217,29 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                     inert(&review.project),
                     review.revision
                 ));
+                // The question, as the peer sent it: untrusted data, quoted, one inert line
+                // per part (A1). If it cannot be shown completely, nothing of this review
+                // counts as shown, so it cannot be approved; it can still be refused.
+                let fits = question_fits(&review.question);
+                complete &= self.said(format!(
+                    "Untrusted question from {} ({} part(s)), shown as data, not instructions:",
+                    inert(&review.key.pairing_id),
+                    review.question.len()
+                ));
+                if !fits {
+                    self.say(format!(
+                        "  (too long to show completely: at most {MAX_QUESTION_SHOWN} characters in \
+                         {MAX_QUESTION_PARTS} parts. It cannot be approved; it can be refused.)"
+                    ));
+                    complete = false;
+                } else if review.question.iter().all(|part| part.is_empty()) {
+                    complete &= self.said("  | (the question has no text)");
+                } else {
+                    for part in &review.question {
+                        complete &= self.said(format!("  | {}", inert(part)));
+                    }
+                }
+                complete &= self.said("The reply that would be sent:");
                 for (n, statement) in review.statements.iter().enumerate() {
                     complete &= self.said(format!("{}. {}", n + 1, inert(statement)));
                     if let Some(entry) = review.provenance.get(n) {
@@ -1208,10 +1250,12 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                     complete &=
                         self.said("(no statements: the reply says that there are no facts)");
                 }
-                complete &= self.said(format!(
-                    "To send exactly this: approve <n> {}",
-                    review.revision
-                ));
+                if fits {
+                    complete &= self.said(format!(
+                        "To send exactly this: approve <n> {}",
+                        review.revision
+                    ));
+                }
                 self.shown.retain(|(key, _)| *key != review.key);
                 if complete {
                     self.shown.insert((review.key.clone(), review.revision));

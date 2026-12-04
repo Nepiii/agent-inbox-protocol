@@ -291,6 +291,9 @@ pub struct Review {
     pub revision: u64,
     pub request_type: String,
     pub project: String,
+    /// The question the reply answers, as admitted from the peer: untrusted data, shown
+    /// to the owner with the reply (A1), and nowhere else.
+    pub question: Vec<String>,
     pub statements: Vec<String>,
     pub provenance: Vec<Value>,
     /// The exact `task` that would be sent.
@@ -940,6 +943,7 @@ impl Desk {
             revision: held.revision,
             request_type: held.item.request_type.clone(),
             project: held.item.project.clone(),
+            question: held.item.question.parts().to_vec(),
             statements: texts
                 .iter()
                 .filter_map(|p| p["text"].as_str().map(str::to_owned))
@@ -1229,6 +1233,9 @@ mod tests {
                 outcome: Outcome::Answer,
                 snapshot,
                 decision: Decision::Auto,
+                question: crate::inbox::AskedQuestion(vec![
+                    "When is the seed order due?".into(),
+                ]),
             },
         }
     }

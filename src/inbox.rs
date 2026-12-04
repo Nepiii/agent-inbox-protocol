@@ -639,6 +639,28 @@ pub struct ReleaseItem {
     pub(crate) snapshot: Value,
     /// The effective decision (8.1) at composition: `Auto` or `NeedsApproval`.
     pub(crate) decision: Decision,
+    /// The question this reply answers, as admitted, for the owner's review only (A1).
+    /// Kept in memory with the held item and discarded with it; never sent, stored or
+    /// written anywhere else.
+    pub(crate) question: AskedQuestion,
+}
+
+/// The question a held reply answers: the request's text parts exactly as admitted from
+/// the peer. Untrusted data. Its `Debug` shows only the number of parts, so that the
+/// text cannot reach a log or an error by accident.
+#[derive(Clone, Default, PartialEq)]
+pub struct AskedQuestion(pub(crate) Vec<String>);
+
+impl AskedQuestion {
+    pub fn parts(&self) -> &[String] {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for AskedQuestion {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "AskedQuestion({} part(s), withheld)", self.0.len())
+    }
 }
 
 impl ReleaseItem {
@@ -849,6 +871,7 @@ impl<F: FactSource, R: Rules> Responder<'_, F, R> {
             outcome,
             snapshot: task,
             decision,
+            question: AskedQuestion(request.parts),
         }))
     }
 }
@@ -885,7 +908,11 @@ struct Request {
     project: String,
     created_at: OffsetDateTime,
     expires_at: OffsetDateTime,
+    /// The question's text parts joined, for matching facts only (F3).
     question: String,
+    /// The question's text parts exactly as admitted, with their boundaries: shown to the
+    /// owner, as untrusted data, when a reply to it is held for review (A1).
+    parts: Vec<String>,
 }
 
 impl Request {
@@ -909,8 +936,11 @@ impl Request {
         let expires_at = OffsetDateTime::parse(ext["expiresAt"].as_str()?, &Rfc3339).ok()?;
         let parts = message.get("parts")?.as_array()?;
         let mut question = String::new();
+        let mut texts = Vec::with_capacity(parts.len());
         for part in parts {
-            question.push_str(part.get("text")?.as_str()?);
+            let text = part.get("text")?.as_str()?;
+            texts.push(text.to_owned());
+            question.push_str(text);
             question.push(' ');
         }
         Some(Self {
@@ -920,6 +950,7 @@ impl Request {
             created_at,
             expires_at,
             question,
+            parts: texts,
         })
     }
 
