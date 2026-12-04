@@ -50,7 +50,9 @@ On first use it installs the pinned relay (Tuwunel), downloaded from its GitHub
 releases (`github.com/matrix-construct/tuwunel`) and checked against its pinned SHA-256.
 It prints a warning that open registration is enabled, which is expected for this local
 relay, then `local relay ready: http://127.0.0.1:8008 ...`. Ctrl-C stops it.
-`scripts/dev-relay.sh reset`, while it is stopped, deletes its accounts and data.
+`scripts/dev-relay.sh reset`, while it is stopped, deletes its accounts and data. If port
+8008 is taken, it says so: choose another with `--port <n>`, and use that port in the
+`--relay` address below.
 
 If it refuses to start because of its install, it changes nothing and prints a read-only
 `stat` check of the paths involved and your choices: if those files are yours and
@@ -81,15 +83,18 @@ Each prints `Created the agent of @alice:relay.test.` (or bob). The directory ho
    `Paste the acceptance, then press Enter:`; after the acceptance (and her secrets) it
    prints `Paired as pairing-0001.`
 
-`pairing-0001` is the pairing ID: rules and commands refer to it.
+`pairing-0001` is the pairing ID: rules and commands refer to it. Each side numbers its
+own pairings, counting up, so the two sides' IDs can differ (for example after pairing
+again); a rule names the ID that its own side printed.
 
 ## 5. bob's rules and facts
 
 Edit these before bob's `run`, which reads them when it starts.
 
 - `<dir-b>/rules.json`: the three rules of
-  [the example rules](../spec/v0.1/examples/rules.json), which already name
-  `"peer": "pairing-0001"` (copy the file as it is):
+  [the example rules](../spec/v0.1/examples/rules.json), which name
+  `"peer": "pairing-0001"`: copy the file as it is if bob's `pair accept` printed
+  `pairing-0001`, otherwise change it to the ID it printed:
   `fact.lookup` automatic, `billing.question` needs approval, `activity.query` refused.
 - `<dir-b>/facts.json`, synthetic records:
 
@@ -156,6 +161,9 @@ Each `ask` prints `Your question (one line):`; type the question shown.
 
 `<n>` in `show`, `approve` and `refuse` is the number in the latest `held` listing, so
 type `held` again after a new alert.
+
+An AI agent can ask in alice's place through the MCP bridge, within grants she makes:
+[quickstart for an AI agent](agent-quickstart.md).
 
 ## What this does not show
 

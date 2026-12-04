@@ -27,6 +27,8 @@ export const DOC_GROUPS: DocGroup[] = [
         description: 'What the Agent Inbox Protocol 0.1 draft is designed to do, who it is for, and how it relates to A2A and ACP.' },
       { file: 'docs/guide/quickstart.md', id: 'quickstart', label: 'Quickstart',
         description: 'Two owners and a local relay, step by step: build, pair, write rules and facts, ask, approve and refuse. Local pilot with synthetic data only.' },
+      { file: 'docs/guide/agent-quickstart.md', id: 'agent-quickstart', label: 'Quickstart for an AI agent',
+        description: 'An AI agent asks through the MCP bridge: templates, grants, the bridge command, the JSON-RPC messages, an automatic answer and one the owner decides on.' },
     ],
   },
   {
