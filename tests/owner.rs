@@ -2328,7 +2328,8 @@ mod over_the_socket {
     }
 
     fn me() -> u32 {
-        std::os::unix::fs::MetadataExt::uid(&std::fs::metadata("/proc/self").unwrap())
+        // SAFETY: `geteuid` has no preconditions and cannot fail.
+        unsafe { libc::geteuid() }
     }
 
     /// A bench whose owner serves a real endpoint, for the current user (configuration C).
