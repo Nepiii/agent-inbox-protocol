@@ -179,9 +179,10 @@ while time.monotonic() < end:
         if not chunk:
             break
         seen += chunk
-        # A prompt ("Store passphrase: ", "Paste the invite, then press Enter:"), not
-        # a message that only names the passphrase variable.
-        if b"passphrase:" in seen.lower() or b"paste the" in seen.lower():
+        # A whole prompt ("Store passphrase: ", "Paste the invite, then press Enter:"),
+        # not a message that only names the passphrase variable, and not the first part
+        # of a prompt that arrived in two reads.
+        if b"passphrase:" in seen.lower() or b"then press enter:" in seen.lower():
             break
     done, st = os.waitpid(pid, os.WNOHANG)
     if done:

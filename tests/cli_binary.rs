@@ -315,7 +315,9 @@ fn a_stalled_standard_output_never_holds_up_the_owner() {
         "--agent-endpoint",
         endpoint.to_str().unwrap(),
     ]));
-    let at = a.wait_for(0, "T| agent-inbox is running.").1;
+    // The endpoint line is printed once its socket is bound ("agent-inbox is running"
+    // comes before the endpoint is served).
+    let at = a.wait_for(0, "T| Agent endpoint: ").1;
     assert!(socket.exists(), "the endpoint did not start");
 
     // Standard output stops being read; the machine input is flooded far past what the
