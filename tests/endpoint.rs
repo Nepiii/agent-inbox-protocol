@@ -368,6 +368,14 @@ fn final_status(
 /// owner ends its permission (the gate is revoked, as ending, expiring or revoking does),
 /// or the bridge closes. No content is written and nothing is reported as handed off.
 /// Control: with the permission kept, the content is written and confirmed.
+///
+/// The close is a real one (every descriptor of the bridge's end gone, as when it
+/// exits), and the barrier is released only once the endpoint has seen it (`Ended`).
+/// With no owner loop here, nothing revokes the gate at the session's end, so the
+/// write begins and fails on the closed connection: this case pins H3's "a write that
+/// began and failed is not handed off" (`Undelivered`), the same on every platform. The
+/// owner loop's revocation at a session's end, and its other ends, are tested in
+/// `tests/owner.rs` (`an_end_before_the_write_begins_sends_no_content`).
 #[test]
 fn nothing_is_written_once_the_permission_ends_before_the_write() {
     use std::sync::{Arc, Barrier};
@@ -386,9 +394,11 @@ fn nothing_is_written_once_the_permission_ends_before_the_write() {
             }),
         )
         .unwrap();
-        let mut c = Client::connect(&endpoint);
+        let mut c = Some(Client::connect(&endpoint));
         let _opened = calls.blocking_recv().unwrap();
-        c.out
+        c.as_mut()
+            .unwrap()
+            .out
             .write_all(b"{\"id\":1,\"tool\":\"inbox_answer\",\"arguments\":{\"handle\":\"h-9\"}}\n")
             .unwrap();
         let waiting = calls.blocking_recv().unwrap();
@@ -411,16 +421,18 @@ fn nothing_is_written_once_the_permission_ends_before_the_write() {
                     !owner_side.begin(time::OffsetDateTime::now_utc() + time::Duration::hours(2))
                 );
             }
-            "closed" => drop(
-                c.out
-                    .try_clone()
-                    .map(|s| s.shutdown(std::net::Shutdown::Both)),
-            ),
+            "closed" => {
+                drop(c.take());
+                let ended = recv_within(&mut calls, BOUND).expect("the close was not seen");
+                assert!(matches!(ended.request, AgentRequest::Ended));
+            }
             _ => {}
         }
         release.wait();
         let mut reply = String::new();
-        let _ = c.lines.read_line(&mut reply);
+        if let Some(c) = c.as_mut() {
+            let _ = c.lines.read_line(&mut reply);
+        }
         let later: Vec<AgentRequest> = std::iter::from_fn(|| {
             calls
                 .blocking_recv()
@@ -452,10 +464,11 @@ fn nothing_is_written_once_the_permission_ends_before_the_write() {
                 ));
             }
             _ => {
-                assert!(!reply.contains("SYNTHETIC-ANSWER-MARKER"));
+                assert!(reply.is_empty(), "read after the close: {reply}");
                 assert!(
-                    !matches!(later.first(), Some(AgentRequest::Delivered { .. })),
-                    "a closed bridge was reported as handed off"
+                    matches!(later.first(), Some(AgentRequest::Undelivered { .. })),
+                    "a closed bridge's answer was not reported as not handed off: {:?}",
+                    later.first().map(std::mem::discriminant)
                 );
             }
         }
