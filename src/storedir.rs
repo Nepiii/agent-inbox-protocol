@@ -151,10 +151,22 @@ pub(crate) fn prepare_socket_dir(
     dir: &Path,
     socket_name: &str,
 ) -> Result<(PathBuf, std::fs::File), String> {
-    use std::os::unix::fs::FileTypeExt;
     // SAFETY: `geteuid` has no preconditions and cannot fail.
     let me = unsafe { libc::geteuid() };
-    let owner_of: OwnerOf<'_> = &|_, meta| meta.uid();
+    prepare_socket_dir_as(dir, socket_name, me, &|_, meta| meta.uid())
+}
+
+/// [`prepare_socket_dir`], with who owns what as `owner_of` says: always the real owner,
+/// except in tests. Every check of the path and of the directories above it is made
+/// before the directory is locked or anything in it is touched.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn prepare_socket_dir_as(
+    dir: &Path,
+    socket_name: &str,
+    me: u32,
+    owner_of: OwnerOf<'_>,
+) -> Result<(PathBuf, std::fs::File), String> {
+    use std::os::unix::fs::FileTypeExt;
     let shown = |path: &Path, e: std::io::Error| format!("{}: {e}", path.display());
     let absolute = std::path::absolute(dir).map_err(|e| shown(dir, e))?;
     if absolute
@@ -191,7 +203,7 @@ pub(crate) fn prepare_socket_dir(
             .map_err(|e| shown(&absolute, e))?;
     }
     let own = std::fs::symlink_metadata(&absolute).map_err(|e| shown(&absolute, e))?;
-    if !own.is_dir() || own.uid() != me {
+    if !own.is_dir() || owner_of(&absolute, &own) != me {
         return Err(format!(
             "{} is not a directory of the current user",
             absolute.display()
@@ -204,6 +216,9 @@ pub(crate) fn prepare_socket_dir(
             own.mode() & 0o7777
         ));
     }
+    // The directories above it, by owner and mode and (macOS) access-control list, all
+    // before the lock and before anything in it is removed.
+    check_above(&above(&absolute, owner_of)?, me)?;
     #[cfg(target_os = "macos")]
     no_access_granted(&absolute)?;
     let lock = std::fs::File::open(&absolute).map_err(|e| shown(&absolute, e))?;
@@ -222,7 +237,7 @@ pub(crate) fn prepare_socket_dir(
         let meta = std::fs::symlink_metadata(&path).map_err(|e| shown(&path, e))?;
         let stale_socket = path.file_name().is_some_and(|n| n == socket_name)
             && meta.file_type().is_socket()
-            && meta.uid() == me;
+            && owner_of(&path, &meta) == me;
         if !stale_socket {
             return Err(format!(
                 "{} holds something other than its own socket: {}",
@@ -232,7 +247,6 @@ pub(crate) fn prepare_socket_dir(
         }
         std::fs::remove_file(&path).map_err(|e| shown(&path, e))?;
     }
-    check_above(&above(&absolute, owner_of)?, me)?;
     Ok((absolute, lock))
 }
 
@@ -793,6 +807,56 @@ mod tests {
         let mut theirs = shielded;
         theirs[2] = ("/home/u", other, 0o700);
         assert!(check_above(&chain(&theirs), me).is_err());
+    }
+
+    /// An existing endpoint directory holding a stale socket, below a directory others
+    /// can write to, is refused before it is locked or anything in it is touched: the
+    /// socket is left where it is. Nothing above `root` may shield it here: those
+    /// directories are reported as root's (as in the store test above). Control: with
+    /// the parent private to the user, the same directory is accepted and the stale
+    /// socket replaced.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn an_endpoint_under_an_unsafe_parent_is_refused_before_anything_is_touched() {
+        // In the system's temporary directory (its real path), whose parents are safe on
+        // every machine, so that the control below does not depend on how the checkout's
+        // directories are set; and short, so that the socket's path fits an address.
+        let root = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("sd{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let owner_of = |path: &Path, meta: &std::fs::Metadata| {
+            if root.starts_with(path) && path != root {
+                0
+            } else {
+                meta.uid()
+            }
+        };
+        chmod(&root, 0o755);
+        let parent = root.join("p");
+        let endpoint = parent.join("e");
+        std::fs::create_dir_all(&endpoint).unwrap();
+        chmod(&endpoint, 0o700);
+        let socket = endpoint.join("inbox.sock");
+        drop(std::os::unix::net::UnixListener::bind(&socket).unwrap());
+        let inode = |p: &Path| std::fs::symlink_metadata(p).unwrap().ino();
+        let before = inode(&socket);
+
+        chmod(&parent, 0o777);
+        let refused = prepare_socket_dir_as(&endpoint, "inbox.sock", me(), &owner_of).err();
+        chmod(&parent, 0o700);
+        let refused = refused.expect("an endpoint under a world-writable parent was accepted");
+        assert!(refused.contains("writable by group or others"), "{refused}");
+        assert_eq!(inode(&socket), before, "the stale socket was touched");
+
+        // Control: a private parent shields it; the stale socket is replaced.
+        let (dir, _lock) = prepare_socket_dir_as(&endpoint, "inbox.sock", me(), &owner_of).unwrap();
+        assert_eq!(dir, endpoint);
+        assert!(!socket.exists(), "the stale socket was not removed");
+        chmod(&root, 0o700);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// A store of the current user with one file in it that another user owns is

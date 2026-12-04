@@ -105,7 +105,7 @@ impl Endpoint {
         dir: &Path,
         harness_uid: u32,
     ) -> Result<(Endpoint, tokio::sync::mpsc::UnboundedReceiver<AgentCall>), String> {
-        Self::serve_inner(dir, harness_uid, harness_uid, None)
+        Self::serve_inner(dir, harness_uid, harness_uid, None, false)
     }
 
     /// For tests only, and absent from a normal build: [`Endpoint::serve`] for the
@@ -119,7 +119,7 @@ impl Endpoint {
     ) -> Result<(Endpoint, tokio::sync::mpsc::UnboundedReceiver<AgentCall>), String> {
         // SAFETY: `geteuid` has no preconditions and cannot fail.
         let me = unsafe { libc::geteuid() };
-        Self::serve_inner(dir, me, expected_peer, None)
+        Self::serve_inner(dir, me, expected_peer, None, false)
     }
 
     /// For tests only, and absent from a normal build: [`Endpoint::serve`], with
@@ -130,7 +130,20 @@ impl Endpoint {
         harness_uid: u32,
         barrier: Arc<dyn Fn(&'static str) + Send + Sync>,
     ) -> Result<(Endpoint, tokio::sync::mpsc::UnboundedReceiver<AgentCall>), String> {
-        Self::serve_inner(dir, harness_uid, harness_uid, Some(barrier))
+        Self::serve_inner(dir, harness_uid, harness_uid, Some(barrier), false)
+    }
+
+    /// For tests only, and absent from a normal build: [`Endpoint::serve`] for the
+    /// current user, except that setting up each connection's close watcher fails (on
+    /// macOS, by registering a descriptor that is not open, so the kernel refuses it).
+    /// Every connection must then be refused before it is admitted.
+    #[cfg(feature = "test-support")]
+    pub fn serve_with_failing_watcher(
+        dir: &Path,
+    ) -> Result<(Endpoint, tokio::sync::mpsc::UnboundedReceiver<AgentCall>), String> {
+        // SAFETY: `geteuid` has no preconditions and cannot fail.
+        let me = unsafe { libc::geteuid() };
+        Self::serve_inner(dir, me, me, None, true)
     }
 
     fn serve_inner(
@@ -138,6 +151,7 @@ impl Endpoint {
         harness_uid: u32,
         accepted_peer: u32,
         before_write: BeforeWrite,
+        failing_watcher: bool,
     ) -> Result<(Endpoint, tokio::sync::mpsc::UnboundedReceiver<AgentCall>), String> {
         // SAFETY: `geteuid` has no preconditions and cannot fail.
         let me = unsafe { libc::geteuid() };
@@ -171,6 +185,7 @@ impl Endpoint {
                 calls,
                 stopped,
                 before_write,
+                failing_watcher,
             )
         });
         Ok((
@@ -249,6 +264,7 @@ fn accept(
     calls: tokio::sync::mpsc::UnboundedSender<AgentCall>,
     stop: Arc<AtomicBool>,
     before_write: BeforeWrite,
+    failing_watcher: bool,
 ) {
     let sessions = AtomicU64::new(0);
     let open = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -275,7 +291,9 @@ fn accept(
         {
             continue;
         }
-        let Ok(watched) = stream.try_clone() else {
+        // AR6: the close watcher is set up before the session is admitted. If it cannot
+        // be, the connection is refused: no opening, no call, nothing written.
+        let Ok(watch) = Watch::new(&stream, failing_watcher) else {
             continue;
         };
         let session = sessions.fetch_add(1, Ordering::SeqCst) + 1;
@@ -311,12 +329,12 @@ fn accept(
         };
         let end_watched = end.clone();
         std::thread::spawn(move || {
-            wait_for_close(&watched);
-            // Whatever ended the wait (the close, an error, or a watcher that could not
-            // be set up), the session ends and its connection with it: nothing more is
-            // read from it or written to it.
+            watch.wait();
+            // Whatever ended the wait (the close, or a failure of the watcher after it
+            // was set up), the session ends, once, and its connection with it: nothing
+            // more is read from it or written to it.
             end_watched();
-            let _ = watched.shutdown(std::net::Shutdown::Both);
+            watch.shut();
         });
         let calls = calls.clone();
         let stop = stop.clone();
@@ -337,51 +355,94 @@ fn accept(
     }
 }
 
-/// Returns when the other end has closed the connection (or it failed). Data waiting to
-/// be read does not wake it: only the close.
-#[cfg(target_os = "linux")]
-fn wait_for_close(stream: &UnixStream) {
-    use std::os::fd::AsRawFd;
-    let mut fd = libc::pollfd {
-        fd: stream.as_raw_fd(),
-        events: libc::POLLRDHUP,
-        revents: 0,
-    };
-    loop {
-        // SAFETY: one valid `pollfd`, for the duration of the call.
-        let n = unsafe { libc::poll(&mut fd, 1, -1) };
-        if n > 0
-            || (n < 0 && std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted)
-        {
-            return;
-        }
-    }
+/// The close watcher of one connection (AR6), set up before its session is admitted.
+/// Data waiting to be read never ends its wait: only the close (or a failure).
+struct Watch {
+    stream: UnixStream,
+    /// macOS: the kernel queue holding the connection's read filter.
+    #[cfg(target_os = "macos")]
+    queue: std::os::fd::OwnedFd,
 }
 
-/// Returns when the other end has closed the connection (or it failed). Data waiting to
-/// be read does not end the wait: only the end of the stream (`EV_EOF`) or an error does.
-/// The read filter is edge-triggered (`EV_CLEAR`), so unread data wakes it once and it
-/// waits again, without spinning, until the next change.
-#[cfg(target_os = "macos")]
-fn wait_for_close(stream: &UnixStream) {
-    use std::os::fd::AsRawFd;
-    // SAFETY: `kqueue` has no preconditions; the descriptor is closed below.
-    let queue = unsafe { libc::kqueue() };
-    if queue < 0 {
-        return;
+impl Watch {
+    /// Linux: `POLLRDHUP` needs nothing registered; only the connection is duplicated.
+    #[cfg(target_os = "linux")]
+    fn new(stream: &UnixStream, failing: bool) -> std::io::Result<Watch> {
+        if failing {
+            return Err(std::io::Error::other("the watcher was made to fail"));
+        }
+        Ok(Watch {
+            stream: stream.try_clone()?,
+        })
     }
-    let watch = libc::kevent {
-        ident: stream.as_raw_fd() as libc::uintptr_t,
-        filter: libc::EVFILT_READ,
-        flags: libc::EV_ADD | libc::EV_CLEAR,
-        fflags: 0,
-        data: 0,
-        udata: std::ptr::null_mut(),
-    };
-    // SAFETY: one valid change and no event list; the descriptors stay open meanwhile.
-    let added =
-        unsafe { libc::kevent(queue, &watch, 1, std::ptr::null_mut(), 0, std::ptr::null()) };
-    if added == 0 {
+
+    /// macOS: a kernel queue with an edge-triggered read filter (`EV_CLEAR`) on the
+    /// connection, registered here, so that a failure refuses the connection.
+    #[cfg(target_os = "macos")]
+    fn new(stream: &UnixStream, failing: bool) -> std::io::Result<Watch> {
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        let stream = stream.try_clone()?;
+        // SAFETY: `kqueue` has no preconditions.
+        let raw = unsafe { libc::kqueue() };
+        if raw < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: `raw` was just opened here and is owned by nothing else.
+        let queue = unsafe { OwnedFd::from_raw_fd(raw) };
+        // A test can make registration fail for real: a descriptor that is not open.
+        let ident = if failing { -1 } else { stream.as_raw_fd() };
+        let watch = libc::kevent {
+            ident: ident as libc::uintptr_t,
+            filter: libc::EVFILT_READ,
+            flags: libc::EV_ADD | libc::EV_CLEAR,
+            fflags: 0,
+            data: 0,
+            udata: std::ptr::null_mut(),
+        };
+        // SAFETY: one valid change and no event list; both descriptors stay open.
+        let added = unsafe {
+            libc::kevent(
+                queue.as_raw_fd(),
+                &watch,
+                1,
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null(),
+            )
+        };
+        if added != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(Watch { stream, queue })
+    }
+
+    /// Returns when the other end has closed the connection, or the wait failed.
+    #[cfg(target_os = "linux")]
+    fn wait(&self) {
+        use std::os::fd::AsRawFd;
+        let mut fd = libc::pollfd {
+            fd: self.stream.as_raw_fd(),
+            events: libc::POLLRDHUP,
+            revents: 0,
+        };
+        loop {
+            // SAFETY: one valid `pollfd`, for the duration of the call.
+            let n = unsafe { libc::poll(&mut fd, 1, -1) };
+            if n > 0
+                || (n < 0
+                    && std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted)
+            {
+                return;
+            }
+        }
+    }
+
+    /// Returns when the other end has closed the connection (`EV_EOF`), or on an error.
+    /// Unread data wakes the edge-triggered filter once; the wait then goes on, without
+    /// reading and without spinning, until the next change.
+    #[cfg(target_os = "macos")]
+    fn wait(&self) {
+        use std::os::fd::AsRawFd;
         loop {
             let mut seen = libc::kevent {
                 ident: 0,
@@ -392,18 +453,29 @@ fn wait_for_close(stream: &UnixStream) {
                 udata: std::ptr::null_mut(),
             };
             // SAFETY: room for one event, no changes and no timeout.
-            let n =
-                unsafe { libc::kevent(queue, std::ptr::null(), 0, &mut seen, 1, std::ptr::null()) };
+            let n = unsafe {
+                libc::kevent(
+                    self.queue.as_raw_fd(),
+                    std::ptr::null(),
+                    0,
+                    &mut seen,
+                    1,
+                    std::ptr::null(),
+                )
+            };
             if n < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
                 continue;
             }
             if n < 0 || (n > 0 && seen.flags & (libc::EV_EOF | libc::EV_ERROR) != 0) {
-                break;
+                return;
             }
         }
     }
-    // SAFETY: `queue` is this function's own descriptor, closed once.
-    unsafe { libc::close(queue) };
+
+    /// Ends the connection both ways.
+    fn shut(&self) {
+        let _ = self.stream.shutdown(std::net::Shutdown::Both);
+    }
 }
 
 fn serve_session(

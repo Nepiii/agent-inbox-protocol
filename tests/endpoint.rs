@@ -790,3 +790,34 @@ fn access_control_entries_that_allow_are_refused() {
     // Control: the same directory without the entry is served.
     drop(Endpoint::serve(&above.join("a"), me()).unwrap());
 }
+
+/// AR6: the close watcher is set up before a session is admitted. When its setup fails
+/// (on macOS, the kernel refuses the registration), the connection is refused: no
+/// opening reaches the owner loop, no request is forwarded, and nothing is written
+/// back. Control: with a working watcher (every other test here), sessions open.
+#[test]
+fn a_connection_whose_watcher_cannot_be_set_up_is_refused() {
+    let d = dir("watch-fail");
+    let (endpoint, mut calls) = Endpoint::serve_with_failing_watcher(&d).unwrap();
+    let mut stream = UnixStream::connect(endpoint.socket()).unwrap();
+    stream.set_read_timeout(Some(BOUND)).unwrap();
+    let _ = stream.write_all(b"{\"id\":1,\"tool\":\"inbox_grants\",\"arguments\":{}}\n");
+    let mut got = Vec::new();
+    if let Err(e) = std::io::Read::read_to_end(&mut stream, &mut got) {
+        assert_eq!(e.kind(), std::io::ErrorKind::ConnectionReset, "{e}");
+    }
+    assert!(got.is_empty(), "something was written back");
+    assert!(
+        recv_within(&mut calls, QUIET).is_none(),
+        "the owner loop heard of it"
+    );
+    drop(endpoint);
+
+    let d = dir("watch-ok");
+    let (endpoint, mut calls) = Endpoint::serve(&d, me()).unwrap();
+    let _c = Client::connect(&endpoint);
+    assert!(matches!(
+        recv_within(&mut calls, BOUND).map(|c| c.request),
+        Some(AgentRequest::Opened(_))
+    ));
+}
