@@ -48,21 +48,35 @@ and each run records its commit, its runners and its SHA-256 values in its log.
    #48, and no `TODO(release)` left. The minimum glibc they state is the floor declared in
    `scripts/linux-release-check.sh`, which the check enforces. Merge them through review
    like any change.
-2. **The candidate and its dry run:** that merge commit on `main` is the candidate. Its
-   push to `main` changes the release notes, so the release workflow runs on it by itself,
-   as a dry run; nobody needs to start it. The candidate needs `ci` and `acceptance` green,
-   and that dry run green. From the dry run, record:
+2. **The candidate and its evidence:** that merge commit on `main` is the candidate; call
+   its full SHA C. Each check below must have run on exactly C, as its log shows (a
+   check on any other commit, the pull request's head or merge revision included, does
+   not count):
+   - `ci` (`.github/workflows/ci.yml`) on the push of C to `main`;
+   - the release workflow's dry run on the push of C. It runs by itself, as the push
+     changes the release notes. In it:
+     - `plan` prints `commit C; event push; tag none; release false`;
+     - the Linux job, on `ubuntu-22.04`, runs the full agent tests in exact-commit mode
+       (`scripts/rust-check.sh` with `EXPECTED_HEAD` set to C: the tests the pull
+       request's `acceptance` job runs, including the release program's pilot path), then
+       `scripts/linux-release-check.sh`;
+     - the macOS job runs `scripts/macos-check.sh` with `EXPECTED_HEAD` set to C.
+
+   A push to `main` has no `acceptance` check: that job runs only for pull requests. For
+   the candidate, the dry run's Linux job is the exact-commit test run. From the dry run,
+   record:
    - the run;
    - both tars' SHA-256;
    - the line `newest glibc symbol: GLIBC_<x.y> (floor <x.y>)` from the Linux job, which
      must agree with the notes.
 
-   If anything merges after it, the new head of `main` is not the candidate until it has
-   its own dry run: merge a change to the release notes, or have someone with permission
+   If any of these is missing, failed, or names another commit, C is not a candidate. If
+   anything merges after C, the new head of `main` is not the candidate until it has all
+   of them itself: merge a change to the release notes, or have someone with permission
    run the workflow by hand on it (optional).
 3. **Review:** review-security checks the candidate:
-   - the exact commit and the tag name to be used;
-   - green checks;
+   - the exact commit C and the tag name to be used;
+   - step 2's checks, each on C;
    - the documented build inputs;
    - the dry run's per-platform checksums;
    - the workflow as reviewed and pinned;
