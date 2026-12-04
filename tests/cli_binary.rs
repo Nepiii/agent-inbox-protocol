@@ -244,6 +244,18 @@ fn the_owner_terminal_and_standard_input_are_kept_apart() {
             "the review reached standard output: {line}"
         );
     }
+    // On bob's side, each question appears exactly once: on its quoted line in `show`
+    // (the positive control), and in no listing, alert or other line.
+    for (question, shown) in [
+        (
+            "invoice amount",
+            "T|   | What is the invoice amount for the seed order?",
+        ),
+        ("barn", "T|   | What colour is the synthetic barn?"),
+    ] {
+        let lines: Vec<&str> = text.lines().filter(|l| l.contains(question)).collect();
+        assert_eq!(lines, [shown], "the question appeared outside show");
+    }
     assert!(
         !text.contains("O| Recorded."),
         "a decision was taken from standard input"
