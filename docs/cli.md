@@ -87,6 +87,14 @@ with its peer alone: nothing it contains is shown.
 - **Exit codes:** 0 done; 1 refused (usage, input, a rule); 2 the relay cannot be
   reached; 3 a secret is missing, empty, not valid text or does not open the store; 4 the
   store is in use by another process (for example a running `run`).
+- **`agent-inbox --help --json`** prints the command line as one JSON object and exits 0,
+  with no directory, store or network: every command with its options (flag, kind of
+  value, whether required), whether it takes `--json` and `--non-interactive`, what it
+  reads from standard input and the fields of its `--json` result; `run`'s own commands,
+  with their arguments and whether standard input may give them; the exit codes; and the
+  secret variables. It comes from the same tables the program parses its command line and
+  `run`'s commands with, so it cannot describe a command or option the program does not
+  take, or miss one it does.
 
 This JSON is the owner's own automation: it names the owner's account, the pairing and
 the acceptance. It is not for an AI agent asking through the inbox, which gets nothing
