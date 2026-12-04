@@ -149,6 +149,17 @@ process running as your user (or with equivalent access on this machine): such a
 can read them, write to them, or type on your terminal. Only a separate account for the
 agent (configuration A) keeps it out.
 
+What the terminal rule does and does not do: owner commands are read only from `run`'s
+controlling terminal, so nothing sent on standard input, given as a flag or asked through
+the agent bridge can approve, refuse, edit or grant anything. That is an input boundary
+of the program, not proof that a person typed: a program running as you can type into
+your terminal too (a terminal multiplexer can send keys to it, for example), and a
+different user ID alone does not change that. The deployment meant to keep an AI agent
+away from your decisions and your private data is configuration A, a separate account
+for the agent with all its preconditions; it is not supported yet (#48). Until then, an
+agent on this machine runs as you (configuration C), with synthetic data only. See the
+[threat model](spec/v0.1/threat-model.md), sections 3.4 and 3.5 and risk R-15.
+
 An AI agent or a script that has no terminal of its own can follow the
 [quickstart](guide/quickstart.md) for `run`, with synthetic data only:
 
