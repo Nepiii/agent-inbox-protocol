@@ -9,9 +9,12 @@ Two modes:
   removed).
 - PTY_BRIDGE_SEPARATE=1: the program's standard input and standard output are two pipes
   of their own, apart from the terminal. The test writes lines "T <text>" (to the
-  terminal), "M <text>" (to the program's standard input) and "M-EOF" (closes it); the
-  bridge prints the terminal's lines as "T| <line>" and standard output's as "O| <line>",
-  so a test can tell which channel each line came on.
+  terminal), "M <text>" (to the program's standard input), "M-EOF" (closes it) and
+  "O-PAUSE" (stops reading the program's standard output, so that its pipe fills, as
+  when the reader of a program's output stalls). Lines for standard input that the pipe
+  cannot take at once are dropped. The bridge prints the terminal's lines as
+  "T| <line>" and standard output's as "O| <line>", so a test can tell which channel
+  each line came on.
 
 What a test driven this way shows, and what it does not: the input arrives on the
 program's controlling terminal (or on its standard input), the channels the program
@@ -47,9 +50,11 @@ if pid == 0:
     os.environ.pop("PTY_BRIDGE_SEPARATE", None)
     os.execv(args[0], args)
 
+paused = False
 if separate:
     os.close(in_r)
     os.close(out_w)
+    os.set_blocking(in_w, False)
 
 
 def forward(signum, _frame):
@@ -84,7 +89,7 @@ pending = {source: b"" for source in sources}
 stdin_open = True
 typed = b""
 while fd in sources:
-    watched = list(sources) + ([0] if stdin_open else [])
+    watched = [s for s in sources if not (paused and s != fd)] + ([0] if stdin_open else [])
     try:
         ready, _, _ = select.select(watched, [], [], 0.5)
     except InterruptedError:
@@ -114,13 +119,18 @@ while fd in sources:
                 if line.startswith(b"T "):
                     os.write(fd, line[2:] + b"\n")
                 elif line.startswith(b"M ") and in_w is not None:
-                    os.write(in_w, line[2:] + b"\n")
+                    try:
+                        os.write(in_w, line[2:] + b"\n")
+                    except BlockingIOError:
+                        pass
+                elif line == b"O-PAUSE":
+                    paused = True
                 elif line == b"M-EOF" and in_w is not None:
                     os.close(in_w)
                     in_w = None
 
 # The program has closed its terminal; copy what is left on its standard output.
-if separate and out_r in sources:
+if separate and out_r in sources and not paused:
     rest = b""
     while True:
         try:

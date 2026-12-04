@@ -240,6 +240,69 @@ fn the_owner_terminal_and_standard_input_are_kept_apart() {
     relay.stop();
 }
 
+/// A reader of standard output that stops reading never holds up the owner (#71): with
+/// standard output no longer drained and the machine input flooded, run closes the machine
+/// channel and says so on the terminal, the terminal still answers, and the first SIGTERM
+/// ends run at once (exit 0), its agent endpoint's socket removed.
+#[test]
+fn a_stalled_standard_output_never_holds_up_the_owner() {
+    let root = scratch("cli-stalled");
+    let relay = DevRelay::start(&format!("t-{}-stalled", std::process::id()));
+    let (alice, bob) = (Owner::new(&root, "alice"), Owner::new(&root, "bob"));
+    for (owner, name) in [(&alice, "alice"), (&bob, "bob")] {
+        owner.once(&["init", "--relay", &relay.url, "--user", name], "");
+    }
+    let (invite, _) = alice.once(&["pair", "invite"], "");
+    let (acceptance, _) = bob.once(&["pair", "accept"], &invite);
+    alice.once(&["pair", "confirm"], &acceptance);
+    std::fs::write(
+        alice.dir.join("templates.json"),
+        serde_json::to_vec(&example("templates")).unwrap(),
+    )
+    .unwrap();
+    let endpoint = root.join("ep");
+    let socket = endpoint.join("inbox.sock");
+    let mut a = Running::start_separate(alice.command(&[
+        "run",
+        "--agent-endpoint",
+        endpoint.to_str().unwrap(),
+    ]));
+    let at = a.wait_for(0, "T| agent-inbox is running.").1;
+    assert!(socket.exists(), "the endpoint did not start");
+
+    // Standard output stops being read; the machine input is flooded far past what the
+    // pipe and the buffer hold.
+    a.type_line("O-PAUSE");
+    for _ in 0..3000 {
+        a.type_machine("help");
+    }
+    let at = a
+        .wait_for(
+            at,
+            "T| Standard input is closed: its answers on standard output were not being read.",
+        )
+        .1;
+    // The terminal still answers.
+    a.type_terminal("peers");
+    a.wait_for(at, "T| pairing-0001:");
+
+    // The first SIGTERM ends run at once, with standard output still full and unread.
+    let start = std::time::Instant::now();
+    assert!(Command::new("kill")
+        .args(["-TERM", &a.child.id().to_string()])
+        .status()
+        .unwrap()
+        .success());
+    let status = wait_exit(&mut a.child, "alice's run");
+    assert!(status.success(), "alice's run ended with {status}");
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(10),
+        "the first SIGTERM did not stop run promptly with standard output full"
+    );
+    assert!(!socket.exists(), "the endpoint's socket was left behind");
+    relay.stop();
+}
+
 #[test]
 fn the_built_program_pairs_asks_holds_and_releases_only_what_was_approved() {
     assert!(program().is_file(), "no program at {}", program().display());
