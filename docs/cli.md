@@ -73,12 +73,30 @@ with its peer alone: nothing it contains is shown.
 
 ## Driving agent-inbox from an agent or a script
 
-In 0.1 the owner commands (`init`, `pair` and `run`) are interactive: they ask for the
-owner's secrets on the terminal, `pair accept` and `pair confirm` ask you to paste a
-line, and `run` reads commands from the terminal. The relay and `bridge` take no owner
-secret. There is no machine-readable mode yet (#71). An AI agent or a script that has no
-terminal of its own can still follow the [quickstart](guide/quickstart.md), with
-synthetic data only:
+`init` and the three `pair` commands can run without a terminal (#71):
+
+- **`--non-interactive`** never opens the terminal. A secret that is not in the
+  environment is refused at once, by its variable's name (exit code 3), instead of being
+  asked for; `pair accept` and `pair confirm` read their line from standard input without
+  a prompt.
+- **`--json`** prints the result as one JSON object on standard output and nothing else
+  there: `init` gives `userId`, `deviceId` and `relay`; `pair invite` gives `invite`;
+  `pair accept` gives `pairing` and `acceptance`; `pair confirm` gives `pairing`. A failure
+  is one JSON object on standard error, `{"error": …, "exit": …}`, and never contains a
+  secret.
+- **Exit codes:** 0 done; 1 refused (usage, input, a rule); 2 the relay cannot be
+  reached; 3 a secret is missing, empty, not valid text or does not open the store; 4 the
+  store is in use by another process (for example a running `run`).
+
+This JSON is the owner's own automation: it names the owner's account, the pairing and
+the acceptance. It is not for an AI agent asking through the inbox, which gets nothing
+but its own answers through the bridge ([below](#an-ai-agent-asking-through-the-inbox)),
+and it must not be passed to one. Pairing still needs the out-of-band exchange of the
+invite and the acceptance between the two owners.
+
+`run` does not take these options yet: it is interactive, and reads its commands from
+the terminal. An AI agent or a script that has no terminal of its own can still follow
+the [quickstart](guide/quickstart.md) for `run`, with synthetic data only:
 
 - **Secrets: injected into each owner command, never typed or passed by the script.**
   The secret manager, or a launcher you trust, puts `AGENT_INBOX_STORE_PASSPHRASE` and
