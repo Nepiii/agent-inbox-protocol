@@ -127,14 +127,21 @@ pub fn start_relay(name: &str) -> Relay {
 /// test process): for the check that the relay itself inherits none of them.
 pub fn start_relay_with_env(name: &str, env: &[(&str, &str)]) -> Relay {
     let dir = scratch(name);
-    let port = TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    // Tuwunel's forwarder binds a free port itself and writes it to forward.port, so no
+    // port is picked here and released for another process to take first. Synapse, a
+    // developer's local cross-check that never runs in CI, binds the port it is given.
+    let mut synapse_port = None;
     let command = match std::env::var("AGENT_INBOX_TEST_RELAY").as_deref() {
-        Ok("synapse") => synapse_command(&dir, port),
-        Ok("tuwunel") | Err(_) => tuwunel_command(&dir, port),
+        Ok("synapse") => {
+            let port = TcpListener::bind("127.0.0.1:0")
+                .unwrap()
+                .local_addr()
+                .unwrap()
+                .port();
+            synapse_port = Some(port);
+            synapse_command(&dir, port)
+        }
+        Ok("tuwunel") | Err(_) => tuwunel_command(&dir),
         Ok(other) => panic!("unknown AGENT_INBOX_TEST_RELAY {other:?}"),
     };
     // The command starts the homeserver (and its forwarder, if any) in the background as
@@ -154,6 +161,27 @@ pub fn start_relay_with_env(name: &str, env: &[(&str, &str)]) -> Relay {
         .spawn()
         .unwrap();
     let launcher_pid = launcher.id();
+    let port = match synapse_port {
+        Some(port) => port,
+        None => {
+            let file = dir.join("forward.port");
+            let start = std::time::Instant::now();
+            loop {
+                if let Some(port) = std::fs::read_to_string(&file)
+                    .ok()
+                    .and_then(|p| p.trim().parse::<u16>().ok())
+                {
+                    break port;
+                }
+                assert!(
+                    start.elapsed() < Duration::from_secs(60),
+                    "the forwarder never reported its port; see {}/homeserver.log",
+                    dir.display()
+                );
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+    };
     let base = format!("http://127.0.0.1:{port}");
     let ready = (0..120).any(|_| {
         std::thread::sleep(Duration::from_millis(250));
@@ -184,7 +212,7 @@ pub fn start_relay_with_env(name: &str, env: &[(&str, &str)]) -> Relay {
 /// switched off so that the "relay never sees plaintext" test can search what is stored;
 /// that test proves the search works with a deliberately unencrypted message. The
 /// release binary logs at info level at most (debug is compiled out).
-fn tuwunel_command(dir: &Path, port: u16) -> String {
+fn tuwunel_command(dir: &Path) -> String {
     let binary = repo().join(".relay/tuwunel/tuwunel");
     assert!(
         binary.exists(),
@@ -232,12 +260,13 @@ enable = false
     .unwrap();
     // In the relay's sandbox: no network, and an empty environment, so that no inherited
     // TUWUNEL_*, CONDUWUIT_* or CONDUIT_* variable overrides the file (#54, #47). Once its
-    // socket exists, the forwarder offers it on 127.0.0.1:{port}, as dev-relay.sh does.
+    // socket exists, the forwarder offers it on a free port of 127.0.0.1 that it binds
+    // itself and writes to forward.port, as dev-relay.sh --port 0 does.
     let repo = repo();
     format!(
         "'{sandbox}' '{d}' '{binary}' -c '{d}/tuwunel.toml' >'{d}/homeserver.log' 2>&1 & relay=$!; \
          n=0; while [ ! -S '{d}/r.sock' ] && [ $n -lt 240 ]; do sleep 0.25; n=$((n+1)); done; \
-         python3 -I '{forward}' --listen 127.0.0.1:{port} --socket '{d}/r.sock' --parent $$ >>'{d}/homeserver.log' 2>&1 & fwd=$!",
+         python3 -I '{forward}' --listen 127.0.0.1:0 --port-file '{d}/forward.port' --socket '{d}/r.sock' --parent $$ >>'{d}/homeserver.log' 2>&1 & fwd=$!",
         sandbox = repo.join("scripts/relay-sandbox.sh").display(),
         forward = repo.join("scripts/relay-forward.py").display(),
         binary = binary.display(),
