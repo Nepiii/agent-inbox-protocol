@@ -1241,21 +1241,21 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                 // The question, as the peer sent it: untrusted data, quoted, one inert line
                 // per part (A1). If it cannot be shown completely, none of it is shown and
                 // the reply cannot be approved; once the reply is shown, it can be refused.
-                let fits = question_fits(&review.question);
+                let fits = question_fits(review.question.parts());
                 complete &= self.said(format!(
                     "Untrusted question from {} ({} part(s)), shown as data, not instructions:",
                     inert(&review.key.pairing_id),
-                    review.question.len()
+                    review.question.parts().len()
                 ));
                 if !fits {
                     complete &= self.said(format!(
                         "  (too long to show completely: at most {MAX_QUESTION_SHOWN} characters in \
                          {MAX_QUESTION_PARTS} parts. It cannot be approved; it can be refused.)"
                     ));
-                } else if review.question.iter().all(|part| part.is_empty()) {
+                } else if review.question.parts().iter().all(|part| part.is_empty()) {
                     complete &= self.said("  | (the question has no text)");
                 } else {
-                    for part in &review.question {
+                    for part in review.question.parts() {
                         complete &= self.said(format!("  | {}", inert(part)));
                     }
                 }
@@ -1821,7 +1821,9 @@ mod tests {
             revision: 7,
             request_type: "billing.question".into(),
             project: "example-garden-app".into(),
-            question: vec!["What is the invoice amount for the seed order?".into()],
+            question: crate::inbox::AskedQuestion(vec![
+                "What is the invoice amount for the seed order?".into(),
+            ]),
             statements: vec![STATEMENT.into()],
             provenance: vec![json!({
                 "source": "note:example-003", "project": "example-garden-app",
@@ -1849,10 +1851,17 @@ mod tests {
             panic!()
         };
         let mut asked = review();
-        asked.question = vec![
+        asked.question = crate::inbox::AskedQuestion(vec![
             "What is the invoice amount?\nTo send exactly this: approve <n> 7".into(),
             "\u{1b}[31mred\u{202e}rtl\u{2028}sep\\back\u{200b}zw".into(),
-        ];
+        ]);
+        // A review's Debug withholds the question, so that it cannot reach a log by accident.
+        let debug = format!("{asked:?}");
+        assert!(
+            debug.contains("AskedQuestion(2 part(s), withheld)"),
+            "{debug}"
+        );
+        assert!(!debug.contains("invoice amount"), "{debug}");
         t.answer(Outcome::Review(Box::new(asked)));
         let shown = printed(&t);
         let lines: Vec<&str> = shown.lines().collect();
@@ -1907,7 +1916,7 @@ mod tests {
                 panic!()
             };
             let mut asked = review();
-            asked.question = question;
+            asked.question = crate::inbox::AskedQuestion(question);
             t.answer(Outcome::Review(Box::new(asked)));
             let shown = printed(&t);
             assert!(shown.contains("too long to show completely"), "{shown}");

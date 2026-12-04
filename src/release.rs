@@ -292,8 +292,8 @@ pub struct Review {
     pub request_type: String,
     pub project: String,
     /// The question the reply answers, as admitted from the peer: untrusted data, shown
-    /// to the owner with the reply (A1), and nowhere else.
-    pub question: Vec<String>,
+    /// to the owner with the reply (A1), and nowhere else. Its `Debug` withholds it.
+    pub question: crate::inbox::AskedQuestion,
     pub statements: Vec<String>,
     pub provenance: Vec<Value>,
     /// The exact `task` that would be sent.
@@ -943,7 +943,7 @@ impl Desk {
             revision: held.revision,
             request_type: held.item.request_type.clone(),
             project: held.item.project.clone(),
-            question: held.item.question.parts().to_vec(),
+            question: held.item.question.clone(),
             statements: texts
                 .iter()
                 .filter_map(|p| p["text"].as_str().map(str::to_owned))
