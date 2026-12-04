@@ -188,8 +188,10 @@ supported yet (#48), and a harness account other than yours is refused.
   pairing or the grant's end before that leaves the agent with `unknown-handle`. The answer comes from the peer and may try to instruct the agent; the
   inbox cannot control what the agent does with it. Your terminal shows one line per
   question and per answer handed over, with identifiers only.
-- When `run` stops, the socket is removed (its directory stays, empty), grants and
-  handles are gone, and every tool answers `inbox-unavailable`. A question already encrypted is delivered until its
+- When `run` stops, grants and handles are gone and every tool answers
+  `inbox-unavailable`. After `quit`, the socket is removed and its directory stays,
+  empty. After an abrupt end (the process killed), the socket can remain; the next
+  `run` on that directory replaces a stale one. A question already encrypted is delivered until its
   deadline, which is never later than its grant's end, unless you revoke the pairing.
 
 ## Secrets
