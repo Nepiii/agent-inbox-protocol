@@ -31,7 +31,12 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    match runtime.block_on(command(&args, secrets)) {
+    let outcome = runtime.block_on(command(&args, secrets));
+    // run's own teardown (owner loop, store, endpoint) is complete here. Reads still
+    // waiting on an idle terminal or an open standard input are not waited for: they
+    // would otherwise hold the program open after a clean stop (#71).
+    runtime.shutdown_background();
+    match outcome {
         Ok(()) => ExitCode::SUCCESS,
         // A `Failure` never carries reply, fact or question text, or a secret. Its class
         // is the exit code (cli::Exit); with --json it is also printed as one JSON object.
@@ -160,27 +165,249 @@ async fn command(args: &[String], secrets: EnvOrTerminal) -> Result<(), Failure>
             }
         }
         Invocation::Run { agent_endpoint } => {
-            let input = tokio::io::BufReader::new(tokio::io::stdin());
-            match agent_endpoint {
-                Some(endpoint) => {
-                    cli::run_with_agents(&dir, &mut secrets, input, Stdout, &endpoint).await?
+            // Owner decisions, and every other command, are read from the controlling
+            // terminal only (#71). Standard input, when it is not a terminal, is read for
+            // listings only. Without a controlling terminal there is no owner input: run
+            // keeps serving until it is stopped by a signal.
+            let stop = stop_on_signal();
+            let extras = cli::RunExtras {
+                machine: machine_input(),
+                stop: Some(stop),
+            };
+            let endpoint = agent_endpoint.as_deref();
+            match owner_terminal() {
+                // With a controlling terminal, the owner's output goes there too: every
+                // prompt, review and notice, and only a complete write there counts as
+                // shown. Standard output then carries the machine input's answers only.
+                Some((input, output)) => {
+                    cli::run_program(&dir, &mut secrets, input, output, endpoint, extras).await?
                 }
-                None => cli::run(&dir, &mut secrets, input, Stdout).await?,
+                // Without one, run's own output (notices only: nothing can be shown for a
+                // decision then) goes to standard output too, through the same bounded
+                // buffer as the machine answers, and never waits for it.
+                None => {
+                    let never = tokio::io::BufReader::new(NoInput);
+                    let output = HeadlessOut::new();
+                    cli::run_program(&dir, &mut secrets, never, output, endpoint, extras).await?
+                }
             }
         }
     }
     Ok(())
 }
 
-/// Standard output as a value that can be handed to two writers.
-#[derive(Clone)]
-struct Stdout;
+/// The controlling terminal, if this process has one: the owner's input and output.
+/// Writes to it are synchronous: a terminal that stops taking output (for example one
+/// paused with Ctrl-S) pauses run until it takes output again. Only the machine output is
+/// guarded against a reader that stops (`MachineOut`).
+fn owner_terminal() -> Option<(tokio::io::BufReader<tokio::fs::File>, Tty)> {
+    let tty = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/tty")
+        .ok()?;
+    let reader = tokio::fs::File::from_std(tty.try_clone().ok()?);
+    Some((
+        tokio::io::BufReader::new(reader),
+        Tty(std::sync::Arc::new(tty)),
+    ))
+}
 
-impl std::io::Write for Stdout {
+/// The controlling terminal as a writer that can be handed to two writers.
+#[derive(Clone)]
+struct Tty(std::sync::Arc<std::fs::File>);
+
+impl std::io::Write for Tty {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        std::io::stdout().write(bytes)
+        (&*self.0).write(bytes)
     }
     fn flush(&mut self) -> std::io::Result<()> {
-        std::io::stdout().flush()
+        (&*self.0).flush()
+    }
+}
+
+/// Standard input as the machine input, with standard output for its answers, unless
+/// standard input is a terminal: then the owner reads that terminal through `/dev/tty`,
+/// and a terminal that is not the controlling one is not read at all.
+#[allow(clippy::type_complexity)]
+fn machine_input() -> Option<(
+    Box<dyn tokio::io::AsyncBufRead + Unpin>,
+    Box<dyn std::io::Write>,
+)> {
+    use std::io::IsTerminal;
+    if std::io::stdin().is_terminal() {
+        None
+    } else {
+        Some((
+            Box::new(tokio::io::BufReader::new(tokio::io::stdin())),
+            Box::new(MachineOut::new()),
+        ))
+    }
+}
+
+/// An input that never yields a byte and never ends: run's owner input when there is no
+/// controlling terminal.
+struct NoInput;
+
+impl tokio::io::AsyncRead for NoInput {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+        _buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Pending
+    }
+}
+
+/// SIGINT and SIGTERM are taken by a thread of their own (they are blocked here first,
+/// before any other thread exists, so every later thread inherits that). Before run's
+/// owner loop has started, a signal ends the program at once, as it always did; after
+/// that, the first stops the loop as `quit` does, and a second ends the program at once.
+fn stop_on_signal() -> tokio::sync::oneshot::Receiver<()> {
+    let (tell, stop) = tokio::sync::oneshot::channel();
+    // SAFETY: plain libc calls on a locally owned, initialised signal set.
+    let set = unsafe {
+        let mut set: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut set);
+        libc::sigaddset(&mut set, libc::SIGINT);
+        libc::sigaddset(&mut set, libc::SIGTERM);
+        libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
+        set
+    };
+    std::thread::spawn(move || {
+        let mut tell = Some(tell);
+        loop {
+            let mut signal = 0;
+            // SAFETY: `set` is an initialised signal set; `signal` is a valid out-pointer.
+            if unsafe { libc::sigwait(&set, &mut signal) } != 0 {
+                continue;
+            }
+            let started = cli::OWNER_LOOP_STARTED.load(std::sync::atomic::Ordering::SeqCst);
+            match tell.take() {
+                Some(tell) if started => {
+                    let _ = tell.send(());
+                }
+                _ => std::process::exit(128 + signal),
+            }
+        }
+    });
+    stop
+}
+
+/// Everything run writes to standard output goes through one bounded buffer (64 lines)
+/// that a thread of its own writes out, in order; nothing on run's side ever waits for it.
+/// A thread blocked on a full pipe does not hold up the program's exit.
+fn stdout_lines() -> std::sync::mpsc::SyncSender<Vec<u8>> {
+    static LINES: std::sync::OnceLock<std::sync::mpsc::SyncSender<Vec<u8>>> =
+        std::sync::OnceLock::new();
+    LINES
+        .get_or_init(|| {
+            let (lines, queued) = std::sync::mpsc::sync_channel::<Vec<u8>>(64);
+            std::thread::spawn(move || {
+                use std::io::Write;
+                let mut out = std::io::stdout();
+                for line in queued {
+                    if out.write_all(&line).and_then(|()| out.flush()).is_err() {
+                        break;
+                    }
+                }
+            });
+            lines
+        })
+        .clone()
+}
+
+/// The machine input's answers, on standard output (through [`stdout_lines`]). If the
+/// buffer is full (standard output is not being read) or the writer has stopped, the
+/// line is refused with an error, and run closes the machine channel.
+struct MachineOut {
+    line: Vec<u8>,
+    lines: std::sync::mpsc::SyncSender<Vec<u8>>,
+}
+
+impl MachineOut {
+    fn new() -> Self {
+        Self {
+            line: Vec::new(),
+            lines: stdout_lines(),
+        }
+    }
+}
+
+/// run's own output when there is no controlling terminal: notices, on standard output
+/// (through [`stdout_lines`]). It never waits: a line the buffer cannot take is dropped
+/// and counted, and once there is room again one line says how many were dropped.
+#[derive(Clone)]
+struct HeadlessOut {
+    line: Vec<u8>,
+    lines: std::sync::mpsc::SyncSender<Vec<u8>>,
+    dropped: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl HeadlessOut {
+    fn new() -> Self {
+        Self {
+            line: Vec::new(),
+            lines: stdout_lines(),
+            dropped: Default::default(),
+        }
+    }
+}
+
+impl HeadlessOut {
+    /// Hands one line to the buffer without waiting; drops and counts it if it is full.
+    fn send(&mut self, line: Vec<u8>) {
+        use std::sync::atomic::Ordering::SeqCst;
+        let dropped = self.dropped.load(SeqCst);
+        if dropped > 0 {
+            let note = format!(
+                "({dropped} line(s) of output were dropped: standard output was not being read.)\n"
+            );
+            if self.lines.try_send(note.into_bytes()).is_err() {
+                self.dropped.fetch_add(1, SeqCst);
+                return;
+            }
+            self.dropped.fetch_sub(dropped, SeqCst);
+        }
+        if self.lines.try_send(line).is_err() {
+            self.dropped.fetch_add(1, SeqCst);
+        }
+    }
+}
+
+impl std::io::Write for HeadlessOut {
+    /// Each complete line goes out as soon as it is written (not only on flush), as a
+    /// direct write to standard output would.
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.line.extend_from_slice(bytes);
+        while let Some(end) = self.line.iter().position(|b| *b == b'\n') {
+            let rest = self.line.split_off(end + 1);
+            let line = std::mem::replace(&mut self.line, rest);
+            self.send(line);
+        }
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        let line = std::mem::take(&mut self.line);
+        if !line.is_empty() {
+            self.send(line);
+        }
+        Ok(())
+    }
+}
+
+impl std::io::Write for MachineOut {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.line.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        let line = std::mem::take(&mut self.line);
+        self.lines.try_send(line).map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "standard output is not being read",
+            )
+        })
     }
 }
