@@ -59,6 +59,12 @@ jobs:
       - name: Agent build and tests (pinned toolchain, local test relay on 127.0.0.1)
         run: scripts/rust-check.sh
 
+      # The docs agents follow literally (docs/cli.md, the quickstarts) against the program's
+      # own `--help --json`, both ways: nothing documented that it lacks, nothing it has that
+      # the reference leaves out.
+      - name: Documented command line matches the program (scripts/cli-docs-check.sh)
+        run: scripts/cli-docs-check.sh
+
       - name: Website build (audited offline npm install, pinned Node, no third-party requests)
         run: scripts/site-build.sh
 

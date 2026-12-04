@@ -310,51 +310,41 @@ pub struct DevRelay {
 }
 
 impl DevRelay {
-    /// Starts it on a free port. A port taken by someone else between choosing and
-    /// starting makes the script refuse (it never takes another listener for the
-    /// relay); then another port is tried.
+    /// Starts it on a free port that its forwarder binds itself (`--port 0`): no port is
+    /// picked here and released for another process to take first.
     pub fn start(name: &str) -> Self {
         Self::start_with_env(name, &[])
     }
 
     /// [`DevRelay::start`], with these variables in the script's environment.
     pub fn start_with_env(name: &str, env: &[(&str, &str)]) -> Self {
-        for _ in 0..5 {
-            let port = std::net::TcpListener::bind("127.0.0.1:0")
-                .unwrap()
-                .local_addr()
-                .unwrap()
-                .port();
-            let mut command = Command::new(repo().join("scripts/dev-relay.sh"));
-            command
-                .args(["--port", &port.to_string(), "--name", name])
-                .envs(env.iter().copied())
-                .current_dir(repo());
-            let mut script = Running::start(command);
-            let url = format!("http://127.0.0.1:{port}");
-            match script.wait_for_any(
-                0,
-                &[
-                    "local relay ready: ",
-                    "already in use",
-                    "another process listens",
-                ],
-            ) {
-                0 => {
-                    let (line, _) = script.wait_for(0, "local relay ready: ");
-                    assert!(line.contains(&url), "{line}");
-                    return Self {
-                        script,
-                        url,
-                        name: name.to_owned(),
-                    };
-                }
-                _ => {
-                    let _ = wait_exit(&mut script.child, "the relay script");
-                }
-            }
+        let mut command = Command::new(repo().join("scripts/dev-relay.sh"));
+        command
+            .args(["--port", "0", "--name", name])
+            .envs(env.iter().copied())
+            .current_dir(repo());
+        let script = Running::start(command);
+        let (line, _) = script.wait_for(0, "local relay ready: ");
+        // "local relay ready: http://127.0.0.1:<port> (...". The port is the one the
+        // forwarder bound itself.
+        let url = line
+            .split("local relay ready: ")
+            .nth(1)
+            .and_then(|rest| rest.split_whitespace().next())
+            .unwrap_or_default()
+            .to_owned();
+        assert!(
+            url.starts_with("http://127.0.0.1:")
+                && url["http://127.0.0.1:".len()..]
+                    .parse::<u16>()
+                    .is_ok_and(|p| p > 0),
+            "{line}"
+        );
+        Self {
+            script,
+            url,
+            name: name.to_owned(),
         }
-        panic!("no free port for the relay after five tries");
     }
 
     /// Stops it the way the script's Ctrl-C does, checks that it ended cleanly, and

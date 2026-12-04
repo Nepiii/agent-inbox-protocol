@@ -538,39 +538,12 @@ fn verified_install_starts(name: &str) {
         "a verified install was downloaded again"
     );
 
-    // A free port is chosen and released, so something else on this machine can take it
-    // before the forwarder binds it; the script then refuses it, saying so, and another
-    // port is tried, as in `DevRelay::start`. Any other outcome fails as before.
-    let mut relay = None;
-    for _ in 0..5 {
-        let port = TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
-        let mut command = std::process::Command::new(dir.join("scripts/dev-relay.sh"));
-        command
-            .args(["--port", &port.to_string()])
-            .current_dir(&dir);
-        let mut running = common::process::Running::start(command);
-        match running.wait_for_any(
-            0,
-            &[
-                "local relay ready: ",
-                "already in use",
-                "another process listens",
-            ],
-        ) {
-            0 => {
-                relay = Some(running);
-                break;
-            }
-            _ => {
-                let _ = common::process::wait_exit(&mut running.child, "the relay script");
-            }
-        }
-    }
-    let mut relay = relay.expect("no free port for the relay after five tries");
+    // On a free port the forwarder binds itself (--port 0): nothing picks a port that
+    // another process could take first.
+    let mut command = std::process::Command::new(dir.join("scripts/dev-relay.sh"));
+    command.args(["--port", "0"]).current_dir(&dir);
+    let mut relay = common::process::Running::start(command);
+    relay.wait_for(0, "local relay ready: http://127.0.0.1:");
     assert!(std::process::Command::new("kill")
         .args(["-TERM", &relay.child.id().to_string()])
         .status()
@@ -852,11 +825,9 @@ fn the_relay_runs_in_a_network_namespace_of_its_own() {
 /// is bound.
 #[test]
 fn the_forwarder_refuses_any_address_but_loopback() {
-    let port = TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    // Only named in addresses that are refused before anything is bound: no port needs
+    // to be free for this.
+    let port = 18_993;
     let dir =
         PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("fwd-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -880,13 +851,13 @@ fn the_forwarder_refuses_any_address_but_loopback() {
             .output()
             .unwrap();
         assert_eq!(out.status.code(), Some(2), "{listen} was not refused");
+        // Refused before binding anything, as it says, and already ended (output()
+        // waited for it), so it holds no listener.
         assert!(
-            String::from_utf8_lossy(&out.stderr).contains("127.0.0.1 only"),
+            String::from_utf8_lossy(&out.stderr).contains("127.0.0.1 only; nothing was bound"),
             "{listen}"
         );
     }
-    // Nothing was bound: the port is still free on every address.
-    TcpListener::bind(("0.0.0.0", port)).expect("the refused forwarder left a listener");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -989,40 +960,47 @@ fn the_forwarder_starts_only_for_its_named_parent() {
     std::fs::create_dir_all(&dir).unwrap();
     let socket = dir.join("r.sock");
     let _listening = std::os::unix::net::UnixListener::bind(&socket).unwrap();
-    let port = TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
-    let forward = |parent: &str| {
+    // Port 0: it binds a free port itself and writes it to the port file once it listens,
+    // so the file's absence shows that nothing was bound.
+    let forward = |parent: &str, port_file: &Path| {
         std::process::Command::new("python3")
             .arg("-I")
             .arg(repo().join("scripts/relay-forward.py"))
-            .args(["--listen", &format!("127.0.0.1:{port}"), "--socket"])
+            .args(["--listen", "127.0.0.1:0", "--socket"])
             .arg(&socket)
-            .args(["--parent", parent])
+            .args(["--parent", parent, "--port-file"])
+            .arg(port_file)
             .stderr(std::process::Stdio::piped())
             .spawn()
             .unwrap()
     };
-    for wrong in ["1", "0", "not-a-pid"] {
-        let out = forward(wrong).wait_with_output().unwrap();
+    for (n, wrong) in ["1", "0", "not-a-pid"].into_iter().enumerate() {
+        let port_file = dir.join(format!("wrong-{n}.port"));
+        let out = forward(wrong, &port_file).wait_with_output().unwrap();
         assert_eq!(out.status.code(), Some(2), "--parent {wrong} was accepted");
-        assert!(
-            TcpListener::bind(("127.0.0.1", port)).is_ok(),
-            "--parent {wrong}: something was bound"
-        );
+        assert!(!port_file.exists(), "--parent {wrong}: something was bound");
     }
     // Control: this process is its parent.
-    let mut good = forward(&std::process::id().to_string());
+    let port_file = dir.join("good.port");
+    let mut good = forward(&std::process::id().to_string(), &port_file);
     let started = std::time::Instant::now();
-    while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
+    let port = loop {
+        if let Some(port) = std::fs::read_to_string(&port_file)
+            .ok()
+            .and_then(|p| p.trim().parse::<u16>().ok())
+        {
+            break port;
+        }
         assert!(
             started.elapsed() < std::time::Duration::from_secs(20),
             "control: it never listened"
         );
         std::thread::sleep(std::time::Duration::from_millis(50));
-    }
+    };
+    assert!(
+        std::net::TcpStream::connect(("127.0.0.1", port)).is_ok(),
+        "control: the port it reported does not accept"
+    );
     let _ = good.kill();
     let _ = good.wait();
     let _ = std::fs::remove_dir_all(&dir);
@@ -1041,24 +1019,26 @@ fn the_forwarder_tears_down_open_connections_when_its_starter_dies() {
     let socket = dir.join("r.sock");
     // A synthetic stand-in for the relay: it accepts and then stays silent.
     let relay = std::os::unix::net::UnixListener::bind(&socket).unwrap();
-    let port = TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    // Port 0: the forwarder binds a free port itself and reports it, so the client below
+    // connects to this forwarder and nothing else.
+    let port_file = dir.join("forward.port");
     let mut starter = std::process::Command::new("sh")
         .arg("-c")
         .arg(format!(
-            "python3 -I '{}' --listen 127.0.0.1:{port} --socket '{}' --parent $$ & wait",
+            "python3 -I '{}' --listen 127.0.0.1:0 --port-file '{}' --socket '{}' --parent $$ & wait",
             repo().join("scripts/relay-forward.py").display(),
+            port_file.display(),
             socket.display()
         ))
         .spawn()
         .unwrap();
     let started = std::time::Instant::now();
-    let mut client = loop {
-        if let Ok(c) = std::net::TcpStream::connect(("127.0.0.1", port)) {
-            break c;
+    let port = loop {
+        if let Some(port) = std::fs::read_to_string(&port_file)
+            .ok()
+            .and_then(|p| p.trim().parse::<u16>().ok())
+        {
+            break port;
         }
         assert!(
             started.elapsed() < std::time::Duration::from_secs(20),
@@ -1066,7 +1046,25 @@ fn the_forwarder_tears_down_open_connections_when_its_starter_dies() {
         );
         std::thread::sleep(std::time::Duration::from_millis(50));
     };
-    let (mut relay_side, _) = relay.accept().unwrap();
+    let mut client = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    // The forwarder opens its connection to the relay for this client: accepted within a
+    // bound, never waited for without one.
+    relay.set_nonblocking(true).unwrap();
+    let accepted = std::time::Instant::now();
+    let mut relay_side = loop {
+        match relay.accept() {
+            Ok((stream, _)) => break stream,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                assert!(
+                    accepted.elapsed() < std::time::Duration::from_secs(20),
+                    "the forwarder never connected to the relay"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            Err(e) => panic!("accept: {e}"),
+        }
+    };
+    relay_side.set_nonblocking(false).unwrap();
     // The connection is established and idle on both sides.
     client
         .set_read_timeout(Some(std::time::Duration::from_millis(300)))
@@ -1176,4 +1174,38 @@ fn a_failed_test_stops_a_program_on_a_terminal_that_ignores_sigterm() {
         !alive(&program),
         "the program on the terminal was left running"
     );
+}
+
+/// --port takes 0 (any free port) or 1024 to 65535, written plainly; anything else is
+/// refused with the usage before any setup, including digit strings too large for the
+/// shell's integers. (`reset` on a name that was never started only checks and returns.)
+#[test]
+fn the_port_argument_is_0_or_1024_to_65535() {
+    let n = name("port-arg");
+    for port in ["0", "1024", "8008", "65535"] {
+        let (status, text) = dev_relay_once(&["--port", port, "--name", &n, "reset"]);
+        assert!(status.success(), "--port {port} was refused: {text}");
+        assert!(!text.contains("usage:"), "--port {port}: {text}");
+    }
+    for port in [
+        "1",
+        "1023",
+        "65536",
+        "99999",
+        "01024",
+        "00",
+        "99999999999999999999999",
+        "-1",
+        "x",
+        "",
+    ] {
+        let (status, text) = dev_relay_once(&["--port", port, "--name", &n, "reset"]);
+        assert_eq!(
+            status.code(),
+            Some(2),
+            "--port {port:?} was accepted: {text}"
+        );
+        assert!(text.contains("usage:"), "--port {port:?}: {text}");
+    }
+    forget(&n);
 }
