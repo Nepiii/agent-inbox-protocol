@@ -21,6 +21,9 @@ What is compared:
 A documented command, flag, run command, exit code, field or variable that the program does
 not have fails the check; so does one the program has that the reference does not document.
 
+The docs describe the Linux program (off Linux, bridge and --agent-endpoint do not exist),
+so a description whose "platform" is not "linux" stops the check (exit 2).
+
 Usage: cli-docs-check.py HELP_JSON [REPO]   (HELP_JSON is the output of
 `agent-inbox --help --json`; REPO defaults to the repository this script is in)
 Exit 0 consistent, 1 findings, 2 the check could not run.
@@ -222,6 +225,12 @@ def main(argv):
             help_[key]
     except (OSError, ValueError, KeyError, TypeError) as exc:
         print(f"cli docs check: no usable --help --json ({exc.__class__.__name__}: {exc})", file=sys.stderr)
+        return 2
+    if help_.get("platform") != "linux":
+        # Off Linux the program leaves out bridge and --agent-endpoint, which the docs
+        # describe; the docs are for the Linux program, so the check runs on Linux.
+        print(f"cli docs check: the description is for platform {help_.get('platform')!r}; "
+              "the docs describe the Linux program, so run this check on Linux", file=sys.stderr)
         return 2
     problems = check(help_, repo)
     for p in problems:

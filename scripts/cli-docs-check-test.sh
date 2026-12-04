@@ -62,6 +62,7 @@ run 1 "AGENT_INBOX_RELAY_TOKEN is not documented" "prog(lambda d: d['environment
 run 1 "--quiet is not documented" "prog(lambda d: d['modes'].append({'flag': '--quiet', 'about': 'x'}))"
 run 1 "the program gives ['pairing', 'peer']" "prog(lambda d: d['commands'][3]['json']['ok'].append('peer'))"
 run 2 "no usable --help --json" "prog(lambda d: d.pop('runCommands'))"
+run 2 "the docs describe the Linux program" "prog(lambda d: d.update(platform='macos'))"
 
 [ "$fail" = 0 ] && echo "cli docs self-test: all cases behave as expected"
 exit "$fail"
