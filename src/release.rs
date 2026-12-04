@@ -308,6 +308,8 @@ pub struct HeldSummary {
     pub project: String,
     pub revision: u64,
     pub expires_at: OffsetDateTime,
+    /// When the desk took the reply (the loop's time at [`Desk::place`]).
+    pub received_at: OffsetDateTime,
     /// The owner has decided on the current revision and the hand-over is pending.
     pub decided: bool,
 }
@@ -338,6 +340,9 @@ pub struct World<'a, R: Rules, F: FactScopes> {
 
 struct Held {
     item: ReleaseItem,
+    /// When the desk took it: the loop's time at [`Desk::place`]. Recorded then, never
+    /// derived later.
+    placed_at: OffsetDateTime,
     revision: u64,
     /// The snapshot as canonical JSON text. These bytes are what the digest covers and
     /// what is handed to the transport. Made when the revision is made.
@@ -689,6 +694,7 @@ impl Desk {
         }
         let revision = self.next_revision();
         let held = Held {
+            placed_at: world.time,
             item,
             revision,
             frozen,
@@ -913,6 +919,7 @@ impl Desk {
                 project: held.item.project.clone(),
                 revision: held.revision,
                 expires_at: held.item.expires_at,
+                received_at: held.placed_at,
                 decided: self.records.contains_key(key),
             })
             .collect()
@@ -1233,6 +1240,7 @@ mod tests {
             "metadata": { REPLY_EXT: { "inReplyTo": "req-1", "outcome": "answer" } },
         });
         Held {
+            placed_at: OffsetDateTime::UNIX_EPOCH,
             revision: 1,
             frozen: String::new(),
             item: ReleaseItem {
