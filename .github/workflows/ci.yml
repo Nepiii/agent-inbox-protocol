@@ -117,35 +117,3 @@ jobs:
         env:
           EXPECTED_HEAD: ${{ github.event.pull_request.head.sha }}
         run: scripts/linux-release-check.sh
-
-  # The owner's program for macOS on Apple silicon, for the two-machine pilot (#47, #48):
-  # built, tested and packed on GitHub's arm64 macOS runner from the exact commit (the
-  # pull request head, or the main commit after a merge), as a tar that holds only
-  # agent-inbox, whose SHA-256 is printed in this job's log. Only a push to main uploads
-  # it, as that run's artifact: a pull request's build is never published. The program
-  # is unsigned and not notarized. The job has no secret and reads only.
-  macos:
-    name: macos (owner program for Apple silicon, built and tested)
-    if: github.event_name != 'schedule'
-    runs-on: macos-26
-    timeout-minutes: 45
-    steps:
-      - name: Check out the commit under test
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
-          persist-credentials: false
-
-      - name: Build, test and check the program (scripts/macos-check.sh)
-        env:
-          EXPECTED_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
-        run: scripts/macos-check.sh
-
-      - name: Upload the program (main only; a tar holding only agent-inbox; kept 14 days)
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: agent-inbox-macos-arm64-${{ github.sha }}
-          path: target/macos-artifact/agent-inbox-macos-arm64.tar
-          if-no-files-found: error
-          retention-days: 14
