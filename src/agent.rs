@@ -461,12 +461,7 @@ impl Claimed {
             crate::storedir::prepare(dir).map_err(AgentError::State)?;
         // One writer per store: a second agent on the same directory could admit a
         // message the first already admitted (T4), so it is refused outright.
-        let lock = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(dir.join("agent.lock"))
-            .map_err(state_err)?;
+        let lock = crate::ownerfile::lock(&dir.join("agent.lock")).map_err(state_err)?;
         lock.try_lock().map_err(|e| match e {
             // Another process holds the lock: the store is busy (one writer per store).
             std::fs::TryLockError::WouldBlock => AgentError::StoreBusy,
@@ -2288,7 +2283,8 @@ impl<T: Transport> Agent<T> {
     fn write_state(&self) -> Result<(), AgentError> {
         use std::io::Write;
         let tmp = self.dir.join("state.json.tmp");
-        let mut file = std::fs::File::create(&tmp).map_err(state_err)?;
+        // A new owner-only file each time, never a leftover reused.
+        let mut file = crate::ownerfile::staging(&tmp).map_err(state_err)?;
         file.write_all(&serde_json::to_vec_pretty(&self.state).map_err(state_err)?)
             .map_err(state_err)?;
         file.sync_all().map_err(state_err)?;
