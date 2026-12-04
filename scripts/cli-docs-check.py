@@ -10,16 +10,33 @@ surface is read from the docs agents follow:
   exist. (llms-full.txt is these same files, so it is covered by them.)
 
 What is compared:
-- every `agent-inbox` invocation in code (blocks and spans), and every code span that
-  starts with a command (`run --agent-endpoint <dir>`, `pair accept`): the command exists,
-  each flag belongs to it (its options, its modes if it has modes, or --help), --dir is
-  given where the command needs a directory and never to one that has none;
+- every invocation: a code line or span whose first word is the program (`agent-inbox`,
+  `target/release/agent-inbox`), read the way the program's parser reads it (options
+  anywhere, a value after each option that takes one, the other words the command). The
+  command must be a whole command (not a group such as `pair`, no extra words), each flag
+  one it takes (its options, the modes if it has modes, --help), each required option
+  given, each value present, --dir given where the command needs a directory and nowhere
+  in a command that has none (bridge);
+- every short form: a code span whose first word is a command (`run --agent-endpoint
+  <dir>`, `pair accept`). It is a mention, so only its command and flags are checked, and
+  a group named on its own (`pair`) is allowed;
 - the reference's table of the commands typed inside `run`: the same names and arguments;
-- the reference's "Exit codes:" list, its --json result fields ("`init` gives `userId`,
-  ...") and its error object, and the secret environment variables.
+- the reference's one "Exit codes:" list: the same code numbers (not their wording);
+- its --json result fields ("`init` gives `userId`, ...", "`run --json` gives ...", for
+  run's listings "`held` gives ..."): the same field names for each command and listing,
+  each declared once, none for a command or listing the program does not have;
+- its --json error objects, written as code spans (`{"error": …, "exit": …}`): the same key
+  sets;
+- the program's environment variables, and any AGENT_INBOX_ variable the docs name.
 
-A documented command, flag, run command, exit code, field or variable that the program does
-not have fails the check; so does one the program has that the reference does not document.
+A documented command, flag, run command, exit code, field, error object or variable that
+the program does not have fails the check; so does one the program has that the reference
+does not document.
+
+Outside what is checked: the program named anywhere but at the start of a code fragment
+(as a launcher's argument, `owner.py /abs/path/agent-inbox ...`, or inside a path), shell
+syntax around an invocation (pipes, redirections, variables), and code spans broken across
+lines.
 
 The docs describe the Linux program (off Linux, bridge and --agent-endpoint do not exist),
 so a description whose "platform" is not "linux" stops the check (exit 2).
@@ -37,6 +54,8 @@ REFERENCE = "docs/cli.md"
 GUIDES = ("docs/guide/quickstart.md", "docs/guide/agent-quickstart.md")
 # Variables the docs may name that the program itself does not read.
 NOT_THE_PROGRAMS = {"AGENT_INBOX_TEST_RELAY": "the test suite's choice of relay (tests/common/mod.rs)"}
+# Code fragments that start with the program's name but are its output, not an invocation.
+NOT_INVOCATIONS = {"agent-inbox is running.": "run's first line, quoted in the quickstart"}
 FENCE = re.compile(r"^```[^\n]*\n(.*?)^```", re.M | re.S)
 SPAN = re.compile(r"`([^`\n]+)`")
 
@@ -55,52 +74,111 @@ def tokens(text):
     """Whitespace tokens of a code fragment, without a trailing comment or table bar,
     without the brackets of optional parts, without shell quotes."""
     text = re.split(r"\s#\s|\s\|", " " + text)[0]
+    text = re.sub(r"<[^<>]*>", lambda m: m.group().replace(" ", "_"), text)  # `<your UID>` is one value
     return [t.strip("[]'\"") for t in text.split() if t.strip("[]'\"")]
 
 
+def is_program(word):
+    return word == "agent-inbox" or word.endswith("/agent-inbox")
+
+
 def parse_invocation(words, help_):
-    """(dir given, command path, flags) for the words after `agent-inbox`, or None if they do
-    not look like an invocation of it (a path to it, a launcher's arguments)."""
-    paths = sorted((tuple(c["path"]) for c in help_["commands"]), key=len, reverse=True)
-    roots = {p[0] for p in paths}
-    i, has_dir = 0, False
-    if words[:1] == [help_["dir"]["flag"]]:
-        has_dir, i = True, 2
-    if words[i:i + 1] == ["--help"]:
-        return has_dir, (), [w for w in words[i:] if w.startswith("--")]
-    if i >= len(words) or words[i] not in roots:
-        return None
-    for path in paths:
-        if tuple(words[i:i + len(path)]) == path:
-            rest = words[i + len(path):]
-            return has_dir, path, [w for w in rest if w.startswith("--")]
-    if len(words) == i + 1:
-        return None  # a group named on its own (`pair`): its commands are checked where used
-    # Not a real command: name it by its leading plain words (`pair revoke`).
-    name = [words[i]]
-    for w in words[i + 1:]:
-        if not re.fullmatch(r"[a-z][a-z-]*", w):
-            break
-        name.append(w)
-    return has_dir, tuple(name), [w for w in words[i + len(name):] if w.startswith("--")]
+    """The words after the program, read as its parser reads them (src/cli.rs `parse`):
+    options anywhere, a value that does not start with -- after each option that takes
+    one, the remaining words in order the command. Returns (dir given, command words,
+    {flag: value or None} without --dir, problems)."""
+    takes_value = {help_["dir"]["flag"]}
+    for c in help_["commands"]:
+        takes_value |= {o["flag"] for o in c["options"]}
+    command, given, problems = [], {}, []
+    i = 0
+    while i < len(words):
+        w = words[i]
+        if not w.startswith("-"):
+            command.append(w)
+        elif w in takes_value:
+            if i + 1 >= len(words) or words[i + 1].startswith("--"):
+                problems.append(f"{w} has no value")
+                given[w] = None
+            else:
+                given[w] = words[i + 1]
+                i += 1
+        else:
+            given[w] = None  # not an option of the program: reported by its command
+            if i + 1 < len(words) and words[i + 1].startswith("<"):
+                i += 1  # with its placeholder value, so that is not read as a command word
+        i += 1
+    dir_flag = help_["dir"]["flag"]
+    has_dir = dir_flag in given
+    given.pop(dir_flag, None)
+    return has_dir, tuple(command), given, problems
 
 
 def invocations(texts, help_):
-    """(text, dir given or None for a short form, path, flags) for each documented use."""
+    """(text, explicit, dir given, command words, flags, problems) for each documented use:
+    explicit for an invocation of the program, not for a short form (see the module text)."""
     roots = {c["path"][0] for c in help_["commands"]}
     found = []
     for text in texts:
         words = tokens(text)
-        for k, w in enumerate(words):
-            if w == "agent-inbox" or w.endswith("/agent-inbox"):
-                parsed = parse_invocation(words[k + 1:], help_)
-                if parsed:
-                    found.append((text, *parsed))
-        if words and words[0] in roots and not any(w == "agent-inbox" or w.endswith("/agent-inbox") for w in words):
-            parsed = parse_invocation(words, help_)
-            if parsed:
-                found.append((text, None, *parsed[1:]))
+        if words[:1] == ["$"]:
+            words = words[1:]
+        if not words or any(text.strip().startswith(line) for line in NOT_INVOCATIONS):
+            continue
+        if is_program(words[0]):
+            if len(words) > 1:  # the program's name on its own is not an invocation
+                found.append((text, True, *parse_invocation(words[1:], help_)))
+        elif words[0] in roots:
+            found.append((text, False, *parse_invocation(words, help_)))
     return found
+
+
+def check_use(where, explicit, has_dir, words, flags, parse_problems, help_, commands):
+    """The problems of one documented use; the command path if it is a real one."""
+    problems = []
+    mode_flags = {m["flag"] for m in help_["modes"]}
+    dir_flag = help_["dir"]["flag"]
+    if "--help" in flags:
+        for flag in flags:
+            if flag not in ("--help", "--json"):
+                problems.append(f"{where}: --help takes no {flag}")
+        if words:
+            problems.append(f"{where}: --help takes no command ('{' '.join(words)}')")
+        return problems, None
+    if explicit:
+        problems += [f"{where}: {p}" for p in parse_problems]
+    command = commands.get(words)
+    if command is None:
+        longest = max((p for p in commands if words[:len(p)] == p), key=len, default=None)
+        groups = sorted(" ".join(p) for p in commands if len(p) > len(words) and p[:len(words)] == words)
+        if not words:
+            problems.append(f"{where}: no command")
+        elif longest:
+            problems.append(f"{where}: '{' '.join(longest)}' takes no argument "
+                            f"'{' '.join(words[len(longest):])}'")
+        elif groups and words:
+            if explicit:
+                problems.append(f"{where}: '{' '.join(words)}' is not a command on its own "
+                                f"(its commands: {', '.join(groups)})")
+        else:
+            problems.append(f"{where}: no command '{' '.join(words)}' in the program")
+        return problems, None
+    name = " ".join(words)
+    allowed = {o["flag"] for o in command["options"]}
+    if command["modes"]:
+        allowed |= mode_flags
+    for flag in flags:
+        if flag not in allowed:
+            problems.append(f"{where}: '{name}' has no option {flag}")
+    if has_dir and not command["dir"]:
+        problems.append(f"{where}: '{name}' takes no {dir_flag}")
+    if explicit:
+        if command["dir"] and not has_dir:
+            problems.append(f"{where}: '{name}' needs {dir_flag}")
+        for option in command["options"]:
+            if option["required"] and option["flag"] not in flags:
+                problems.append(f"{where}: '{name}' needs {option['flag']}")
+    return problems, words
 
 
 def check(help_, repo):
@@ -111,27 +189,11 @@ def check(help_, repo):
     documented = {}  # path -> set of flags documented with it in the reference
     for name in (REFERENCE, *GUIDES):
         text = (repo / name).read_text()
-        for code, has_dir, path, flags in invocations(code_texts(text), help_):
+        for code, explicit, has_dir, words, flags, parse_problems in invocations(code_texts(text), help_):
             where = f"{name}: `{code.strip()}`"
-            if path == ():
-                continue  # agent-inbox --help [--json]
-            command = commands.get(path)
-            if command is None:
-                problems.append(f"{where}: no command '{' '.join(path)}' in the program")
-                continue
-            allowed = {o["flag"] for o in command["options"]} | {"--help"}
-            if command["modes"]:
-                allowed |= mode_flags
-            for flag in flags:
-                if flag == help_["dir"]["flag"]:
-                    continue
-                if flag not in allowed:
-                    problems.append(f"{where}: '{' '.join(path)}' has no option {flag}")
-            if has_dir is True and not command["dir"]:
-                problems.append(f"{where}: '{' '.join(path)}' takes no {help_['dir']['flag']}")
-            if has_dir is False and command["dir"]:
-                problems.append(f"{where}: '{' '.join(path)}' needs {help_['dir']['flag']}")
-            if name == REFERENCE:
+            found, path = check_use(where, explicit, has_dir, words, flags, parse_problems, help_, commands)
+            problems += found
+            if path and name == REFERENCE:
                 documented.setdefault(path, set()).update(flags)
 
     # Everything real is in the reference.
@@ -152,6 +214,8 @@ def check(help_, repo):
     for row in re.findall(r"^\| (`[^|]+`) \|", reference, re.M):
         for cell in SPAN.findall(row):
             parts = cell.split()
+            if parts[0] in table:
+                problems.append(f"{REFERENCE}: run's '{parts[0]}' is in the table twice")
             table[parts[0]] = parts[1:]
     real_run = {c["name"]: c["args"] for c in help_["runCommands"]}
     for name, args in real_run.items():
@@ -167,40 +231,66 @@ def check(help_, repo):
         if name not in real_run:
             problems.append(f"{REFERENCE}: run has no command '{name}'")
 
-    # Exit codes.
-    m = re.search(r"\*\*Exit codes:\*\*(.*?)(?:\n\n|\n- |\n\S)", reference, re.S)
-    if not m:
+    # Exit codes: one list, the same numbers.
+    lists = re.findall(r"\*\*Exit codes:\*\*(.*?)(?:\n\n|\n- |\n\S)", reference, re.S)
+    if reference.count("Exit codes:") > 1:
+        problems.append(f"{REFERENCE}: 'Exit codes:' is declared {reference.count('Exit codes:')} times; "
+                        "keep one list")
+    if not lists:
         problems.append(f"{REFERENCE}: no 'Exit codes:' list")
     else:
-        documented_codes = {int(c) for c in re.findall(r"(?:^|;)\s*(\d+)\s", m.group(1))}
+        documented_codes = {int(c) for c in re.findall(r"(?:^|;)\s*(\d+)\s", lists[0])}
         real_codes = {e["code"] for e in help_["exitCodes"]}
         for c in sorted(real_codes - documented_codes):
             problems.append(f"{REFERENCE}: exit code {c} is not documented")
         for c in sorted(documented_codes - real_codes):
             problems.append(f"{REFERENCE}: exit code {c} is documented but the program has none")
 
-    # --json result fields and the error object.
+    # --json result fields ("`init` gives `userId`, ...", "`run --json` gives ...", and for
+    # run's listings "`held` gives ..."): each declared once, each for a real command or listing.
     gives = {}
-    for cmd, fields in re.findall(r"`([a-z ]+)` gives ((?:`\w+`(?:, | and )?)+)", reference):
-        gives[tuple(cmd.split())] = set(re.findall(r"`(\w+)`", fields))
-    for path, command in commands.items():
-        if command["json"] is None:
-            if path in gives:
-                problems.append(f"{REFERENCE}: '{' '.join(path)}' is documented with --json fields; it has no --json")
-            continue
+    with_json = {path for path, c in commands.items() if c["json"]}
+    listings = {(listing,) for c in commands.values() if c["json"] for listing in (c["json"].get("listings") or {})}
+    for cmd, fields in re.findall(r"`([a-z][a-z -]*)` gives ((?:`\w+`(?:,\s+|\s+and\s+)?)+)", reference):
+        key = tuple(w for w in cmd.split() if not w.startswith("--"))
+        if key in gives:
+            problems.append(f"{REFERENCE}: the --json fields of '{' '.join(key)}' are declared twice")
+        elif key not in with_json | listings:
+            if key in commands:
+                problems.append(f"{REFERENCE}: '{' '.join(key)}' is documented with --json fields; it has no --json")
+            else:
+                problems.append(f"{REFERENCE}: '{' '.join(key)}' is documented with --json fields, "
+                                "but the program has no such command or listing")
+        gives[key] = set(re.findall(r"`(\w+)`", fields))
+    for path in sorted(with_json):
+        command = commands[path]
+        what = f"'{' '.join(path)}'"
         real = set(command["json"]["ok"])
         if path not in gives:
-            problems.append(f"{REFERENCE}: the --json fields of '{' '.join(path)}' are not documented")
+            problems.append(f"{REFERENCE}: the --json fields of {what} are not documented")
         elif gives[path] != real:
-            problems.append(f"{REFERENCE}: '{' '.join(path)}' --json fields documented {sorted(gives[path])}, "
+            problems.append(f"{REFERENCE}: {what} --json fields documented {sorted(gives[path])}, "
                             f"the program gives {sorted(real)}")
-    errors = {tuple(c["json"]["error"]) for c in commands.values() if c["json"]}
-    m = re.search(r"`\{([^`]*)\}`", reference)
-    keys = tuple(re.findall(r'"(\w+)"', m.group(1))) if m else ()
-    for real in errors:
-        if set(keys) != set(real):
-            problems.append(f"{REFERENCE}: the --json error object is documented with {list(keys)}, "
-                            f"the program gives {list(real)}")
+        for listing, fields in (command["json"].get("listings") or {}).items():
+            if (listing,) not in gives:
+                problems.append(f"{REFERENCE}: the --json fields of {what}'s '{listing}' listing are not documented")
+            elif gives[(listing,)] != set(fields):
+                problems.append(f"{REFERENCE}: {what}'s '{listing}' listing documented {sorted(gives[(listing,)])}, "
+                                f"the program gives {sorted(fields)}")
+
+    # The --json error objects, both ways.
+    documented_objects = {frozenset(re.findall(r'"(\w+)"', body)) for body in re.findall(r"`\{([^`]*)\}`", reference)}
+    real_objects = set()
+    for command in commands.values():
+        if command["json"]:
+            for key in ("error", "requestError"):
+                if command["json"].get(key):
+                    real_objects.add(frozenset(command["json"][key]))
+    for keys in sorted(real_objects - documented_objects, key=sorted):
+        problems.append(f"{REFERENCE}: the --json error object with {sorted(keys)} is not documented "
+                        f"(as a code span such as `{{\"error\": ...}}`)")
+    for keys in sorted(documented_objects - real_objects, key=sorted):
+        problems.append(f"{REFERENCE}: a --json object with {sorted(keys)} is documented; the program writes none")
 
     # Environment variables.
     names = set(help_["environment"])
@@ -239,7 +329,8 @@ def main(argv):
         return 1
     print(f"cli docs check: {len(help_['commands'])} commands, {len(help_['runCommands'])} run commands, "
           f"{len(help_['exitCodes'])} exit codes and {len(help_['environment'])} environment variables "
-          f"documented exactly; every use in {', '.join((REFERENCE, *GUIDES))} exists")
+          f"documented exactly; every invocation and mention in {', '.join((REFERENCE, *GUIDES))} "
+          "is one the program accepts")
     return 0
 
 

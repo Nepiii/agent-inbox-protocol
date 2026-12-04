@@ -27,6 +27,21 @@ def doc(name, old, new):
     open(name, 'w').write(text.replace(old, new, 1))
 def prog(f):
     d = json.load(open('help.json')); f(d); json.dump(d, open('help.json', 'w'))
+B = chr(96)
+def code(s):
+    return B + s + B
+def add(text):
+    doc('docs/cli.md', '## Secrets', text + '\n\n## Secrets')
+def run_json():
+    prog(lambda d: [c.update(json={'ok': ['type', 'items', 'id'], 'error': ['error', 'exit'],
+        'requestError': ['type', 'error', 'id'],
+        'listings': {'held': ['pairing', 'requestId'], 'peers': ['pairing', 'state']}}, modes=True)
+        for c in d['commands'] if c['path'] == ['run']])
+def run_json_doc(peers=('pairing', 'state')):
+    doc('docs/cli.md', '## Secrets', code('run --json') + ' gives ' + code('type') + ', ' + code('items')
+        + ' and ' + code('id') + '; ' + code('held') + ' gives ' + code('pairing') + ' and '
+        + code('requestId') + '; ' + code('peers') + ' gives ' + ' and '.join(map(code, peers))
+        + '. A refused request: ' + code('{\"type\": ..., \"error\": ..., \"id\": ...}') + '.\n\n## Secrets')
 $edit")
   python3 -I scripts/cli-docs-check.py "$work/c/help.json" "$work/c" > "$work/out" 2>&1 || got_exit=$?
   if [ "$got_exit" != "$want_exit" ] || ! grep -qF -- "$want_msg" "$work/out"; then
@@ -46,6 +61,22 @@ run 1 "takes no --dir" "doc('$C', 'agent-inbox bridge --socket', 'agent-inbox --
 run 1 "needs --dir" "doc('$Q', '--dir <dir-a> init', 'init')"
 run 1 "'run' has no option --json" "doc('$C', 'run [--agent-endpoint <dir>]', 'run [--agent-endpoint <dir>] [--json]')"
 run 1 "run has no command 'unpair'" "doc('$C', '| \`quit\` |', '| \`unpair <peer>\` | x |\n| \`quit\` |')"
+# Invocations the program's parser refuses.
+run 1 "no command 'made-up'" "add(code('agent-inbox --dir <d> made-up'))"
+run 1 "'pair' is not a command on its own" "add(code('agent-inbox --dir <d> pair'))"
+run 1 "'pair invite' takes no argument 'unexpected'" "add(code('agent-inbox --dir <d> pair invite unexpected'))"
+run 1 "'init' needs --user" "add(code('agent-inbox --dir <d> init --relay <relay>'))"
+run 1 "--agent-endpoint has no value" "add(code('agent-inbox --dir <d> run --agent-endpoint'))"
+run 1 "'bridge' takes no --dir" "add(code('agent-inbox bridge --socket <sock> --owner-uid 1 --dir <d>'))"
+run 1 "'run' needs --dir" "add(code('target/release/agent-inbox run'))"
+run 1 "--help takes no command" "add(code('agent-inbox --help init'))"
+# Declarations that are not the program's, or are declared twice.
+run 1 "'made up' is documented with --json fields, but the program has no such command or listing" \
+  "add(code('made up') + ' gives ' + code('imaginary'))"
+run 1 "the --json fields of 'init' are declared twice" "add(code('init') + ' gives ' + code('userId'))"
+run 1 "'Exit codes:' is declared 2 times" "add('- **Exit codes:** 99 made up.')"
+run 1 "a --json object with ['nope'] is documented" "add(code('{\"nope\": 1}'))"
+run 1 "run's 'quit' is in the table twice" "doc('$C', '| \`quit\` |', '| \`quit\` | x |\n| \`quit\` |')"
 run 1 "documented with ['<n>']" "doc('$C', '| \`approve <n> <revision>\` |', '| \`approve <n>\` |')"
 run 1 "exit code 5 is documented but the program has none" "doc('$C', '4 the', '5 the')"
 run 1 "fields documented" "doc('$C', '\`pair confirm\` gives \`pairing\`', '\`pair confirm\` gives \`peer\`')"
@@ -61,6 +92,14 @@ run 1 "exit code 6 is not documented" "prog(lambda d: d['exitCodes'].append({'co
 run 1 "AGENT_INBOX_RELAY_TOKEN is not documented" "prog(lambda d: d['environment'].append('AGENT_INBOX_RELAY_TOKEN'))"
 run 1 "--quiet is not documented" "prog(lambda d: d['modes'].append({'flag': '--quiet', 'about': 'x'}))"
 run 1 "the program gives ['pairing', 'peer']" "prog(lambda d: d['commands'][3]['json']['ok'].append('peer'))"
+# run with --json (the shape of #71 2b): its fields, each listing's fields and the
+# request-error object must all be documented; documented in that form, it passes.
+run 1 "the --json fields of 'run' are not documented" "run_json()"
+run 1 "the --json fields of 'run''s 'held' listing are not documented" "run_json()"
+run 1 "the --json error object with ['error', 'id', 'type'] is not documented" "run_json()"
+run 0 "documented exactly" "run_json(); run_json_doc()"
+run 1 "'run''s 'peers' listing documented ['pairing'], the program gives ['pairing', 'state']" \
+  "run_json(); run_json_doc(peers=('pairing',))"
 run 2 "no usable --help --json" "prog(lambda d: d.pop('runCommands'))"
 run 2 "the docs describe the Linux program" "prog(lambda d: d.update(platform='macos'))"
 
