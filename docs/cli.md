@@ -144,20 +144,19 @@ are: every owner command (`show`, `approve`, `refuse`, `edit`, `ask`, `grant`, `
 
 This output is the owner's own automation, like the JSON of `init` and `pair`: keep the
 pipes owner-only. Never connect them to an AI agent asking through the inbox, to a cloud
-alert or to a CI log. Neither the terminal nor these owner-only pipes separate you from a
-process running as your user (or with equivalent access on this machine): such a process
-can read them, write to them, or type on your terminal. Only a separate account for the
-agent (configuration A) keeps it out.
-
-What the terminal rule does and does not do: owner commands are read only from `run`'s
-controlling terminal, so nothing sent on standard input, given as a flag or asked through
-the agent bridge can approve, refuse, edit or grant anything. That is an input boundary
-of the program, not proof that a person typed: a program running as you can type into
-your terminal too (a terminal multiplexer can send keys to it, for example), and a
-different user ID alone does not change that. The deployment meant to keep an AI agent
-away from your decisions and your private data is configuration A, a separate account
-for the agent with all its preconditions; it is not supported yet (#48). Until then, an
-agent on this machine runs as you (configuration C), with synthetic data only. See the
+alert or to a CI log. What the terminal rule does and does not do: `run` reads its owner commands only from
+its controlling terminal, and on standard input accepts listing requests only (as words,
+or as JSON with `--json`); its flags only configure how it starts. So nothing sent to
+`run` on standard input, and nothing asked through the agent bridge, can approve, refuse,
+edit or grant anything. That is an input boundary of the program, not proof that a person
+typed. Neither the terminal nor these owner-only pipes separate you from a process
+running as your user, or with equivalent access on this machine: such a process can read
+the pipes, write to them, or type on your terminal (a terminal multiplexer can send keys
+to it, for example). Separating an AI agent from your decisions and your private data
+needs configuration A, a separate account for the agent, with all its preconditions; a
+different user ID alone is not enough. Configuration A is not supported or claimed until
+#48 demonstrates it with real separate accounts; until then, an agent on this machine
+runs as you (configuration C), with synthetic data only. See the
 [threat model](spec/v0.1/threat-model.md), sections 3.4 and 3.5 and risk R-15.
 
 An AI agent or a script that has no terminal of its own can follow the

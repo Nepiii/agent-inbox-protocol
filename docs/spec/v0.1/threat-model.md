@@ -133,7 +133,7 @@ process. What it can reach otherwise depends on the boundary configuration
 | Spend a grant's asks, or keep questions open up to the owner's limit | Bounded by `maxAsks`, 24 hours and the existing limit of open questions. This can deny the owner's own questions for a while; the owner can end the grant. |
 | Use a handle it obtained elsewhere, or keep one across a reconnection or restart | Handles are bound to account and session, are checked again at hand-off, and never revive (agent requester AR6, H1 to H3, G7). |
 | Pose as the owner's endpoint to the bridge, or reach it from another account | Both sides check the other's kernel UID, and the endpoint lies in a directory only the owner can change (AR2, AR3). In configuration C both UIDs are the owner's, so this separates nothing. |
-| Approve, refuse or edit a held reply, or change rules, pairings or grants | Not through anything the inbox offers it. The bridge has no owner command (agent requester AR7). The owner process reads owner commands only from its controlling terminal: standard input, flags and `run --json` take listings only, and the JSON listings carry no question, reply or revision (#71). This is an input boundary of the owner process, not proof that a person typed. In configurations B and C, code running as the owner can type into that terminal (for example through a terminal multiplexer) like any other program the owner runs (R-15). |
+| Approve, refuse or edit a held reply, or change rules, pairings or grants | Not through the requester interface: the bridge has no owner command (agent requester AR7). `run` reads its owner commands only from its controlling terminal, and on standard input accepts listing requests only (#71). This is an input boundary of the owner process, not proof that a person typed. In configurations B and C, code running as the owner is not limited to the requester interface: it can reach the owner's terminal and files directly, and type into that terminal (for example through a terminal multiplexer) like any other program the owner runs (R-15). |
 | Act on peer text it receives | **Not controlled by the inbox.** See below. |
 
 **The reply is a peer-to-requester injection channel.** The answer text comes from the
@@ -152,19 +152,24 @@ to the peer, encrypted, as any question is.
 
 ### 3.5 Owner automation (`--json` and `run`'s standard input and output)
 
-The owner's own scripts can drive `init`, `pair` and `run` without a terminal (#71). Their
-JSON is trusted owner automation on the owner's machine: it names the owner's account,
-pairings, scopes, rules, grants, pending request identifiers and timing. It is for the
-owner's own process only, and goes to no log, alert, relay, bridge or agent harness.
+The owner's own scripts can use the program without a terminal (#71). `init` and `pair`
+are separate owner commands for setting up the agent and pairing: with `--json` they print
+their result as one JSON object, and `pair accept` and `pair confirm` then read their line
+from a pipe or a file. `run` is the live agent: on its standard input it accepts listing
+requests only (as words, or as JSON with `--json`), and its owner commands are read only
+from its controlling terminal; flags only configure how it starts. This JSON is trusted
+owner automation on the owner's machine: it names the owner's account, pairings, scopes,
+rules, grants, pending request identifiers and timing. It is for the owner's own process
+only, and goes to no log, alert, relay, bridge or agent harness.
 
 | Can see | Cannot see |
 |---|---|
-| `init` and `pair` results; through `run --json`, on request, listings with exactly the decided fields: held replies (request ID, pairing, request type, project, state, received-at, expiry), rules as in `rules.json`, pairings (pairing, state) and grants (templates, request type, project, expiry) | Question, reply or fact text, provenance, revisions, grant purposes, requests refused before the rules; nothing is pushed unasked (events are deferred, #98) |
+| `init` and `pair` results; through `run`'s standard input with `--json`, on request, listings with exactly the decided fields: held replies (request ID, pairing, request type, project, state, received-at, expiry), rules as in `rules.json`, pairings (pairing, state) and grants (templates, request type, project, expiry) | Question, reply or fact text, provenance, revisions, grant purposes, requests refused before the rules; nothing is pushed unasked (events are deferred, #98) |
 
 | Can do | Limited by |
 |---|---|
-| Ask for those listings | Read-only. Any other request, owner commands included, is refused without being repeated and changes nothing; a malformed or over-long request closes standard input for the rest of the run. |
-| Approve, refuse, edit, ask, grant, revoke or stop | Not possible: these are read only from the controlling terminal. `run --non-interactive` never opens it, so held replies then wait and expire. |
+| Ask `run` for those listings on its standard input | Read-only. Any other request, owner commands included, is refused without being repeated and changes nothing; a malformed or over-long JSON request closes standard input for the rest of the run. |
+| Approve, refuse, edit, ask, grant or revoke through `run`'s standard input, or stop it with `quit` there | Not possible: these commands are read only from the controlling terminal. `run --non-interactive` never opens it, so held replies then wait and expire. (`run` still stops on the signals it handles, such as SIGTERM.) |
 
 Neither the terminal nor these pipes separate the owner's automation from other code
 running as the owner (R-15): keep the pipes owner-only, and never connect them to an
@@ -187,7 +192,7 @@ agent harness.
 | R-8 | The relay denies service. | Not prevented. |
 | R-12 | Peer reply text reaches an agent harness that holds the owner's private context, and may steer it (3.4). | Not prevented. The agent receives only text and provenance, marked untrusted (agent requester H4). What the harness does with it is outside the inbox. |
 | R-13 | Under the owner's own account (configuration B or C), the harness is not separated from the owner's store, keys and terminal. | Accepted for synthetic data only (M2.2). Configuration A is required before the interface is used with anything else. |
-| R-15 | Code running as the owner's account, or with equivalent access on the machine, can drive the owner's controlling terminal (for example by typing into it through a terminal multiplexer) and read or write the owner's automation pipes: it can approve a reply as if the owner had typed it. | Not prevented by the program. The terminal rule keeps decisions out of standard input, flags and the requester protocol (3.4, 3.5); it does not authenticate a person, and a different UID alone is not enough. The protected deployment is configuration A with all its preconditions, shown by real separate-account controls (#48); until then, configuration C with synthetic data only. |
+| R-15 | Code running as the owner's account, or with equivalent access on the machine, can drive the owner's controlling terminal (for example by typing into it through a terminal multiplexer) and read or write the owner's automation pipes: it can approve a reply as if the owner had typed it. | Not prevented by the program. The terminal rule keeps decisions out of standard input, flags and the requester protocol (3.4, 3.5); it does not authenticate a person, and a different UID alone is not enough. The protected deployment is configuration A with all its preconditions, to be demonstrated by real separate-account controls (#48) and not supported or claimed before that; until then, configuration C with synthetic data only. |
 | R-14 | A granted agent discloses to the peer whatever the template text and its inputs say. | By design: the owner writes the templates and grants them, and is shown what each input may carry (agent requester T3, G1). An input's grammar limits its format, not its meaning: templates and grants do not guarantee that nothing sensitive is disclosed. |
 
 ## 5. Tests that must back these claims
@@ -236,5 +241,5 @@ is shown with a spy on the rule table; "no retrieval" with a spy on the fact sou
 | `no-facts` follows the release decision | Under `needs-approval`, `no-facts` is held until approved. | #6 |
 | Alerts are generic | The alert payload equals the fixed generic text and contains no field from the request. | #6 |
 | The question is shown as untrusted data, kept within bounds, and approval fails closed (A1) | `show` prints the question's parts after the untrusted-data label, each in double quotes on its own line apart from the reply. Every listed character is escaped (each range checked at both ends), and every part, empty or not, reads back exactly from its line. A question over the part or length bound (escapes counted) keeps nothing, and so does one arriving while 64 held replies keep theirs, whatever their shapes (empty, sixteen empty parts, one character); expiry and revocation give a place back. In each case the question is not shown, and approving that revision is refused while refusing it works. `held` and the terminal's other lines never contain the question (a synthetic marker, with a positive control in `show`). | #49 |
-| Owner decisions only from the controlling terminal (3.4, 3.5) | With both channels live on a pseudo-terminal: every owner command sent on standard input, as words or as JSON, is refused and leaves a genuinely held reply and its revision unchanged, while `show` and `approve` of that revision work on the terminal; standard output carries only listings (JSON with exactly the decided fields) and never the question or a revision; a malformed or over-long request closes standard input at once; with no controlling terminal, or `--non-interactive`, no owner command is read at all and SIGTERM stops `run` cleanly. | #71 |
+| Owner decisions only from the controlling terminal (3.4, 3.5) | With both channels live on a pseudo-terminal (`tests/cli_binary.rs`): `show`, `approve` and `quit` sent as words on standard input, and `approve`, `refuse`, `show`, `edit`, `quit`, `revoke` and `grant` sent as JSON, are refused and leave a genuinely held reply unchanged (its revision, as the terminal shows it, is the same afterwards), while `show` and `approve` of that revision work on the terminal. With `--json`, standard output carries only JSON objects: listings with exactly the decided fields (never the question or a revision) and refusals or errors; the text listing on standard input without `--json` does show revisions. A malformed or over-long JSON request closes standard input at once. Without a controlling terminal, or with `--non-interactive`, no owner command is read (`tests/cli_machine.rs`, `tests/cli_binary.rs`), and SIGTERM stops `run` cleanly. | #71 |
 | Agent requester interface (3.4) | The acceptance tests in [agent requester, section 9](agent-requester.md#9-acceptance-tests-for-m22-46): default deny, grant bounds checked again before send, templates only, no owner controls, responder untouched, handles, answer shape, caller identity, one lock holder and fail closed, no payloads in diagnostics, end to end. | #46 |
