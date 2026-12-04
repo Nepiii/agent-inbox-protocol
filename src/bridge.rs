@@ -75,11 +75,11 @@ pub fn tools() -> Value {
 /// is, so the published schemas and what the bridge lists are one source.
 const CONTRACT: &str = include_str!("../docs/spec/v0.1/schemas/agent-tools.json");
 
-/// For tests: a checker of the JSON Schema keywords the contract uses, and only those.
-/// Any other keyword is an error, so the contract cannot start relying on one that is not
-/// checked.
-#[cfg(test)]
-pub(crate) mod schema {
+/// For tests only, and absent from a normal build: a checker of the JSON Schema keywords
+/// the contract uses, and only those. Any other keyword is an error, so the contract
+/// cannot start relying on one that is not checked.
+#[cfg(any(test, feature = "test-support"))]
+pub mod schema {
     use serde_json::Value;
 
     /// The checked keywords. `description` is an annotation and constrains nothing.

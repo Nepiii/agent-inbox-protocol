@@ -18,14 +18,14 @@ pairing, and bob's rules and facts. bob runs `run` as in step 6. Alice's side di
   `delivery-date` (a `fact.lookup`, which bob's example rules answer automatically) and
   `invoice-status` (a `billing.question`, which needs bob's approval).
 - **alice's endpoint directory.** Its socket, `<endpoint>/inbox.sock`, must have a full
-  path of at most 107 bytes, and the directories above it must pass the program's
+  path of at most 107 bytes (103 on macOS), and the directories above it must pass the program's
   ownership rule ([command reference](../cli.md#an-ai-agent-asking-through-the-inbox)).
   The runtime directory is often a good parent. Check it first:
 
   ```
   echo "$XDG_RUNTIME_DIR"                       # set? (often /run/user/<your UID>)
   ls -ld "$XDG_RUNTIME_DIR"                     # yours, drwx------
-  printf '%s' "$XDG_RUNTIME_DIR/agent-inbox-alice/inbox.sock" | wc -c   # at most 107
+  printf '%s' "$XDG_RUNTIME_DIR/agent-inbox-alice/inbox.sock" | wc -c   # at most 107 (103 on macOS)
   ```
 
   If it is not set, not yours and private, or too long, choose another short directory

@@ -118,6 +118,11 @@ for line in sys.stdin:
   [ "$expected" -ge 2 ] || { echo "tests/cli_binary.rs lost a test" >&2; exit 1; }
   scripts/release-summary-check.sh "$log.release" "$expected" \
     || { cat "$log.release" >&2; echo "the release binary failed the pilot path" >&2; exit 1; }
+
+  # The agent's side through that same release binary's bridge (#68): end to end with the
+  # real owner loop, and refusing an endpoint of another account. Each test runs exactly.
+  echo "== the release binary's bridge"
+  scripts/bridge-release-check.sh "$release"
 fi
 
 echo "== summary"

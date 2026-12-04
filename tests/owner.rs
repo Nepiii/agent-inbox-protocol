@@ -2644,6 +2644,195 @@ mod over_the_socket {
         }
     }
 
+    /// The program's own bridge: `AGENT_INBOX_BIN` (the release program, in
+    /// scripts/rust-check.sh and scripts/macos-check.sh), or else this build's.
+    fn bridge_program() -> PathBuf {
+        match std::env::var_os("AGENT_INBOX_BIN") {
+            Some(path) => PathBuf::from(path),
+            None => PathBuf::from(env!("CARGO_BIN_EXE_agent-inbox")),
+        }
+    }
+
+    /// An agent asks through the program's own bridge (#68), end to end except the relay:
+    /// the bridge program, started with an empty environment (no secret and no owner
+    /// setup), speaks MCP on its standard input and output and reaches the real endpoint
+    /// over its real socket, served by the real owner loop. The relay leg is played by
+    /// the bench (an in-memory channel answering like a paired owner); it is not relay
+    /// evidence. The agent sees exactly the three tools, each with its published
+    /// outputSchema; `inbox_grants`, `inbox_ask` and `inbox_answer` give results whose
+    /// `structuredContent` fits that schema; the answer is the peer's, marked as no
+    /// isolation; and it is confirmed to the owner as handed off.
+    #[tokio::test(start_paused = true)]
+    async fn an_agent_asks_through_the_bridge_program() {
+        use agent_inbox::bridge::schema;
+        use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+        use std::sync::Arc;
+        let (mut b, endpoint) = socket_bench("bridge-program");
+        let answers = b
+            .run(vec![
+                (
+                    START,
+                    Command::Grant(GrantSpec {
+                        peer: PEER.into(),
+                        templates: vec!["delivery-date".into()],
+                        purpose: "Plan the planting week".into(),
+                        max_asks: 5,
+                        minutes: 60,
+                    }),
+                ),
+                (START, Command::Stop),
+            ])
+            .await;
+        let Outcome::Granted(grant) = &answers[0].1 else {
+            panic!("{:?}", answers[0].1)
+        };
+        let grant = grant.id.clone();
+        let (socket, program) = (endpoint.socket().to_owned(), bridge_program());
+        let (ask_tx, ask_rx) = std::sync::mpsc::channel::<Value>();
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        let done = Arc::new(AtomicBool::new(false));
+        let done2 = done.clone();
+        let g2 = grant.clone();
+        // The agent: its harness starts the bridge and speaks MCP to it.
+        let agent = std::thread::spawn(move || {
+            let mut child = std::process::Command::new(&program)
+                .arg("bridge")
+                .arg("--socket")
+                .arg(&socket)
+                .args(["--owner-uid", &me().to_string()])
+                .env_clear()
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap();
+            let mut input = child.stdin.take().unwrap();
+            let mut output = BufReader::new(child.stdout.take().unwrap());
+            let meta = json!({
+                "io.modelcontextprotocol/protocolVersion": agent_inbox::bridge::MODERN,
+                "io.modelcontextprotocol/clientCapabilities": {}
+            });
+            let mut call = |id: u32, method: &str, mut params: Value| -> Value {
+                params["_meta"] = meta.clone();
+                let line =
+                    json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
+                input.write_all(format!("{line}\n").as_bytes()).unwrap();
+                input.flush().unwrap();
+                let mut reply = String::new();
+                output.read_line(&mut reply).unwrap();
+                let reply: Value = serde_json::from_str(&reply).unwrap();
+                assert_eq!(reply["id"], id, "{reply}");
+                reply
+            };
+            let tool =
+                |name: &str, arguments: Value| json!({ "name": name, "arguments": arguments });
+            let listed = call(1, "tools/list", json!({}));
+            let grants = call(2, "tools/call", tool("inbox_grants", json!({})));
+            let asked = call(
+                3,
+                "tools/call",
+                tool(
+                    "inbox_ask",
+                    json!({ "grant": g2, "template": "delivery-date", "inputs": { "item": "seed" } }),
+                ),
+            );
+            ask_tx.send(asked.clone()).unwrap();
+            go_rx.recv().unwrap();
+            let handle = asked["result"]["structuredContent"]["handle"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let answered = call(
+                4,
+                "tools/call",
+                tool("inbox_answer", json!({ "handle": handle })),
+            );
+            done2.store(true, SeqCst);
+            // The harness ends the session: the bridge exits when its input ends.
+            drop(input);
+            let status = child.wait().unwrap();
+            (listed, grants, asked, answered, status)
+        });
+        let wire = b.wire.clone();
+        let clock = b.clock;
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                tokio::task::spawn_local(async move {
+                    let asked = loop {
+                        if let Ok(r) = ask_rx.try_recv() {
+                            break r;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(2));
+                        tokio::task::yield_now().await;
+                    };
+                    assert_eq!(asked["result"]["isError"], false, "{asked}");
+                    clock.go_to("2030-02-12T10:05:00Z").await;
+                    let id = wire.borrow().taken[0]["messageId"]
+                        .as_str()
+                        .unwrap()
+                        .to_owned();
+                    wire.borrow_mut().arrivals.push(reply_to(&id, "answer"));
+                    wire.borrow_mut().news.push_back((vec![], false));
+                    clock.go_to("2030-02-12T10:10:00Z").await;
+                    go_tx.send(()).unwrap();
+                    while !done.load(SeqCst) {
+                        std::thread::sleep(std::time::Duration::from_millis(2));
+                        tokio::task::yield_now().await;
+                    }
+                    clock.go_to("2030-02-12T10:30:00Z").await;
+                });
+                b.run(vec![("2030-02-12T10:40:00Z", Command::Stop)]).await
+            })
+            .await;
+        let (listed, grants, asked, answered, status) = agent.join().unwrap();
+        assert!(status.success(), "the bridge exited with {status}");
+
+        // Exactly the three tools, each with its published outputSchema; no owner control.
+        let tools = listed["result"]["tools"].as_array().unwrap();
+        let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
+        assert_eq!(names, ["inbox_grants", "inbox_ask", "inbox_answer"]);
+        for t in tools {
+            let name = t["name"].as_str().unwrap();
+            assert_eq!(t["outputSchema"], schema::output(name), "{name}");
+        }
+        // Each result as the agent got it: not an error, and its structured content fits
+        // the published schema.
+        for (name, reply) in [
+            ("inbox_grants", &grants),
+            ("inbox_ask", &asked),
+            ("inbox_answer", &answered),
+        ] {
+            let result = &reply["result"];
+            assert_eq!(result["isError"], false, "{name}: {reply}");
+            schema::check(&schema::output(name), &result["structuredContent"], name)
+                .unwrap_or_else(|e| panic!("{name}: {e}: {reply}"));
+        }
+        let listed_grants = grants["result"]["structuredContent"]["grants"]
+            .as_array()
+            .unwrap();
+        assert_eq!(listed_grants.len(), 1, "{grants}");
+        assert_eq!(listed_grants[0]["grant"], grant.as_str(), "{grants}");
+        let content = &answered["result"]["structuredContent"];
+        assert_eq!(content["status"], "answered", "{answered}");
+        assert_eq!(content["isolation"], "none", "{answered}");
+        assert!(
+            answered.to_string().contains("Due on 2030-03-01."),
+            "{answered}"
+        );
+
+        // Confirmed to the owner as handed off, served by a further turn.
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let mut all: Vec<AgentEvent> = b.events.iter().map(|(_, e)| e.clone()).collect();
+        b.run(vec![("2030-02-12T10:41:00Z", Command::Stop)]).await;
+        all.extend(b.events.iter().map(|(_, e)| e.clone()));
+        assert!(
+            all.iter()
+                .any(|e| matches!(e, AgentEvent::HandedOff { .. })),
+            "{all:?}"
+        );
+        drop(endpoint);
+    }
+
     /// Idle bridges holding every session do not hold up the owner: commands are served
     /// and a held reply is destroyed at its deadline.
     #[tokio::test(start_paused = true)]

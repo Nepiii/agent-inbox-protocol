@@ -850,3 +850,94 @@ fn a_connection_whose_watcher_cannot_be_set_up_is_refused() {
         Some(AgentRequest::Opened(_))
     ));
 }
+
+/// The program's own bridge: `AGENT_INBOX_BIN` (the release program, in
+/// scripts/rust-check.sh and scripts/macos-check.sh), or else this build's.
+fn bridge_program() -> PathBuf {
+    match std::env::var_os("AGENT_INBOX_BIN") {
+        Some(path) => PathBuf::from(path),
+        None => PathBuf::from(env!("CARGO_BIN_EXE_agent-inbox")),
+    }
+}
+
+/// AR3 on the bridge's side, through the program itself: started by an agent's harness
+/// with an `--owner-uid` that is not the UID of the process at the socket, the bridge
+/// sends that process no byte, and the agent gets `inbox-unavailable` as an error
+/// result, nothing else. The endpoint is a passive listener of the test, so that what
+/// reaches it is exactly what the bridge sent. Control: with the right UID, the call is
+/// sent. A seam control on one account (the peer is the test's own process), not
+/// evidence for a second account (#48).
+#[test]
+fn the_bridge_program_sends_nothing_to_an_endpoint_of_another_account() {
+    for (owner_uid, expect_sent) in [(me() + 1, false), (me(), true)] {
+        let d = dir("bridge-program");
+        std::fs::create_dir(&d).unwrap();
+        std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let path = d.join(SOCKET_NAME);
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let passive = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            {
+                use std::os::fd::AsRawFd;
+                let mut fd = libc::pollfd {
+                    fd: stream.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                // SAFETY: one valid `pollfd`, for the duration of the call.
+                let n = unsafe { libc::poll(&mut fd, 1, BOUND.as_millis() as libc::c_int) };
+                assert_eq!(n, 1, "nothing came and the bridge did not close");
+            }
+            let mut line = String::new();
+            BufReader::new(stream.try_clone().unwrap())
+                .read_line(&mut line)
+                .expect("readable: a line or the end");
+            if !line.is_empty() {
+                let mut out = stream;
+                let _ = out
+                    .write_all(b"{\"id\":1,\"result\":{\"isolation\":\"none\",\"grants\":[]}}\n");
+            }
+            line
+        });
+        let mut child = std::process::Command::new(bridge_program())
+            .arg("bridge")
+            .arg("--socket")
+            .arg(&path)
+            .args(["--owner-uid", &owner_uid.to_string()])
+            .env_clear()
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut input = child.stdin.take().unwrap();
+        let call = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+            "_meta": {
+                "io.modelcontextprotocol/protocolVersion": agent_inbox::bridge::MODERN,
+                "io.modelcontextprotocol/clientCapabilities": {}
+            },
+            "name": "inbox_grants", "arguments": {} } });
+        input.write_all(format!("{call}\n").as_bytes()).unwrap();
+        let mut reply = String::new();
+        BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut reply)
+            .unwrap();
+        drop(input);
+        assert!(child.wait().unwrap().success());
+        let reply: Value = serde_json::from_str(&reply).unwrap();
+        let received = passive.join().unwrap();
+        let content = &reply["result"]["structuredContent"];
+        if expect_sent {
+            assert!(received.contains("inbox_grants"), "control: {received:?}");
+            assert_eq!(reply["result"]["isError"], false, "{reply}");
+            assert_eq!(content["grants"], json!([]), "{reply}");
+        } else {
+            assert!(received.is_empty(), "the bridge sent {received:?}");
+            assert_eq!(reply["result"]["isError"], true, "{reply}");
+            assert_eq!(
+                content,
+                &json!({ "error": "inbox-unavailable", "isolation": "none" })
+            );
+        }
+    }
+}

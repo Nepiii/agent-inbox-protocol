@@ -3,13 +3,14 @@
 # tests that apply on macOS, the release program, checks of that program, and a tar that
 # holds only it. Run by CI on GitHub's arm64 macOS runner (.github/workflows/macos.yml).
 #
-# On macOS the program runs the owner's side only (`init`, `pair`, `run`): the program's
-# agent endpoint and MCP bridge are not enabled there yet (#68), and the relay stays on
-# Linux. The tests here are the ones that do not need the Linux relay or its sandbox: the
-# library's own, the owner runtime (with the agent endpoint over real sockets), the
-# endpoint itself (disconnects, peer credentials, path bound, links, access-control
-# lists), retrieval and release, the bundled SQLite's version and the secret prompt on a
-# real terminal. The path between two machines is tested in #48, not here.
+# On macOS the program runs the owner's side (`init`, `pair`, `run`) and the agent's
+# side (`run --agent-endpoint`, `bridge`, #68); the relay stays on Linux. The tests here
+# are the ones that do not need the Linux relay or its sandbox: the library's own, the
+# owner runtime (with the agent endpoint over real sockets), the endpoint itself
+# (disconnects, peer credentials, path bound, links, access-control lists), retrieval and
+# release, the bundled SQLite's version and the secret prompt on a real terminal. Then
+# the release program's own bridge, end to end with the real owner loop (the relay leg
+# played in memory). The path between two machines is tested in #48, not here.
 #
 # The SHA-256 printed here is of the program this job built. It lets whoever downloads
 # the artifact check that what they have is what this job made; it is not a signature,
@@ -62,16 +63,20 @@ minos="$(vtool -show-build "$bin" | awk '$1 == "minos" { print $2 }')"
 echo "minimum macOS (advertised deployment target): $minos"
 [ "$minos" = "$MACOSX_DEPLOYMENT_TARGET" ] || fail "minimum macOS is '$minos', expected $MACOSX_DEPLOYMENT_TARGET"
 "$bin" --help >/dev/null || fail "the program does not run"
-# The command line as data describes this build: on macOS, no bridge and no
-# --agent-endpoint (both exist on Linux only).
+# The command line as data describes this build: on macOS, with the bridge and
+# run's --agent-endpoint (#68).
 "$bin" --help --json | python3 -I -c 'import json, sys
 h = json.load(sys.stdin)
 paths = [" ".join(c["path"]) for c in h["commands"]]
 flags = [o["flag"] for c in h["commands"] for o in c["options"]]
 assert h["platform"] == "macos", h["platform"]
-assert "bridge" not in paths and "--agent-endpoint" not in flags, (paths, flags)
+assert "bridge" in paths and "--agent-endpoint" in flags, (paths, flags)
 assert "run" in paths and "init" in paths, paths
 print("help --json on macOS: " + ", ".join(paths))' || fail "--help --json does not describe the macOS build"
+
+# The agent's side through this release program's own bridge.
+echo "== the release program's bridge"
+scripts/bridge-release-check.sh "$bin"
 
 # As on Linux (scripts/rust-check.sh): the program as shipped has none of the test-only
 # entry points, and the test build that uses one does (control).

@@ -666,13 +666,13 @@ async fn run_with_extras<R: AsyncBufRead + Unpin, W: Write + Clone + 'static>(
     // An agent endpoint that could not be served is refused first, before the store is
     // opened or any secret is asked for.
     if let Some(endpoint) = endpoint {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         crate::endpoint::socket_path(endpoint)
             .map_err(|e| Failure::refused(format!("the agent endpoint was not started: {e}")))?;
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
             let _ = endpoint;
-            return fail("the agent endpoint is available on Linux only");
+            return fail("the agent endpoint is available on Linux and macOS only");
         }
     }
     // The directory is checked and locked before any of its files is read.
@@ -735,14 +735,15 @@ async fn run_with_extras<R: AsyncBufRead + Unpin, W: Write + Clone + 'static>(
         || format!("task-{}", ruma::TransactionId::new()),
     );
     // The endpoint is served only once everything else has started; it ends with `run`.
-    // Off Linux there is no endpoint (#68): only `None` is possible, so the type is named.
-    #[cfg(target_os = "linux")]
+    // Off Linux and macOS there is no endpoint (#68): only `None` is possible, so the type
+    // is named.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     type Served = crate::endpoint::Endpoint;
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     type Served = std::convert::Infallible;
     let _endpoint: Option<Served> = match (endpoint, templates) {
         (Some(endpoint), Some((templates, rejected))) => {
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             {
                 // SAFETY: `geteuid` has no preconditions and cannot fail.
                 let me = unsafe { libc::geteuid() };
@@ -773,10 +774,10 @@ async fn run_with_extras<R: AsyncBufRead + Unpin, W: Write + Clone + 'static>(
                 );
                 Some(served)
             }
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
             {
                 let _ = (endpoint, templates, rejected);
-                return fail("the agent endpoint is available on Linux only");
+                return fail("the agent endpoint is available on Linux and macOS only");
             }
         }
         _ => None,
@@ -2060,13 +2061,13 @@ pub fn parse_bridge(args: &[String]) -> Result<(PathBuf, u32), Failure> {
 }
 
 /// One option of a command: its flag, the kind of value it takes, if any, whether it must
-/// be given, and whether it exists on Linux only.
+/// be given, and whether it belongs to the agent endpoint (Linux and macOS only).
 #[derive(Debug, Clone, Copy)]
 pub struct CliOption {
     pub flag: &'static str,
     pub value: Option<&'static str>,
     pub required: bool,
-    pub linux_only: bool,
+    pub endpoint_only: bool,
 }
 
 /// One command of the program. The command-line parser validates commands, options,
@@ -2077,8 +2078,9 @@ pub struct CliOption {
 #[derive(Debug, Clone, Copy)]
 pub struct CliCommand {
     pub path: &'static [&'static str],
-    /// Whether the command exists on Linux only (off Linux it is refused).
-    pub linux_only: bool,
+    /// Whether the command belongs to the agent endpoint: it exists on Linux and macOS
+    /// only, and elsewhere it is refused.
+    pub endpoint_only: bool,
     pub options: &'static [CliOption],
     /// Whether `--json` and `--non-interactive` apply.
     pub modes: bool,
@@ -2093,17 +2095,17 @@ pub const DIR: CliOption = CliOption {
     flag: "--dir",
     value: Some("<directory>"),
     required: true,
-    linux_only: false,
+    endpoint_only: false,
 };
 
 pub const COMMANDS: &[CliCommand] = &[
     CliCommand {
         path: &["init"],
-        linux_only: false,
+        endpoint_only: false,
         options: &[
-            CliOption { flag: "--relay", value: Some("<http://127.0.0.1:port>"), required: true, linux_only: false },
-            CliOption { flag: "--user", value: Some("<name>"), required: true, linux_only: false },
-            CliOption { flag: "--device", value: Some("<ID>"), required: false, linux_only: false },
+            CliOption { flag: "--relay", value: Some("<http://127.0.0.1:port>"), required: true, endpoint_only: false },
+            CliOption { flag: "--user", value: Some("<name>"), required: true, endpoint_only: false },
+            CliOption { flag: "--device", value: Some("<ID>"), required: false, endpoint_only: false },
         ],
         modes: true,
         stdin: None,
@@ -2112,8 +2114,8 @@ pub const COMMANDS: &[CliCommand] = &[
     },
     CliCommand {
         path: &["pair", "invite"],
-        linux_only: false,
-        options: &[CliOption { flag: "--minutes", value: Some("<n>"), required: false, linux_only: false }],
+        endpoint_only: false,
+        options: &[CliOption { flag: "--minutes", value: Some("<n>"), required: false, endpoint_only: false }],
         modes: true,
         stdin: None,
         json: &["invite"],
@@ -2121,7 +2123,7 @@ pub const COMMANDS: &[CliCommand] = &[
     },
     CliCommand {
         path: &["pair", "accept"],
-        linux_only: false,
+        endpoint_only: false,
         options: &[],
         modes: true,
         stdin: Some(
@@ -2132,7 +2134,7 @@ pub const COMMANDS: &[CliCommand] = &[
     },
     CliCommand {
         path: &["pair", "confirm"],
-        linux_only: false,
+        endpoint_only: false,
         options: &[],
         modes: true,
         stdin: Some(
@@ -2143,8 +2145,8 @@ pub const COMMANDS: &[CliCommand] = &[
     },
     CliCommand {
         path: &["run"],
-        linux_only: false,
-        options: &[CliOption { flag: "--agent-endpoint", value: Some("<dir>"), required: false, linux_only: true }],
+        endpoint_only: false,
+        options: &[CliOption { flag: "--agent-endpoint", value: Some("<dir>"), required: false, endpoint_only: true }],
         modes: true,
         stdin: Some(
             "listing requests only, when it is not a terminal: held, rules, peers, grants (and help) as words, or with --json one JSON object per line, {\"command\": ..., \"id\": ...}",
@@ -2157,19 +2159,19 @@ pub const COMMANDS: &[CliCommand] = &[
 /// `bridge`, the MCP bridge an agent harness starts: no `--dir`, no secret.
 pub const BRIDGE: CliCommand = CliCommand {
     path: &["bridge"],
-    linux_only: true,
+    endpoint_only: true,
     options: &[
         CliOption {
             flag: "--socket",
             value: Some("<path>"),
             required: true,
-            linux_only: false,
+            endpoint_only: false,
         },
         CliOption {
             flag: "--owner-uid",
             value: Some("<n>"),
             required: true,
-            linux_only: false,
+            endpoint_only: false,
         },
     ],
     modes: false,
@@ -2200,7 +2202,8 @@ fn takes_value(flag: &str) -> bool {
 /// and the secret variables, from the same tables the parsers use. Needs no directory,
 /// store or network.
 pub fn help_json() -> Value {
-    let here = |linux_only: bool| !linux_only || cfg!(target_os = "linux");
+    let here =
+        |endpoint_only: bool| !endpoint_only || cfg!(any(target_os = "linux", target_os = "macos"));
     let option = |o: &CliOption| {
         let mut v = json!({ "flag": o.flag, "required": o.required });
         if let Some(value) = o.value {
@@ -2212,7 +2215,7 @@ pub fn help_json() -> Value {
         json!({
             "path": c.path,
             "dir": dir,
-            "options": c.options.iter().filter(|o| here(o.linux_only)).map(option).collect::<Vec<_>>(),
+            "options": c.options.iter().filter(|o| here(o.endpoint_only)).map(option).collect::<Vec<_>>(),
             "modes": c.modes,
             "stdin": c.stdin,
             "json": if c.modes { json!({ "ok": c.json, "error": ["error", "exit"] }) } else { Value::Null },
@@ -2238,8 +2241,8 @@ pub fn help_json() -> Value {
     json!({
         "program": "agent-inbox",
         "version": env!("CARGO_PKG_VERSION"),
-        // What this build offers: commands and options that exist on Linux only are left
-        // out elsewhere.
+        // What this build offers: the agent endpoint's command and option (Linux and macOS
+        // only) are left out elsewhere.
         "platform": std::env::consts::OS,
         "dir": option(&DIR),
         "modes": [
@@ -2250,7 +2253,7 @@ pub fn help_json() -> Value {
             .iter()
             .map(|c| (c, true))
             .chain(std::iter::once((&BRIDGE, false)))
-            .filter(|(c, _)| here(c.linux_only))
+            .filter(|(c, _)| here(c.endpoint_only))
             .map(|(c, dir)| command(c, dir))
             .collect::<Vec<_>>(),
         "runCommands": RUN_COMMANDS
@@ -2996,12 +2999,12 @@ mod tests {
             .unwrap()["options"]
             .to_string();
         assert_eq!(help["platform"], std::env::consts::OS);
-        if cfg!(target_os = "linux") {
+        if cfg!(any(target_os = "linux", target_os = "macos")) {
             assert_eq!(listed.len(), COMMANDS.len() + 1);
             assert!(listed.contains(&"bridge".to_owned()));
             assert!(run_options.contains("--agent-endpoint"));
         } else {
-            // Off Linux, bridge and --agent-endpoint are refused, so they are not listed.
+            // Elsewhere, bridge and --agent-endpoint are refused, so they are not listed.
             assert_eq!(listed.len(), COMMANDS.len());
             assert!(!listed.contains(&"bridge".to_owned()));
             assert!(!run_options.contains("--agent-endpoint"));

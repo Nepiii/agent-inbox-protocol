@@ -59,7 +59,7 @@ fn main() -> ExitCode {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn bridge(args: &[String]) -> ExitCode {
     let (socket, owner_uid) = match cli::parse_bridge(args) {
         Ok(parsed) => parsed,
@@ -77,9 +77,9 @@ fn bridge(args: &[String]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn bridge(_args: &[String]) -> ExitCode {
-    eprintln!("agent-inbox bridge: available on Linux only");
+    eprintln!("agent-inbox bridge: available on Linux and macOS only");
     ExitCode::FAILURE
 }
 

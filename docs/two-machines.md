@@ -17,7 +17,7 @@ not part of this page: it goes to the project lead first.
 | --- | --- | --- |
 | Relay | The pinned relay in its sandbox, plus the forwarder on `127.0.0.1:<port>` | None |
 | Owner | Owner A: `agent-inbox run` | Owner B: `agent-inbox run` |
-| Agent | The agent requester (configuration C) with its bridge | None: the agent endpoint and the MCP bridge are Linux-only (#68) |
+| Agent | The agent requester (configuration C) with its bridge | None in this pilot |
 | Tunnel | Nothing new: the SSH server already there | One `ssh` process in the foreground |
 
 Machine B can be a Mac on Apple silicon (the program comes from CI, below) or a Linux

@@ -12,7 +12,7 @@ set -euo pipefail
 fail() { echo "test-only scan: $*" >&2; exit 1; }
 [ "$#" = 2 ] || fail "usage: test-only-scan.sh <release program> <control test build>"
 
-test_only='run_observed|send_unguarded|stage_unsupported|plant_stored_ciphertext|stored_ciphertext_in|serve_with_write_barrier|serve_with_expected_peer|serve_with_failing_watcher'
+test_only='run_observed|send_unguarded|stage_unsupported|plant_stored_ciphertext|stored_ciphertext_in|serve_with_write_barrier|serve_with_expected_peer|serve_with_failing_watcher|bridge::schema::'
 
 # The number of test-only symbols in one file; exits non-zero if it cannot be read.
 count() {
