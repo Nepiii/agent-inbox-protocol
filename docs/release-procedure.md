@@ -151,6 +151,30 @@ and each run records its commit, its runners and its SHA-256 values in its log.
 8. **The owner publishes the draft** (the release page, Publish release). Only then is the
    release public.
 
+## The site at release
+
+Until a release is published, the site and the docs say that none exists. The pages that
+change when one is are prepared in advance in an unmerged draft pull request, with
+`TODO(release)` markers. The site's build refuses `TODO(release)` in any built file (pages,
+styles, scripts, images, data) or in `README.md`, so that pull request cannot be merged while a placeholder remains. After step 8,
+fill in every marker from the published release, have it reviewed, merge it, and publish
+the site.
+
+| File | What changes |
+|---|---|
+| `README.md` | The status line and "Nothing has been released": name the release, for the local pilot only |
+| `SECURITY.md` | "No release has been published yet": the latest release is the supported one |
+| `docs/install.md` | The "No release has been published yet" note: the current release and its tag |
+| `docs/guide/limits.md` | "Nothing has been released", the "No release assurance" section, and the two-machine row (the result of #48, only from its independently checked evidence) |
+| `docs/guide/README.md`, `docs/guide/quickstart.md` | "Nothing has been released" in their status lines |
+| `site/src/lib/site.ts` | The status shown on every page ("not released") |
+| `site/src/pages/index.astro` | The home page's status section |
+| `site/src/lib/docs-map.ts` | The install page's description, also used in `llms.txt` |
+| `site/src/content/blog/` | The announcement (#93), whose markers are filled in the same way |
+
+Unchanged at release: the specification stays a draft (its own "Not released" refers to the
+specification), and nothing claims more than the release and its checked evidence show.
+
 ## If something fails
 
 - **Before the tag:** fix it on `main` through review, and start again at step 1.
