@@ -1139,3 +1139,41 @@ fn a_failed_test_stops_the_processes_it_still_has() {
     assert!(failed.is_err());
     assert!(!alive(&pid), "the process was left running");
 }
+
+/// The same for a program on the pty bridge that ignores SIGTERM and SIGHUP: the first
+/// SIGTERM does not stop it, so the second makes the bridge kill it. Both the bridge and
+/// the program are gone afterwards. Only these two processes are signalled.
+#[test]
+fn a_failed_test_stops_a_program_on_a_terminal_that_ignores_sigterm() {
+    // The bridge starts its program with execv, which does not search PATH.
+    let mut command = std::process::Command::new("/bin/sh");
+    command.args([
+        "-c",
+        "trap '' TERM HUP; echo \"synthetic-stubborn $$\"; while :; do sleep 1; done",
+    ]);
+    let held = Running::start_on_terminal(command);
+    let (line, _) = held.wait_for(0, "synthetic-stubborn ");
+    let program = line.trim().rsplit(' ').next().unwrap().to_owned();
+    let bridge = held.child.id().to_string();
+    let alive = |pid: &str| {
+        std::process::Command::new("kill")
+            .args(["-0", pid])
+            .status()
+            .unwrap()
+            .success()
+    };
+    assert!(
+        alive(&bridge) && alive(&program),
+        "positive control: both run"
+    );
+    let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        let _held = held;
+        panic!("a deliberate failure, caught by this test");
+    }));
+    assert!(failed.is_err());
+    assert!(!alive(&bridge), "the bridge was left running");
+    assert!(
+        !alive(&program),
+        "the program on the terminal was left running"
+    );
+}

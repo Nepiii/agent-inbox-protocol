@@ -209,33 +209,64 @@ impl Running {
     }
 }
 
-/// When a test fails, every process it still has shows what it printed (the wait that
-/// failed shows only its own process), and is stopped: SIGTERM, which the pty bridge
-/// passes on to its program, then SIGKILL if it has not ended within five seconds. A
-/// failed test then leaves no process behind. Nothing changes for a test that passes.
+/// When a test fails, every process it still holds shows what it printed (the wait that
+/// failed shows only its own process), and is stopped with [`stop`]: the process itself
+/// and, for a program on the pty bridge, that program, within about seven seconds. A
+/// process those start in turn is theirs to stop (the relay script stops its relay on
+/// SIGTERM). Nothing changes for a test that passes.
 impl Drop for Running {
     fn drop(&mut self) {
         if !std::thread::panicking() {
             return;
         }
+        // Best effort: a diagnostic that cannot be written must not stop the cleanup.
         let pid = self.child.id();
-        eprintln!(
+        let _ = writeln!(
+            std::io::stderr(),
             "--- output of process {pid} ({}) when the test failed ---\n{}\n--- end of process {pid} ---",
             self.label,
             self.text()
         );
-        if matches!(self.child.try_wait(), Ok(None)) {
-            let _ = Command::new("kill")
-                .args(["-TERM", &pid.to_string()])
-                .status();
-            let end = Instant::now() + Duration::from_secs(5);
-            while Instant::now() < end && matches!(self.child.try_wait(), Ok(None)) {
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            let _ = self.child.kill();
-            let _ = self.child.wait();
-        }
+        stop(&mut self.child, Duration::from_secs(5));
     }
+}
+
+/// Stops a process a test started, within a bound: SIGTERM, up to `grace` for it to end,
+/// then a second SIGTERM, which the pty bridge turns into SIGKILL for its program (and
+/// which ends `run` too), up to two seconds more, then SIGKILL. Only this one process is
+/// signalled (and, through the bridge, the one program it forked): no search by name and
+/// no group-wide signal, so other tests' processes are never touched.
+pub fn stop(child: &mut Child, grace: Duration) {
+    let ended = |child: &mut Child, within: Duration| {
+        let end = Instant::now() + within;
+        loop {
+            if !matches!(child.try_wait(), Ok(None)) {
+                return true;
+            }
+            if Instant::now() >= end {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    let term = |child: &Child| {
+        let _ = Command::new("kill")
+            .args(["-TERM", &child.id().to_string()])
+            .status();
+    };
+    if ended(child, Duration::ZERO) {
+        return;
+    }
+    term(child);
+    if ended(child, grace) {
+        return;
+    }
+    term(child);
+    if ended(child, Duration::from_secs(2)) {
+        return;
+    }
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 /// Waits for a process to end, with a bound: a hang fails the test instead of the job.
@@ -246,8 +277,9 @@ pub fn wait_exit(child: &mut Child, what: &str) -> ExitStatus {
             return status;
         }
         if start.elapsed() > WAIT {
-            let _ = child.kill();
-            panic!("{what} did not end after {:?}", start.elapsed());
+            let waited = start.elapsed();
+            stop(child, Duration::from_secs(5));
+            panic!("{what} did not end after {waited:?}");
         }
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -344,13 +376,9 @@ impl DevRelay {
 
 impl Drop for DevRelay {
     fn drop(&mut self) {
-        // Only if it still runs (after `stop` it does not).
-        if matches!(self.script.child.try_wait(), Ok(None)) {
-            let _ = Command::new("kill")
-                .args(["-TERM", &self.script.child.id().to_string()])
-                .status();
-            let _ = self.script.child.wait();
-        }
+        // Only if it still runs (after `stop` it does not). The script stops its relay
+        // on SIGTERM; it is given a minute for that, and is killed after that.
+        stop(&mut self.script.child, Duration::from_secs(60));
         let _ = std::fs::remove_file(
             repo()
                 .join(".relay/dev")
