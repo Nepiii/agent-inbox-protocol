@@ -2,11 +2,15 @@ name: release
 
 # Builds a release of agent-inbox from one exact commit (docs/release-procedure.md).
 #
-# - A pushed version tag (vX.Y.Z or vX.Y.Z-suffix) is the only trigger that produces anything:
-#   the two programs, SHA256SUMS, build provenance attestations, and a DRAFT release. A
-#   draft is visible only to the repository's writers; publishing it is a separate, manual
-#   step. Pushing the tag is itself public and waits for the owner's decision.
-# - Every other run is a dry run: the same builds and checks, with nothing uploaded,
+# - THE RELEASE PATH IS NOT ENABLED YET. This workflow has no tag trigger, so every run is
+#   a dry run and the release job below never runs. It is enabled in a separate change,
+#   together with the owner gate (docs/release-procedure.md, "Before release is enabled"):
+#   a repository rule blocking the creation of version tags for everyone, lifted only by
+#   the owner to tag an approved candidate, and a check in plan that the tagged commit has
+#   a green dry run. Once enabled, a pushed version tag will produce the two programs,
+#   SHA256SUMS, build provenance attestations and a DRAFT release, visible only to the
+#   repository's writers until it is published by hand.
+# - Every run now is a dry run: the same builds and checks, with nothing uploaded,
 #   attested or released (the log shows each of those steps skipped). It runs on a pull
 #   request that changes this file, the release build scripts or the release notes; on a
 #   push to main that changes them, so that merging the finished release notes runs the
@@ -18,11 +22,8 @@ name: release
 
 on:
   push:
-    # A version tag: the release (path filters do not apply to tag pushes).
-    tags:
-      - "v[0-9]+.[0-9]+.[0-9]+"
-      - "v[0-9]+.[0-9]+.[0-9]+-*"
-    # main: a dry run when the release files change, the release notes included.
+    # main: a dry run when the release files change, the release notes included. (No tag
+    # trigger until the release path is enabled: see the header.)
     branches: [main]
     paths:
       - .github/workflows/release.yml

@@ -9,12 +9,34 @@ publishing the release itself. The owner decides after the two-machine pilot (#4
 after review-security's verification of the candidate. No seat pushes a version tag or
 publishes a release on its own.
 
+**Status: the release path is not enabled yet.** The workflow has no tag trigger, so every
+run is a dry run. It is enabled only together with the owner gate described in
+[Before release is enabled](#before-release-is-enabled).
+
+## Before release is enabled
+
+The seats act through the owner's own GitHub account, so a rule that only the owner may
+create a tag would not stop them. The gate is therefore:
+
+1. **A repository ruleset on `refs/tags/v*`**, set by the owner (it needs the
+   Administration permission, which the seats' token does not have): tag creation,
+   update and deletion blocked for everyone, with no bypass list. To release, the owner
+   turns the rule off, pushes the one tag for the approved candidate, and turns it back on.
+2. **A check in `plan`** that the tagged commit has a successful dry run of this
+   workflow: a `push` run on `main` whose head is exactly that commit. It reads the Actions
+   API with `actions: read` in `plan` only, and fails closed if it cannot confirm one.
+3. **Then the tag trigger is added back**, in a reviewed change that review-security
+   verifies against the ruleset as configured.
+
+Until all three are in place, the steps below up to step 4 can be followed, and the rest
+cannot.
+
 ## What the workflow does
 
 | Run | Trigger | Builds and checks | Uploads, attests, releases |
 |---|---|---|---|
-| Dry run | A pull request that changes the workflow or the release build scripts; or a manual run (workflow_dispatch) | Yes | No: the log says each was skipped |
-| Release | A pushed tag `vX.Y.Z` or `vX.Y.Z-suffix` | Yes | A **draft** release only |
+| Dry run | A pull request or a push to `main` that changes the workflow, the release build scripts or the release notes; or a manual run (workflow_dispatch) | Yes | No: the log says each was skipped |
+| Release (not enabled yet) | A pushed tag `vX.Y.Z` or `vX.Y.Z-suffix` | Yes | A **draft** release only |
 
 In both, from the same exact commit:
 
