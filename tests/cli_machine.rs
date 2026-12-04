@@ -543,7 +543,9 @@ fn a_headless_run_with_unread_output_still_stops_at_once() {
         serde_json::to_vec(&example("templates")).unwrap(),
     )
     .unwrap();
-    let endpoint = scratch("machine-headless-ep").join("ep");
+    // A short name: a Unix socket path has at most 107 bytes, and the runners' target
+    // directory is long (this path is 102 bytes there, as in tests/cli_binary.rs).
+    let endpoint = scratch("headless-ep").join("ep");
     let socket = endpoint.join("inbox.sock");
     let mut held = Command::new("setsid")
         .args([
@@ -564,6 +566,9 @@ fn a_headless_run_with_unread_output_still_stops_at_once() {
         .unwrap();
     let start = std::time::Instant::now();
     while !socket.exists() {
+        if let Some(status) = held.try_wait().unwrap() {
+            panic!("run ended before its endpoint started: {status}");
+        }
         assert!(
             start.elapsed() < std::time::Duration::from_secs(60),
             "the endpoint did not start"
