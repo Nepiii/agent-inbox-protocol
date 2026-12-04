@@ -134,7 +134,7 @@ check(versions, "no spec version found")
 for v in versions:
     ex = {p.stem: json.loads(p.read_text()) for p in sorted((v / "examples").glob("*.json"))}
     for name in ("invite", "acceptance", "fact", "rules", "request", "reply", "refusal",
-                 "approval-record", "relay-view", "alert"):
+                 "approval-record", "relay-view", "alert", "templates", "agent-tools"):
         check(name in ex, f"{v.name}: missing example {name}.json")
     if errors:
         continue
@@ -279,47 +279,48 @@ for v in versions:
     # The published tool contract (schemas/agent-tools.json): required wherever the agent
     # requester examples are. Exactly the three tools, each once and in full; only the
     # supported schema keywords, well formed; the examples and the contract cases conform.
-    if "agent-tools" in ex:
-        contract = v / "schemas" / "agent-tools.json"
-        published, unusable = {}, []
-        try:
-            wrapper = json.loads(contract.read_text())
-        except (OSError, ValueError) as exc:
-            wrapper = None
-            unusable.append(f"tool schemas: {contract.name} missing or not JSON ({exc.__class__.__name__})")
-        if wrapper is not None:
-            tool_list = wrapper.get("tools") if isinstance(wrapper, dict) else None
-            if not isinstance(wrapper, dict) or set(wrapper) != {"tools"} or not isinstance(tool_list, list):
-                unusable.append("tool schemas: the file must be an object holding only a tools list")
-            else:
-                fields = {"name", "title", "description", "inputSchema", "outputSchema"}
-                for i, t in enumerate(tool_list):
-                    if not (isinstance(t, dict) and set(t) == fields
-                            and all(isinstance(t[k], str) for k in ("name", "title", "description"))):
-                        unusable.append(f"tool schemas: tools[{i}] must have exactly {sorted(fields)}")
-                        continue
-                    if t["name"] in published:
-                        unusable.append(f"tool schemas: {t['name']} is listed twice")
-                    published[t["name"]] = t
-                    for part in ("inputSchema", "outputSchema"):
-                        unusable += schema_problems(t[part], f"tool schemas: {t['name']}.{part}")
-                if len(tool_list) != 3 or set(published) != {"inbox_grants", "inbox_ask", "inbox_answer"}:
-                    unusable.append("tool schemas: exactly the three tools, each once")
-        for problem in unusable:
-            check(False, problem)
-        if not unusable:
-            tools = ex["agent-tools"]
-            for name in ("inbox_ask", "inbox_answer"):
-                check(conforms(published[name]["inputSchema"], tools[name]["input"]),
-                      f"tool schemas: the {name} example input does not conform")
-            check(conforms(published["inbox_grants"]["inputSchema"], {}),
-                  "tool schemas: inbox_grants does not accept no input")
-            for name in published:
-                check(conforms(published[name]["outputSchema"], tools[name]["result"]),
-                      f"tool schemas: the {name} example result does not conform")
-            for name, value, accepted in CONTRACT_CASES:
-                check(conforms(published[name]["outputSchema"], value) == accepted,
-                      f"tool schemas: {name} {'refuses' if accepted else 'accepts'} {json.dumps(value)}")
+    # Required, as the agent requester examples are (see the list above).
+    contract = v / "schemas" / "agent-tools.json"
+    published, unusable = {}, []
+    unread = object()  # not the JSON value null, which is an ordinary malformed file
+    try:
+        wrapper = json.loads(contract.read_text())
+    except (OSError, ValueError) as exc:
+        wrapper = unread
+        unusable.append(f"tool schemas: {contract.name} missing or not JSON ({exc.__class__.__name__})")
+    if wrapper is not unread:
+        tool_list = wrapper.get("tools") if isinstance(wrapper, dict) else None
+        if not isinstance(wrapper, dict) or set(wrapper) != {"tools"} or not isinstance(tool_list, list):
+            unusable.append("tool schemas: the file must be an object holding only a tools list")
+        else:
+            fields = {"name", "title", "description", "inputSchema", "outputSchema"}
+            for i, t in enumerate(tool_list):
+                if not (isinstance(t, dict) and set(t) == fields
+                        and all(isinstance(t[k], str) for k in ("name", "title", "description"))):
+                    unusable.append(f"tool schemas: tools[{i}] must have exactly {sorted(fields)}")
+                    continue
+                if t["name"] in published:
+                    unusable.append(f"tool schemas: {t['name']} is listed twice")
+                published[t["name"]] = t
+                for part in ("inputSchema", "outputSchema"):
+                    unusable += schema_problems(t[part], f"tool schemas: {t['name']}.{part}")
+            if len(tool_list) != 3 or set(published) != {"inbox_grants", "inbox_ask", "inbox_answer"}:
+                unusable.append("tool schemas: exactly the three tools, each once")
+    for problem in unusable:
+        check(False, problem)
+    if not unusable:
+        tools = ex["agent-tools"]
+        for name in ("inbox_ask", "inbox_answer"):
+            check(conforms(published[name]["inputSchema"], tools[name]["input"]),
+                  f"tool schemas: the {name} example input does not conform")
+        check(conforms(published["inbox_grants"]["inputSchema"], {}),
+              "tool schemas: inbox_grants does not accept no input")
+        for name in published:
+            check(conforms(published[name]["outputSchema"], tools[name]["result"]),
+                  f"tool schemas: the {name} example result does not conform")
+        for name, value, accepted in CONTRACT_CASES:
+            check(conforms(published[name]["outputSchema"], value) == accepted,
+                  f"tool schemas: {name} {'refuses' if accepted else 'accepts'} {json.dumps(value)}")
 
 for e in errors:
     print(f"spec examples: {e}", file=sys.stderr)

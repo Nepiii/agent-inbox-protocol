@@ -69,7 +69,15 @@ test('a published schema is served only if listed, and only as its reviewed sour
   const listed = { 'schemas/0.1/agent-tools.json': 'S' };
   assert.deepEqual(checkFileSet(dist, p, {}, listed), []);
   assert.match(checkFileSet({ ...dist, 'schemas/0.1/unreviewed.json': 'U' }, p, {}, listed).join('\n'),
-               /schemas\/0\.1\/unreviewed\.json is not accounted for/);
+               /schemas\/0\.1\/unreviewed\.json is in the reserved schemas\/ namespace but is not a listed published file/);
+  // No other attribution can stand in for the published-source check.
+  assert.match(checkFileSet({ ...dist, 'schemas/0.1/unreviewed.json': 'U' }, p, { 'schemas/0.1/unreviewed.json': 'U' }, listed).join('\n'),
+               /unreviewed\.json is in the reserved schemas\/ namespace/);
+  assert.match(checkFileSet({ ...dist, 'schemas/0.1/agent-tools.json': 'other' }, p, { 'schemas/0.1/agent-tools.json': 'other' }, listed).join('\n'),
+               /agent-tools\.json differs from its published source/);
+  const bundled = { ...p, client: { ...p.client, outputs: [...(p.client?.outputs ?? []), { file: 'schemas/0.1/agent-tools.json', inputs: [] }] } };
+  assert.match(checkFileSet({ ...dist, 'schemas/0.1/agent-tools.json': 'other' }, bundled, {}, listed).join('\n'),
+               /agent-tools\.json differs from its published source/);
   assert.match(checkFileSet({ ...dist, 'schemas/0.1/agent-tools.json': 'other' }, p, {}, listed).join('\n'),
                /agent-tools\.json differs from its published source/);
   assert.match(checkFileSet({ 'index.html': 'a' }, p, {}, listed).join('\n'),

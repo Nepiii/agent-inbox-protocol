@@ -67,6 +67,9 @@ run 1 "unsupported keyword 'pattern'" \
   "edit('$S', lambda d: d['tools'][1]['inputSchema']['properties']['grant'].update(pattern='^g-'))"
 run 1 "exactly the three tools, each once" "edit('$S', lambda d: d['tools'].pop())"
 run 1 "missing or not JSON" "import os; os.remove('$S')"
+run 1 "missing example agent-tools.json" \
+  "import os; [os.remove(f) for f in ('$T', '$A', '$S')]"
+run 1 "the file must be an object holding only a tools list" "open('$S', 'w').write('null')"
 run 1 "inbox_grants is listed twice" "edit('$S', lambda d: d['tools'].append(d['tools'][0]))"
 run 1 "additionalProperties must be true, false or a schema" \
   "edit('$S', lambda d: d['tools'][0]['inputSchema'].update(additionalProperties='false'))"

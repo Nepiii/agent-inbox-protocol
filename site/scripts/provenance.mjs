@@ -78,13 +78,16 @@ export function checkFileSet(distFiles, provenance, publicFiles, publishedFiles 
   for (const o of provenance.prerender?.outputs ?? []) if (o.type === 'asset' && o.file.startsWith('_astro/')) emitted.add(o.file);
   const problems = [];
   for (const [rel, hash] of Object.entries(distFiles)) {
+    // The published schemas' namespace is reserved, and checked before any other
+    // attribution: a file there must be listed, and be its reviewed source byte for byte.
+    if (rel.startsWith('schemas/') || publishedFiles[rel] !== undefined) {
+      if (publishedFiles[rel] === undefined) problems.push(`${rel} is in the reserved schemas/ namespace but is not a listed published file`);
+      else if (publishedFiles[rel] !== hash) problems.push(`${rel} differs from its published source`);
+      continue;
+    }
     if (emitted.has(rel)) continue;
     if (publicFiles[rel] !== undefined) {
       if (publicFiles[rel] !== hash) problems.push(`${rel} differs from public/${rel}`);
-      continue;
-    }
-    if (publishedFiles[rel] !== undefined) {
-      if (publishedFiles[rel] !== hash) problems.push(`${rel} differs from its published source`);
       continue;
     }
     if (PAGE_OUTPUT.test(rel)) continue;
