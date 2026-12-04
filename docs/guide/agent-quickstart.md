@@ -40,8 +40,9 @@ pairing, and bob's rules and facts. bob runs `run` as in step 6. Alice's side di
 
 ## 2. alice grants
 
-Inside alice's `run`, one grant per request type (a grant's templates all share its type
-and project):
+alice types these herself, at the terminal where her `run` started: a grant is an owner
+decision, which no script, pipe or agent can make. Inside alice's `run`, one grant per
+request type (a grant's templates all share its type and project):
 
 | alice types | Then |
 |---|---|
