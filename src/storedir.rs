@@ -141,7 +141,12 @@ fn prepare_as(dir: &Path, me: u32, owner_of: OwnerOf<'_>) -> Result<Prepared, St
 /// is removed. Before anything in it is looked at, the directory is locked (`flock`),
 /// so that one endpoint at a time uses it and a live socket is never replaced. Returns
 /// the checked path and the lock, which is held for as long as the file is open.
-#[cfg(target_os = "linux")]
+///
+/// On macOS, an extended access-control list can let others in whatever the mode says,
+/// so the directory and every directory above it must have no entry that allows
+/// anything ([`no_access_granted`]); entries that only deny are accepted. On Linux, an
+/// access-control list shows in the group bits of the mode, which are checked.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) fn prepare_socket_dir(
     dir: &Path,
     socket_name: &str,
@@ -177,6 +182,8 @@ pub(crate) fn prepare_socket_dir(
         let mut chain = vec![(existing.clone(), owner_of(&existing, &meta), meta.mode())];
         chain.extend(above(&existing, owner_of)?);
         check_above(&chain, me)?;
+        #[cfg(target_os = "macos")]
+        no_access_granted(&existing)?;
         std::fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
@@ -197,6 +204,8 @@ pub(crate) fn prepare_socket_dir(
             own.mode() & 0o7777
         ));
     }
+    #[cfg(target_os = "macos")]
+    no_access_granted(&absolute)?;
     let lock = std::fs::File::open(&absolute).map_err(|e| shown(&absolute, e))?;
     {
         use std::os::fd::AsRawFd;
@@ -225,6 +234,152 @@ pub(crate) fn prepare_socket_dir(
     }
     check_above(&above(&absolute, owner_of)?, me)?;
     Ok((absolute, lock))
+}
+
+/// macOS: `path` and every directory above it have no extended access-control entry
+/// that allows anything; an entry that only denies is accepted (a home directory has
+/// one). This fails closed:
+///
+/// - Each directory is opened from its parent's descriptor, from `/` down, without
+///   following a link (`O_NOFOLLOW`), and must be a directory that is still the one at
+///   its path (same device and inode as `lstat` sees). A missing, replaced or linked
+///   component is refused.
+/// - Its list is read from that descriptor (`acl_get_fd_np`). Only "no extended list"
+///   (`ENOENT`, which from a descriptor cannot mean a failed lookup) counts as none;
+///   any other error is refused.
+/// - Every entry is read, and the iteration must end exactly at the list's last entry
+///   with `EINVAL`, as Apple's `acl_get_entry` reports the end. Any entry other than
+///   `ACL_EXTENDED_DENY`, an unreadable tag, or an iteration that ends early is refused.
+#[cfg(target_os = "macos")]
+fn no_access_granted(path: &Path) -> Result<(), String> {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+
+    let refused = |folder: &Path, why: &str| {
+        format!(
+            "{}: {why}; the endpoint directory and every directory above it must have no access-control entry that lets others in (see chmod -N)",
+            folder.display()
+        )
+    };
+    let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    let mut seen = PathBuf::new();
+    let mut parent: Option<OwnedFd> = None;
+    for component in path.components() {
+        let name = match component {
+            std::path::Component::RootDir => {
+                seen.push("/");
+                std::ffi::CString::new("/").expect("no NUL")
+            }
+            std::path::Component::Normal(name) => {
+                seen.push(name);
+                std::ffi::CString::new(name.as_bytes())
+                    .map_err(|_| refused(&seen, "the name holds a NUL byte"))?
+            }
+            _ => return Err(refused(path, "the path is not plain and absolute")),
+        };
+        let raw = match &parent {
+            // SAFETY: `name` is NUL-terminated and outlives the call.
+            None => unsafe { libc::open(name.as_ptr(), flags) },
+            // SAFETY: `parent` is an open directory descriptor; `name` as above.
+            Some(dir) => unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(), flags) },
+        };
+        if raw < 0 {
+            return Err(refused(
+                &seen,
+                "it could not be opened as a directory without following a link",
+            ));
+        }
+        // SAFETY: `raw` was just opened here and is owned by nothing else.
+        let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+        let opened =
+            std::fs::File::from(fd.try_clone().map_err(|e| refused(&seen, &e.to_string()))?)
+                .metadata()
+                .map_err(|e| refused(&seen, &e.to_string()))?;
+        let at_path =
+            std::fs::symlink_metadata(&seen).map_err(|e| refused(&seen, &e.to_string()))?;
+        if !opened.is_dir() || (opened.dev(), opened.ino()) != (at_path.dev(), at_path.ino()) {
+            return Err(refused(&seen, "it was replaced while it was checked"));
+        }
+        only_denies(&fd).map_err(|why| refused(&seen, why))?;
+        parent = Some(fd);
+    }
+    Ok(())
+}
+
+/// macOS: the extended access-control list of the open file `fd` is absent or holds
+/// deny entries only (see [`no_access_granted`]).
+#[cfg(target_os = "macos")]
+fn only_denies(fd: &std::os::fd::OwnedFd) -> Result<(), &'static str> {
+    use std::os::fd::AsRawFd;
+    // The ABI of Apple's <sys/acl.h>: `acl_type_t` and `acl_tag_t` are C enums (int),
+    // `acl_t` and `acl_entry_t` are pointers to opaque structures.
+    /// `ACL_TYPE_EXTENDED` in `acl_type_t`.
+    const ACL_TYPE_EXTENDED: libc::c_int = 0x0000_0100;
+    /// The entry selectors of `acl_get_entry`.
+    const ACL_FIRST_ENTRY: libc::c_int = 0;
+    const ACL_NEXT_ENTRY: libc::c_int = -1;
+    const ACL_LAST_ENTRY: libc::c_int = -2;
+    /// `ACL_EXTENDED_DENY` in `acl_tag_t`. The only tag accepted: a wrong value for any
+    /// other constant can only refuse more.
+    const ACL_EXTENDED_DENY: libc::c_int = 2;
+    type Acl = *mut libc::c_void;
+    type Entry = *mut libc::c_void;
+    extern "C" {
+        fn acl_get_fd_np(fd: libc::c_int, kind: libc::c_int) -> Acl;
+        fn acl_get_entry(acl: Acl, entry_id: libc::c_int, entry: *mut Entry) -> libc::c_int;
+        fn acl_get_tag_type(entry: Entry, tag: *mut libc::c_int) -> libc::c_int;
+        fn acl_free(object: *mut libc::c_void) -> libc::c_int;
+    }
+    let errno = || std::io::Error::last_os_error().raw_os_error();
+    // SAFETY: `fd` is an open descriptor for the duration of the call.
+    let acl = unsafe { acl_get_fd_np(fd.as_raw_fd(), ACL_TYPE_EXTENDED) };
+    if acl.is_null() {
+        return if errno() == Some(libc::ENOENT) {
+            Ok(())
+        } else {
+            Err("its access-control list could not be read")
+        };
+    }
+    // Each `acl_get_entry` call: 0 and an entry, or -1 with `EINVAL` past the end.
+    let get = |which: libc::c_int| -> Result<Option<Entry>, &'static str> {
+        let mut entry: Entry = std::ptr::null_mut();
+        // SAFETY: `acl` is a live list (freed only below); `entry` is valid for one
+        // write.
+        match unsafe { acl_get_entry(acl, which, &mut entry) } {
+            0 if !entry.is_null() => Ok(Some(entry)),
+            -1 if errno() == Some(libc::EINVAL) => Ok(None),
+            _ => Err("its access-control list could not be read to the end"),
+        }
+    };
+    let verdict = (|| {
+        let last = get(ACL_LAST_ENTRY)?;
+        let mut current = get(ACL_FIRST_ENTRY)?;
+        let mut reached_last = last.is_none() && current.is_none();
+        while let Some(entry) = current {
+            let mut tag: libc::c_int = -1;
+            // SAFETY: `entry` belongs to `acl`, which is live; `tag` is valid for one
+            // write.
+            if unsafe { acl_get_tag_type(entry, &mut tag) } != 0 {
+                return Err("an access-control entry could not be read");
+            }
+            if tag != ACL_EXTENDED_DENY {
+                return Err("it has an access-control entry that is not deny-only");
+            }
+            reached_last = Some(entry) == last;
+            current = get(ACL_NEXT_ENTRY)?;
+            if reached_last && current.is_some() {
+                return Err("its access-control list went on past its last entry");
+            }
+        }
+        if reached_last {
+            Ok(())
+        } else {
+            Err("its access-control list ended before its last entry")
+        }
+    })();
+    // SAFETY: `acl` came from `acl_get_fd_np` and is freed once.
+    unsafe { acl_free(acl) };
+    verdict
 }
 
 /// The directories above `path`, nearest first, as (path, owner, mode).

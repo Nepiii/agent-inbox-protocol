@@ -2304,14 +2304,14 @@ async fn an_answer_is_handed_off_only_once_written() {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod over_the_socket {
     use super::*;
     use std::io::{BufRead, BufReader, Write};
     use std::os::unix::{fs::PermissionsExt, net::UnixStream};
 
     fn endpoint_dir(name: &str) -> PathBuf {
-        // Short: a socket path has at most 107 bytes, and CI checkouts are deep.
+        // Short: a socket path has at most 107 bytes (103 on macOS), and CI checkouts are deep.
         static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let n = N.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let label: String = name
