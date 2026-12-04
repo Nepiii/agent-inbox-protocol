@@ -558,6 +558,173 @@ class GateTest(unittest.TestCase):
         self.assertNotEqual(res.returncode, 0)
         self.assertIn("checksum mismatch", res.stderr)
 
+    def test_tool_download_retries_are_bounded_and_still_hash_checked(self):
+        # A fake curl on PATH records its arguments and writes chosen bytes: the retry
+        # it is asked for is bounded, and what it delivers is accepted only if it
+        # matches the pinned SHA-256, whatever the retries did.
+        import hashlib
+        bin_dir = Path(tempfile.mkdtemp(dir=self.base))
+        args_file = bin_dir / "args"
+        (bin_dir / "curl").write_text(
+            '#!/usr/bin/env bash\nprintf "%s\\n" "$@" > "$FAKE_ARGS"\n'
+            'out=""; while [ $# -gt 0 ]; do [ "$1" = -o ] && out="$2"; shift; done\n'
+            'printf %s "$FAKE_BYTES" > "$out"\n')
+        (bin_dir / "curl").chmod(0o755)
+        pinned = hashlib.sha256(b"x").hexdigest()
+        for delivered, ok in (("x", True), ("y", False)):
+            with self.subTest(delivered=delivered):
+                tools = tempfile.mkdtemp(dir=self.base)
+                script = (f'source "{da.SCRIPTS}/tools.sh"; '
+                          f'fetch_verified "https://example.invalid/tool" {pinned} "$TOOLS_DIR/out"')
+                env = dict(os.environ, TOOLS_DIR=tools, FAKE_ARGS=str(args_file),
+                           FAKE_BYTES=delivered, PATH=f"{bin_dir}:{os.environ['PATH']}")
+                res = subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True)
+                args = args_file.read_text().split("\n")
+                for flag in (["--max-time", "600"], ["--connect-timeout", "30"]):
+                    i = args.index(flag[0])
+                    self.assertEqual(args[i:i + 2], flag)
+                # The retries are the script's own, with fixed waits: curl is not asked to
+                # retry (its retries follow a server's Retry-After), and skips any user
+                # configuration (-q, which must come first).
+                self.assertEqual(args[0], "-q")
+                for flag in ("--retry", "--retry-all-errors", "--retry-max-time"):
+                    self.assertNotIn(flag, args)
+                if ok:
+                    self.assertEqual(res.returncode, 0, res.stderr)
+                else:
+                    self.assertNotEqual(res.returncode, 0)
+                    self.assertIn("checksum mismatch", res.stderr)
+
+    def test_a_stalled_tool_download_ends_within_its_bound_and_fails(self):
+        # A loopback-only server that sends headers and one byte of a promised kilobyte,
+        # then stalls. With a 1 s limit per try, the download must fail (no checksum step
+        # reached), be retried (4 tries: the first and 3 retries), and end within the
+        # documented bound: 4 tries x 1 s + curl's waits of 1, 2 and 4 s, with slack.
+        import http.server as hs
+        import threading as th
+        import time as tm
+        seen = []
+
+        class Stall(hs.BaseHTTPRequestHandler):
+            def do_GET(self):  # noqa: N802
+                seen.append(self.path)
+                self.send_response(200)
+                self.send_header("Content-Length", "1024")
+                self.end_headers()
+                self.wfile.write(b"x")
+                self.wfile.flush()
+                tm.sleep(5)
+
+            def log_message(self, *args):
+                pass
+
+        server = hs.ThreadingHTTPServer(("127.0.0.1", 0), Stall)
+        server.daemon_threads = True
+        th.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            url = f"http://127.0.0.1:{server.server_address[1]}/tool"
+            tools = tempfile.mkdtemp(dir=self.base)
+            script = (f'source "{da.SCRIPTS}/tools.sh"; '
+                      f'fetch_verified "{url}" {"0" * 64} "$TOOLS_DIR/out"')
+            env = dict(os.environ, TOOLS_DIR=tools, TOOLS_FETCH_MAX_TIME="1")
+            start = tm.monotonic()
+            res = subprocess.run(["bash", "-c", script], env=env, capture_output=True,
+                                 text=True, timeout=60)
+            elapsed = tm.monotonic() - start
+        finally:
+            server.shutdown()
+            server.server_close()
+        self.assertNotEqual(res.returncode, 0, "a stalled download was accepted")
+        self.assertNotIn("checksum mismatch", res.stderr, "a partial download reached the checksum")
+        self.assertEqual(len(seen), 4, f"expected the first try and 3 retries, saw {len(seen)}")
+        self.assertLess(elapsed, 4 * 1 + 7 + 8, f"took {elapsed:.1f} s")
+
+    def test_a_server_requested_delay_does_not_stretch_the_download(self):
+        # A loopback-only server answers every request with 503 and Retry-After: 60. The
+        # script's own retries wait 1, 2 and 4 s whatever the server asks, so with a 1 s
+        # limit per try the download fails after exactly 4 tries, well within
+        # 4 x 1 s + 7 s, and not after the minute the server asked for.
+        import http.server as hs
+        import threading as th
+        import time as tm
+        seen = []
+
+        class Later(hs.BaseHTTPRequestHandler):
+            def do_GET(self):  # noqa: N802
+                seen.append(tm.monotonic())
+                self.send_response(503)
+                self.send_header("Retry-After", "60")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def log_message(self, *args):
+                pass
+
+        server = hs.ThreadingHTTPServer(("127.0.0.1", 0), Later)
+        server.daemon_threads = True
+        th.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            url = f"http://127.0.0.1:{server.server_address[1]}/tool"
+            script = (f'source "{da.SCRIPTS}/tools.sh"; '
+                      f'fetch_verified "{url}" {"0" * 64} "$TOOLS_DIR/out"')
+            # A user curl configuration asking for curl's own retries must not take effect:
+            # the downloader skips it (curl -q), so the fixed schedule still holds.
+            curl_home = Path(tempfile.mkdtemp(dir=self.base))
+            (curl_home / ".curlrc").write_text("retry = 3\nretry-all-errors\n")
+            env = dict(os.environ, TOOLS_DIR=tempfile.mkdtemp(dir=self.base), TOOLS_FETCH_MAX_TIME="1",
+                       CURL_HOME=str(curl_home))
+            start = tm.monotonic()
+            res = subprocess.run(["bash", "-c", script], env=env, capture_output=True,
+                                 text=True, timeout=120)
+            elapsed = tm.monotonic() - start
+        finally:
+            server.shutdown()
+            server.server_close()
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("download failed after 4 tries", res.stderr)
+        self.assertEqual(len(seen), 4, f"saw {len(seen)} requests")
+        gaps = [round(b - a, 1) for a, b in zip(seen, seen[1:])]
+        for gap, expected in zip(gaps, (1, 2, 4)):
+            self.assertLess(abs(gap - expected), 0.9, f"waits between tries: {gaps}")
+        self.assertLess(elapsed, 4 * 1 + 7 + 5, f"took {elapsed:.1f} s")
+
+    def test_tool_download_time_limit_must_be_a_whole_number_in_range(self):
+        # Every representation of zero, and anything out of range or not a whole number,
+        # is refused before any request: the loopback server must see none.
+        import http.server as hs
+        import threading as th
+        seen = []
+
+        class Count(hs.BaseHTTPRequestHandler):
+            def do_GET(self):  # noqa: N802
+                seen.append(self.path)
+                self.send_response(200)
+                self.send_header("Content-Length", "1")
+                self.end_headers()
+                self.wfile.write(b"x")
+
+            def log_message(self, *args):
+                pass
+
+        server = hs.ThreadingHTTPServer(("127.0.0.1", 0), Count)
+        th.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            url = f"http://127.0.0.1:{server.server_address[1]}/tool"
+            for value in ("0", "00", "0000", "-1", "1.5", "60s", "3601", "99999", " 5"):
+                with self.subTest(value=value):
+                    script = (f'source "{da.SCRIPTS}/tools.sh"; '
+                              f'fetch_verified "{url}" {"0" * 64} "$TOOLS_DIR/out"')
+                    env = dict(os.environ, TOOLS_DIR=tempfile.mkdtemp(dir=self.base),
+                               TOOLS_FETCH_MAX_TIME=value)
+                    res = subprocess.run(["bash", "-c", script], env=env, capture_output=True,
+                                         text=True, timeout=30)
+                    self.assertNotEqual(res.returncode, 0)
+                    self.assertIn("TOOLS_FETCH_MAX_TIME must be a whole number", res.stderr)
+            self.assertEqual(seen, [], "a refused limit still made a request")
+        finally:
+            server.shutdown()
+            server.server_close()
+
     def test_cli_exit_codes(self):
         root = self.repo({"package.json": "{}"})
         self.assertEqual(da.main(["--root", str(root), "--tools-dir", str(self.tools)]), 1)

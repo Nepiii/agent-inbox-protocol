@@ -134,7 +134,7 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-  # The macOS program, exactly as ci.yml builds it (scripts/macos-check.sh): tests, release
+  # The macOS program, exactly as macos.yml builds it (scripts/macos-check.sh): tests, release
   # build, arm64 only, minimum macOS 14.0, test-only scan, tar. Unsigned, not notarized.
   macos:
     name: macos arm64 (tests, release build, checks, tar)
@@ -150,7 +150,7 @@ jobs:
           ref: ${{ needs.plan.outputs.commit }}
           persist-credentials: false
 
-      - name: Tests, release build, checks and tar (scripts/macos-check.sh)
+      - name: Tests, release build, checks and tar (scripts/macos-check.sh, as in macos.yml)
         env:
           EXPECTED_HEAD: ${{ needs.plan.outputs.commit }}
         run: scripts/macos-check.sh

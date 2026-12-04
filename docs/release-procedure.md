@@ -24,7 +24,7 @@ In both, from the same exact commit:
 - `linux` runs the full agent tests (`scripts/rust-check.sh`), then the release build, its
   checks and its tar (`scripts/linux-release-check.sh`), on the pinned `ubuntu-24.04`
   image. That image sets the oldest glibc the program needs.
-- `macos` runs `scripts/macos-check.sh`, as CI does.
+- `macos` runs `scripts/macos-check.sh`, as `.github/workflows/macos.yml` does.
 - Each build job prints its tar's SHA-256.
 
 Only for a tag, the `release` job then runs. It is the only job with write permissions:

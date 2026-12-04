@@ -61,11 +61,13 @@ folder and nothing else. The teardown deletes this folder, and only this folder.
 CI builds and tests the program on GitHub's Apple silicon runner, with macOS 14 as its
 advertised deployment target (the oldest macOS it is built for). Its tests run on that
 runner's own macOS version, which the job's log names, not on macOS 14. For each commit
-pushed to `main`, and only then, CI uploads the program as an artifact of that commit's
-`ci` run: a tar holding only `agent-inbox`, kept 14 days. The SHA-256 of the program is
-printed in the `macos` job's log. A pull request's build is never uploaded. If the
-artifact has expired, a re-run of that `main` commit's `ci` run builds the same commit
-again.
+pushed to `main`, CI starts the build, and only if the build and its checks succeed does
+it upload the program, as an artifact of that commit's run: a tar holding only
+`agent-inbox`, kept 14 days, named `agent-inbox-macos-arm64-<commit>`. The SHA-256 of the
+program is printed in that run's log. The run is the commit's `macos` workflow run; for
+commits before that workflow existed, the program was built by the commit's `ci` run.
+A pull request's build is never uploaded. If the artifact has expired, a re-run of that
+commit's run builds the same commit again.
 
 The program is **unsigned and not notarized**. The SHA-256 shows that the program you
 downloaded is the one that job built. It is not a signature, a notarization or an
@@ -75,13 +77,24 @@ at that commit.
 You need the GitHub CLI (`gh`), signed in. Use the exact `main` commit the project names
 for the pilot (`<commit>` below):
 
-1. **Find that commit's run, and check it.** Its event must be `push`, its head the
-   commit, and its conclusion `success`:
+1. **Find the run that built that commit's program, and check it.** The artifact's name
+   includes the commit, so look it up by name. This must print exactly one line: a run
+   ID, then the commit, then `false` (not expired):
 
    ```
-   gh run list -R Nepiii/agent-inbox-protocol --workflow ci --commit <commit> --event push \
-     --json databaseId,headSha,event,conclusion
+   gh api 'repos/Nepiii/agent-inbox-protocol/actions/artifacts?name=agent-inbox-macos-arm64-<commit>' \
+     --jq '.artifacts[] | "\(.workflow_run.id) \(.workflow_run.head_sha) \(.expired)"'
    ```
+
+   Then check that run: its head must be the commit, its branch `main`, its event `push`,
+   its conclusion `success`, and its workflow `macos` (or `ci`, for a commit from before
+   the `macos` workflow existed):
+
+   ```
+   gh run view <run ID> -R Nepiii/agent-inbox-protocol --json headSha,headBranch,event,conclusion,workflowName
+   ```
+
+   If there is no line, or more than one, or any value differs, stop.
 
 2. **Download its artifact, by run ID and name:**
 
