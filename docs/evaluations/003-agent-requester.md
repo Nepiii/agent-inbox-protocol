@@ -1,10 +1,9 @@
 # Evaluation 003: can an AI agent ask through the MCP bridge from the public docs alone?
 
-Status: run 1 done, 2026-12-04; fixes in progress; run 2 pending, to be run once the
-fixes are live. Result of run 1: **yes, with one workaround the docs do not describe**.
-A fresh agent connected itself as an agent requester through the MCP bridge and got both
-documented outcomes. To do so it had to work around the socket path limit, and it set up
-one owner twice.
+Status: done, 2026-12-04, two runs. Run 1: **yes, with one workaround the docs did not
+describe** (the socket path limit), and one owner set up twice. Run 2, after the fixes
+were live: **yes, from the docs alone**, in about 6 minutes, with no workaround and no
+code, test or script read.
 
 ## What was tested
 
@@ -75,5 +74,46 @@ page for an agent requester. The new page is that page.
 
 ## Run 2 (after the fixes)
 
-To be run once the fixes above are live, with the same brief, a new agent and a new
-scratch directory, and recorded here against run 1.
+The same brief, a new agent and a new scratch directory. The website: release 9, which the
+deploy helper confirmed live as commit `bc08acb` (#84), with the post-deploy check finding
+all 36 published files byte-identical to that build. The code: the agent's clone, head
+`bc08acb` as it reported. What follows is synthetic evidence from the agent's report; its
+transcript is not published.
+
+**Outcome, as the agent reported it.** Both questions reached their documented outcome in
+about 6 minutes, including a 1 min 32 s build. The automatic `delivery-date` question came
+back `answered`. The `invoice-status` question was `pending` until the owner decided, and
+then returned his decision; asking for its answer again returned `unknown-handle`, as
+documented (an answer is returned once). The agent read no code, tests or scripts.
+
+**Path taken.** `/llms.txt` listed "Quickstart for an AI agent" under Get started; the
+agent followed it, the quickstart it builds on, and the CLI reference's section on driving
+the program from an agent. It checked the runtime directory as the walkthrough says and put
+the endpoint there (a 43-byte socket path; in its scratch directory it would have been 117
+bytes).
+
+**Run 1 against run 2.**
+
+| | Run 1 | Run 2 |
+|---|---|---|
+| Both documented outcomes | Yes | Yes |
+| Workarounds the docs did not describe | One (the socket path limit) | None |
+| Owners set up again | One | None |
+| Code, tests or scripts read | None | None |
+| Start-here page for an agent requester | None | Quickstart for an AI agent |
+| Time | About 13 minutes | About 6 minutes |
+
+**Findings.**
+
+| # | Finding | Effect | Fix |
+|---|---|---|---|
+| J1 | After `quit`, the socket is removed but its directory stays, empty; the docs did not say so. | Cleanup by hand. | The CLI reference and the walkthrough say so, and to remove it when done. |
+| J2 | The walkthrough called the grant's purpose "never sent", but the agent's grant listing includes it (as the specification says). | Possible surprise for an owner. | The walkthrough says it is shown to the owner and in the agent's grant listing, never sent to the peer. |
+| J3 | Long JSON lines (the invite, the acceptance) wrap in a terminal multiplexer's window. | About a minute. | None needed: `pair` now has `--json` and `--non-interactive` (#82), so an agent can take them from standard output. |
+| J4 | Port 8008 was taken on the machine. | None: the documented message and `--port`. | Already documented. |
+
+The agent also noted that the question's `expiresAt` matched the grant's end, which was
+the earlier of the two limits the specification gives; nothing to change.
+
+**Entry point.** `/llms.txt` → "Quickstart for an AI agent": a single start-here path for
+an agent requester, which run 1 lacked.
