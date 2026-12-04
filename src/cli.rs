@@ -886,7 +886,9 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                     max_asks,
                     minutes,
                 }));
-                self.say("Purpose of this grant, for you (one line, never sent):");
+                self.say(
+                    "Purpose of this grant (one line; shown to you and in your agent's grant listing, never sent to the peer):",
+                );
                 None
             }
             ["show", n] => match self.listed(n) {
