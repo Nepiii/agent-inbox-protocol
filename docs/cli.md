@@ -141,13 +141,14 @@ supported yet (#48), and a harness account other than yours is refused.
 
 - `run --agent-endpoint <dir>` serves a local socket, `<dir>/inbox.sock`, beside the
   terminal. Choose a short path: a socket's full path has at most 107 bytes, and a
-  longer one is refused, after `run` has started. A directory under your runtime
-  directory fits and is private to you, for example
-  `--agent-endpoint "$XDG_RUNTIME_DIR/agent-inbox-alice"` (often `/run/user/<UID>`); a
-  path inside a deep project or scratch directory often does not. As for the store,
-  the directories above it must be yours or root's and not writable by group or others
-  (sticky ones excepted), up to a private directory of yours, which shields everything
-  below it. The directory is made for you only (mode 700) and locked while `run` runs; a
+  longer one is refused, after `run` has started. A path inside a deep project or
+  scratch directory often does not fit. The runtime directory is often a good parent
+  (`$XDG_RUNTIME_DIR`, often `/run/user/<UID>`): check that it is set, yours and
+  private (`drwx------`), and that the full socket path fits; otherwise choose another
+  short directory of your own. As for the store, the topmost private directory of yours
+  in the path shields the directories below it: that directory and every directory
+  above it (every directory in the path, if none is private) must be yours or root's
+  and not writable by group or others, except sticky ones such as `/tmp`. The directory is made for you only (mode 700) and locked while `run` runs; a
   second `run` on the same directory is refused. `run` prints
   `no isolation: the agent runs as you and can read everything you can`, and the number
   of templates it read from `templates.json` in your store directory

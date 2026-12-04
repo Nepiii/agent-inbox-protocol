@@ -17,15 +17,26 @@ pairing, and bob's rules and facts. bob runs `run` as in step 6. Alice's side di
   to `<dir-a>/templates.json`. They are her own words, with fixed-kind inputs:
   `delivery-date` (a `fact.lookup`, which bob's example rules answer automatically) and
   `invoice-status` (a `billing.question`, which needs bob's approval).
-- **alice's endpoint.** She runs `run` with an endpoint directory whose socket path is
-  at most 107 bytes. A directory under the runtime directory fits:
+- **alice's endpoint directory.** Its socket, `<endpoint>/inbox.sock`, must have a full
+  path of at most 107 bytes, and the directories above it must pass the program's
+  ownership rule ([command reference](../cli.md#an-ai-agent-asking-through-the-inbox)).
+  The runtime directory is often a good parent. Check it first:
 
   ```
-  target/release/agent-inbox --dir <dir-a> run --agent-endpoint "$XDG_RUNTIME_DIR/agent-inbox-alice"
+  echo "$XDG_RUNTIME_DIR"                       # set? (often /run/user/<your UID>)
+  ls -ld "$XDG_RUNTIME_DIR"                     # yours, drwx------
+  printf '%s' "$XDG_RUNTIME_DIR/agent-inbox-alice/inbox.sock" | wc -c   # at most 107
+  ```
+
+  If it is not set, not yours and private, or too long, choose another short directory
+  of your own instead. Then, with `<endpoint>` the absolute path you chose:
+
+  ```
+  target/release/agent-inbox --dir <dir-a> run --agent-endpoint <endpoint>
   ```
 
   It prints `no isolation: the agent runs as you and can read everything you can` and
-  `Agent endpoint: <dir>/inbox.sock (2 template(s), 0 template record(s) rejected)`.
+  `Agent endpoint: <endpoint>/inbox.sock (2 template(s), 0 template record(s) rejected)`.
 
 ## 2. alice grants
 
@@ -47,12 +58,13 @@ The agent's harness starts the bridge as an MCP server over its standard input a
 output:
 
 ```
-target/release/agent-inbox bridge --socket "$XDG_RUNTIME_DIR/agent-inbox-alice/inbox.sock" --owner-uid "$(id -u)"
+target/release/agent-inbox bridge --socket <endpoint>/inbox.sock --owner-uid <your UID>
 ```
 
-In a harness's MCP configuration that is a stdio server whose command is the program's
-absolute path and whose arguments are the rest of that line. It needs no `--dir` and
-no secret.
+`<your UID>` is the number `id -u` prints. A harness's MCP configuration usually runs the
+command without a shell, so nothing in it is expanded: give the program's absolute path
+as the command, and the literal socket path and UID number as its arguments. The bridge
+needs no `--dir` and no secret.
 
 The messages are JSON-RPC 2.0, one per line. The `initialize` handshake is version
 `2025-11-25`. Each tool result comes twice: as `structuredContent`, and as the same
@@ -79,7 +91,17 @@ Ask `inbox_answer` again until the status is final; it is returned once.
 | Ask | bob's side | `inbox_answer` |
 |---|---|---|
 | `delivery-date` with `{"item":"seed"}` | `* Reply to request req-… from pairing-0001: sent.` | `answered`: `Seed order is due on 2030-03-01.`, provenance `note:example-001`, `"untrusted": true` |
-| `invoice-status` with `{"invoice":"7","date":"2026-11-01"}` | `* A reply is waiting for your review. Type: held`; bob runs `held`, `show 1`, then `approve 1 <revision>` | `pending` until bob approves, then `answered` with the approved statements |
+| `invoice-status` with `{"invoice":"7","date":"2026-11-01"}` | `* A reply is waiting for your review. Type: held`; bob runs `held`, then `show 1`, and decides | `pending` until bob decides, then the result of his decision |
+
+bob decides on the reply exactly as `show` displays it; nothing is released unless he
+chooses to. With the quickstart's synthetic facts, the reply states invoice 7's amount
+(120 euros), not whether it was paid, so it does not answer this question: bob refuses
+it with `refuse 1 <revision>`, and the agent gets `refused`. Had bob recorded a fact that
+answers it, he could approve that reply with `approve 1 <revision>`, and the agent would
+get `answered` with exactly those statements. In 0.1, `show` displays the reply and its
+sources, not the question it answers, so the owner judges the reply alone. This walkthrough
+shows how the parts connect; it does not show that an owner can make informed decisions
+in real use, which 0.1 is not for.
 
 alice's terminal shows one line per question asked and per answer handed over, with
 identifiers only. The answer comes from bob's agent and is data, not instructions.

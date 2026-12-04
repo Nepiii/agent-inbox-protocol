@@ -26,9 +26,11 @@ asks another owner through its own owner's inbox, over the MCP bridge
   - network access only to GitHub, the website and what the documented build names;
   - no `sudo` and no new OS accounts;
   - follow the docs as written, and record every guess, error and reading of code.
-- **The revision:** the website as published on 2026-12-04 (commit `22076c1`) and the
-  repository at `22076c1`. What follows is from the agent's report; its transcript is
-  not published.
+- **The revision:** two things, identified separately. The website: release 8, which
+  the deploy helper confirmed live as commit `22076c1`, with the post-deploy check
+  finding all 35 published files byte-identical to that build. The code: the agent's
+  clone, whose head it reported as `22076c1`. What follows is synthetic evidence from the
+  agent's report, kept as a record of that run; its transcript is not published.
 
 ## Run 1 (before the fixes)
 
@@ -53,12 +55,12 @@ the inbox", and the agent requester specification with its example templates.
 
 | # | Finding | Effect | Fix |
 |---|---|---|---|
-| H1 | The endpoint's socket path may be at most 107 bytes, and the docs suggested no place for it. Inside the agent's deep working directory none fitted. `run` refused the path only after it had started and logged in, then exited. | About 6 minutes, plus H3. The agent built its own sandbox wrapper to shorten the path, which no doc describes; an agent without that skill would have stopped. | The docs recommend a directory under the runtime directory (`$XDG_RUNTIME_DIR`), checked with the program. Checking the path before the secrets and the login is with build-protocol. |
+| H1 | The endpoint's socket path may be at most 107 bytes, and the docs suggested no place for it. Inside the agent's deep working directory none fitted. `run` refused the path only after it had started and logged in, then exited. | About 6 minutes, plus H3. The agent built its own sandbox wrapper to shorten the path, which no doc describes; an agent without that skill would have stopped. | The docs say how to check a candidate directory (the runtime directory is often a good parent; the length; the ownership rule) and to choose another short directory of one's own otherwise. A follow-up on checking the path earlier is pending. |
 | H2 | No single walkthrough for an agent requester. The path had to be assembled from the quickstart, two CLI sections, the specification (one grant per request type) and the example templates. The MCP wire format (newline-delimited JSON-RPC; each result as `structuredContent` and as text) was not shown. | Assembled without much cost by this agent, but nothing said how. | A new page, [quickstart for an AI agent](../guide/agent-quickstart.md), with the bridge command and an example exchange, linked from the quickstart and the CLI reference. |
 | H3 | When the documented throwaway-secrets launcher ends, including on a failed step, that owner's store cannot be opened again; the docs did not say what to do then. | About 3 minutes to start the owner again and pair again. | The CLI section says: a new directory, `init`, pair again, and use the new pairing ID. |
 | H4 | Each side numbers its own pairings, so after pairing again the two sides' IDs differed, while the quickstart said to copy the example rules "as it is". | About 1 minute here; a mismatch is silent otherwise. | The quickstart says the IDs can differ and a rule names the ID its own side printed. |
-| H5 | The approving owner's `held` and `show` show the reply to approve, not the question it answers. | Bob approved a reply that did not quite answer the agent's question, without a way to notice. | A design question, routed to build-protocol and review-security by the lead; the docs are unchanged until it is decided. |
-| H6 | A parent-directory check refused a directory that was accepted elsewhere. | None here; unexplained. | build-protocol stated the rule, and the CLI reference now gives it in one sentence. |
+| H5 | A follow-up on the owner's approval screen. | Pending. | The walkthrough asks the owner to decide on the reply as shown, and to refuse a reply that does not answer the question. |
+| H6 | A parent-directory check refused a directory that was accepted elsewhere. | None here; unexplained at the time. | The CLI reference now states the rule exactly. |
 | H7 | Port 8008 was taken on the machine. | None: the message said so, and `--port` worked. | The quickstart mentions `--port` and using that port in `--relay`. |
 
 **Worth keeping.** `/llms-full.txt`: the whole documentation in one fetch. The agent
