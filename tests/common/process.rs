@@ -92,6 +92,29 @@ impl Running {
         }
     }
 
+    /// Like [`Running::start`], but the program runs on a pseudo-terminal that is its
+    /// controlling terminal (tests/support/pty_bridge.py): what is typed with
+    /// [`Running::type_line`] arrives on that terminal, and its output is read as usual.
+    /// This shows input arriving on the controlling terminal, not that a person typed it.
+    pub fn start_on_terminal(command: Command) -> Self {
+        let mut bridge = Command::new("python3");
+        bridge
+            .arg("-I")
+            .arg(repo().join("tests/support/pty_bridge.py"))
+            .arg(command.get_program())
+            .args(command.get_args());
+        for (key, value) in command.get_envs() {
+            match value {
+                Some(value) => bridge.env(key, value),
+                None => bridge.env_remove(key),
+            };
+        }
+        if let Some(dir) = command.get_current_dir() {
+            bridge.current_dir(dir);
+        }
+        Self::start(bridge)
+    }
+
     pub fn type_line(&mut self, line: &str) {
         let stdin = self.stdin.as_mut().unwrap();
         writeln!(stdin, "{line}").unwrap();

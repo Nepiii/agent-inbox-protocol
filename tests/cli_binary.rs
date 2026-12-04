@@ -99,8 +99,10 @@ impl Owner {
         (out, err)
     }
 
+    /// `run` on a pseudo-terminal: its commands, approvals included, are read from its
+    /// controlling terminal only (#71), so they are typed there.
     fn run(&self) -> Running {
-        Running::start(self.command(&["run"]))
+        Running::start_on_terminal(self.command(&["run"]))
     }
 
     fn secrets(&self) -> [&str; 2] {
@@ -435,8 +437,11 @@ fn an_agent_asks_a_peer_through_a_grant_with_the_built_program() {
 
     let mut b = bob.run();
     b.wait_for(0, "3 rule(s), 3 fact(s) loaded");
-    let mut a =
-        Running::start(alice.command(&["run", "--agent-endpoint", endpoint.to_str().unwrap()]));
+    let mut a = Running::start_on_terminal(alice.command(&[
+        "run",
+        "--agent-endpoint",
+        endpoint.to_str().unwrap(),
+    ]));
     let mut at = a.wait_for(0, "agent-inbox is running.").1;
     at = a
         .wait_for(

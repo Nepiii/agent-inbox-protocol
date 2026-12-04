@@ -415,9 +415,12 @@ fn init_and_pairing_as_json_and_the_store_codes() {
     json_error(&r);
     outputs.push(r);
 
-    // 4: the store is held by a running `run` (one writer per store).
-    let mut held = Command::new(BIN)
-        .args(["--dir", &a, "run"])
+    // 4: the store is held by a running `run` (one writer per store). That `run` has no
+    // controlling terminal (setsid): it reads no owner command at all, and standard input
+    // (piped here) only for listings: the owner verbs on it are refused, its end closes
+    // it alone, and run keeps serving until SIGTERM stops it cleanly (#71).
+    let mut held = Command::new("setsid")
+        .args([BIN, "--dir", &a, "run"])
         .env_remove("AGENT_INBOX_STORE_PASSPHRASE")
         .env_remove("AGENT_INBOX_ACCOUNT_PASSWORD")
         .envs(env_of(&sa))
@@ -426,26 +429,76 @@ fn init_and_pairing_as_json_and_the_store_codes() {
         .stderr(Stdio::null())
         .spawn()
         .unwrap();
-    let mut held_out = std::io::BufReader::new(held.stdout.take().unwrap());
-    let mut line = String::new();
-    loop {
-        line.clear();
-        let n = std::io::BufRead::read_line(&mut held_out, &mut line).unwrap();
-        assert!(n > 0, "run ended before it was running");
-        if line.contains("agent-inbox is running") {
-            break;
-        }
+    let held_lines = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    {
+        let out = held.stdout.take().unwrap();
+        let held_lines = held_lines.clone();
+        std::thread::spawn(move || {
+            for line in std::io::BufRead::lines(std::io::BufReader::new(out)).map_while(Result::ok)
+            {
+                held_lines.lock().unwrap().push(line);
+            }
+        });
     }
+    let wait_for = |needle: &str, count: usize| {
+        let start = std::time::Instant::now();
+        loop {
+            let seen = held_lines
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|l| l.contains(needle))
+                .count();
+            if seen >= count {
+                return;
+            }
+            assert!(
+                start.elapsed() < std::time::Duration::from_secs(60),
+                "no {count} line(s) with {needle:?}: {:?}",
+                held_lines.lock().unwrap()
+            );
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    };
+    wait_for("agent-inbox is running", 1);
+    {
+        let mut stdin = held.stdin.take().unwrap();
+        stdin.write_all(b"approve 1 1\nquit\nheld\n").unwrap();
+    } // standard input ends here
+    wait_for("Refused on standard input", 2);
+    wait_for("Nothing is held.", 1);
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert!(
+        held.try_wait().unwrap().is_none(),
+        "run ended on a piped quit or at the end of standard input"
+    );
     let r = run(
         &["--json", "--non-interactive", "--dir", &a, "pair", "invite"],
         &env_of(&sa),
         "",
     );
-    held.stdin.take().unwrap().write_all(b"quit\n").unwrap();
-    let _ = held.wait();
     assert_eq!(r.code, 4, "{}", r.stderr);
     json_error(&r);
     outputs.push(r);
+    // SIGTERM stops it as quit does: cleanly, with exit code 0.
+    assert!(Command::new("kill")
+        .args(["-TERM", &held.id().to_string()])
+        .status()
+        .unwrap()
+        .success());
+    let status = held.wait().unwrap();
+    assert!(
+        status.success(),
+        "run did not stop cleanly on SIGTERM: {status}"
+    );
+    assert!(
+        !held_lines
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|l| l.contains("Recorded.")),
+        "a decision was recorded from standard input"
+    );
 
     // No secret value in anything any of these printed.
     for r in &outputs {

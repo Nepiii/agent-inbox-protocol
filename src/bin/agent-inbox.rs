@@ -160,16 +160,97 @@ async fn command(args: &[String], secrets: EnvOrTerminal) -> Result<(), Failure>
             }
         }
         Invocation::Run { agent_endpoint } => {
-            let input = tokio::io::BufReader::new(tokio::io::stdin());
-            match agent_endpoint {
-                Some(endpoint) => {
-                    cli::run_with_agents(&dir, &mut secrets, input, Stdout, &endpoint).await?
+            // Owner decisions, and every other command, are read from the controlling
+            // terminal only (#71). Standard input, when it is not a terminal, is read for
+            // listings only. Without a controlling terminal there is no owner input: run
+            // keeps serving until it is stopped by a signal.
+            let stop = stop_on_signal();
+            let extras = cli::RunExtras {
+                machine: machine_input(),
+                stop: Some(stop),
+            };
+            let endpoint = agent_endpoint.as_deref();
+            match owner_terminal().await {
+                Some(terminal) => {
+                    cli::run_program(&dir, &mut secrets, terminal, Stdout, endpoint, extras).await?
                 }
-                None => cli::run(&dir, &mut secrets, input, Stdout).await?,
+                None => {
+                    let never = tokio::io::BufReader::new(NoInput);
+                    cli::run_program(&dir, &mut secrets, never, Stdout, endpoint, extras).await?
+                }
             }
         }
     }
     Ok(())
+}
+
+/// The controlling terminal, for the owner's commands, if this process has one.
+async fn owner_terminal() -> Option<tokio::io::BufReader<tokio::fs::File>> {
+    tokio::fs::File::open("/dev/tty")
+        .await
+        .ok()
+        .map(tokio::io::BufReader::new)
+}
+
+/// Standard input as the machine input, unless it is a terminal: then the owner reads
+/// that terminal through `/dev/tty`, and a terminal that is not the controlling one is
+/// not read at all.
+fn machine_input() -> Option<Box<dyn tokio::io::AsyncBufRead + Unpin>> {
+    use std::io::IsTerminal;
+    if std::io::stdin().is_terminal() {
+        None
+    } else {
+        Some(Box::new(tokio::io::BufReader::new(tokio::io::stdin())))
+    }
+}
+
+/// An input that never yields a byte and never ends: run's owner input when there is no
+/// controlling terminal.
+struct NoInput;
+
+impl tokio::io::AsyncRead for NoInput {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+        _buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Pending
+    }
+}
+
+/// SIGINT and SIGTERM are taken by a thread of their own (they are blocked here first,
+/// before any other thread exists, so every later thread inherits that). Before run's
+/// owner loop has started, a signal ends the program at once, as it always did; after
+/// that, the first stops the loop as `quit` does, and a second ends the program at once.
+fn stop_on_signal() -> tokio::sync::oneshot::Receiver<()> {
+    let (tell, stop) = tokio::sync::oneshot::channel();
+    // SAFETY: plain libc calls on a locally owned, initialised signal set.
+    let set = unsafe {
+        let mut set: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut set);
+        libc::sigaddset(&mut set, libc::SIGINT);
+        libc::sigaddset(&mut set, libc::SIGTERM);
+        libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
+        set
+    };
+    std::thread::spawn(move || {
+        let mut tell = Some(tell);
+        loop {
+            let mut signal = 0;
+            // SAFETY: `set` is an initialised signal set; `signal` is a valid out-pointer.
+            if unsafe { libc::sigwait(&set, &mut signal) } != 0 {
+                continue;
+            }
+            let started = cli::OWNER_LOOP_STARTED.load(std::sync::atomic::Ordering::SeqCst);
+            match tell.take() {
+                Some(tell) if started => {
+                    let _ = tell.send(());
+                }
+                _ => std::process::exit(128 + signal),
+            }
+        }
+    });
+    stop
 }
 
 /// Standard output as a value that can be handed to two writers.
