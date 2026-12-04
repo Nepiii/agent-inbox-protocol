@@ -17,6 +17,7 @@ use std::{
 
 use common::process::{
     dev_relay_once, environ_names, listener_pid, net_namespace, relay_pid_under, repo, DevRelay,
+    Running,
 };
 
 fn leaf(name: &str) -> PathBuf {
@@ -1110,4 +1111,69 @@ fn the_forwarder_tears_down_open_connections_when_its_starter_dies() {
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The test helpers themselves: when a test fails, each process it still has shows what it
+/// printed and is stopped, so a failure while waiting on one program shows the others'
+/// output too, and leaves none of them running. (The output appears in the failed test's
+/// report; here the failure is deliberate and caught, and what is checked is the stop.)
+#[test]
+fn a_failed_test_stops_the_processes_it_still_has() {
+    let mut command = std::process::Command::new("sh");
+    command.args(["-c", "echo synthetic-first-marker; exec sleep 60"]);
+    let first = Running::start(command);
+    first.wait_for(0, "synthetic-first-marker");
+    let pid = first.child.id().to_string();
+    let alive = |pid: &str| {
+        std::process::Command::new("kill")
+            .args(["-0", pid])
+            .status()
+            .unwrap()
+            .success()
+    };
+    assert!(alive(&pid), "positive control: the process runs");
+    let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        let _first = first;
+        panic!("a deliberate failure, caught by this test");
+    }));
+    assert!(failed.is_err());
+    assert!(!alive(&pid), "the process was left running");
+}
+
+/// The same for a program on the pty bridge that ignores SIGTERM and SIGHUP: the first
+/// SIGTERM does not stop it, so the second makes the bridge kill it. Both the bridge and
+/// the program are gone afterwards. Only these two processes are signalled.
+#[test]
+fn a_failed_test_stops_a_program_on_a_terminal_that_ignores_sigterm() {
+    // The bridge starts its program with execv, which does not search PATH.
+    let mut command = std::process::Command::new("/bin/sh");
+    command.args([
+        "-c",
+        "trap '' TERM HUP; echo \"synthetic-stubborn $$\"; while :; do sleep 1; done",
+    ]);
+    let held = Running::start_on_terminal(command);
+    let (line, _) = held.wait_for(0, "synthetic-stubborn ");
+    let program = line.trim().rsplit(' ').next().unwrap().to_owned();
+    let bridge = held.child.id().to_string();
+    let alive = |pid: &str| {
+        std::process::Command::new("kill")
+            .args(["-0", pid])
+            .status()
+            .unwrap()
+            .success()
+    };
+    assert!(
+        alive(&bridge) && alive(&program),
+        "positive control: both run"
+    );
+    let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        let _held = held;
+        panic!("a deliberate failure, caught by this test");
+    }));
+    assert!(failed.is_err());
+    assert!(!alive(&bridge), "the bridge was left running");
+    assert!(
+        !alive(&program),
+        "the program on the terminal was left running"
+    );
 }
