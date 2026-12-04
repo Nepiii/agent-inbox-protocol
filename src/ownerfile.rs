@@ -2,9 +2,10 @@
 //! the process's umask is.
 //!
 //! The directory itself is the owner's only (mode 0700, checked by
-//! [`crate::storedir`]), so this is defence in depth: a file made here stays private
-//! if it is later copied or moved, or if the directory's protection changes. The umask
-//! is never changed; each file is made with mode 0600 and then set to exactly 0600.
+//! [`crate::storedir`]), so this is defence in depth, applied when a file is made: a
+//! file that already exists keeps its mode until it is replaced (`state.json` and
+//! `markers.json` are, at their next write). The umask is never changed; each file is
+//! made with mode 0600 and then set to exactly 0600.
 //!
 //! - [`create`]: a new file, refused if anything is at the path already.
 //! - [`staging`]: the staging file of an atomic replacement. Whatever an earlier write

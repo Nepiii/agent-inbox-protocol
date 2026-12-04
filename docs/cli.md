@@ -26,9 +26,14 @@ agent-inbox bridge --socket <dir>/inbox.sock --owner-uid <n>  # for an AI agent 
   (mode 700). Of what is on disk, only the Matrix crypto store in `crypto/`, whose stored key material and queued outgoing records the library encrypts with the passphrase (the database itself is not an encrypted volume) is protected by the passphrase. The JSON
   files (config, rules, facts, markers, templates, and `state.json`) are plain text,
   protected by the directory's permissions, readable by anything running as you. The
-  files the program makes there, including their lock and staging files, are also
-  owner-only (mode 600) whatever your umask is; a file you put there yourself, such as
-  `templates.json`, keeps the mode you gave it. See
+  files this version makes there are also mode 600 whatever your umask is, as defence in
+  depth. That applies when a file is made: `state.json` and `markers.json` take it at
+  their next write, while files made by an earlier version (`config.json`, the lock
+  files) keep their mode, and files you wrote or put there yourself (rules, facts,
+  `templates.json`) and the crypto store are never changed. To check an older directory,
+  look at named files (`ls -l config.json agent.lock markers.lock`) and, if you want,
+  tighten those you choose one by one (`chmod 600 config.json`); don't change the whole
+  directory recursively. See
   [who sees what](guide/visibility.md#what-is-out-of-scope).
 - The relay account's password is sent to the relay when the account is created and at
   each login; after that the agent sends an access token, kept in memory only, with every

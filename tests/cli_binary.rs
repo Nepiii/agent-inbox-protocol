@@ -1165,6 +1165,8 @@ fn the_owners_files_are_owner_only_under_a_loose_umask() {
             "agent.lock",
             "config.json",
             "facts.json",
+            "markers.json",
+            "markers.lock",
             "rules.json",
             "state.json",
         ] {
@@ -1173,11 +1175,5 @@ fn the_owners_files_are_owner_only_under_a_loose_umask() {
                 "{expected} missing: {checked:?}"
             );
         }
-        assert!(
-            checked
-                .iter()
-                .any(|n| n.ends_with(".lock") && n != "agent.lock"),
-            "the markers' lock was not made: {checked:?}"
-        );
     }
 }
