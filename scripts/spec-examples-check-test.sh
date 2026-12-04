@@ -72,6 +72,8 @@ run 1 "additionalProperties must be true, false or a schema" \
   "edit('$S', lambda d: d['tools'][0]['inputSchema'].update(additionalProperties='false'))"
 run 1 "const must be a string or a boolean" \
   "edit('$S', lambda d: d['tools'][2]['outputSchema']['oneOf'][0]['properties']['untrusted'].update(const=1))"
+run 1 "description must be a non-empty string" \
+  "edit('$S', lambda d: d['tools'][0]['inputSchema'].update(description=3))"
 run 1 "inbox_ask accepts" \
   "edit('$S', lambda d: d['tools'][1]['outputSchema']['oneOf'][2]['properties'].update(input={'type': 'string'}))"
 

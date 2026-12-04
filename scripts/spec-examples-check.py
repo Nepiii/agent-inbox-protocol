@@ -24,7 +24,8 @@ def check(cond, msg):
 # and the shape each keyword's value must have. The bridge's own checker supports exactly
 # these, so a schema using anything else, or a malformed value, is refused.
 SCHEMA_TYPES = {"object", "array", "string", "integer", "boolean"}
-SCHEMA_KEYWORDS = {"type", "properties", "required", "additionalProperties", "items", "enum", "const", "oneOf"}
+SCHEMA_KEYWORDS = {"type", "properties", "required", "additionalProperties", "items", "enum", "const", "oneOf",
+                   "description"}  # description: an annotation only, with no effect on conformance
 
 
 def schema_problems(schema, where):
@@ -32,6 +33,8 @@ def schema_problems(schema, where):
     if not isinstance(schema, dict):
         return [f"{where}: not a schema object"]
     found = [f"{where}: unsupported keyword {k!r}" for k in schema if k not in SCHEMA_KEYWORDS]
+    if "description" in schema and not (isinstance(schema["description"], str) and schema["description"]):
+        found.append(f"{where}: description must be a non-empty string")
     if "type" in schema and schema["type"] not in SCHEMA_TYPES:
         found.append(f"{where}: type must be one of {sorted(SCHEMA_TYPES)}")
     if "properties" in schema:
@@ -112,6 +115,9 @@ CONTRACT_CASES = [
     ("inbox_ask", {"isolation": "none", "error": "not-permitted"}, True),
     ("inbox_ask", {"isolation": "none", "error": "not-permitted", "input": "item"}, False),
     ("inbox_answer", {"isolation": "none", "error": "unknown-handle"}, True),
+    ("inbox_answer", {"isolation": "none", "error": "not-permitted"}, True),
+    ("inbox_grants", {"isolation": "none", "error": "not-permitted"}, True),
+    ("inbox_grants", {"isolation": "none", "error": "unknown-handle"}, False),
     ("inbox_answer", {"isolation": "none", "error": "invalid-input", "input": "item"}, False),
     ("inbox_grants", {"isolation": "none", "error": "inbox-unavailable", "input": "item"}, False),
     ("inbox_answer", {"isolation": "none", "status": "answered", "untrusted": 1, "statements": []}, False),
