@@ -167,7 +167,8 @@ supported yet (#48), and a harness account other than yours is refused.
 
 - `run --agent-endpoint <dir>` serves a local socket, `<dir>/inbox.sock`, beside the
   terminal. Choose a short path: a socket's full path has at most 107 bytes, and a
-  longer one is refused, after `run` has started. A path inside a deep project or
+  longer one is refused at once, before the store is opened or any secret is asked
+  for. A path inside a deep project or
   scratch directory often does not fit. The runtime directory is often a good parent
   (`$XDG_RUNTIME_DIR`, often `/run/user/<UID>`): check that it is set, yours and
   private (`drwx------`), and that the full socket path fits; otherwise choose another
