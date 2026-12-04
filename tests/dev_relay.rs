@@ -537,17 +537,39 @@ fn verified_install_starts(name: &str) {
         "a verified install was downloaded again"
     );
 
-    let port = TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
-    let mut command = std::process::Command::new(dir.join("scripts/dev-relay.sh"));
-    command
-        .args(["--port", &port.to_string()])
-        .current_dir(&dir);
-    let mut relay = common::process::Running::start(command);
-    relay.wait_for(0, "local relay ready: ");
+    // A free port is chosen and released, so something else on this machine can take it
+    // before the forwarder binds it; the script then refuses it, saying so, and another
+    // port is tried, as in `DevRelay::start`. Any other outcome fails as before.
+    let mut relay = None;
+    for _ in 0..5 {
+        let port = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let mut command = std::process::Command::new(dir.join("scripts/dev-relay.sh"));
+        command
+            .args(["--port", &port.to_string()])
+            .current_dir(&dir);
+        let mut running = common::process::Running::start(command);
+        match running.wait_for_any(
+            0,
+            &[
+                "local relay ready: ",
+                "already in use",
+                "another process listens",
+            ],
+        ) {
+            0 => {
+                relay = Some(running);
+                break;
+            }
+            _ => {
+                let _ = common::process::wait_exit(&mut running.child, "the relay script");
+            }
+        }
+    }
+    let mut relay = relay.expect("no free port for the relay after five tries");
     assert!(std::process::Command::new("kill")
         .args(["-TERM", &relay.child.id().to_string()])
         .status()
