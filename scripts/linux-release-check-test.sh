@@ -100,11 +100,11 @@ expect fail "readelf fails" 'libs="$(needed_libraries "'"$p"'")"; check_librarie
 
 # Version requirements and the glibc floor.
 expect pass "glibc at the floor, with GCC versions" 'check_glibc_floor "$(newest_glibc "'"$p"'")"' \
-  FAKE_VERSIONS="$(versions GLIBC_2.17 GCC_3.0 GCC_4.2.0 GLIBC_2.39)"
-expect pass "glibc 2.4 is older than 2.39 (version order, not text)" \
+  FAKE_VERSIONS="$(versions GLIBC_2.17 GCC_3.0 GCC_4.2.0 GLIBC_2.35)"
+expect pass "glibc 2.4 is older than 2.35 (version order, not text)" \
   'check_glibc_floor "$(newest_glibc "'"$p"'")"' FAKE_VERSIONS="$(versions GLIBC_2.4 GLIBC_2.17)"
 expect fail "glibc newer than the floor" 'check_glibc_floor "$(newest_glibc "'"$p"'")"' \
-  FAKE_VERSIONS="$(versions GLIBC_2.17 GLIBC_2.40)"
+  FAKE_VERSIONS="$(versions GLIBC_2.17 GLIBC_2.36)"
 for bad in GLIBC_PRIVATE SYNTHETIC_1.0 GLIBC_2.x; do
   expect fail "an unsupported version requirement ($bad)" 'n="$(newest_glibc "'"$p"'")"' \
     FAKE_VERSIONS="$(versions GLIBC_2.17 "$bad")"

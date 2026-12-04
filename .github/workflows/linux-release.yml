@@ -1,0 +1,81 @@
+name: linux-release
+
+# The Linux release program (#49) on the image the 0.1 release is built on, Ubuntu 22.04
+# (glibc 2.35): the full tests (scripts/rust-check.sh) and then the release program's
+# checks (scripts/linux-release-check.sh) on the same exact commit, as the release
+# workflow runs them. Nothing is uploaded or published here; the job has no secret and
+# reads only. It is not a required check.
+#
+# To keep CI time down, a pull request runs this only when something these scripts build
+# or test changes (a workflow-level path filter); every push to main runs it.
+on:
+  pull_request:
+    paths:
+      - "src/**"
+      - "tests/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - "scripts/rust-check.sh"
+      - "scripts/linux-release-check.sh"
+      - "scripts/test-only-scan.sh"
+      - "scripts/release-summary-check.sh"
+      - "scripts/dev-toolchain.sh"
+      - "scripts/cargo.sh"
+      - "scripts/test-relay.sh"
+      - "scripts/relay-pins.sh"
+      - "scripts/dev-relay.sh"
+      - "scripts/relay-sandbox.sh"
+      - "scripts/relay-forward.py"
+      - "scripts/disk-guard.sh"
+      - ".github/workflows/linux-release.yml"
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linux-release:
+    name: linux-release (Ubuntu 22.04, tests and release program checks)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    steps:
+      - name: Check out the commit under test
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+
+      - name: Set up pinned Python (22.04's own python3 is 3.10)
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12.16"
+
+      # The test relay runs in a bubblewrap sandbox with no network (#47). Only the
+      # bubblewrap package is installed, from this runner's own Ubuntu archive; no
+      # repository or PPA is added. Its version and origin are printed below.
+      - name: Relay sandbox (bubblewrap from the runner's Ubuntu archive only)
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y --no-install-recommends bubblewrap
+          apt-cache policy bubblewrap
+          bwrap --version
+          if ! bwrap --unshare-all --ro-bind / / true; then
+            # This runner only, which is discarded after the job: an AppArmor setting
+            # that blocks the unprivileged user namespace bubblewrap needs. Nothing else
+            # on the runner is changed.
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+            bwrap --unshare-all --ro-bind / / true
+          fi
+
+      - name: Agent build and tests on that commit (scripts/rust-check.sh)
+        env:
+          EXPECTED_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: scripts/rust-check.sh
+
+      - name: Linux release program checks (scripts/linux-release-check.sh)
+        env:
+          EXPECTED_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: scripts/linux-release-check.sh

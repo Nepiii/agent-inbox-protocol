@@ -31,10 +31,11 @@
 # Usage: EXPECTED_HEAD=<commit> scripts/linux-release-check.sh
 set -euo pipefail
 
-# The newest glibc version the released program may need (a build on Ubuntu 24.04). A
-# build on a newer system may need more; that fails here, and the floor is changed only
-# deliberately, with the install docs.
-GLIBC_FLOOR=2.39
+# The newest glibc version the released program may need: the 0.1 release is built on
+# Ubuntu 22.04 (glibc 2.35), as .github/workflows/linux-release.yml checks. A build on a
+# newer system may need more; that fails here, and the floor is changed only
+# deliberately, with the release notes.
+GLIBC_FLOOR=2.35
 # The only shared libraries the released program may declare, and its only interpreter.
 ALLOWED_LIBRARIES="libc.so.6 libm.so.6 libgcc_s.so.1 ld-linux-x86-64.so.2"
 INTERPRETER=/lib64/ld-linux-x86-64.so.2
