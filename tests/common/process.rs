@@ -4,7 +4,7 @@
 
 use std::{
     io::{BufRead, BufReader, Read, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Child, ChildStdin, Command, ExitStatus, Stdio},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -62,6 +62,8 @@ pub struct Running {
     pub child: Child,
     pub stdin: Option<ChildStdin>,
     lines: Arc<Mutex<Vec<String>>>,
+    /// The program's name, for the output shown when a test fails.
+    label: String,
 }
 
 impl Running {
@@ -85,10 +87,15 @@ impl Running {
             });
         }
         let stdin = child.stdin.take();
+        let label = Path::new(command.get_program())
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
         Self {
             child,
             stdin,
             lines,
+            label,
         }
     }
 
@@ -112,7 +119,11 @@ impl Running {
         if let Some(dir) = command.get_current_dir() {
             bridge.current_dir(dir);
         }
-        Self::start(bridge)
+        let mut running = Self::start(bridge);
+        if let Some(name) = Path::new(command.get_program()).file_name() {
+            running.label = format!("{} on a terminal", name.to_string_lossy());
+        }
+        running
     }
 
     /// Like [`Running::start_on_terminal`], but the program's standard input and
@@ -194,6 +205,35 @@ impl Running {
                 self.text()
             );
             std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
+/// When a test fails, every process it still has shows what it printed (the wait that
+/// failed shows only its own process), and is stopped: SIGTERM, which the pty bridge
+/// passes on to its program, then SIGKILL if it has not ended within five seconds. A
+/// failed test then leaves no process behind. Nothing changes for a test that passes.
+impl Drop for Running {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            return;
+        }
+        let pid = self.child.id();
+        eprintln!(
+            "--- output of process {pid} ({}) when the test failed ---\n{}\n--- end of process {pid} ---",
+            self.label,
+            self.text()
+        );
+        if matches!(self.child.try_wait(), Ok(None)) {
+            let _ = Command::new("kill")
+                .args(["-TERM", &pid.to_string()])
+                .status();
+            let end = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < end && matches!(self.child.try_wait(), Ok(None)) {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            let _ = self.child.kill();
+            let _ = self.child.wait();
         }
     }
 }
