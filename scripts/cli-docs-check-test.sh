@@ -33,6 +33,15 @@ def code(s):
 def add(text):
     doc('docs/cli.md', '## Secrets', text + '\n\n## Secrets')
 def run_json():
+    # A synthetic run --json, replacing whatever the real program has; the real docs' own
+    # declarations for run (once the program has them) are taken out, so the case holds
+    # before and after the program gains them.
+    import re
+    text = open('docs/cli.md').read()
+    text = re.sub(B + r'(?:run --json|held|rules|peers|grants)' + B + r' gives (?:' + B + r'\w+' + B
+                  + r'(?:,\s+|\s+and\s+)?)+', '', text)
+    text = re.sub(B + r'\{[^' + B + r']*\}' + B, lambda m: '' if '\"id\"' in m.group() else m.group(), text)
+    open('docs/cli.md', 'w').write(text)
     prog(lambda d: [c.update(json={'ok': ['type', 'items', 'id'], 'error': ['error', 'exit'],
         'requestError': ['type', 'error', 'id'],
         'listings': {'held': ['pairing', 'requestId'], 'peers': ['pairing', 'state']}}, modes=True)
@@ -59,7 +68,7 @@ run 1 "has no option --hours" "doc('$C', 'pair invite [--minutes <n>]', 'pair in
 run 1 "no command 'pair revoke'" "doc('$C', 'pair confirm   ', 'pair revoke    ')"
 run 1 "takes no --dir" "doc('$C', 'agent-inbox bridge --socket', 'agent-inbox --dir <d> bridge --socket')"
 run 1 "needs --dir" "doc('$Q', '--dir <dir-a> init', 'init')"
-run 1 "'run' has no option --json" "doc('$C', 'run [--agent-endpoint <dir>]', 'run [--agent-endpoint <dir>] [--json]')"
+run 1 "'run' has no option --json" "prog(lambda d: [c.update(modes=False) for c in d['commands'] if c['path'] == ['run']]); doc('$C', 'run [--agent-endpoint <dir>]', 'run [--agent-endpoint <dir>] [--json]')"
 run 1 "run has no command 'unpair'" "doc('$C', '| \`quit\` |', '| \`unpair <peer>\` | x |\n| \`quit\` |')"
 # Invocations the program's parser refuses.
 run 1 "no command 'made-up'" "add(code('agent-inbox --dir <d> made-up'))"
@@ -75,7 +84,8 @@ run 1 "'made up' is documented with --json fields, but the program has no such c
   "add(code('made up') + ' gives ' + code('imaginary'))"
 run 1 "the --json fields of 'init' are declared twice" "add(code('init') + ' gives ' + code('userId'))"
 run 1 "'Exit codes:' is declared 2 times" "add('- **Exit codes:** 99 made up.')"
-run 1 "a --json object with ['nope'] is documented" "add(code('{\"nope\": 1}'))"
+run 1 "a --json error object with ['error', 'nope'] is documented" "add(code('{\"error\": 1, \"nope\": 1}'))"
+run 0 "documented exactly" "add(code('{\"command\": 1, \"id\": 2}'))"
 run 1 "run's 'quit' is in the table twice" "doc('$C', '| \`quit\` |', '| \`quit\` | x |\n| \`quit\` |')"
 run 1 "documented with ['<n>']" "doc('$C', '| \`approve <n> <revision>\` |', '| \`approve <n>\` |')"
 run 1 "exit code 5 is documented but the program has none" "doc('$C', '4 the', '5 the')"

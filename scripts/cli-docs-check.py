@@ -289,8 +289,11 @@ def check(help_, repo):
     for keys in sorted(real_objects - documented_objects, key=sorted):
         problems.append(f"{REFERENCE}: the --json error object with {sorted(keys)} is not documented "
                         f"(as a code span such as `{{\"error\": ...}}`)")
-    for keys in sorted(documented_objects - real_objects, key=sorted):
-        problems.append(f"{REFERENCE}: a --json object with {sorted(keys)} is documented; the program writes none")
+    # A documented object with an "error" key is an error object; other JSON spans (a
+    # request written as JSON) are examples, not declarations.
+    for keys in sorted({k for k in documented_objects if "error" in k} - real_objects, key=sorted):
+        problems.append(f"{REFERENCE}: a --json error object with {sorted(keys)} is documented; "
+                        "the program writes none")
 
     # Environment variables.
     names = set(help_["environment"])
