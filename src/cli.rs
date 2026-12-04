@@ -1549,21 +1549,12 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
         if line.trim().is_empty() {
             return None;
         }
-        let Ok(request) = serde_json::from_str::<MachineRequest>(line) else {
+        let Some((command, id)) = parse_request(line) else {
             self.machine_error("malformed", None);
-            self.close_machine("a request on it was not valid JSON of the expected form");
+            self.close_machine("a request on it was not exactly a JSON request");
             return None;
         };
-        let id = match request.id {
-            Some(id) if valid_id(&id) => Some(id),
-            Some(_) => {
-                self.machine_error("malformed", None);
-                self.close_machine("a request on it had an id that is not allowed");
-                return None;
-            }
-            None => None,
-        };
-        let command = match request.command.as_str() {
+        let command = match command.as_str() {
             "held" => Command::Summary,
             "rules" => Command::Rules,
             "peers" => Command::Peers,
@@ -1586,24 +1577,20 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                 held.iter()
                     .map(|h| {
                         json!({
-                            "pairing": h.key.pairing_id, "requestId": h.key.request_id,
-                            "type": h.request_type, "project": h.project,
-                            "revision": h.revision, "expiresAt": stamp(h.expires_at),
-                            "decided": h.decided,
+                            "requestId": h.key.request_id, "pairing": h.key.pairing_id,
+                            "requestType": h.request_type, "project": h.project,
+                            "state": if h.decided { "decided" } else { "awaiting-decision" },
+                            "receivedAt": stamp(h.received_at), "expiresAt": stamp(h.expires_at),
                         })
                     })
                     .collect(),
             ),
+            // Exactly as rules.json has it: the owner's own file.
             Outcome::Rules(rules) => (
                 "rules",
                 rules
                     .iter()
-                    .map(|r| {
-                        json!({
-                            "peer": r.peer, "type": r.request_type, "project": r.project,
-                            "decision": r.decision, "requireReviewed": r.require_reviewed,
-                        })
-                    })
+                    .map(|r| serde_json::to_value(r).unwrap_or(Value::Null))
                     .collect(),
             ),
             Outcome::Peers(peers) => (
@@ -1619,9 +1606,8 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                     .iter()
                     .map(|g| {
                         json!({
-                            "grant": g.id, "peer": g.peer, "type": g.request_type,
-                            "project": g.project, "templates": g.templates,
-                            "asksLeft": g.asks_left(), "expiresAt": stamp(g.expires_at),
+                            "templates": g.templates, "requestType": g.request_type,
+                            "project": g.project, "expiresAt": stamp(g.expires_at),
                         })
                     })
                     .collect(),
@@ -1681,14 +1667,15 @@ pub enum MachineLine {
     NotText,
 }
 
-/// Lines of the machine channel, each bounded by [`MAX_MACHINE_LINE`]. Cancel-safe: a
+/// Lines of the machine channel, each bounded by [`MAX_MACHINE_LINE`]: a longer line is
+/// reported as [`MachineLine::TooLong`] as soon as the limit is crossed, without waiting
+/// for its end, and nothing after it is read as a line (the channel is closed). Cancel-safe: a
 /// read may be dropped before it finishes (the owner loop races it against the
 /// terminal) and called again without losing input, since what was read so far stays
 /// in `buf`.
 pub struct BoundedLines {
     reader: Box<dyn AsyncBufRead + Unpin>,
     buf: Vec<u8>,
-    overflow: bool,
 }
 
 impl BoundedLines {
@@ -1696,15 +1683,11 @@ impl BoundedLines {
         Self {
             reader,
             buf: Vec::new(),
-            overflow: false,
         }
     }
 
     fn finish(&mut self) -> MachineLine {
         let line = std::mem::take(&mut self.buf);
-        if std::mem::take(&mut self.overflow) {
-            return MachineLine::TooLong;
-        }
         let line = line.strip_suffix(b"\r").unwrap_or(&line).to_vec();
         match String::from_utf8(line) {
             Ok(text) => MachineLine::Line(text),
@@ -1718,7 +1701,7 @@ impl BoundedLines {
         loop {
             let available = self.reader.fill_buf().await?;
             if available.is_empty() {
-                if self.buf.is_empty() && !self.overflow {
+                if self.buf.is_empty() {
                     return Ok(None);
                 }
                 return Ok(Some(self.finish()));
@@ -1727,14 +1710,14 @@ impl BoundedLines {
                 Some(i) => (&available[..i], i + 1, true),
                 None => (available, available.len(), false),
             };
-            if !self.overflow {
-                if self.buf.len() + part.len() <= MAX_MACHINE_LINE {
-                    self.buf.extend_from_slice(part);
-                } else {
-                    self.overflow = true;
-                    self.buf = Vec::new();
-                }
+            if self.buf.len() + part.len() > MAX_MACHINE_LINE {
+                // Reported at once: nothing more is read for this line, and the caller
+                // closes the channel (whatever follows cannot be trusted to start a line).
+                self.reader.consume(used);
+                self.buf = Vec::new();
+                return Ok(Some(MachineLine::TooLong));
             }
+            self.buf.extend_from_slice(part);
             self.reader.consume(used);
             if ends {
                 return Ok(Some(self.finish()));
@@ -1744,12 +1727,45 @@ impl BoundedLines {
 }
 
 /// One request on the machine channel in JSON mode (`run --json`): exactly these
-/// fields, each at most once.
+/// fields, each at most once (the derive refuses an unknown or repeated field). Only the
+/// object form is a request: [`parse_request`] refuses the sequence form serde would
+/// also take for a struct.
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct MachineRequest {
     command: String,
-    id: Option<String>,
+    #[serde(default)]
+    id: RequestId,
+}
+
+/// The `id` field as given: absent, or any JSON value (so an explicit `null` is seen,
+/// and refused, rather than read as absent).
+#[derive(Default)]
+enum RequestId {
+    #[default]
+    Absent,
+    Given(Value),
+}
+
+impl<'de> serde::Deserialize<'de> for RequestId {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        Value::deserialize(d).map(RequestId::Given)
+    }
+}
+
+/// A request line as `(command, id)`, or `None` if it is not exactly one JSON object with
+/// a string `command` and an `id` that is absent or a valid string.
+fn parse_request(line: &str) -> Option<(String, Option<String>)> {
+    if !line.trim_start().starts_with('{') {
+        return None;
+    }
+    let request: MachineRequest = serde_json::from_str(line).ok()?;
+    let id = match request.id {
+        RequestId::Absent => None,
+        RequestId::Given(Value::String(id)) if valid_id(&id) => Some(id),
+        RequestId::Given(_) => return None,
+    };
+    Some((request.command, id))
 }
 
 /// A correlation ID that may be echoed: 1 to 64 of `[A-Za-z0-9._-]`.
@@ -1760,29 +1776,29 @@ fn valid_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
-/// The listings in JSON mode, each with exactly these fields (a test pins them). Nothing
-/// of a question, reply, fact, provenance or grant purpose, and no request refused
-/// before the rules: only held replies, the rules, the pairings and the grants.
+/// The listings in JSON mode, each with exactly these fields, as decided for #71 (a test
+/// pins them): the minimum for the owner's automation to know what is waiting or
+/// configured. Nothing of a question, reply, fact, provenance, revision or grant purpose,
+/// and no request refused before the rules.
 pub const HELD_FIELDS: [&str; 7] = [
-    "pairing",
     "requestId",
-    "type",
+    "pairing",
+    "requestType",
     "project",
-    "revision",
+    "state",
+    "receivedAt",
     "expiresAt",
-    "decided",
 ];
-pub const RULE_FIELDS: [&str; 5] = ["peer", "type", "project", "decision", "requireReviewed"];
-pub const PEER_FIELDS: [&str; 2] = ["pairing", "state"];
-pub const GRANT_FIELDS: [&str; 7] = [
-    "grant",
+/// A rule exactly as `rules.json` has it (the owner's own file).
+pub const RULE_FIELDS: [&str; 5] = [
     "peer",
-    "type",
+    "requestType",
     "project",
-    "templates",
-    "asksLeft",
-    "expiresAt",
+    "decision",
+    "requireReviewed",
 ];
+pub const PEER_FIELDS: [&str; 2] = ["pairing", "state"];
+pub const GRANT_FIELDS: [&str; 4] = ["templates", "requestType", "project", "expiresAt"];
 
 impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
     async fn next(&mut self) -> Option<Command> {
@@ -2422,6 +2438,7 @@ mod tests {
             project: "example-garden-app".into(),
             revision: 7,
             expires_at: OffsetDateTime::UNIX_EPOCH,
+            received_at: OffsetDateTime::UNIX_EPOCH,
             decided: false,
         }
     }
@@ -2723,12 +2740,16 @@ mod tests {
         assert_eq!(keys(&out[5]["items"][0]), sorted(PEER_FIELDS));
         assert_eq!(keys(&out[6]["items"][0]), sorted(GRANT_FIELDS));
         assert_eq!(out[6]["id"], "g_3");
-        assert_eq!(out[6]["items"][0]["asksLeft"], 2);
+        assert_eq!(out[0]["items"][0]["state"], "awaiting-decision");
+        assert_eq!(out[4]["items"][0]["requestType"], "billing.question");
         let all = answers.text();
         for absent in [
             "synthetic purpose marker",
             "synthetic-peer-account",
             "4242",
+            "g-synthetic",
+            "revision",
+            "asksLeft",
             "approve",
             "show",
         ] {
@@ -2751,6 +2772,9 @@ mod tests {
         for bad in [
             "synthetic-not-json-marker\n",
             "[\"held\"]\n",
+            "[\"held\",\"x\"]\n",
+            "{\"command\":\"held\",\"id\":null}\n",
+            "{\"command\":\"held\",\"id\":7}\n",
             "{\"command\":\"held\",\"synthetic-extra\":1}\n",
             "{\"command\":\"held\",\"command\":\"rules\"}\n",
             "{\"id\":\"x\"}\n",
@@ -2782,14 +2806,13 @@ mod tests {
         }
     }
 
-    /// The machine channel's lines are bounded and read in pieces without losing input: a
-    /// line longer than the bound is reported, not kept, and the next line reads whole.
+    /// The machine channel's lines are bounded and read in pieces without losing input; a
+    /// line longer than the bound is reported at once, without waiting for its end (the
+    /// writer here is still open and sends no newline).
     #[tokio::test]
     async fn machine_lines_are_bounded_and_read_in_pieces() {
-        let mut data = b"ab\r\n".to_vec();
-        data.extend(vec![b'x'; MAX_MACHINE_LINE + 1]);
-        data.extend(b"\nnext\n\xff\xfe\nlast");
-        let reader = tokio::io::BufReader::with_capacity(7, std::io::Cursor::new(data));
+        let data = b"ab\r\nnext\n\xff\xfe\nlast".to_vec();
+        let reader = tokio::io::BufReader::with_capacity(3, std::io::Cursor::new(data));
         let mut lines = BoundedLines::new(Box::new(reader));
         let mut got = Vec::new();
         while let Some(line) = lines.next_line().await.unwrap() {
@@ -2799,7 +2822,6 @@ mod tests {
             got,
             [
                 MachineLine::Line("ab".into()),
-                MachineLine::TooLong,
                 MachineLine::Line("next".into()),
                 MachineLine::NotText,
                 MachineLine::Line("last".into()),
@@ -2814,6 +2836,24 @@ mod tests {
             lines.next_line().await.unwrap(),
             Some(MachineLine::Line("y".repeat(MAX_MACHINE_LINE)))
         );
+        // One byte more, with the writer open and no newline: reported at once.
+        let (mut writer, reader) = tokio::io::duplex(8 * 1024);
+        let mut lines = BoundedLines::new(Box::new(tokio::io::BufReader::new(reader)));
+        let feed = tokio::spawn(async move {
+            use tokio::io::AsyncWriteExt;
+            writer
+                .write_all(&vec![b'z'; MAX_MACHINE_LINE + 1])
+                .await
+                .unwrap();
+            // Kept open: the reader must not wait for an end of line or of input.
+            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+            drop(writer);
+        });
+        let got = tokio::time::timeout(std::time::Duration::from_secs(5), lines.next_line())
+            .await
+            .expect("an over-long line was not reported until its end");
+        assert_eq!(got.unwrap(), Some(MachineLine::TooLong));
+        feed.abort();
     }
 
     fn printed_of(t: &Terminal<Owner, Vec<u8>>) -> String {

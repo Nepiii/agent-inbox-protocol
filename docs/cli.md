@@ -117,18 +117,22 @@ are: every owner command (`show`, `approve`, `refuse`, `edit`, `ask`, `grant`, `
   `rules`, `peers` or `grants`) and an optional `id` field, and nothing else. Standard output carries only the answers, one
   JSON object per line: `run --json` gives `type`, `items` and `id` (`type` is the
   command, `id` only if the request had a valid one). Each item has exactly these fields:
-  `held` gives `pairing`, `requestId`, `type`, `project`, `revision`, `expiresAt` and
-  `decided`; `rules` gives `peer`, `type`, `project`, `decision` and `requireReviewed`;
-  `peers` gives `pairing` and `state`; `grants` gives `grant`, `peer`, `type`, `project`,
-  `templates`, `asksLeft` and `expiresAt`.
+  `held` gives `requestId`, `pairing`, `requestType`, `project`, `state`, `receivedAt` and
+  `expiresAt` (`state` is `awaiting-decision` or `decided`; `receivedAt` is when the reply
+  was held); `rules` gives `peer`, `requestType`, `project`, `decision` and
+  `requireReviewed`, each rule exactly as in `rules.json`; `peers` gives `pairing` and
+  `state`; `grants` gives `templates`, `requestType`, `project` and `expiresAt`.
 
-  No listing carries a question, a reply, a fact, provenance or a grant's purpose, nor
-  any request refused before your rules. A request that is not answered with a listing
+  No listing carries a question, a reply, a fact, provenance, a revision or a grant's
+  purpose, nor any request refused before your rules. The revision you approve is the
+  one `show` displays on the terminal. A request that is not answered with a listing
   gets `{"type": "error", "error": …, "id": …}` instead, and changes nothing: `error` is
   `refused` for any other command (owner commands included), and `malformed` for a line
   that is not exactly such a request (not JSON, an unknown or repeated field, an id other
-  than 1 to 64 of `A-Z a-z 0-9 . _ -`, longer than 64 KiB), which also closes standard
-  input; the owner is told on the terminal. `id` is there only when it was valid. Nothing else is printed on standard output; nothing of
+  than 1 to 64 of `A-Z a-z 0-9 . _ -`, a line over 64 KiB, reported as soon as it is
+  that long), which also closes standard input: no further request is read from it for
+  the rest of the run, even while its descriptor stays open. The owner is told on the
+  terminal. `id` is there only when it was valid. Nothing else is printed on standard output; nothing of
   the owner's own text goes to standard error. Without a controlling terminal, run's
   notices are then not printed at all. Events (a new held reply, a reply sent) are not
   offered yet (#98): ask for `held` when you need it.
@@ -140,7 +144,10 @@ are: every owner command (`show`, `approve`, `refuse`, `edit`, `ask`, `grant`, `
 
 This output is the owner's own automation, like the JSON of `init` and `pair`: keep the
 pipes owner-only. Never connect them to an AI agent asking through the inbox, to a cloud
-alert or to a CI log.
+alert or to a CI log. Neither the terminal nor these owner-only pipes separate you from a
+process running as your user (or with equivalent access on this machine): such a process
+can read them, write to them, or type on your terminal. Only a separate account for the
+agent (configuration A) keeps it out.
 
 An AI agent or a script that has no terminal of its own can follow the
 [quickstart](guide/quickstart.md) for `run`, with synthetic data only:

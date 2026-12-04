@@ -848,11 +848,11 @@ fn an_agent_asks_a_peer_through_a_grant_with_the_built_program() {
 }
 
 /// `run --json` with both channels live: standard input takes JSON listing requests and
-/// standard output carries only their JSON answers, each with exactly the allowed fields.
-/// Owner verbs sent as JSON are refused and change nothing (the held reply keeps its
-/// revision); on the terminal, `show` and `approve` of that revision still work. Nothing
-/// of the question reaches standard output. A malformed request closes the channel, and
-/// the owner is told on the terminal.
+/// standard output carries only their JSON answers, each with exactly the decided fields
+/// (no revision). Owner verbs sent as JSON are refused and change nothing: the held
+/// reply's revision, as the terminal shows it, is the same afterwards, and `show` and
+/// `approve` of that revision still work there. Nothing of the question reaches standard
+/// output. A malformed request closes the channel, and the owner is told on the terminal.
 #[test]
 fn run_json_lists_on_standard_output_and_decisions_stay_on_the_terminal() {
     let root = scratch("cli-run-json");
@@ -867,21 +867,35 @@ fn run_json_lists_on_standard_output_and_decisions_stay_on_the_terminal() {
     bob_records(&bob.dir, "pairing-0001");
 
     let mut b = Running::start_separate(bob.command(&["--json", "run"]));
-    let mut bt = b.wait_for(0, "T| agent-inbox is running.").1;
+    let bt = b.wait_for(0, "T| agent-inbox is running.").1;
     let mut a = Running::start_separate(alice.command(&["run"]));
-    let mut at = a.wait_for(0, "T| agent-inbox is running.").1;
+    let at = a.wait_for(0, "T| agent-inbox is running.").1;
     a.type_terminal("ask pairing-0001 billing.question example-garden-app");
     a.wait_for(at, "T| Your question (one line):");
     a.type_terminal("What is the synthetic run-json invoice amount?");
-    at = a.wait_for(at, "T| Asked as ").1;
-    bt = b
+    let at = a.wait_for(at, "T| Asked as ").1;
+    let bt = b
         .wait_for(bt, "T| * A reply is waiting for your review. Type: held")
         .1;
 
     let json_line = |line: &str| -> serde_json::Value {
         serde_json::from_str(line.strip_prefix("O| ").unwrap()).unwrap()
     };
-    // A listing, with its id, and exactly the allowed fields.
+    // The revision, as the owner sees it on the terminal (it is not in the JSON).
+    let listed_revision = |line: &str| -> String {
+        line.rsplit("revision ")
+            .next()
+            .unwrap()
+            .chars()
+            .take_while(char::is_ascii_digit)
+            .collect()
+    };
+    b.type_terminal("held");
+    let (listed, bt) = b.wait_for(bt, "T| 1. request ");
+    let held_revision = listed_revision(&listed);
+    assert!(!held_revision.is_empty(), "{listed}");
+
+    // A listing, with its id, and exactly the decided fields.
     b.type_machine(r#"{"command":"held","id":"h1"}"#);
     let (held, next) = b.wait_for(bt, r#""id":"h1""#);
     let held = json_line(&held);
@@ -896,16 +910,16 @@ fn run_json_lists_on_standard_output_and_decisions_stay_on_the_terminal() {
     assert_eq!(
         fields,
         [
-            "decided",
             "expiresAt",
             "pairing",
             "project",
+            "receivedAt",
             "requestId",
-            "revision",
-            "type"
+            "requestType",
+            "state"
         ]
     );
-    let held_revision = item["revision"].as_u64().unwrap();
+    assert_eq!(item["state"], "awaiting-decision");
     // Owner verbs, as JSON: refused, nothing repeated, nothing changed.
     for verb in [
         "approve", "refuse", "show", "edit", "quit", "revoke", "grant",
@@ -914,20 +928,19 @@ fn run_json_lists_on_standard_output_and_decisions_stay_on_the_terminal() {
         b.wait_for(next, &format!(r#""error":"refused","id":"d-{verb}""#));
     }
     b.type_machine(r#"{"command":"held","id":"h2"}"#);
-    let (again, mut bt) = b.wait_for(next, r#""id":"h2""#);
-    let again = json_line(&again);
-    assert_eq!(again["items"][0]["revision"].as_u64(), Some(held_revision));
-    assert_eq!(again["items"][0]["decided"], false);
+    let (again, bt) = b.wait_for(next, r#""id":"h2""#);
+    assert_eq!(json_line(&again)["items"][0]["state"], "awaiting-decision");
 
-    // The decision, on the terminal.
+    // On the terminal: the same revision, then the decision.
     b.type_terminal("held");
-    bt = b.wait_for(bt, "T| 1. request ").1;
+    let (listed, bt) = b.wait_for(bt, "T| 1. request ");
+    assert_eq!(listed_revision(&listed), held_revision, "{listed}");
     b.type_terminal("show 1");
     let (header, next) = b.wait_for(bt, "T| Request ");
-    assert_eq!(revision(&header), held_revision.to_string());
-    bt = b.wait_for(next, "T| To send exactly this").1;
+    assert_eq!(revision(&header), held_revision);
+    let bt = b.wait_for(next, "T| To send exactly this").1;
     b.type_terminal(&format!("approve 1 {held_revision}"));
-    bt = b.wait_for(bt, ": sent.").1;
+    let bt = b.wait_for(bt, ": sent.").1;
     a.wait_for(at, "T| * Reply to ");
 
     // A malformed request closes the machine channel; the owner is told.
@@ -944,6 +957,10 @@ fn run_json_lists_on_standard_output_and_decisions_stay_on_the_terminal() {
         assert!(
             !line.contains("run-json invoice"),
             "the question reached stdout: {line}"
+        );
+        assert!(
+            !line.contains("revision"),
+            "a revision reached stdout: {line}"
         );
         assert!(
             !line.contains("synthetic-not-json"),
@@ -995,5 +1012,51 @@ fn run_json_needs_a_pipe_and_non_interactive_never_reads_the_terminal() {
         .unwrap()
         .success());
     assert!(wait_exit(&mut b.child, "bob's run --non-interactive").success());
+    relay.stop();
+}
+
+/// `run --json`: a request line longer than the bound, with the writer still open and no
+/// newline after it, is answered at once with one `malformed` error; standard input is
+/// closed for further requests (a listing written after it gets no answer), the owner is
+/// told on the terminal and keeps control, and SIGTERM still stops run cleanly.
+#[test]
+fn run_json_closes_standard_input_on_an_over_long_line_at_once() {
+    let root = scratch("cli-run-json-long");
+    let relay = DevRelay::start(&format!("t-{}-run-json-long", std::process::id()));
+    let bob = Owner::new(&root, "bob");
+    bob.once(&["init", "--relay", &relay.url, "--user", "bob"], "");
+    let mut b = Running::start_separate(bob.command(&["--json", "run"]));
+    let bt = b.wait_for(0, "T| agent-inbox is running.").1;
+    b.type_machine(r#"{"command":"peers","id":"p1"}"#);
+    let bt = b.wait_for(bt, r#""id":"p1""#).1;
+    // 64 KiB and one byte, no newline, the pipe left open.
+    b.type_line(&format!("M-RAW {}", "x".repeat(64 * 1024 + 1)));
+    // Both, in either order: the terminal and standard output reach the test separately.
+    let after_error = b.wait_for(bt, r#""error":"malformed""#).1;
+    let after_notice = b.wait_for(bt, "T| Standard input is closed").1;
+    let bt = after_error.max(after_notice);
+    // Nothing more is read as a request.
+    b.type_machine("");
+    b.type_machine(r#"{"command":"peers","id":"p2"}"#);
+    // The owner still has control.
+    b.type_terminal("peers");
+    b.wait_for(bt, "T| No pairings.");
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    let text = b.text();
+    assert!(
+        !text.contains(r#""id":"p2""#),
+        "a request after the over-long line was answered"
+    );
+    assert_eq!(text.matches(r#""error":"malformed""#).count(), 1, "{text}");
+    assert!(
+        !text.contains("xxxxxxxx"),
+        "the over-long line was repeated"
+    );
+    assert!(Command::new("kill")
+        .args(["-TERM", &b.child.id().to_string()])
+        .status()
+        .unwrap()
+        .success());
+    assert!(wait_exit(&mut b.child, "bob's run").success());
     relay.stop();
 }

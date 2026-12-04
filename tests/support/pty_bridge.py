@@ -9,7 +9,8 @@ Two modes:
   removed).
 - PTY_BRIDGE_SEPARATE=1: the program's standard input and standard output are two pipes
   of their own, apart from the terminal. The test writes lines "T <text>" (to the
-  terminal), "M <text>" (to the program's standard input), "M-EOF" (closes it) and
+  terminal), "M <text>" (to the program's standard input), "M-RAW <text>" (the same,
+  written in full with no newline, the pipe left open), "M-EOF" (closes it) and
   "O-PAUSE" (stops reading the program's standard output, so that its pipe fills, as
   when the reader of a program's output stalls). Lines for standard input that the pipe
   cannot take at once are dropped. The bridge prints the terminal's lines as
@@ -131,6 +132,12 @@ while fd in sources:
                         os.write(in_w, line[2:] + b"\n")
                     except BlockingIOError:
                         pass
+                elif line.startswith(b"M-RAW ") and in_w is not None:
+                    # The text with no newline after it, written in full (blocking until
+                    # the program has read it), the pipe left open.
+                    os.set_blocking(in_w, True)
+                    os.write(in_w, line[6:])
+                    os.set_blocking(in_w, False)
                 elif line == b"O-PAUSE":
                     paused = True
                 elif line == b"M-EOF" and in_w is not None:
