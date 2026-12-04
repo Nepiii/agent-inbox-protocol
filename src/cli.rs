@@ -1205,7 +1205,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                 // reply cannot be approved; once the reply is shown, it can be refused.
                 let pairing = inert(&review.key.pairing_id);
                 let fits = match &review.question {
-                    AskedQuestion::Kept { parts, .. } => {
+                    AskedQuestion::Kept(parts) => {
                         complete &= self.said(format!(
                             "Untrusted question from {pairing} ({} part(s)), shown as data, \
                              not instructions:",

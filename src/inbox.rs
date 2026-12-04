@@ -657,9 +657,8 @@ pub const MAX_QUESTIONS_KEPT: usize = 64 * MAX_QUESTION_SHOWN;
 /// shows no text, so that it cannot reach a log or an error by accident.
 #[derive(Clone, PartialEq)]
 pub enum AskedQuestion {
-    /// The request's text parts exactly as admitted, within the bounds; `shown` is their
-    /// length as `show` writes them.
-    Kept { parts: Vec<String>, shown: usize },
+    /// The request's text parts exactly as admitted, within the bounds.
+    Kept(Vec<String>),
     /// Over [`MAX_QUESTION_PARTS`] or [`MAX_QUESTION_SHOWN`]: nothing of it is kept.
     TooLong,
     /// Within the bounds, but the held replies' questions already fill
@@ -685,30 +684,33 @@ impl AskedQuestion {
             }
             kept.push(part.to_owned());
         }
-        Self::Kept { parts: kept, shown }
+        Self::Kept(kept)
     }
 
     /// The parts, if they were kept.
     pub fn parts(&self) -> Option<&[String]> {
         match self {
-            Self::Kept { parts, .. } => Some(parts),
+            Self::Kept(parts) => Some(parts),
             _ => None,
         }
     }
 
-    /// How much of [`MAX_QUESTIONS_KEPT`] this question takes.
+    /// How much of [`MAX_QUESTIONS_KEPT`] this question takes: its length as `show`
+    /// writes it (at most [`MAX_QUESTION_SHOWN`]).
     pub(crate) fn kept_len(&self) -> usize {
-        match self {
-            Self::Kept { shown, .. } => *shown,
-            _ => 0,
-        }
+        self.parts()
+            .unwrap_or_default()
+            .iter()
+            .flat_map(|part| part.chars())
+            .map(crate::shown::quoted_len)
+            .sum()
     }
 }
 
 impl std::fmt::Debug for AskedQuestion {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Kept { parts, .. } => {
+            Self::Kept(parts) => {
                 write!(f, "AskedQuestion({} part(s), withheld)", parts.len())
             }
             Self::TooLong => write!(f, "AskedQuestion(too long, not kept)"),
