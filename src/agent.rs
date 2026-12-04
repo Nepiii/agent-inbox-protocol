@@ -71,6 +71,9 @@ pub enum AgentError {
     Crypto(String),
     #[error("the store does not open with this passphrase: it is not the store's passphrase, or the store is damaged")]
     StorePassphrase,
+    /// Another process holds this store (one writer per store).
+    #[error("this agent's store is already open elsewhere")]
+    StoreBusy,
     #[error("local state: {0}")]
     State(String),
     #[error("invite is unknown or already used")]
@@ -464,8 +467,13 @@ impl Claimed {
             .write(true)
             .open(dir.join("agent.lock"))
             .map_err(state_err)?;
-        lock.try_lock().map_err(|_| {
-            AgentError::State("this agent's store is already open elsewhere".into())
+        lock.try_lock().map_err(|e| match e {
+            // Another process holds the lock: the store is busy (one writer per store).
+            std::fs::TryLockError::WouldBlock => AgentError::StoreBusy,
+            // Anything else is a local failure, not a busy store.
+            std::fs::TryLockError::Error(e) => {
+                AgentError::State(format!("the store's lock could not be taken: {e}"))
+            }
         })?;
         Ok(Self {
             dir,
