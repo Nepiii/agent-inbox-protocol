@@ -15,16 +15,25 @@ run is a dry run. It is enabled only together with the owner gate described in
 
 ## Before release is enabled
 
-The seats act through the owner's own GitHub account, so a rule that only the owner may
-create a tag would not stop them. The gate is therefore:
+Three parts, all required:
 
-1. **A repository ruleset on `refs/tags/v*`**, set by the owner (it needs the
-   Administration permission, which the seats' token does not have): tag creation,
-   update and deletion blocked for everyone, with no bypass list. To release, the owner
-   turns the rule off, pushes the one tag for the approved candidate, and turns it back on.
-2. **A check in `plan`** that the tagged commit has a successful dry run of this
-   workflow: a `push` run on `main` whose head is exactly that commit. It reads the Actions
-   API with `actions: read` in `plan` only, and fails closed if it cannot confirm one.
+1. **Version tags cannot be made or moved except for the approved candidate.** A
+   repository ruleset on `refs/tags/v*`:
+   - update and deletion of a version tag are blocked for everyone, always;
+   - creation is blocked as well, and any exception allows only the exact tag being
+     released, briefly, and is never usable by the token the seats use.
+
+   The seats currently act through the owner's own GitHub account, so a rule that only
+   the owner may create tags would not stop them. Which mechanism makes the creation
+   exception owner-only is still to be decided: a separate GitHub identity for the agents,
+   which would make "only the owner may create version tags" a real rule, or the owner
+   lifting the block briefly for that one tag. Rulesets need the Administration
+   permission, which the seats' token does not have: the owner sets them.
+2. **The tagged commit must be a proven candidate.** For a tag run, `plan` confirms
+   through the Actions API (with `actions: read`, in `plan` only) that this workflow ran
+   on exactly that commit as a dry run, on a push to `main`, and succeeded; if it cannot
+   confirm that, for any reason, it fails and nothing is built or released. This check is
+   in the workflow already; it has no effect until part 3.
 3. **Then the tag trigger is added back**, in a reviewed change that review-security
    verifies against the ruleset as configured.
 
