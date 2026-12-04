@@ -58,17 +58,18 @@ pub const SOCKET_NAME: &str = "inbox.sock";
 pub const MAX_SOCKET_PATH: usize = 107;
 
 /// The socket path `dir` gives, if it fits a socket address. `run` checks this first,
-/// before the store is opened or any secret is asked for, so that an endpoint that could
-/// never be served costs nothing.
+/// before the store is opened or any secret is asked for or used, so that an endpoint
+/// that could never be served costs nothing. The error never repeats the path: it may
+/// hold anything, line breaks and terminal controls included.
 pub fn socket_path(dir: &Path) -> Result<PathBuf, String> {
-    let absolute = std::path::absolute(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let absolute = std::path::absolute(dir)
+        .map_err(|e| format!("its directory cannot be made absolute ({})", e.kind()))?;
     let socket = absolute.join(SOCKET_NAME);
     let length = socket.as_os_str().len();
     if length > MAX_SOCKET_PATH {
         return Err(format!(
-            "{}: the socket path is {length} bytes, and at most {MAX_SOCKET_PATH} fit. \
-             Choose a shorter directory.",
-            socket.display()
+            "its socket path would be {length} bytes, and at most {MAX_SOCKET_PATH} fit. \
+             Choose a shorter directory."
         ));
     }
     Ok(socket)
@@ -597,14 +598,38 @@ mod tests {
         assert_eq!(socket.as_os_str().len(), MAX_SOCKET_PATH);
         let over = format!("{fits}b");
         let refused = socket_path(Path::new(&over)).unwrap_err();
+        assert_eq!(
+            refused,
+            "its socket path would be 108 bytes, and at most 107 fit. Choose a shorter directory."
+        );
+        // A relative directory is measured as the absolute path the socket gets: here the
+        // relative part alone fits, and the working directory's prefix is what crosses.
+        let here = std::env::current_dir().unwrap();
+        let room = MAX_SOCKET_PATH - here.as_os_str().len() - 1 - SOCKET_NAME.len() - 1;
+        let relative = "c".repeat(room);
+        assert!(relative.len() + 1 + SOCKET_NAME.len() <= MAX_SOCKET_PATH);
+        let socket = socket_path(Path::new(&relative)).unwrap();
+        assert_eq!(socket, here.join(&relative).join(SOCKET_NAME));
+        assert_eq!(socket.as_os_str().len(), MAX_SOCKET_PATH);
+        let one_more = format!("{relative}c");
+        assert!(one_more.len() + 1 + SOCKET_NAME.len() <= MAX_SOCKET_PATH);
+        assert!(socket_path(Path::new(&one_more)).is_err());
+    }
+
+    /// The refusal never repeats the path, which may hold line breaks or terminal
+    /// controls: it is one plain line whatever the directory is called.
+    #[test]
+    fn the_refusal_never_repeats_the_path() {
+        let hostile = format!(
+            "/tmp/synthetic\nforged line\u{1b}[2J{}",
+            "x".repeat(MAX_SOCKET_PATH)
+        );
+        let refused = socket_path(Path::new(&hostile)).unwrap_err();
         assert!(
-            refused.contains("108 bytes, and at most 107 fit"),
+            !refused.contains("synthetic") && !refused.contains("forged"),
             "{refused}"
         );
-        let here = std::env::current_dir().unwrap();
-        let relative = "c".repeat(MAX_SOCKET_PATH);
-        assert!(here.join(&relative).as_os_str().len() > MAX_SOCKET_PATH);
-        assert!(socket_path(Path::new(&relative)).is_err());
+        assert!(!refused.chars().any(char::is_control), "{refused:?}");
     }
     use crate::requester::Statement;
 
