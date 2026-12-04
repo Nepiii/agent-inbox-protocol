@@ -108,9 +108,42 @@ but its own answers through the bridge ([below](#an-ai-agent-asking-through-the-
 and it must not be passed to one. Pairing still needs the out-of-band exchange of the
 invite and the acceptance between the two owners.
 
-`run` does not take these options yet: it is interactive, and reads its commands from
-the terminal. An AI agent or a script that has no terminal of its own can still follow
-the [quickstart](guide/quickstart.md) for `run`, with synthetic data only:
+`run` takes them too, for the owner's own automation, with its decisions kept where they
+are: every owner command (`show`, `approve`, `refuse`, `edit`, `ask`, `grant`, `ungrant`,
+`revoke`, `quit`) is read only from the controlling terminal.
+
+- **`run --json`:** standard input must be a pipe or a file, never a terminal. It carries
+  read-only listing requests, one JSON object per line: `{"command": "held" | "rules" |
+  "peers" | "grants", "id": "<optional>"}`. Standard output carries only the answers, one
+  JSON object per line, `{"type": <the command>, "items": [...], "id": ...}`, each item
+  with exactly these fields:
+  - `held`: `pairing`, `requestId`, `type`, `project`, `revision`, `expiresAt`, `decided`;
+  - `rules`: `peer`, `type`, `project`, `decision`, `requireReviewed`;
+  - `peers`: `pairing`, `state`;
+  - `grants`: `grant`, `peer`, `type`, `project`, `templates`, `asksLeft`, `expiresAt`.
+
+  No listing carries a question, a reply, a fact, provenance or a grant's purpose, nor
+  any request refused before your rules. Any other command, owner commands included, is
+  answered `{"type": "error", "error": "refused"}` and changes nothing. A line that is not
+  exactly such a request (not JSON, an unknown or repeated field, an id other than 1 to
+  64 of `A-Z a-z 0-9 . _ -`, longer than 64 KiB) is answered `{"type": "error", "error":
+  "malformed"}` and closes standard input; the owner is told on the terminal. An `id` is
+  echoed only when it is valid. Nothing else is printed on standard output; nothing of
+  the owner's own text goes to standard error. Without a controlling terminal, run's
+  notices are then not printed at all. Events (a new held reply, a reply sent) are not
+  offered yet (#98): ask for `held` when you need it.
+- **`run --non-interactive`:** never opens the terminal, even if there is one: no prompt
+  (a secret not in the environment is refused at once, exit code 3) and no owner input,
+  so held replies wait and then expire. Without `--json`, run's notices and the answers to
+  listing words on standard input (`held`, `rules`, `peers`, `grants`) go to standard
+  output, as when there is no terminal.
+
+This output is the owner's own automation, like the JSON of `init` and `pair`: keep the
+pipes owner-only. Never connect them to an AI agent asking through the inbox, to a cloud
+alert or to a CI log.
+
+An AI agent or a script that has no terminal of its own can follow the
+[quickstart](guide/quickstart.md) for `run`, with synthetic data only:
 
 - **Secrets: injected into each owner command, never typed or passed by the script.**
   The secret manager, or a launcher you trust, puts `AGENT_INBOX_STORE_PASSPHRASE` and

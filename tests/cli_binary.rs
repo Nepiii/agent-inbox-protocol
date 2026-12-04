@@ -846,3 +846,154 @@ fn an_agent_asks_a_peer_through_a_grant_with_the_built_program() {
     let _ = at;
     relay.stop();
 }
+
+/// `run --json` with both channels live: standard input takes JSON listing requests and
+/// standard output carries only their JSON answers, each with exactly the allowed fields.
+/// Owner verbs sent as JSON are refused and change nothing (the held reply keeps its
+/// revision); on the terminal, `show` and `approve` of that revision still work. Nothing
+/// of the question reaches standard output. A malformed request closes the channel, and
+/// the owner is told on the terminal.
+#[test]
+fn run_json_lists_on_standard_output_and_decisions_stay_on_the_terminal() {
+    let root = scratch("cli-run-json");
+    let relay = DevRelay::start(&format!("t-{}-run-json", std::process::id()));
+    let (alice, bob) = (Owner::new(&root, "alice"), Owner::new(&root, "bob"));
+    for (owner, name) in [(&alice, "alice"), (&bob, "bob")] {
+        owner.once(&["init", "--relay", &relay.url, "--user", name], "");
+    }
+    let (invite, _) = alice.once(&["pair", "invite"], "");
+    let (acceptance, _) = bob.once(&["pair", "accept"], &invite);
+    alice.once(&["pair", "confirm"], &acceptance);
+    bob_records(&bob.dir, "pairing-0001");
+
+    let mut b = Running::start_separate(bob.command(&["--json", "run"]));
+    let mut bt = b.wait_for(0, "T| agent-inbox is running.").1;
+    let mut a = Running::start_separate(alice.command(&["run"]));
+    let mut at = a.wait_for(0, "T| agent-inbox is running.").1;
+    a.type_terminal("ask pairing-0001 billing.question example-garden-app");
+    a.wait_for(at, "T| Your question (one line):");
+    a.type_terminal("What is the synthetic run-json invoice amount?");
+    at = a.wait_for(at, "T| Asked as ").1;
+    bt = b
+        .wait_for(bt, "T| * A reply is waiting for your review. Type: held")
+        .1;
+
+    let json_line = |line: &str| -> serde_json::Value {
+        serde_json::from_str(line.strip_prefix("O| ").unwrap()).unwrap()
+    };
+    // A listing, with its id, and exactly the allowed fields.
+    b.type_machine(r#"{"command":"held","id":"h1"}"#);
+    let (held, next) = b.wait_for(bt, r#""id":"h1""#);
+    let held = json_line(&held);
+    let item = &held["items"][0];
+    let mut fields: Vec<&str> = item
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    fields.sort_unstable();
+    assert_eq!(
+        fields,
+        [
+            "decided",
+            "expiresAt",
+            "pairing",
+            "project",
+            "requestId",
+            "revision",
+            "type"
+        ]
+    );
+    let held_revision = item["revision"].as_u64().unwrap();
+    // Owner verbs, as JSON: refused, nothing repeated, nothing changed.
+    for verb in [
+        "approve", "refuse", "show", "edit", "quit", "revoke", "grant",
+    ] {
+        b.type_machine(&format!(r#"{{"command":"{verb}","id":"d-{verb}"}}"#));
+        b.wait_for(next, &format!(r#""error":"refused","id":"d-{verb}""#));
+    }
+    b.type_machine(r#"{"command":"held","id":"h2"}"#);
+    let (again, mut bt) = b.wait_for(next, r#""id":"h2""#);
+    let again = json_line(&again);
+    assert_eq!(again["items"][0]["revision"].as_u64(), Some(held_revision));
+    assert_eq!(again["items"][0]["decided"], false);
+
+    // The decision, on the terminal.
+    b.type_terminal("held");
+    bt = b.wait_for(bt, "T| 1. request ").1;
+    b.type_terminal("show 1");
+    let (header, next) = b.wait_for(bt, "T| Request ");
+    assert_eq!(revision(&header), held_revision.to_string());
+    bt = b.wait_for(next, "T| To send exactly this").1;
+    b.type_terminal(&format!("approve 1 {held_revision}"));
+    bt = b.wait_for(bt, ": sent.").1;
+    a.wait_for(at, "T| * Reply to ");
+
+    // A malformed request closes the machine channel; the owner is told.
+    b.type_machine("synthetic-not-json");
+    b.wait_for(bt, r#""error":"malformed""#);
+    b.wait_for(bt, "T| Standard input is closed");
+
+    let text = b.text();
+    let out: Vec<&str> = text.lines().filter(|l| l.starts_with("O| ")).collect();
+    assert!(out.len() >= 10, "{text}");
+    for line in &out {
+        let v = json_line(line);
+        assert!(v.is_object() && v["type"].is_string(), "{line}");
+        assert!(
+            !line.contains("run-json invoice"),
+            "the question reached stdout: {line}"
+        );
+        assert!(
+            !line.contains("synthetic-not-json"),
+            "input was repeated: {line}"
+        );
+    }
+    assert!(text.contains("T|   | \"What is the synthetic run-json invoice amount?\""));
+
+    assert!(Command::new("kill")
+        .args(["-TERM", &b.child.id().to_string()])
+        .status()
+        .unwrap()
+        .success());
+    assert!(wait_exit(&mut b.child, "bob's run").success());
+    a.type_terminal("quit");
+    assert!(wait_exit(&mut a.child, "alice's run").success());
+    relay.stop();
+}
+
+/// `run --json` takes its requests on standard input: a terminal there is refused at once,
+/// before the store is opened. `run --non-interactive` never reads the terminal: a `quit`
+/// typed on it does nothing, and SIGTERM still stops it cleanly.
+#[test]
+fn run_json_needs_a_pipe_and_non_interactive_never_reads_the_terminal() {
+    let root = scratch("cli-run-modes");
+    let relay = DevRelay::start(&format!("t-{}-run-modes", std::process::id()));
+    let bob = Owner::new(&root, "bob");
+    bob.once(&["init", "--relay", &relay.url, "--user", "bob"], "");
+
+    let mut b = Running::start_on_terminal(bob.command(&["--json", "run"]));
+    let status = wait_exit(&mut b.child, "bob's run --json on a terminal");
+    assert_eq!(status.code(), Some(1), "{}", b.text());
+    assert!(b.text().contains("from a pipe or a file"), "{}", b.text());
+
+    let mut b = Running::start_on_terminal(bob.command(&["--non-interactive", "run"]));
+    let bt = b.wait_for(0, "agent-inbox is running.").1;
+    b.type_line("quit");
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    assert!(
+        b.child.try_wait().unwrap().is_none(),
+        "a line typed on the terminal was read: {}",
+        b.text()
+    );
+    assert!(!b.text()[..].contains("passphrase:"), "{}", b.text());
+    let _ = bt;
+    assert!(Command::new("kill")
+        .args(["-TERM", &b.child.id().to_string()])
+        .status()
+        .unwrap()
+        .success());
+    assert!(wait_exit(&mut b.child, "bob's run --non-interactive").success());
+    relay.stop();
+}

@@ -172,24 +172,45 @@ async fn command(args: &[String], secrets: EnvOrTerminal) -> Result<(), Failure>
         Invocation::Run { agent_endpoint } => {
             // Owner decisions, and every other command, are read from the controlling
             // terminal only (#71). Standard input, when it is not a terminal, is read for
-            // listings only. Without a controlling terminal there is no owner input: run
-            // keeps serving until it is stopped by a signal.
+            // listings only: as words, or with --json as one JSON request per line, each
+            // answered on standard output. Without a controlling terminal (or with
+            // --non-interactive, which never opens it) there is no owner input: run keeps
+            // serving until it is stopped by a signal.
+            use std::io::IsTerminal;
+            if mode.json && std::io::stdin().is_terminal() {
+                return Err(Failure::refused(
+                    "with --json, standard input carries JSON requests: give it from a pipe or a file, not a terminal",
+                ));
+            }
             let stop = stop_on_signal();
             let extras = cli::RunExtras {
                 machine: machine_input(),
+                machine_json: mode.json,
                 stop: Some(stop),
             };
             let endpoint = agent_endpoint.as_deref();
-            match owner_terminal() {
+            let terminal = if mode.non_interactive {
+                None
+            } else {
+                owner_terminal()
+            };
+            match terminal {
                 // With a controlling terminal, the owner's output goes there too: every
                 // prompt, review and notice, and only a complete write there counts as
                 // shown. Standard output then carries the machine input's answers only.
                 Some((input, output)) => {
                     cli::run_program(&dir, &mut secrets, input, output, endpoint, extras).await?
                 }
-                // Without one, run's own output (notices only: nothing can be shown for a
-                // decision then) goes to standard output too, through the same bounded
-                // buffer as the machine answers, and never waits for it.
+                // Without one, with --json: standard output carries JSON only, so run's
+                // own notices are not printed anywhere (nothing can be shown for a decision
+                // then, and no owner text goes to standard error).
+                None if mode.json => {
+                    let never = tokio::io::BufReader::new(NoInput);
+                    cli::run_program(&dir, &mut secrets, never, std::io::sink(), endpoint, extras)
+                        .await?
+                }
+                // Without one, as text: run's notices go to standard output, through the
+                // same bounded buffer as the machine answers, and never wait for it.
                 None => {
                     let never = tokio::io::BufReader::new(NoInput);
                     let output = HeadlessOut::new();
