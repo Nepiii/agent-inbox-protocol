@@ -263,7 +263,7 @@ name gives `invalid-input` with no name, so nothing the caller made up is echoed
   never appear in an error, a log line, a line on the owner's terminal or the bridge's
   output other than the tool result itself. This is about the asking side's
   diagnostics. On the answering side, an incoming question is shown to that owner
-  once, on request, in `show` of a held reply, as untrusted data (protocol A1). That
+  only on an explicit `show` of a held reply, as untrusted data (protocol A1). That
   is the owner reviewing a reply, not a diagnostic. Nothing else on either side
   carries the question.
 

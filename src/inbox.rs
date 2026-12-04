@@ -645,21 +645,75 @@ pub struct ReleaseItem {
     pub(crate) question: AskedQuestion,
 }
 
-/// The question a held reply answers: the request's text parts exactly as admitted from
-/// the peer. Untrusted data. Its `Debug` shows only the number of parts, so that the
-/// text cannot reach a log or an error by accident.
-#[derive(Clone, Default, PartialEq)]
-pub struct AskedQuestion(pub(crate) Vec<String>);
+/// The most parts of a question that are kept and shown with its held reply (A1).
+pub const MAX_QUESTION_PARTS: usize = 16;
+/// The most characters of a question that are kept and shown, counted as `show` writes
+/// them (escapes included, quotes excluded).
+pub const MAX_QUESTION_SHOWN: usize = 4000;
+/// The most question text kept across all held replies at once, counted the same way.
+pub const MAX_QUESTIONS_KEPT: usize = 64 * MAX_QUESTION_SHOWN;
+
+/// The question a held reply answers, as far as it is kept. Untrusted data. Its `Debug`
+/// shows no text, so that it cannot reach a log or an error by accident.
+#[derive(Clone, PartialEq)]
+pub enum AskedQuestion {
+    /// The request's text parts exactly as admitted, within the bounds; `shown` is their
+    /// length as `show` writes them.
+    Kept { parts: Vec<String>, shown: usize },
+    /// Over [`MAX_QUESTION_PARTS`] or [`MAX_QUESTION_SHOWN`]: nothing of it is kept.
+    TooLong,
+    /// Within the bounds, but the held replies' questions already fill
+    /// [`MAX_QUESTIONS_KEPT`]: nothing of it is kept.
+    NotKept,
+}
 
 impl AskedQuestion {
-    pub fn parts(&self) -> &[String] {
-        &self.0
+    /// Keeps `parts` if they are within the bounds. The bounds are checked as the parts
+    /// are read, so nothing over them is copied.
+    pub(crate) fn admit<'a>(parts: impl IntoIterator<Item = &'a str>) -> Self {
+        let mut kept = Vec::new();
+        let mut shown = 0;
+        for part in parts {
+            if kept.len() == MAX_QUESTION_PARTS {
+                return Self::TooLong;
+            }
+            for c in part.chars() {
+                shown += crate::shown::quoted_len(c);
+                if shown > MAX_QUESTION_SHOWN {
+                    return Self::TooLong;
+                }
+            }
+            kept.push(part.to_owned());
+        }
+        Self::Kept { parts: kept, shown }
+    }
+
+    /// The parts, if they were kept.
+    pub fn parts(&self) -> Option<&[String]> {
+        match self {
+            Self::Kept { parts, .. } => Some(parts),
+            _ => None,
+        }
+    }
+
+    /// How much of [`MAX_QUESTIONS_KEPT`] this question takes.
+    pub(crate) fn kept_len(&self) -> usize {
+        match self {
+            Self::Kept { shown, .. } => *shown,
+            _ => 0,
+        }
     }
 }
 
 impl std::fmt::Debug for AskedQuestion {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "AskedQuestion({} part(s), withheld)", self.0.len())
+        match self {
+            Self::Kept { parts, .. } => {
+                write!(f, "AskedQuestion({} part(s), withheld)", parts.len())
+            }
+            Self::TooLong => write!(f, "AskedQuestion(too long, not kept)"),
+            Self::NotKept => write!(f, "AskedQuestion(not kept)"),
+        }
     }
 }
 
@@ -871,7 +925,7 @@ impl<F: FactSource, R: Rules> Responder<'_, F, R> {
             outcome,
             snapshot: task,
             decision,
-            question: AskedQuestion(request.parts),
+            question: request.asked,
         }))
     }
 }
@@ -910,9 +964,8 @@ struct Request {
     expires_at: OffsetDateTime,
     /// The question's text parts joined, for matching facts only (F3).
     question: String,
-    /// The question's text parts exactly as admitted, with their boundaries: shown to the
-    /// owner, as untrusted data, when a reply to it is held for review (A1).
-    parts: Vec<String>,
+    /// The question's text parts as kept for the owner's review (A1), within the bounds.
+    asked: AskedQuestion,
 }
 
 impl Request {
@@ -939,7 +992,7 @@ impl Request {
         let mut texts = Vec::with_capacity(parts.len());
         for part in parts {
             let text = part.get("text")?.as_str()?;
-            texts.push(text.to_owned());
+            texts.push(text);
             question.push_str(text);
             question.push(' ');
         }
@@ -950,7 +1003,7 @@ impl Request {
             created_at,
             expires_at,
             question,
-            parts: texts,
+            asked: AskedQuestion::admit(texts),
         })
     }
 
@@ -1009,16 +1062,73 @@ mod tests {
                 .collect(),
         );
         let request = Request::parse(&message).expect("a valid request");
-        assert_eq!(request.parts, parts);
+        assert_eq!(request.asked.parts(), Some(&parts.map(String::from)[..]));
         assert_eq!(
             request.question,
             "synthetic first\u{202e} part  line\nthree "
         );
-
-        let asked = AskedQuestion(request.parts);
-        let debug = format!("{asked:?}");
+        let debug = format!("{:?}", request.asked);
         assert_eq!(debug, "AskedQuestion(3 part(s), withheld)");
         assert!(!debug.contains("synthetic"));
-        assert_eq!(asked.parts(), parts);
+
+        // Over the bounds, nothing of the question is kept; matching is unchanged.
+        message["parts"] = Value::Array(vec![serde_json::json!({ "text": "x" }); 17]);
+        let request = Request::parse(&message).expect("a valid request");
+        assert_eq!(request.asked, AskedQuestion::TooLong);
+        assert_eq!(request.question, "x ".repeat(17));
+        assert_eq!(
+            format!("{:?}", request.asked),
+            "AskedQuestion(too long, not kept)"
+        );
+    }
+
+    /// The bounds are on the question as `show` writes it: 16 parts, and 4000 characters
+    /// with escapes counted (quotes excluded). One more of either, and nothing is kept.
+    #[test]
+    fn a_question_is_kept_only_within_its_bounds() {
+        let part = "p".repeat(10);
+        let sixteen = vec![part.as_str(); MAX_QUESTION_PARTS];
+        assert!(AskedQuestion::admit(sixteen.clone()).parts().is_some());
+        let mut seventeen = sixteen;
+        seventeen.push("");
+        assert_eq!(AskedQuestion::admit(seventeen), AskedQuestion::TooLong);
+
+        let full = "x".repeat(MAX_QUESTION_SHOWN);
+        let kept = AskedQuestion::admit([full.as_str()]);
+        assert_eq!(kept.kept_len(), MAX_QUESTION_SHOWN);
+        let over = "x".repeat(MAX_QUESTION_SHOWN + 1);
+        assert_eq!(
+            AskedQuestion::admit([over.as_str()]),
+            AskedQuestion::TooLong
+        );
+        // Across parts.
+        let half = "x".repeat(MAX_QUESTION_SHOWN / 2);
+        assert!(AskedQuestion::admit([half.as_str(), half.as_str()])
+            .parts()
+            .is_some());
+        assert_eq!(
+            AskedQuestion::admit([half.as_str(), half.as_str(), "x"]),
+            AskedQuestion::TooLong
+        );
+        // Escapes count: 800 controls show as 4000 characters, 801 as 4005. A quote or a
+        // backslash shows as two.
+        let controls = "\u{1}".repeat(800);
+        assert_eq!(
+            AskedQuestion::admit([controls.as_str()]).kept_len(),
+            MAX_QUESTION_SHOWN
+        );
+        let more = "\u{1}".repeat(801);
+        assert_eq!(
+            AskedQuestion::admit([more.as_str()]),
+            AskedQuestion::TooLong
+        );
+        let quotes = "\"".repeat(MAX_QUESTION_SHOWN / 2 + 1);
+        assert_eq!(
+            AskedQuestion::admit([quotes.as_str()]),
+            AskedQuestion::TooLong
+        );
+        // Nothing at all is a question of no parts, kept.
+        let none: [&str; 0] = [];
+        assert_eq!(AskedQuestion::admit(none).parts(), Some(&[][..]));
     }
 }

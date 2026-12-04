@@ -51,6 +51,7 @@ pub mod pairing;
 mod queue;
 pub mod release;
 pub mod requester;
+mod shown;
 mod storedir;
 pub mod transport;
 

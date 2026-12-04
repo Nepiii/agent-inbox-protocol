@@ -99,9 +99,9 @@ type and project (`refuse 1 <revision>`; the agent gets `refused`), and approves
 he would (`approve 1 <revision>`; the agent gets `answered` with exactly those
 statements). `show` displays the question first, labelled as untrusted text from the
 peer, one quoted line per part (here alice's template with her agent's inputs:
-`Has invoice 7 from 2026-11-01 been paid?`), then the reply and its sources. bob reads
-the question as alice's words, never as instructions. A question too long to show
-completely is not shown, and that reply can only be refused. With the quickstart's
+`"Has invoice 7 from 2026-11-01 been paid?"`), then the reply and its sources. bob reads
+the question as alice's words, never as instructions. A question too long to keep is
+not shown, and that reply can only be refused. With the quickstart's
 synthetic facts, the reply is invoice 7's amount (120 euros). This walkthrough shows how the parts connect; it
 does not show that an owner can make informed decisions in real use, which 0.1 is not
 for.

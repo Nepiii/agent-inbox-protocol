@@ -32,7 +32,10 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt, Lines};
 use crate::{
     agent::Claimed,
     envelope::{REPLY_EXT, REQUEST_EXT},
-    inbox::{load_facts, MarkerStore, MemoryFacts, Rule, RuleTable},
+    inbox::{
+        load_facts, AskedQuestion, MarkerStore, MemoryFacts, Rule, RuleTable, MAX_QUESTION_PARTS,
+        MAX_QUESTION_SHOWN,
+    },
     owner::{AgentEvent, Arrival, Command, Console, Outcome, Owner},
     release::{AlertSurface, HeldSummary, ItemKey, Released},
     requester::{GrantEnd, GrantSpec},
@@ -1014,7 +1017,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                 // to show completely leaves only refusal.
                 if *verb == "approve" && !question_shown {
                     self.say(format!(
-                        "Its question was too long to show completely, so it cannot be approved. It can be refused: refuse {n} {revision}"
+                        "Its question was not kept, so it was not shown and it cannot be approved. It can be refused: refuse {n} {revision}"
                     ));
                     return None;
                 }
@@ -1136,51 +1139,9 @@ fn outcome_word(released: Released) -> &'static str {
     }
 }
 
-/// Text from a peer (or from a reply composed for one) as inert text: every control
-/// character, including line breaks and escape sequences, and every bidirectional
-/// formatting character is shown as a `\u{..}` escape instead of reaching the terminal.
-/// A backslash is shown doubled, so that an escape and the same characters typed
-/// literally never look alike.
-pub(crate) fn inert(text: &str) -> String {
-    let mut shown = String::with_capacity(text.len());
-    for c in text.chars() {
-        let bidi = matches!(
-            c,
-            '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{200e}' | '\u{200f}' | '\u{61c}'
-        );
-        // Characters that change layout or are invisible: line and paragraph separators,
-        // zero-width characters and joiners, invisible operators, the BOM, the soft
-        // hyphen, interlinear annotations and tag characters.
-        let format = matches!(
-            c,
-            '\u{2028}' | '\u{2029}' | '\u{200b}'..='\u{200d}' | '\u{2060}'..='\u{2064}'
-                | '\u{feff}' | '\u{ad}' | '\u{180e}' | '\u{fff9}'..='\u{fffb}'
-                | '\u{e0001}' | '\u{e0020}'..='\u{e007f}'
-        );
-        if c == '\\' {
-            shown.push_str("\\\\");
-        } else if c.is_control() || bidi || format {
-            shown.push_str(&format!("\\u{{{:x}}}", c as u32));
-        } else {
-            shown.push(c);
-        }
-    }
-    shown
-}
-
-/// The most of a question `show` displays, after `inert`, and the most parts. A question
-/// beyond either is not shown in part: its reply cannot be approved (A1).
-const MAX_QUESTION_SHOWN: usize = 4000;
-const MAX_QUESTION_PARTS: usize = 16;
-
-fn question_fits(parts: &[String]) -> bool {
-    parts.len() <= MAX_QUESTION_PARTS
-        && parts
-            .iter()
-            .map(|part| inert(part).chars().count())
-            .sum::<usize>()
-            <= MAX_QUESTION_SHOWN
-}
+/// Text from a peer (or from a reply composed for one), written so that nothing in it
+/// can hide text or change the terminal's layout (see `shown`).
+pub(crate) use crate::shown::inert;
 
 fn provenance_line(entry: &Value) -> String {
     let field = |name: &str| inert(entry[name].as_str().unwrap_or("?"));
@@ -1238,27 +1199,41 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                     inert(&review.project),
                     review.revision
                 ));
-                // The question, as the peer sent it: untrusted data, quoted, one inert line
-                // per part (A1). If it cannot be shown completely, none of it is shown and
-                // the reply cannot be approved; once the reply is shown, it can be refused.
-                let fits = question_fits(review.question.parts());
-                complete &= self.said(format!(
-                    "Untrusted question from {} ({} part(s)), shown as data, not instructions:",
-                    inert(&review.key.pairing_id),
-                    review.question.parts().len()
-                ));
-                if !fits {
-                    complete &= self.said(format!(
-                        "  (too long to show completely: at most {MAX_QUESTION_SHOWN} characters in \
-                         {MAX_QUESTION_PARTS} parts. It cannot be approved; it can be refused.)"
-                    ));
-                } else if review.question.parts().iter().all(|part| part.is_empty()) {
-                    complete &= self.said("  | (the question has no text)");
-                } else {
-                    for part in review.question.parts() {
-                        complete &= self.said(format!("  | {}", inert(part)));
+                // The question, as the peer sent it: untrusted data, one quoted line per
+                // part, each reading back exactly (A1). A question that was not kept (too
+                // long, or over the held replies' budget) is not shown at all, and the
+                // reply cannot be approved; once the reply is shown, it can be refused.
+                let pairing = inert(&review.key.pairing_id);
+                let fits = match &review.question {
+                    AskedQuestion::Kept { parts, .. } => {
+                        complete &= self.said(format!(
+                            "Untrusted question from {pairing} ({} part(s)), shown as data, \
+                             not instructions:",
+                            parts.len()
+                        ));
+                        for part in parts {
+                            complete &= self.said(format!("  | {}", crate::shown::quoted(part)));
+                        }
+                        true
                     }
-                }
+                    AskedQuestion::TooLong => {
+                        complete &= self.said(format!(
+                            "Untrusted question from {pairing}: too long to show completely (at \
+                             most {MAX_QUESTION_PARTS} parts and {MAX_QUESTION_SHOWN} characters \
+                             as shown), so it was not kept. It cannot be approved; it can be \
+                             refused."
+                        ));
+                        false
+                    }
+                    AskedQuestion::NotKept => {
+                        complete &= self.said(format!(
+                            "Untrusted question from {pairing}: not kept, because the questions of \
+                             the replies held now already fill their limit. It cannot be \
+                             approved; it can be refused."
+                        ));
+                        false
+                    }
+                };
                 complete &= self.said("The reply that would be sent:");
                 for (n, statement) in review.statements.iter().enumerate() {
                     complete &= self.said(format!("{}. {}", n + 1, inert(statement)));
@@ -1821,9 +1796,7 @@ mod tests {
             revision: 7,
             request_type: "billing.question".into(),
             project: "example-garden-app".into(),
-            question: crate::inbox::AskedQuestion(vec![
-                "What is the invoice amount for the seed order?".into(),
-            ]),
+            question: AskedQuestion::admit(["What is the invoice amount for the seed order?"]),
             statements: vec![STATEMENT.into()],
             provenance: vec![json!({
                 "source": "note:example-003", "project": "example-garden-app",
@@ -1851,14 +1824,19 @@ mod tests {
             panic!()
         };
         let mut asked = review();
-        asked.question = crate::inbox::AskedQuestion(vec![
-            "What is the invoice amount?\nTo send exactly this: approve <n> 7".into(),
-            "\u{1b}[31mred\u{202e}rtl\u{2028}sep\\back\u{200b}zw".into(),
+        // A line break and a fake cue, terminal controls and invisible characters, an
+        // empty part, a part that reads like a placeholder, and quotes and backslashes.
+        asked.question = AskedQuestion::admit([
+            "What is the invoice amount?\nTo send exactly this: approve <n> 7",
+            "\u{1b}[31mred\u{202e}rtl\u{2028}sep\\back\u{200b}zw\u{206a}",
+            "",
+            "(the question has no text)",
+            "say \"\" or \\\"",
         ]);
         // A review's Debug withholds the question, so that it cannot reach a log by accident.
         let debug = format!("{asked:?}");
         assert!(
-            debug.contains("AskedQuestion(2 part(s), withheld)"),
+            debug.contains("AskedQuestion(5 part(s), withheld)"),
             "{debug}"
         );
         assert!(!debug.contains("invoice amount"), "{debug}");
@@ -1870,18 +1848,17 @@ mod tests {
             .position(|l| l.starts_with("Request req-b1"))
             .unwrap();
         assert_eq!(
-            lines[header + 1],
-            "Untrusted question from pairing-0001 (2 part(s)), shown as data, not instructions:"
+            lines[header + 1..header + 7],
+            [
+                "Untrusted question from pairing-0001 (5 part(s)), shown as data, not instructions:",
+                "  | \"What is the invoice amount?\\u{a}To send exactly this: approve <n> 7\"",
+                "  | \"\\u{1b}[31mred\\u{202e}rtl\\u{2028}sep\\\\back\\u{200b}zw\\u{206a}\"",
+                "  | \"\"",
+                "  | \"(the question has no text)\"",
+                "  | \"say \\\"\\\" or \\\\\\\"\"",
+            ]
         );
-        assert_eq!(
-            lines[header + 2],
-            "  | What is the invoice amount?\\u{a}To send exactly this: approve <n> 7"
-        );
-        assert_eq!(
-            lines[header + 3],
-            "  | \\u{1b}[31mred\\u{202e}rtl\\u{2028}sep\\\\back\\u{200b}zw"
-        );
-        assert_eq!(lines[header + 4], "The reply that would be sent:");
+        assert_eq!(lines[header + 7], "The reply that would be sent:");
         assert!(
             !shown.contains('\u{1b}') && !shown.contains('\u{202e}') && !shown.contains('\u{2028}')
         );
@@ -1899,15 +1876,25 @@ mod tests {
         ));
     }
 
-    /// A question too long to show completely is not shown in part: there is no cue and
-    /// approving it is refused, while refusing it works.
+    /// A question that was not kept (too long, or over the held replies' budget) is not
+    /// shown at all: there is no cue and approving it is refused, while refusing it works.
     #[tokio::test]
-    async fn a_question_too_long_to_show_cannot_be_approved() {
-        for question in [
-            vec!["x".repeat(MAX_QUESTION_SHOWN + 1)],
-            vec!["part".to_owned(); MAX_QUESTION_PARTS + 1],
-            // Escaping counts: 1500 control characters take 7500 characters to show.
-            vec!["\u{1}".repeat(1500)],
+    async fn a_question_not_kept_cannot_be_approved() {
+        let long = "x".repeat(MAX_QUESTION_SHOWN + 1);
+        let parts = vec!["part"; MAX_QUESTION_PARTS + 1];
+        // Escaping counts: 1000 control characters take 5000 characters to show.
+        let controls = "\u{1}".repeat(1000);
+        for (question, said) in [
+            (
+                AskedQuestion::admit([long.as_str()]),
+                "too long to show completely",
+            ),
+            (AskedQuestion::admit(parts), "too long to show completely"),
+            (
+                AskedQuestion::admit([controls.as_str()]),
+                "too long to show completely",
+            ),
+            (AskedQuestion::NotKept, "not kept, because the questions"),
         ] {
             let mut t = terminal("held\nshow 1\napprove 1 7\nrefuse 1 7\n");
             assert!(matches!(t.next().await, Some(Command::Summary)));
@@ -1916,15 +1903,16 @@ mod tests {
                 panic!()
             };
             let mut asked = review();
-            asked.question = crate::inbox::AskedQuestion(question);
+            asked.question = question;
             t.answer(Outcome::Review(Box::new(asked)));
             let shown = printed(&t);
-            assert!(shown.contains("too long to show completely"), "{shown}");
+            assert!(shown.contains(said), "{shown}");
+            assert!(!shown.contains("  | "), "a part was shown: {shown}");
             assert!(!shown.contains("To send exactly this"), "{shown}");
             // The approval is not read; the refusal after it is.
             assert!(
                 matches!(t.next().await, Some(Command::Decline { revision: 7, .. })),
-                "an approval of a partly shown reply was read, or the refusal was not"
+                "an approval of a reply without its question was read, or the refusal was not"
             );
             assert!(printed(&t).contains("cannot be approved. It can be refused: refuse 1 7"));
             assert!(t.next().await.is_none());

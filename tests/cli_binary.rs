@@ -204,7 +204,7 @@ fn the_owner_terminal_and_standard_input_are_kept_apart() {
     let next = b
         .wait_for(
             next,
-            "T|   | What is the invoice amount for the seed order?",
+            "T|   | \"What is the invoice amount for the seed order?\"",
         )
         .1;
     bt = b.wait_for(next, &format!("T| 1. {BILLING}")).1;
@@ -226,7 +226,7 @@ fn the_owner_terminal_and_standard_input_are_kept_apart() {
     b.type_terminal("show 1");
     let next = b.wait_for(bt, "T| Untrusted question from pairing-0001").1;
     let (asked, next) = b.wait_for(next, "T|   | ");
-    assert_eq!(asked, "T|   | What colour is the synthetic barn?");
+    assert_eq!(asked, "T|   | \"What colour is the synthetic barn?\"");
     bt = b
         .wait_for(
             next,
@@ -249,9 +249,9 @@ fn the_owner_terminal_and_standard_input_are_kept_apart() {
     for (question, shown) in [
         (
             "invoice amount",
-            "T|   | What is the invoice amount for the seed order?",
+            "T|   | \"What is the invoice amount for the seed order?\"",
         ),
-        ("barn", "T|   | What colour is the synthetic barn?"),
+        ("barn", "T|   | \"What colour is the synthetic barn?\""),
     ] {
         let lines: Vec<&str> = text.lines().filter(|l| l.contains(question)).collect();
         assert_eq!(lines, [shown], "the question appeared outside show");

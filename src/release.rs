@@ -672,6 +672,13 @@ impl Desk {
             return Err(ReleaseError::AlreadyHeld);
         }
         let frozen = freeze(&item.snapshot)?;
+        // The questions kept with held replies stay within one budget (A1). Past it, this
+        // reply keeps none of its question, and so cannot be approved.
+        let mut item = item;
+        let kept: usize = self.held.values().map(|h| h.item.question.kept_len()).sum();
+        if kept + item.question.kept_len() > crate::inbox::MAX_QUESTIONS_KEPT {
+            item.question = crate::inbox::AskedQuestion::NotKept;
+        }
         let revision = self.next_revision();
         let held = Held {
             item,
@@ -1233,7 +1240,7 @@ mod tests {
                 outcome: Outcome::Answer,
                 snapshot,
                 decision: Decision::Auto,
-                question: crate::inbox::AskedQuestion(vec!["When is the seed order due?".into()]),
+                question: crate::inbox::AskedQuestion::admit(["When is the seed order due?"]),
             },
         }
     }
@@ -1254,6 +1261,98 @@ mod tests {
             facts: &OneFact,
         };
         matches!(verdict(held, None, &world), Verdict::Refuse)
+    }
+
+    struct NoAlerts;
+    impl AlertSurface for NoAlerts {
+        fn notify(&mut self, _: &[u8]) {}
+    }
+
+    /// The questions kept with held replies stay within one budget: once it is full, a
+    /// newly held reply keeps none of its question (and so cannot be approved). Expiry and
+    /// revocation give the budget back.
+    #[test]
+    fn the_questions_of_held_replies_stay_within_one_budget() {
+        use crate::inbox::{AskedQuestion, MAX_QUESTIONS_KEPT, MAX_QUESTION_SHOWN};
+        let world = World {
+            time: OffsetDateTime::UNIX_EPOCH,
+            rules: &OneRule(Decision::NeedsApproval),
+            facts: &OneFact,
+        };
+        let full = "q".repeat(MAX_QUESTION_SHOWN);
+        let item = |n: usize, pairing: &str, days: i64, question: AskedQuestion| {
+            let mut item = unfrozen().item;
+            item.pairing_id = pairing.into();
+            item.request_id = format!("req-{n}");
+            item.expires_at = OffsetDateTime::UNIX_EPOCH + time::Duration::days(days);
+            item.question = question;
+            item
+        };
+        let kept = |desk: &Desk, n: usize, pairing: &str| {
+            desk.review(&ItemKey::new(pairing, &format!("req-{n}")))
+                .unwrap()
+                .question
+        };
+        let fit = MAX_QUESTIONS_KEPT / MAX_QUESTION_SHOWN;
+        let mut desk = Desk::default();
+        // The first item expires early, the second's pairing is revoked; the rest stay.
+        for n in 0..fit {
+            let (pairing, days) = match n {
+                0 => ("pairing-0001", 1),
+                1 => ("pairing-0002", 30_000),
+                _ => ("pairing-0001", 30_000),
+            };
+            let question = AskedQuestion::admit([full.as_str()]);
+            desk.place(item(n, pairing, days, question), &world, &mut NoAlerts)
+                .unwrap();
+            assert!(kept(&desk, n, pairing).parts().is_some(), "item {n}");
+        }
+        // Full: the next one keeps nothing, however small its question.
+        let small = AskedQuestion::admit(["Is the barn red?"]);
+        desk.place(
+            item(fit, "pairing-0001", 30_000, small.clone()),
+            &world,
+            &mut NoAlerts,
+        )
+        .unwrap();
+        assert_eq!(kept(&desk, fit, "pairing-0001"), AskedQuestion::NotKept);
+        // An empty question takes nothing and is still kept.
+        let empty = AskedQuestion::admit([""]);
+        desk.place(
+            item(fit + 1, "pairing-0001", 30_000, empty.clone()),
+            &world,
+            &mut NoAlerts,
+        )
+        .unwrap();
+        assert_eq!(kept(&desk, fit + 1, "pairing-0001"), empty);
+
+        // Expiry gives its share back.
+        desk.expire(OffsetDateTime::UNIX_EPOCH + time::Duration::days(2));
+        desk.place(
+            item(fit + 2, "pairing-0001", 30_000, small.clone()),
+            &world,
+            &mut NoAlerts,
+        )
+        .unwrap();
+        assert_eq!(kept(&desk, fit + 2, "pairing-0001"), small);
+        // Now full again, to within less than one question.
+        let big = AskedQuestion::admit([full.as_str()]);
+        desk.place(
+            item(fit + 3, "pairing-0001", 30_000, big.clone()),
+            &world,
+            &mut NoAlerts,
+        )
+        .unwrap();
+        assert_eq!(kept(&desk, fit + 3, "pairing-0001"), AskedQuestion::NotKept);
+        // Revocation gives its share back.
+        desk.discard(|pairing| pairing == "pairing-0002");
+        desk.place(
+            item(fit + 4, "pairing-0001", 30_000, big.clone()),
+            &world,
+            &mut NoAlerts,
+        )
+        .unwrap();
+        assert_eq!(kept(&desk, fit + 4, "pairing-0001"), big);
     }
 
     #[test]
