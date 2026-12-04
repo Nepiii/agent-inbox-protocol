@@ -2305,6 +2305,10 @@ async fn an_answer_is_handed_off_only_once_written() {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+#[path = "support/bridge.rs"]
+mod bridge_support;
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod over_the_socket {
     use super::*;
     use std::io::{BufRead, BufReader, Write};
@@ -2644,15 +2648,6 @@ mod over_the_socket {
         }
     }
 
-    /// The program's own bridge: `AGENT_INBOX_BIN` (the release program, in
-    /// scripts/rust-check.sh and scripts/macos-check.sh), or else this build's.
-    fn bridge_program() -> PathBuf {
-        match std::env::var_os("AGENT_INBOX_BIN") {
-            Some(path) => PathBuf::from(path),
-            None => PathBuf::from(env!("CARGO_BIN_EXE_agent-inbox")),
-        }
-    }
-
     /// An agent asks through the program's own bridge (#68), end to end except the relay:
     /// the bridge program, started with an empty environment (no secret and no owner
     /// setup), speaks MCP on its standard input and output and reaches the real endpoint
@@ -2661,9 +2656,12 @@ mod over_the_socket {
     /// evidence. The agent sees exactly the three tools, each with its published
     /// outputSchema; `inbox_grants`, `inbox_ask` and `inbox_answer` give results whose
     /// `structuredContent` fits that schema; the answer is the peer's, marked as no
-    /// isolation; and it is confirmed to the owner as handed off.
+    /// isolation; and it is confirmed to the owner as handed off. Every wait is bounded
+    /// in wall-clock time, and a bridge that exits early or says nothing fails the test
+    /// (tests/support/bridge.rs).
     #[tokio::test(start_paused = true)]
     async fn an_agent_asks_through_the_bridge_program() {
+        use crate::bridge_support::{Bridge, BOUND};
         use agent_inbox::bridge::schema;
         use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
         use std::sync::Arc;
@@ -2687,70 +2685,45 @@ mod over_the_socket {
             panic!("{:?}", answers[0].1)
         };
         let grant = grant.id.clone();
-        let (socket, program) = (endpoint.socket().to_owned(), bridge_program());
+        let socket = endpoint.socket().to_owned();
         let (ask_tx, ask_rx) = std::sync::mpsc::channel::<Value>();
         let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
         let done = Arc::new(AtomicBool::new(false));
         let done2 = done.clone();
+        // Set when the agent thread ends, however it ends (a panic included).
+        let ended = Arc::new(AtomicBool::new(false));
+        struct SetOnDrop(Arc<AtomicBool>);
+        impl Drop for SetOnDrop {
+            fn drop(&mut self) {
+                self.0.store(true, SeqCst);
+            }
+        }
+        let ended_guard = SetOnDrop(ended.clone());
         let g2 = grant.clone();
-        // The agent: its harness starts the bridge and speaks MCP to it.
+        // The agent: its harness starts the bridge and speaks MCP to it. If anything goes
+        // wrong here the thread ends, which the waits below see at once.
         let agent = std::thread::spawn(move || {
-            let mut child = std::process::Command::new(&program)
-                .arg("bridge")
-                .arg("--socket")
-                .arg(&socket)
-                .args(["--owner-uid", &me().to_string()])
-                .env_clear()
-                .stdin(std::process::Stdio::piped())
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::null())
-                .spawn()
-                .unwrap();
-            let mut input = child.stdin.take().unwrap();
-            let mut output = BufReader::new(child.stdout.take().unwrap());
-            let meta = json!({
-                "io.modelcontextprotocol/protocolVersion": agent_inbox::bridge::MODERN,
-                "io.modelcontextprotocol/clientCapabilities": {}
-            });
-            let mut call = |id: u32, method: &str, mut params: Value| -> Value {
-                params["_meta"] = meta.clone();
-                let line =
-                    json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
-                input.write_all(format!("{line}\n").as_bytes()).unwrap();
-                input.flush().unwrap();
-                let mut reply = String::new();
-                output.read_line(&mut reply).unwrap();
-                let reply: Value = serde_json::from_str(&reply).unwrap();
-                assert_eq!(reply["id"], id, "{reply}");
-                reply
-            };
-            let tool =
-                |name: &str, arguments: Value| json!({ "name": name, "arguments": arguments });
-            let listed = call(1, "tools/list", json!({}));
-            let grants = call(2, "tools/call", tool("inbox_grants", json!({})));
-            let asked = call(
+            let _ended = ended_guard;
+            let mut bridge = Bridge::start(&socket, me());
+            let listed = bridge.call(1, "tools/list", json!({}));
+            let grants = bridge.tool(2, "inbox_grants", json!({}));
+            let asked = bridge.tool(
                 3,
-                "tools/call",
-                tool(
-                    "inbox_ask",
-                    json!({ "grant": g2, "template": "delivery-date", "inputs": { "item": "seed" } }),
-                ),
+                "inbox_ask",
+                json!({ "grant": g2, "template": "delivery-date", "inputs": { "item": "seed" } }),
             );
             ask_tx.send(asked.clone()).unwrap();
-            go_rx.recv().unwrap();
+            go_rx
+                .recv_timeout(BOUND)
+                .expect("the peer's answer never came");
             let handle = asked["result"]["structuredContent"]["handle"]
                 .as_str()
-                .unwrap()
+                .unwrap_or_else(|| panic!("no handle: {asked}"))
                 .to_owned();
-            let answered = call(
-                4,
-                "tools/call",
-                tool("inbox_answer", json!({ "handle": handle })),
-            );
+            let answered = bridge.tool(4, "inbox_answer", json!({ "handle": handle }));
             done2.store(true, SeqCst);
             // The harness ends the session: the bridge exits when its input ends.
-            drop(input);
-            let status = child.wait().unwrap();
+            let status = bridge.finish();
             (listed, grants, asked, answered, status)
         });
         let wire = b.wire.clone();
@@ -2758,10 +2731,16 @@ mod over_the_socket {
         tokio::task::LocalSet::new()
             .run_until(async {
                 tokio::task::spawn_local(async move {
+                    let start = std::time::Instant::now();
                     let asked = loop {
-                        if let Ok(r) = ask_rx.try_recv() {
-                            break r;
+                        match ask_rx.try_recv() {
+                            Ok(r) => break r,
+                            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                                panic!("the agent ended before its ask was answered")
+                            }
+                            Err(std::sync::mpsc::TryRecvError::Empty) => {}
                         }
+                        assert!(start.elapsed() < 3 * BOUND, "no ask within {:?}", 3 * BOUND);
                         std::thread::sleep(std::time::Duration::from_millis(2));
                         tokio::task::yield_now().await;
                     };
@@ -2774,8 +2753,20 @@ mod over_the_socket {
                     wire.borrow_mut().arrivals.push(reply_to(&id, "answer"));
                     wire.borrow_mut().news.push_back((vec![], false));
                     clock.go_to("2030-02-12T10:10:00Z").await;
-                    go_tx.send(()).unwrap();
+                    // The agent may already have ended (then the send fails, and the
+                    // wait below sees it).
+                    let _ = go_tx.send(());
+                    let start = std::time::Instant::now();
                     while !done.load(SeqCst) {
+                        assert!(
+                            start.elapsed() < 3 * BOUND,
+                            "the answer was not taken within {:?}",
+                            3 * BOUND
+                        );
+                        assert!(
+                            !ended.load(SeqCst),
+                            "the agent ended before taking the answer"
+                        );
                         std::thread::sleep(std::time::Duration::from_millis(2));
                         tokio::task::yield_now().await;
                     }
