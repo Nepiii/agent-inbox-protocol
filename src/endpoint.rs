@@ -635,6 +635,120 @@ mod tests {
         }
     }
 
+    /// Every result the endpoint can give conforms to its tool's published outputSchema,
+    /// and each tool's error codes are exactly the ones that tool can return: the owner
+    /// answers not-permitted to any call from a caller or session it does not accept; a
+    /// call that is not one of the three gives invalid-call; a stopped inbox gives
+    /// inbox-unavailable; inbox_ask adds invalid-input (with its input name or without)
+    /// and too-many-open; inbox_answer adds unknown-handle. Each code is also refused for
+    /// the tools that cannot return it.
+    #[test]
+    fn every_result_fits_its_tools_output_schema() {
+        use crate::bridge::schema;
+        use crate::requester::{GrantSpec, Requester, Templates};
+        let fits = |tool: &str, value: &Value| {
+            schema::check(&schema::output(tool), value, tool)
+                .unwrap_or_else(|e| panic!("{e}\n{value}"))
+        };
+
+        // inbox_grants: none, and a real listing with all four input kinds.
+        let (templates, rejected) = Templates::load(&json!([{
+            "id": "all-kinds", "type": "fact.lookup", "project": "example-garden-app",
+            "text": "Is {item} due on {date}, in {n} parts, for {ref}?",
+            "inputs": {
+                "item": { "kind": "choice", "values": ["seed", "soil"] },
+                "date": { "kind": "date" },
+                "n": { "kind": "integer", "min": 1, "max": 3 },
+                "ref": { "kind": "reference", "maxLength": 16 }
+            },
+            "validMinutes": 60
+        }]));
+        assert!(rejected.is_empty());
+        let mut requester = Requester::new(templates, || "0".repeat(32));
+        let now = time::OffsetDateTime::UNIX_EPOCH;
+        let spec = GrantSpec {
+            peer: "pairing-0001".into(),
+            templates: vec!["all-kinds".into()],
+            purpose: "Synthetic purpose".into(),
+            max_asks: 2,
+            minutes: 30,
+        };
+        requester.create_grant(&spec, 1000, now, true).unwrap();
+        let listing = requester.grants_for(1000, now);
+        assert_eq!(listing.len(), 1);
+        fits("inbox_grants", &result(AgentReply::Grants(vec![])));
+        fits("inbox_grants", &result(AgentReply::Grants(listing)));
+
+        // inbox_ask.
+        fits(
+            "inbox_ask",
+            &result(AgentReply::Asked {
+                handle: format!("h-{}", "1".repeat(32)),
+                expires_at: now,
+            }),
+        );
+
+        // inbox_answer: pending and every final status.
+        let answered = Final::Answered(vec![Statement {
+            text: "Synthetic \u{1b}[2J statement.".into(),
+            source: "note:example-001".into(),
+            project: "example-garden-app".into(),
+            recorded_at: "2030-02-10T09:30:00Z".into(),
+        }]);
+        for status in [
+            AnswerStatus::Pending,
+            AnswerStatus::Final(answered),
+            AnswerStatus::Final(Final::NoFacts),
+            AnswerStatus::Final(Final::Refused),
+            AnswerStatus::Final(Final::Expired),
+            AnswerStatus::Final(Final::Uncertain),
+        ] {
+            fits("inbox_answer", &result(AgentReply::Answer(status)));
+        }
+
+        // Errors: each tool's codes, both ways.
+        let every = || {
+            vec![
+                error(Failure::Unavailable),
+                error(Failure::InvalidCall),
+                error(Failure::Agent(AgentError::NotPermitted)),
+                error(Failure::Agent(AgentError::InvalidInput(Some(
+                    "item".into(),
+                )))),
+                error(Failure::Agent(AgentError::InvalidInput(None))),
+                error(Failure::Agent(AgentError::TooManyOpen)),
+                error(Failure::Agent(AgentError::UnknownHandle)),
+            ]
+        };
+        let common = ["inbox-unavailable", "invalid-call", "not-permitted"];
+        for (tool, own) in [
+            ("inbox_grants", vec![]),
+            ("inbox_ask", vec!["invalid-input", "too-many-open"]),
+            ("inbox_answer", vec!["unknown-handle"]),
+        ] {
+            for e in every() {
+                let code = e["error"].as_str().unwrap();
+                let allowed = common.contains(&code) || own.contains(&code);
+                let checked = schema::check(&schema::output(tool), &e, tool);
+                assert_eq!(checked.is_ok(), allowed, "{tool}: {e}: {checked:?}");
+            }
+        }
+    }
+
+    /// The published examples conform too.
+    #[test]
+    fn the_published_examples_fit_the_schemas() {
+        use crate::bridge::schema;
+        let examples: Value =
+            serde_json::from_str(include_str!("../docs/spec/v0.1/examples/agent-tools.json"))
+                .unwrap();
+        for tool in crate::bridge::TOOL_NAMES {
+            let example = &examples[tool]["result"];
+            assert!(example.is_object(), "{tool}");
+            schema::check(&schema::output(tool), example, tool).unwrap();
+        }
+    }
+
     #[test]
     fn only_the_harness_uid_is_accepted() {
         assert!(caller_accepted(1000, 1000));
