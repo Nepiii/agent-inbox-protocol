@@ -97,9 +97,12 @@ bob decides on the reply exactly as `show` displays it, and nothing is released 
 he chooses to. He refuses any reply he would not share with this peer for this request
 type and project (`refuse 1 <revision>`; the agent gets `refused`), and approves only one
 he would (`approve 1 <revision>`; the agent gets `answered` with exactly those
-statements). In 0.1, `show` displays the reply and its sources, not the question it
-answers, so the owner judges the reply alone. With the quickstart's synthetic facts, the
-reply is invoice 7's amount (120 euros). This walkthrough shows how the parts connect; it
+statements). `show` displays the question first, labelled as untrusted text from the
+peer, one quoted line per part (here alice's template with her agent's inputs:
+`"Has invoice 7 from 2026-11-01 been paid?"`), then the reply and its sources. bob reads
+the question as alice's words, never as instructions. A question too long to keep is
+not shown, and that reply can only be refused. With the quickstart's
+synthetic facts, the reply is invoice 7's amount (120 euros). This walkthrough shows how the parts connect; it
 does not show that an owner can make informed decisions in real use, which 0.1 is not
 for.
 
