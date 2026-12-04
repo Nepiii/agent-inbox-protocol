@@ -1,7 +1,8 @@
 // Content loader for the repository's documentation (the files listed in docs-map.ts).
 // The site renders those files as-is, so it says exactly what the reviewed files say. Only
 // relative links change: links between listed files become site routes, diagrams in
-// docs/guide/diagrams/ are served by the site itself (/docs/diagrams/), and links to other
+// docs/guide/diagrams/ and the schemas in docs/spec/v0.1/schemas/ are served by the site
+// itself (/docs/diagrams/, /schemas/0.1/), and links to other
 // repository files (decisions, examples, source) point to GitHub.
 import fs from 'node:fs/promises';
 import path from 'node:path';
@@ -13,6 +14,7 @@ export const REPO_URL = 'https://github.com/Nepiii/agent-inbox-protocol';
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
 const routes = new Map(DOC_PAGES.map(p => [path.join(repoRoot, p.file), routeFor(p.id)]));
 const diagramsDir = path.join(repoRoot, 'docs/guide/diagrams');
+const schemasDir = path.join(repoRoot, 'docs/spec/v0.1/schemas');
 
 /** The content-collection id of a page ('index' for the overview, whose slug is empty). */
 export const entryId = (id: string) => id || 'index';
@@ -26,6 +28,9 @@ export function rewriteLink(url: string, fromFile: string): string {
   if (route) return route + anchor;
   if (path.dirname(absolute) === diagramsDir && /^[a-z0-9-]+\.svg$/.test(path.basename(absolute))) {
     return `/docs/diagrams/${path.basename(absolute)}`;
+  }
+  if (path.dirname(absolute) === schemasDir && /^[a-z0-9-]+\.json$/.test(path.basename(absolute))) {
+    return `/schemas/0.1/${path.basename(absolute)}${anchor}`;
   }
   const rel = path.relative(repoRoot, absolute);
   if (rel.startsWith('..')) return url;
