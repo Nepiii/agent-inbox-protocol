@@ -54,5 +54,18 @@ run 1 "cut short to the grant's end (G3)" \
   "edit('$A', lambda d: d['inbox_ask']['result'].update(expiresAt='2030-02-13T10:00:00Z'))"
 run 1 "exactly three tools" "edit('$A', lambda d: d.update(inbox_send={'result': {'isolation': 'none'}}))"
 
+# The published tool schemas (schemas/agent-tools.json): the examples conform; a schema
+# using a keyword outside the supported subset, or missing a tool, is refused.
+S=../schemas/agent-tools.json
+run 1 "inbox_answer example result does not conform" \
+  "edit('$A', lambda d: d['inbox_answer']['result'].update(status='maybe'))"
+run 1 "inbox_ask example input does not conform" \
+  "edit('$A', lambda d: d['inbox_ask']['input'].update(note='free text'))"
+run 1 "inbox_grants example result does not conform" \
+  "edit('$A', lambda d: d['inbox_grants']['result']['grants'][0].update(asksLeft=True))"
+run 1 "unsupported keyword 'pattern'" \
+  "edit('$S', lambda d: d['tools'][1]['inputSchema']['properties']['grant'].update(pattern='^g-'))"
+run 1 "exactly the three tools" "edit('$S', lambda d: d['tools'].pop())"
+
 [ "$fail" = 0 ] && echo "spec examples self-test: all cases behave as expected"
 exit "$fail"

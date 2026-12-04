@@ -20,6 +20,59 @@ def check(cond, msg):
         errors.append(msg)
 
 
+# The JSON Schema keywords the published tool schemas may use (schemas/agent-tools.json).
+# The bridge's own checker supports exactly these, so a schema using anything else is refused.
+SCHEMA_KEYWORDS = {"type", "properties", "required", "additionalProperties", "items", "enum", "const", "oneOf"}
+JSON_TYPES = {"object": dict, "array": list, "string": str, "boolean": bool}
+
+
+def schema_problems(schema, where):
+    """Keywords outside the supported subset, anywhere in the schema."""
+    if not isinstance(schema, dict):
+        return [f"{where}: not a schema object"]
+    found = [f"{where}: unsupported keyword {k!r}" for k in schema if k not in SCHEMA_KEYWORDS]
+    for k, sub in schema.get("properties", {}).items():
+        found += schema_problems(sub, f"{where}.properties.{k}")
+    for key in ("items",):
+        if key in schema:
+            found += schema_problems(schema[key], f"{where}.{key}")
+    if isinstance(schema.get("additionalProperties"), dict):
+        found += schema_problems(schema["additionalProperties"], f"{where}.additionalProperties")
+    for i, sub in enumerate(schema.get("oneOf", [])):
+        found += schema_problems(sub, f"{where}.oneOf[{i}]")
+    return found
+
+
+def conforms(schema, value):
+    """Whether value conforms to schema, for the supported subset only (oneOf: exactly one)."""
+    t = schema.get("type")
+    if t == "integer":
+        if not (isinstance(value, int) and not isinstance(value, bool)):
+            return False
+    elif t is not None and not (isinstance(value, JSON_TYPES[t]) and not (t != "boolean" and isinstance(value, bool))):
+        return False
+    if "const" in schema and value != schema["const"]:
+        return False
+    if "enum" in schema and value not in schema["enum"]:
+        return False
+    if isinstance(value, dict):
+        if any(k not in value for k in schema.get("required", [])):
+            return False
+        props, extra = schema.get("properties", {}), schema.get("additionalProperties", True)
+        for k, v in value.items():
+            if k in props:
+                if not conforms(props[k], v):
+                    return False
+            elif extra is False or (isinstance(extra, dict) and not conforms(extra, v)):
+                return False
+    if isinstance(value, list) and "items" in schema:
+        if not all(conforms(schema["items"], v) for v in value):
+            return False
+    if "oneOf" in schema and sum(conforms(s, value) for s in schema["oneOf"]) != 1:
+        return False
+    return True
+
+
 def canonical(obj):
     # Equals RFC 8785 (JCS) for these examples: string and object values only.
     return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
@@ -171,6 +224,31 @@ for v in versions:
                   and all(isinstance(v, str) for v in s["provenance"].values()),
                   "answer: a statement is not plain text and provenance (H4)")
             check(s["provenance"]["project"] == grant["project"], "answer: provenance outside the project")
+
+    # The published tool contract (schemas/agent-tools.json): the source of the bridge's
+    # tools/list. Exactly the three tools; only the supported schema keywords; the examples
+    # conform to it.
+    contract = v / "schemas" / "agent-tools.json"
+    if contract.exists() and "agent-tools" in ex:
+        published = {t.get("name"): t for t in json.loads(contract.read_text()).get("tools", [])}
+        check(set(published) == {"inbox_grants", "inbox_ask", "inbox_answer"},
+              "tool schemas: exactly the three tools")
+        unusable = []
+        for name, t in published.items():
+            for part in ("inputSchema", "outputSchema"):
+                unusable += schema_problems(t.get(part), f"tool schemas: {name}.{part}")
+        for problem in unusable:
+            check(False, problem)
+        if not unusable and set(published) == {"inbox_grants", "inbox_ask", "inbox_answer"}:
+            tools = ex["agent-tools"]
+            for name in ("inbox_ask", "inbox_answer"):
+                check(conforms(published[name]["inputSchema"], tools[name]["input"]),
+                      f"tool schemas: the {name} example input does not conform")
+            check(conforms(published["inbox_grants"]["inputSchema"], {}),
+                  "tool schemas: inbox_grants does not accept no input")
+            for name in published:
+                check(conforms(published[name]["outputSchema"], tools[name]["result"]),
+                      f"tool schemas: the {name} example result does not conform")
 
 for e in errors:
     print(f"spec examples: {e}", file=sys.stderr)

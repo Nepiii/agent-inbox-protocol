@@ -239,7 +239,10 @@ number of times, for a bounded time. **No grant means no ask (default deny).**
 
 The agent API is exactly these three tools. Each result carries
 `"isolation": "isolated" | "none"` (configuration A or C) and, on success, only the
-fields listed.
+fields listed. Their input and result schemas are published as data in
+[schemas/agent-tools.json](schemas/agent-tools.json), in the form of an MCP `tools/list`
+result; the examples in [examples/agent-tools.json](examples/agent-tools.json) conform to
+it.
 
 | Tool | Input | Result |
 |---|---|---|

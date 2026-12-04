@@ -66,6 +66,11 @@ command without a shell, so nothing in it is expanded: give the program's absolu
 as the command, and the literal socket path and UID number as its arguments. The bridge
 needs no `--dir` and no secret.
 
+The three tools, with a JSON Schema for each one's input and for its result
+(`structuredContent`), are published as data in
+[agent-tools.json](../spec/v0.1/schemas/agent-tools.json), in the form of an MCP
+`tools/list` result.
+
 The messages are JSON-RPC 2.0, one per line. The `initialize` handshake is version
 `2025-11-25`. Each tool result comes twice: as `structuredContent`, and as the same
 JSON in one `text` item of `content`. An exchange (IDs shortened):
