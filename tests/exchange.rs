@@ -1458,7 +1458,7 @@ async fn a_store_cannot_be_opened_twice() {
     )
     .await;
     assert!(
-        matches!(second, Err(AgentError::State(_))),
+        matches!(second, Err(AgentError::StoreBusy)),
         "a second agent opened the same store"
     );
     // Once the first is gone, the store opens again.
