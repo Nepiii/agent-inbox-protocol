@@ -69,8 +69,12 @@ impl Owner {
 
     /// A one-shot command; `input` is its standard input. Returns stdout and stderr.
     fn once(&self, args: &[&str], input: &str) -> (String, String) {
-        let mut child = self
-            .command(args)
+        self.once_as(self.command(args), args, input)
+    }
+
+    /// [`Owner::once`], with the command prepared by the caller.
+    fn once_as(&self, mut command: Command, args: &[&str], input: &str) -> (String, String) {
+        let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -1079,4 +1083,97 @@ fn run_json_closes_standard_input_on_an_over_long_line_at_once() {
         .success());
     assert!(wait_exit(&mut b.child, "bob's run").success());
     relay.stop();
+}
+
+/// The files the program makes in an owner's directory are owner-only (0600) under a
+/// umask that would leave them readable by others (0002), for `init`, the pairing
+/// commands and `run`: config, rules, facts, the store's lock and state, and the
+/// inbox's markers and their lock. A loose staging file left by an earlier write is
+/// never reused: the state written over it is owner-only. The encryption library's
+/// files (under `crypto/`) are its own and are not checked here. Synthetic owners on
+/// the dev relay.
+#[test]
+fn the_owners_files_are_owner_only_under_a_loose_umask() {
+    use std::os::unix::{fs::PermissionsExt, process::CommandExt};
+    let root = scratch("cli-modes");
+    let relay = DevRelay::start(&format!("t-{}-modes", std::process::id()));
+    let (alice, bob) = (Owner::new(&root, "alice"), Owner::new(&root, "bob"));
+    let loose = |owner: &Owner, args: &[&str]| {
+        let mut command = owner.command(args);
+        // SAFETY: `umask` is async-signal-safe and touches nothing else.
+        unsafe {
+            command.pre_exec(|| {
+                libc::umask(0o002);
+                Ok(())
+            });
+        }
+        command
+    };
+    for (owner, name) in [(&alice, "alice"), (&bob, "bob")] {
+        let args = ["init", "--relay", &relay.url, "--user", name];
+        owner.once_as(loose(owner, &args), &args, "");
+    }
+    // A loose leftover where the state is staged, as an interrupted write could leave.
+    let leftover = alice.dir.join("state.json.tmp");
+    std::fs::write(&leftover, b"synthetic leftover").unwrap();
+    std::fs::set_permissions(&leftover, std::fs::Permissions::from_mode(0o666)).unwrap();
+    let (invite, _) = alice.once_as(loose(&alice, &["pair", "invite"]), &["pair", "invite"], "");
+    let (acceptance, _) = bob.once_as(
+        loose(&bob, &["pair", "accept"]),
+        &["pair", "accept"],
+        &invite,
+    );
+    alice.once_as(
+        loose(&alice, &["pair", "confirm"]),
+        &["pair", "confirm"],
+        &acceptance,
+    );
+    assert!(!leftover.exists(), "the leftover was not replaced");
+    // `run` opens the inbox's markers; once it is running, SIGTERM stops it.
+    for owner in [&alice, &bob] {
+        let mut running = Running::start(loose(owner, &["run"]));
+        running.wait_for(0, "agent-inbox is running.");
+        assert!(Command::new("kill")
+            .args(["-TERM", &running.child.id().to_string()])
+            .status()
+            .unwrap()
+            .success());
+        assert!(wait_exit(&mut running.child, "agent-inbox run").success());
+    }
+
+    for owner in [&alice, &bob] {
+        let mut checked = Vec::new();
+        let mut folders = vec![owner.dir.clone()];
+        while let Some(folder) = folders.pop() {
+            for entry in std::fs::read_dir(&folder).unwrap() {
+                let path = entry.unwrap().path();
+                let meta = std::fs::symlink_metadata(&path).unwrap();
+                let name = path.strip_prefix(&owner.dir).unwrap().display().to_string();
+                if meta.is_dir() {
+                    if name != "crypto" {
+                        folders.push(path);
+                    }
+                    continue;
+                }
+                let mode = meta.permissions().mode() & 0o7777;
+                assert_eq!(mode, 0o600, "{name} is mode {mode:o}");
+                checked.push(name);
+            }
+        }
+        checked.sort();
+        for expected in [
+            "agent.lock",
+            "config.json",
+            "facts.json",
+            "markers.json",
+            "markers.lock",
+            "rules.json",
+            "state.json",
+        ] {
+            assert!(
+                checked.iter().any(|n| n == expected),
+                "{expected} missing: {checked:?}"
+            );
+        }
+    }
 }
