@@ -33,8 +33,8 @@ use crate::{
     agent::Claimed,
     envelope::{REPLY_EXT, REQUEST_EXT},
     inbox::{
-        load_facts, AskedQuestion, MarkerStore, MemoryFacts, Rule, RuleTable, MAX_QUESTION_PARTS,
-        MAX_QUESTION_SHOWN,
+        load_facts, AskedQuestion, MarkerStore, MemoryFacts, Rule, RuleTable, MAX_QUESTIONS_KEPT,
+        MAX_QUESTION_PARTS, MAX_QUESTION_SHOWN,
     },
     owner::{AgentEvent, Arrival, Command, Console, Outcome, Owner},
     release::{AlertSurface, HeldSummary, ItemKey, Released},
@@ -1227,9 +1227,9 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                     }
                     AskedQuestion::NotKept => {
                         complete &= self.said(format!(
-                            "Untrusted question from {pairing}: not kept, because the questions of \
-                             the replies held now already fill their limit. It cannot be \
-                             approved; it can be refused."
+                            "Untrusted question from {pairing}: not kept, because {MAX_QUESTIONS_KEPT} \
+                             held replies already keep theirs. It cannot be approved; it can be \
+                             refused."
                         ));
                         false
                     }
@@ -1894,7 +1894,7 @@ mod tests {
                 AskedQuestion::admit([controls.as_str()]),
                 "too long to show completely",
             ),
-            (AskedQuestion::NotKept, "not kept, because the questions"),
+            (AskedQuestion::NotKept, "not kept, because 64 held replies"),
         ] {
             let mut t = terminal("held\nshow 1\napprove 1 7\nrefuse 1 7\n");
             assert!(matches!(t.next().await, Some(Command::Summary)));

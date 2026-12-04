@@ -481,10 +481,11 @@ A reply is an A2A `Task` ([example](examples/reply.json),
   - The question is kept only in memory, with the held item, and only within bounds:
     at most 16 parts and 4000 characters as written above, checked as it is read. A
     question over either bound is not kept at all, only the fact that it was too long.
-    All held items together keep at most 64 such questions' worth (256,000
-    characters); past that, a newly held item keeps only the fact that its question was
-    not kept. A question is discarded with its item (sent, declined, expired, revoked or
-    at stop), which gives its share back. It is never written to the store, an
+    At most 64 held items keep their question at a time, whatever its size (an empty
+    question counts as one); so at most 64 questions, 1024 parts and 256,000 characters
+    as written are kept. Past that, a newly held item keeps only the fact that its
+    question was not kept. A question is discarded with its item (sent, declined,
+    expired, revoked or at stop), which gives its place back. It is never written to the store, an
     approval record, an alert, a listing, an error or a log, and nothing new is sent.
     Once shown, it is on the owner's terminal; the terminal's scrollback and any
     recording of the session are outside the program.

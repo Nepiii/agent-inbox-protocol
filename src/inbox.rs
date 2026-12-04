@@ -650,8 +650,10 @@ pub const MAX_QUESTION_PARTS: usize = 16;
 /// The most characters of a question that are kept and shown, counted as `show` writes
 /// them (escapes included, quotes excluded).
 pub const MAX_QUESTION_SHOWN: usize = 4000;
-/// The most question text kept across all held replies at once, counted the same way.
-pub const MAX_QUESTIONS_KEPT: usize = 64 * MAX_QUESTION_SHOWN;
+/// The most questions kept across all held replies at once, whatever their size: each
+/// is within [`MAX_QUESTION_PARTS`] and [`MAX_QUESTION_SHOWN`], an empty one included, so
+/// this bounds both the parts and the text kept.
+pub const MAX_QUESTIONS_KEPT: usize = 64;
 
 /// The question a held reply answers, as far as it is kept. Untrusted data. Its `Debug`
 /// shows no text, so that it cannot reach a log or an error by accident.
@@ -661,8 +663,8 @@ pub enum AskedQuestion {
     Kept(Vec<String>),
     /// Over [`MAX_QUESTION_PARTS`] or [`MAX_QUESTION_SHOWN`]: nothing of it is kept.
     TooLong,
-    /// Within the bounds, but the held replies' questions already fill
-    /// [`MAX_QUESTIONS_KEPT`]: nothing of it is kept.
+    /// Within the bounds, but [`MAX_QUESTIONS_KEPT`] held replies already keep theirs:
+    /// nothing of it is kept.
     NotKept,
 }
 
@@ -695,8 +697,13 @@ impl AskedQuestion {
         }
     }
 
-    /// How much of [`MAX_QUESTIONS_KEPT`] this question takes: its length as `show`
-    /// writes it (at most [`MAX_QUESTION_SHOWN`]).
+    /// Whether the question was kept: it then counts towards [`MAX_QUESTIONS_KEPT`].
+    pub(crate) fn is_kept(&self) -> bool {
+        matches!(self, Self::Kept(_))
+    }
+
+    /// Its length as `show` writes it (at most [`MAX_QUESTION_SHOWN`]).
+    #[cfg(test)]
     pub(crate) fn kept_len(&self) -> usize {
         self.parts()
             .unwrap_or_default()
