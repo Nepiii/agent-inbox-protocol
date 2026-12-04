@@ -804,6 +804,9 @@ pub struct Terminal<R, W> {
     reply_to_machine: bool,
     /// Lines are being written for the machine input (its answer or a refusal of it).
     writing_to_machine: bool,
+    /// A write to the machine output failed (its reader is not reading, or it is gone):
+    /// the machine input and output are closed once the current answer is done.
+    machine_failed: bool,
     /// The owner's output: in the program, the controlling terminal. Every prompt, review,
     /// cue and notice is written here, and only a complete write here counts as shown.
     out: W,
@@ -864,6 +867,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
             machine_out: None,
             reply_to_machine: false,
             writing_to_machine: false,
+            machine_failed: false,
             out,
             listed: Vec::new(),
             shown: std::collections::BTreeSet::new(),
@@ -881,13 +885,17 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
         if self.writing_to_machine {
             // An answer to the machine input: never the owner's terminal, and never proof
             // that anything was shown to the owner.
-            return match self.machine_out.as_mut() {
-                Some(out) => {
-                    let _ = writeln!(out, "{}", text.as_ref()).and_then(|()| out.flush());
-                    false
+            // The writer never waits (in the program it hands the line to a bounded
+            // buffer); if it cannot take the line, the machine channel is closed.
+            if let Some(out) = self.machine_out.as_mut() {
+                if writeln!(out, "{}", text.as_ref())
+                    .and_then(|()| out.flush())
+                    .is_err()
+                {
+                    self.machine_failed = true;
                 }
-                None => false,
-            };
+            }
+            return false;
         }
         writeln!(self.out, "{}", text.as_ref()).is_ok() && self.out.flush().is_ok()
     }
@@ -1352,7 +1360,21 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
         self.writing_to_machine = true;
         let command = self.read_machine_line(line);
         self.writing_to_machine = false;
+        self.close_machine_if_failed();
         command
+    }
+
+    /// After a failed write to the machine output: closes the machine input and output,
+    /// and tells the owner (on the owner's output, without anything that was meant for
+    /// the machine).
+    fn close_machine_if_failed(&mut self) {
+        if std::mem::take(&mut self.machine_failed) {
+            self.machine = None;
+            self.machine_out = None;
+            self.say(
+                "Standard input is closed: its answers on standard output were not being read.",
+            );
+        }
     }
 
     fn read_machine_line(&mut self, line: &str) -> Option<Command> {
@@ -1439,6 +1461,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
         self.writing_to_machine = std::mem::take(&mut self.reply_to_machine);
         self.answer_now(outcome);
         self.writing_to_machine = false;
+        self.close_machine_if_failed();
     }
 
     fn settled(&mut self, key: &ItemKey, released: Released) {
@@ -1960,6 +1983,41 @@ mod tests {
         assert!(answers.text().contains("Refused on standard input"));
         assert!(!printed_of(&t).contains("Refused on standard input"));
         let _owner = pending.await.unwrap();
+    }
+
+    /// A machine output that is not being read never holds up the owner: the write is
+    /// refused, the machine channel is closed (its input is not read any more), the owner
+    /// is told on the owner's output without anything meant for the machine, and the
+    /// owner's input goes on working.
+    #[tokio::test]
+    async fn an_unread_machine_output_closes_the_machine_channel() {
+        use tokio::io::AsyncWriteExt;
+        struct Full;
+        impl Write for Full {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Err(std::io::ErrorKind::WouldBlock.into())
+            }
+        }
+        let (mut owner, owner_out) = tokio::io::duplex(4096);
+        let mut t = Terminal::new(tokio::io::BufReader::new(owner_out), Vec::new())
+            .with_machine_input("held\nrules\n".as_bytes(), Full);
+        assert!(matches!(t.next().await, Some(Command::Summary)));
+        t.answer(Outcome::Summary(vec![summary("req-a")]));
+        let owner_text = printed_of(&t);
+        assert!(
+            owner_text.contains("Standard input is closed"),
+            "{owner_text}"
+        );
+        assert!(
+            !owner_text.contains("req-a"),
+            "the machine's answer reached the owner"
+        );
+        // "rules" on the machine input is never read; the owner's input still is.
+        owner.write_all(b"peers\n").await.unwrap();
+        assert!(matches!(t.next().await, Some(Command::Peers)));
     }
 
     /// The stop signal ends the loop as `quit` does.

@@ -193,6 +193,9 @@ async fn command(args: &[String], secrets: EnvOrTerminal) -> Result<(), Failure>
 }
 
 /// The controlling terminal, if this process has one: the owner's input and output.
+/// Writes to it are synchronous: a terminal that stops taking output (for example one
+/// paused with Ctrl-S) pauses run until it takes output again. Only the machine output is
+/// guarded against a reader that stops (`MachineOut`).
 fn owner_terminal() -> Option<(tokio::io::BufReader<tokio::fs::File>, Tty)> {
     let tty = std::fs::OpenOptions::new()
         .read(true)
@@ -233,7 +236,7 @@ fn machine_input() -> Option<(
     } else {
         Some((
             Box::new(tokio::io::BufReader::new(tokio::io::stdin())),
-            Box::new(Stdout),
+            Box::new(MachineOut::new()),
         ))
     }
 }
@@ -285,6 +288,51 @@ fn stop_on_signal() -> tokio::sync::oneshot::Receiver<()> {
         }
     });
     stop
+}
+
+/// The machine input's answers, on standard output, without ever holding up run: each
+/// flushed line goes to a bounded buffer (64 lines) that a thread of its own writes out.
+/// If the buffer is full (standard output is not being read) or the writer has stopped,
+/// the line is refused with an error, and run closes the machine channel. A thread blocked
+/// on a full pipe does not hold up the program's exit.
+struct MachineOut {
+    line: Vec<u8>,
+    lines: std::sync::mpsc::SyncSender<Vec<u8>>,
+}
+
+impl MachineOut {
+    fn new() -> Self {
+        let (lines, queued) = std::sync::mpsc::sync_channel::<Vec<u8>>(64);
+        std::thread::spawn(move || {
+            use std::io::Write;
+            let mut out = std::io::stdout();
+            for line in queued {
+                if out.write_all(&line).and_then(|()| out.flush()).is_err() {
+                    break;
+                }
+            }
+        });
+        Self {
+            line: Vec::new(),
+            lines,
+        }
+    }
+}
+
+impl std::io::Write for MachineOut {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.line.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        let line = std::mem::take(&mut self.line);
+        self.lines.try_send(line).map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "standard output is not being read",
+            )
+        })
+    }
 }
 
 /// Standard output as a value that can be handed to two writers.
