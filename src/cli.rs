@@ -553,11 +553,7 @@ pub async fn pair_accept(
 fn registration_failure(e: TransportError) -> Failure {
     match &e {
         TransportError::Status { status: 400, body } if body["errcode"] == "M_USER_IN_USE" => {
-            Failure::refused(
-                "this user name is already taken on this relay: choose another --user, \
-                 or, on the dev relay, stop it and run scripts/dev-relay.sh reset \
-                 (which deletes all its accounts)",
-            )
+            Failure::refused("this user name is already taken on this relay: choose another --user")
         }
         _ => e.into(),
     }

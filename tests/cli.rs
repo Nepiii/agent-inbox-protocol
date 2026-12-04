@@ -711,9 +711,11 @@ async fn due_ciphertext_is_deleted_with_the_passphrase_alone() {
 }
 
 /// A user name the relay already has is refused in words at `init`: what happened and
-/// what to do, as a refusal (exit 1), and no store or owner file is written in the
-/// second directory. Any other refusal of the registration keeps its plain report (here
-/// a user name the relay does not accept), and a fresh name is registered (control).
+/// the safe step (another `--user`), as a refusal (exit 1), with no advice to reset any
+/// relay. The failed `init` may leave its directory, lock and an empty `crypto/` (made
+/// by the directory check before the relay is contacted), but no `config.json` and no
+/// key material. Any other refusal of the registration keeps its plain report (here a
+/// user name the relay does not accept), and a fresh name is registered (control).
 #[tokio::test(flavor = "multi_thread")]
 async fn a_taken_user_name_is_refused_in_words() {
     let relay = &relay().base;
@@ -736,17 +738,16 @@ async fn a_taken_user_name_is_refused_in_words() {
         .expect_err("a taken name was registered again");
     let Failure(why, exit) = refused;
     assert!(why.contains("already taken on this relay"), "{why}");
-    assert!(
-        why.contains("--user") && why.contains("dev-relay.sh reset"),
-        "{why}"
-    );
+    assert!(why.ends_with("choose another --user"), "{why}");
+    assert!(!why.contains("reset"), "a reset is suggested: {why}");
     assert_eq!(exit, cli::Exit::Refused);
     assert!(!why.contains(&owner.password), "{why}");
     assert!(
         !second.join("config.json").exists(),
         "an owner file was written"
     );
-    // The directory check before any contact makes an empty `crypto/`; no key was made.
+    // The directory check before any contact may make the directory, its lock and an
+    // empty `crypto/`; no key material was made.
     assert_eq!(
         std::fs::read_dir(second.join("crypto")).map_or(0, |d| d.count()),
         0,
