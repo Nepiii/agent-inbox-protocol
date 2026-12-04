@@ -99,8 +99,10 @@ impl Owner {
         (out, err)
     }
 
+    /// `run` on a pseudo-terminal: its commands, approvals included, are read from its
+    /// controlling terminal only (#71), so they are typed there.
     fn run(&self) -> Running {
-        Running::start(self.command(&["run"]))
+        Running::start_on_terminal(self.command(&["run"]))
     }
 
     fn secrets(&self) -> [&str; 2] {
@@ -149,6 +151,156 @@ fn revision(line: &str) -> String {
         .unwrap()
         .trim_end_matches('.')
         .to_owned()
+}
+
+/// The owner's controlling terminal and standard input are kept apart (#71): the review
+/// of a held reply, its text and every owner prompt go to the terminal only, never to
+/// standard output; standard input lists but cannot show, approve or quit; and run stops
+/// at once on the first SIGTERM (or on quit) while its terminal and its standard input
+/// are both still open and idle, leaving the store free.
+#[test]
+fn the_owner_terminal_and_standard_input_are_kept_apart() {
+    let root = scratch("cli-channels");
+    let relay = DevRelay::start(&format!("t-{}-channels", std::process::id()));
+    let (alice, bob) = (Owner::new(&root, "alice"), Owner::new(&root, "bob"));
+    for (owner, name) in [(&alice, "alice"), (&bob, "bob")] {
+        owner.once(&["init", "--relay", &relay.url, "--user", name], "");
+    }
+    let (invite, _) = alice.once(&["pair", "invite"], "");
+    let (acceptance, _) = bob.once(&["pair", "accept"], &invite);
+    alice.once(&["pair", "confirm"], &acceptance);
+    bob_records(&bob.dir, "pairing-0001");
+
+    let mut b = Running::start_separate(bob.command(&["run"]));
+    let mut bt = b.wait_for(0, "T| agent-inbox is running.").1;
+    let mut a = Running::start_separate(alice.command(&["run"]));
+    let mut at = a.wait_for(0, "T| agent-inbox is running.").1;
+    a.type_terminal("ask pairing-0001 billing.question example-garden-app");
+    a.wait_for(at, "T| Your question (one line):");
+    a.type_terminal("What is the invoice amount for the seed order?");
+    at = a.wait_for(at, "T| Asked as ").1;
+    bt = b
+        .wait_for(bt, "T| * A reply is waiting for your review. Type: held")
+        .1;
+
+    // Standard input lists (on standard output), but cannot show or approve.
+    b.type_machine("held");
+    bt = b.wait_for(bt, "O| 1. request ").1;
+    b.type_machine("show 1");
+    b.type_machine("approve 1 1");
+    b.type_machine("quit");
+    let refused = b.wait_for(bt, "O| Refused on standard input").1;
+    b.wait_for(refused, "O| Refused on standard input");
+
+    // On the terminal: the review, and only there.
+    b.type_terminal("held");
+    bt = b.wait_for(bt, "T| 1. request ").1;
+    b.type_terminal("show 1");
+    let (header, next) = b.wait_for(bt, "T| Request ");
+    bt = b.wait_for(next, &format!("T| 1. {BILLING}")).1;
+    b.type_terminal(&format!("approve 1 {}", revision(&header)));
+    bt = b.wait_for(bt, ": sent.").1;
+    a.wait_for(at, "T| * Reply to ");
+    let text = b.text();
+    for line in text.lines().filter(|l| l.starts_with("O| ")) {
+        assert!(
+            !line.contains(BILLING) && !line.contains("Revision ") && !line.contains("note:"),
+            "the review reached standard output: {line}"
+        );
+    }
+    assert!(
+        !text.contains("O| Recorded."),
+        "a decision was taken from standard input"
+    );
+    let _ = bt;
+
+    // The first SIGTERM stops bob at once, with his terminal and standard input open.
+    let start = std::time::Instant::now();
+    assert!(Command::new("kill")
+        .args(["-TERM", &b.child.id().to_string()])
+        .status()
+        .unwrap()
+        .success());
+    let status = wait_exit(&mut b.child, "bob's run");
+    assert!(status.success(), "bob's run ended with {status}");
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(10),
+        "the first SIGTERM did not stop run promptly"
+    );
+    // The store is free again: the lock went with the process.
+    let (again, _) = bob.once(&["pair", "invite"], "");
+    assert!(again.contains("inviteId"), "{again}");
+
+    // quit on alice's terminal stops her at once, with her standard input still open.
+    let start = std::time::Instant::now();
+    a.type_terminal("quit");
+    let status = wait_exit(&mut a.child, "alice's run");
+    assert!(status.success(), "alice's run ended with {status}");
+    assert!(start.elapsed() < std::time::Duration::from_secs(10));
+    relay.stop();
+}
+
+/// A reader of standard output that stops reading never holds up the owner (#71): with
+/// standard output no longer drained and the machine input flooded, run closes the machine
+/// channel and says so on the terminal, the terminal still answers, and the first SIGTERM
+/// ends run at once (exit 0), its agent endpoint's socket removed.
+#[test]
+fn a_stalled_standard_output_never_holds_up_the_owner() {
+    let root = scratch("cli-stalled");
+    let relay = DevRelay::start(&format!("t-{}-stalled", std::process::id()));
+    let (alice, bob) = (Owner::new(&root, "alice"), Owner::new(&root, "bob"));
+    for (owner, name) in [(&alice, "alice"), (&bob, "bob")] {
+        owner.once(&["init", "--relay", &relay.url, "--user", name], "");
+    }
+    let (invite, _) = alice.once(&["pair", "invite"], "");
+    let (acceptance, _) = bob.once(&["pair", "accept"], &invite);
+    alice.once(&["pair", "confirm"], &acceptance);
+    std::fs::write(
+        alice.dir.join("templates.json"),
+        serde_json::to_vec(&example("templates")).unwrap(),
+    )
+    .unwrap();
+    let endpoint = root.join("ep");
+    let socket = endpoint.join("inbox.sock");
+    let mut a = Running::start_separate(alice.command(&[
+        "run",
+        "--agent-endpoint",
+        endpoint.to_str().unwrap(),
+    ]));
+    let at = a.wait_for(0, "T| agent-inbox is running.").1;
+    assert!(socket.exists(), "the endpoint did not start");
+
+    // Standard output stops being read; the machine input is flooded far past what the
+    // pipe and the buffer hold.
+    a.type_line("O-PAUSE");
+    for _ in 0..3000 {
+        a.type_machine("help");
+    }
+    let at = a
+        .wait_for(
+            at,
+            "T| Standard input is closed: its answers on standard output were not being read.",
+        )
+        .1;
+    // The terminal still answers.
+    a.type_terminal("peers");
+    a.wait_for(at, "T| pairing-0001:");
+
+    // The first SIGTERM ends run at once, with standard output still full and unread.
+    let start = std::time::Instant::now();
+    assert!(Command::new("kill")
+        .args(["-TERM", &a.child.id().to_string()])
+        .status()
+        .unwrap()
+        .success());
+    let status = wait_exit(&mut a.child, "alice's run");
+    assert!(status.success(), "alice's run ended with {status}");
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(10),
+        "the first SIGTERM did not stop run promptly with standard output full"
+    );
+    assert!(!socket.exists(), "the endpoint's socket was left behind");
+    relay.stop();
 }
 
 #[test]
@@ -435,8 +587,11 @@ fn an_agent_asks_a_peer_through_a_grant_with_the_built_program() {
 
     let mut b = bob.run();
     b.wait_for(0, "3 rule(s), 3 fact(s) loaded");
-    let mut a =
-        Running::start(alice.command(&["run", "--agent-endpoint", endpoint.to_str().unwrap()]));
+    let mut a = Running::start_on_terminal(alice.command(&[
+        "run",
+        "--agent-endpoint",
+        endpoint.to_str().unwrap(),
+    ]));
     let mut at = a.wait_for(0, "agent-inbox is running.").1;
     at = a
         .wait_for(

@@ -92,6 +92,48 @@ impl Running {
         }
     }
 
+    /// Like [`Running::start`], but the program runs on a pseudo-terminal that is its
+    /// controlling terminal (tests/support/pty_bridge.py): what is typed with
+    /// [`Running::type_line`] arrives on that terminal, and its output is read as usual.
+    /// This shows input arriving on the controlling terminal, not that a person typed it.
+    pub fn start_on_terminal(command: Command) -> Self {
+        let mut bridge = Command::new("python3");
+        bridge
+            .arg("-I")
+            .arg(repo().join("tests/support/pty_bridge.py"))
+            .arg(command.get_program())
+            .args(command.get_args());
+        for (key, value) in command.get_envs() {
+            match value {
+                Some(value) => bridge.env(key, value),
+                None => bridge.env_remove(key),
+            };
+        }
+        if let Some(dir) = command.get_current_dir() {
+            bridge.current_dir(dir);
+        }
+        Self::start(bridge)
+    }
+
+    /// Like [`Running::start_on_terminal`], but the program's standard input and
+    /// standard output are pipes of their own, apart from its controlling terminal: type
+    /// with [`Running::type_terminal`] and [`Running::type_machine`]; output lines read
+    /// "T| ..." (the terminal) or "O| ..." (standard output).
+    pub fn start_separate(mut command: Command) -> Self {
+        command.env("PTY_BRIDGE_SEPARATE", "1");
+        Self::start_on_terminal(command)
+    }
+
+    /// A line on the controlling terminal (separate mode).
+    pub fn type_terminal(&mut self, line: &str) {
+        self.type_line(&format!("T {line}"));
+    }
+
+    /// A line on standard input (separate mode).
+    pub fn type_machine(&mut self, line: &str) {
+        self.type_line(&format!("M {line}"));
+    }
+
     pub fn type_line(&mut self, line: &str) {
         let stdin = self.stdin.as_mut().unwrap();
         writeln!(stdin, "{line}").unwrap();
