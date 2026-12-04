@@ -18,7 +18,12 @@ fn main() -> ExitCode {
     // that nothing this process starts (the terminal's stty included) inherits them.
     let secrets = EnvOrTerminal::from_environment();
     if args.is_empty() || args.iter().any(|a| a == "--help" || a == "-h") {
-        println!("{}", cli::USAGE);
+        // With --json: the command line as data, from the parser's own tables.
+        if args.iter().any(|a| a == "--json") {
+            println!("{}", cli::help_json());
+        } else {
+            println!("{}", cli::USAGE);
+        }
         return ExitCode::SUCCESS;
     }
     let runtime = match tokio::runtime::Builder::new_current_thread()

@@ -854,24 +854,127 @@ enum Waiting {
     GrantConfirm(GrantSpec),
 }
 
-const HELP: &str = "\
-Commands:
-  held                          list held replies (no text)
-  show <n>                      show held reply n in full, with its revision
-  approve <n> <revision>        approve exactly the revision you were shown
-  refuse <n> <revision>         decline it; the peer gets the uniform refusal
-  edit <n> <statement>          change one statement; the new text is asked for
-  ask <peer> <type> <project> [minutes]
-                                send a question; the text is asked for
-  rules                         list the rules
-  peers                         list the pairings
-  revoke <peer>                 revoke a pairing, now
-  grant <peer> <minutes> <asks> <template>[,<template>...]
-                                let your agent ask with these templates; the
-                                purpose is asked for, then confirmed
-  grants                        list your agent's grants
-  ungrant <grant>               end a grant, now
-  quit                          stop (held replies are destroyed)";
+/// One command of `run`'s loop: its name, its arguments as shown, whether standard input
+/// (the machine channel) may give it, and what it does. The owner's parser refuses any
+/// word not here, `help` prints this table and `--help --json` lists it. `args` and
+/// `machine` are descriptions: the parsers' own arms check arguments, and the machine
+/// channel keeps its explicit allowlist; tests check both against this table.
+#[derive(Debug, Clone, Copy)]
+pub struct RunCommand {
+    pub name: &'static str,
+    pub args: &'static [&'static str],
+    pub machine: bool,
+    pub about: &'static str,
+}
+
+pub const RUN_COMMANDS: &[RunCommand] = &[
+    RunCommand {
+        name: "held",
+        args: &[],
+        machine: true,
+        about: "list held replies (no text)",
+    },
+    RunCommand {
+        name: "show",
+        args: &["<n>"],
+        machine: false,
+        about: "show held reply n in full: its question, then the reply, with its revision",
+    },
+    RunCommand {
+        name: "approve",
+        args: &["<n>", "<revision>"],
+        machine: false,
+        about: "approve exactly the revision you were shown",
+    },
+    RunCommand {
+        name: "refuse",
+        args: &["<n>", "<revision>"],
+        machine: false,
+        about: "decline it; the peer gets the uniform refusal",
+    },
+    RunCommand {
+        name: "edit",
+        args: &["<n>", "<statement>"],
+        machine: false,
+        about: "change one statement; the new text is asked for",
+    },
+    RunCommand {
+        name: "ask",
+        args: &["<peer>", "<type>", "<project>", "[minutes]"],
+        machine: false,
+        about: "send a question; the text is asked for",
+    },
+    RunCommand {
+        name: "rules",
+        args: &[],
+        machine: true,
+        about: "list the rules",
+    },
+    RunCommand {
+        name: "peers",
+        args: &[],
+        machine: true,
+        about: "list the pairings",
+    },
+    RunCommand {
+        name: "revoke",
+        args: &["<peer>"],
+        machine: false,
+        about: "revoke a pairing, now",
+    },
+    RunCommand {
+        name: "grant",
+        args: &[
+            "<peer>",
+            "<minutes>",
+            "<asks>",
+            "<template>[,<template>...]",
+        ],
+        machine: false,
+        about: "let your agent ask with these templates; the purpose is asked for, then confirmed",
+    },
+    RunCommand {
+        name: "grants",
+        args: &[],
+        machine: true,
+        about: "list your agent's grants",
+    },
+    RunCommand {
+        name: "ungrant",
+        args: &["<grant>"],
+        machine: false,
+        about: "end a grant, now",
+    },
+    RunCommand {
+        name: "help",
+        args: &[],
+        machine: true,
+        about: "this list",
+    },
+    RunCommand {
+        name: "quit",
+        args: &[],
+        machine: false,
+        about: "stop (held replies are destroyed)",
+    },
+];
+
+/// `help` inside `run`: the table, one command per line (a long one on two).
+fn run_help() -> String {
+    let mut text = String::from("Commands:");
+    for c in RUN_COMMANDS {
+        let usage = std::iter::once(c.name)
+            .chain(c.args.iter().copied())
+            .collect::<Vec<_>>()
+            .join(" ");
+        if usage.len() <= 29 {
+            text.push_str(&format!("\n  {usage:<30}{}", c.about));
+        } else {
+            text.push_str(&format!("\n  {usage}\n  {:<30}{}", "", c.about));
+        }
+    }
+    text
+}
 
 impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
     pub fn new(input: R, out: W) -> Self {
@@ -979,8 +1082,12 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
         let unknown_item = "No such item in the last listing. Type: held";
         match words.as_slice() {
             [] => None,
+            [word, ..] if !RUN_COMMANDS.iter().any(|c| c.name == *word) => {
+                self.say("Not a command. Type: help");
+                None
+            }
             ["help"] => {
-                self.say(HELP);
+                self.say(run_help());
                 None
             }
             ["quit"] => Some(Command::Stop),
@@ -1617,7 +1724,10 @@ For scripts (init and pair; not run yet):
   --non-interactive   never opens the terminal: a secret that is not in the environment
                       is refused at once, by name.
 Exit codes: 0 done, 1 refused (usage, input, rule), 2 relay unreachable, 3 secret
-missing or wrong, 4 store in use by another process.";
+missing or wrong, 4 store in use by another process.
+
+  --help --json       the command line, run's commands, the exit codes and the secret
+                      variables as one JSON object.";
 
 /// `agent-inbox bridge --socket <path> --owner-uid <n>`: the agent harness's MCP
 /// bridge (agent requester section 4). It takes nothing else: no `--dir`, no secret.
@@ -1653,6 +1763,200 @@ pub fn parse_bridge(args: &[String]) -> Result<(PathBuf, u32), Failure> {
         (Some(socket), Some(owner)) => Ok((socket, owner)),
         _ => fail("bridge needs --socket and --owner-uid"),
     }
+}
+
+/// One option of a command: its flag, the kind of value it takes, if any, whether it must
+/// be given, and whether it exists on Linux only.
+#[derive(Debug, Clone, Copy)]
+pub struct CliOption {
+    pub flag: &'static str,
+    pub value: Option<&'static str>,
+    pub required: bool,
+    pub linux_only: bool,
+}
+
+/// One command of the program. The command-line parser validates commands, options,
+/// required options, valued flags and modes against these tables, and `--help --json`
+/// prints them. `bridge` has its own parser (`parse_bridge`), which a test checks against
+/// its entry. `stdin`, `json` and `about` are descriptions: `json`, the fields of the
+/// command's `--json` result, is checked by a test that runs the program.
+#[derive(Debug, Clone, Copy)]
+pub struct CliCommand {
+    pub path: &'static [&'static str],
+    /// Whether the command exists on Linux only (off Linux it is refused).
+    pub linux_only: bool,
+    pub options: &'static [CliOption],
+    /// Whether `--json` and `--non-interactive` apply.
+    pub modes: bool,
+    /// What it reads from standard input, if anything.
+    pub stdin: Option<&'static str>,
+    pub json: &'static [&'static str],
+    pub about: &'static str,
+}
+
+/// `--dir`, which every command but `bridge` needs.
+pub const DIR: CliOption = CliOption {
+    flag: "--dir",
+    value: Some("<directory>"),
+    required: true,
+    linux_only: false,
+};
+
+pub const COMMANDS: &[CliCommand] = &[
+    CliCommand {
+        path: &["init"],
+        linux_only: false,
+        options: &[
+            CliOption { flag: "--relay", value: Some("<http://127.0.0.1:port>"), required: true, linux_only: false },
+            CliOption { flag: "--user", value: Some("<name>"), required: true, linux_only: false },
+            CliOption { flag: "--device", value: Some("<ID>"), required: false, linux_only: false },
+        ],
+        modes: true,
+        stdin: None,
+        json: &["userId", "deviceId", "relay"],
+        about: "creates the agent in the directory and its account on the relay",
+    },
+    CliCommand {
+        path: &["pair", "invite"],
+        linux_only: false,
+        options: &[CliOption { flag: "--minutes", value: Some("<n>"), required: false, linux_only: false }],
+        modes: true,
+        stdin: None,
+        json: &["invite"],
+        about: "prints an invite to give to the other owner",
+    },
+    CliCommand {
+        path: &["pair", "accept"],
+        linux_only: false,
+        options: &[],
+        modes: true,
+        stdin: Some(
+            "the invite, one line; with --json or --non-interactive, from a pipe or a file, never a terminal",
+        ),
+        json: &["pairing", "acceptance"],
+        about: "accepts an invite; prints the acceptance to give back",
+    },
+    CliCommand {
+        path: &["pair", "confirm"],
+        linux_only: false,
+        options: &[],
+        modes: true,
+        stdin: Some(
+            "the acceptance, one line; with --json or --non-interactive, from a pipe or a file, never a terminal",
+        ),
+        json: &["pairing"],
+        about: "confirms the pairing with the acceptance",
+    },
+    CliCommand {
+        path: &["run"],
+        linux_only: false,
+        options: &[CliOption { flag: "--agent-endpoint", value: Some("<dir>"), required: false, linux_only: true }],
+        modes: false,
+        stdin: Some("listings only (held, rules, peers, grants, help), when it is not a terminal"),
+        json: &[],
+        about: "the live agent; its commands are typed on the controlling terminal",
+    },
+];
+
+/// `bridge`, the MCP bridge an agent harness starts: no `--dir`, no secret.
+pub const BRIDGE: CliCommand = CliCommand {
+    path: &["bridge"],
+    linux_only: true,
+    options: &[
+        CliOption {
+            flag: "--socket",
+            value: Some("<path>"),
+            required: true,
+            linux_only: false,
+        },
+        CliOption {
+            flag: "--owner-uid",
+            value: Some("<n>"),
+            required: true,
+            linux_only: false,
+        },
+    ],
+    modes: false,
+    stdin: Some("MCP messages from the agent harness"),
+    json: &[],
+    about: "the MCP bridge an agent harness starts (synthetic data only, no isolation)",
+};
+
+/// The exit codes, as `Exit` defines them; 0 is success.
+pub const EXIT_CODES: &[(u8, &str)] = &[
+    (0, "done"),
+    (Exit::Refused as u8, "refused: usage, input or a rule"),
+    (Exit::Unavailable as u8, "the relay could not be reached"),
+    (Exit::Secret as u8, "a secret is missing or wrong"),
+    (Exit::Busy as u8, "the store is in use by another process"),
+];
+
+/// Whether `flag` takes a value, by the tables.
+fn takes_value(flag: &str) -> bool {
+    flag == DIR.flag
+        || COMMANDS
+            .iter()
+            .flat_map(|c| c.options)
+            .any(|o| o.flag == flag && o.value.is_some())
+}
+
+/// `agent-inbox --help --json`: the command line, the run loop's commands, the exit codes
+/// and the secret variables, from the same tables the parsers use. Needs no directory,
+/// store or network.
+pub fn help_json() -> Value {
+    let here = |linux_only: bool| !linux_only || cfg!(target_os = "linux");
+    let option = |o: &CliOption| {
+        let mut v = json!({ "flag": o.flag, "required": o.required });
+        if let Some(value) = o.value {
+            v["value"] = json!(value);
+        }
+        v
+    };
+    let command = |c: &CliCommand, dir: bool| {
+        json!({
+            "path": c.path,
+            "dir": dir,
+            "options": c.options.iter().filter(|o| here(o.linux_only)).map(option).collect::<Vec<_>>(),
+            "modes": c.modes,
+            "stdin": c.stdin,
+            "json": if c.modes { json!({ "ok": c.json, "error": ["error", "exit"] }) } else { Value::Null },
+            "about": c.about,
+        })
+    };
+    json!({
+        "program": "agent-inbox",
+        "version": env!("CARGO_PKG_VERSION"),
+        // What this build offers: commands and options that exist on Linux only are left
+        // out elsewhere.
+        "platform": std::env::consts::OS,
+        "dir": option(&DIR),
+        "modes": [
+            { "flag": "--json", "about": "the result as one JSON object on standard output; a failure as one JSON object on standard error" },
+            { "flag": "--non-interactive", "about": "never opens the terminal: a secret not in the environment is refused at once" },
+        ],
+        "commands": COMMANDS
+            .iter()
+            .map(|c| (c, true))
+            .chain(std::iter::once((&BRIDGE, false)))
+            .filter(|(c, _)| here(c.linux_only))
+            .map(|(c, dir)| command(c, dir))
+            .collect::<Vec<_>>(),
+        "runCommands": RUN_COMMANDS
+            .iter()
+            .map(|c| {
+                // As for the commands above: what standard input does with it, or null.
+                let stdin = c
+                    .machine
+                    .then_some("may also be given on standard input; answered on standard output");
+                json!({ "name": c.name, "args": c.args, "stdin": stdin, "about": c.about })
+            })
+            .collect::<Vec<_>>(),
+        "exitCodes": EXIT_CODES
+            .iter()
+            .map(|(code, about)| json!({ "code": code, "about": about }))
+            .collect::<Vec<_>>(),
+        "environment": [STORE_PASSPHRASE, ACCOUNT_PASSWORD],
+    })
 }
 
 /// The parsed command line.
@@ -1694,9 +1998,7 @@ pub fn requested_mode(args: &[String]) -> Mode {
         match arg.as_str() {
             "--json" => mode.json = true,
             "--non-interactive" => mode.non_interactive = true,
-            "--dir" | "--relay" | "--user" | "--device" | "--minutes" | "--agent-endpoint"
-                if rest.peek().is_some_and(|v| !v.starts_with("--")) =>
-            {
+            flag if takes_value(flag) && rest.peek().is_some_and(|v| !v.starts_with("--")) => {
                 rest.next();
             }
             _ => {}
@@ -1715,7 +2017,7 @@ pub fn parse(args: &[String]) -> Result<(PathBuf, Invocation, Mode), Failure> {
         match arg.as_str() {
             "--json" => mode.json = true,
             "--non-interactive" => mode.non_interactive = true,
-            "--dir" | "--relay" | "--user" | "--device" | "--minutes" | "--agent-endpoint" => {
+            flag if takes_value(flag) => {
                 // A value never starts with "--": otherwise a missing value would take
                 // the next option (--json, --non-interactive) as data and lose it.
                 let Some(value) = rest.next().filter(|v| !v.starts_with("--")) else {
@@ -1741,6 +2043,36 @@ pub fn parse(args: &[String]) -> Result<(PathBuf, Invocation, Mode), Failure> {
     let Some(dir) = dir else {
         return fail("--dir is required");
     };
+    // The command and its options must be in the table.
+    let Some(spec) = COMMANDS.iter().find(|c| c.path == words.as_slice()) else {
+        return fail("unknown command");
+    };
+    if options
+        .keys()
+        .any(|flag| !spec.options.iter().any(|o| o.flag == *flag))
+    {
+        return fail("an option was given that this command does not take");
+    }
+    let required: Vec<&str> = spec
+        .options
+        .iter()
+        .filter(|o| o.required)
+        .map(|o| o.flag)
+        .collect();
+    if required.iter().any(|flag| !options.contains_key(flag)) {
+        return fail(format!(
+            "{} needs {}",
+            spec.path.join(" "),
+            required.join(" and ")
+        ));
+    }
+    if !spec.modes && (mode.json || mode.non_interactive) {
+        // run's machine channel and its terminal-only owner decisions come next (#71).
+        return fail(format!(
+            "--json and --non-interactive are not available for {} yet",
+            spec.path.join(" ")
+        ));
+    }
     let mut take = |name: &str| options.remove(name);
     let invocation = match words.as_slice() {
         ["init"] => {
@@ -1763,10 +2095,6 @@ pub fn parse(args: &[String]) -> Result<(PathBuf, Invocation, Mode), Failure> {
         },
         ["pair", "accept"] => Invocation::PairAccept,
         ["pair", "confirm"] => Invocation::PairConfirm,
-        ["run"] if mode.json || mode.non_interactive => {
-            // run's machine channel and its terminal-only owner decisions come next (#71).
-            return fail("--json and --non-interactive are not available for run yet");
-        }
         ["run"] => Invocation::Run {
             agent_endpoint: take("--agent-endpoint").map(PathBuf::from),
         },
@@ -2009,6 +2337,227 @@ mod tests {
     /// Every decision, and anything else but a listing, is refused on the machine input
     /// without being repeated; listings work; its end closes it alone, and the owner's
     /// input still ends the loop.
+    /// The command-line tables are exactly what the parser accepts: each command with
+    /// its required options parses, also with its optional ones and its modes where it
+    /// has them; leaving out a required option, or giving another command's option, is
+    /// refused; the modes are refused where the table says so; and the valued flags are
+    /// exactly the table's. `bridge`'s entry is what `parse_bridge` takes.
+    #[test]
+    fn the_command_line_tables_are_what_the_parser_accepts() {
+        let value = |o: &CliOption| {
+            if o.flag == "--minutes" {
+                "5"
+            } else {
+                "synthetic"
+            }
+        };
+        let all: Vec<&CliOption> = COMMANDS.iter().flat_map(|c| c.options).collect();
+        for c in COMMANDS {
+            let base = |with: &[&CliOption], modes: &[&str]| {
+                let mut a: Vec<String> = vec!["--dir".into(), "d".into()];
+                a.extend(modes.iter().map(|m| (*m).to_owned()));
+                a.extend(c.path.iter().map(|w| (*w).to_owned()));
+                for o in with {
+                    a.push(o.flag.into());
+                    if o.value.is_some() {
+                        a.push(value(o).into());
+                    }
+                }
+                a
+            };
+            let required: Vec<&CliOption> = c.options.iter().filter(|o| o.required).collect();
+            let every: Vec<&CliOption> = c.options.iter().collect();
+            assert!(parse(&base(&required, &[])).is_ok(), "{:?}", c.path);
+            assert!(parse(&base(&every, &[])).is_ok(), "{:?}", c.path);
+            for missing in &required {
+                let fewer: Vec<&CliOption> = required
+                    .iter()
+                    .copied()
+                    .filter(|o| o.flag != missing.flag)
+                    .collect();
+                let e = parse(&base(&fewer, &[])).unwrap_err();
+                assert!(
+                    e.0.contains("needs"),
+                    "{:?} without {}: {}",
+                    c.path,
+                    missing.flag,
+                    e.0
+                );
+            }
+            for other in all
+                .iter()
+                .filter(|o| !c.options.iter().any(|x| x.flag == o.flag))
+            {
+                let mut with = required.clone();
+                with.push(other);
+                let e = parse(&base(&with, &[])).unwrap_err();
+                assert!(
+                    e.0.contains("does not take"),
+                    "{:?} with {}: {}",
+                    c.path,
+                    other.flag,
+                    e.0
+                );
+            }
+            for m in ["--json", "--non-interactive"] {
+                assert_eq!(
+                    parse(&base(&required, &[m])).is_ok(),
+                    c.modes,
+                    "{:?} {m}",
+                    c.path
+                );
+            }
+        }
+        let valued: std::collections::BTreeSet<&str> = std::iter::once(DIR.flag)
+            .chain(all.iter().filter(|o| o.value.is_some()).map(|o| o.flag))
+            .collect();
+        for flag in [
+            "--dir",
+            "--relay",
+            "--user",
+            "--device",
+            "--minutes",
+            "--agent-endpoint",
+            "--json",
+            "--socket",
+        ] {
+            assert_eq!(takes_value(flag), valued.contains(flag), "{flag}");
+        }
+        // bridge
+        let args = |a: &[&str]| a.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        let flags: Vec<&str> = BRIDGE.options.iter().map(|o| o.flag).collect();
+        assert_eq!(flags, ["--socket", "--owner-uid"]);
+        assert!(BRIDGE
+            .options
+            .iter()
+            .all(|o| o.required && o.value.is_some()));
+        assert!(parse_bridge(&args(&["--socket", "/s", "--owner-uid", "7"])).is_ok());
+        assert!(parse_bridge(&args(&["--socket", "/s"])).is_err());
+        assert!(parse_bridge(&args(&["--owner-uid", "7"])).is_err());
+        assert!(
+            parse_bridge(&args(&["--socket", "/s", "--owner-uid", "7", "--dir", "d"])).is_err()
+        );
+        // Exit codes: every Exit, once.
+        let codes: Vec<u8> = EXIT_CODES.iter().map(|(c, _)| *c).collect();
+        assert_eq!(
+            codes,
+            [
+                0,
+                Exit::Refused as u8,
+                Exit::Unavailable as u8,
+                Exit::Secret as u8,
+                Exit::Busy as u8
+            ]
+        );
+        // The JSON lists all of it.
+        let help = help_json();
+        let listed: Vec<String> = help["commands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| {
+                c["path"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|w| w.as_str().unwrap())
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .collect();
+        let run_options = help["commands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["path"] == json!(["run"]))
+            .unwrap()["options"]
+            .to_string();
+        assert_eq!(help["platform"], std::env::consts::OS);
+        if cfg!(target_os = "linux") {
+            assert_eq!(listed.len(), COMMANDS.len() + 1);
+            assert!(listed.contains(&"bridge".to_owned()));
+            assert!(run_options.contains("--agent-endpoint"));
+        } else {
+            // Off Linux, bridge and --agent-endpoint are refused, so they are not listed.
+            assert_eq!(listed.len(), COMMANDS.len());
+            assert!(!listed.contains(&"bridge".to_owned()));
+            assert!(!run_options.contains("--agent-endpoint"));
+        }
+        assert_eq!(
+            help["runCommands"].as_array().unwrap().len(),
+            RUN_COMMANDS.len()
+        );
+        assert_eq!(
+            help["environment"],
+            json!([STORE_PASSPHRASE, ACCOUNT_PASSWORD])
+        );
+        // The prose usage names every command and option of the tables.
+        for c in COMMANDS.iter().chain(std::iter::once(&BRIDGE)) {
+            let path = c.path.join(" ");
+            assert!(USAGE.contains(&path), "{path}");
+            for o in c.options {
+                assert!(USAGE.contains(o.flag), "{path} {}", o.flag);
+            }
+        }
+        assert!(USAGE.contains("--help --json"));
+    }
+
+    /// Every command in run's table is reached by the owner's parser, and no other word
+    /// is; the machine channel takes exactly the table's machine commands.
+    #[tokio::test]
+    async fn the_run_table_is_what_both_inputs_accept() {
+        let line = |c: &RunCommand| {
+            std::iter::once(c.name)
+                .chain(c.args.iter().map(|a| match *a {
+                    "<n>" | "<revision>" | "<minutes>" | "<asks>" | "[minutes]" => "1",
+                    _ => "synthetic",
+                }))
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        for c in RUN_COMMANDS {
+            let input: &'static str = Box::leak(format!("{}\n", line(c)).into_boxed_str());
+            let mut t = terminal(input);
+            let _ = t.next().await;
+            assert!(
+                !printed(&t).contains("Not a command"),
+                "{}: {}",
+                c.name,
+                printed(&t)
+            );
+        }
+        // Positive control: a word that is not in the table.
+        let mut t = terminal("frobnicate\n");
+        assert!(t.next().await.is_none());
+        assert!(printed(&t).contains("Not a command"));
+        // The machine channel.
+        for c in RUN_COMMANDS {
+            let input: &'static str = Box::leak(format!("{}\n", line(c)).into_boxed_str());
+            let (mut t, _owner, answers) = two_inputs(input);
+            // A line that gives no command leaves next() waiting on the owner's input.
+            let got = tokio::time::timeout(std::time::Duration::from_millis(300), t.next()).await;
+            let refused = answers.text().contains("Refused on standard input");
+            assert_eq!(
+                !refused,
+                c.machine,
+                "{}: got a command: {} {}",
+                c.name,
+                matches!(got, Ok(Some(_))),
+                answers.text()
+            );
+        }
+        // `help` prints the table.
+        let mut t = terminal("help\n");
+        let _ = t.next().await;
+        for c in RUN_COMMANDS {
+            assert!(
+                printed(&t).contains(&format!("\n  {}", c.name)),
+                "{}",
+                c.name
+            );
+        }
+    }
+
     #[tokio::test]
     async fn the_machine_input_reads_listings_only() {
         use tokio::io::AsyncWriteExt;
