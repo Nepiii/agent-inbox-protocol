@@ -605,3 +605,71 @@ fn a_headless_run_with_unread_output_still_stops_at_once() {
     assert!(!socket.exists(), "the endpoint's socket was left behind");
     drop(stdin);
 }
+
+/// An agent endpoint whose socket path is too long for a socket address is refused at
+/// once (exit 1), before the store is opened or any secret is asked for, and nothing is
+/// created for it. Control: the same run with a short endpoint path goes on to the store,
+/// whose passphrase is not set here (exit 3).
+#[test]
+fn an_endpoint_path_too_long_is_refused_before_any_secret() {
+    let relay = &relay().base;
+    let id = std::process::id();
+    let d = dir("machine-long-ep");
+    let s = secrets("long-ep");
+    let r = run(
+        &[
+            "--json",
+            "--non-interactive",
+            "--dir",
+            &d,
+            "init",
+            "--relay",
+            relay,
+            "--user",
+            &format!("machine-long-ep-{id}"),
+        ],
+        &env_of(&s),
+        "",
+    );
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    let root = scratch("long-ep-dir");
+    let run_on = |endpoint: &Path| {
+        let out = Command::new("setsid")
+            .args([
+                BIN,
+                "--dir",
+                &d,
+                "run",
+                "--agent-endpoint",
+                endpoint.to_str().unwrap(),
+            ])
+            .env_remove("AGENT_INBOX_STORE_PASSPHRASE")
+            .env_remove("AGENT_INBOX_ACCOUNT_PASSWORD")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        (
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+
+    let long = root.join("e".repeat(100));
+    let (code, stderr) = run_on(&long);
+    assert_eq!(code, Some(1), "{stderr}");
+    assert!(
+        stderr.contains("the agent endpoint was not started"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("at most 107 fit"), "{stderr}");
+    assert!(
+        !stderr.contains("is not set"),
+        "a secret was asked for: {stderr}"
+    );
+    assert!(!long.exists(), "the endpoint directory was created");
+
+    let short = root.join("ep");
+    let (code, stderr) = run_on(&short);
+    assert_eq!(code, Some(3), "control: {stderr}");
+    assert!(stderr.contains("is not set"), "control: {stderr}");
+}

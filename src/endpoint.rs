@@ -53,6 +53,26 @@ type BeforeWrite = Option<Arc<dyn Fn(&'static str) + Send + Sync>>;
 
 /// The socket's name inside the endpoint directory.
 pub const SOCKET_NAME: &str = "inbox.sock";
+/// The longest socket path a Unix socket address holds on Linux (108 bytes, with the
+/// closing NUL).
+pub const MAX_SOCKET_PATH: usize = 107;
+
+/// The socket path `dir` gives, if it fits a socket address. `run` checks this first,
+/// before the store is opened or any secret is asked for, so that an endpoint that could
+/// never be served costs nothing.
+pub fn socket_path(dir: &Path) -> Result<PathBuf, String> {
+    let absolute = std::path::absolute(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let socket = absolute.join(SOCKET_NAME);
+    let length = socket.as_os_str().len();
+    if length > MAX_SOCKET_PATH {
+        return Err(format!(
+            "{}: the socket path is {length} bytes, and at most {MAX_SOCKET_PATH} fit. \
+             Choose a shorter directory.",
+            socket.display()
+        ));
+    }
+    Ok(socket)
+}
 /// The longest line accepted from a bridge.
 pub const MAX_LINE: usize = 64 * 1024;
 /// The most sessions at once; a further connection is closed with nothing sent.
@@ -565,6 +585,27 @@ fn result(reply: AgentReply) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 107 bytes fit, 108 do not; a relative directory is measured as its absolute path.
+    #[test]
+    fn a_socket_path_must_fit_a_socket_address() {
+        let fits = format!(
+            "/{}",
+            "a".repeat(MAX_SOCKET_PATH - 1 - SOCKET_NAME.len() - 1)
+        );
+        let socket = socket_path(Path::new(&fits)).unwrap();
+        assert_eq!(socket.as_os_str().len(), MAX_SOCKET_PATH);
+        let over = format!("{fits}b");
+        let refused = socket_path(Path::new(&over)).unwrap_err();
+        assert!(
+            refused.contains("108 bytes, and at most 107 fit"),
+            "{refused}"
+        );
+        let here = std::env::current_dir().unwrap();
+        let relative = "c".repeat(MAX_SOCKET_PATH);
+        assert!(here.join(&relative).as_os_str().len() > MAX_SOCKET_PATH);
+        assert!(socket_path(Path::new(&relative)).is_err());
+    }
     use crate::requester::Statement;
 
     #[test]

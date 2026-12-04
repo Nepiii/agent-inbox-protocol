@@ -661,6 +661,18 @@ async fn run_with_extras<R: AsyncBufRead + Unpin, W: Write + Clone + 'static>(
     endpoint: Option<&Path>,
     extras: RunExtras,
 ) -> Result<(), Failure> {
+    // An agent endpoint that could not be served is refused first, before the store is
+    // opened or any secret is asked for.
+    if let Some(endpoint) = endpoint {
+        #[cfg(target_os = "linux")]
+        crate::endpoint::socket_path(endpoint)
+            .map_err(|e| Failure::refused(format!("the agent endpoint was not started: {e}")))?;
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = endpoint;
+            return fail("the agent endpoint is available on Linux only");
+        }
+    }
     // The directory is checked and locked before any of its files is read.
     let claimed = Claimed::new(dir, false)?;
     let dir = claimed.dir().to_owned();
