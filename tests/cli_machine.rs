@@ -397,6 +397,45 @@ fn init_and_pairing_as_json_and_the_store_codes() {
             .starts_with("pairing-"),
         "{confirmed}"
     );
+    // Each result has exactly the fields that --help --json declares for its command.
+    let help = run(&["--help", "--json"], &[], "");
+    assert_eq!(help.code, 0, "{}", help.stderr);
+    let help: Value = serde_json::from_str(help.stdout.trim()).unwrap();
+    // On Linux, the real program lists bridge and run's --agent-endpoint (macOS leaves
+    // them out: scripts/macos-check.sh checks that on the macOS build).
+    assert_eq!(help["platform"], "linux");
+    assert!(help["commands"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|c| c["path"] == serde_json::json!(["bridge"])));
+    assert!(help.to_string().contains("--agent-endpoint"));
+    let declared = |path: &[&str]| -> Vec<String> {
+        let c = help["commands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["path"] == serde_json::json!(path))
+            .unwrap_or_else(|| panic!("{path:?} is not in --help --json"));
+        let mut fields: Vec<String> = c["json"]["ok"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| f.as_str().unwrap().to_owned())
+            .collect();
+        fields.sort();
+        fields
+    };
+    let keys = |v: &Value| {
+        let mut k: Vec<String> = v.as_object().unwrap().keys().cloned().collect();
+        k.sort();
+        k
+    };
+    let first_init: Value = serde_json::from_str(outputs[0].stdout.trim()).unwrap();
+    assert_eq!(keys(&first_init), declared(&["init"]));
+    assert_eq!(keys(&invite_json), declared(&["pair", "invite"]));
+    assert_eq!(keys(&accepted), declared(&["pair", "accept"]));
+    assert_eq!(keys(&confirmed), declared(&["pair", "confirm"]));
     outputs.extend([invite, accept, confirm]);
 
     // 3: a passphrase that does not open the store.
