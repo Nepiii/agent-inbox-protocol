@@ -467,6 +467,30 @@ A reply is an A2A `Task` ([example](examples/reply.json),
 ### 8.4 Approval
 
 - A1. The owner is shown the complete reply that will be sent: text and provenance.
+  The owner is also shown the question it answers, so that the decision is informed:
+  - The question is the request's text parts exactly as admitted. It is shown only on
+    the owner's explicit request to see the reply, as untrusted data from the peer:
+    labelled as such, set apart from the reply and the agent's own labels, each part
+    on its own line in double quotes. Inside the quotes a backslash is written `\\`, a
+    quote `\"`, and every control character (Cc), format character (Cf), line or
+    paragraph separator (Zl, Zp), space separator other than U+0020 (Zs) and
+    default-ignorable code point (Unicode 15.0) is written as `\u{…}`. So every part,
+    the empty part included, has its own form and can be read back exactly.
+    Characters that merely look alike are not told apart. Showing the question changes
+    nothing in the rule decision or the scope (R4).
+  - The question is kept only in memory, with the held item, and only within bounds:
+    at most 16 parts and 4000 characters as written above, checked as it is read. A
+    question over either bound is not kept at all, only the fact that it was too long.
+    At most 64 held items keep their question at a time, whatever its size (an empty
+    question counts as one); so at most 64 questions, 1024 parts and 256,000 characters
+    as written are kept. Past that, a newly held item keeps only the fact that its
+    question was not kept. A question is discarded with its item (sent, declined,
+    expired, revoked or at stop), which gives its place back. It is never written to the store, an
+    approval record, an alert, a listing, an error or a log, and nothing new is sent.
+    Once shown, it is on the owner's terminal; the terminal's scrollback and any
+    recording of the session are outside the program.
+  - A reply whose question was not kept cannot be approved; the owner can still decline
+    it. A display that was not written completely does not count as shown.
 - A2. On approval the agent writes a local approval record
   ([example](examples/approval-record.json)) with the request ID, `pairingId`, type,
   project, decision and `replySha256`: SHA-256 over the reply `task` object serialised
