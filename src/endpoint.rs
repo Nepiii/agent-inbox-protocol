@@ -756,7 +756,8 @@ fn result(reply: AgentReply) -> Value {
 mod tests {
     use super::*;
 
-    /// 107 bytes fit, 108 do not; a relative directory is measured as its absolute path.
+    /// `MAX_SOCKET_PATH` bytes fit (107 on Linux, 103 on macOS), one more does not; a
+    /// relative directory is measured as its absolute path.
     #[test]
     fn a_socket_path_must_fit_a_socket_address() {
         let fits = format!(
@@ -769,7 +770,10 @@ mod tests {
         let refused = socket_path(Path::new(&over)).unwrap_err();
         assert_eq!(
             refused,
-            "its socket path would be 108 bytes, and at most 107 fit. Choose a shorter directory."
+            format!(
+                "its socket path would be {} bytes, and at most {MAX_SOCKET_PATH} fit. Choose a shorter directory.",
+                MAX_SOCKET_PATH + 1
+            )
         );
         // A relative directory is measured as the absolute path the socket gets: here the
         // relative part alone fits, and the working directory's prefix is what crosses.
