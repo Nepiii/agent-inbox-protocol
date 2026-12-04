@@ -1,6 +1,6 @@
 """Runs a program on a pseudo-terminal, which becomes its controlling terminal, for the
-tests (#71). SIGTERM and SIGINT sent to the bridge are passed on to the program, and the
-bridge ends with the program's exit status. The terminal has echo off.
+tests (#71). SIGTERM and SIGINT sent to the bridge are passed on to the program; a second one
+kills the program (SIGKILL). The bridge ends with the program's exit status. The terminal has echo off.
 
 Two modes:
 - default: the terminal is also the program's standard input and output. What the test
@@ -57,9 +57,17 @@ if separate:
     os.set_blocking(in_w, False)
 
 
+signals = 0
+
+
 def forward(signum, _frame):
+    """Passes the signal on to the program. A second one (SIGTERM or SIGINT) kills the
+    program: the tests' last resort for a program that does not stop, confined to the one
+    process this bridge forked."""
+    global signals
+    signals += 1
     try:
-        os.kill(pid, signum)
+        os.kill(pid, signal.SIGKILL if signals > 1 else signum)
     except ProcessLookupError:
         pass
 
