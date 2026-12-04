@@ -511,3 +511,91 @@ fn init_and_pairing_as_json_and_the_store_codes() {
     }
     let _ = (Path::new(&a), Path::new(&b));
 }
+
+/// With no controlling terminal (setsid) and standard output never read, run never waits
+/// for it (#71): its own notices and the machine answers go through one bounded buffer,
+/// so with that output full and the machine input flooded, the first SIGTERM still ends
+/// run at once (exit 0), and its agent endpoint's socket is removed.
+#[test]
+fn a_headless_run_with_unread_output_still_stops_at_once() {
+    let relay = &relay().base;
+    let id = std::process::id();
+    let d = dir("machine-headless");
+    let s = secrets("headless");
+    let r = run(
+        &[
+            "--json",
+            "--non-interactive",
+            "--dir",
+            &d,
+            "init",
+            "--relay",
+            relay,
+            "--user",
+            &format!("machine-headless-{id}"),
+        ],
+        &env_of(&s),
+        "",
+    );
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    std::fs::write(
+        Path::new(&d).join("templates.json"),
+        serde_json::to_vec(&example("templates")).unwrap(),
+    )
+    .unwrap();
+    let endpoint = scratch("machine-headless-ep").join("ep");
+    let socket = endpoint.join("inbox.sock");
+    let mut held = Command::new("setsid")
+        .args([
+            BIN,
+            "--dir",
+            &d,
+            "run",
+            "--agent-endpoint",
+            endpoint.to_str().unwrap(),
+        ])
+        .env_remove("AGENT_INBOX_STORE_PASSPHRASE")
+        .env_remove("AGENT_INBOX_ACCOUNT_PASSWORD")
+        .envs(env_of(&s))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped()) // never read
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let start = std::time::Instant::now();
+    while !socket.exists() {
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(60),
+            "the endpoint did not start"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    // Far more answers than standard output's pipe and the buffer hold.
+    let mut stdin = held.stdin.take().unwrap();
+    for _ in 0..3000 {
+        if stdin.write_all(b"help\n").is_err() {
+            break;
+        }
+    }
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    assert!(held.try_wait().unwrap().is_none(), "run ended by itself");
+    let start = std::time::Instant::now();
+    assert!(Command::new("kill")
+        .args(["-TERM", &held.id().to_string()])
+        .status()
+        .unwrap()
+        .success());
+    loop {
+        if let Some(status) = held.try_wait().unwrap() {
+            assert!(status.success(), "run ended with {status}");
+            break;
+        }
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(10),
+            "the first SIGTERM did not stop a headless run with its output full"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(!socket.exists(), "the endpoint's socket was left behind");
+    drop(stdin);
+}

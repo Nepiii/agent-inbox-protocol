@@ -182,9 +182,13 @@ async fn command(args: &[String], secrets: EnvOrTerminal) -> Result<(), Failure>
                 Some((input, output)) => {
                     cli::run_program(&dir, &mut secrets, input, output, endpoint, extras).await?
                 }
+                // Without one, run's own output (notices only: nothing can be shown for a
+                // decision then) goes to standard output too, through the same bounded
+                // buffer as the machine answers, and never waits for it.
                 None => {
                     let never = tokio::io::BufReader::new(NoInput);
-                    cli::run_program(&dir, &mut secrets, never, Stdout, endpoint, extras).await?
+                    let output = HeadlessOut::new();
+                    cli::run_program(&dir, &mut secrets, never, output, endpoint, extras).await?
                 }
             }
         }
@@ -290,11 +294,32 @@ fn stop_on_signal() -> tokio::sync::oneshot::Receiver<()> {
     stop
 }
 
-/// The machine input's answers, on standard output, without ever holding up run: each
-/// flushed line goes to a bounded buffer (64 lines) that a thread of its own writes out.
-/// If the buffer is full (standard output is not being read) or the writer has stopped,
-/// the line is refused with an error, and run closes the machine channel. A thread blocked
-/// on a full pipe does not hold up the program's exit.
+/// Everything run writes to standard output goes through one bounded buffer (64 lines)
+/// that a thread of its own writes out, in order; nothing on run's side ever waits for it.
+/// A thread blocked on a full pipe does not hold up the program's exit.
+fn stdout_lines() -> std::sync::mpsc::SyncSender<Vec<u8>> {
+    static LINES: std::sync::OnceLock<std::sync::mpsc::SyncSender<Vec<u8>>> =
+        std::sync::OnceLock::new();
+    LINES
+        .get_or_init(|| {
+            let (lines, queued) = std::sync::mpsc::sync_channel::<Vec<u8>>(64);
+            std::thread::spawn(move || {
+                use std::io::Write;
+                let mut out = std::io::stdout();
+                for line in queued {
+                    if out.write_all(&line).and_then(|()| out.flush()).is_err() {
+                        break;
+                    }
+                }
+            });
+            lines
+        })
+        .clone()
+}
+
+/// The machine input's answers, on standard output (through [`stdout_lines`]). If the
+/// buffer is full (standard output is not being read) or the writer has stopped, the
+/// line is refused with an error, and run closes the machine channel.
 struct MachineOut {
     line: Vec<u8>,
     lines: std::sync::mpsc::SyncSender<Vec<u8>>,
@@ -302,20 +327,72 @@ struct MachineOut {
 
 impl MachineOut {
     fn new() -> Self {
-        let (lines, queued) = std::sync::mpsc::sync_channel::<Vec<u8>>(64);
-        std::thread::spawn(move || {
-            use std::io::Write;
-            let mut out = std::io::stdout();
-            for line in queued {
-                if out.write_all(&line).and_then(|()| out.flush()).is_err() {
-                    break;
-                }
-            }
-        });
         Self {
             line: Vec::new(),
-            lines,
+            lines: stdout_lines(),
         }
+    }
+}
+
+/// run's own output when there is no controlling terminal: notices, on standard output
+/// (through [`stdout_lines`]). It never waits: a line the buffer cannot take is dropped
+/// and counted, and once there is room again one line says how many were dropped.
+#[derive(Clone)]
+struct HeadlessOut {
+    line: Vec<u8>,
+    lines: std::sync::mpsc::SyncSender<Vec<u8>>,
+    dropped: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl HeadlessOut {
+    fn new() -> Self {
+        Self {
+            line: Vec::new(),
+            lines: stdout_lines(),
+            dropped: Default::default(),
+        }
+    }
+}
+
+impl HeadlessOut {
+    /// Hands one line to the buffer without waiting; drops and counts it if it is full.
+    fn send(&mut self, line: Vec<u8>) {
+        use std::sync::atomic::Ordering::SeqCst;
+        let dropped = self.dropped.load(SeqCst);
+        if dropped > 0 {
+            let note = format!(
+                "({dropped} line(s) of output were dropped: standard output was not being read.)\n"
+            );
+            if self.lines.try_send(note.into_bytes()).is_err() {
+                self.dropped.fetch_add(1, SeqCst);
+                return;
+            }
+            self.dropped.fetch_sub(dropped, SeqCst);
+        }
+        if self.lines.try_send(line).is_err() {
+            self.dropped.fetch_add(1, SeqCst);
+        }
+    }
+}
+
+impl std::io::Write for HeadlessOut {
+    /// Each complete line goes out as soon as it is written (not only on flush), as a
+    /// direct write to standard output would.
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.line.extend_from_slice(bytes);
+        while let Some(end) = self.line.iter().position(|b| *b == b'\n') {
+            let rest = self.line.split_off(end + 1);
+            let line = std::mem::replace(&mut self.line, rest);
+            self.send(line);
+        }
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        let line = std::mem::take(&mut self.line);
+        if !line.is_empty() {
+            self.send(line);
+        }
+        Ok(())
     }
 }
 
@@ -332,18 +409,5 @@ impl std::io::Write for MachineOut {
                 "standard output is not being read",
             )
         })
-    }
-}
-
-/// Standard output as a value that can be handed to two writers.
-#[derive(Clone)]
-struct Stdout;
-
-impl std::io::Write for Stdout {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        std::io::stdout().write(bytes)
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        std::io::stdout().flush()
     }
 }
