@@ -572,7 +572,7 @@ async fn nothing_is_asked_of_the_relay_before_the_store_is_checked_locked_and_cl
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o770)).unwrap();
         let refused = cli::pair_invite(&dir, 10, &mut &owner).await;
-        assert!(matches!(&refused, Err(Failure(why)) if why.contains("must be mode 700")));
+        assert!(matches!(&refused, Err(Failure(why, _)) if why.contains("must be mode 700")));
         assert!(!contacted(&listener), "an unsafe store led to a relay call");
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
@@ -583,7 +583,7 @@ async fn nothing_is_asked_of_the_relay_before_the_store_is_checked_locked_and_cl
         cli::pair_invite(&dir, 10, &mut &owner).await.map(drop),
         cli::run(&dir, &mut &owner, &b""[..], Screen::default()).await,
     ] {
-        assert!(matches!(&refused, Err(Failure(why)) if why.contains("already open")));
+        assert!(matches!(&refused, Err(Failure(why, _)) if why.contains("already open")));
     }
     assert!(!contacted(&listener), "a store in use led to a relay call");
     drop(holder);
@@ -660,7 +660,7 @@ impl Secrets for &PassphraseOnly {
     fn get(&mut self, secret: Secret) -> Result<String, Failure> {
         match secret {
             Secret::StorePassphrase => Ok(self.0.clone()),
-            Secret::AccountPassword => Err(Failure("no relay password available".into())),
+            Secret::AccountPassword => Err(Failure::secret("no relay password available")),
         }
     }
 }

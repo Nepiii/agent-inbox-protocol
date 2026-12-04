@@ -37,7 +37,7 @@ use crate::{
     release::{AlertSurface, HeldSummary, ItemKey, Released},
     requester::{GrantEnd, GrantSpec},
     transport::Method,
-    Acceptance, Agent, HttpTransport, Invite, Transport, TransportError,
+    Acceptance, Agent, AgentError, HttpTransport, Invite, Transport, TransportError,
 };
 
 /// Name of the environment variable a secret manager may set for the store passphrase.
@@ -47,19 +47,52 @@ pub const ACCOUNT_PASSWORD: &str = "AGENT_INBOX_ACCOUNT_PASSWORD";
 
 const CS: &str = "/_matrix/client/v3";
 
-/// What goes wrong in a command, as the user is told. Never contains reply, fact or
-/// question text, a passphrase, a password or a token.
+/// What goes wrong in a command, as the user is told, and its class, which is the
+/// program's exit code. Never contains reply, fact or question text, a passphrase, a
+/// password or a token.
 #[derive(Debug)]
-pub struct Failure(pub String);
+pub struct Failure(pub String, pub Exit);
 
-impl<E: std::error::Error> From<E> for Failure {
+/// The class of a failure: the program's exit code (0 is success). Stable for scripts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Exit {
+    /// Refused: a usage error, input that is not valid, or a rule.
+    Refused = 1,
+    /// The relay (or another needed service) could not be reached.
+    Unavailable = 2,
+    /// A secret is missing, empty, not valid text, or does not open the store.
+    Secret = 3,
+    /// The store is in use by another process (one writer per store).
+    Busy = 4,
+}
+
+impl Failure {
+    pub fn refused(text: impl Into<String>) -> Self {
+        Self(text.into(), Exit::Refused)
+    }
+    pub fn secret(text: impl Into<String>) -> Self {
+        Self(text.into(), Exit::Secret)
+    }
+}
+
+impl<E: std::error::Error + 'static> From<E> for Failure {
     fn from(e: E) -> Self {
-        Self(e.to_string())
+        let any: &dyn std::any::Any = &e;
+        let exit = match any.downcast_ref::<AgentError>() {
+            Some(AgentError::StorePassphrase) => Exit::Secret,
+            Some(AgentError::StoreBusy) => Exit::Busy,
+            Some(AgentError::Transport(TransportError::Unreachable(_))) => Exit::Unavailable,
+            _ => match any.downcast_ref::<TransportError>() {
+                Some(TransportError::Unreachable(_)) => Exit::Unavailable,
+                _ => Exit::Refused,
+            },
+        };
+        Self(e.to_string(), exit)
     }
 }
 
 fn fail<T>(text: impl Into<String>) -> Result<T, Failure> {
-    Err(Failure(text.into()))
+    Err(Failure::refused(text))
 }
 
 // ---- secrets ----------------------------------------------------------------------------
@@ -101,6 +134,8 @@ pub trait Secrets {
 pub struct EnvOrTerminal {
     /// What the environment held for each secret, taken out of it at once.
     injected: [(Secret, Option<Result<String, Failure>>); 2],
+    /// Never open the terminal: a secret not in the environment fails at once.
+    non_interactive: bool,
 }
 
 impl EnvOrTerminal {
@@ -117,11 +152,12 @@ impl EnvOrTerminal {
                 std::env::remove_var(secret.variable());
             }
             value.map(|value| match value.into_string() {
-                Ok(text) if text.is_empty() => {
-                    Err(Failure(format!("{} is set but empty", secret.variable())))
-                }
+                Ok(text) if text.is_empty() => Err(Failure::secret(format!(
+                    "{} is set but empty",
+                    secret.variable()
+                ))),
                 Ok(text) => Ok(text),
-                Err(_) => Err(Failure(format!(
+                Err(_) => Err(Failure::secret(format!(
                     "{} is set but is not valid text",
                     secret.variable()
                 ))),
@@ -132,7 +168,15 @@ impl EnvOrTerminal {
                 (Secret::StorePassphrase, take(Secret::StorePassphrase)),
                 (Secret::AccountPassword, take(Secret::AccountPassword)),
             ],
+            non_interactive: false,
         }
+    }
+
+    /// From now on, never opens the terminal (#71, `--non-interactive`): a secret that
+    /// is not in the environment is refused at once, by its variable's name.
+    pub fn non_interactive(mut self) -> Self {
+        self.non_interactive = true;
+        self
     }
 }
 
@@ -144,25 +188,31 @@ impl Secrets for EnvOrTerminal {
             .injected
             .iter()
             .find_map(|(kind, injected)| match injected {
-                Some(Err(Failure(why))) if *kind == secret => Some(why.clone()),
+                Some(Err(Failure(why, _))) if *kind == secret => Some(why.clone()),
                 _ => None,
             });
         if let Some(why) = malformed {
-            return Err(Failure(why));
+            return Err(Failure::secret(why));
         }
         if let Some((_, slot)) = self.injected.iter_mut().find(|(kind, _)| *kind == secret) {
             if let Some(Ok(value)) = slot.take() {
                 return Ok(value);
             }
         }
+        if self.non_interactive {
+            return Err(Failure::secret(format!(
+                "{} is not set, and nothing is asked in non-interactive mode",
+                secret.variable()
+            )));
+        }
         let typed = prompt_without_echo(secret.prompt()).map_err(|_| {
-            Failure(format!(
+            Failure::secret(format!(
                 "no terminal to ask on, and {} is not set",
                 secret.variable()
             ))
         })?;
         if typed.is_empty() {
-            return Err(Failure(format!(
+            return Err(Failure::secret(format!(
                 "nothing was typed for the {}",
                 secret.prompt().trim_end_matches(": ").to_lowercase()
             )));
@@ -230,10 +280,11 @@ pub struct Config {
 
 fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T, Failure> {
     let name = path.file_name().unwrap_or_default().to_string_lossy();
-    let bytes = std::fs::read(path).map_err(|e| Failure(format!("{name} cannot be read: {e}")))?;
+    let bytes =
+        std::fs::read(path).map_err(|e| Failure::refused(format!("{name} cannot be read: {e}")))?;
     // The parser's message is not passed on: for a facts file it could quote a record.
     serde_json::from_slice(&bytes).map_err(|e| {
-        Failure(format!(
+        Failure::refused(format!(
             "{name} is not valid (line {}, column {})",
             e.line(),
             e.column()
@@ -403,7 +454,9 @@ pub async fn init(
     let passphrase = secrets.get(Secret::StorePassphrase)?;
     let password = secrets.get(Secret::AccountPassword)?;
     if passphrase.is_empty() || password.is_empty() {
-        return fail("the passphrase and the password must not be empty");
+        return Err(Failure::secret(
+            "the passphrase and the password must not be empty",
+        ));
     }
     let anonymous = HttpTransport::new(relay, "")?;
     let path = format!("{CS}/register");
@@ -563,7 +616,8 @@ async fn run_with<R: AsyncBufRead + Unpin, W: Write + Clone + 'static>(
     // read: due ciphertext is deleted even if one of them is broken.
     let local = Session::load(claimed, secrets).await?;
     let rules: Vec<Rule> = read_json(&dir.join("rules.json"))?;
-    let rules = RuleTable::new(rules).map_err(|_| Failure("rules.json has a rule twice".into()))?;
+    let rules =
+        RuleTable::new(rules).map_err(|_| Failure::refused("rules.json has a rule twice"))?;
     let records: Value = read_json(&dir.join("facts.json"))?;
     let (facts, rejected) = load_facts(&records);
     let markers = MarkerStore::open(&dir.join("markers.json"))?;
@@ -626,8 +680,10 @@ async fn run_with<R: AsyncBufRead + Unpin, W: Write + Clone + 'static>(
             {
                 // SAFETY: `geteuid` has no preconditions and cannot fail.
                 let me = unsafe { libc::geteuid() };
-                let (served, calls) = crate::endpoint::Endpoint::serve(endpoint, me)
-                    .map_err(|e| Failure(format!("the agent endpoint was not started: {e}")))?;
+                let (served, calls) =
+                    crate::endpoint::Endpoint::serve(endpoint, me).map_err(|e| {
+                        Failure::refused(format!("the agent endpoint was not started: {e}"))
+                    })?;
                 let _ = writeln!(output, "{}", crate::endpoint::NO_ISOLATION);
                 let _ = writeln!(
                     output,
@@ -1274,7 +1330,17 @@ Usage: agent-inbox --dir <directory> <command>
 The store passphrase and the relay account password are asked for on the terminal.
 A secret manager may instead put them into this process's environment as
 AGENT_INBOX_STORE_PASSPHRASE and AGENT_INBOX_ACCOUNT_PASSWORD. They are not accepted
-as arguments and are not read from files.";
+as arguments and are not read from files.
+
+For scripts (init and pair; not run yet):
+  --json              the result as one JSON object on standard output; a failure as
+                      one JSON object on standard error. This is the owner's own
+                      automation: it names the account and the pairing; it is not for an
+                      agent requester.
+  --non-interactive   never opens the terminal: a secret that is not in the environment
+                      is refused at once, by name.
+Exit codes: 0 done, 1 refused (usage, input, rule), 2 relay unreachable, 3 secret
+missing or wrong, 4 store in use by another process.";
 
 /// `agent-inbox bridge --socket <path> --owner-uid <n>`: the agent harness's MCP
 /// bridge (agent requester section 4). It takes nothing else: no `--dir`, no secret.
@@ -1294,7 +1360,7 @@ pub fn parse_bridge(args: &[String]) -> Result<(PathBuf, u32), Failure> {
                     owner = Some(
                         value
                             .parse::<u32>()
-                            .map_err(|_| Failure("--owner-uid is a number".into()))?,
+                            .map_err(|_| Failure::refused("--owner-uid is a number"))?,
                     );
                 }
             }
@@ -1332,16 +1398,53 @@ pub enum Invocation {
 
 /// Parses the arguments after the program name. Anything that looks like a secret on
 /// the command line is refused rather than used.
-pub fn parse(args: &[String]) -> Result<(PathBuf, Invocation), Failure> {
+/// How a command talks to its caller (#71): `--json` prints the result as one JSON object
+/// on standard output (messages go to standard error), and `--non-interactive` never opens
+/// the terminal: no prompt, and a secret that is not in the environment fails at once.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Mode {
+    pub json: bool,
+    pub non_interactive: bool,
+}
+
+/// The mode the arguments ask for, by exactly the rules of [`parse`] (a valued option's
+/// value is never an option), also when the arguments are otherwise refused: `main` uses
+/// it to print a failure as JSON or as text.
+pub fn requested_mode(args: &[String]) -> Mode {
+    let mut mode = Mode::default();
+    let mut rest = args.iter().peekable();
+    while let Some(arg) = rest.next() {
+        match arg.as_str() {
+            "--json" => mode.json = true,
+            "--non-interactive" => mode.non_interactive = true,
+            "--dir" | "--relay" | "--user" | "--device" | "--minutes" | "--agent-endpoint"
+                if rest.peek().is_some_and(|v| !v.starts_with("--")) =>
+            {
+                rest.next();
+            }
+            _ => {}
+        }
+    }
+    mode
+}
+
+pub fn parse(args: &[String]) -> Result<(PathBuf, Invocation, Mode), Failure> {
     let mut dir = None;
     let mut options = std::collections::BTreeMap::new();
     let mut words = Vec::new();
+    let mut mode = Mode::default();
     let mut rest = args.iter();
     while let Some(arg) = rest.next() {
         match arg.as_str() {
+            "--json" => mode.json = true,
+            "--non-interactive" => mode.non_interactive = true,
             "--dir" | "--relay" | "--user" | "--device" | "--minutes" | "--agent-endpoint" => {
-                let Some(value) = rest.next() else {
-                    return fail(format!("{arg} needs a value"));
+                // A value never starts with "--": otherwise a missing value would take
+                // the next option (--json, --non-interactive) as data and lose it.
+                let Some(value) = rest.next().filter(|v| !v.starts_with("--")) else {
+                    return fail(format!(
+                        "{arg} needs a value (a value cannot start with --; for such a path, write ./--name)"
+                    ));
                 };
                 if arg == "--dir" {
                     dir = Some(PathBuf::from(value));
@@ -1377,12 +1480,16 @@ pub fn parse(args: &[String]) -> Result<(PathBuf, Invocation), Failure> {
             minutes: match take("--minutes") {
                 Some(m) => m
                     .parse()
-                    .map_err(|_| Failure("--minutes is a number".into()))?,
+                    .map_err(|_| Failure::refused("--minutes is a number"))?,
                 None => 10,
             },
         },
         ["pair", "accept"] => Invocation::PairAccept,
         ["pair", "confirm"] => Invocation::PairConfirm,
+        ["run"] if mode.json || mode.non_interactive => {
+            // run's machine channel and its terminal-only owner decisions come next (#71).
+            return fail("--json and --non-interactive are not available for run yet");
+        }
         ["run"] => Invocation::Run {
             agent_endpoint: take("--agent-endpoint").map(PathBuf::from),
         },
@@ -1391,7 +1498,7 @@ pub fn parse(args: &[String]) -> Result<(PathBuf, Invocation), Failure> {
     if !options.is_empty() {
         return fail("an option was given that this command does not take");
     }
-    Ok((dir, invocation))
+    Ok((dir, invocation, mode))
 }
 
 #[cfg(test)]
@@ -1695,18 +1802,19 @@ mod tests {
                 ),
                 (
                     Secret::AccountPassword,
-                    Some(Err(Failure(format!(
+                    Some(Err(Failure::secret(format!(
                         "{} is set but is not valid text",
                         ACCOUNT_PASSWORD
                     )))),
                 ),
             ],
+            non_interactive: false,
         };
         assert_eq!(
             secrets.get(Secret::StorePassphrase).unwrap(),
             "synthetic-passphrase"
         );
-        let Failure(why) = secrets.get(Secret::AccountPassword).unwrap_err();
+        let Failure(why, _) = secrets.get(Secret::AccountPassword).unwrap_err();
         assert!(
             why.contains(ACCOUNT_PASSWORD) && !why.contains("synthetic"),
             "{why}"
@@ -1755,7 +1863,7 @@ mod tests {
             "--owner-uid 1000",
             "--socket s --owner-uid root",
         ] {
-            let Err(Failure(why)) = parse_bridge(&args(refused)) else {
+            let Err(Failure(why, _)) = parse_bridge(&args(refused)) else {
                 panic!("{refused} was accepted");
             };
             assert!(!why.contains("SYNTHETIC-SECRET"), "{why}");
@@ -1764,10 +1872,40 @@ mod tests {
 
     /// The command line has no place for a secret: unknown options are refused, and
     /// the refusal does not repeat a value given with one.
+    /// A missing value never takes the next option as data: `--dir --json ...` and
+    /// `--dir --non-interactive ...` are refused (not a directory named "--json"), for
+    /// every valued option, and the requested mode is read by the same rule.
+    #[test]
+    fn a_missing_value_never_takes_an_option() {
+        for line in [
+            "--dir --non-interactive init --relay http://127.0.0.1:9 --user synthetic",
+            "--dir --json init --relay http://127.0.0.1:9 --user synthetic",
+            "--dir a init --relay --json --user synthetic",
+            "--dir a init --relay http://127.0.0.1:9 --user --non-interactive",
+            "--dir a pair invite --minutes --json",
+            "--dir a run --agent-endpoint --json",
+        ] {
+            let Failure(message, exit) = parse(&args(line)).unwrap_err();
+            assert_eq!(exit, Exit::Refused, "{line}");
+            assert!(message.contains("needs a value"), "{line}: {message}");
+        }
+        // The mode main prints a failure in follows the same rule.
+        assert!(requested_mode(&args("--dir --json init")).json);
+        assert!(requested_mode(&args("--dir --non-interactive init")).non_interactive);
+        assert!(!requested_mode(&args("--dir a init")).json);
+        // A directory that starts with dashes is still possible, written as a path.
+        assert_eq!(
+            parse(&args("--dir ./--json run"))
+                .map(|(d, _, _)| d)
+                .unwrap(),
+            PathBuf::from("./--json")
+        );
+    }
+
     #[test]
     fn the_command_line_takes_no_secrets() {
         assert_eq!(
-            parse(&args("--dir a run")).unwrap(),
+            parse(&args("--dir a run")).map(|(d, i, _)| (d, i)).unwrap(),
             (
                 PathBuf::from("a"),
                 Invocation::Run {
@@ -1788,7 +1926,7 @@ mod tests {
             "--dir a --password synthetic-value run",
             "--dir a run -p",
         ] {
-            let Failure(message) = parse(&args(line)).unwrap_err();
+            let Failure(message, _) = parse(&args(line)).unwrap_err();
             assert!(
                 message.contains("secrets are never given as options"),
                 "{line}"
@@ -1806,7 +1944,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("facts.json");
         std::fs::write(&path, br#"[{"statement": "Invoice 7 is 120 euros" oops}]"#).unwrap();
-        let Failure(message) = read_json::<Value>(&path).unwrap_err();
+        let Failure(message, _) = read_json::<Value>(&path).unwrap_err();
         std::fs::remove_dir_all(&dir).unwrap();
         assert!(message.contains("facts.json") && message.contains("line 1"));
         assert!(!message.contains("Invoice"), "{message}");
