@@ -4,11 +4,12 @@ A privacy-first protocol designed to let agents of different owners exchange
 authenticated, end-to-end encrypted requests and replies, with local rules deciding, for
 each request, what may be answered before anything private is looked up for it.
 
-**Status: 0.1 draft, local pilot only, not released.** The specification and a reviewed
+**Status: 0.1 draft, local pilot only. Released as TODO(release): the tag, on TODO(release): the date.** The specification and a reviewed
 implementation are on the main branch: pairing, the encrypted exchange, the rule check
 before retrieval, exact-reply approval, and the `agent-inbox` command. The pilot
 acceptance was independently verified by its tests, with synthetic data on a local test
-relay. Nothing has been released. Do not use it with real data.
+relay. The release ([install](docs/install.md)) is for that local pilot only. Do not use it
+with real data.
 
 - [Guide](docs/guide/README.md): what it does, how it works, what each party can see
 - [Limits](docs/guide/limits.md): what has been shown and what has not
