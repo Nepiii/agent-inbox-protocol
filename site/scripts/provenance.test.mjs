@@ -63,6 +63,19 @@ test('every dist file must be accounted for', () => {
   assert.match(checkFileSet({ ...dist, 'og.png': 'changed' }, p, pub).join('\n'), /og\.png differs from public/);
 });
 
+test('a published schema is served only if listed, and only as its reviewed source', () => {
+  const p = clean();
+  const dist = { 'index.html': 'a', 'schemas/0.1/agent-tools.json': 'S' };
+  const listed = { 'schemas/0.1/agent-tools.json': 'S' };
+  assert.deepEqual(checkFileSet(dist, p, {}, listed), []);
+  assert.match(checkFileSet({ ...dist, 'schemas/0.1/unreviewed.json': 'U' }, p, {}, listed).join('\n'),
+               /schemas\/0\.1\/unreviewed\.json is not accounted for/);
+  assert.match(checkFileSet({ ...dist, 'schemas/0.1/agent-tools.json': 'other' }, p, {}, listed).join('\n'),
+               /agent-tools\.json differs from its published source/);
+  assert.match(checkFileSet({ 'index.html': 'a' }, p, {}, listed).join('\n'),
+               /agent-tools\.json is listed as published but was not built/);
+});
+
 test('sharp and its @img packages are not installed: nothing in the build can load them', async () => {
   const fs = await import('node:fs');
   const site = new URL('..', import.meta.url).pathname;

@@ -63,14 +63,16 @@ export function checkModules(provenance, buildOnlyPackages) {
   return problems;
 }
 
-const PAGE_OUTPUT = /(^|\/)index\.html$|^404\.html$|^sitemap-[a-z0-9-]+\.xml$|^(rss\.xml|robots\.txt|llms\.txt|llms-full\.txt|docs\/search\.json)$|^docs\/diagrams\/[a-z0-9-]+\.svg$|^schemas\/0\.1\/[a-z0-9-]+\.json$/;
+const PAGE_OUTPUT = /(^|\/)index\.html$|^404\.html$|^sitemap-[a-z0-9-]+\.xml$|^(rss\.xml|robots\.txt|llms\.txt|llms-full\.txt|docs\/search\.json)$|^docs\/diagrams\/[a-z0-9-]+\.svg$/;
 
 /**
  * Every file in dist must be accounted for: a client output of the bundler, a byte-for-byte
- * copy of a file in public/, or a page or route rendered by the site's own code. Anything
- * else (for example a package asset copied in by some other route) is a problem.
+ * copy of a file in public/, a byte-for-byte copy of a published repository source listed in
+ * src/lib/published-schemas.json (`publishedFiles`: dist path to the source's hash), or a
+ * page or route rendered by the site's own code. Anything else (for example a package asset
+ * copied in by some other route, or an unlisted schema) is a problem.
  */
-export function checkFileSet(distFiles, provenance, publicFiles) {
+export function checkFileSet(distFiles, provenance, publicFiles, publishedFiles = {}) {
   const emitted = new Set((provenance.client?.outputs ?? []).map(o => o.file));
   // CSS that Astro extracts during the prerender build is shipped under _astro/
   for (const o of provenance.prerender?.outputs ?? []) if (o.type === 'asset' && o.file.startsWith('_astro/')) emitted.add(o.file);
@@ -81,10 +83,28 @@ export function checkFileSet(distFiles, provenance, publicFiles) {
       if (publicFiles[rel] !== hash) problems.push(`${rel} differs from public/${rel}`);
       continue;
     }
+    if (publishedFiles[rel] !== undefined) {
+      if (publishedFiles[rel] !== hash) problems.push(`${rel} differs from its published source`);
+      continue;
+    }
     if (PAGE_OUTPUT.test(rel)) continue;
     problems.push(`${rel} is not accounted for (not a bundler output, a public/ file or a rendered page)`);
   }
+  for (const rel of Object.keys(publishedFiles)) {
+    if (distFiles[rel] === undefined) problems.push(`${rel} is listed as published but was not built`);
+  }
   return problems;
+}
+
+/** The published repository sources (src/lib/published-schemas.json): dist path to the
+ * SHA-256 of its source file, read from the repository (`repoRoot`). */
+export function publishedHashes(siteRoot, repoRoot) {
+  const list = JSON.parse(fs.readFileSync(path.join(siteRoot, 'src', 'lib', 'published-schemas.json'), 'utf8'));
+  const out = {};
+  for (const [rel, source] of Object.entries(list)) {
+    out[rel] = crypto.createHash('sha256').update(fs.readFileSync(path.join(repoRoot, source))).digest('hex');
+  }
+  return out;
 }
 
 export function hashTree(dir) {

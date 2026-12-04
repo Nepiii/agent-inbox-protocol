@@ -178,15 +178,8 @@
               "error": {
                 "enum": [
                   "inbox-unavailable",
-                  "invalid-call",
-                  "not-permitted",
-                  "invalid-input",
-                  "too-many-open",
-                  "unknown-handle"
+                  "invalid-call"
                 ]
-              },
-              "input": {
-                "type": "string"
               }
             }
           }
@@ -258,17 +251,34 @@
                 ]
               },
               "error": {
+                "const": "invalid-input"
+              },
+              "input": {
+                "type": "string"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "isolation",
+              "error"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "isolation": {
+                "enum": [
+                  "isolated",
+                  "none"
+                ]
+              },
+              "error": {
                 "enum": [
                   "inbox-unavailable",
                   "invalid-call",
                   "not-permitted",
-                  "invalid-input",
-                  "too-many-open",
-                  "unknown-handle"
+                  "too-many-open"
                 ]
-              },
-              "input": {
-                "type": "string"
               }
             }
           }
@@ -397,14 +407,8 @@
                 "enum": [
                   "inbox-unavailable",
                   "invalid-call",
-                  "not-permitted",
-                  "invalid-input",
-                  "too-many-open",
                   "unknown-handle"
                 ]
-              },
-              "input": {
-                "type": "string"
               }
             }
           }

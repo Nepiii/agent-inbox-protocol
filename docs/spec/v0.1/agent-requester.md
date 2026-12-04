@@ -241,8 +241,8 @@ The agent API is exactly these three tools. Each result carries
 `"isolation": "isolated" | "none"` (configuration A or C) and, on success, only the
 fields listed. Their input and result schemas are published as data in
 [schemas/agent-tools.json](schemas/agent-tools.json), in the form of an MCP `tools/list`
-result; the examples in [examples/agent-tools.json](examples/agent-tools.json) conform to
-it.
+result, intended to become the source of the bridge's own `tools/list`; the examples in
+[examples/agent-tools.json](examples/agent-tools.json) conform to it.
 
 | Tool | Input | Result |
 |---|---|---|
@@ -250,10 +250,12 @@ it.
 | `inbox_ask` | `grant`, `template`, `inputs` (an object: input name to value) | `handle`, `expiresAt` (the request's). |
 | `inbox_answer` | `handle` | `status`: `pending`, `answered`, `no-facts`, `refused`, `expired` or `uncertain`. With `answered`: `statements` (each `text` and `provenance` with `source`, `project`, `recordedAt`) and `untrusted: true`. |
 
-Errors are codes without payload: `inbox-unavailable`, `not-permitted` (no such grant
-for this caller, ended, expired, no ask left, pairing not active, template not in the
-grant), `invalid-input`, `too-many-open` (the owner's existing limit of open
-questions), and `unknown-handle`. `invalid-input` names the input only when the name is
+Errors are codes without payload: `inbox-unavailable`, `invalid-call` (the call's
+arguments do not fit the tool: a missing, extra or wrongly typed argument; nothing of
+them is repeated), `not-permitted` (no such grant for this caller, ended, expired, no ask
+left, pairing not active, template not in the grant), `invalid-input`, `too-many-open`
+(the owner's existing limit of open questions), and `unknown-handle`. Only an
+`invalid-input` result, from `inbox_ask`, may carry `input`. `invalid-input` names the input only when the name is
 one the template declares, and never repeats a value; a missing, extra or unknown input
 name gives `invalid-input` with no name, so nothing the caller made up is echoed.
 

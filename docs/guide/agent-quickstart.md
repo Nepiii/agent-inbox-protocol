@@ -69,7 +69,8 @@ needs no `--dir` and no secret.
 The three tools, with a JSON Schema for each one's input and for its result
 (`structuredContent`), are published as data in
 [agent-tools.json](../spec/v0.1/schemas/agent-tools.json), in the form of an MCP
-`tools/list` result.
+`tools/list` result. Its inputs are what the bridge serves today; its result schemas match
+what the bridge returns, and are to be served by the bridge itself in a later version.
 
 The messages are JSON-RPC 2.0, one per line. The `initialize` handshake is version
 `2025-11-25`. Each tool result comes twice: as `structuredContent`, and as the same

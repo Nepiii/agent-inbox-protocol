@@ -93,12 +93,13 @@ for (const page of ['/', '/docs/', '/docs/how-it-works/', '/docs/limits/', '/blo
 // shipped file accounted for. A byte-for-byte comparison with those packages' files and a
 // marker scan stay as backstops only.
 import crypto from 'node:crypto';
-import { checkFileSet, checkModules, hashTree, readProvenance } from './provenance.mjs';
+import { checkFileSet, checkModules, hashTree, publishedHashes, readProvenance } from './provenance.mjs';
 const policy = JSON.parse(fs.readFileSync(path.resolve('../scripts/dependency-policy.json'), 'utf8'));
 const buildOnly = Object.values(policy.npm_build_only_packages ?? {}).flat();
 const provenance = readProvenance(path.resolve('.'));
 for (const problem of checkModules(provenance, buildOnly)) errors.push(`provenance: ${problem}`);
-for (const problem of checkFileSet(hashTree(dist), provenance, hashTree(path.resolve('public')))) errors.push(`file set: ${problem}`);
+for (const problem of checkFileSet(hashTree(dist), provenance, hashTree(path.resolve('public')),
+                                   publishedHashes(path.resolve('.'), path.resolve('..')))) errors.push(`file set: ${problem}`);
 const sha = file => crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
 const copyleftHashes = new Set();
 for (const name of buildOnly) {
