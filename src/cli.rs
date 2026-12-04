@@ -605,7 +605,9 @@ pub async fn run_observed<R: AsyncBufRead + Unpin, W: Write + Clone + 'static>(
 /// only, and a signal that stops the loop as `quit` does.
 #[derive(Default)]
 pub struct RunExtras {
-    pub machine: Option<Box<dyn AsyncBufRead + Unpin>>,
+    /// The machine input and where its answers go (in the program, standard input and
+    /// standard output); the owner's output is `run`'s own writer.
+    pub machine: Option<(Box<dyn AsyncBufRead + Unpin>, Box<dyn Write>)>,
     pub stop: Option<tokio::sync::oneshot::Receiver<()>>,
 }
 
@@ -764,8 +766,8 @@ async fn run_with_extras<R: AsyncBufRead + Unpin, W: Write + Clone + 'static>(
     };
     owner.start().await;
     let mut terminal = Terminal::new(input, output);
-    if let Some(machine) = extras.machine {
-        terminal = terminal.with_machine_input(machine);
+    if let Some((machine, machine_out)) = extras.machine {
+        terminal = terminal.with_machine_input(machine, machine_out);
     }
     if let Some(stop) = extras.stop {
         terminal = terminal.with_stop(stop);
@@ -795,6 +797,15 @@ pub struct Terminal<R, W> {
     /// The listing being answered was asked for on the machine input: it is shown, but
     /// does not become the listing that `show <n>` and the other numbers refer to.
     machine_listing: bool,
+    /// Where the answers to the machine input go (in the program, standard output). The
+    /// owner's output, `out`, never goes there, and nothing written here counts as shown.
+    machine_out: Option<Box<dyn Write>>,
+    /// The command being answered came from the machine input.
+    reply_to_machine: bool,
+    /// Lines are being written for the machine input (its answer or a refusal of it).
+    writing_to_machine: bool,
+    /// The owner's output: in the program, the controlling terminal. Every prompt, review,
+    /// cue and notice is written here, and only a complete write here counts as shown.
     out: W,
     /// The held replies as last listed; `show 2` means the second of these.
     listed: Vec<ItemKey>,
@@ -850,6 +861,9 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
             machine: None,
             stop: None,
             machine_listing: false,
+            machine_out: None,
+            reply_to_machine: false,
+            writing_to_machine: false,
             out,
             listed: Vec::new(),
             shown: std::collections::BTreeSet::new(),
@@ -864,6 +878,17 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
 
     /// Writes one line; `false` if it did not reach the terminal.
     fn said(&mut self, text: impl AsRef<str>) -> bool {
+        if self.writing_to_machine {
+            // An answer to the machine input: never the owner's terminal, and never proof
+            // that anything was shown to the owner.
+            return match self.machine_out.as_mut() {
+                Some(out) => {
+                    let _ = writeln!(out, "{}", text.as_ref()).and_then(|()| out.flush());
+                    false
+                }
+                None => false,
+            };
+        }
         writeln!(self.out, "{}", text.as_ref()).is_ok() && self.out.flush().is_ok()
     }
 
@@ -1131,8 +1156,14 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
     /// Also reads `input`, for listings only (`held`, `rules`, `peers`, `grants`,
     /// `help`); anything else on it is refused without being repeated. Its end closes it
     /// alone.
-    pub fn with_machine_input(mut self, input: impl AsyncBufRead + Unpin + 'static) -> Self {
+    /// `out` receives its answers; the owner's output does not.
+    pub fn with_machine_input(
+        mut self,
+        input: impl AsyncBufRead + Unpin + 'static,
+        out: impl Write + 'static,
+    ) -> Self {
         self.machine = Some((Box::new(input) as Box<dyn AsyncBufRead + Unpin>).lines());
+        self.machine_out = Some(Box::new(out));
         self
     }
 
@@ -1142,86 +1173,8 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
         self
     }
 
-    /// A line from the machine input: a listing, or a refusal that does not repeat it.
-    /// It never answers what an owner command is waiting for.
-    fn read_machine(&mut self, line: &str) -> Option<Command> {
-        let words: Vec<&str> = line.split_whitespace().collect();
-        match words.as_slice() {
-            [] => None,
-            ["help"] => {
-                self.say("On standard input: held, rules, peers, grants. Everything else is typed on the terminal.");
-                None
-            }
-            ["held"] => {
-                self.machine_listing = true;
-                Some(Command::Summary)
-            }
-            ["rules"] => Some(Command::Rules),
-            ["peers"] => Some(Command::Peers),
-            ["grants"] => Some(Command::Grants),
-            _ => {
-                self.say(
-                    "Refused on standard input: only held, rules, peers and grants are read there. \
-                     Decisions and quit are read only from the terminal.",
-                );
-                None
-            }
-        }
-    }
-}
-
-impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
-    async fn next(&mut self) -> Option<Command> {
-        enum Got {
-            Owner(Option<String>),
-            Machine(Option<String>),
-            Stop,
-        }
-        loop {
-            // `next_line` may be dropped and called again without losing input.
-            let got = {
-                let (lines, machine, stop) = (&mut self.lines, &mut self.machine, &mut self.stop);
-                tokio::select! {
-                    biased;
-                    _ = async {
-                        match stop.as_mut() {
-                            Some(stop) => { let _ = stop.await; }
-                            None => std::future::pending::<()>().await,
-                        }
-                    } => Got::Stop,
-                    line = lines.next_line() => Got::Owner(line.ok().flatten()),
-                    line = async {
-                        match machine.as_mut() {
-                            Some(machine) => machine.next_line().await.ok().flatten(),
-                            None => std::future::pending().await,
-                        }
-                    } => Got::Machine(line),
-                }
-            };
-            match got {
-                Got::Stop => {
-                    self.stop = None;
-                    return Some(Command::Stop);
-                }
-                // The owner's input ended: so does the loop, as before.
-                Got::Owner(None) => return None,
-                Got::Owner(Some(line)) => {
-                    if let Some(command) = self.read(&line) {
-                        return Some(command);
-                    }
-                }
-                // The machine input ended: only it is closed.
-                Got::Machine(None) => self.machine = None,
-                Got::Machine(Some(line)) => {
-                    if let Some(command) = self.read_machine(&line) {
-                        return Some(command);
-                    }
-                }
-            }
-        }
-    }
-
-    fn answer(&mut self, outcome: Outcome) {
+    /// The answer to a command, written where `writing_to_machine` says.
+    fn answer_now(&mut self, outcome: Outcome) {
         match outcome {
             Outcome::Summary(held) => {
                 if std::mem::take(&mut self.machine_listing) {
@@ -1347,6 +1300,101 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
                 self.say(format!("Not done: {}", inert(&why)))
             }
         }
+    }
+
+    /// A line from the machine input: a listing, or a refusal that does not repeat it.
+    /// It never answers what an owner command is waiting for.
+    fn read_machine(&mut self, line: &str) -> Option<Command> {
+        self.writing_to_machine = true;
+        let command = self.read_machine_line(line);
+        self.writing_to_machine = false;
+        command
+    }
+
+    fn read_machine_line(&mut self, line: &str) -> Option<Command> {
+        let words: Vec<&str> = line.split_whitespace().collect();
+        match words.as_slice() {
+            [] => None,
+            ["help"] => {
+                self.say("On standard input: held, rules, peers, grants. Everything else is typed on the terminal.");
+                None
+            }
+            ["held"] => {
+                self.machine_listing = true;
+                Some(Command::Summary)
+            }
+            ["rules"] => Some(Command::Rules),
+            ["peers"] => Some(Command::Peers),
+            ["grants"] => Some(Command::Grants),
+            _ => {
+                self.say(
+                    "Refused on standard input: only held, rules, peers and grants are read there. \
+                     Decisions and quit are read only from the terminal.",
+                );
+                None
+            }
+        }
+    }
+}
+
+impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
+    async fn next(&mut self) -> Option<Command> {
+        enum Got {
+            Owner(Option<String>),
+            Machine(Option<String>),
+            Stop,
+        }
+        loop {
+            // `next_line` may be dropped and called again without losing input.
+            let got = {
+                let (lines, machine, stop) = (&mut self.lines, &mut self.machine, &mut self.stop);
+                tokio::select! {
+                    biased;
+                    _ = async {
+                        match stop.as_mut() {
+                            Some(stop) => { let _ = stop.await; }
+                            None => std::future::pending::<()>().await,
+                        }
+                    } => Got::Stop,
+                    line = lines.next_line() => Got::Owner(line.ok().flatten()),
+                    line = async {
+                        match machine.as_mut() {
+                            Some(machine) => machine.next_line().await.ok().flatten(),
+                            None => std::future::pending().await,
+                        }
+                    } => Got::Machine(line),
+                }
+            };
+            match got {
+                Got::Stop => {
+                    self.stop = None;
+                    return Some(Command::Stop);
+                }
+                // The owner's input ended: so does the loop, as before.
+                Got::Owner(None) => return None,
+                Got::Owner(Some(line)) => {
+                    if let Some(command) = self.read(&line) {
+                        self.reply_to_machine = false;
+                        return Some(command);
+                    }
+                }
+                // The machine input ended: only it is closed.
+                Got::Machine(None) => self.machine = None,
+                Got::Machine(Some(line)) => {
+                    if let Some(command) = self.read_machine(&line) {
+                        self.reply_to_machine = true;
+                        return Some(command);
+                    }
+                }
+            }
+        }
+    }
+
+    fn answer(&mut self, outcome: Outcome) {
+        // An answer to a machine-input command goes back to the machine output only.
+        self.writing_to_machine = std::mem::take(&mut self.reply_to_machine);
+        self.answer_now(outcome);
+        self.writing_to_machine = false;
     }
 
     fn settled(&mut self, key: &ItemKey, released: Released) {
@@ -1741,12 +1789,34 @@ mod tests {
 
     type Owner = tokio::io::BufReader<tokio::io::DuplexStream>;
 
-    /// A terminal whose owner input is fed by the test, and whose machine input is `machine`.
-    fn two_inputs(machine: &'static str) -> (Terminal<Owner, Vec<u8>>, tokio::io::DuplexStream) {
+    /// A writer whose bytes the test can read after handing it over.
+    #[derive(Clone, Default)]
+    struct Shared(std::rc::Rc<std::cell::RefCell<Vec<u8>>>);
+    impl Write for Shared {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.borrow_mut().extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    impl Shared {
+        fn text(&self) -> String {
+            String::from_utf8(self.0.borrow().clone()).unwrap()
+        }
+    }
+
+    /// A terminal whose owner input is fed by the test, whose machine input is
+    /// `machine`, and whose machine answers go to the returned buffer.
+    fn two_inputs(
+        machine: &'static str,
+    ) -> (Terminal<Owner, Vec<u8>>, tokio::io::DuplexStream, Shared) {
         let (owner_in, owner_out) = tokio::io::duplex(4096);
+        let answers = Shared::default();
         let t = Terminal::new(tokio::io::BufReader::new(owner_out), Vec::new())
-            .with_machine_input(machine.as_bytes());
-        (t, owner_in)
+            .with_machine_input(machine.as_bytes(), answers.clone());
+        (t, owner_in, answers)
     }
 
     fn printed_of(t: &Terminal<Owner, Vec<u8>>) -> String {
@@ -1763,11 +1833,17 @@ mod tests {
                       revoke pairing-0001\nungrant g-synthetic\ngrant pairing-0001 60 1 synthetic-template\n\
                       show 1\n{\"command\":\"approve\"}\n";
         let machine: &'static str = Box::leak(format!("{denied}held\nrules\n").into_boxed_str());
-        let (mut t, mut owner) = two_inputs(machine);
+        let (mut t, mut owner, answers) = two_inputs(machine);
         assert!(matches!(t.next().await, Some(Command::Summary)));
         t.answer(Outcome::Summary(vec![summary("req-b1")]));
         assert!(matches!(t.next().await, Some(Command::Rules)));
-        let out = printed_of(&t);
+        let out = answers.text();
+        assert!(
+            out.contains("req-b1"),
+            "the listing did not go to the machine output: {out}"
+        );
+        // Nothing of it reached the owner's output.
+        assert!(printed_of(&t).is_empty(), "{}", printed_of(&t));
         assert_eq!(
             out.matches("Refused on standard input").count(),
             10,
@@ -1798,7 +1874,7 @@ mod tests {
     #[tokio::test]
     async fn a_machine_listing_does_not_renumber_the_owners() {
         use tokio::io::AsyncWriteExt;
-        let (mut t, mut owner) = two_inputs("held\n");
+        let (mut t, mut owner, answers) = two_inputs("held\n");
         owner.write_all(b"held\n").await.unwrap();
         // Both are ready; the owner's comes first.
         assert!(matches!(t.next().await, Some(Command::Summary)));
@@ -1810,6 +1886,8 @@ mod tests {
             panic!("show 1 was not read")
         };
         assert_eq!(key, ItemKey::new("pairing-0001", "req-a"));
+        // Each listing went only to the input that asked for it.
+        assert!(answers.text().contains("req-b") && !printed_of(&t).contains("req-b"));
     }
 
     /// What an owner command waits for (here the new text of `edit`) is never taken from
@@ -1817,7 +1895,7 @@ mod tests {
     #[tokio::test]
     async fn a_pending_owner_prompt_is_never_answered_from_the_machine_input() {
         use tokio::io::AsyncWriteExt;
-        let (mut t, mut owner) = two_inputs("synthetic text from the machine input\n");
+        let (mut t, mut owner, answers) = two_inputs("synthetic text from the machine input\n");
         owner.write_all(b"held\n").await.unwrap();
         assert!(matches!(t.next().await, Some(Command::Summary)));
         t.answer(Outcome::Summary(vec![summary("req-a")]));
@@ -1835,7 +1913,8 @@ mod tests {
             panic!("no edit")
         };
         assert_eq!(text, "synthetic text from the owner");
-        assert!(printed_of(&t).contains("Refused on standard input"));
+        assert!(answers.text().contains("Refused on standard input"));
+        assert!(!printed_of(&t).contains("Refused on standard input"));
         let _owner = pending.await.unwrap();
     }
 

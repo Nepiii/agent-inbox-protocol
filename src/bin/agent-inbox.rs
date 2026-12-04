@@ -31,7 +31,12 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    match runtime.block_on(command(&args, secrets)) {
+    let outcome = runtime.block_on(command(&args, secrets));
+    // run's own teardown (owner loop, store, endpoint) is complete here. Reads still
+    // waiting on an idle terminal or an open standard input are not waited for: they
+    // would otherwise hold the program open after a clean stop (#71).
+    runtime.shutdown_background();
+    match outcome {
         Ok(()) => ExitCode::SUCCESS,
         // A `Failure` never carries reply, fact or question text, or a secret. Its class
         // is the exit code (cli::Exit); with --json it is also printed as one JSON object.
@@ -170,9 +175,12 @@ async fn command(args: &[String], secrets: EnvOrTerminal) -> Result<(), Failure>
                 stop: Some(stop),
             };
             let endpoint = agent_endpoint.as_deref();
-            match owner_terminal().await {
-                Some(terminal) => {
-                    cli::run_program(&dir, &mut secrets, terminal, Stdout, endpoint, extras).await?
+            match owner_terminal() {
+                // With a controlling terminal, the owner's output goes there too: every
+                // prompt, review and notice, and only a complete write there counts as
+                // shown. Standard output then carries the machine input's answers only.
+                Some((input, output)) => {
+                    cli::run_program(&dir, &mut secrets, input, output, endpoint, extras).await?
                 }
                 None => {
                     let never = tokio::io::BufReader::new(NoInput);
@@ -184,23 +192,49 @@ async fn command(args: &[String], secrets: EnvOrTerminal) -> Result<(), Failure>
     Ok(())
 }
 
-/// The controlling terminal, for the owner's commands, if this process has one.
-async fn owner_terminal() -> Option<tokio::io::BufReader<tokio::fs::File>> {
-    tokio::fs::File::open("/dev/tty")
-        .await
-        .ok()
-        .map(tokio::io::BufReader::new)
+/// The controlling terminal, if this process has one: the owner's input and output.
+fn owner_terminal() -> Option<(tokio::io::BufReader<tokio::fs::File>, Tty)> {
+    let tty = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/tty")
+        .ok()?;
+    let reader = tokio::fs::File::from_std(tty.try_clone().ok()?);
+    Some((
+        tokio::io::BufReader::new(reader),
+        Tty(std::sync::Arc::new(tty)),
+    ))
 }
 
-/// Standard input as the machine input, unless it is a terminal: then the owner reads
-/// that terminal through `/dev/tty`, and a terminal that is not the controlling one is
-/// not read at all.
-fn machine_input() -> Option<Box<dyn tokio::io::AsyncBufRead + Unpin>> {
+/// The controlling terminal as a writer that can be handed to two writers.
+#[derive(Clone)]
+struct Tty(std::sync::Arc<std::fs::File>);
+
+impl std::io::Write for Tty {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        (&*self.0).write(bytes)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        (&*self.0).flush()
+    }
+}
+
+/// Standard input as the machine input, with standard output for its answers, unless
+/// standard input is a terminal: then the owner reads that terminal through `/dev/tty`,
+/// and a terminal that is not the controlling one is not read at all.
+#[allow(clippy::type_complexity)]
+fn machine_input() -> Option<(
+    Box<dyn tokio::io::AsyncBufRead + Unpin>,
+    Box<dyn std::io::Write>,
+)> {
     use std::io::IsTerminal;
     if std::io::stdin().is_terminal() {
         None
     } else {
-        Some(Box::new(tokio::io::BufReader::new(tokio::io::stdin())))
+        Some((
+            Box::new(tokio::io::BufReader::new(tokio::io::stdin())),
+            Box::new(Stdout),
+        ))
     }
 }
 

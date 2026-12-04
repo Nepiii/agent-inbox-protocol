@@ -153,6 +153,93 @@ fn revision(line: &str) -> String {
         .to_owned()
 }
 
+/// The owner's controlling terminal and standard input are kept apart (#71): the review
+/// of a held reply, its text and every owner prompt go to the terminal only, never to
+/// standard output; standard input lists but cannot show, approve or quit; and run stops
+/// at once on the first SIGTERM (or on quit) while its terminal and its standard input
+/// are both still open and idle, leaving the store free.
+#[test]
+fn the_owner_terminal_and_standard_input_are_kept_apart() {
+    let root = scratch("cli-channels");
+    let relay = DevRelay::start(&format!("t-{}-channels", std::process::id()));
+    let (alice, bob) = (Owner::new(&root, "alice"), Owner::new(&root, "bob"));
+    for (owner, name) in [(&alice, "alice"), (&bob, "bob")] {
+        owner.once(&["init", "--relay", &relay.url, "--user", name], "");
+    }
+    let (invite, _) = alice.once(&["pair", "invite"], "");
+    let (acceptance, _) = bob.once(&["pair", "accept"], &invite);
+    alice.once(&["pair", "confirm"], &acceptance);
+    bob_records(&bob.dir, "pairing-0001");
+
+    let mut b = Running::start_separate(bob.command(&["run"]));
+    let mut bt = b.wait_for(0, "T| agent-inbox is running.").1;
+    let mut a = Running::start_separate(alice.command(&["run"]));
+    let mut at = a.wait_for(0, "T| agent-inbox is running.").1;
+    a.type_terminal("ask pairing-0001 billing.question example-garden-app");
+    a.wait_for(at, "T| Your question (one line):");
+    a.type_terminal("What is the invoice amount for the seed order?");
+    at = a.wait_for(at, "T| Asked as ").1;
+    bt = b
+        .wait_for(bt, "T| * A reply is waiting for your review. Type: held")
+        .1;
+
+    // Standard input lists (on standard output), but cannot show or approve.
+    b.type_machine("held");
+    bt = b.wait_for(bt, "O| 1. request ").1;
+    b.type_machine("show 1");
+    b.type_machine("approve 1 1");
+    b.type_machine("quit");
+    let refused = b.wait_for(bt, "O| Refused on standard input").1;
+    b.wait_for(refused, "O| Refused on standard input");
+
+    // On the terminal: the review, and only there.
+    b.type_terminal("held");
+    bt = b.wait_for(bt, "T| 1. request ").1;
+    b.type_terminal("show 1");
+    let (header, next) = b.wait_for(bt, "T| Request ");
+    bt = b.wait_for(next, &format!("T| 1. {BILLING}")).1;
+    b.type_terminal(&format!("approve 1 {}", revision(&header)));
+    bt = b.wait_for(bt, ": sent.").1;
+    a.wait_for(at, "T| * Reply to ");
+    let text = b.text();
+    for line in text.lines().filter(|l| l.starts_with("O| ")) {
+        assert!(
+            !line.contains(BILLING) && !line.contains("Revision ") && !line.contains("note:"),
+            "the review reached standard output: {line}"
+        );
+    }
+    assert!(
+        !text.contains("O| Recorded."),
+        "a decision was taken from standard input"
+    );
+    let _ = bt;
+
+    // The first SIGTERM stops bob at once, with his terminal and standard input open.
+    let start = std::time::Instant::now();
+    assert!(Command::new("kill")
+        .args(["-TERM", &b.child.id().to_string()])
+        .status()
+        .unwrap()
+        .success());
+    let status = wait_exit(&mut b.child, "bob's run");
+    assert!(status.success(), "bob's run ended with {status}");
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(10),
+        "the first SIGTERM did not stop run promptly"
+    );
+    // The store is free again: the lock went with the process.
+    let (again, _) = bob.once(&["pair", "invite"], "");
+    assert!(again.contains("inviteId"), "{again}");
+
+    // quit on alice's terminal stops her at once, with her standard input still open.
+    let start = std::time::Instant::now();
+    a.type_terminal("quit");
+    let status = wait_exit(&mut a.child, "alice's run");
+    assert!(status.success(), "alice's run ended with {status}");
+    assert!(start.elapsed() < std::time::Duration::from_secs(10));
+    relay.stop();
+}
+
 #[test]
 fn the_built_program_pairs_asks_holds_and_releases_only_what_was_approved() {
     assert!(program().is_file(), "no program at {}", program().display());

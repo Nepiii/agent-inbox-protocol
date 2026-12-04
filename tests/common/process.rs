@@ -115,6 +115,25 @@ impl Running {
         Self::start(bridge)
     }
 
+    /// Like [`Running::start_on_terminal`], but the program's standard input and
+    /// standard output are pipes of their own, apart from its controlling terminal: type
+    /// with [`Running::type_terminal`] and [`Running::type_machine`]; output lines read
+    /// "T| ..." (the terminal) or "O| ..." (standard output).
+    pub fn start_separate(mut command: Command) -> Self {
+        command.env("PTY_BRIDGE_SEPARATE", "1");
+        Self::start_on_terminal(command)
+    }
+
+    /// A line on the controlling terminal (separate mode).
+    pub fn type_terminal(&mut self, line: &str) {
+        self.type_line(&format!("T {line}"));
+    }
+
+    /// A line on standard input (separate mode).
+    pub fn type_machine(&mut self, line: &str) {
+        self.type_line(&format!("M {line}"));
+    }
+
     pub fn type_line(&mut self, line: &str) {
         let stdin = self.stdin.as_mut().unwrap();
         writeln!(stdin, "{line}").unwrap();
