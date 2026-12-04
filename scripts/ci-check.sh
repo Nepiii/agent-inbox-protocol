@@ -44,5 +44,8 @@ python3 -I "$here/spec-examples-check.py" || fail=1
 # (advisory match, bad locks, unsupported manifests, sources, licences, feed).
 python3 -I "$here/dependency_audit_test.py" || fail=1
 
+# The relay forwarder's port file: a fresh private file, never an existing one reused.
+python3 -I "$here/relay-forward-test.py" || fail=1
+
 [ "$fail" -eq 0 ] && echo "ci-check: all repository checks passed"
 exit "$fail"

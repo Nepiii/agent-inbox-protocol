@@ -108,9 +108,49 @@ but its own answers through the bridge ([below](#an-ai-agent-asking-through-the-
 and it must not be passed to one. Pairing still needs the out-of-band exchange of the
 invite and the acceptance between the two owners.
 
-`run` does not take these options yet: it is interactive, and reads its commands from
-the terminal. An AI agent or a script that has no terminal of its own can still follow
-the [quickstart](guide/quickstart.md) for `run`, with synthetic data only:
+`run` takes them too, for the owner's own automation, with its decisions kept where they
+are: every owner command (`show`, `approve`, `refuse`, `edit`, `ask`, `grant`, `ungrant`,
+`revoke`, `quit`) is read only from the controlling terminal.
+
+- **`run --json`:** standard input must be a pipe or a file, never a terminal. It carries
+  read-only listing requests, one JSON object per line, with a `command` field (`held`,
+  `rules`, `peers` or `grants`) and an optional `id` field, and nothing else. Standard output carries only the answers, one
+  JSON object per line: `run --json` gives `type`, `items` and `id` (`type` is the
+  command, `id` only if the request had a valid one). Each item has exactly these fields:
+  `held` gives `requestId`, `pairing`, `requestType`, `project`, `state`, `receivedAt` and
+  `expiresAt` (`state` is `awaiting-decision` or `decided`; `receivedAt` is when the reply
+  was held); `rules` gives `peer`, `requestType`, `project`, `decision` and
+  `requireReviewed`, each rule exactly as in `rules.json`; `peers` gives `pairing` and
+  `state`; `grants` gives `templates`, `requestType`, `project` and `expiresAt`.
+
+  No listing carries a question, a reply, a fact, provenance, a revision or a grant's
+  purpose, nor any request refused before your rules. The revision you approve is the
+  one `show` displays on the terminal. A request that is not answered with a listing
+  gets `{"type": "error", "error": …, "id": …}` instead, and changes nothing: `error` is
+  `refused` for any other command (owner commands included), and `malformed` for a line
+  that is not exactly such a request (not JSON, an unknown or repeated field, an id other
+  than 1 to 64 of `A-Z a-z 0-9 . _ -`, a line over 64 KiB, reported as soon as it is
+  that long), which also closes standard input: no further request is read from it for
+  the rest of the run, even while its descriptor stays open. The owner is told on the
+  terminal. `id` is there only when it was valid. Nothing else is printed on standard output; nothing of
+  the owner's own text goes to standard error. Without a controlling terminal, run's
+  notices are then not printed at all. Events (a new held reply, a reply sent) are not
+  offered yet (#98): ask for `held` when you need it.
+- **`run --non-interactive`:** never opens the terminal, even if there is one: no prompt
+  (a secret not in the environment is refused at once, exit code 3) and no owner input,
+  so held replies wait and then expire. Without `--json`, run's notices and the answers to
+  listing words on standard input (`held`, `rules`, `peers`, `grants`) go to standard
+  output, as when there is no terminal.
+
+This output is the owner's own automation, like the JSON of `init` and `pair`: keep the
+pipes owner-only. Never connect them to an AI agent asking through the inbox, to a cloud
+alert or to a CI log. Neither the terminal nor these owner-only pipes separate you from a
+process running as your user (or with equivalent access on this machine): such a process
+can read them, write to them, or type on your terminal. Only a separate account for the
+agent (configuration A) keeps it out.
+
+An AI agent or a script that has no terminal of its own can follow the
+[quickstart](guide/quickstart.md) for `run`, with synthetic data only:
 
 - **Secrets: injected into each owner command, never typed or passed by the script.**
   The secret manager, or a launcher you trust, puts `AGENT_INBOX_STORE_PASSPHRASE` and
@@ -263,6 +303,8 @@ Every relay the tests start is run this way; the optional Synapse cross-check fo
 developers (`AGENT_INBOX_TEST_RELAY=synapse`) is not. A small
 forwarder (`scripts/relay-forward.py`, Python standard library only) offers that socket
 on `127.0.0.1` only (port 8008, or `--port <n>`): that is the address the agent uses.
+With `--port 0` the forwarder takes a free port itself, and the ready line names it; this
+is how the tests start relays, so that no port is picked and then taken by another process.
 The script prints `local relay ready: http://127.0.0.1:<port>`: that URL is the
 `--relay` of `init`. It prints that line only once the listener on that port is the
 forwarder it started and the relay answers through it; if another process has the port,

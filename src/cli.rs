@@ -611,6 +611,8 @@ pub struct RunExtras {
     /// The machine input and where its answers go (in the program, standard input and
     /// standard output); the owner's output is `run`'s own writer.
     pub machine: Option<(Box<dyn AsyncBufRead + Unpin>, Box<dyn Write>)>,
+    /// The machine channel speaks JSON (`run --json`).
+    pub machine_json: bool,
     pub stop: Option<tokio::sync::oneshot::Receiver<()>>,
 }
 
@@ -782,7 +784,11 @@ async fn run_with_extras<R: AsyncBufRead + Unpin, W: Write + Clone + 'static>(
     owner.start().await;
     let mut terminal = Terminal::new(input, output);
     if let Some((machine, machine_out)) = extras.machine {
-        terminal = terminal.with_machine_input(machine, machine_out);
+        terminal = if extras.machine_json {
+            terminal.with_json_machine_input(machine, machine_out)
+        } else {
+            terminal.with_machine_input(machine, machine_out)
+        };
     }
     if let Some(stop) = extras.stop {
         terminal = terminal.with_stop(stop);
@@ -806,7 +812,7 @@ pub struct Terminal<R, W> {
     /// A second input, if any (in the program, standard input when it is not the
     /// terminal): it is read for listings only. Decisions, the text a command asks for
     /// and `quit` are never taken from it (#71).
-    machine: Option<Lines<Box<dyn AsyncBufRead + Unpin>>>,
+    machine: Option<BoundedLines>,
     /// When it fires, the loop stops as if `quit` had been typed (SIGINT, SIGTERM).
     stop: Option<tokio::sync::oneshot::Receiver<()>>,
     /// The listing being answered was asked for on the machine input: it is shown, but
@@ -817,6 +823,10 @@ pub struct Terminal<R, W> {
     machine_out: Option<Box<dyn Write>>,
     /// The command being answered came from the machine input.
     reply_to_machine: bool,
+    /// The machine channel speaks JSON (`run --json`).
+    machine_json: bool,
+    /// The validated `id` of the JSON request being answered, if it had one.
+    machine_id: Option<String>,
     /// Lines are being written for the machine input (its answer or a refusal of it).
     writing_to_machine: bool,
     /// A write to the machine output failed (its reader is not reading, or it is gone):
@@ -985,6 +995,8 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
             machine_listing: false,
             machine_out: None,
             reply_to_machine: false,
+            machine_json: false,
+            machine_id: None,
             writing_to_machine: false,
             machine_failed: false,
             out,
@@ -1284,8 +1296,20 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
         input: impl AsyncBufRead + Unpin + 'static,
         out: impl Write + 'static,
     ) -> Self {
-        self.machine = Some((Box::new(input) as Box<dyn AsyncBufRead + Unpin>).lines());
+        self.machine = Some(BoundedLines::new(Box::new(input)));
         self.machine_out = Some(Box::new(out));
+        self
+    }
+
+    /// [`Terminal::with_machine_input`], with the machine channel speaking JSON: one
+    /// request object per line in, one response object per line out (`run --json`).
+    pub fn with_json_machine_input(
+        mut self,
+        input: impl AsyncBufRead + Unpin + 'static,
+        out: impl Write + 'static,
+    ) -> Self {
+        self = self.with_machine_input(input, out);
+        self.machine_json = true;
         self
     }
 
@@ -1465,9 +1489,23 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
 
     /// A line from the machine input: a listing, or a refusal that does not repeat it.
     /// It never answers what an owner command is waiting for.
-    fn read_machine(&mut self, line: &str) -> Option<Command> {
+    fn read_machine(&mut self, line: MachineLine) -> Option<Command> {
         self.writing_to_machine = true;
-        let command = self.read_machine_line(line);
+        let command = match line {
+            MachineLine::Line(line) if self.machine_json => self.read_machine_json(&line),
+            MachineLine::Line(line) => self.read_machine_line(&line),
+            // Nothing of it is repeated, and the channel is closed: what follows such a
+            // line cannot be trusted to start a request.
+            MachineLine::TooLong | MachineLine::NotText => {
+                if self.machine_json {
+                    self.machine_error("malformed", None);
+                } else {
+                    self.say("Refused on standard input: a line that is not text or is too long.");
+                }
+                self.close_machine("a line on it was not text or was too long");
+                None
+            }
+        };
         self.writing_to_machine = false;
         self.close_machine_if_failed();
         command
@@ -1484,6 +1522,109 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                 "Standard input is closed: its answers on standard output were not being read.",
             );
         }
+    }
+
+    /// Closes the machine channel (input and output) and tells the owner why.
+    fn close_machine(&mut self, why: &str) {
+        self.machine = None;
+        self.machine_out = None;
+        self.writing_to_machine = false;
+        self.say(format!("Standard input is closed: {why}."));
+        self.writing_to_machine = true;
+    }
+
+    /// One JSON error object on the machine output. `id` only if it was validated.
+    fn machine_error(&mut self, error: &str, id: Option<&str>) {
+        let mut object = json!({ "type": "error", "error": error });
+        if let Some(id) = id {
+            object["id"] = json!(id);
+        }
+        self.say(object.to_string());
+    }
+
+    /// A JSON request: exactly `command` and an optional `id`, each once. A listing
+    /// command is run; anything else is refused without being repeated. Malformed input
+    /// closes the channel.
+    fn read_machine_json(&mut self, line: &str) -> Option<Command> {
+        if line.trim().is_empty() {
+            return None;
+        }
+        let Some((command, id)) = parse_request(line) else {
+            self.machine_error("malformed", None);
+            self.close_machine("a request on it was not exactly a JSON request");
+            return None;
+        };
+        let command = match command.as_str() {
+            "held" => Command::Summary,
+            "rules" => Command::Rules,
+            "peers" => Command::Peers,
+            "grants" => Command::Grants,
+            _ => {
+                self.machine_error("refused", id.as_deref());
+                return None;
+            }
+        };
+        self.machine_id = id;
+        Some(command)
+    }
+
+    /// A listing as one JSON object, with exactly the allowed fields.
+    fn answer_json(&mut self, outcome: Outcome) {
+        let stamp = |t: OffsetDateTime| t.format(&Rfc3339).unwrap_or_default();
+        let (kind, items): (&str, Vec<Value>) = match outcome {
+            Outcome::Summary(held) => (
+                "held",
+                held.iter()
+                    .map(|h| {
+                        json!({
+                            "requestId": h.key.request_id, "pairing": h.key.pairing_id,
+                            "requestType": h.request_type, "project": h.project,
+                            "state": if h.decided { "decided" } else { "awaiting-decision" },
+                            "receivedAt": stamp(h.received_at), "expiresAt": stamp(h.expires_at),
+                        })
+                    })
+                    .collect(),
+            ),
+            // Exactly as rules.json has it: the owner's own file.
+            Outcome::Rules(rules) => (
+                "rules",
+                rules
+                    .iter()
+                    .map(|r| serde_json::to_value(r).unwrap_or(Value::Null))
+                    .collect(),
+            ),
+            Outcome::Peers(peers) => (
+                "peers",
+                peers
+                    .iter()
+                    .map(|p| json!({ "pairing": p.pairing_id, "state": p.state }))
+                    .collect(),
+            ),
+            Outcome::Grants(grants) => (
+                "grants",
+                grants
+                    .iter()
+                    .map(|g| {
+                        json!({
+                            "templates": g.templates, "requestType": g.request_type,
+                            "project": g.project, "expiresAt": stamp(g.expires_at),
+                        })
+                    })
+                    .collect(),
+            ),
+            // Nothing else is asked for on the machine channel; should anything else come
+            // back, it is not described.
+            _ => {
+                let id = self.machine_id.take();
+                self.machine_error("unavailable", id.as_deref());
+                return;
+            }
+        };
+        let mut object = json!({ "type": kind, "items": items });
+        if let Some(id) = self.machine_id.take() {
+            object["id"] = json!(id);
+        }
+        self.say(object.to_string());
     }
 
     fn read_machine_line(&mut self, line: &str) -> Option<Command> {
@@ -1512,11 +1653,158 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
     }
 }
 
+/// The longest line read from the machine channel. A longer one is never held in memory
+/// beyond this: it is refused and the channel is closed.
+pub const MAX_MACHINE_LINE: usize = 64 * 1024;
+
+/// One line of the machine channel, as [`BoundedLines`] reads it.
+#[derive(Debug, PartialEq, Eq)]
+pub enum MachineLine {
+    Line(String),
+    /// Longer than [`MAX_MACHINE_LINE`]: nothing of it is kept.
+    TooLong,
+    /// Not UTF-8 text.
+    NotText,
+}
+
+/// Lines of the machine channel, each bounded by [`MAX_MACHINE_LINE`]: a longer line is
+/// reported as [`MachineLine::TooLong`] as soon as the limit is crossed, without waiting
+/// for its end, and nothing after it is read as a line (the channel is closed). Cancel-safe: a
+/// read may be dropped before it finishes (the owner loop races it against the
+/// terminal) and called again without losing input, since what was read so far stays
+/// in `buf`.
+pub struct BoundedLines {
+    reader: Box<dyn AsyncBufRead + Unpin>,
+    buf: Vec<u8>,
+}
+
+impl BoundedLines {
+    pub fn new(reader: Box<dyn AsyncBufRead + Unpin>) -> Self {
+        Self {
+            reader,
+            buf: Vec::new(),
+        }
+    }
+
+    fn finish(&mut self) -> MachineLine {
+        let line = std::mem::take(&mut self.buf);
+        let line = line.strip_suffix(b"\r").unwrap_or(&line).to_vec();
+        match String::from_utf8(line) {
+            Ok(text) => MachineLine::Line(text),
+            Err(_) => MachineLine::NotText,
+        }
+    }
+
+    /// The next line; `None` at the end of the input.
+    pub async fn next_line(&mut self) -> std::io::Result<Option<MachineLine>> {
+        use tokio::io::AsyncBufReadExt;
+        loop {
+            let available = self.reader.fill_buf().await?;
+            if available.is_empty() {
+                if self.buf.is_empty() {
+                    return Ok(None);
+                }
+                return Ok(Some(self.finish()));
+            }
+            let (part, used, ends) = match available.iter().position(|b| *b == b'\n') {
+                Some(i) => (&available[..i], i + 1, true),
+                None => (available, available.len(), false),
+            };
+            if self.buf.len() + part.len() > MAX_MACHINE_LINE {
+                // Reported at once: nothing more is read for this line, and the caller
+                // closes the channel (whatever follows cannot be trusted to start a line).
+                self.reader.consume(used);
+                self.buf = Vec::new();
+                return Ok(Some(MachineLine::TooLong));
+            }
+            self.buf.extend_from_slice(part);
+            self.reader.consume(used);
+            if ends {
+                return Ok(Some(self.finish()));
+            }
+        }
+    }
+}
+
+/// One request on the machine channel in JSON mode (`run --json`): exactly these
+/// fields, each at most once (the derive refuses an unknown or repeated field). Only the
+/// object form is a request: [`parse_request`] refuses the sequence form serde would
+/// also take for a struct.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MachineRequest {
+    command: String,
+    #[serde(default)]
+    id: RequestId,
+}
+
+/// The `id` field as given: absent, or any JSON value (so an explicit `null` is seen,
+/// and refused, rather than read as absent).
+#[derive(Default)]
+enum RequestId {
+    #[default]
+    Absent,
+    Given(Value),
+}
+
+impl<'de> serde::Deserialize<'de> for RequestId {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        Value::deserialize(d).map(RequestId::Given)
+    }
+}
+
+/// A request line as `(command, id)`, or `None` if it is not exactly one JSON object with
+/// a string `command` and an `id` that is absent or a valid string.
+fn parse_request(line: &str) -> Option<(String, Option<String>)> {
+    if !line.trim_start().starts_with('{') {
+        return None;
+    }
+    let request: MachineRequest = serde_json::from_str(line).ok()?;
+    let id = match request.id {
+        RequestId::Absent => None,
+        RequestId::Given(Value::String(id)) if valid_id(&id) => Some(id),
+        RequestId::Given(_) => return None,
+    };
+    Some((request.command, id))
+}
+
+/// A correlation ID that may be echoed: 1 to 64 of `[A-Za-z0-9._-]`.
+fn valid_id(id: &str) -> bool {
+    (1..=64).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+/// The listings in JSON mode, each with exactly these fields, as decided for #71 (a test
+/// pins them): the minimum for the owner's automation to know what is waiting or
+/// configured. Nothing of a question, reply, fact, provenance, revision or grant purpose,
+/// and no request refused before the rules.
+pub const HELD_FIELDS: [&str; 7] = [
+    "requestId",
+    "pairing",
+    "requestType",
+    "project",
+    "state",
+    "receivedAt",
+    "expiresAt",
+];
+/// A rule exactly as `rules.json` has it (the owner's own file).
+pub const RULE_FIELDS: [&str; 5] = [
+    "peer",
+    "requestType",
+    "project",
+    "decision",
+    "requireReviewed",
+];
+pub const PEER_FIELDS: [&str; 2] = ["pairing", "state"];
+pub const GRANT_FIELDS: [&str; 4] = ["templates", "requestType", "project", "expiresAt"];
+
 impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
     async fn next(&mut self) -> Option<Command> {
         enum Got {
             Owner(Option<String>),
-            Machine(Option<String>),
+            Machine(Option<MachineLine>),
             Stop,
         }
         loop {
@@ -1556,7 +1844,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
                 // The machine input ended: only it is closed.
                 Got::Machine(None) => self.machine = None,
                 Got::Machine(Some(line)) => {
-                    if let Some(command) = self.read_machine(&line) {
+                    if let Some(command) = self.read_machine(line) {
                         self.reply_to_machine = true;
                         return Some(command);
                     }
@@ -1568,7 +1856,11 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
     fn answer(&mut self, outcome: Outcome) {
         // An answer to a machine-input command goes back to the machine output only.
         self.writing_to_machine = std::mem::take(&mut self.reply_to_machine);
-        self.answer_now(outcome);
+        if self.writing_to_machine && self.machine_json {
+            self.answer_json(outcome);
+        } else {
+            self.answer_now(outcome);
+        }
         self.writing_to_machine = false;
         self.close_machine_if_failed();
     }
@@ -1716,13 +2008,15 @@ A secret manager may instead put them into this process's environment as
 AGENT_INBOX_STORE_PASSPHRASE and AGENT_INBOX_ACCOUNT_PASSWORD. They are not accepted
 as arguments and are not read from files.
 
-For scripts (init and pair; not run yet):
+For scripts (init, pair and run; run's decisions stay on its terminal):
   --json              the result as one JSON object on standard output; a failure as
                       one JSON object on standard error. This is the owner's own
                       automation: it names the account and the pairing; it is not for an
                       agent requester.
   --non-interactive   never opens the terminal: a secret that is not in the environment
                       is refused at once, by name.
+  run --json          standard input (a pipe): JSON listing requests, one per line;
+                      standard output: their JSON answers only (docs/cli.md).
 Exit codes: 0 done, 1 refused (usage, input, rule), 2 relay unreachable, 3 secret
 missing or wrong, 4 store in use by another process.
 
@@ -1851,10 +2145,12 @@ pub const COMMANDS: &[CliCommand] = &[
         path: &["run"],
         linux_only: false,
         options: &[CliOption { flag: "--agent-endpoint", value: Some("<dir>"), required: false, linux_only: true }],
-        modes: false,
-        stdin: Some("listings only (held, rules, peers, grants, help), when it is not a terminal"),
-        json: &[],
-        about: "the live agent; its commands are typed on the controlling terminal",
+        modes: true,
+        stdin: Some(
+            "listing requests only, when it is not a terminal: held, rules, peers, grants (and help) as words, or with --json one JSON object per line, {\"command\": ..., \"id\": ...}",
+        ),
+        json: &["type", "items", "id"],
+        about: "the live agent; its commands are typed on the controlling terminal. With --json, standard output carries one JSON object per line: each listing asked for, or an error",
     },
 ];
 
@@ -1922,6 +2218,22 @@ pub fn help_json() -> Value {
             "json": if c.modes { json!({ "ok": c.json, "error": ["error", "exit"] }) } else { Value::Null },
             "about": c.about,
         })
+    };
+    // run --json answers in the loop as well: a refused or malformed request, and each
+    // listing with exactly its fields (the constants the answers are built and tested
+    // against).
+    let command = |c: &CliCommand, dir: bool| {
+        let mut v = command(c, dir);
+        if c.path == ["run"] && c.modes {
+            v["json"]["requestError"] = json!(["type", "error", "id"]);
+            v["json"]["listings"] = json!({
+                "held": HELD_FIELDS,
+                "rules": RULE_FIELDS,
+                "peers": PEER_FIELDS,
+                "grants": GRANT_FIELDS,
+            });
+        }
+        v
     };
     json!({
         "program": "agent-inbox",
@@ -2126,6 +2438,7 @@ mod tests {
             project: "example-garden-app".into(),
             revision: 7,
             expires_at: OffsetDateTime::UNIX_EPOCH,
+            received_at: OffsetDateTime::UNIX_EPOCH,
             decided: false,
         }
     }
@@ -2330,13 +2643,223 @@ mod tests {
         (t, owner_in, answers)
     }
 
+    fn json_inputs(
+        machine: &'static str,
+    ) -> (Terminal<Owner, Vec<u8>>, tokio::io::DuplexStream, Shared) {
+        let (owner_in, owner_out) = tokio::io::duplex(4096);
+        let answers = Shared::default();
+        let t = Terminal::new(tokio::io::BufReader::new(owner_out), Vec::new())
+            .with_json_machine_input(machine.as_bytes(), answers.clone());
+        (t, owner_in, answers)
+    }
+
+    fn json_lines(answers: &Shared) -> Vec<Value> {
+        answers
+            .text()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap_or_else(|_| panic!("not JSON: {l}")))
+            .collect()
+    }
+
+    fn keys(v: &Value) -> Vec<&str> {
+        let mut k: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
+        k.sort_unstable();
+        k
+    }
+
+    fn sorted<const N: usize>(fields: [&'static str; N]) -> Vec<&'static str> {
+        let mut f = fields.to_vec();
+        f.sort_unstable();
+        f
+    }
+
+    /// run --json: each listing asked for is one JSON object with exactly the allowed
+    /// fields (nothing of a question, reply, provenance or grant purpose, nor a peer's
+    /// account); a valid id is echoed; owner verbs are refused, without being repeated, and
+    /// change nothing; nothing reaches the owner's terminal.
+    #[tokio::test]
+    async fn the_json_machine_channel_lists_with_exact_fields_and_refuses_the_rest() {
+        let machine = concat!(
+            "{\"command\":\"held\",\"id\":\"req-1\"}\n",
+            "{\"command\":\"approve\",\"id\":\"a.2\"}\n",
+            "{\"command\":\"show\"}\n",
+            "{\"command\":\"quit\"}\n",
+            "{\"command\":\"rules\"}\n",
+            "{\"command\":\"peers\"}\n",
+            "{\"command\":\"grants\",\"id\":\"g_3\"}\n",
+        );
+        let (mut t, _owner, answers) = json_inputs(machine);
+        assert!(matches!(t.next().await, Some(Command::Summary)));
+        t.answer(Outcome::Summary(vec![summary("req-b1")]));
+        assert!(matches!(t.next().await, Some(Command::Rules)));
+        t.answer(Outcome::Rules(vec![crate::inbox::Rule {
+            peer: "pairing-0001".into(),
+            request_type: "billing.question".into(),
+            project: "example-garden-app".into(),
+            decision: crate::inbox::Decision::NeedsApproval,
+            require_reviewed: true,
+        }]));
+        assert!(matches!(t.next().await, Some(Command::Peers)));
+        t.answer(Outcome::Peers(vec![crate::owner::Peer {
+            pairing_id: "pairing-0001".into(),
+            user_id: "@synthetic-peer-account:relay.example".into(),
+            state: "active",
+        }]));
+        assert!(matches!(t.next().await, Some(Command::Grants)));
+        t.answer(Outcome::Grants(vec![crate::requester::Grant {
+            id: "g-synthetic".into(),
+            caller_uid: 4242,
+            peer: "pairing-0001".into(),
+            request_type: "fact.lookup".into(),
+            project: "example-garden-app".into(),
+            templates: vec!["delivery-date".into()],
+            purpose: "synthetic purpose marker".into(),
+            max_asks: 3,
+            asks_used: 1,
+            created_at: OffsetDateTime::UNIX_EPOCH,
+            expires_at: OffsetDateTime::UNIX_EPOCH,
+        }]));
+        let out = json_lines(&answers);
+        assert_eq!(out.len(), 7, "{}", answers.text());
+        // held, with its id.
+        assert_eq!(out[0]["type"], "held");
+        assert_eq!(out[0]["id"], "req-1");
+        assert_eq!(keys(&out[0]), ["id", "items", "type"]);
+        assert_eq!(keys(&out[0]["items"][0]), sorted(HELD_FIELDS));
+        assert_eq!(out[0]["items"][0]["requestId"], "req-b1");
+        // Owner verbs: refused, with a valid id echoed and nothing repeated.
+        assert_eq!(
+            out[1],
+            json!({ "type": "error", "error": "refused", "id": "a.2" })
+        );
+        assert_eq!(out[2], json!({ "type": "error", "error": "refused" }));
+        assert_eq!(out[3], json!({ "type": "error", "error": "refused" }));
+        // rules, peers, grants: exactly their fields.
+        assert_eq!(keys(&out[4]["items"][0]), sorted(RULE_FIELDS));
+        assert_eq!(out[4]["items"][0]["decision"], "needs-approval");
+        assert_eq!(keys(&out[5]["items"][0]), sorted(PEER_FIELDS));
+        assert_eq!(keys(&out[6]["items"][0]), sorted(GRANT_FIELDS));
+        assert_eq!(out[6]["id"], "g_3");
+        assert_eq!(out[0]["items"][0]["state"], "awaiting-decision");
+        assert_eq!(out[4]["items"][0]["requestType"], "billing.question");
+        let all = answers.text();
+        for absent in [
+            "synthetic purpose marker",
+            "synthetic-peer-account",
+            "4242",
+            "g-synthetic",
+            "revision",
+            "asksLeft",
+            "approve",
+            "show",
+        ] {
+            assert!(
+                !all.contains(absent),
+                "{absent} reached the machine output: {all}"
+            );
+        }
+        assert!(printed_of(&t).is_empty(), "{}", printed_of(&t));
+    }
+
+    /// run --json: anything that is not exactly a request (not JSON, not an object, an
+    /// unknown or duplicate field, no command, an id that is not allowed, a line too long
+    /// or not text) gives one error without an id, repeats nothing, and closes the
+    /// machine channel; the owner is told on the terminal and the owner's input goes on.
+    #[tokio::test]
+    async fn malformed_json_requests_close_the_machine_channel() {
+        let long: &'static str =
+            Box::leak(format!("{}\n", "x".repeat(MAX_MACHINE_LINE + 1)).into_boxed_str());
+        for bad in [
+            "synthetic-not-json-marker\n",
+            "[\"held\"]\n",
+            "[\"held\",\"x\"]\n",
+            "{\"command\":\"held\",\"id\":null}\n",
+            "{\"command\":\"held\",\"id\":7}\n",
+            "{\"command\":\"held\",\"synthetic-extra\":1}\n",
+            "{\"command\":\"held\",\"command\":\"rules\"}\n",
+            "{\"id\":\"x\"}\n",
+            "{\"command\":\"held\",\"id\":\"synthetic bad id\"}\n",
+            "{\"command\":\"held\",\"id\":\"\"}\n",
+            long,
+        ] {
+            let input: &'static str =
+                Box::leak(format!("{bad}{{\"command\":\"held\"}}\n").into_boxed_str());
+            let (mut t, owner, answers) = json_inputs(input);
+            // The malformed line closes the channel: the listing after it is never read,
+            // so next() is left waiting on the owner's input...
+            let waited =
+                tokio::time::timeout(std::time::Duration::from_millis(300), t.next()).await;
+            assert!(waited.is_err(), "{bad}: a command came of it");
+            // ...whose end then ends the loop.
+            drop(owner);
+            assert!(t.next().await.is_none(), "{bad}");
+            let out = json_lines(&answers);
+            assert_eq!(
+                out,
+                [json!({ "type": "error", "error": "malformed" })],
+                "{bad}"
+            );
+            for repeated in ["synthetic", "xxxx"] {
+                assert!(!answers.text().contains(repeated), "{bad}");
+            }
+            assert!(printed_of(&t).contains("Standard input is closed"), "{bad}");
+        }
+    }
+
+    /// The machine channel's lines are bounded and read in pieces without losing input; a
+    /// line longer than the bound is reported at once, without waiting for its end (the
+    /// writer here is still open and sends no newline).
+    #[tokio::test]
+    async fn machine_lines_are_bounded_and_read_in_pieces() {
+        let data = b"ab\r\nnext\n\xff\xfe\nlast".to_vec();
+        let reader = tokio::io::BufReader::with_capacity(3, std::io::Cursor::new(data));
+        let mut lines = BoundedLines::new(Box::new(reader));
+        let mut got = Vec::new();
+        while let Some(line) = lines.next_line().await.unwrap() {
+            got.push(line);
+        }
+        assert_eq!(
+            got,
+            [
+                MachineLine::Line("ab".into()),
+                MachineLine::Line("next".into()),
+                MachineLine::NotText,
+                MachineLine::Line("last".into()),
+            ]
+        );
+        // A line at exactly the bound is kept.
+        let exact = vec![b'y'; MAX_MACHINE_LINE];
+        let mut lines = BoundedLines::new(Box::new(tokio::io::BufReader::new(
+            std::io::Cursor::new(exact),
+        )));
+        assert_eq!(
+            lines.next_line().await.unwrap(),
+            Some(MachineLine::Line("y".repeat(MAX_MACHINE_LINE)))
+        );
+        // One byte more, with the writer open and no newline: reported at once.
+        let (mut writer, reader) = tokio::io::duplex(8 * 1024);
+        let mut lines = BoundedLines::new(Box::new(tokio::io::BufReader::new(reader)));
+        let feed = tokio::spawn(async move {
+            use tokio::io::AsyncWriteExt;
+            writer
+                .write_all(&vec![b'z'; MAX_MACHINE_LINE + 1])
+                .await
+                .unwrap();
+            // Kept open: the reader must not wait for an end of line or of input.
+            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+            drop(writer);
+        });
+        let got = tokio::time::timeout(std::time::Duration::from_secs(5), lines.next_line())
+            .await
+            .expect("an over-long line was not reported until its end");
+        assert_eq!(got.unwrap(), Some(MachineLine::TooLong));
+        feed.abort();
+    }
+
     fn printed_of(t: &Terminal<Owner, Vec<u8>>) -> String {
         String::from_utf8(t.out.clone()).unwrap()
     }
 
-    /// Every decision, and anything else but a listing, is refused on the machine input
-    /// without being repeated; listings work; its end closes it alone, and the owner's
-    /// input still ends the loop.
     /// The command-line tables are exactly what the parser accepts: each command with
     /// its required options parses, also with its optional ones and its modes where it
     /// has them; leaving out a required option, or giving another command's option, is
@@ -2491,6 +3014,19 @@ mod tests {
             help["environment"],
             json!([STORE_PASSPHRASE, ACCOUNT_PASSWORD])
         );
+        // run --json: its loop answers and each listing's fields are the constants the
+        // answers are built from (pinned against the answers in the JSON channel's tests).
+        let run = help["commands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["path"] == json!(["run"]))
+            .unwrap();
+        assert_eq!(run["json"]["requestError"], json!(["type", "error", "id"]));
+        assert_eq!(run["json"]["listings"]["held"], json!(HELD_FIELDS));
+        assert_eq!(run["json"]["listings"]["rules"], json!(RULE_FIELDS));
+        assert_eq!(run["json"]["listings"]["peers"], json!(PEER_FIELDS));
+        assert_eq!(run["json"]["listings"]["grants"], json!(GRANT_FIELDS));
         // The prose usage names every command and option of the tables.
         for c in COMMANDS.iter().chain(std::iter::once(&BRIDGE)) {
             let path = c.path.join(" ");
@@ -2558,6 +3094,9 @@ mod tests {
         }
     }
 
+    /// Every decision, and anything else but a listing, is refused on the machine input
+    /// without being repeated; listings work; its end closes it alone, and the owner's
+    /// input still ends the loop.
     #[tokio::test]
     async fn the_machine_input_reads_listings_only() {
         use tokio::io::AsyncWriteExt;

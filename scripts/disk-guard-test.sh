@@ -4,8 +4,10 @@
 # AIP_DISK_GUARD_MIN_KIB, and the unreadable case puts a fake `df` first on PATH.
 # A stub directory first on PATH records any call to cargo, rustup, npm or node, to
 # show that nothing expensive starts when the guard blocks. The journal tests run in a
-# disposable repository with its own git config and journal; this repository's config
-# and journal are never touched.
+# disposable repository with its own git config and journal. Every run against this
+# repository sets AIP_FAILURE_JOURNAL=off, so its deliberate failures never reach this
+# repository's journal; the disposable repository shows that the override writes nothing
+# (2c). The tests never read this repository's journal.
 set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 root="$(cd "$here/.." && pwd -P)"
@@ -14,6 +16,7 @@ trap 'rm -rf "$base"' EXIT
 fail=0
 cases=0
 huge=999999999999
+
 
 mkdir "$base/stubs"
 for tool in cargo rustup npm node; do
@@ -32,6 +35,9 @@ run() {
   rc=0
   # A time limit on every run: if the guard ever failed open, an entry point would start
   # real work, and this stops it quickly (exit 124 fails the test).
+  # Against this repository, never its journal; the disposable repository's journal
+  # tests leave it on.
+  [ -n "${RUN_DIR:-}" ] || envs=(AIP_FAILURE_JOURNAL=off "${envs[@]}")
   (cd "${RUN_DIR:-$root}" && timeout 60 env -u CI PATH="$base/stubs:$PATH" "${envs[@]}" "$@") \
     >"$base/out" 2>"$base/err" || rc=$?
 }
@@ -132,6 +138,29 @@ check "local false: no journal" no_journal
 local_key true
 run "local true, success" "${G_OFF[@]}" AIP_DISK_GUARD_MIN_KIB=1 -- scripts/disk-guard.sh ci-check.sh
 check "local true, success: appends nothing and creates no journal" no_journal
+# 2c. AIP_FAILURE_JOURNAL=off on an opted-in repository with a journal: a blocked run
+# still blocks and reports, and neither it, a passing run nor --prune-journal changes a
+# byte of the journal (seeded with a synthetic entry and an old one that pruning would
+# otherwise remove).
+python3 -I -c '
+import datetime, json, sys
+now = datetime.datetime.now(datetime.timezone.utc)
+def rec(age):
+    return json.dumps({"ts": (now - age).strftime("%Y-%m-%dT%H:%M:%SZ"), "code": "infra.disk.low_space",
+                       "check": "disk-guard", "entry": "ci-check.sh", "expected_min_free_mib": 1,
+                       "observed_free_mib": 0, "worktree": "synthetic-seed"})
+open(sys.argv[1], "w").write(rec(datetime.timedelta(days=20)) + "\n" + rec(datetime.timedelta(hours=1)) + "\n")' "$journal"
+cp "$journal" "$base/seeded.jsonl"
+run "local true, opted out, blocked" "${G_OFF[@]}" AIP_FAILURE_JOURNAL=off AIP_DISK_GUARD_MIN_KIB=$huge -- scripts/disk-guard.sh ci-check.sh
+check "local true, opted out: still blocks" test "$rc" -eq 1
+check "local true, opted out: still prints the summary" json_quiet
+check "local true, opted out, blocked: journal bytes unchanged" cmp -s "$journal" "$base/seeded.jsonl"
+run "local true, opted out, success" "${G_OFF[@]}" AIP_FAILURE_JOURNAL=off AIP_DISK_GUARD_MIN_KIB=1 -- scripts/disk-guard.sh ci-check.sh
+check "local true, opted out, success: exits 0" test "$rc" -eq 0
+check "local true, opted out, success: journal bytes unchanged" cmp -s "$journal" "$base/seeded.jsonl"
+run "local true, opted out, prune" "${G_OFF[@]}" AIP_FAILURE_JOURNAL=off -- scripts/disk-guard.sh --prune-journal
+check "local true, opted out, prune: journal bytes unchanged" cmp -s "$journal" "$base/seeded.jsonl"
+rm -f "$journal"
 run "local true, blocked" "${G_OFF[@]}" AIP_DISK_GUARD_MIN_KIB=$huge -- scripts/disk-guard.sh ci-check.sh
 check "local true, blocked: exits 1" test "$rc" -eq 1
 check "local true, blocked: exactly one allowlisted entry" journal_ok 1

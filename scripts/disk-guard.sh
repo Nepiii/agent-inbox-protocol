@@ -19,7 +19,9 @@
 # never committed or pushed. Every run with the journal enabled, successful ones
 # included, prunes it to at most 200 entries and nothing older than 14 days; a
 # successful run never appends. A clone without the key creates or touches nothing.
-# A journal problem never changes the summary or the exit status.
+# A journal problem never changes the summary or the exit status. AIP_FAILURE_JOURNAL=off
+# turns the journal off for one run, whatever the config says: tests that exercise the
+# guard on this repository set it, so their deliberate failures never reach the journal.
 #
 # Usage: scripts/disk-guard.sh [ENTRY]
 #        scripts/disk-guard.sh --prune-journal   (prune only; nothing else is checked)
@@ -33,6 +35,7 @@ journal_path=""
 if [ -n "$common_dir" ] && [ "$(git config --local --get aip.failureJournal 2>/dev/null || true)" = "true" ]; then
   journal_path="$common_dir/aip-failures.jsonl"
 fi
+[ "${AIP_FAILURE_JOURNAL:-}" = "off" ] && journal_path=""
 
 # journal MODE [CODE ENTRY NEED_MIB FREE_MIB WORKTREE]
 #   prune:  apply retention to an existing journal; never create it, never append.
