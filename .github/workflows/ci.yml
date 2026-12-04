@@ -110,6 +110,14 @@ jobs:
           EXPECTED_HEAD: ${{ github.event.pull_request.head.sha }}
         run: scripts/rust-check.sh
 
+      # The Linux release program (#49) as the release workflow builds it, on this x86_64
+      # runner and the same exact commit: architecture, test-only code, dynamic libraries,
+      # glibc floor and the packed tar. Nothing is uploaded here.
+      - name: Linux release program checks (scripts/linux-release-check.sh)
+        env:
+          EXPECTED_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: scripts/linux-release-check.sh
+
   # The owner's program for macOS on Apple silicon, for the two-machine pilot (#47, #48):
   # built, tested and packed on GitHub's arm64 macOS runner from the exact commit (the
   # pull request head, or the main commit after a merge), as a tar that holds only
