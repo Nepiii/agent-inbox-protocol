@@ -1,22 +1,32 @@
 #!/usr/bin/env python3
 """Checks that the documented command line matches the real program, both ways.
 
-The real surface is what `agent-inbox --help --json` prints: built from the same tables as
-the program's parser and its run loop, so it cannot drift from the code. The documented
-surface is read from the docs agents follow:
+The real surface is what `agent-inbox --help --json` prints (src/cli.rs `help_json`). Where
+each part comes from, and so how closely it follows the code:
+- commands, options, required options, valued flags and modes: the tables the owner's
+  parser validates against; bridge's entry is pinned to its own parser by a test;
+- run's commands: the table run's loop dispatches on;
+- exit codes: a table a test pins to the program's exit values;
+- --json fields and stdin: descriptions, the --json fields checked by a test that runs
+  the program;
+- environment: the two secret variables the program reads.
+
+The documented surface is read from the docs agents follow:
 
 - docs/cli.md, the reference: it must document all of the real surface, and nothing else;
 - docs/guide/quickstart.md and docs/guide/agent-quickstart.md: everything they show must
   exist. (llms-full.txt is these same files, so it is covered by them.)
 
 What is compared:
-- every invocation: a code line or span whose first word is the program (`agent-inbox`,
-  `target/release/agent-inbox`), read the way the program's parser reads it (options
-  anywhere, a value after each option that takes one, the other words the command). The
-  command must be a whole command (not a group such as `pair`, no extra words), each flag
-  one it takes (its options, the modes if it has modes, --help), each required option
-  given, each value present, --dir given where the command needs a directory and nowhere
-  in a command that has none (bridge);
+- the shape of every invocation: a code line or span whose first word is the program
+  (`agent-inbox`, `target/release/agent-inbox`). As the program dispatches it, bridge
+  only when `bridge` is the very first argument, else the owner's path; read the way the
+  parser reads it (options anywhere, a value after each option that takes one, the other
+  words the command). The command must be a whole command (not a group such as `pair`, no
+  extra words), each flag one it takes (its options, the modes if it has modes, --help),
+  each required option given, each value present, --dir given where the command needs a
+  directory and nowhere in a command that has none (bridge). Values are not validated
+  (`--owner-uid nope` passes: the program would refuse it), and nothing is run;
 - every short form: a code span whose first word is a command (`run --agent-endpoint
   <dir>`, `pair accept`). It is a mention, so only its command and flags are checked, and
   a group named on its own (`pair`) is allowed;
@@ -127,18 +137,30 @@ def invocations(texts, help_):
             continue
         if is_program(words[0]):
             if len(words) > 1:  # the program's name on its own is not an invocation
-                found.append((text, True, *parse_invocation(words[1:], help_)))
+                found.append((text, words[1], *parse_invocation(words[1:], help_)))
         elif words[0] in roots:
-            found.append((text, False, *parse_invocation(words, help_)))
+            found.append((text, None, *parse_invocation(words, help_)))
     return found
 
 
-def check_use(where, explicit, has_dir, words, flags, parse_problems, help_, commands):
-    """The problems of one documented use; the command path if it is a real one."""
+def check_use(where, first, has_dir, words, flags, parse_problems, help_, commands):
+    """The problems of one documented use (first: the first word after the program, None
+    for a short form); the command path if it is a real one."""
     problems = []
+    explicit = first is not None
     mode_flags = {m["flag"] for m in help_["modes"]}
     dir_flag = help_["dir"]["flag"]
-    if "--help" in flags:
+    # The program's dispatch (src/bin/agent-inbox.rs): bridge only when it is the very
+    # first argument; anything else, `bridge` included further on, is the owner's path.
+    if explicit and (first == "bridge") != (words == ("bridge",)):
+        if first == "bridge":
+            problems.append(f"{where}: after 'bridge' first, the words are bridge's own; "
+                            f"'{' '.join(words)}' is not bridge")
+        else:
+            problems.append(f"{where}: 'bridge' must be the first word after the program; "
+                            "anywhere else it is the owner's path, which refuses it")
+        return problems, None
+    if "--help" in flags and first != "bridge":
         for flag in flags:
             if flag not in ("--help", "--json"):
                 problems.append(f"{where}: --help takes no {flag}")
@@ -189,9 +211,9 @@ def check(help_, repo):
     documented = {}  # path -> set of flags documented with it in the reference
     for name in (REFERENCE, *GUIDES):
         text = (repo / name).read_text()
-        for code, explicit, has_dir, words, flags, parse_problems in invocations(code_texts(text), help_):
+        for code, first, has_dir, words, flags, parse_problems in invocations(code_texts(text), help_):
             where = f"{name}: `{code.strip()}`"
-            found, path = check_use(where, explicit, has_dir, words, flags, parse_problems, help_, commands)
+            found, path = check_use(where, first, has_dir, words, flags, parse_problems, help_, commands)
             problems += found
             if path and name == REFERENCE:
                 documented.setdefault(path, set()).update(flags)
@@ -333,7 +355,7 @@ def main(argv):
     print(f"cli docs check: {len(help_['commands'])} commands, {len(help_['runCommands'])} run commands, "
           f"{len(help_['exitCodes'])} exit codes and {len(help_['environment'])} environment variables "
           f"documented exactly; every invocation and mention in {', '.join((REFERENCE, *GUIDES))} "
-          "is one the program accepts")
+          "has a command and flags of the program's shape (values not checked)")
     return 0
 
 

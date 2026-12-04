@@ -66,7 +66,7 @@ run 0 "documented exactly" "pass"
 # Documented things the program does not have.
 run 1 "has no option --hours" "doc('$C', 'pair invite [--minutes <n>]', 'pair invite [--hours <n>]')"
 run 1 "no command 'pair revoke'" "doc('$C', 'pair confirm   ', 'pair revoke    ')"
-run 1 "takes no --dir" "doc('$C', 'agent-inbox bridge --socket', 'agent-inbox --dir <d> bridge --socket')"
+run 1 "'bridge' must be the first word after the program" "doc('$C', 'agent-inbox bridge --socket', 'agent-inbox --dir <d> bridge --socket')"
 run 1 "needs --dir" "doc('$Q', '--dir <dir-a> init', 'init')"
 run 1 "'run' has no option --json" "prog(lambda d: [c.update(modes=False) for c in d['commands'] if c['path'] == ['run']]); doc('$C', 'run [--agent-endpoint <dir>]', 'run [--agent-endpoint <dir>] [--json]')"
 run 1 "run has no command 'unpair'" "doc('$C', '| \`quit\` |', '| \`unpair <peer>\` | x |\n| \`quit\` |')"
@@ -78,6 +78,12 @@ run 1 "'init' needs --user" "add(code('agent-inbox --dir <d> init --relay <relay
 run 1 "--agent-endpoint has no value" "add(code('agent-inbox --dir <d> run --agent-endpoint'))"
 run 1 "'bridge' takes no --dir" "add(code('agent-inbox bridge --socket <sock> --owner-uid 1 --dir <d>'))"
 run 1 "'run' needs --dir" "add(code('target/release/agent-inbox run'))"
+# The program dispatches bridge only when it is the first argument.
+run 0 "documented exactly" "add(code('agent-inbox bridge --owner-uid 1 --socket <sock>'))"
+run 1 "'bridge' must be the first word after the program" \
+  "add(code('agent-inbox --socket <sock> bridge --owner-uid 1'))"
+run 1 "after 'bridge' first, the words are bridge's own; 'bridge run' is not bridge" \
+  "add(code('agent-inbox bridge run --socket <sock> --owner-uid 1'))"
 run 1 "--help takes no command" "add(code('agent-inbox --help init'))"
 # Declarations that are not the program's, or are declared twice.
 run 1 "'made up' is documented with --json fields, but the program has no such command or listing" \
