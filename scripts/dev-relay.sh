@@ -10,7 +10,8 @@
 # The relay runs in a sandbox with no network (scripts/relay-sandbox.sh): it cannot
 # connect anywhere, and listens only on a Unix socket in its own directory. A forwarder
 # (scripts/relay-forward.py) offers that socket on 127.0.0.1 only (port 8008 unless
-# --port is given), which is the address the agent uses. Federation is off.
+# --port is given), which is the address the agent uses. With --port 0 the forwarder takes
+# a free port itself, and the ready line names it. Federation is off.
 # Anyone on this machine who can reach 127.0.0.1 can register an account on it: open
 # registration is a property of this local pilot relay, not a recommendation for any
 # other relay.
@@ -27,7 +28,7 @@ set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 
 usage() {
-  echo "usage: scripts/dev-relay.sh [--port <1024-65535>] [--name <name>] | [--name <name>] reset" >&2
+  echo "usage: scripts/dev-relay.sh [--port <0 | 1024-65535>] [--name <name>] | [--name <name>] reset" >&2
   exit 2
 }
 port=8008
@@ -36,7 +37,8 @@ reset=no
 while [ $# -gt 0 ]; do
   case "$1" in
     --port)
-      [ $# -ge 2 ] && [[ "$2" =~ ^[0-9]+$ ]] && [ "$2" -ge 1024 ] && [ "$2" -le 65535 ] || usage
+      if ! { [ $# -ge 2 ] && [[ "$2" =~ ^[0-9]+$ ]]; }; then usage; fi
+      if [ "$2" -ne 0 ] && { [ "$2" -lt 1024 ] || [ "$2" -gt 65535 ]; }; then usage; fi
       port="$2"; shift 2 ;;
     --name)
       [ $# -ge 2 ] && [[ "$2" =~ ^[a-z0-9][a-z0-9-]{0,39}$ ]] || usage
@@ -125,7 +127,12 @@ own_dir "$leaf"
 # here: a process that already answers on it is never taken for the relay.
 listeners() { ss -Hltnp "sport = :$port" 2>/dev/null; }
 command -v ss >/dev/null || fail "ss (iproute2) is needed to check who listens on the port"
-[ -z "$(ss -Hltn "sport = :$port")" ] || fail "port $port is already in use; choose another with --port"
+# --port 0: the forwarder binds a free port itself and writes it to $portfile, which is
+# read before the readiness checks below; nothing picks a port that another process could
+# take first.
+any_port=no
+[ "$port" -eq 0 ] && any_port=yes
+[ "$any_port" = yes ] || [ -z "$(ss -Hltn "sport = :$port")" ] || fail "port $port is already in use; choose another with --port"
 
 config="$leaf/tuwunel.toml"
 # The relay's socket. One left by an earlier run of this name (the name is locked, so
@@ -222,13 +229,24 @@ done
 # forwarder does not hold the name's lock (fd 9 is closed for it), and it stops when this
 # script is gone however it ended, as the relay's sandbox does (--die-with-parent): after
 # an abrupt end, the name can be started or reset again once the relay has gone.
-python3 -I scripts/relay-forward.py --listen "127.0.0.1:$port" --socket "$socket" --parent "$$" </dev/null 9>&- &
+portfile="$leaf/forward.port"
+rm -f "$portfile"
+python3 -I scripts/relay-forward.py --listen "127.0.0.1:$port" --socket "$socket" --parent "$$" --port-file "$portfile" </dev/null 9>&- &
 fpid=$!
 
 url="http://127.0.0.1:$port"
 for _ in $(seq 1 240); do
   kill -0 "$pid" 2>/dev/null || { stop >/dev/null; fail "the relay stopped"; }
   kill -0 "$fpid" 2>/dev/null || { stop >/dev/null; fail "the forwarder did not start (is port $port in use?)"; }
+  # The forwarder writes the port it listens on once it listens; with --port 0 that is
+  # how the port becomes known. Until then, nothing is probed.
+  if [ "$any_port" = yes ]; then
+    if [ ! -s "$portfile" ]; then sleep 0.25; continue; fi
+    port="$(cat "$portfile")"
+    [[ "$port" =~ ^[0-9]+$ ]] && [ "$port" -ge 1 ] && [ "$port" -le 65535 ] || { stop >/dev/null; fail "the forwarder reported no valid port"; }
+    any_port=known
+    url="http://127.0.0.1:$port"
+  fi
   # Ready only when the listener on 127.0.0.1:<port> is the forwarder started here,
   # nothing else listens on that port, and the relay answers through it. Each probe is
   # limited (--max-time 5), so a connection that is accepted and never answered counts

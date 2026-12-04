@@ -10,6 +10,12 @@ lives no longer than the process that started it: when that one is gone, however
 ended, the forwarder stops too.
 
     python3 -I scripts/relay-forward.py --listen 127.0.0.1:<port> --socket <path> --parent <pid>
+        [--port-file <path>]
+
+With --port-file, the port it listens on is written to that file once it listens, by
+an atomic rename, so the file never holds a partial number. Port 0 (which needs
+--port-file) lets the system choose a free port: nothing picks a port and releases it
+for another process to take first.
 """
 
 import argparse
@@ -37,12 +43,19 @@ def parse(argv):
     parser.add_argument(
         "--parent", required=True, help="the pid of the process that starts it"
     )
+    parser.add_argument(
+        "--port-file", help="where to write the port it listens on, once it listens"
+    )
     args = parser.parse_args(argv)
     host, sep, port = args.listen.rpartition(":")
     if not sep or host != "127.0.0.1":
         refuse("it listens on 127.0.0.1 only; nothing was bound")
-    if not port.isdigit() or not 1 <= int(port) <= 65535:
-        refuse("the port is a number from 1 to 65535")
+    if not port.isdigit() or not 0 <= int(port) <= 65535:
+        refuse("the port is a number from 0 to 65535")
+    if int(port) == 0 and not args.port_file:
+        refuse("port 0 needs --port-file, to tell which port was chosen; nothing was bound")
+    # Made absolute now: the forwarder changes to the socket's directory before serving.
+    port_file = os.path.abspath(args.port_file) if args.port_file else None
     # The starter names itself before the forwarder exists. If it is not this process's
     # parent now (it ended before this check, or another process started it), nothing is
     # bound: an adoptive parent is never taken for the starter.
@@ -54,7 +67,7 @@ def parse(argv):
         refuse("the relay's socket does not exist")
     if not stat.S_ISSOCK(info.st_mode) or info.st_uid != os.geteuid():
         refuse("the relay's socket is not a socket of the current user")
-    return int(port), args.socket, int(args.parent)
+    return int(port), args.socket, int(args.parent), port_file
 
 
 async def pipe(reader, writer):
@@ -71,7 +84,17 @@ async def pipe(reader, writer):
         pass
 
 
-async def serve(port, path, parent):
+def announce(port_file, port):
+    """Writes the port to port_file by an atomic rename: a reader sees no file, or the
+    whole number."""
+    partial = f"{port_file}.partial"
+    fd = os.open(partial, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(f"{port}\n")
+    os.replace(partial, port_file)
+
+
+async def serve(port, path, parent, port_file):
     # Every connection's two ends, so that they can be torn down at once.
     open_streams = set()
     handlers = set()
@@ -106,6 +129,8 @@ async def serve(port, path, parent):
             await asyncio.sleep(PARENT_CHECK_SECONDS)
 
     server = await asyncio.start_server(handle, host="127.0.0.1", port=port)
+    if port_file:
+        announce(port_file, server.sockets[0].getsockname()[1])
     serving = asyncio.ensure_future(server.serve_forever())
     try:
         await orphaned()
@@ -122,13 +147,13 @@ async def serve(port, path, parent):
 
 
 def main():
-    port, path, parent = parse(sys.argv[1:])
+    port, path, parent, port_file = parse(sys.argv[1:])
     # Connected to by its name inside its directory: a socket address is limited to 107
     # bytes, and the project folder can be deeper than that.
     os.chdir(os.path.dirname(os.path.abspath(path)))
     path = os.path.basename(path)
     try:
-        asyncio.run(serve(port, path, parent))
+        asyncio.run(serve(port, path, parent, port_file))
     except KeyboardInterrupt:
         pass
 

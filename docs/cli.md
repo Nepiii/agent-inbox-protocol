@@ -249,6 +249,8 @@ Every relay the tests start is run this way; the optional Synapse cross-check fo
 developers (`AGENT_INBOX_TEST_RELAY=synapse`) is not. A small
 forwarder (`scripts/relay-forward.py`, Python standard library only) offers that socket
 on `127.0.0.1` only (port 8008, or `--port <n>`): that is the address the agent uses.
+With `--port 0` the forwarder takes a free port itself, and the ready line names it; this
+is how the tests start relays, so that no port is picked and then taken by another process.
 The script prints `local relay ready: http://127.0.0.1:<port>`: that URL is the
 `--relay` of `init`. It prints that line only once the listener on that port is the
 forwarder it started and the relay answers through it; if another process has the port,
