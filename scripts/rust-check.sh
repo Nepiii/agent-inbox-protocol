@@ -16,8 +16,8 @@
 # the pull request's head), the checked-out commit must be exactly that one, with no
 # tracked file modified.
 #
-# With RUST_CHECK_TARGET=x86_64-unknown-linux-musl (the static Linux build, #85; the
-# release workflow's linux-musl job), the library, program and integration tests, the
+# With RUST_CHECK_TARGET=<arch>-unknown-linux-musl, the host's own architecture (x86_64 or
+# aarch64; the static Linux build, #85; the release workflow's linux-musl jobs), the library, program and integration tests, the
 # SQLite report and the release-program checks run on that target: its C parts compiled
 # with musl-gcc (the musl-tools package), the final link the toolchain's own; built in the
 # fresh private root the caller names in AIP_MUSL_TARGET_DIR (mktemp -d; the release
@@ -57,9 +57,11 @@ target_args=()
 release_dir="$CARGO_TARGET_DIR/release"
 case "${RUST_CHECK_TARGET:-}" in
   "") ;;
-  x86_64-unknown-linux-musl)
+  x86_64-unknown-linux-musl|aarch64-unknown-linux-musl)
+    [ "$RUST_CHECK_TARGET" = "$(uname -m)-unknown-linux-musl" ] \
+      || { echo "RUST_CHECK_TARGET=$RUST_CHECK_TARGET is not this host's architecture ($(uname -m)); no cross build" >&2; exit 1; }
     command -v musl-gcc >/dev/null || { echo "musl-gcc is needed for $RUST_CHECK_TARGET (the musl-tools package)" >&2; exit 1; }
-    export CC_x86_64_unknown_linux_musl=musl-gcc  # the C parts; the final link is the toolchain's own
+    export "CC_${RUST_CHECK_TARGET//-/_}=musl-gcc"  # the C parts; the final link is the toolchain's own
     target_args=(--target "$RUST_CHECK_TARGET")
     # A fresh, private, short build root for this target, given by the caller (the release
     # workflow makes one with mktemp -d for the whole musl test-and-package run and removes it

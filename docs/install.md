@@ -4,7 +4,7 @@
 > [quickstart](guide/quickstart.md) describes. This page says how to install and check a
 > release once one exists, so that it can be reviewed before the first one.
 
-A release holds the `agent-inbox` program for two platforms, a checksum file, and a build
+A release holds the `agent-inbox` program for Linux (x86_64 and 64-bit Arm) and macOS, a checksum file, and a build
 provenance attestation for each program. It does not hold the local relay: the relay is
 set up from the repository, as in the quickstart's second step.
 
@@ -12,6 +12,8 @@ set up from the repository, as in the quickstart's second step.
 |---|---|
 | `agent-inbox-<tag>-linux-x86_64.tar` | The program for Linux on x86_64. It is linked against the system's glibc (it needs only libc, libm and libgcc_s); the oldest glibc it runs on is stated in that release's notes. SQLite is built in. |
 | `agent-inbox-<tag>-linux-x86_64-musl.tar` | The same program for Linux on x86_64, linked statically with musl: the release check proves it needs no dynamic loader and no shared library, so no glibc version. It is meant for Alpine, slim agent containers and systems with a glibc older than the floor; the release is not tested on those. SQLite is built in. |
+| `agent-inbox-<tag>-linux-aarch64.tar` | The same as the glibc build, for Linux on 64-bit Arm (aarch64: for example Graviton, Ampere or a Raspberry Pi with a 64-bit system). The same glibc floor applies. |
+| `agent-inbox-<tag>-linux-aarch64-musl.tar` | The same as the musl build, for Linux on 64-bit Arm: static, with no dynamic loader and no shared library. Rust's aarch64 musl target does not build position-independent static programs, so this one loads at a fixed address (the x86_64 one at a random one). |
 | `agent-inbox-<tag>-macos-arm64.tar` | The program for macOS 14 or later on Apple silicon: the owner's commands (`init`, `pair` and `run`, including `run --agent-endpoint`, which opens the endpoint for an AI agent) and, since #110, `bridge`, which the requesting agent's harness starts. It is **not signed and not notarized** by Apple. |
 | `SHA256SUMS` | The SHA-256 of each tar. |
 
@@ -22,7 +24,7 @@ certificates (`apk add ca-certificates`) if your relay uses `https`: the program
 relay's certificate against the system's store.
 
 Each tar holds exactly two files: the program, `agent-inbox`, and `THIRD-PARTY-NOTICES`, the
-licence notices of the software built into it. All three builds are made by the repository's
+licence notices of the software built into it. All five builds are made by the repository's
 release workflow (`.github/workflows/release.yml`) on GitHub's hosted runners, from the
 commit the release tag points at, after that commit's tests have passed there.
 
@@ -36,8 +38,9 @@ gh release download "$TAG" --repo Nepiii/agent-inbox-protocol \
   --pattern "agent-inbox-$TAG-linux-x86_64.tar" --pattern SHA256SUMS
 ```
 
-For the static build, the pattern is `agent-inbox-$TAG-linux-x86_64-musl.tar`, and so are
-the file names below.
+For the static build, the pattern is `agent-inbox-$TAG-linux-x86_64-musl.tar`; on 64-bit Arm,
+`agent-inbox-$TAG-linux-aarch64.tar` or `agent-inbox-$TAG-linux-aarch64-musl.tar` (`uname -m`
+says `aarch64`). Use the same name in the file names below.
 
 The release page on GitHub links the same files.
 

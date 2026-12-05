@@ -44,11 +44,13 @@ ROOT = Path(__file__).resolve().parent.parent
 OUTPUT = ROOT / "THIRD-PARTY-NOTICES"
 TEXTS = ROOT / "scripts" / "notices"
 # The targets the release programs are built for (.github/workflows/release.yml).
-TARGETS = ("x86_64-unknown-linux-gnu", "x86_64-unknown-linux-musl", "aarch64-apple-darwin")
-# The static Linux build (x86_64-unknown-linux-musl) links the musl C library that the Rust
-# toolchain ships for that target (its self-contained libc.a). Rust 1.100.1 builds it from
-# musl 1.2.5 (rust-lang/rust, src/ci/docker/scripts/musl.sh at that tag). Another toolchain
-# stops the generator until its musl version is checked and its COPYRIGHT is added here.
+TARGETS = ("x86_64-unknown-linux-gnu", "x86_64-unknown-linux-musl", "aarch64-unknown-linux-gnu",
+           "aarch64-unknown-linux-musl", "aarch64-apple-darwin")
+# The static Linux builds (x86_64- and aarch64-unknown-linux-musl) link the musl C library that
+# the Rust toolchain ships for those targets (their self-contained libc.a). Rust 1.100.1 builds
+# both from musl 1.2.5 (rust-lang/rust at that tag: src/ci/docker/scripts/musl.sh for x86_64,
+# musl-toolchain.sh for aarch64). Another toolchain stops the generator until its musl version
+# is checked and its COPYRIGHT is added here.
 MUSL = {"1.100.1": ("1.2.5", "musl-1.2.5-COPYRIGHT",
                     "f9bc4423732350eb0b3f7ed7e91d530298476f8fec0c6c427a1c04ade22655af")}
 CRATES_IO = "registry+https://github.com/rust-lang/crates.io-index"
@@ -161,7 +163,7 @@ def generate():
         "",
         std,
         RULE,
-        f"musl libc {musl_version} (in the static Linux build, x86_64-unknown-linux-musl, only)",
+        f"musl libc {musl_version} (in the static Linux builds, x86_64- and aarch64-unknown-linux-musl, only)",
         RULE,
         "",
         "Source: https://musl.libc.org/releases/musl-" + musl_version + ".tar.gz",
