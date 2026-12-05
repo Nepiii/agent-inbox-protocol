@@ -39,6 +39,26 @@ run_test() {
     --test "$suite" -- --exact "$name" 2>&1
 }
 
+# Runs "$@" with its output in the file $LIMITED_OUT, for at most $1 seconds; returns its
+# status, or 124 if it was still running then (it is killed, by its own PID). Portable:
+# macOS has no timeout(1).
+run_limited() {
+  local limit="$1" waited=0 pid
+  shift
+  "$@" >"$LIMITED_OUT" 2>&1 &
+  pid=$!
+  while kill -0 "$pid" 2>/dev/null; do
+    if [ "$waited" -ge "$limit" ]; then
+      kill -KILL "$pid" 2>/dev/null || true
+      wait "$pid" 2>/dev/null || true
+      return 124
+    fi
+    sleep 1
+    waited=$((waited + 1))
+  done
+  wait "$pid"
+}
+
 # The tests themselves, built once before anything is timed.
 scripts/cargo.sh test --locked --features test-support --test owner --test endpoint --no-run >/dev/null 2>&1 \
   || fail "the tests do not build"
@@ -63,10 +83,12 @@ for stub in exits-at-once says-nothing; do
   for entry in "${tests[@]}"; do
     read -r suite name <<<"$entry"
     # The tests' own bounds are well under this limit; reaching it is a failure here.
+    LIMITED_OUT="$stubs/out"
     set +e
-    out="$(timeout 300 bash -c "$(declare -f run_test); run_test \"\$@\"" _ "$suite" "$name" "$stubs/$stub")"
+    run_limited 300 run_test "$suite" "$name" "$stubs/$stub"
     status=$?
     set -e
+    out="$(cat "$LIMITED_OUT")"
     [ "$status" != 124 ] || { printf '%s\n' "$out" >&2; fail "$suite $name hung with the stand-in $stub"; }
     [ "$status" != 0 ] || { printf '%s\n' "$out" >&2; fail "$suite $name passed with the stand-in $stub"; }
     printf '%s\n' "$out" | grep -E "^test $name \.\.\. FAILED$" >/dev/null \
