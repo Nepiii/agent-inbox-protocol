@@ -157,6 +157,35 @@ fn revision(line: &str) -> String {
         .to_owned()
 }
 
+/// Waits until the inviter's pairing is active, from `at` on, and returns the index after
+/// the line that shows it. After `pair confirm` the inviter's pairing awaits the peer's
+/// room; it becomes active once the inviter's `run` has joined that room, on a sync after
+/// it started. Until then a question or a grant on it is not sent (`commit` needs an
+/// active pairing). So `peers` is asked until the pairing shows as active: the event, not
+/// the start alone, which slow runners showed is a race. `terminal` is whether `run`
+/// takes owner words on its terminal (`start_separate`) or on standard input.
+fn until_active(r: &mut Running, at: usize, terminal: bool) -> usize {
+    let start = std::time::Instant::now();
+    loop {
+        if terminal {
+            r.type_terminal("peers");
+        } else {
+            r.type_line("peers");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        if let Some(next) = r.seen(at, |l| {
+            l.contains("pairing-0001:") && l.contains("(active)")
+        }) {
+            return next;
+        }
+        assert!(
+            start.elapsed() < common::process::WAIT,
+            "pairing-0001 never became active; the output is:\n{}",
+            r.text()
+        );
+    }
+}
+
 /// The owner's controlling terminal and standard input are kept apart (#71): the review
 /// of a held reply, its text and every owner prompt go to the terminal only, never to
 /// standard output; standard input lists but cannot show, approve or quit; and run stops
@@ -179,6 +208,7 @@ fn the_owner_terminal_and_standard_input_are_kept_apart() {
     let mut bt = b.wait_for(0, "T| agent-inbox is running.").1;
     let mut a = Running::start_separate(alice.command(&["run"]));
     let mut at = a.wait_for(0, "T| agent-inbox is running.").1;
+    at = until_active(&mut a, at, true);
     a.type_terminal("ask pairing-0001 billing.question example-garden-app");
     a.wait_for(at, "T| Your question (one line):");
     a.type_terminal("What is the invoice amount for the seed order?");
@@ -383,6 +413,7 @@ fn the_built_program_pairs_asks_holds_and_releases_only_what_was_approved() {
     b.wait_for(0, "3 rule(s), 3 fact(s) loaded, 0 fact record(s) rejected.");
     let mut a = alice.run();
     let mut at = a.wait_for(0, "agent-inbox is running.").1;
+    at = until_active(&mut a, at, false);
 
     // 1. An authorised question: answered automatically, with its source.
     a.type_line("ask pairing-0001 fact.lookup example-garden-app");
@@ -657,25 +688,8 @@ fn an_agent_asks_a_peer_through_a_grant_with_the_built_program() {
         .wait_for(at, "(2 template(s), 0 template record(s) rejected)")
         .1;
 
-    // After `pair confirm`, Alice's pairing awaits Bob's room. It becomes active once her
-    // `run` has joined that room, on a sync after it started, and a grant is refused
-    // before then. So `peers` is asked until the pairing is active: waiting for that
-    // event rather than for the start alone, which a slow runner showed is a race.
-    let start = std::time::Instant::now();
-    at = loop {
-        a.type_line("peers");
-        std::thread::sleep(std::time::Duration::from_millis(500));
-        if let Some(next) = a.seen(at, |l| {
-            l.contains("pairing-0001:") && l.contains("(active)")
-        }) {
-            break next;
-        }
-        assert!(
-            start.elapsed() < common::process::WAIT,
-            "pairing-0001 never became active; the output is:\n{}",
-            a.text()
-        );
-    };
+    // A grant is refused until Alice's pairing is active (see `until_active`).
+    at = until_active(&mut a, at, false);
 
     // Alice grants her agent one template for Bob, after seeing what it allows.
     const PURPOSE: &str = "Plan the planting week (synthetic purpose marker)";
@@ -894,6 +908,7 @@ fn run_json_lists_on_standard_output_and_decisions_stay_on_the_terminal() {
     let bt = b.wait_for(0, "T| agent-inbox is running.").1;
     let mut a = Running::start_separate(alice.command(&["run"]));
     let at = a.wait_for(0, "T| agent-inbox is running.").1;
+    let at = until_active(&mut a, at, true);
     a.type_terminal("ask pairing-0001 billing.question example-garden-app");
     a.wait_for(at, "T| Your question (one line):");
     a.type_terminal("What is the synthetic run-json invoice amount?");

@@ -123,7 +123,7 @@ An AI agent sends its requests through the bridge, under a grant its owner typed
   reads from standard input and the fields of its `--json` result; `run`'s own commands,
   with their arguments and whether standard input may give them; the exit codes; and the
   secret variables. It describes the build it comes from: `bridge` and
-  `run --agent-endpoint`, which exist on Linux only, are left out elsewhere, and
+  `run --agent-endpoint`, which exist on Linux and macOS only, are left out elsewhere, and
   `platform` names the system. The command-line part comes from the tables the program's
   parser checks commands and options against, so it cannot list a command or option the
   parser refuses, or leave out one it takes. `run`'s commands come from the table its
@@ -254,8 +254,8 @@ this is its configuration C. A separate account for the agent (configuration A) 
 supported yet (#48), and a harness account other than yours is refused.
 
 - `run --agent-endpoint <dir>` serves a local socket, `<dir>/inbox.sock`, beside the
-  terminal. Choose a short path: a socket's full path has at most 107 bytes, and a
-  longer one is refused at once, before the store is opened or any secret is asked
+  terminal. Choose a short path: a socket's full path has at most 107 bytes (103 on
+  macOS), and a longer one is refused at once, before the store is opened or any secret is asked
   for. A path inside a deep project or
   scratch directory often does not fit. The runtime directory is often a good parent
   (`$XDG_RUNTIME_DIR`, often `/run/user/<UID>`): check that it is set, yours and
@@ -423,7 +423,7 @@ the pilot path; the acceptance run does so with the release build.
   every message it takes in; while that question goes unanswered, nothing new is
   received (until the connection's time limit). Held replies, undelivered messages and
   owed refusals still expire on time meanwhile.
-- **Store directory checks are made on Linux only**, the pilot's platform: the store
+- **Store directory checks are made on Linux and macOS**: the store
   directory must be private to its owner, contain only the owner's own files without
   links, and sit where nobody else could replace it. Copying a store in from elsewhere
   is not supported.

@@ -18,6 +18,9 @@ use agent_inbox::{
 };
 use serde_json::{json, Value};
 
+#[path = "support/bridge.rs"]
+mod bridge_support;
+
 fn me() -> u32 {
     // SAFETY: `geteuid` has no preconditions and cannot fail.
     unsafe { libc::geteuid() }
@@ -849,4 +852,153 @@ fn a_connection_whose_watcher_cannot_be_set_up_is_refused() {
         recv_within(&mut calls, BOUND).map(|c| c.request),
         Some(AgentRequest::Opened(_))
     ));
+}
+
+/// AR3 on the bridge's side, through the program itself: started by an agent's harness
+/// with an `--owner-uid` that is not the UID of the process at the socket, the bridge
+/// sends that process no byte, and the agent gets `inbox-unavailable` as an error
+/// result, nothing else. The endpoint is a passive listener of the test, so that what
+/// reaches it is exactly what the bridge sent. Control: with the right UID, the call is
+/// sent. Every step is bounded in wall-clock time (tests/support/bridge.rs). A seam
+/// control on one account (the peer is the test's own process), not evidence for a
+/// second account (#48).
+#[test]
+fn the_bridge_program_sends_nothing_to_an_endpoint_of_another_account() {
+    use bridge_support::{accept_within, read_line_within, Bridge, BOUND};
+    for (owner_uid, expect_sent) in [(me() + 1, false), (me(), true)] {
+        let d = dir("bridge-program");
+        std::fs::create_dir(&d).unwrap();
+        std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let path = d.join(SOCKET_NAME);
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let passive = std::thread::spawn(move || {
+            let mut stream = accept_within(&listener, BOUND).expect("the bridge never connected");
+            let line = read_line_within(&mut stream, BOUND);
+            if !line.is_empty() {
+                stream.set_nonblocking(false).unwrap();
+                let _ = stream
+                    .write_all(b"{\"id\":1,\"result\":{\"isolation\":\"none\",\"grants\":[]}}\n");
+            }
+            line
+        });
+        let mut bridge = Bridge::start(&path, owner_uid);
+        let reply = bridge.tool(1, "inbox_grants", json!({}));
+        let status = bridge.finish();
+        let received = passive.join().unwrap();
+        assert!(status.success(), "the bridge exited with {status}");
+        let content = &reply["result"]["structuredContent"];
+        if expect_sent {
+            assert!(received.contains("inbox_grants"), "control: {received:?}");
+            assert_eq!(reply["result"]["isError"], false, "{reply}");
+            assert_eq!(content["grants"], json!([]), "{reply}");
+        } else {
+            assert!(received.is_empty(), "the bridge sent {received:?}");
+            assert_eq!(reply["result"]["isError"], true, "{reply}");
+            assert_eq!(
+                content,
+                &json!({ "error": "inbox-unavailable", "isolation": "none" })
+            );
+        }
+    }
+}
+
+/// The passive listener's oracle (`read_line_within`) tells a bare newline from the
+/// end: a peer that sends only `\n` gives `"\n"`, a peer that closes having sent nothing
+/// gives `""`, and a line keeps its newline. So "nothing was received" in the AR3 tests
+/// means no byte at all crossed, not merely no text.
+#[test]
+fn the_passive_oracle_counts_every_byte() {
+    use bridge_support::{read_line_within, BOUND};
+    let read = |send: Option<&[u8]>| {
+        let (mut mine, mut theirs) = UnixStream::pair().unwrap();
+        mine.set_nonblocking(true).unwrap();
+        if let Some(bytes) = send {
+            theirs.write_all(bytes).unwrap();
+        }
+        drop(theirs);
+        read_line_within(&mut mine, BOUND)
+    };
+    assert_eq!(read(Some(b"\n")), "\n", "a bare newline");
+    assert_eq!(read(None), "", "the end with nothing sent");
+    assert_eq!(read(Some(b"{}\nmore")), "{}\n", "a line keeps its newline");
+}
+
+/// The program's own `run --agent-endpoint`, as shipped for this platform (the release
+/// program in scripts/rust-check.sh and scripts/macos-check.sh): an endpoint whose
+/// socket path would be one byte over the platform's bound (107 on Linux, 103 on macOS)
+/// is refused at once, with exit 1 and the exact numbers, without repeating the path,
+/// with nothing on standard output (no prompt, under `--non-interactive` and with no
+/// secret in the environment), and with nothing created: neither the owner directory
+/// nor the endpoint directory. At exactly the bound the length check passes, and `run`
+/// goes on to the owner directory, which does not exist, and is refused for that.
+/// Without a relay, `run` cannot reach the point where it serves the endpoint; that is
+/// covered with the real owner loop in tests/owner.rs and, with the relay, on Linux in
+/// tests/cli_binary.rs.
+#[test]
+fn run_refuses_an_endpoint_path_over_the_bound_before_anything() {
+    use bridge_support::{program, wait_within, BOUND};
+    let base = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("r{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let owner = base.join("owner");
+    let fixed = 1 + SOCKET_NAME.len();
+    let room = MAX_SOCKET_PATH - base.as_os_str().len() - 1 - fixed;
+    let run = |endpoint: &std::path::Path| {
+        let mut child = std::process::Command::new(program())
+            .arg("--dir")
+            .arg(&owner)
+            .args(["run", "--non-interactive", "--agent-endpoint"])
+            .arg(endpoint)
+            .env_clear()
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let status = wait_within(&mut child, BOUND);
+        if status.is_none() {
+            let _ = child.kill();
+        }
+        let out = child.wait_with_output().unwrap();
+        let status = status.expect("run did not exit at once");
+        (
+            status,
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+
+    let over = base.join("e".repeat(room + 1));
+    assert_eq!(
+        over.join(SOCKET_NAME).as_os_str().len(),
+        MAX_SOCKET_PATH + 1
+    );
+    let (status, out, err) = run(&over);
+    assert_eq!(status.code(), Some(1), "{err}");
+    assert!(
+        err.contains(&format!(
+            "its socket path would be {} bytes, and at most {MAX_SOCKET_PATH} fit",
+            MAX_SOCKET_PATH + 1
+        )),
+        "{err}"
+    );
+    assert!(
+        !err.contains(base.to_str().unwrap()),
+        "the path was repeated: {err}"
+    );
+    assert!(out.is_empty(), "standard output: {out}");
+    assert!(!owner.exists(), "the owner directory was made");
+    assert!(!over.exists(), "the endpoint directory was made");
+
+    // At exactly the bound, the length check passes; the missing owner directory is what
+    // refuses it.
+    let at = base.join("e".repeat(room));
+    assert_eq!(at.join(SOCKET_NAME).as_os_str().len(), MAX_SOCKET_PATH);
+    let (status, out, err) = run(&at);
+    assert_ne!(status.code(), Some(0), "{err}");
+    assert!(!err.contains("socket path would be"), "{err}");
+    assert!(out.is_empty(), "standard output: {out}");
+    assert!(!at.exists(), "the endpoint directory was made");
+    let _ = std::fs::remove_dir_all(&base);
 }
