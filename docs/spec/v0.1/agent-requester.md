@@ -80,7 +80,8 @@ owner's store directory, the owner's other files and the owner's terminal.
   refuses to serve the endpoint if any of this does not hold, and removes the socket
   when it exits.
 - AR3. **Both identities are checked, by the kernel's account of each side.**
-  - The owner process reads each connecting peer's UID from the kernel (`SO_PEERCRED`)
+  - The owner process reads each connecting peer's UID from the kernel (`SO_PEERCRED`
+    on Linux, `getpeereid` on macOS)
     and accepts only the configured harness UID: in A that UID and no other, not even
     the owner's own; in C the owner's own. A rejected connection gets no tool and no
     information.

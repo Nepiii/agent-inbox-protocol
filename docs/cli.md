@@ -282,6 +282,23 @@ supported yet (#48), and a harness account other than yours is refused.
   ([example](spec/v0.1/examples/templates.json)). Templates are your own words; the agent
   only fills in their inputs, each of a fixed kind (a choice, a date, a whole number in
   a range, or a short reference). There is no free text.
+- **On macOS** (tested in CI on Apple silicon, with the relay leg in memory), the same,
+  with these differences. The [agent quickstart](guide/agent-quickstart.md#on-a-mac) has
+  the details.
+  - The local relay (`scripts/dev-relay.sh`) runs on Linux only. In the accepted
+    [two-machine setup](two-machines.md), a Mac reaches the Linux machine's relay through
+    a loopback SSH tunnel. An agent on a Mac meeting a peer through a real relay is not
+    shown yet (#48).
+  - `$XDG_RUNTIME_DIR` is usually not set. `$TMPDIR` lies under `/var`, which is a link
+    to `/private/var`, and a path through a link is refused, as everywhere. Give its real
+    path instead, for example `"$(realpath "$TMPDIR")/agent-inbox-alice"`, and check that
+    the socket path fits 103 bytes.
+  - An access-control list can let others in whatever the mode says. So, besides the
+    owner and mode rules above, no directory in the endpoint's path, the endpoint
+    directory included, may have an access-control entry that allows anything. Entries
+    that only deny are accepted, such as the one a home directory has. Inspect them with
+    `ls -led`, read-only. If one allows, choose a new, dedicated short directory under
+    directories that pass. Don't change existing access-control lists.
 - Nothing is allowed until you `grant`. Every input value your agent chooses is sent to
   the peer, encrypted; an input's form limits its format, not its meaning.
 - The agent harness starts `agent-inbox bridge --socket <dir>/inbox.sock --owner-uid
