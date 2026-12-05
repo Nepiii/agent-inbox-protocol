@@ -7,7 +7,10 @@ set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 # shellcheck source=scripts/github-app-broker-install.sh
 . "$here/github-app-broker-install.sh"
-work="$(mktemp -d)"
+umask 077
+# Under the home directory, not /tmp: install_token refuses a state directory with any
+# ancestor that others can write (as /tmp is), so the throwaway root must be a trusted chain.
+work="$(mktemp -d "$HOME/.aip-broker-test.XXXXXX")"
 trap 'rm -rf "$work"' EXIT
 me="$(id -un)"
 token="synthetic.Token-for_the_self-test.$RANDOM$RANDOM"
@@ -78,6 +81,22 @@ run 1 "$work/s/link" agents "$token"
 [ -z "$(ls -A "$work/s/state")" ] || bad "directory link was followed"
 fresh
 run 1 "$work/s/missing" agents "$token"
+fresh
+run 2 "s/state" agents "$token"
+
+# A parent that others can write, or that is a link: the directory's name could be
+# substituted, so nothing is written.
+fresh
+chmod 0775 "$work/s"
+run 1 "$work/s/state" agents "$token"
+grep -qF "writable by others: $work/s" "$work/out" || bad "group-writable parent: not the reason given"
+[ -z "$(ls -A "$work/s/state")" ] || bad "group-writable parent: a file was written"
+chmod 0700 "$work/s"
+fresh
+ln -s "$work/s" "$work/plink"
+run 1 "$work/plink/state" agents "$token"
+[ -z "$(ls -A "$work/s/state")" ] || bad "linked parent: a file was written"
+rm -f "$work/plink"
 
 # Something appears at the target after the early check, just before publishing: a file or a
 # link. The exclusive link refuses it; what appeared is left exactly as it was.
@@ -104,33 +123,59 @@ before_publish() { :; }
 # the real /var/lib/aip-github, which need root.
 fresh
 python3 -I - "$here/github-app-broker-install.sh" "$work/s/state" "$me" "$token" > "$work/pty" 2>&1 <<'PY' || bad "terminal path: $(cat "$work/pty")"
-import os, pty, sys, termios, time
+import os, pty, select, signal, sys, termios, time
 script, state, owner, token = sys.argv[1:]
 pid, fd = pty.fork()
 if pid == 0:
     os.execv("/bin/bash", ["bash", "-c", '. "$1"; set -x; token_mode "$2" agents "$3"', "bash", script, state, owner])
-seen, deadline = b"", time.monotonic() + 60
+# One deadline for everything: waiting for output, for echo to go off, for the end of the
+# output and for the exit. A child that stalls fails the test within it and is killed.
+deadline = time.monotonic() + 60
+seen = b""
+def left():
+    return deadline - time.monotonic()
+def fail(why):
+    try:
+        os.kill(pid, signal.SIGKILL)
+        os.waitpid(pid, 0)
+    except OSError:
+        pass
+    sys.exit("%s: %r" % (why, seen))
 def more():
+    """Reads what is there within the deadline; False at the end of the output."""
     global seen
+    if left() <= 0 or not select.select([fd], [], [], left())[0]:
+        fail("timed out")
     try:
         chunk = os.read(fd, 4096)
     except OSError:
         return False
     seen += chunk
     return bool(chunk)
-# Wait for the prompt, then for the terminal's echo to be off, before typing.
 while b"(not shown): " not in seen:
-    assert time.monotonic() < deadline and more(), "no prompt: %r" % seen
+    if not more():
+        fail("no prompt")
 while termios.tcgetattr(fd)[3] & termios.ECHO:
-    assert time.monotonic() < deadline, "echo never went off"
+    if left() <= 0:
+        fail("echo never went off")
     time.sleep(0.01)
 os.write(fd, token.encode() + b"\n")
 while more():
     pass
-status = os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
-assert status == 0, "exit %d: %r" % (status, seen)
-assert token.encode() not in seen, "the token appeared on the terminal"
-assert b"installed: " in seen, seen
+while True:
+    done, status = os.waitpid(pid, os.WNOHANG)
+    if done:
+        break
+    if left() <= 0:
+        fail("did not exit")
+    time.sleep(0.01)
+status = os.waitstatus_to_exitcode(status)
+if status != 0:
+    sys.exit("exit %d: %r" % (status, seen))
+if token.encode() in seen:
+    sys.exit("the token appeared on the terminal")
+if b"installed: " not in seen:
+    sys.exit("no 'installed': %r" % seen)
 PY
 [ "$(cat "$work/s/state/infisical-token-agents" 2>/dev/null)" = "$token" ] || bad "terminal path: wrong or missing file"
 

@@ -48,7 +48,9 @@ root_only() {
 # so nothing OWNER controls can redirect the write. It is published with an exclusive hard link
 # (link(2), which refuses an occupied destination and never follows or replaces what is there),
 # and the staging link is removed only after the target is confirmed to be that same file. DIR
-# must be the same directory (device and inode, still OWNER's, 0700, not a link) before and after.
+# must be the same directory (device and inode, still OWNER's, 0700, not a link) before and after,
+# and every directory above it must be one only root (or the caller) controls (trusted_parents),
+# so its name cannot be substituted meanwhile.
 # The end state must be a regular file, one link, OWNER's, mode 0600, the staged inode. Any
 # other outcome stops with the target as it is. Returns 2 for a bad argument, 1 for a refused
 # or unexpected state.
@@ -57,6 +59,8 @@ install_token() {
   case "$app" in agents|review) ;; *) echo "no such App: $app (agents or review)" >&2; return 2 ;; esac
   [[ "$token" =~ ^[A-Za-z0-9._-]{20,4096}$ ]] || {
     echo "not an Infisical token (20 to 4096 letters, digits, '.', '_' or '-'); nothing written" >&2; return 2; }
+  case "$dir" in /*) ;; *) echo "not an absolute path: $dir" >&2; return 2 ;; esac
+  trusted_parents "$dir" || return 1
   token_dir_ok "$dir" "$owner" || return 1
   dir_id="$(stat -c '%d:%i' "$dir")"
   target="$dir/infisical-token-$app"
@@ -93,6 +97,23 @@ install_token() {
   got="$(stat -c '%F|%h|%U|%a|%i' "$target" 2>/dev/null)" || got=missing
   [ "$got" = "regular file|1|$owner|600|$ino" ] || {
     echo "unexpected state at $target ($got); left as it is, stop and report it" >&2; return 1; }
+}
+
+# The state directory's ancestors, from its parent up to /: each a real directory (not a
+# link), owned by root or by the caller (as root: by root only), with no group or other write.
+# So the directory's owner (the broker) can change files inside it but cannot substitute the
+# directory itself, between the checks or during publishing.
+trusted_parents() {
+  local p uid
+  uid="$(id -u)"
+  p="$(dirname "$1")"
+  while :; do
+    if [ -L "$p" ] || [ ! -d "$p" ]; then echo "not a real directory: $p" >&2; return 1; fi
+    case "$(stat -c %u "$p")" in 0|"$uid") ;; *) echo "not owned by root: $p" >&2; return 1 ;; esac
+    case "$(stat -c %A "$p")" in ?????w????|????????w?) echo "writable by others: $p" >&2; return 1 ;; esac
+    [ "$p" = / ] && break
+    p="$(dirname "$p")"
+  done
 }
 
 # The state directory: a real directory (not a link) of OWNER's, mode 0700.
