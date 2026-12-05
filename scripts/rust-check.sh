@@ -64,7 +64,7 @@ case "${RUST_CHECK_TARGET:-}" in
     # 107-byte bound inside a checkout's target/. So the build directory for this target is a
     # short private one: fixed, in the user's home, a real directory owned by this user, 0700.
     export CARGO_TARGET_DIR="$HOME/.aip-musl"
-    mkdir -p -m 0700 "$CARGO_TARGET_DIR"
+    [ -e "$CARGO_TARGET_DIR" ] || mkdir -m 0700 "$CARGO_TARGET_DIR"
     if [ -L "$CARGO_TARGET_DIR" ] || [ "$(stat -c %u "$CARGO_TARGET_DIR")" != "$(id -u)" ] \
         || [ "$(stat -c %a "$CARGO_TARGET_DIR")" != 700 ]; then
       echo "$CARGO_TARGET_DIR must be a directory of this user's, mode 0700, not a link" >&2; exit 1
