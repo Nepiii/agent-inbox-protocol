@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# shellcheck disable=SC2016  # each setup is code for the inner shell, expanded there
 # Self-test of scripts/no-vendored-copyleft.sh, in throwaway git repositories: the two
 # exempt licence-notice paths pass; any other tracked file with an MPL marker fails,
 # including the same names at another path; an MPL text that is not the pinned one fails.
