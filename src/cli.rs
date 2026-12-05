@@ -1072,8 +1072,9 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
             }) => {
                 let now = OffsetDateTime::now_utc().replace_nanosecond(0).ok()?;
                 let stamp = |t: OffsetDateTime| t.format(&Rfc3339).unwrap_or_default();
+                // "Asked as" is printed once the request is committed (`committed`), not
+                // here: until then it may still turn out not to be sent.
                 let id = format!("req-{}", ruma::TransactionId::new());
-                self.say(format!("Asked as {id}."));
                 let message = json!({
                     "messageId": id,
                     "role": "ROLE_USER",
@@ -1988,6 +1989,19 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
             ),
         };
         self.say(line);
+    }
+
+    fn committed(&mut self, _pairing_id: &str, request_id: &str) {
+        self.say(format!("Asked as {}.", inert(request_id)));
+    }
+
+    fn uncertain(&mut self, pairing_id: &str, request_id: &str, why: &str) {
+        self.say(format!(
+            "* Request {} to {} is no longer tried, and whether it was sent is not known: {}",
+            inert(request_id),
+            inert(pairing_id),
+            inert(why)
+        ));
     }
 
     fn unsent(&mut self, pairing_id: &str, request_id: &str, why: &str) {
