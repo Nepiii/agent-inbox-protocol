@@ -115,7 +115,7 @@ does not change while it runs.
 |---|---|
 | `id` | Template ID: 1 to 64 characters from `A-Z a-z 0-9 - _`. |
 | `type` | A registered request type (protocol section 6). |
-| `project` | The project the question is about. |
+| `project` | The project the question is about: 1 to 128 bytes (protocol 5.1). |
 | `text` | The question as the peer will read it, with placeholders `{name}`. |
 | `inputs` | One entry per placeholder, each with a `kind` from the table below. |
 | `validMinutes` | The request's validity, 1 to 10080 (seven days, R3), cut short to the grant's end (G3). |
@@ -138,6 +138,9 @@ does not change while it runs.
   carry a value the owner considers sensitive (an invoice number, an amount). A template
   and a grant **do not guarantee** that nothing sensitive is disclosed; they bound what
   can be said, to whom, how often and until when.
+- T4. **Limits.** A rendered question must stay within protocol 5.1 (4000 characters).
+  A template whose `text`, with every placeholder counted as 64 characters (the longest
+  any input kind allows), could be longer is rejected at load, as in T2.
 
 ### 5.2 Grants (in the owner process only)
 
@@ -315,6 +318,11 @@ name gives `invalid-input` with no name, so nothing the caller made up is echoed
   fields. Control and bidirectional formatting characters are escaped as on the owner's
   terminal. `untrusted: true` marks it. A label does not make text safe to act on
   (threat model 3.4).
+- H4a. **Limits.** An answer reaches the agent only within protocol 5.1: at most 16
+  statements, at most 4000 characters of statement text in all, each with one
+  provenance entry (a `source` of at most 128 characters, a `project` of at most 128
+  bytes, and a wire time). A reply that is not within them is dropped when it arrives
+  and is never an answer.
 - H5. **What the owner sees.** The owner's terminal shows one line per accepted ask (grant,
   peer, type, project, request ID) and one when its answer is handed to the agent, with
   no question or answer text. The owner can still revoke the pairing or end the grant at

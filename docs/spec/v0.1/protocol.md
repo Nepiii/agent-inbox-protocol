@@ -279,6 +279,31 @@ pilot and not a compatibility commitment (decision Q1). Its `content` is:
   [cleartext](https://spec.matrix.org/v1.19/client-server-api/#forming-relationships-between-events)),
   and correlates messages only by `inReplyTo` inside the payload.
 
+### 5.1 Limits and wire times
+
+A receiver checks these after it has decrypted and decoded the event, and before it builds
+the question, matches it, keeps it or shows it, and before any rule or fact is
+consulted; anything over them is malformed (8.2): a request gets the uniform refusal,
+and a reply is dropped and never answered. Characters are Unicode scalar values.
+
+| What | Limit |
+|---|---|
+| A request's `parts` | At most 16, each with `text`; at most 4000 characters of text in all. |
+| An `answer` reply's artifact | Exactly one, with 1 to 16 text parts, at most 4000 characters of text in all, and exactly one provenance entry per part. |
+| A provenance `source` | 1 to 128 characters. |
+| A `project` | 1 to 128 bytes, in a request and in provenance. |
+
+- L1. **Wire times.** Every time on the wire (`createdAt`, `expiresAt`, provenance
+  `recordedAt`) is RFC 3339 in UTC, written `YYYY-MM-DDTHH:MM:SS`, optionally followed by a
+  `.` and 1 to 9 digits, and then an uppercase `Z`. A time with an offset, a lowercase `t`
+  or `z`, or another form is malformed. This is a format rule; the checks of what a time
+  means (R3, D4) still apply. Owners' own files keep their formats (section 7).
+- L2. A sender stays within these limits: an owner's question over 4000 characters, or
+  one about a project over 128 bytes, is not sent; a template that could render a longer
+  question is rejected when templates are loaded; a reply is composed from the matching
+  facts in order while its parts and text fit; and an owner's edit that would take a held
+  answer past 4000 characters in all is refused, leaving it as it was.
+
 ## 6. Request
 
 A request is an A2A `Message` with `role` `ROLE_USER`, the extension
@@ -289,10 +314,13 @@ A request is an A2A `Message` with `role` `ROLE_USER`, the extension
 |---|---|---|
 | `type` | yes | Request type from the registry below. |
 | `project` | yes | The project scope the requester is asking about. A claim, not an authority. |
-| `createdAt` | yes | RFC 3339 UTC time. |
-| `expiresAt` | yes | RFC 3339 UTC time after which the request MUST NOT be processed. |
+| `createdAt` | yes | Wire time (5.1). |
+| `expiresAt` | yes | Wire time (5.1) after which the request MUST NOT be processed. |
 
-`messageId` is the request ID. `parts` carries the question as text.
+`messageId` is the request ID. `parts` carries the question as text, within the limits
+of 5.1. `role` MUST be exactly `ROLE_USER`; a request with another role, or none, is
+malformed (8.2) and gets the uniform refusal. The role is a format rule: it says nothing
+about who sent the request (E1).
 
 Request types in 0.1:
 
@@ -353,9 +381,9 @@ This is the local contract for #5; only the parts marked "sent" leave the machin
 | `id` | yes | no | Local identifier. |
 | `project` | yes | yes, in provenance | Exactly one project scope. |
 | `answers` | yes | no | The request types (section 6) this fact may be used to answer. A non-empty list of registered types. |
-| `statement` | yes | only as reply text | The fact. |
-| `provenance.source` | yes | yes | Owner-chosen reference to the record the fact came from. A reference, never content; choose labels that are safe to disclose. |
-| `provenance.recordedAt` | yes | yes | RFC 3339 UTC time the source recorded it. |
+| `statement` | yes | only as reply text | The fact. At most 4000 characters (5.1). |
+| `provenance.source` | yes | yes | Owner-chosen reference to the record the fact came from. A reference, never content; choose labels that are safe to disclose. At most 128 characters. |
+| `provenance.recordedAt` | yes | yes | RFC 3339 time the source recorded it, with any offset in the fact file. Sent as a wire time in UTC (5.1). |
 | `synonyms` | no | no | Other wordings a question may use for this fact. |
 | `reviewed` | no | no | `true` when the owner has checked the fact. |
 
@@ -440,7 +468,7 @@ A reply is an A2A `Task` ([example](examples/reply.json),
 
 | `outcome` | `status.state` | Content |
 |---|---|---|
-| `answer` | `TASK_STATE_COMPLETED` | One artifact with an `artifactId`, text parts, and `provenance` (list of `source`, `project`, `recordedAt`) in the artifact's extension metadata. |
+| `answer` | `TASK_STATE_COMPLETED` | One artifact with an `artifactId`, text parts, and `provenance` (list of `source`, `project`, `recordedAt`, one entry per part) in the artifact's extension metadata, within the limits of 5.1. An `answer` that is not is dropped, never answered and never accepted. |
 | `no-facts` | `TASK_STATE_COMPLETED` | No artifact. The project is in scope for this peer and holds nothing that answers. |
 | `refused` | `TASK_STATE_REJECTED` | No artifact, no reason, no other field. |
 | `unsupported` | `TASK_STATE_REJECTED` | Version, kind or extension not supported (E2). |

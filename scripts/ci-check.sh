@@ -23,6 +23,8 @@ grep -q 'pull_request_target' .github/workflows/*.yml && { echo "lint: pull_requ
 "$here/no-vendored-copyleft-test.sh" || fail=1
 # The GitHub App token broker and its adapters, against a stub and a throwaway key.
 python3 -I "$here/github-app-test.py" > /dev/null 2>&1 || { python3 -I "$here/github-app-test.py"; fail=1; }
+# The installer's token placement: fresh private files only, nothing followed or replaced.
+"$here/github-app-broker-install-test.sh" || fail=1
 
 # Static analysis (actionlint + shellcheck).
 "$here/static-checks.sh" || fail=1
@@ -32,6 +34,8 @@ python3 -I "$here/spec-examples-check.py" || fail=1
 "$here/spec-examples-check-test.sh" || fail=1
 # The acceptance run's check of the release test summary refuses every other shape.
 "$here/release-summary-check-test.sh" || fail=1
+# The release job's check of each tar against its build job's digest fails closed.
+"$here/release-publish-check-test.sh" || fail=1
 # The test-only symbol scan fails closed when a program cannot be read.
 "$here/test-only-scan-test.sh" || fail=1
 # The Linux release checks fail closed on an unreadable or unexpected program.

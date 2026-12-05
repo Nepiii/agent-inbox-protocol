@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# The Linux release program (#49): on an x86_64 Linux host, from the exact commit, the
+# The Linux release program (#49): on an x86_64 or aarch64 Linux host, for that host's
+# architecture (no cross build), from the exact commit, the
 # release build of agent-inbox, checks of that program, and a tar that holds only it.
 # The release workflow calls this after scripts/rust-check.sh has run the tests on the
 # same commit; this script does not run the tests. The macOS counterpart is
@@ -9,8 +10,9 @@
 #   1. HEAD is EXPECTED_HEAD and the checkout is clean;
 #   2. the release build (pinned toolchain, --locked); the program checked and packed is
 #      the executable Cargo reports building in that run, not a path guessed in advance;
-#   3. static checks of the ELF file, before it is ever run: x86_64; the interpreter is
-#      exactly /lib64/ld-linux-x86-64.so.2; no RPATH, RUNPATH, AUDIT, DEPAUDIT, FILTER or
+#   3. static checks of the ELF file, before it is ever run: the host's architecture; the
+#      interpreter is exactly that architecture's glibc loader (/lib64/ld-linux-x86-64.so.2 or
+#      /lib/ld-linux-aarch64.so.1); no RPATH, RUNPATH, AUDIT, DEPAUDIT, FILTER or
 #      AUXILIARY tag; the NEEDED libraries are only libc, libm, libgcc_s and the loader;
 #      every version it needs from them is GLIBC_x.y or GCC_x.y (anything else, such as
 #      GLIBC_PRIVATE, is refused) and no GLIBC version is above GLIBC_FLOOR below;
@@ -21,12 +23,14 @@
 #   7. the tar holds exactly two entries: THIRD-PARTY-NOTICES (mode 644), byte for byte
 #      the committed file, and the executable agent-inbox (mode 755), whose bytes hash to
 #      the SHA-256 printed (both checked by extracting them again).
-#    With RELEASE_TARGET=x86_64-unknown-linux-musl (the static build, #85), step 3 is instead:
-#      x86_64; a static PIE, the pinned toolchain's output for that target: ELF type DYN with
-#      DT_FLAGS_1 PIE, no program interpreter (no PT_INTERP), and a dynamic table for
-#      self-relocation only (no NEEDED library, none of the loader tags above); so the
-#      kernel runs it with no loader and no shared library, at a random address; and the tar
-#      is agent-inbox-linux-x86_64-musl.tar. Every other step is the same code.
+#    With RELEASE_TARGET=x86_64-unknown-linux-musl (the static build, #85; x86_64 only), step 3
+#      is instead: a static PIE, the pinned toolchain's output for that target: ELF type DYN
+#      with DT_FLAGS_1 PIE, no program interpreter (no PT_INTERP), and a dynamic table for
+#      self-relocation only (no NEEDED library, none of the loader tags above); so the kernel
+#      runs it with no loader and no shared library, at a random address; and the tar is
+#      agent-inbox-linux-x86_64-musl.tar. Every other step is the same code. There is no
+#      aarch64 static build: the pinned toolchain does not build a static PIE for
+#      aarch64-unknown-linux-musl, and a static program at a fixed address is not released.
 # These are checks of the file's declared dependencies and loader; they do not observe
 # every library a process could load at run time.
 #
@@ -45,13 +49,34 @@ set -euo pipefail
 # newer system may need more; that fails here, and the floor is changed only
 # deliberately, with the release notes.
 GLIBC_FLOOR=2.35
-# The only shared libraries the released program may declare, and its only interpreter.
+# The only shared libraries the released program may declare, and its only interpreter (these
+# are x86_64's; arch_profile sets each architecture's).
 ALLOWED_LIBRARIES="libc.so.6 libm.so.6 libgcc_s.so.1 ld-linux-x86-64.so.2"
 INTERPRETER=/lib64/ld-linux-x86-64.so.2
 # Dynamic tags that would change where or how libraries are found or loaded.
 FORBIDDEN_TAGS="RPATH RUNPATH AUDIT DEPAUDIT FILTER AUXILIARY"
 
 fail() { echo "linux-release-check: $*" >&2; exit 1; }
+
+# What each supported architecture's release program must be (from `uname -m`): ARCH (in the
+# tar names), GNU_TARGET, MUSL_TARGET (the static build's target; empty where there is none),
+# MACHINE (readelf -h's Machine), and INTERPRETER and ALLOWED_LIBRARIES for the glibc build.
+# Fails for any other architecture.
+arch_profile() {
+  case "$1" in
+    x86_64)
+      ARCH=x86_64 MACHINE="Advanced Micro Devices X86-64" MUSL_TARGET=x86_64-unknown-linux-musl
+      INTERPRETER=/lib64/ld-linux-x86-64.so.2
+      ALLOWED_LIBRARIES="libc.so.6 libm.so.6 libgcc_s.so.1 ld-linux-x86-64.so.2" ;;
+    aarch64)
+      # No static build: the pinned toolchain makes no static PIE for aarch64 musl (#85).
+      ARCH=aarch64 MACHINE=AArch64 MUSL_TARGET=""
+      INTERPRETER=/lib/ld-linux-aarch64.so.1
+      ALLOWED_LIBRARIES="libc.so.6 libm.so.6 libgcc_s.so.1 ld-linux-aarch64.so.1" ;;
+    *) fail "needs Linux on x86_64 or aarch64, not $1" ;;
+  esac
+  GNU_TARGET="$ARCH-unknown-linux-gnu"
+}
 
 # The one executable named agent-inbox that Cargo's JSON messages (on stdin) report as
 # built; fails if there is none or more than one.
@@ -227,14 +252,15 @@ if [ "${BASH_SOURCE[0]}" != "$0" ]; then
 fi
 
 cd "$(git rev-parse --show-toplevel)"
-[ "$(uname -s) $(uname -m)" = "Linux x86_64" ] || fail "needs Linux on x86_64"
+[ "$(uname -s)" = Linux ] || fail "needs Linux"
+arch_profile "$(uname -m)"
 [ -n "${EXPECTED_HEAD:-}" ] || fail "EXPECTED_HEAD is not set"
 target_args=()
 case "${RELEASE_TARGET:-}" in
-  "") tar_name=agent-inbox-linux-x86_64.tar; out=target/linux-artifact ;;
-  x86_64-unknown-linux-musl)
+  "") tar_name="agent-inbox-linux-$ARCH.tar"; out=target/linux-artifact ;;
+  "${MUSL_TARGET:-no static build}")
     command -v musl-gcc >/dev/null || fail "musl-gcc is needed for $RELEASE_TARGET (the musl-tools package)"
-    export CC_x86_64_unknown_linux_musl=musl-gcc  # the C parts; the final link is the toolchain's own
+    export "CC_${MUSL_TARGET//-/_}=musl-gcc"  # the C parts; the final link is the toolchain's own
     target_args=(--target "$RELEASE_TARGET")
     # A fresh, private, short build root for this target, given by the caller (the release
     # workflow makes one with mktemp -d for the whole musl test-and-package run and removes it
@@ -243,10 +269,10 @@ case "${RELEASE_TARGET:-}" in
     # same root for both scripts, so the program packaged is the one the tests ran.
     check_build_root "${AIP_MUSL_TARGET_DIR:-}"
     export CARGO_TARGET_DIR="$AIP_MUSL_TARGET_DIR"
-    tar_name=agent-inbox-linux-x86_64-musl.tar; out=target/linux-musl-artifact ;;
-  *) fail "RELEASE_TARGET=$RELEASE_TARGET is not a release target" ;;
+    tar_name="agent-inbox-linux-$ARCH-musl.tar"; out=target/linux-musl-artifact ;;
+  *) fail "RELEASE_TARGET=$RELEASE_TARGET is not a release target on $ARCH" ;;
 esac
-echo "target: ${RELEASE_TARGET:-x86_64-unknown-linux-gnu}"
+echo "target: ${RELEASE_TARGET:-$GNU_TARGET}"
 
 echo "== checkout"
 head="$(git rev-parse HEAD)"
@@ -265,10 +291,8 @@ echo "built: $bin"
 
 echo "== static checks"
 machine="$(readelf -h "$bin" | sed -n 's/^ *Machine: *//p')"
-case "$machine" in
-  "Advanced Micro Devices X86-64") echo "architecture: x86_64" ;;
-  *) fail "the program is not x86_64 (readelf says: $machine)" ;;
-esac
+[ "$machine" = "$MACHINE" ] || fail "the program is not $ARCH (readelf says: $machine)"
+echo "architecture: $ARCH"
 if [ -n "${RELEASE_TARGET:-}" ]; then
   check_static_pie "$bin"
   echo "linkage: static PIE (no interpreter, no shared library, no load-path tags)"
