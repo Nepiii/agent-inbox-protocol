@@ -2542,7 +2542,9 @@ impl<T: Transport> crate::owner::Channel for Agent<T> {
         let deadline = crate::inbox::expiry_of(message);
         let sent = match self.commit(pairing_id, || Some(content), deadline).await {
             Ok(Queued::Stored(_)) => Ok(()),
-            Ok(Queued::Uncertain(why)) => Err(AgentError::State(why)),
+            // Past the queue, with an outcome that is not known: not "not now", which
+            // would mean nothing was queued.
+            Ok(Queued::Uncertain(why)) => return Err(Unsent::Uncertain(why)),
             Err(NotQueued::Agent(e)) => Err(e),
             Err(NotQueued::Expired | NotQueued::Declined) => {
                 Err(AgentError::Protocol("the request has expired"))

@@ -1995,6 +1995,15 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
         self.say(format!("Asked as {}.", inert(request_id)));
     }
 
+    fn uncertain(&mut self, pairing_id: &str, request_id: &str, why: &str) {
+        self.say(format!(
+            "* Request {} to {} is no longer tried, and whether it was sent is not known: {}",
+            inert(request_id),
+            inert(pairing_id),
+            inert(why)
+        ));
+    }
+
     fn unsent(&mut self, pairing_id: &str, request_id: &str, why: &str) {
         self.say(format!(
             "* Request {} to {} was not sent: {}",

@@ -116,6 +116,10 @@ struct Wire {
     pruned_at: Vec<OffsetDateTime>,
     /// While set: the owner's own requests cannot be committed now.
     requests_down: bool,
+    /// The owner's own requests: the commit's outcome is not known (past the queue).
+    requests_uncertain: bool,
+    /// While set: a commit of the owner's own request does not finish.
+    request_stalled: bool,
     /// The owner's requests that were committed, as (pairing, request ID).
     asked: Vec<(String, String)>,
     /// The agent's requests that were taken and stored, in full.
@@ -269,6 +273,12 @@ impl Channel for Recorder {
     ) -> Result<(), agent_inbox::owner::Unsent> {
         if self.wire.borrow().requests_down {
             return Err(agent_inbox::owner::Unsent::NotNow("relay down".into()));
+        }
+        while_stalled(|| self.wire.borrow().request_stalled).await;
+        if self.wire.borrow().requests_uncertain {
+            return Err(agent_inbox::owner::Unsent::Uncertain(
+                "the write's outcome is not known".into(),
+            ));
         }
         let id = message["messageId"].as_str().unwrap_or_default().to_owned();
         self.wire.borrow_mut().asked.push((pairing.to_owned(), id));
@@ -430,22 +440,34 @@ struct Script {
     events: Vec<(OffsetDateTime, AgentEvent)>,
     committed: Vec<(String, String)>,
     unsent: Vec<(String, String, String)>,
+    uncertain: Vec<(String, String, String)>,
+    /// What the console was told, in order: `committed:`, `unsent:`, `uncertain:`,
+    /// `arrived:` with the request ID, and `answer` for each command's outcome.
+    order: Vec<String>,
     clock: Clock,
 }
 
 impl Console for Script {
     fn committed(&mut self, pairing_id: &str, request_id: &str) {
+        self.order.push(format!("committed:{request_id}"));
         self.committed
             .push((pairing_id.to_owned(), request_id.to_owned()));
     }
     fn unsent(&mut self, pairing_id: &str, request_id: &str, why: &str) {
+        self.order.push(format!("unsent:{request_id}"));
         self.unsent
+            .push((pairing_id.to_owned(), request_id.to_owned(), why.to_owned()));
+    }
+    fn uncertain(&mut self, pairing_id: &str, request_id: &str, why: &str) {
+        self.order.push(format!("uncertain:{request_id}"));
+        self.uncertain
             .push((pairing_id.to_owned(), request_id.to_owned(), why.to_owned()));
     }
     fn agent_event(&mut self, event: AgentEvent) {
         self.events.push((self.clock.now(), event));
     }
     fn arrived(&mut self, arrival: agent_inbox::owner::Arrival) {
+        self.order.push(format!("arrived:{}", arrival.in_reply_to));
         self.arrived.push(arrival);
     }
     fn settled(&mut self, key: &ItemKey, released: Released) {
@@ -463,6 +485,7 @@ impl Console for Script {
         self.todo.pop_front().map(|(_, command)| command)
     }
     fn answer(&mut self, outcome: Outcome) {
+        self.order.push("answer".into());
         self.answers.push((self.clock.now(), outcome));
     }
 }
@@ -485,6 +508,10 @@ struct Bench {
     committed: Vec<(String, String)>,
     /// The owner's own requests the loop reported as not sent, in the last run.
     unsent: Vec<(String, String, String)>,
+    /// The owner's own requests reported as not known to be sent, in the last run.
+    uncertain: Vec<(String, String, String)>,
+    /// What the console was told, in order, in the last run (see `Script::order`).
+    order: Vec<String>,
 }
 
 fn bench(name: &str) -> Bench {
@@ -524,6 +551,8 @@ fn bench(name: &str) -> Bench {
         events: Vec::new(),
         committed: Vec::new(),
         unsent: Vec::new(),
+        uncertain: Vec::new(),
+        order: Vec::new(),
     }
 }
 
@@ -572,6 +601,8 @@ impl Bench {
             events: Vec::new(),
             committed: Vec::new(),
             unsent: Vec::new(),
+            uncertain: Vec::new(),
+            order: Vec::new(),
             clock,
         };
         self.owner
@@ -583,6 +614,8 @@ impl Bench {
         self.events = script.events;
         self.committed = script.committed;
         self.unsent = script.unsent;
+        self.uncertain = script.uncertain;
+        self.order = script.order;
         script.answers
     }
 }
@@ -1309,6 +1342,148 @@ async fn a_question_is_reported_committed_only_once_it_is() {
     );
     b.run(vec![("2030-02-12T10:06:00Z", Command::Stop)]).await;
     assert!(b.committed.is_empty(), "told twice");
+}
+
+/// #111: a question still waiting to be committed goes at its deadline even while news
+/// is being taken in (a separate path in the loop), and the owner is told it was not
+/// sent. Taking in is held past the deadline; the relay does not take the question.
+#[tokio::test(start_paused = true)]
+async fn a_question_that_expires_while_news_is_taken_in_is_reported() {
+    let mut b = bench("ask-expires-in-news");
+    {
+        let mut wire = b.wire.borrow_mut();
+        wire.requests_down = true;
+        wire.take_in_stalled = true;
+        wire.later
+            .push_back((at("2030-02-12T10:05:00Z"), Vec::new(), false));
+    }
+    let (wire, clock) = (b.wire.clone(), b.clock);
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            tokio::task::spawn_local(async move {
+                clock.go_to("2030-02-12T10:15:00Z").await;
+                wire.borrow_mut().take_in_stalled = false;
+            });
+            b.run(vec![
+                (
+                    "2030-02-12T10:01:00Z",
+                    Command::Ask {
+                        pairing_id: PEER.into(),
+                        message: question("req-n1", "2030-02-12T10:10:00Z"),
+                    },
+                ),
+                ("2030-02-12T10:20:00Z", Command::Stop),
+            ])
+            .await
+        })
+        .await;
+    assert_eq!(
+        b.unsent,
+        [(
+            PEER.to_owned(),
+            "req-n1".to_owned(),
+            "its deadline passed before it could be sent".to_owned()
+        )]
+    );
+    assert!(b.committed.is_empty() && b.uncertain.is_empty());
+    assert_eq!(b.owner.pending_questions(), 0);
+}
+
+/// #111: "Asked as" (the console's `committed`) comes before the answer to the same
+/// question, also when the question is committed in a turn that then takes in the
+/// answer; and a stop right after a commit still tells it.
+#[tokio::test(start_paused = true)]
+async fn a_commit_is_told_before_its_answer_and_before_a_stop() {
+    let mut b = bench("ask-order");
+    let (wire, clock) = (b.wire.clone(), b.clock);
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            tokio::task::spawn_local(async move {
+                clock.go_to("2030-02-12T10:02:00Z").await;
+                let mut wire = wire.borrow_mut();
+                wire.arrivals.push(reply_to("req-o1", "answer"));
+                wire.news.push_back((vec![], false));
+            });
+            b.run(vec![
+                (
+                    "2030-02-12T10:01:00Z",
+                    Command::Ask {
+                        pairing_id: PEER.into(),
+                        message: question("req-o1", "2030-02-12T10:30:00Z"),
+                    },
+                ),
+                ("2030-02-12T10:05:00Z", Command::Stop),
+            ])
+            .await
+        })
+        .await;
+    let place = |entry: &str| b.order.iter().position(|e| e == entry);
+    let (done, committed, arrived) = (
+        place("answer").expect("no Done"),
+        place("committed:req-o1").expect("never told committed"),
+        place("arrived:req-o1").expect("the answer did not arrive"),
+    );
+    assert!(done < committed && committed < arrived, "{:?}", b.order);
+
+    // A stop right after the commit: told before the loop returns.
+    let mut b = bench("ask-stop");
+    b.run(vec![
+        (
+            "2030-02-12T10:01:00Z",
+            Command::Ask {
+                pairing_id: PEER.into(),
+                message: question("req-o2", "2030-02-12T10:30:00Z"),
+            },
+        ),
+        ("2030-02-12T10:01:01Z", Command::Stop),
+    ])
+    .await;
+    assert_eq!(
+        b.committed,
+        [(PEER.to_owned(), "req-o2".to_owned())],
+        "{:?}",
+        b.order
+    );
+}
+
+/// #111: a question whose commit may have got past the queue is never reported as "not
+/// sent" when it then goes at its deadline: it is reported as not known. Two ways: the
+/// commit's outcome was uncertain, or the commit was still under way (here held) when
+/// the deadline ended it. Control: a question the relay never took is "not sent" (see
+/// an_unsent_question_is_dropped_at_its_deadline_and_open_questions_are_bounded).
+#[tokio::test(start_paused = true)]
+async fn a_question_that_may_have_been_sent_is_not_reported_unsent() {
+    for (case, uncertain, stalled) in [("uncertain", true, false), ("held", false, true)] {
+        let mut b = bench(&format!("ask-maybe-{case}"));
+        {
+            let mut wire = b.wire.borrow_mut();
+            wire.requests_uncertain = uncertain;
+            wire.request_stalled = stalled;
+        }
+        b.run(vec![
+            (
+                "2030-02-12T10:01:00Z",
+                Command::Ask {
+                    pairing_id: PEER.into(),
+                    message: question("req-m1", "2030-02-12T10:10:00Z"),
+                },
+            ),
+            ("2030-02-12T10:12:00Z", Command::Stop),
+        ])
+        .await;
+        assert!(b.unsent.is_empty(), "{case}: {:?}", b.unsent);
+        assert!(b.committed.is_empty(), "{case}: {:?}", b.committed);
+        assert_eq!(
+            b.uncertain,
+            [(
+                PEER.to_owned(),
+                "req-m1".to_owned(),
+                "its deadline passed".to_owned()
+            )],
+            "{case}"
+        );
+        assert_eq!(b.owner.pending_questions(), 0, "{case}");
+    }
 }
 
 /// A question that cannot be committed while the relay is down waits in memory only

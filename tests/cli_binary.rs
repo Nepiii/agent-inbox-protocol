@@ -1197,9 +1197,10 @@ fn the_owners_files_are_owner_only_under_a_loose_umask() {
 /// waiting for her pairing to join Bob's room (`until_active` is deliberately not used).
 /// The question is not lost: it waits until the room is joined, "Asked as" is printed
 /// only once it is committed, the answer comes, and Alice is never told it was not sent.
-/// Whether this run's ask falls inside the window is a race, and on a fast machine it
-/// usually does not (the test says which on standard error): this guards the first-use
-/// path either way. The deterministic check of the window is tests/exchange.rs
+/// Whether the question falls inside the window is a race, and on a fast machine it
+/// usually does not. The test prints the pairing's state at a `peers` sample just before
+/// the question, which cannot show where the question itself falls. It guards the
+/// first-use path either way. The deterministic check of the window is tests/exchange.rs
 /// (a_request_while_the_room_is_joined_is_not_now_and_goes_once_joined).
 #[test]
 fn a_question_asked_at_once_after_pairing_is_answered() {
@@ -1218,7 +1219,8 @@ fn a_question_asked_at_once_after_pairing_is_answered() {
     b.wait_for(0, "3 rule(s), 3 fact(s) loaded, 0 fact record(s) rejected.");
     let mut a = alice.run();
     let at = a.wait_for(0, "agent-inbox is running.").1;
-    // At once: what the pairing's state is now is printed, not waited for.
+    // At once, without waiting: a sample of the pairing's state at this `peers`, which
+    // cannot show where the question itself falls.
     a.type_line("peers");
     a.type_line("ask pairing-0001 fact.lookup example-garden-app");
     a.wait_for(at, "Your question (one line):");
@@ -1228,12 +1230,12 @@ fn a_question_asked_at_once_after_pairing_is_answered() {
     a.wait_for(next, &format!("Reply to {id} from pairing-0001: answer"));
     let text = a.text();
     assert!(!text.contains("was not sent"), "{text}");
-    let window = if text.contains("(awaiting-room)") {
-        "inside"
+    let sampled = if text.contains("(awaiting-room)") {
+        "awaiting-room"
     } else {
-        "outside"
+        "active"
     };
-    eprintln!("this run's ask fell {window} the window before the room was joined");
+    eprintln!("the pairing was {sampled} at the peers sample just before the question");
 
     for (owner, mut running) in [("alice", a), ("bob", b)] {
         running.type_line("quit");
