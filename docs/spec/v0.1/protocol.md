@@ -281,9 +281,11 @@ pilot and not a compatibility commitment (decision Q1). Its `content` is:
 
 ### 5.1 Limits and wire times
 
-A receiver checks these before it copies, matches or shows any of the text, and treats
-anything over them as malformed (8.2): a request gets the uniform refusal, and a reply
-is dropped and never answered. Characters are Unicode scalar values.
+A receiver checks these after it has decrypted and decoded the event, and before it builds
+the question, matches it, keeps it or shows it, and before any rule or fact is
+consulted; anything over them is malformed (8.2): a request gets the uniform refusal,
+and a reply is dropped and never answered. The decoded event itself is bounded by the
+transport (an event is at most 64 KiB in Matrix). Characters are Unicode scalar values.
 
 | What | Limit |
 |---|---|
@@ -297,10 +299,11 @@ is dropped and never answered. Characters are Unicode scalar values.
   `.` and 1 to 9 digits, and then an uppercase `Z`. A time with an offset, a lowercase `t`
   or `z`, or another form is malformed. This is a format rule; the checks of what a time
   means (R3, D4) still apply. Owners' own files keep their formats (section 7).
-- L2. A sender stays within these limits: an owner's question over 4000 characters is
-  not sent, a template that could render a longer question is rejected when templates
-  are loaded, and a reply is composed from the matching facts in order while its parts
-  and text fit.
+- L2. A sender stays within these limits: an owner's question over 4000 characters, or
+  one about a project over 128 bytes, is not sent; a template that could render a longer
+  question is rejected when templates are loaded; a reply is composed from the matching
+  facts in order while its parts and text fit; and an owner's edit that would take a held
+  answer past 4000 characters in all is refused, leaving it as it was.
 
 ## 6. Request
 

@@ -230,6 +230,10 @@ pub enum ReleaseError {
     AlreadyHeld,
     #[error("the transport could not take the reply now: {0}")]
     Unavailable(String),
+    #[error(
+        "with this text the reply would be longer than 4000 characters in all; nothing was changed"
+    )]
+    TooLong,
 }
 
 /// A2: SHA-256 over the reply `task` in RFC 8785 canonical form, as lower-case hex.
@@ -1045,6 +1049,23 @@ impl Desk {
     ) -> Result<u64, ReleaseError> {
         let revision = self.next_revision();
         let held = self.held.get_mut(key).ok_or(ReleaseError::NotHeld)?;
+        let parts = &held.item.snapshot["artifacts"][0]["parts"];
+        if parts.get(index).is_none() {
+            return Err(ReleaseError::NotHeld);
+        }
+        // The answer stays within protocol 5.1 with the new text, counted before anything
+        // is changed: a refused edit leaves the revision, the text and any decision as
+        // they were.
+        let limit = crate::envelope::MAX_TEXT_CHARS;
+        let mut chars = crate::envelope::chars_up_to(text, limit);
+        for (n, other) in parts.as_array().into_iter().flatten().enumerate() {
+            if n != index {
+                chars += crate::envelope::chars_up_to(other["text"].as_str().unwrap_or(""), limit);
+            }
+        }
+        if chars > limit {
+            return Err(ReleaseError::TooLong);
+        }
         let Some(part) = held.item.snapshot["artifacts"][0]["parts"].get_mut(index) else {
             return Err(ReleaseError::NotHeld);
         };
