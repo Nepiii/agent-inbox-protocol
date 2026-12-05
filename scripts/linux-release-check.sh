@@ -16,14 +16,17 @@
 #      GLIBC_PRIVATE, is refused) and no GLIBC version is above GLIBC_FLOOR below;
 #   4. no test-only code (scripts/test-only-scan.sh, fail-closed, with control);
 #   5. the program runs (--help);
-#   6. the tar holds exactly one regular executable, agent-inbox, whose bytes hash to the
-#      SHA-256 printed (checked by extracting it again).
+#   6. THIRD-PARTY-NOTICES is exactly what scripts/third-party-notices.py makes from this
+#      checkout's Cargo.lock;
+#   7. the tar holds exactly two entries: THIRD-PARTY-NOTICES (mode 644), byte for byte
+#      the committed file, and the executable agent-inbox (mode 755), whose bytes hash to
+#      the SHA-256 printed (both checked by extracting them again).
 # These are checks of the file's declared dependencies and loader; they do not observe
 # every library a process could load at run time.
 #
 # Stable log lines (the release workflow and its docs read them): "architecture:",
 # "interpreter:", "newest glibc symbol:", "dynamic libraries:", "test-only symbols in the
-# release binary:", "agent-inbox sha256:", "commit:".
+# release binary:", "agent-inbox sha256:", "THIRD-PARTY-NOTICES sha256:", "commit:".
 #
 # The SHA-256 printed here is of the program this run built. It is not a signature or an
 # attestation; the release workflow adds those.
@@ -133,6 +136,46 @@ check_glibc_floor() {
     || fail "the program needs glibc $newest, newer than the floor $GLIBC_FLOOR"
 }
 
+# The release tar, from the program and THIRD-PARTY-NOTICES: agent-inbox mode 755 and
+# THIRD-PARTY-NOTICES mode 644, owner 0, name order, the given time.
+# Usage: make_tar <program> <notices> <tar> <epoch>
+make_tar() {
+  local files
+  files="$(mktemp -d)"
+  cp "$1" "$files/agent-inbox"
+  cp "$2" "$files/THIRD-PARTY-NOTICES"
+  chmod 755 "$files/agent-inbox"
+  chmod 644 "$files/THIRD-PARTY-NOTICES"
+  tar --format=ustar --owner=0 --group=0 --numeric-owner --sort=name --mtime="@$4" \
+    -cf "$3" -C "$files" THIRD-PARTY-NOTICES agent-inbox
+  rm -rf "$files"
+}
+
+# Checks a release tar: exactly two entries, THIRD-PARTY-NOTICES mode 644 and agent-inbox
+# mode 755; extracted into a fresh directory, agent-inbox has the given SHA-256 and
+# THIRD-PARTY-NOTICES is byte for byte the given file.
+# Usage: check_tar <tar> <program sha256> <notices>
+check_tar() {
+  local listing check ok=1
+  listing="$(tar -tvf "$1")" || fail "the tar cannot be listed"
+  echo "$listing"
+  [ "$(printf '%s\n' "$listing" | wc -l | tr -d ' ')" = 2 ] || fail "the tar does not hold exactly two entries"
+  printf '%s\n' "$listing" | grep -qE '^-rw-r--r-- .* THIRD-PARTY-NOTICES$' \
+    || fail "the tar has no THIRD-PARTY-NOTICES with mode 644"
+  printf '%s\n' "$listing" | grep -qE '^-rwxr-xr-x .* agent-inbox$' \
+    || fail "the tar has no executable agent-inbox with mode 755"
+  check="$(mktemp -d)"
+  if ! tar -xf "$1" -C "$check" agent-inbox THIRD-PARTY-NOTICES; then
+    ok=0; echo "linux-release-check: the tar cannot be extracted" >&2
+  elif [ "$(sha256sum "$check/agent-inbox" | cut -d' ' -f1)" != "$2" ]; then
+    ok=0; echo "linux-release-check: the program in the tar is not the program checked" >&2
+  elif ! cmp -s "$check/THIRD-PARTY-NOTICES" "$3"; then
+    ok=0; echo "linux-release-check: THIRD-PARTY-NOTICES in the tar is not the committed one" >&2
+  fi
+  rm -rf "$check"
+  [ "$ok" = 1 ] || exit 1
+}
+
 # Sourced by the tests (scripts/linux-release-check-test.sh): the functions only.
 if [ "${BASH_SOURCE[0]}" != "$0" ]; then
   return 0
@@ -188,28 +231,18 @@ scripts/test-only-scan.sh "$bin" "$control"
 echo "== runs"
 "$bin" --help >/dev/null || fail "the program does not run"
 
+echo "== third-party notices"
+python3 -I scripts/third-party-notices.py --check || fail "THIRD-PARTY-NOTICES is not current"
+
 echo "== artifact"
 out=target/linux-artifact
 rm -rf "$out"
-mkdir -p "$out/files" "$out/check"
-cp "$bin" "$out/files/agent-inbox"
-chmod 755 "$out/files/agent-inbox"
-sha="$(sha256sum "$out/files/agent-inbox" | cut -d' ' -f1)"
-[ "$sha" = "$(sha256sum "$bin" | cut -d' ' -f1)" ] || fail "the copy differs from the built program"
-# Owner, mode, order and time fixed (the time is the commit's), so the tar's metadata
-# depends only on the commit and the program's bytes.
-tar --format=ustar --owner=0 --group=0 --numeric-owner --mode=755 --sort=name \
-  --mtime="@$(git log -1 --format=%ct "$head")" \
-  -cf "$out/agent-inbox-linux-x86_64.tar" -C "$out/files" agent-inbox
-listing="$(tar -tvf "$out/agent-inbox-linux-x86_64.tar")"
-echo "$listing"
-[ "$(printf '%s\n' "$listing" | wc -l | tr -d ' ')" = 1 ] || fail "the tar holds more than one entry"
-case "$listing" in
-  -rwxr-xr-x*" agent-inbox") ;;
-  *) fail "the tar's entry is not the executable agent-inbox" ;;
-esac
-tar -xf "$out/agent-inbox-linux-x86_64.tar" -C "$out/check" agent-inbox
-[ "$(sha256sum "$out/check/agent-inbox" | cut -d' ' -f1)" = "$sha" ] \
-  || fail "the program in the tar is not the program checked"
+mkdir -p "$out"
+sha="$(sha256sum "$bin" | cut -d' ' -f1)"
+# Owner, modes, order and time fixed (the time is the commit's), so the tar's metadata
+# depends only on the commit and the bytes of the two files.
+make_tar "$bin" THIRD-PARTY-NOTICES "$out/agent-inbox-linux-x86_64.tar" "$(git log -1 --format=%ct "$head")"
+check_tar "$out/agent-inbox-linux-x86_64.tar" "$sha" THIRD-PARTY-NOTICES
 echo "agent-inbox sha256: $sha"
+echo "THIRD-PARTY-NOTICES sha256: $(sha256sum THIRD-PARTY-NOTICES | cut -d' ' -f1)"
 echo "commit: $head"

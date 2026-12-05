@@ -58,7 +58,9 @@ In both, from the same exact commit:
   commit on `main`, and has finished release notes in `docs/releases/<tag>.md` (no
   `TODO(release)` left).
 - `linux` runs the full agent tests (`scripts/rust-check.sh`), then the release build, its
-  checks and its tar (`scripts/linux-release-check.sh`), all on the pinned `ubuntu-22.04`
+  checks, the check that `THIRD-PARTY-NOTICES` is exactly what
+  `scripts/third-party-notices.py` makes from the commit's `Cargo.lock`, and its tar
+  (`scripts/linux-release-check.sh`), all on the pinned `ubuntu-22.04`
   image that builds the shipped program. Its glibc (2.35) sets the oldest glibc the
   program needs, so it also runs on Debian 12 and Ubuntu 22.04. CI tests on a newer
   image; this job is the proof on the shipping one.
@@ -145,8 +147,10 @@ and each run records its commit, its runners and its SHA-256 values in its log.
      --source-ref refs/tags/v0.1.0 --source-digest <candidate commit> --deny-self-hosted-runners
    ```
 
-   Do the same for the macOS tar. Unpack each tar: it must hold exactly one file,
-   `agent-inbox`. On a matching machine, run `agent-inbox --help`. review-security makes
+   Do the same for the macOS tar. Unpack each tar: it must hold exactly two files,
+   `agent-inbox` and `THIRD-PARTY-NOTICES`, and the notices' `Cargo.lock sha256` line must
+   be the SHA-256 of the candidate commit's `Cargo.lock`. On a matching machine, run
+   `agent-inbox --help`. review-security makes
    the final verification of the candidate here.
 8. **The owner publishes the draft** (the release page, Publish release). Only then is the
    release public.
