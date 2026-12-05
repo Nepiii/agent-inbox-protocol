@@ -155,6 +155,12 @@ pie fail "no program headers read" FAKE_PROGRAM=""
 pie fail "no dynamic table read" FAKE_DYNAMIC="There is no dynamic section in this file."
 pie fail "readelf fails on the static PIE" FAKE_EXIT=1
 
+# Each architecture's profile; any other architecture fails.
+expect pass "the x86_64 profile" 'arch_profile x86_64; [ "$GNU_TARGET $MUSL_TARGET $INTERPRETER" = "x86_64-unknown-linux-gnu x86_64-unknown-linux-musl /lib64/ld-linux-x86-64.so.2" ]'
+expect pass "the aarch64 profile (no static build)" 'arch_profile aarch64; [ "$GNU_TARGET|$MUSL_TARGET|$INTERPRETER|$MACHINE" = "aarch64-unknown-linux-gnu||/lib/ld-linux-aarch64.so.1|AArch64" ] && check_libraries "libc.so.6 ld-linux-aarch64.so.1"'
+expect fail "the aarch64 loader is not allowed on x86_64" 'arch_profile x86_64; check_libraries "libc.so.6 ld-linux-aarch64.so.1"'
+expect fail "another architecture" 'arch_profile riscv64'
+
 # The musl build root: a fresh private directory, nothing else.
 root_ok="$(mktemp -d "$tmp/r.XXXX")"
 root_file="$tmp/rfile"; : > "$root_file"; chmod 700 "$root_file"
