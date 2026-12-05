@@ -183,16 +183,22 @@ async fn command(args: &[String], secrets: EnvOrTerminal) -> Result<(), Failure>
                 ));
             }
             let stop = stop_on_signal();
-            let extras = cli::RunExtras {
-                machine: machine_input(),
-                machine_json: mode.json,
-                stop: Some(stop),
-            };
             let endpoint = agent_endpoint.as_deref();
             let terminal = if mode.non_interactive {
                 None
             } else {
                 owner_terminal()
+            };
+            let extras = cli::RunExtras {
+                machine: machine_input(),
+                machine_json: mode.json,
+                stop: Some(stop),
+                // Without a terminal, the no-isolation warning goes to standard error too.
+                stderr_warning: match (&terminal, mode.json) {
+                    (Some(_), _) => None,
+                    (None, true) => Some(cli::StderrWarning::Json),
+                    (None, false) => Some(cli::StderrWarning::Text),
+                },
             };
             match terminal {
                 // With a controlling terminal, the owner's output goes there too: every

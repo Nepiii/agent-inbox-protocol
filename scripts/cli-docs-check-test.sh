@@ -40,7 +40,8 @@ def run_json():
     text = open('docs/cli.md').read()
     text = re.sub(B + r'(?:run --json|held|rules|peers|grants)' + B + r' gives (?:' + B + r'\w+' + B
                   + r'(?:,\s+|\s+and\s+)?)+', '', text)
-    text = re.sub(B + r'\{[^' + B + r']*\}' + B, lambda m: '' if '\"id\"' in m.group() else m.group(), text)
+    text = re.sub(B + r'\{[^' + B + r']*\}' + B,
+                  lambda m: '' if '\"id\"' in m.group() or '\"warning\"' in m.group() else m.group(), text)
     open('docs/cli.md', 'w').write(text)
     prog(lambda d: [c.update(json={'ok': ['type', 'items', 'id'], 'error': ['error', 'exit'],
         'requestError': ['type', 'error', 'id'],
@@ -91,6 +92,7 @@ run 1 "'made up' is documented with --json fields, but the program has no such c
 run 1 "the --json fields of 'init' are declared twice" "add(code('init') + ' gives ' + code('userId'))"
 run 1 "'Exit codes:' is declared 2 times" "add('- **Exit codes:** 99 made up.')"
 run 1 "a --json error object with ['error', 'nope'] is documented" "add(code('{\"error\": 1, \"nope\": 1}'))"
+run 1 "a --json warning object with ['nope', 'warning'] is documented" "add(code('{\"warning\": 1, \"nope\": 1}'))"
 run 0 "documented exactly" "add(code('{\"command\": 1, \"id\": 2}'))"
 run 1 "run's 'quit' is in the table twice" "doc('$C', '| \`quit\` |', '| \`quit\` | x |\n| \`quit\` |')"
 run 1 "documented with ['<n>']" "doc('$C', '| \`approve <n> <revision>\` |', '| \`approve <n>\` |')"
@@ -107,6 +109,8 @@ run 1 "the run command 'mute' is not in the table" \
 run 1 "exit code 6 is not documented" "prog(lambda d: d['exitCodes'].append({'code': 6, 'about': 'x'}))"
 run 1 "AGENT_INBOX_RELAY_TOKEN is not documented" "prog(lambda d: d['environment'].append('AGENT_INBOX_RELAY_TOKEN'))"
 run 1 "--quiet is not documented" "prog(lambda d: d['modes'].append({'flag': '--quiet', 'about': 'x'}))"
+run 1 "the --json warning object with ['level', 'warning'] is not documented" \
+  "prog(lambda d: [c['json'].update(warning=['warning', 'level']) for c in d['commands'] if c['path'] == ['run']])"
 run 1 "the program gives ['pairing', 'peer']" "prog(lambda d: d['commands'][3]['json']['ok'].append('peer'))"
 # run with --json (the shape of #71 2b): its fields, each listing's fields and the
 # request-error object must all be documented; documented in that form, it passes.

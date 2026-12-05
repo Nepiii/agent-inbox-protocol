@@ -628,6 +628,32 @@ pub struct RunExtras {
     /// The machine channel speaks JSON (`run --json`).
     pub machine_json: bool,
     pub stop: Option<tokio::sync::oneshot::Receiver<()>>,
+    /// Without a controlling terminal, the no-isolation warning also goes to standard
+    /// error when an agent endpoint is served, in this form; `None` with a terminal.
+    pub stderr_warning: Option<StderrWarning>,
+}
+
+/// How `run` writes the no-isolation warning to standard error when it serves an agent
+/// endpoint without a controlling terminal: as the plain line, or, with `--json`, as one
+/// JSON object with exactly [`WARNING_FIELDS`] (beside the failure object `{"error",
+/// "exit"}`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StderrWarning {
+    Text,
+    Json,
+}
+
+/// The fields of the warning object `run --json` writes to standard error.
+pub const WARNING_FIELDS: [&str; 2] = ["warning", "text"];
+
+/// The no-isolation warning as written to standard error.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub fn no_isolation_warning(form: StderrWarning) -> String {
+    let text = crate::endpoint::NO_ISOLATION;
+    match form {
+        StderrWarning::Text => text.to_owned(),
+        StderrWarning::Json => json!({ "warning": "no-isolation", "text": text }).to_string(),
+    }
 }
 
 /// Set once `run`'s owner loop has started: before that, a stop signal ends the program
@@ -766,6 +792,11 @@ async fn run_with_extras<R: AsyncBufRead + Unpin, W: Write + Clone + 'static>(
                         Failure::refused(format!("the agent endpoint was not started: {e}"))
                     })?;
                 let _ = writeln!(output, "{}", crate::endpoint::NO_ISOLATION);
+                // Without a controlling terminal, the warning reaches standard error too:
+                // the notices above may go nowhere (`--json`) or into a captured stream.
+                if let Some(form) = extras.stderr_warning {
+                    eprintln!("{}", no_isolation_warning(form));
+                }
                 let _ = writeln!(
                     output,
                     "Agent endpoint: {} ({} template(s), {} template record(s) rejected). Grant with: grant",
@@ -2257,6 +2288,7 @@ pub fn help_json() -> Value {
         let mut v = command(c, dir);
         if c.path == ["run"] && c.modes {
             v["json"]["requestError"] = json!(["type", "error", "id"]);
+            v["json"]["warning"] = json!(WARNING_FIELDS);
             v["json"]["listings"] = json!({
                 "held": HELD_FIELDS,
                 "rules": RULE_FIELDS,
@@ -3054,6 +3086,29 @@ mod tests {
             .find(|c| c["path"] == json!(["run"]))
             .unwrap();
         assert_eq!(run["json"]["requestError"], json!(["type", "error", "id"]));
+        // The warning object on standard error: the fields it is written with.
+        assert_eq!(run["json"]["warning"], json!(WARNING_FIELDS));
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            let written: Value =
+                serde_json::from_str(&no_isolation_warning(StderrWarning::Json)).unwrap();
+            let mut keys: Vec<&str> = written
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .collect();
+            keys.sort_unstable();
+            let mut fields = WARNING_FIELDS.to_vec();
+            fields.sort_unstable();
+            assert_eq!(keys, fields);
+            assert_eq!(written["warning"], "no-isolation");
+            assert_eq!(written["text"], crate::endpoint::NO_ISOLATION);
+            assert_eq!(
+                no_isolation_warning(StderrWarning::Text),
+                crate::endpoint::NO_ISOLATION
+            );
+        }
         assert_eq!(run["json"]["listings"]["held"], json!(HELD_FIELDS));
         assert_eq!(run["json"]["listings"]["rules"], json!(RULE_FIELDS));
         assert_eq!(run["json"]["listings"]["peers"], json!(PEER_FIELDS));

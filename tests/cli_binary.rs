@@ -1244,3 +1244,88 @@ fn a_question_asked_at_once_after_pairing_is_answered() {
         assert!(status.success(), "{owner}'s run ended with {status}");
     }
 }
+
+/// Without a controlling terminal, `run` serving an agent endpoint still says that the
+/// agent runs with no isolation: on standard error, which `--json` keeps free of anything
+/// but objects. With `--json`, one JSON object with exactly `warning` and `text` (what
+/// `--help --json` declares); without it, the plain line. Standard output carries no
+/// owner text with `--json`. Both runs are stopped with SIGTERM, cleanly. (With a
+/// terminal the warning is on the terminal, as the other tests here show.)
+#[test]
+fn a_headless_run_warns_of_no_isolation_on_standard_error() {
+    use std::io::Read;
+    let root = scratch("cli-headless");
+    let relay = DevRelay::start(&format!("t-{}-headless", std::process::id()));
+    let alice = Owner::new(&root, "alice");
+    alice.once(&["init", "--relay", &relay.url, "--user", "alice"], "");
+    std::fs::write(
+        alice.dir.join("templates.json"),
+        serde_json::to_vec(&example("templates")).unwrap(),
+    )
+    .unwrap();
+    let endpoint = root.join("ep");
+    for json in [true, false] {
+        let mut args = vec!["run", "--non-interactive"];
+        if json {
+            args.insert(0, "--json");
+        }
+        args.extend(["--agent-endpoint", endpoint.to_str().unwrap()]);
+        let mut child = alice
+            .command(&args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let read = |stream: Box<dyn Read + Send>| {
+            std::thread::spawn(move || {
+                let mut text = String::new();
+                BufReader::new(stream).read_to_string(&mut text).unwrap();
+                text
+            })
+        };
+        let out = read(Box::new(child.stdout.take().unwrap()));
+        let err = read(Box::new(child.stderr.take().unwrap()));
+        // Serving has started once the socket is there; the warning is written just
+        // after it is served.
+        let socket = endpoint.join("inbox.sock");
+        let start = std::time::Instant::now();
+        while !socket.exists() {
+            assert!(
+                start.elapsed() < common::process::WAIT,
+                "the endpoint was never served"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        assert!(Command::new("kill")
+            .args(["-TERM", &child.id().to_string()])
+            .status()
+            .unwrap()
+            .success());
+        let status = wait_exit(&mut child, "alice's headless run");
+        drop(child.stdin.take());
+        let (out, err) = (out.join().unwrap(), err.join().unwrap());
+        assert!(status.success(), "{status}: {err}");
+        let warned: Vec<&str> = err.lines().filter(|l| !l.trim().is_empty()).collect();
+        if json {
+            assert_eq!(warned.len(), 1, "standard error: {err}");
+            let object: serde_json::Value = serde_json::from_str(warned[0]).unwrap();
+            assert_eq!(
+                object,
+                serde_json::json!({
+                    "warning": "no-isolation",
+                    "text": "no isolation: the agent runs as you and can read everything you can"
+                })
+            );
+            assert!(out.trim().is_empty(), "standard output with --json: {out}");
+        } else {
+            assert!(
+                warned.contains(
+                    &"no isolation: the agent runs as you and can read everything you can"
+                ),
+                "standard error: {err}"
+            );
+        }
+    }
+}
