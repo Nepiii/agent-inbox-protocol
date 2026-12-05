@@ -64,7 +64,8 @@ In both, from the same exact commit:
   image that builds the shipped program. Its glibc (2.35) sets the oldest glibc the
   program needs, so it also runs on Debian 12 and Ubuntu 22.04. CI tests on a newer
   image; this job is the proof on the shipping one.
-- `linux-musl` runs the same tests and checks for the static build
+- `linux-musl` runs the same tests and checks for the static build, in one step with one
+  fresh private build root made for the run (`AIP_MUSL_TARGET_DIR`, removed after)
   (`RUST_CHECK_TARGET` and `RELEASE_TARGET` set to `x86_64-unknown-linux-musl`, with
   `musl-tools` from the runner's archive for the C parts): step 3 of
   `scripts/linux-release-check.sh` then checks that the program is a static PIE (ELF type

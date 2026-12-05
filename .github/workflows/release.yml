@@ -214,17 +214,22 @@ jobs:
             bwrap --unshare-all --ro-bind / / true
           fi
 
-      - name: Agent tests on that commit, built for musl (scripts/rust-check.sh)
+      # One step, one fresh private build root for both scripts: short (the tests' socket
+      # paths must fit 107 bytes), made here with mktemp -d (0700) and removed when the step
+      # ends. The same root makes the packaged program the one the tests ran; the tar itself
+      # is written in the checkout (target/linux-musl-artifact), outside the root.
+      - name: Agent tests, then the static release build, checks and tar, built for musl (rust-check.sh, linux-release-check.sh)
         env:
           EXPECTED_HEAD: ${{ needs.plan.outputs.commit }}
           RUST_CHECK_TARGET: x86_64-unknown-linux-musl
-        run: scripts/rust-check.sh
-
-      - name: Static release build, checks and tar (scripts/linux-release-check.sh)
-        env:
-          EXPECTED_HEAD: ${{ needs.plan.outputs.commit }}
           RELEASE_TARGET: x86_64-unknown-linux-musl
-        run: scripts/linux-release-check.sh
+        run: |
+          set -euo pipefail
+          root="$(mktemp -d "$HOME/.aipm.XXXXXX")"
+          trap 'rm -rf "$root"' EXIT
+          echo "build root: $root ($(stat -c '%a %U' "$root"))"
+          AIP_MUSL_TARGET_DIR="$root" scripts/rust-check.sh
+          AIP_MUSL_TARGET_DIR="$root" scripts/linux-release-check.sh
 
       - name: SHA-256 of the tar
         id: tar

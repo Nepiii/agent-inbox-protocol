@@ -170,6 +170,17 @@ check_static_pie() {
   done
 }
 
+# The musl build root the caller gives (AIP_MUSL_TARGET_DIR): a real directory, not a link,
+# owned by this user, mode 0700, at most 40 characters (scripts/rust-check.sh applies the
+# same rule).
+check_build_root() {
+  local root="$1"
+  if [ -z "$root" ] || [ -L "$root" ] || [ ! -d "$root" ] || [ "${#root}" -gt 40 ] \
+      || [ "$(stat -c %u "$root")" != "$(id -u)" ] || [ "$(stat -c %a "$root")" != 700 ]; then
+    fail "AIP_MUSL_TARGET_DIR must name a fresh private build root: a real directory of this user's, mode 0700, at most 40 characters (mktemp -d)"
+  fi
+}
+
 # The release tar, from the program and THIRD-PARTY-NOTICES: agent-inbox mode 755 and
 # THIRD-PARTY-NOTICES mode 644, owner 0, name order, the given time.
 # Usage: make_tar <program> <notices> <tar> <epoch>
@@ -225,14 +236,13 @@ case "${RELEASE_TARGET:-}" in
     command -v musl-gcc >/dev/null || fail "musl-gcc is needed for $RELEASE_TARGET (the musl-tools package)"
     export CC_x86_64_unknown_linux_musl=musl-gcc  # the C parts; the final link is the toolchain's own
     target_args=(--target "$RELEASE_TARGET")
-    # The same fixed build directory as scripts/rust-check.sh uses for this target (short, for
-    # the tests' socket paths), so the program packaged here is the one the tests ran.
-    export CARGO_TARGET_DIR="$HOME/.aip-musl"
-    [ -e "$CARGO_TARGET_DIR" ] || mkdir -m 0700 "$CARGO_TARGET_DIR"
-    if [ -L "$CARGO_TARGET_DIR" ] || [ "$(stat -c %u "$CARGO_TARGET_DIR")" != "$(id -u)" ] \
-        || [ "$(stat -c %a "$CARGO_TARGET_DIR")" != 700 ]; then
-      fail "$CARGO_TARGET_DIR must be a directory of this user's, mode 0700, not a link"
-    fi
+    # A fresh, private, short build root for this target, given by the caller (the release
+    # workflow makes one with mktemp -d for the whole musl test-and-package run and removes it
+    # after): with --target, Cargo nests the tests' scratch directory one level deeper, and the
+    # tests' Unix socket paths under a checkout's target/ would pass the 107-byte bound. The
+    # same root for both scripts, so the program packaged is the one the tests ran.
+    check_build_root "${AIP_MUSL_TARGET_DIR:-}"
+    export CARGO_TARGET_DIR="$AIP_MUSL_TARGET_DIR"
     tar_name=agent-inbox-linux-x86_64-musl.tar; out=target/linux-musl-artifact ;;
   *) fail "RELEASE_TARGET=$RELEASE_TARGET is not a release target" ;;
 esac

@@ -19,8 +19,10 @@
 # With RUST_CHECK_TARGET=x86_64-unknown-linux-musl (the static Linux build, #85; the
 # release workflow's linux-musl job), the library, program and integration tests, the
 # SQLite report and the release-program checks run on that target: its C parts compiled
-# with musl-gcc (the musl-tools package), the final link the toolchain's own. Formatting, lints and the doc tests (which check what compiles,
-# whatever the target) stay on the host's own target.
+# with musl-gcc (the musl-tools package), the final link the toolchain's own; built in the
+# fresh private root the caller names in AIP_MUSL_TARGET_DIR (mktemp -d; the release
+# workflow makes one per run). Formatting, lints and the doc tests (which check what
+# compiles, whatever the target) stay on the host's own target.
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 # No local build or test run on a nearly full shared disk (skipped in CI).
@@ -59,16 +61,17 @@ case "${RUST_CHECK_TARGET:-}" in
     command -v musl-gcc >/dev/null || { echo "musl-gcc is needed for $RUST_CHECK_TARGET (the musl-tools package)" >&2; exit 1; }
     export CC_x86_64_unknown_linux_musl=musl-gcc  # the C parts; the final link is the toolchain's own
     target_args=(--target "$RUST_CHECK_TARGET")
-    # With --target, Cargo nests the tests' scratch directory one level deeper
-    # (<target dir>/<triple>/tmp), and the tests' Unix socket paths under it would pass the
-    # 107-byte bound inside a checkout's target/. So the build directory for this target is a
-    # short private one: fixed, in the user's home, a real directory owned by this user, 0700.
-    export CARGO_TARGET_DIR="$HOME/.aip-musl"
-    [ -e "$CARGO_TARGET_DIR" ] || mkdir -m 0700 "$CARGO_TARGET_DIR"
-    if [ -L "$CARGO_TARGET_DIR" ] || [ "$(stat -c %u "$CARGO_TARGET_DIR")" != "$(id -u)" ] \
-        || [ "$(stat -c %a "$CARGO_TARGET_DIR")" != 700 ]; then
-      echo "$CARGO_TARGET_DIR must be a directory of this user's, mode 0700, not a link" >&2; exit 1
+    # A fresh, private, short build root for this target, given by the caller (the release
+    # workflow makes one with mktemp -d for the whole musl test-and-package run and removes it
+    # after): with --target, Cargo nests the tests' scratch directory one level deeper, and the
+    # tests' Unix socket paths under a checkout's target/ would pass the 107-byte bound. The
+    # same root for both scripts, so the program packaged is the one the tests ran.
+    root="${AIP_MUSL_TARGET_DIR:-}"
+    if [ -z "$root" ] || [ -L "$root" ] || [ ! -d "$root" ] || [ "${#root}" -gt 40 ] \
+        || [ "$(stat -c %u "$root")" != "$(id -u)" ] || [ "$(stat -c %a "$root")" != 700 ]; then
+      echo "AIP_MUSL_TARGET_DIR must name a fresh private build root: a real directory of this user's, mode 0700, at most 40 characters (mktemp -d)" >&2; exit 1
     fi
+    export CARGO_TARGET_DIR="$root"
     echo "build directory for $RUST_CHECK_TARGET: $CARGO_TARGET_DIR"
     release_dir="$CARGO_TARGET_DIR/$RUST_CHECK_TARGET/release" ;;
   *) echo "RUST_CHECK_TARGET=$RUST_CHECK_TARGET is not a target this check supports" >&2; exit 1 ;;

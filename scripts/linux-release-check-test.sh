@@ -155,6 +155,20 @@ pie fail "no program headers read" FAKE_PROGRAM=""
 pie fail "no dynamic table read" FAKE_DYNAMIC="There is no dynamic section in this file."
 pie fail "readelf fails on the static PIE" FAKE_EXIT=1
 
+# The musl build root: a fresh private directory, nothing else.
+root_ok="$(mktemp -d "$tmp/r.XXXX")"
+root_file="$tmp/rfile"; : > "$root_file"; chmod 700 "$root_file"
+root_link="$tmp/rlink"; ln -s "$root_ok" "$root_link"
+root_open="$(mktemp -d "$tmp/o.XXXX")"; chmod 755 "$root_open"
+root_long="$tmp/$(printf 'x%.0s' $(seq 1 40))"; mkdir -m 700 "$root_long"
+expect pass "a fresh private build root" 'check_build_root "'"$root_ok"'"'
+expect fail "no build root given" 'check_build_root ""'
+expect fail "a regular file as build root" 'check_build_root "'"$root_file"'"'
+expect fail "a link as build root" 'check_build_root "'"$root_link"'"'
+expect fail "a build root others can read (0755)" 'check_build_root "'"$root_open"'"'
+expect fail "a build root path over 40 characters" 'check_build_root "'"$root_long"'"'
+expect fail "a missing build root" 'check_build_root "'"$tmp/missing"'"'
+
 # The tar: exactly THIRD-PARTY-NOTICES (644) and agent-inbox (755), with the right bytes.
 printf 'synthetic program' > "$tmp/prog"
 printf 'synthetic notices\n' > "$tmp/notices"
