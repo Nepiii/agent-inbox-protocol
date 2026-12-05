@@ -25,7 +25,15 @@ agent-inbox bridge --socket <dir>/inbox.sock --owner-uid <n>  # for an AI agent 
   and empty `rules.json` and `facts.json`. The directory is created for its owner only
   (mode 700). Of what is on disk, only the Matrix crypto store in `crypto/`, whose stored key material and queued outgoing records the library encrypts with the passphrase (the database itself is not an encrypted volume) is protected by the passphrase. The JSON
   files (config, rules, facts, markers, templates, and `state.json`) are plain text,
-  protected by the directory's permissions, readable by anything running as you. See
+  protected by the directory's permissions, readable by anything running as you. The
+  files this version makes there are also mode 600 whatever your umask is, as defence in
+  depth. That applies when a file is made: `state.json` and `markers.json` take it at
+  their next write, while files made by an earlier version (`config.json`, the lock
+  files) keep their mode, and files you wrote or put there yourself (rules, facts,
+  `templates.json`) and the crypto store are never changed. To check an older directory,
+  look at named files (`ls -l config.json agent.lock markers.lock`) and, if you want,
+  tighten those you choose one by one (`chmod 600 config.json`); don't change the whole
+  directory recursively. See
   [who sees what](guide/visibility.md#what-is-out-of-scope).
 - The relay account's password is sent to the relay when the account is created and at
   each login; after that the agent sends an access token, kept in memory only, with every
@@ -73,7 +81,23 @@ with its peer alone: nothing it contains is shown.
 
 ## Driving agent-inbox from an agent or a script
 
-`init` and the three `pair` commands can run without a terminal (#71):
+What `--non-interactive` and `--json` cover, and what is read only at `run`'s terminal:
+
+| | |
+|---|---|
+| **A script** (`--non-interactive`, `--json`) | `init`; `pair invite`, `pair accept`, `pair confirm`; inside `run`, the listings `held`, `rules`, `peers` and `grants` |
+| **Typed by the operator at `run`'s controlling terminal; `run`'s standard input and the bridge do not accept them** | every decision and action inside `run`: `ask`, `grant`, `show`, `approve`, `refuse`, `edit`, `ungrant`, `revoke`, `quit` |
+
+So a script can set up and pair the inboxes and find a held reply with `held`, but
+cannot approve it through `run`'s standard input or the bridge: the operator does, at
+`run`'s terminal (`show <n>`, then `approve <n> <revision>`). This is a boundary of the
+program's inputs, not proof of who typed: a process running as the same user that can
+drive that terminal is outside it (see what the terminal rule does and does not do,
+below).
+An AI agent sends its requests through the bridge, under a grant its owner typed
+([below](#an-ai-agent-asking-through-the-inbox)); `ask` is the owner's own question.
+
+`init` and the three `pair` commands run without a terminal (#71):
 
 - **`--non-interactive`** never opens the terminal. A secret that is not in the
   environment is refused at once, by its variable's name (exit code 3), instead of being
@@ -83,7 +107,13 @@ with its peer alone: nothing it contains is shown.
   there: `init` gives `userId`, `deviceId` and `relay`; `pair invite` gives `invite`;
   `pair accept` gives `pairing` and `acceptance`; `pair confirm` gives `pairing`. A failure
   is one JSON object on standard error, `{"error": …, "exit": …}`, and never contains a
-  secret.
+  secret. `invite` and `acceptance` are JSON objects: give each to the other side's
+  `pair accept` or `pair confirm` as one line of compact JSON on standard input (in
+  Python, `json.dumps(result["invite"])`).
+- **A failed `init`** can leave a partial owner directory behind: start again in a new,
+  empty one. `relay returned HTTP 400` means the relay refused the registration; one
+  known cause is a user name already registered on that relay, for example by an earlier
+  attempt ([evaluation 004](evaluations/004-agent-first-cli.md)): choose an unused name.
 - **Exit codes:** 0 done; 1 refused (usage, input, a rule); 2 the relay cannot be
   reached; 3 a secret is missing, empty, not valid text or does not open the store; 4 the
   store is in use by another process (for example a running `run`).
@@ -112,7 +142,9 @@ invite and the acceptance between the two owners.
 are: every owner command (`show`, `approve`, `refuse`, `edit`, `ask`, `grant`, `ungrant`,
 `revoke`, `quit`) is read only from the controlling terminal.
 
-- **`run --json`:** standard input must be a pipe or a file, never a terminal. It carries
+- **`run --json`:** with a controlling terminal, everything for the owner (the startup
+  line, prompts, reviews, notices) goes to that terminal, and standard output carries
+  only the JSON answers. Standard input must be a pipe or a file, never a terminal. It carries
   read-only listing requests, one JSON object per line, with a `command` field (`held`,
   `rules`, `peers` or `grants`) and an optional `id` field, and nothing else. Standard output carries only the answers, one
   JSON object per line: `run --json` gives `type`, `items` and `id` (`type` is the

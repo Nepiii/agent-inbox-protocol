@@ -481,11 +481,7 @@ pub struct MarkerStore {
 
 impl MarkerStore {
     fn lock(path: &Path) -> Result<std::fs::File, MarkerError> {
-        let lock = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(path.with_extension("lock"))
+        let lock = crate::ownerfile::lock(&path.with_extension("lock"))
             .map_err(|e| MarkerError::Unavailable(e.to_string()))?;
         lock.try_lock().map_err(|_| MarkerError::InUse)?;
         Ok(lock)
@@ -590,7 +586,8 @@ impl MarkerStore {
         use std::io::Write;
         let err = |e: std::io::Error| MarkerError::Write(e.to_string());
         let tmp = self.path.with_extension("tmp");
-        let mut file = std::fs::File::create(&tmp).map_err(err)?;
+        // A new owner-only file each time, never a leftover reused.
+        let mut file = crate::ownerfile::staging(&tmp).map_err(err)?;
         let bytes =
             serde_json::to_vec(&self.data).map_err(|e| MarkerError::Write(e.to_string()))?;
         file.write_all(&bytes).map_err(err)?;

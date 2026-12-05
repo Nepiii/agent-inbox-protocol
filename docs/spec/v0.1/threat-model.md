@@ -32,7 +32,10 @@ and pass on a named revision.
   by the directory's owner-only permissions (mode 700): `config.json`, `rules.json`,
   `facts.json`, `markers.json`, `templates.json` if used, and `state.json` (pairings,
   replay and sync state, and `state.json.tmp` while it is written or if a write was
-  interrupted). Anything running as the owner's account can read them; a harness under a
+  interrupted). The files the program makes there are also mode 600 whatever the umask,
+  from when each is made (defence in depth, not a separate boundary, and no claim about
+  copies, backups or access-control lists). Anything running as the owner's account
+  can read them; a harness under a
   separate account is the only configuration with a protection claim (section 3.4). The program does not write held
   replies, approvals, the passphrase, the account password or the access token; this is
   not a promise about swap, crash reports, backups or recorded terminals.
