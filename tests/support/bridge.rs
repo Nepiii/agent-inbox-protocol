@@ -19,6 +19,21 @@ use serde_json::{json, Value};
 /// How long any one step may take, in wall-clock time.
 pub const BOUND: Duration = Duration::from_secs(20);
 
+/// Held for the whole of each test that starts child processes, and of each test that
+/// needs a file lock released the moment it drops it, so that the two never run at the
+/// same time. A child starts with copies of every open file of this test process, and
+/// its `exec` closes them; that close can finish shortly after `Command::spawn` has
+/// returned. A lock (`flock`) dropped by another test meanwhile stays held by the copy
+/// for that moment, and a test that serves the same directory again at once would see
+/// it in use (seen in about one run in eight of the endpoint suite, never with the
+/// spawning tests left out). Tests run in parallel threads, so they are kept apart.
+pub static SPAWNING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// [`SPAWNING`], also when a test that held it failed.
+pub fn spawning() -> std::sync::MutexGuard<'static, ()> {
+    SPAWNING.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// The program: `AGENT_INBOX_BIN` (the release program, in scripts/rust-check.sh and
 /// scripts/macos-check.sh), or else this build's.
 pub fn program() -> PathBuf {
@@ -52,6 +67,8 @@ pub struct Bridge {
 
 impl Bridge {
     pub fn start(socket: &Path, owner_uid: u32) -> Bridge {
+        // The calling test holds `SPAWNING` (tests/endpoint.rs), or runs in a suite with
+        // no lock-release test (tests/owner.rs).
         let mut child = Command::new(program())
             .arg("bridge")
             .arg("--socket")
