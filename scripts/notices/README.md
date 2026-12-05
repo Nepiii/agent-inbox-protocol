@@ -13,3 +13,16 @@ release v3.29.0, unchanged:
 
 A crate without a licence file whose licence has no text here stops the generator: add
 the text from the same SPDX release, with its source and hash in this table.
+
+## musl libc
+
+The static Linux build links the musl C library that the pinned Rust toolchain ships for
+`x86_64-unknown-linux-musl`. Rust 1.100.1 builds it from musl 1.2.5
+(`src/ci/docker/scripts/musl.sh` in rust-lang/rust at that tag). Its notice, unchanged:
+
+| File | Source | SHA-256 |
+|---|---|---|
+| `musl-1.2.5-COPYRIGHT` | `https://git.musl-libc.org/cgit/musl/plain/COPYRIGHT?h=v1.2.5` | `f9bc4423732350eb0b3f7ed7e91d530298476f8fec0c6c427a1c04ade22655af` |
+
+A new toolchain stops `scripts/third-party-notices.py` until its musl version is checked
+and recorded there.

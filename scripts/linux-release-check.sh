@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# The Linux release program (#49): on an x86_64 Linux host, from the exact commit, the
+# The Linux release program (#49): on an x86_64 or aarch64 Linux host, for that host's
+# architecture (no cross build), from the exact commit, the
 # release build of agent-inbox, checks of that program, and a tar that holds only it.
 # The release workflow calls this after scripts/rust-check.sh has run the tests on the
 # same commit; this script does not run the tests. The macOS counterpart is
@@ -9,8 +10,9 @@
 #   1. HEAD is EXPECTED_HEAD and the checkout is clean;
 #   2. the release build (pinned toolchain, --locked); the program checked and packed is
 #      the executable Cargo reports building in that run, not a path guessed in advance;
-#   3. static checks of the ELF file, before it is ever run: x86_64; the interpreter is
-#      exactly /lib64/ld-linux-x86-64.so.2; no RPATH, RUNPATH, AUDIT, DEPAUDIT, FILTER or
+#   3. static checks of the ELF file, before it is ever run: the host's architecture; the
+#      interpreter is exactly that architecture's glibc loader (/lib64/ld-linux-x86-64.so.2 or
+#      /lib/ld-linux-aarch64.so.1); no RPATH, RUNPATH, AUDIT, DEPAUDIT, FILTER or
 #      AUXILIARY tag; the NEEDED libraries are only libc, libm, libgcc_s and the loader;
 #      every version it needs from them is GLIBC_x.y or GCC_x.y (anything else, such as
 #      GLIBC_PRIVATE, is refused) and no GLIBC version is above GLIBC_FLOOR below;
@@ -21,17 +23,25 @@
 #   7. the tar holds exactly two entries: THIRD-PARTY-NOTICES (mode 644), byte for byte
 #      the committed file, and the executable agent-inbox (mode 755), whose bytes hash to
 #      the SHA-256 printed (both checked by extracting them again).
+#    With RELEASE_TARGET=x86_64-unknown-linux-musl (the static build, #85; x86_64 only), step 3
+#      is instead: a static PIE, the pinned toolchain's output for that target: ELF type DYN
+#      with DT_FLAGS_1 PIE, no program interpreter (no PT_INTERP), and a dynamic table for
+#      self-relocation only (no NEEDED library, none of the loader tags above); so the kernel
+#      runs it with no loader and no shared library, at a random address; and the tar is
+#      agent-inbox-linux-x86_64-musl.tar. Every other step is the same code. There is no
+#      aarch64 static build: the pinned toolchain does not build a static PIE for
+#      aarch64-unknown-linux-musl, and a static program at a fixed address is not released.
 # These are checks of the file's declared dependencies and loader; they do not observe
 # every library a process could load at run time.
 #
-# Stable log lines (the release workflow and its docs read them): "architecture:",
+# Stable log lines (the release workflow and its docs read them): "target:", "linkage:", "architecture:",
 # "interpreter:", "newest glibc symbol:", "dynamic libraries:", "test-only symbols in the
 # release binary:", "agent-inbox sha256:", "THIRD-PARTY-NOTICES sha256:", "commit:".
 #
 # The SHA-256 printed here is of the program this run built. It is not a signature or an
 # attestation; the release workflow adds those.
 #
-# Usage: EXPECTED_HEAD=<commit> scripts/linux-release-check.sh
+# Usage: EXPECTED_HEAD=<commit> [RELEASE_TARGET=x86_64-unknown-linux-musl] scripts/linux-release-check.sh
 set -euo pipefail
 
 # The newest glibc version the released program may need: the 0.1 release is built on
@@ -39,13 +49,34 @@ set -euo pipefail
 # newer system may need more; that fails here, and the floor is changed only
 # deliberately, with the release notes.
 GLIBC_FLOOR=2.35
-# The only shared libraries the released program may declare, and its only interpreter.
+# The only shared libraries the released program may declare, and its only interpreter (these
+# are x86_64's; arch_profile sets each architecture's).
 ALLOWED_LIBRARIES="libc.so.6 libm.so.6 libgcc_s.so.1 ld-linux-x86-64.so.2"
 INTERPRETER=/lib64/ld-linux-x86-64.so.2
 # Dynamic tags that would change where or how libraries are found or loaded.
 FORBIDDEN_TAGS="RPATH RUNPATH AUDIT DEPAUDIT FILTER AUXILIARY"
 
 fail() { echo "linux-release-check: $*" >&2; exit 1; }
+
+# What each supported architecture's release program must be (from `uname -m`): ARCH (in the
+# tar names), GNU_TARGET, MUSL_TARGET (the static build's target; empty where there is none),
+# MACHINE (readelf -h's Machine), and INTERPRETER and ALLOWED_LIBRARIES for the glibc build.
+# Fails for any other architecture.
+arch_profile() {
+  case "$1" in
+    x86_64)
+      ARCH=x86_64 MACHINE="Advanced Micro Devices X86-64" MUSL_TARGET=x86_64-unknown-linux-musl
+      INTERPRETER=/lib64/ld-linux-x86-64.so.2
+      ALLOWED_LIBRARIES="libc.so.6 libm.so.6 libgcc_s.so.1 ld-linux-x86-64.so.2" ;;
+    aarch64)
+      # No static build: the pinned toolchain makes no static PIE for aarch64 musl (#85).
+      ARCH=aarch64 MACHINE=AArch64 MUSL_TARGET=""
+      INTERPRETER=/lib/ld-linux-aarch64.so.1
+      ALLOWED_LIBRARIES="libc.so.6 libm.so.6 libgcc_s.so.1 ld-linux-aarch64.so.1" ;;
+    *) fail "needs Linux on x86_64 or aarch64, not $1" ;;
+  esac
+  GNU_TARGET="$ARCH-unknown-linux-gnu"
+}
 
 # The one executable named agent-inbox that Cargo's JSON messages (on stdin) report as
 # built; fails if there is none or more than one.
@@ -136,6 +167,45 @@ check_glibc_floor() {
     || fail "the program needs glibc $newest, newer than the floor $GLIBC_FLOOR"
 }
 
+# A static PIE (the pinned toolchain's x86_64 musl output): a position-independent
+# executable (ELF type DYN, DT_FLAGS_1 with PIE) that the kernel loads at a random address
+# with no program interpreter and that relocates itself. Its dynamic table may hold only
+# self-relocation entries: no NEEDED library, and none of the tags that change where or how
+# libraries are found (FORBIDDEN_TAGS). A failed, empty or ambiguous read never passes.
+check_static_pie() {
+  local header segments dynamic tag
+  header="$(readelf -h "$1")" || fail "readelf -h cannot read $1"
+  printf '%s\n' "$header" | grep -qE '^ *Type: +DYN ' \
+    || fail "the program is not position-independent (ELF type is not DYN)"
+  segments="$(readelf -l -W "$1")" || fail "readelf -l cannot read $1"
+  printf '%s\n' "$segments" | grep -q 'Program Headers:' || fail "no program headers read from $1"
+  if printf '%s\n' "$segments" | grep -qE '^ *INTERP '; then
+    fail "the program has a program interpreter: it is not static"
+  fi
+  dynamic="$(readelf -d "$1")" || fail "readelf -d cannot read $1"
+  printf '%s\n' "$dynamic" | grep -qE '^ *0x[0-9a-f]+ \(FLAGS_1\) .*\bPIE\b' \
+    || fail "the program's dynamic table has no FLAGS_1 PIE entry: not a static PIE, or not read"
+  if printf '%s\n' "$dynamic" | grep -q '(NEEDED)'; then
+    fail "the program needs a shared library: it is not static"
+  fi
+  for tag in $FORBIDDEN_TAGS; do
+    if printf '%s\n' "$dynamic" | grep -q "($tag)"; then
+      fail "the program has a $tag tag, which changes where libraries are loaded from"
+    fi
+  done
+}
+
+# The musl build root the caller gives (AIP_MUSL_TARGET_DIR): a real directory, not a link,
+# owned by this user, mode 0700, at most 40 characters (scripts/rust-check.sh applies the
+# same rule).
+check_build_root() {
+  local root="$1"
+  if [ -z "$root" ] || [ -L "$root" ] || [ ! -d "$root" ] || [ "${#root}" -gt 40 ] \
+      || [ "$(stat -c %u "$root")" != "$(id -u)" ] || [ "$(stat -c %a "$root")" != 700 ]; then
+    fail "AIP_MUSL_TARGET_DIR must name a fresh private build root: a real directory of this user's, mode 0700, at most 40 characters (mktemp -d)"
+  fi
+}
+
 # The release tar, from the program and THIRD-PARTY-NOTICES: agent-inbox mode 755 and
 # THIRD-PARTY-NOTICES mode 644, owner 0, name order, the given time.
 # Usage: make_tar <program> <notices> <tar> <epoch>
@@ -182,8 +252,27 @@ if [ "${BASH_SOURCE[0]}" != "$0" ]; then
 fi
 
 cd "$(git rev-parse --show-toplevel)"
-[ "$(uname -s) $(uname -m)" = "Linux x86_64" ] || fail "needs Linux on x86_64"
+[ "$(uname -s)" = Linux ] || fail "needs Linux"
+arch_profile "$(uname -m)"
 [ -n "${EXPECTED_HEAD:-}" ] || fail "EXPECTED_HEAD is not set"
+target_args=()
+case "${RELEASE_TARGET:-}" in
+  "") tar_name="agent-inbox-linux-$ARCH.tar"; out=target/linux-artifact ;;
+  "${MUSL_TARGET:-no static build}")
+    command -v musl-gcc >/dev/null || fail "musl-gcc is needed for $RELEASE_TARGET (the musl-tools package)"
+    export "CC_${MUSL_TARGET//-/_}=musl-gcc"  # the C parts; the final link is the toolchain's own
+    target_args=(--target "$RELEASE_TARGET")
+    # A fresh, private, short build root for this target, given by the caller (the release
+    # workflow makes one with mktemp -d for the whole musl test-and-package run and removes it
+    # after): with --target, Cargo nests the tests' scratch directory one level deeper, and the
+    # tests' Unix socket paths under a checkout's target/ would pass the 107-byte bound. The
+    # same root for both scripts, so the program packaged is the one the tests ran.
+    check_build_root "${AIP_MUSL_TARGET_DIR:-}"
+    export CARGO_TARGET_DIR="$AIP_MUSL_TARGET_DIR"
+    tar_name="agent-inbox-linux-$ARCH-musl.tar"; out=target/linux-musl-artifact ;;
+  *) fail "RELEASE_TARGET=$RELEASE_TARGET is not a release target on $ARCH" ;;
+esac
+echo "target: ${RELEASE_TARGET:-$GNU_TARGET}"
 
 echo "== checkout"
 head="$(git rev-parse HEAD)"
@@ -192,32 +281,36 @@ head="$(git rev-parse HEAD)"
 echo "HEAD $head, clean"
 
 echo "== toolchain"
-scripts/dev-toolchain.sh
+scripts/dev-toolchain.sh ${RELEASE_TARGET:+"$RELEASE_TARGET"}
 
 echo "== release build"
-bin="$(scripts/cargo.sh build --locked --release --bin agent-inbox \
+bin="$(scripts/cargo.sh build --locked --release "${target_args[@]}" --bin agent-inbox \
   --message-format=json-render-diagnostics | executable_from_cargo)"
 echo "built: $bin"
 [ -f "$bin" ] && [ ! -L "$bin" ] || fail "cargo's reported executable is not a regular file: $bin"
 
 echo "== static checks"
 machine="$(readelf -h "$bin" | sed -n 's/^ *Machine: *//p')"
-case "$machine" in
-  "Advanced Micro Devices X86-64") echo "architecture: x86_64" ;;
-  *) fail "the program is not x86_64 (readelf says: $machine)" ;;
-esac
-interpreter="$(interpreter_of "$bin")"
-echo "interpreter: $interpreter"
-check_interpreter "$interpreter"
-check_no_loader_tags "$bin"
-libraries="$(needed_libraries "$bin")"
-echo "dynamic libraries: $libraries"
-check_libraries "$libraries"
-newest="$(newest_glibc "$bin")"
-echo "newest glibc symbol: GLIBC_$newest (floor $GLIBC_FLOOR)"
-check_glibc_floor "$newest"
+[ "$machine" = "$MACHINE" ] || fail "the program is not $ARCH (readelf says: $machine)"
+echo "architecture: $ARCH"
+if [ -n "${RELEASE_TARGET:-}" ]; then
+  check_static_pie "$bin"
+  echo "linkage: static PIE (no interpreter, no shared library, no load-path tags)"
+else
+  echo "linkage: dynamic"
+  interpreter="$(interpreter_of "$bin")"
+  echo "interpreter: $interpreter"
+  check_interpreter "$interpreter"
+  check_no_loader_tags "$bin"
+  libraries="$(needed_libraries "$bin")"
+  echo "dynamic libraries: $libraries"
+  check_libraries "$libraries"
+  newest="$(newest_glibc "$bin")"
+  echo "newest glibc symbol: GLIBC_$newest (floor $GLIBC_FLOOR)"
+  check_glibc_floor "$newest"
+fi
 
-control="$(scripts/cargo.sh test --locked --features test-support --test cli --no-run --message-format=json 2>/dev/null \
+control="$(scripts/cargo.sh test --locked --features test-support "${target_args[@]}" --test cli --no-run --message-format=json 2>/dev/null \
   | python3 -I -c 'import json, sys
 for line in sys.stdin:
     try:
@@ -235,14 +328,13 @@ echo "== third-party notices"
 python3 -I scripts/third-party-notices.py --check || fail "THIRD-PARTY-NOTICES is not current"
 
 echo "== artifact"
-out=target/linux-artifact
 rm -rf "$out"
 mkdir -p "$out"
 sha="$(sha256sum "$bin" | cut -d' ' -f1)"
 # Owner, modes, order and time fixed (the time is the commit's), so the tar's metadata
 # depends only on the commit and the bytes of the two files.
-make_tar "$bin" THIRD-PARTY-NOTICES "$out/agent-inbox-linux-x86_64.tar" "$(git log -1 --format=%ct "$head")"
-check_tar "$out/agent-inbox-linux-x86_64.tar" "$sha" THIRD-PARTY-NOTICES
+make_tar "$bin" THIRD-PARTY-NOTICES "$out/$tar_name" "$(git log -1 --format=%ct "$head")"
+check_tar "$out/$tar_name" "$sha" THIRD-PARTY-NOTICES
 echo "agent-inbox sha256: $sha"
 echo "THIRD-PARTY-NOTICES sha256: $(sha256sum THIRD-PARTY-NOTICES | cut -d' ' -f1)"
 echo "commit: $head"

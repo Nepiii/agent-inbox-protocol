@@ -17,6 +17,7 @@ fails=0
 cat > "$tmp/bin/readelf" <<'EOF'
 #!/usr/bin/env bash
 case "$1" in
+  -h) printf '%s' "${FAKE_HEADER-}"; exit "${FAKE_EXIT:-0}" ;;
   -d) printf '%s' "${FAKE_DYNAMIC-}"; exit "${FAKE_EXIT:-0}" ;;
   -l) printf '%s' "${FAKE_PROGRAM-}"; exit "${FAKE_EXIT:-0}" ;;
   -V) printf '%s' "${FAKE_VERSIONS-}"; exit "${FAKE_EXIT:-0}" ;;
@@ -113,6 +114,66 @@ expect fail "no version requirement read" 'n="$(newest_glibc "'"$p"'")"' FAKE_VE
 expect fail "readelf -V fails" 'n="$(newest_glibc "'"$p"'")"' \
   FAKE_VERSIONS="$(versions GLIBC_2.17)" FAKE_EXIT=1
 expect fail "an empty version never passes the floor" 'check_glibc_floor ""'
+
+# The static build (RELEASE_TARGET=x86_64-unknown-linux-musl): a static PIE. ELF type DYN
+# with FLAGS_1 PIE, no interpreter, a dynamic table for self-relocation only (no NEEDED, no
+# loader tags); a failed, empty or ambiguous read never passes.
+pie_header="  Type:                              DYN (Position-Independent Executable file)"
+exec_header="  Type:                              EXEC (Executable file)"
+pie_segments="Program Headers:
+  Type           Offset   VirtAddr           PhysAddr           FileSiz  MemSiz   Flg Align
+  LOAD           0x000000 0x0000000000000000 0x0000000000000000 0x001000 0x001000 R   0x1000
+  DYNAMIC        0x002d98 0x0000000000003d98 0x0000000000003d98 0x0001b0 0x0001b0 RW  0x8
+  GNU_STACK      0x000000 0x0000000000000000 0x0000000000000000 0x000000 0x000000 RW  0x10"
+pie_dynamic="
+Dynamic section at offset 0x2d98 contains 8 entries:
+  Tag        Type                         Name/Value
+ 0x0000000000000007 (RELA)               0x5a8
+ 0x0000000000000008 (RELASZ)             1416 (bytes)
+ 0x0000000000000009 (RELAENT)            24 (bytes)
+ 0x000000006ffffffb (FLAGS_1)            Flags: NOW PIE
+ 0x000000006ffffff9 (RELACOUNT)          58
+ 0x0000000000000000 (NULL)               0x0"
+pie() {  # pie <pass|fail> <name> [env overrides...]
+  local want="$1" name="$2"
+  shift 2
+  expect "$want" "$name" 'check_static_pie "'"$p"'"' \
+    FAKE_HEADER="$pie_header" FAKE_PROGRAM="$pie_segments" FAKE_DYNAMIC="$pie_dynamic" "$@"
+}
+pie pass "a static PIE"
+pie fail "an interpreter" FAKE_PROGRAM="$pie_segments
+  INTERP         0x000318 0x0000000000000318 0x0000000000000318 0x00001c 0x00001c R   0x1"
+pie fail "a NEEDED library" FAKE_DYNAMIC="$pie_dynamic
+ 0x0000000000000001 (NEEDED)             Shared library: [libc.so]"
+for tag in RUNPATH RPATH AUDIT; do
+  pie fail "a $tag tag" FAKE_DYNAMIC="$pie_dynamic$(dynamic "$tag")"
+done
+pie fail "no PIE flag" FAKE_DYNAMIC="${pie_dynamic/NOW PIE/NOW}"
+pie fail "not position-independent (EXEC)" FAKE_HEADER="$exec_header"
+pie fail "no header read" FAKE_HEADER=""
+pie fail "no program headers read" FAKE_PROGRAM=""
+pie fail "no dynamic table read" FAKE_DYNAMIC="There is no dynamic section in this file."
+pie fail "readelf fails on the static PIE" FAKE_EXIT=1
+
+# Each architecture's profile; any other architecture fails.
+expect pass "the x86_64 profile" 'arch_profile x86_64; [ "$GNU_TARGET $MUSL_TARGET $INTERPRETER" = "x86_64-unknown-linux-gnu x86_64-unknown-linux-musl /lib64/ld-linux-x86-64.so.2" ]'
+expect pass "the aarch64 profile (no static build)" 'arch_profile aarch64; [ "$GNU_TARGET|$MUSL_TARGET|$INTERPRETER|$MACHINE" = "aarch64-unknown-linux-gnu||/lib/ld-linux-aarch64.so.1|AArch64" ] && check_libraries "libc.so.6 ld-linux-aarch64.so.1"'
+expect fail "the aarch64 loader is not allowed on x86_64" 'arch_profile x86_64; check_libraries "libc.so.6 ld-linux-aarch64.so.1"'
+expect fail "another architecture" 'arch_profile riscv64'
+
+# The musl build root: a fresh private directory, nothing else.
+root_ok="$(mktemp -d "$tmp/r.XXXX")"
+root_file="$tmp/rfile"; : > "$root_file"; chmod 700 "$root_file"
+root_link="$tmp/rlink"; ln -s "$root_ok" "$root_link"
+root_open="$(mktemp -d "$tmp/o.XXXX")"; chmod 755 "$root_open"
+root_long="$tmp/$(printf 'x%.0s' $(seq 1 40))"; mkdir -m 700 "$root_long"
+expect pass "a fresh private build root" 'check_build_root "'"$root_ok"'"'
+expect fail "no build root given" 'check_build_root ""'
+expect fail "a regular file as build root" 'check_build_root "'"$root_file"'"'
+expect fail "a link as build root" 'check_build_root "'"$root_link"'"'
+expect fail "a build root others can read (0755)" 'check_build_root "'"$root_open"'"'
+expect fail "a build root path over 40 characters" 'check_build_root "'"$root_long"'"'
+expect fail "a missing build root" 'check_build_root "'"$tmp/missing"'"'
 
 # The tar: exactly THIRD-PARTY-NOTICES (644) and agent-inbox (755), with the right bytes.
 printf 'synthetic program' > "$tmp/prog"
