@@ -155,37 +155,9 @@ pie fail "no program headers read" FAKE_PROGRAM=""
 pie fail "no dynamic table read" FAKE_DYNAMIC="There is no dynamic section in this file."
 pie fail "readelf fails on the static PIE" FAKE_EXIT=1
 
-# The aarch64 static build (RELEASE_TARGET=aarch64-unknown-linux-musl, whose Rust target does
-# not build static PIEs): ELF type EXEC, no interpreter, no dynamic table or one with no
-# NEEDED and no loader tags; a failed, empty or ambiguous read never passes.
-exec_segments="Program Headers:
-  Type           Offset   VirtAddr           PhysAddr           FileSiz  MemSiz   Flg Align
-  LOAD           0x000000 0x0000000000400000 0x0000000000400000 0x001000 0x001000 R E 0x10000
-  GNU_STACK      0x000000 0x0000000000000000 0x0000000000000000 0x000000 0x000000 RW  0x10"
-no_dynamic="
-There is no dynamic section in this file."
-static_exec() {  # static_exec <pass|fail> <name> [env overrides...]
-  local want="$1" name="$2"
-  shift 2
-  expect "$want" "$name" 'check_static_exec "'"$p"'"' \
-    FAKE_HEADER="$exec_header" FAKE_PROGRAM="$exec_segments" FAKE_DYNAMIC="$no_dynamic" "$@"
-}
-static_exec pass "a static executable with no dynamic table"
-static_exec pass "a static executable with a self-relocation table" FAKE_DYNAMIC="$pie_dynamic"
-static_exec fail "a static executable with an interpreter" FAKE_PROGRAM="$exec_segments
-  INTERP         0x000318 0x0000000000400318 0x0000000000400318 0x00001b 0x00001b R   0x1"
-static_exec fail "a static executable needing a library" FAKE_DYNAMIC="$pie_dynamic
- 0x0000000000000001 (NEEDED)             Shared library: [libc.so]"
-static_exec fail "a static executable with a RUNPATH tag" FAKE_DYNAMIC="$pie_dynamic$(dynamic RUNPATH)"
-static_exec fail "position-independent (DYN) where EXEC is expected" FAKE_HEADER="$pie_header"
-static_exec fail "no header read (static executable)" FAKE_HEADER=""
-static_exec fail "no program headers read (static executable)" FAKE_PROGRAM=""
-static_exec fail "an unreadable dynamic section (static executable)" FAKE_DYNAMIC="garbage"
-static_exec fail "readelf fails on the static executable" FAKE_EXIT=1
-
 # Each architecture's profile; any other architecture fails.
-expect pass "the x86_64 profile" 'arch_profile x86_64; [ "$MUSL_TARGET $MUSL_LINKAGE $INTERPRETER" = "x86_64-unknown-linux-musl static-pie /lib64/ld-linux-x86-64.so.2" ]'
-expect pass "the aarch64 profile" 'arch_profile aarch64; [ "$MUSL_TARGET $MUSL_LINKAGE $INTERPRETER $MACHINE" = "aarch64-unknown-linux-musl static /lib/ld-linux-aarch64.so.1 AArch64" ] && check_libraries "libc.so.6 ld-linux-aarch64.so.1"'
+expect pass "the x86_64 profile" 'arch_profile x86_64; [ "$GNU_TARGET $MUSL_TARGET $INTERPRETER" = "x86_64-unknown-linux-gnu x86_64-unknown-linux-musl /lib64/ld-linux-x86-64.so.2" ]'
+expect pass "the aarch64 profile (no static build)" 'arch_profile aarch64; [ "$GNU_TARGET|$MUSL_TARGET|$INTERPRETER|$MACHINE" = "aarch64-unknown-linux-gnu||/lib/ld-linux-aarch64.so.1|AArch64" ] && check_libraries "libc.so.6 ld-linux-aarch64.so.1"'
 expect fail "the aarch64 loader is not allowed on x86_64" 'arch_profile x86_64; check_libraries "libc.so.6 ld-linux-aarch64.so.1"'
 expect fail "another architecture" 'arch_profile riscv64'
 

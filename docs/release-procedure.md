@@ -72,14 +72,12 @@ In both, from the same exact commit:
   DYN with the PIE flag, no interpreter, a dynamic table for self-relocation only: no
   shared library and no load-path tags), logged as `linkage: static PIE`, and the tar is
   `agent-inbox-linux-x86_64-musl.tar`.
-- `linux-aarch64` and `linux-musl-aarch64` are the same two jobs on GitHub's 64-bit Arm
-  image of Ubuntu 22.04 (`ubuntu-22.04-arm`, glibc 2.35, so the same floor), building for the
-  host (`aarch64-unknown-linux-gnu` and `aarch64-unknown-linux-musl`; no cross build). The
-  script takes each architecture's loader, machine and tar names from `arch_profile`. Rust's
-  aarch64 musl target does not build static PIEs, so for it step 3 checks a static executable
-  instead (ELF type EXEC, no interpreter, no shared library and no load-path tags), logged as
-  `linkage: static, not position-independent`; the tars are `agent-inbox-linux-aarch64.tar`
-  and `agent-inbox-linux-aarch64-musl.tar`.
+- `linux-aarch64` is the `linux` job on GitHub's 64-bit Arm image of Ubuntu 22.04
+  (`ubuntu-22.04-arm`, glibc 2.35, so the same floor), building for the host
+  (`aarch64-unknown-linux-gnu`; no cross build). The script takes each architecture's loader,
+  machine and tar name from `arch_profile`; the tar is `agent-inbox-linux-aarch64.tar`. There
+  is no aarch64 static build: the pinned toolchain makes no static PIE for
+  `aarch64-unknown-linux-musl`, and a static program at a fixed address is not released.
 - `macos` runs `scripts/macos-check.sh`, as `.github/workflows/macos.yml` does.
 - Each build job prints its tar's SHA-256.
 
@@ -88,7 +86,7 @@ Only for a tag, the `release` job then runs. It is the only job with write permi
 
 1. checks each tar against the SHA-256 its build job printed;
 2. names the tars with the tag and writes `SHA256SUMS`;
-3. makes a build provenance attestation for the five tars;
+3. makes a build provenance attestation for the four tars;
 4. creates the draft release with the notes.
 
 A draft is visible only to the repository's writers until it is published by hand.
@@ -120,9 +118,9 @@ and each run records its commit, its runners and its SHA-256 values in its log.
    the candidate, the dry run's Linux job is the exact-commit test run. From the dry run,
    record:
    - the run;
-   - the five tars' SHA-256;
+   - the four tars' SHA-256;
    - the line `linkage: static PIE (no interpreter, no shared library, no load-path tags)` from the
-     x86_64 musl job, and `linkage: static, not position-independent (…)` from the aarch64 one;
+     musl job;
    - the line `newest glibc symbol: GLIBC_<x.y> (floor <x.y>)` from each glibc Linux job
      (x86_64 and aarch64), which must agree with the notes.
 

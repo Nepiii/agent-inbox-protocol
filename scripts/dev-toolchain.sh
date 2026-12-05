@@ -2,7 +2,7 @@
 # Installs the pinned Rust toolchain INSIDE the project folder (.toolchain/, gitignored).
 # Nothing is written to the home directory or a shell profile. The rustup installer is
 # checksum-verified here; rustup verifies the toolchain components against the signed
-# channel manifest. Usage: scripts/dev-toolchain.sh [<x86_64|aarch64>-unknown-linux-musl], then
+# channel manifest. Usage: scripts/dev-toolchain.sh [x86_64-unknown-linux-musl], then
 # scripts/cargo.sh <args>.
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
@@ -34,11 +34,11 @@ fi
 
 # Installs exactly the toolchain named in rust-toolchain.toml.
 "$CARGO_HOME/bin/rustup" show active-toolchain >/dev/null 2>&1 || "$CARGO_HOME/bin/rustup" toolchain install
-# Extra targets for the pinned toolchain, by name (the static Linux builds: <arch>-unknown-linux-musl).
+# Extra targets for the pinned toolchain, by name (the static Linux build: x86_64-unknown-linux-musl).
 # rustup checks each component against the channel manifest's SHA-256.
 for target in "$@"; do
   case "$target" in
-    x86_64-unknown-linux-musl|aarch64-unknown-linux-musl) "$CARGO_HOME/bin/rustup" target add "$target" ;;
+    x86_64-unknown-linux-musl) "$CARGO_HOME/bin/rustup" target add "$target" ;;
     *) echo "dev-toolchain: $target is not a target this project builds" >&2; exit 1 ;;
   esac
 done
