@@ -36,7 +36,10 @@ pairing, and bob's rules and facts. bob runs `run` as in step 6. Alice's side di
   ```
 
   It prints `no isolation: the agent runs as you and can read everything you can` and
-  `Agent endpoint: <endpoint>/inbox.sock (2 template(s), 0 template record(s) rejected)`.
+  `Agent endpoint: <endpoint>/inbox.sock (2 template(s), 0 template record(s) rejected)`
+  on alice's terminal. Started without one, `run --json` prints neither, and `run`
+  without `--json` prints them on standard output; either way it takes no owner
+  command, so alice cannot grant anything in it: start it in her terminal.
 
 ## 2. alice grants
 
