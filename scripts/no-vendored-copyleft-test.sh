@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # shellcheck disable=SC2016  # each setup is code for the inner shell, expanded there
 # Self-test of scripts/no-vendored-copyleft.sh, in throwaway git repositories: the two
-# exempt licence-notice paths pass; any other tracked file with an MPL marker fails,
+# exempt licence-notice paths pass; the licence text must be there, tracked and exactly
+# the pinned bytes, marker or not; any other tracked file with an MPL marker fails,
 # including the same names at another path; an MPL text that is not the pinned one fails.
 set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -27,13 +28,21 @@ expect() {
   fi
 }
 
-expect pass "no marker anywhere" 'echo plain > README'
+expect pass "no other marker (the pinned licence text only)" \
+  'echo plain > README; cp "$MPL_TEXT" scripts/notices/MPL-2.0.txt'
+expect fail "the licence text missing" 'echo plain > README'
+expect fail "the licence text replaced by a file without a marker" \
+  'echo "synthetic, no marker" > scripts/notices/MPL-2.0.txt'
+expect fail "the licence text a symlink to the real text" \
+  'cp "$MPL_TEXT" real.txt; ln -s ../../real.txt scripts/notices/MPL-2.0.txt'
 expect pass "the two exempt paths" \
   'cp "$MPL_TEXT" scripts/notices/MPL-2.0.txt; printf "%s\n" "$MARKER" > THIRD-PARTY-NOTICES'
 expect fail "a marker in any other file" \
   'cp "$MPL_TEXT" scripts/notices/MPL-2.0.txt; printf "%s\n" "$MARKER" > THIRD-PARTY-NOTICES; printf "%s\n" "$MARKER" > src.rs'
-expect fail "THIRD-PARTY-NOTICES at another path" 'mkdir docs; printf "%s\n" "$MARKER" > docs/THIRD-PARTY-NOTICES'
-expect fail "the MPL text at another path" 'cp "$MPL_TEXT" MPL-2.0.txt'
+expect fail "THIRD-PARTY-NOTICES at another path" \
+  'cp "$MPL_TEXT" scripts/notices/MPL-2.0.txt; mkdir docs; printf "%s\n" "$MARKER" > docs/THIRD-PARTY-NOTICES'
+expect fail "the MPL text at another path" \
+  'cp "$MPL_TEXT" scripts/notices/MPL-2.0.txt; cp "$MPL_TEXT" MPL-2.0.txt'
 expect fail "an MPL text that is not the pinned one" \
   '{ cat "$MPL_TEXT"; echo "changed"; } > scripts/notices/MPL-2.0.txt'
 

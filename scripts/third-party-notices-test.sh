@@ -35,6 +35,8 @@ i = next(k for k, p in enumerate(parts) if re.match(r"[a-z0-9_-]+ \d", p) and k 
 del parts[i:i + 2]
 open(sys.argv[2], "w").write((rule + "\n").join(parts))' THIRD-PARTY-NOTICES "$tmp/dropped"
 expect 1 "a crate left out" "$tmp/dropped"
+sed 's/$/\r/' THIRD-PARTY-NOTICES > "$tmp/crlf"
+expect 1 "the same text with CRLF line ends (compared byte for byte)" "$tmp/crlf"
 expect 1 "no file" "$tmp/none"
 
 [ "$fails" = 0 ] && echo "third-party notices self-test: all cases behave as expected"
