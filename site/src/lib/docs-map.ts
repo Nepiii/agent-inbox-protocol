@@ -68,7 +68,7 @@ export const DOC_GROUPS: DocGroup[] = [
     label: 'Specification',
     pages: [
       { file: 'docs/spec/v0.1/protocol.md', id: 'spec/0.1', label: `Protocol ${SPEC_VERSION} (draft)`,
-        description: 'The normative Agent Inbox Protocol 0.1 draft: trust model, data contract, and the wire limits and time format a receiver checks before anything else (section 5.1).' },
+        description: 'The normative Agent Inbox Protocol 0.1 draft: trust model, data contract, and the wire limits and UTC time format a receiver checks after decrypting and decoding a message, before it handles the question or consults any rule or fact (section 5.1).' },
     ],
   },
   {
