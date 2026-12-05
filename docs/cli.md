@@ -176,13 +176,18 @@ are: every owner command (`show`, `approve`, `refuse`, `edit`, `ask`, `grant`, `
   the rest of the run, even while its descriptor stays open. The owner is told on the
   terminal. `id` is there only when it was valid. Nothing else is printed on standard output; nothing of
   the owner's own text goes to standard error. Without a controlling terminal, run's
-  notices are then not printed at all. Events (a new held reply, a reply sent) are not
+  notices are then not printed at all, with one exception: when it serves an agent
+  endpoint, run writes the no-isolation warning to standard error as one JSON object,
+  `{"warning": "no-isolation", "text": …}`, beside the failure object `{"error": …, "exit": …}`
+  it may write there. Events (a new held reply, a reply sent) are not
   offered yet (#98): ask for `held` when you need it.
 - **`run --non-interactive`:** never opens the terminal, even if there is one: no prompt
   (a secret not in the environment is refused at once, exit code 3) and no owner input,
   so held replies wait and then expire. Without `--json`, run's notices and the answers to
   listing words on standard input (`held`, `rules`, `peers`, `grants`) go to standard
-  output, as when there is no terminal.
+  output, as when there is no terminal. Whenever there is no controlling terminal and
+  `run` serves an agent endpoint, the no-isolation warning also goes to standard error:
+  the plain line, or with `--json` the object above.
 
 This output is the owner's own automation, like the JSON of `init` and `pair`: keep the
 pipes owner-only. Never connect them to an AI agent asking through the inbox, to a cloud
