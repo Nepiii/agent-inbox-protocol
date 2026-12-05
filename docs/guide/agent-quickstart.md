@@ -8,13 +8,8 @@ alice's store, rules or secrets: it asks only what alice's **grants** allow, wit
 configuration C. **Synthetic data only, and no isolation:** the agent runs as alice, so
 it could still read everything she can, her store included, directly.
 
-**On a Mac.** The agent's side works on macOS on Apple silicon, tested in CI there (the
-program is built for macOS 14.0 and later). Two things differ:
-- The relay runs on Linux only. The owners reach a relay on a Linux machine, as described
-  in [two machines](../two-machines.md).
-- The endpoint directory has its own advice, given in step 1.
-
-The limits are the same: synthetic data only, and no isolation.
+These steps are the one-machine walkthrough, on Linux: the local relay runs on Linux only.
+For the agent's endpoint on a Mac, see [On a Mac](#on-a-mac) at the end.
 
 ## 1. The owners, as in the quickstart
 
@@ -37,20 +32,7 @@ pairing, and bob's rules and facts. bob runs `run` as in step 6. Alice's side di
   ```
 
   If it is not set, not yours and private, or too long, choose another short directory
-  of your own instead.
-
-  On a Mac, `$XDG_RUNTIME_DIR` is usually not set. Use the real path of `$TMPDIR`: as
-  given, it goes through the `/var` link, and the endpoint refuses a path through a link.
-  Then check that the socket path fits, and that no access-control entry lets others in.
-  A deny-only entry, such as a home directory's, is fine:
-
-  ```
-  ep="$(realpath "$TMPDIR")/agent-inbox-alice"   # /private/var/folders/…
-  printf '%s' "$ep/inbox.sock" | wc -c          # at most 103
-  ls -led "$(dirname "$ep")"                     # yours, drwx------, no "allow" entry
-  ```
-
-  Then, with `<endpoint>` the absolute path you chose:
+  of your own instead. Then, with `<endpoint>` the absolute path you chose:
 
   ```
   target/release/agent-inbox --dir <dir-a> run --agent-endpoint <endpoint>
@@ -60,6 +42,9 @@ pairing, and bob's rules and facts. bob runs `run` as in step 6. Alice's side di
   `Agent endpoint: <endpoint>/inbox.sock (2 template(s), 0 template record(s) rejected)`.
 
 ## 2. alice grants
+
+First, in alice's `run`, type `peers` until `pairing-0001` shows `(active)`. alice's `run`
+joins bob's room on a sync shortly after it starts, and a grant before that is refused.
 
 alice types these at her `run`'s controlling terminal: `run`'s standard input and the
 bridge do not accept a grant (a process running as the same user that can drive that
@@ -145,3 +130,33 @@ endpoint directory stays, empty; remove it when you are done (`rmdir <endpoint>`
 
 The rules behind each step, and what is not protected, are in
 [the command reference](../cli.md#an-ai-agent-asking-through-the-inbox).
+
+## On a Mac
+
+On macOS on Apple silicon, `run --agent-endpoint` and the bridge work as described here.
+They are tested in CI there, with the relay leg in memory; the program is built for
+macOS 14.0 and later. The same limits apply: synthetic data only, and no isolation.
+
+This walkthrough is not a Mac setup. The local relay runs on Linux only, and an agent on
+a Mac meeting a peer through a real relay is not shown yet (#48). In the accepted
+[two-machine setup](../two-machines.md), the Mac reaches the Linux machine's relay
+through a loopback SSH tunnel. That is how a Mac owner reaches a relay. It is not a
+tested setup for an agent on the Mac, and never a reason to expose the relay beyond the
+loopback.
+
+For the endpoint directory on a Mac:
+
+- `$XDG_RUNTIME_DIR` is usually not set. `$TMPDIR` goes through the `/var` link, and the
+  endpoint refuses a path through a link. Use its real path.
+- The endpoint checks every directory in the path, not only its parent. Each must be
+  yours or root's, not writable by others, and have no access-control entry that allows
+  anything. Entries that only deny are fine, such as a home directory's.
+- Inspect, read-only. If a directory has an entry that allows, choose a new, dedicated
+  short directory under directories that pass. Don't change an existing directory's
+  access-control list.
+
+```
+ep="$(realpath "$TMPDIR")/agent-inbox-alice"   # /private/var/folders/…
+printf '%s' "$ep/inbox.sock" | wc -c          # at most 103
+d="$(dirname "$ep")"; while [ "$d" != / ]; do ls -led "$d"; d="$(dirname "$d")"; done
+```
