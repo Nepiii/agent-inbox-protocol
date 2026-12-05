@@ -1007,3 +1007,80 @@ fn run_refuses_an_endpoint_path_over_the_bound_before_anything() {
     assert!(!at.exists(), "the endpoint directory was made");
     let _ = std::fs::remove_dir_all(&base);
 }
+
+/// A grants listing exactly at the endpoint's result limit reaches the bridge whole; one
+/// byte more is not written: the agent gets `result-too-large`, nothing of the listing,
+/// and the session stays open for the next call. Real endpoint, real bridge connection;
+/// the owner loop is a thread that answers with a synthetic listing of the size wanted.
+#[test]
+fn a_result_over_the_limit_is_refused_and_the_session_stays_open() {
+    use agent_inbox::bridge::{Socket, Upstream};
+    use agent_inbox::endpoint::MAX_RESULT;
+    let listing = |pad: usize| {
+        vec![json!({
+            "grant": "g-1", "peer": "pairing-0001", "type": "fact.lookup",
+            "project": "example-garden-app", "purpose": "p".repeat(pad), "templates": [],
+            "asksLeft": 1, "expiresAt": "2030-02-12T10:00:00Z",
+        })]
+    };
+    // The size of the result line the endpoint writes for call `id`, without newline.
+    let framed = |id: u64, pad: usize| {
+        json!({ "id": id, "result": { "isolation": "none", "grants": listing(pad) } })
+            .to_string()
+            .len()
+    };
+    let exact = MAX_RESULT - framed(1, 0);
+    assert_eq!(framed(1, exact), MAX_RESULT);
+    let pads = [exact, exact + 1, 0];
+
+    let dir = dir("result-limit");
+    let (endpoint, mut calls) = Endpoint::serve(&dir, me()).unwrap();
+    let owner = std::thread::spawn(move || {
+        let mut seen = Vec::new();
+        let mut next = pads.iter();
+        while let Some(call) = calls.blocking_recv() {
+            match call.request {
+                AgentRequest::Grants => {
+                    let pad = *next.next().unwrap();
+                    let _ = call.reply.unwrap().send(AgentReply::Grants(listing(pad)));
+                    seen.push("grants");
+                }
+                AgentRequest::Opened(_) => seen.push("opened"),
+                AgentRequest::Ended => {
+                    seen.push("ended");
+                    break;
+                }
+                _ => seen.push("other"),
+            }
+        }
+        seen
+    });
+    let mut bridge = Socket::new(endpoint.socket().to_owned(), me());
+    let args = serde_json::Map::new();
+    let at_limit = bridge
+        .call("inbox_grants", &args)
+        .expect("a result at the limit");
+    assert_eq!(
+        at_limit["grants"][0]["purpose"].as_str().unwrap().len(),
+        exact
+    );
+    let over = bridge
+        .call("inbox_grants", &args)
+        .expect("an error, not a dropped session");
+    assert_eq!(
+        over,
+        json!({ "isolation": "none", "error": "result-too-large" })
+    );
+    let after = bridge
+        .call("inbox_grants", &args)
+        .expect("the session is still open");
+    assert_eq!(after["grants"][0]["purpose"], "");
+    drop(bridge);
+    let seen = owner.join().unwrap();
+    assert_eq!(
+        seen,
+        ["opened", "grants", "grants", "grants", "ended"],
+        "one session"
+    );
+    drop(endpoint);
+}

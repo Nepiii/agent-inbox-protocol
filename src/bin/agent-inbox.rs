@@ -101,9 +101,7 @@ fn line_from_stdin(what: &str, mode: cli::Mode) -> Result<String, Failure> {
         }
         eprintln!("Paste the {what}, then press Enter:");
     }
-    let mut line = String::new();
-    std::io::stdin().read_line(&mut line)?;
-    Ok(line)
+    cli::read_pairing_line(&mut std::io::stdin().lock(), what)
 }
 
 async fn command(args: &[String], secrets: EnvOrTerminal) -> Result<(), Failure> {
