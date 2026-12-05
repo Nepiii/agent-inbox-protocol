@@ -177,8 +177,9 @@ jobs:
           retention-days: 1
 
   # The static Linux program (#85): the same tests and checks as the linux job, built for
-  # x86_64-unknown-linux-musl. It needs no shared library, so it runs on any x86_64 Linux,
-  # including Alpine and systems older than the glibc floor. Alongside the glibc program,
+  # x86_64-unknown-linux-musl. Its ELF check proves it needs no dynamic loader and no shared
+  # library (so no glibc version); it is meant for Alpine, slim containers and systems older
+  # than the glibc floor, which no job here runs it on. Alongside the glibc program,
   # not instead of it.
   linux-musl:
     name: linux x86_64 static musl (tests, release build, checks, tar)
