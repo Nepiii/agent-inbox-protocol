@@ -62,8 +62,9 @@ CI builds and tests the program on GitHub's Apple silicon runner, with macOS 14 
 advertised deployment target (the oldest macOS it is built for). Its tests run on that
 runner's own macOS version, which the job's log names, not on macOS 14. For each commit
 pushed to `main`, CI starts the build, and only if the build and its checks succeed does
-it upload the program, as an artifact of that commit's run: a tar holding only
-`agent-inbox`, kept 14 days, named `agent-inbox-macos-arm64-<commit>`. The SHA-256 of the
+it upload the program, as an artifact of that commit's run: a tar holding exactly two
+files, the program `agent-inbox` and its licence notices `THIRD-PARTY-NOTICES`, kept 14
+days, named `agent-inbox-macos-arm64-<commit>`. The SHA-256 of the
 program is printed in that run's log. The run is the commit's `macos` workflow run; for
 commits before that workflow existed, the program was built by the commit's `ci` run.
 A pull request's build is never uploaded. If the artifact has expired, a re-run of that
