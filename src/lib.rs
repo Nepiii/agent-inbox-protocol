@@ -46,6 +46,7 @@ pub mod digest;
 pub mod endpoint;
 pub mod envelope;
 pub mod inbox;
+pub mod lines;
 pub mod owner;
 pub(crate) mod ownerfile;
 pub mod pairing;

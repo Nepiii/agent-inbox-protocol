@@ -368,6 +368,12 @@ impl Mcp {
 /// (AR6). The process at the other end must run as `owner_uid` (AR3); if it does not, no
 /// call is sent and no result accepted. A broken connection ends the session; the next
 /// call connects and verifies again, as a new session.
+/// The longest MCP message the bridge reads from its standard input, in bytes.
+pub const MAX_MESSAGE: usize = 64 * 1024;
+/// The longest reply line the bridge reads from the endpoint, in bytes: far more than any
+/// result can be (an answer is within protocol 5.1), however its text is escaped.
+pub const MAX_REPLY: usize = 1024 * 1024;
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub struct Socket {
     path: std::path::PathBuf,
@@ -422,10 +428,12 @@ impl Upstream for Socket {
             let (out, input) = self.connection.as_mut()?;
             out.write_all(line.as_bytes()).ok()?;
             out.flush().ok()?;
-            let mut reply = String::new();
-            if input.read_line(&mut reply).ok()? == 0 {
+            // A reply that is longer, not text or missing ends the session.
+            let crate::lines::LineRead::Line(reply) =
+                crate::lines::read_line_within(input, MAX_REPLY).ok()?
+            else {
                 return None;
-            }
+            };
             let reply: Value = serde_json::from_str(&reply).ok()?;
             (reply["id"] == json!(id)).then(|| reply["result"].clone())
         })();
@@ -437,11 +445,25 @@ impl Upstream for Socket {
     }
 }
 
-/// Runs the bridge until its input ends.
-pub fn run(input: impl BufRead, mut output: impl Write, upstream: &mut impl Upstream) {
+/// Runs the bridge until its input ends. A message longer than [`MAX_MESSAGE`] gets one
+/// JSON-RPC error (`Invalid Request`, no id: none was read) and ends the bridge, without
+/// reading the rest of it; so does input that is not UTF-8, without an answer, as before.
+pub fn run(mut input: impl BufRead, mut output: impl Write, upstream: &mut impl Upstream) {
+    use crate::lines::{read_line_within, LineRead};
     let mut mcp = Mcp::default();
-    for line in input.lines() {
-        let Ok(line) = line else { return };
+    loop {
+        let line = match read_line_within(&mut input, MAX_MESSAGE) {
+            Ok(LineRead::Line(line)) => line,
+            Ok(LineRead::TooLong) => {
+                let message = format!("Invalid Request: longer than {MAX_MESSAGE} bytes");
+                let mut text = error(Value::Null, -32600, &message, None).to_string();
+                text.push('\n');
+                let _ = output.write_all(text.as_bytes());
+                let _ = output.flush();
+                return;
+            }
+            _ => return,
+        };
         if line.trim().is_empty() {
             continue;
         }
@@ -788,6 +810,70 @@ mod tests {
         for l in text.lines() {
             serde_json::from_str::<Value>(l).unwrap();
         }
+    }
+
+    /// A message over the limit gets one JSON-RPC error and ends the bridge; nothing after
+    /// it is read or answered, and nothing of it reaches the endpoint. One at the limit is
+    /// handled.
+    #[test]
+    fn a_message_over_the_limit_ends_the_bridge() {
+        let ping = |id: u32| line(json!({ "jsonrpc": "2.0", "id": id, "method": "ping" }));
+        let pad = |n: usize| " ".repeat(n);
+        let first = ping(1);
+        let at_limit = format!("{}{}", ping(2), pad(MAX_MESSAGE - ping(2).len()));
+        let over = format!("{}{}", ping(3), pad(MAX_MESSAGE + 1 - ping(3).len()));
+        let input = format!("{first}\n{at_limit}\n{over}\n{}\n", ping(4));
+        let mut up = Recorded::default();
+        let mut out = Vec::new();
+        run(input.as_bytes(), &mut out, &mut up);
+        let replies: Vec<Value> = String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(replies.len(), 3, "{replies:?}");
+        assert_eq!(
+            (replies[0]["id"].clone(), replies[1]["id"].clone()),
+            (json!(1), json!(2))
+        );
+        assert_eq!(replies[2]["id"], Value::Null);
+        assert_eq!(replies[2]["error"]["code"], -32600);
+        assert!(up.0.is_empty());
+    }
+
+    /// The endpoint's reply is read only up to MAX_REPLY: a longer one ends the session
+    /// (`inbox-unavailable` to the agent) without being read further.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_reply_over_the_limit_ends_the_session() {
+        use std::io::{Read as _, Write as _};
+        let dir = std::env::temp_dir().join(format!("bridge-reply-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("inbox.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let endpoint = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut byte = [0u8; 1];
+            while stream.read(&mut byte).unwrap_or(0) == 1 && byte[0] != b'\n' {}
+            // A reply without end: count what could be written before the bridge left.
+            let piece = [b' '; 64 * 1024];
+            let mut written = 0usize;
+            while stream.write_all(&piece).is_ok() {
+                written += piece.len();
+            }
+            written
+        });
+        let uid = unsafe { libc::geteuid() };
+        let mut socket = Socket::new(path, uid);
+        assert_eq!(socket.call("inbox_grants", &Map::new()), None);
+        assert!(socket.connection.is_none());
+        let written = endpoint.join().unwrap();
+        assert!(
+            written > MAX_REPLY && written < 8 * MAX_REPLY,
+            "{written} bytes written"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]

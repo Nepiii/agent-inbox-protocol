@@ -94,6 +94,24 @@ impl<E: std::error::Error + 'static> From<E> for Failure {
     }
 }
 
+/// The longest invite or acceptance line `pair accept` and `pair confirm` read, in bytes.
+/// A real one is under 1 KiB.
+pub const MAX_PAIRING_LINE: usize = 64 * 1024;
+
+/// One invite or acceptance line, read only up to [`MAX_PAIRING_LINE`] bytes. Over it, or
+/// not text, it is refused by name; the rest of the input is not read.
+pub fn read_pairing_line(input: &mut impl std::io::BufRead, what: &str) -> Result<String, Failure> {
+    use crate::lines::{read_line_within, LineRead};
+    match read_line_within(input, MAX_PAIRING_LINE)? {
+        LineRead::Line(line) => Ok(line),
+        LineRead::End => Ok(String::new()),
+        LineRead::TooLong => fail(format!(
+            "that is not an {what}: it is longer than {MAX_PAIRING_LINE} bytes"
+        )),
+        LineRead::NotText => fail(format!("that is not an {what}: it is not text")),
+    }
+}
+
 fn fail<T>(text: impl Into<String>) -> Result<T, Failure> {
     Err(Failure::refused(text))
 }
@@ -3381,6 +3399,21 @@ mod tests {
         assert!(out.contains("No such item") && out.contains("Not a command"));
         assert!(out.contains("may or may not arrive") && out.contains("revision 8"));
         assert!(!out.contains("password=x"), "a typed line was echoed");
+    }
+
+    /// `pair accept` and `pair confirm` read one line of at most MAX_PAIRING_LINE bytes:
+    /// a longer one, or one that is not text, is refused by name without reading on.
+    #[test]
+    fn a_pairing_line_is_read_only_up_to_its_limit() {
+        let read = |input: &[u8]| read_pairing_line(&mut &input[..], "invite");
+        let at_limit = format!("{}\nnext", "x".repeat(MAX_PAIRING_LINE));
+        assert_eq!(read(at_limit.as_bytes()).unwrap().len(), MAX_PAIRING_LINE);
+        let over = "x".repeat(MAX_PAIRING_LINE + 1);
+        let refused = read(over.as_bytes()).unwrap_err();
+        assert!(refused.0.contains("not an invite") && refused.0.contains("longer than"));
+        assert!(!refused.0.contains("xxx"));
+        assert!(read(b"\xff\xfe\n").unwrap_err().0.contains("not text"));
+        assert_eq!(read(b"").unwrap(), "");
     }
 
     /// `edit` and `ask` take their text on a line of its own, and that line is used as
