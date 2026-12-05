@@ -66,9 +66,11 @@ In both, from the same exact commit:
   image; this job is the proof on the shipping one.
 - `linux-musl` runs the same tests and checks for the static build
   (`RUST_CHECK_TARGET` and `RELEASE_TARGET` set to `x86_64-unknown-linux-musl`, with
-  `musl-tools` from the runner's archive): step 3 of `scripts/linux-release-check.sh`
-  then checks that the program has no interpreter and no dynamic segment or section
-  (`linkage: static`), and the tar is `agent-inbox-linux-x86_64-musl.tar`.
+  `musl-tools` from the runner's archive for the C parts): step 3 of
+  `scripts/linux-release-check.sh` then checks that the program is a static PIE (ELF type
+  DYN with the PIE flag, no interpreter, a dynamic table for self-relocation only: no
+  shared library and no load-path tags), logged as `linkage: static PIE`, and the tar is
+  `agent-inbox-linux-x86_64-musl.tar`.
 - `macos` runs `scripts/macos-check.sh`, as `.github/workflows/macos.yml` does.
 - Each build job prints its tar's SHA-256.
 
@@ -110,7 +112,7 @@ and each run records its commit, its runners and its SHA-256 values in its log.
    record:
    - the run;
    - the three tars' SHA-256;
-   - the line `linkage: static (no interpreter, no dynamic segment or section)` from the
+   - the line `linkage: static PIE (no interpreter, no shared library, no load-path tags)` from the
      musl job;
    - the line `newest glibc symbol: GLIBC_<x.y> (floor <x.y>)` from the Linux job, which
      must agree with the notes.

@@ -17,6 +17,7 @@ fails=0
 cat > "$tmp/bin/readelf" <<'EOF'
 #!/usr/bin/env bash
 case "$1" in
+  -h) printf '%s' "${FAKE_HEADER-}"; exit "${FAKE_EXIT:-0}" ;;
   -d) printf '%s' "${FAKE_DYNAMIC-}"; exit "${FAKE_EXIT:-0}" ;;
   -l) printf '%s' "${FAKE_PROGRAM-}"; exit "${FAKE_EXIT:-0}" ;;
   -V) printf '%s' "${FAKE_VERSIONS-}"; exit "${FAKE_EXIT:-0}" ;;
@@ -114,25 +115,45 @@ expect fail "readelf -V fails" 'n="$(newest_glibc "'"$p"'")"' \
   FAKE_VERSIONS="$(versions GLIBC_2.17)" FAKE_EXIT=1
 expect fail "an empty version never passes the floor" 'check_glibc_floor ""'
 
-# The static build (RELEASE_TARGET=x86_64-unknown-linux-musl): no interpreter, no dynamic
-# segment, no dynamic section; a failed or empty read never passes.
-static_segments="Program Headers:
+# The static build (RELEASE_TARGET=x86_64-unknown-linux-musl): a static PIE. ELF type DYN
+# with FLAGS_1 PIE, no interpreter, a dynamic table for self-relocation only (no NEEDED, no
+# loader tags); a failed, empty or ambiguous read never passes.
+pie_header="  Type:                              DYN (Position-Independent Executable file)"
+exec_header="  Type:                              EXEC (Executable file)"
+pie_segments="Program Headers:
   Type           Offset   VirtAddr           PhysAddr           FileSiz  MemSiz   Flg Align
-  LOAD           0x000000 0x0000000000400000 0x0000000000400000 0x001000 0x001000 R   0x1000
+  LOAD           0x000000 0x0000000000000000 0x0000000000000000 0x001000 0x001000 R   0x1000
+  DYNAMIC        0x002d98 0x0000000000003d98 0x0000000000003d98 0x0001b0 0x0001b0 RW  0x8
   GNU_STACK      0x000000 0x0000000000000000 0x0000000000000000 0x000000 0x000000 RW  0x10"
-no_dynamic="
-There is no dynamic section in this file."
-expect pass "a static program" 'check_static_elf "'"$p"'"' FAKE_PROGRAM="$static_segments" FAKE_DYNAMIC="$no_dynamic"
-expect fail "an interpreter" 'check_static_elf "'"$p"'"' \
-  FAKE_PROGRAM="$static_segments
-  INTERP         0x000318 0x0000000000400318 0x0000000000400318 0x00001c 0x00001c R   0x1" FAKE_DYNAMIC="$no_dynamic"
-expect fail "a dynamic segment" 'check_static_elf "'"$p"'"' \
-  FAKE_PROGRAM="$static_segments
-  DYNAMIC        0x002d98 0x0000000000403d98 0x0000000000403d98 0x0001f0 0x0001f0 RW  0x8" FAKE_DYNAMIC="$no_dynamic"
-expect fail "a dynamic section" 'check_static_elf "'"$p"'"' FAKE_PROGRAM="$static_segments" FAKE_DYNAMIC="$ok_libs"
-expect fail "no program headers read" 'check_static_elf "'"$p"'"' FAKE_PROGRAM="" FAKE_DYNAMIC="$no_dynamic"
-expect fail "readelf fails on the static program" 'check_static_elf "'"$p"'"' \
-  FAKE_PROGRAM="$static_segments" FAKE_DYNAMIC="$no_dynamic" FAKE_EXIT=1
+pie_dynamic="
+Dynamic section at offset 0x2d98 contains 8 entries:
+  Tag        Type                         Name/Value
+ 0x0000000000000007 (RELA)               0x5a8
+ 0x0000000000000008 (RELASZ)             1416 (bytes)
+ 0x0000000000000009 (RELAENT)            24 (bytes)
+ 0x000000006ffffffb (FLAGS_1)            Flags: NOW PIE
+ 0x000000006ffffff9 (RELACOUNT)          58
+ 0x0000000000000000 (NULL)               0x0"
+pie() {  # pie <pass|fail> <name> [env overrides...]
+  local want="$1" name="$2"
+  shift 2
+  expect "$want" "$name" 'check_static_pie "'"$p"'"' \
+    FAKE_HEADER="$pie_header" FAKE_PROGRAM="$pie_segments" FAKE_DYNAMIC="$pie_dynamic" "$@"
+}
+pie pass "a static PIE"
+pie fail "an interpreter" FAKE_PROGRAM="$pie_segments
+  INTERP         0x000318 0x0000000000000318 0x0000000000000318 0x00001c 0x00001c R   0x1"
+pie fail "a NEEDED library" FAKE_DYNAMIC="$pie_dynamic
+ 0x0000000000000001 (NEEDED)             Shared library: [libc.so]"
+for tag in RUNPATH RPATH AUDIT; do
+  pie fail "a $tag tag" FAKE_DYNAMIC="$pie_dynamic$(dynamic "$tag")"
+done
+pie fail "no PIE flag" FAKE_DYNAMIC="${pie_dynamic/NOW PIE/NOW}"
+pie fail "not position-independent (EXEC)" FAKE_HEADER="$exec_header"
+pie fail "no header read" FAKE_HEADER=""
+pie fail "no program headers read" FAKE_PROGRAM=""
+pie fail "no dynamic table read" FAKE_DYNAMIC="There is no dynamic section in this file."
+pie fail "readelf fails on the static PIE" FAKE_EXIT=1
 
 # The tar: exactly THIRD-PARTY-NOTICES (644) and agent-inbox (755), with the right bytes.
 printf 'synthetic program' > "$tmp/prog"

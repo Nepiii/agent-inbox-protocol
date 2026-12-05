@@ -22,9 +22,11 @@
 #      the committed file, and the executable agent-inbox (mode 755), whose bytes hash to
 #      the SHA-256 printed (both checked by extracting them again).
 #    With RELEASE_TARGET=x86_64-unknown-linux-musl (the static build, #85), step 3 is instead:
-#      x86_64; no program interpreter (no PT_INTERP) and no dynamic segment or section, so
-#      the kernel runs it as it is, with no loader and no shared library; and the tar is
-#      agent-inbox-linux-x86_64-musl.tar. Every other step is the same code.
+#      x86_64; a static PIE, the pinned toolchain's output for that target: ELF type DYN with
+#      DT_FLAGS_1 PIE, no program interpreter (no PT_INTERP), and a dynamic table for
+#      self-relocation only (no NEEDED library, none of the loader tags above); so the
+#      kernel runs it with no loader and no shared library, at a random address; and the tar
+#      is agent-inbox-linux-x86_64-musl.tar. Every other step is the same code.
 # These are checks of the file's declared dependencies and loader; they do not observe
 # every library a process could load at run time.
 #
@@ -140,18 +142,32 @@ check_glibc_floor() {
     || fail "the program needs glibc $newest, newer than the floor $GLIBC_FLOOR"
 }
 
-# A static program: readelf finds no program interpreter, no dynamic segment and no
-# dynamic section. A failed or empty read never passes.
-check_static_elf() {
-  local segments dynamic
+# A static PIE (the pinned toolchain's x86_64 musl output): a position-independent
+# executable (ELF type DYN, DT_FLAGS_1 with PIE) that the kernel loads at a random address
+# with no program interpreter and that relocates itself. Its dynamic table may hold only
+# self-relocation entries: no NEEDED library, and none of the tags that change where or how
+# libraries are found (FORBIDDEN_TAGS). A failed, empty or ambiguous read never passes.
+check_static_pie() {
+  local header segments dynamic tag
+  header="$(readelf -h "$1")" || fail "readelf -h cannot read $1"
+  printf '%s\n' "$header" | grep -qE '^ *Type: +DYN ' \
+    || fail "the program is not position-independent (ELF type is not DYN)"
   segments="$(readelf -l -W "$1")" || fail "readelf -l cannot read $1"
   printf '%s\n' "$segments" | grep -q 'Program Headers:' || fail "no program headers read from $1"
-  if printf '%s\n' "$segments" | grep -qE '^ *(INTERP|DYNAMIC) '; then
-    fail "the program is not static: it has an interpreter or a dynamic segment"
+  if printf '%s\n' "$segments" | grep -qE '^ *INTERP '; then
+    fail "the program has a program interpreter: it is not static"
   fi
   dynamic="$(readelf -d "$1")" || fail "readelf -d cannot read $1"
-  printf '%s\n' "$dynamic" | grep -q 'There is no dynamic section' \
-    || fail "the program is not static: it has a dynamic section"
+  printf '%s\n' "$dynamic" | grep -qE '^ *0x[0-9a-f]+ \(FLAGS_1\) .*\bPIE\b' \
+    || fail "the program's dynamic table has no FLAGS_1 PIE entry: not a static PIE, or not read"
+  if printf '%s\n' "$dynamic" | grep -q '(NEEDED)'; then
+    fail "the program needs a shared library: it is not static"
+  fi
+  for tag in $FORBIDDEN_TAGS; do
+    if printf '%s\n' "$dynamic" | grep -q "($tag)"; then
+      fail "the program has a $tag tag, which changes where libraries are loaded from"
+    fi
+  done
 }
 
 # The release tar, from the program and THIRD-PARTY-NOTICES: agent-inbox mode 755 and
@@ -207,7 +223,7 @@ case "${RELEASE_TARGET:-}" in
   "") tar_name=agent-inbox-linux-x86_64.tar; out=target/linux-artifact ;;
   x86_64-unknown-linux-musl)
     command -v musl-gcc >/dev/null || fail "musl-gcc is needed for $RELEASE_TARGET (the musl-tools package)"
-    export CC_x86_64_unknown_linux_musl=musl-gcc CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc
+    export CC_x86_64_unknown_linux_musl=musl-gcc  # the C parts; the final link is the toolchain's own
     target_args=(--target "$RELEASE_TARGET")
     tar_name=agent-inbox-linux-x86_64-musl.tar; out=target/linux-musl-artifact ;;
   *) fail "RELEASE_TARGET=$RELEASE_TARGET is not a release target" ;;
@@ -236,8 +252,8 @@ case "$machine" in
   *) fail "the program is not x86_64 (readelf says: $machine)" ;;
 esac
 if [ -n "${RELEASE_TARGET:-}" ]; then
-  check_static_elf "$bin"
-  echo "linkage: static (no interpreter, no dynamic segment or section)"
+  check_static_pie "$bin"
+  echo "linkage: static PIE (no interpreter, no shared library, no load-path tags)"
 else
   echo "linkage: dynamic"
   interpreter="$(interpreter_of "$bin")"

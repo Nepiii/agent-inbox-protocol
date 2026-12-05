@@ -18,8 +18,8 @@
 #
 # With RUST_CHECK_TARGET=x86_64-unknown-linux-musl (the static Linux build, #85; the
 # release workflow's linux-musl job), the library, program and integration tests, the
-# SQLite report and the release-program checks run on that target, built with musl-gcc
-# (the musl-tools package). Formatting, lints and the doc tests (which check what compiles,
+# SQLite report and the release-program checks run on that target: its C parts compiled
+# with musl-gcc (the musl-tools package), the final link the toolchain's own. Formatting, lints and the doc tests (which check what compiles,
 # whatever the target) stay on the host's own target.
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
@@ -57,7 +57,7 @@ case "${RUST_CHECK_TARGET:-}" in
   "") ;;
   x86_64-unknown-linux-musl)
     command -v musl-gcc >/dev/null || { echo "musl-gcc is needed for $RUST_CHECK_TARGET (the musl-tools package)" >&2; exit 1; }
-    export CC_x86_64_unknown_linux_musl=musl-gcc CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc
+    export CC_x86_64_unknown_linux_musl=musl-gcc  # the C parts; the final link is the toolchain's own
     target_args=(--target "$RUST_CHECK_TARGET")
     release_dir="$CARGO_TARGET_DIR/$RUST_CHECK_TARGET/release" ;;
   *) echo "RUST_CHECK_TARGET=$RUST_CHECK_TARGET is not a target this check supports" >&2; exit 1 ;;
