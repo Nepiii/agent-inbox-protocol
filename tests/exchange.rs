@@ -1110,21 +1110,28 @@ fn since_on_disk(party: &Party) -> Value {
     state["since"].clone()
 }
 
-/// A hostile relay sends a /sync response with a sync position that is too long, or with
-/// the pairing room's part in a shape the agent does not read. The response is refused
-/// as a whole before any of it is used: nothing is received or dropped, no further call
-/// goes to the relay (nothing reached the encryption library that would send), and the
-/// saved sync position is unchanged. The next honest sync then delivers the request that
-/// the refused response carried, exactly once.
+/// A hostile relay sends a /sync response with a sync position that is too long, with its
+/// to-device section in another structure, or with the pairing room's part in a shape the
+/// agent does not read. The response is refused as a whole before any of it is used:
+/// nothing is received or dropped, no further call goes to the relay (nothing reached the
+/// encryption library that would send), and no new sync position is saved. Here the next
+/// honest sync, from the same position, delivers the request exactly once.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_malformed_sync_is_refused_whole_and_loses_nothing() {
+async fn a_malformed_sync_is_refused_whole_and_its_position_not_saved() {
     let spoil_position: fn(&mut Value, &str) = |sync, _| {
         sync["next_batch"] = json!("s".repeat(agent_inbox::agent::MAX_SYNC_TOKEN + 1));
+    };
+    let spoil_to_device: fn(&mut Value, &str) = |sync, _| {
+        sync["to_device"] = json!([{ "events": [] }]);
     };
     let spoil_room: fn(&mut Value, &str) = |sync, room| {
         sync["rooms"]["join"][room]["timeline"] = json!(["not a timeline"]);
     };
-    for (case, spoil) in [("position", spoil_position), ("room", spoil_room)] {
+    for (case, spoil) in [
+        ("position", spoil_position),
+        ("to-device", spoil_to_device),
+        ("room", spoil_room),
+    ] {
         let mut alice = party(&format!("badsync-{case}"), "alice").await;
         let mut bob = party(&format!("badsync-{case}"), "bob").await;
         let (pa, pb) = pair(&mut alice, &mut bob).await;

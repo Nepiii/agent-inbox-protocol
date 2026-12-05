@@ -1982,9 +1982,10 @@ impl<T: Transport> Agent<T> {
     }
 
     /// Takes in one `/sync` response obtained by [`Agent::sync_wait`]. A response whose
-    /// shape or sync position is not acceptable ([`check_sync`]) is refused as a whole
-    /// before anything of it reaches the encryption library or the state: the position is
-    /// not saved, and the next sync asks again from the same one.
+    /// structure or sync position is not acceptable ([`check_sync`]) is refused as a whole
+    /// before anything of it reaches the encryption library or the state: no new position
+    /// is saved, and the next sync asks again from the same one (what the relay returns
+    /// then is up to the relay).
     pub async fn sync_apply(&mut self, v: Value) -> Result<Vec<Received>, AgentError> {
         self.ensure_running()?;
         check_sync(&v)?;
@@ -2752,15 +2753,19 @@ fn typed<R: IncomingResponse>(body: &Value) -> Result<R, AgentError> {
     R::try_from_http_response(response).map_err(|_| AgentError::Protocol("typed response"))
 }
 
-/// The parts of a `/sync` response the agent reads, checked before any of it is used: an
-/// object with a sync position of 1 to [`MAX_SYNC_TOKEN`] bytes, and, where present (and
-/// not null), `rooms` and `rooms.join` objects whose rooms are objects, whose `state` and
-/// `timeline` are objects, and whose `events` are arrays of objects. The sections the
-/// encryption library reads (to-device events, device lists, key counts) are checked
-/// when they are converted, also before the library is called.
+/// The structure of the parts of a `/sync` response the agent reads, checked before any
+/// of it is used: an object with a sync position of 1 to [`MAX_SYNC_TOKEN`] bytes; where
+/// present (and not null), a `to_device` object; and `rooms` and `rooms.join` objects
+/// whose rooms are objects, whose `state` and `timeline` are objects, and whose `events`
+/// are arrays of objects. The sections the encryption library reads (to-device events,
+/// device lists, key counts) are converted to their types before the library is called,
+/// which checks them further. This is a check of structure only: what each event says is
+/// checked where the event is used.
 fn check_sync(v: &Value) -> Result<(), AgentError> {
+    fn present<'a>(v: &'a Value, key: &str) -> Option<&'a Value> {
+        v.get(key).filter(|x| !x.is_null())
+    }
     let bad = || AgentError::Protocol("sync");
-    let present = |v: &Value, key: &str| v.get(key).filter(|x| !x.is_null()).cloned();
     if !v.is_object() {
         return Err(bad());
     }
@@ -2771,13 +2776,16 @@ fn check_sync(v: &Value) -> Result<(), AgentError> {
     if !(1..=MAX_SYNC_TOKEN).contains(&position.len()) {
         return Err(bad());
     }
+    if present(v, "to_device").is_some_and(|t| !t.is_object()) {
+        return Err(bad());
+    }
     let Some(rooms) = present(v, "rooms") else {
         return Ok(());
     };
     if !rooms.is_object() {
         return Err(bad());
     }
-    let Some(join) = present(&rooms, "join") else {
+    let Some(join) = present(rooms, "join") else {
         return Ok(());
     };
     for room in join.as_object().ok_or_else(bad)?.values() {
@@ -2791,7 +2799,7 @@ fn check_sync(v: &Value) -> Result<(), AgentError> {
             if !part.is_object() {
                 return Err(bad());
             }
-            if let Some(events) = present(&part, "events") {
+            if let Some(events) = present(part, "events") {
                 let events = events.as_array().ok_or_else(bad)?;
                 if !events.iter().all(Value::is_object) {
                     return Err(bad());
@@ -2921,6 +2929,9 @@ mod tests {
             json!({ "next_batch": "s1" }),
             json!({ "next_batch": "s".repeat(MAX_SYNC_TOKEN) }),
             json!({ "next_batch": "s1", "rooms": null }),
+            json!({ "next_batch": "s1", "to_device": null }),
+            json!({ "next_batch": "s1", "to_device": {} }),
+            json!({ "next_batch": "s1", "to_device": { "events": [] } }),
             json!({ "next_batch": "s1", "rooms": { "leave": {} } }),
             json!({ "next_batch": "s1", "rooms": { "join": { "!r:x": room } } }),
             json!({ "next_batch": "s1", "rooms": { "join": { "!r:x": {} } } }),
@@ -2935,6 +2946,9 @@ mod tests {
             json!({ "next_batch": 1 }),
             json!({ "next_batch": "" }),
             json!({ "next_batch": "s".repeat(MAX_SYNC_TOKEN + 1) }),
+            json!({ "next_batch": "s1", "to_device": [] }),
+            json!({ "next_batch": "s1", "to_device": "x" }),
+            json!({ "next_batch": "s1", "to_device": 1 }),
             json!({ "next_batch": "s1", "rooms": [] }),
             json!({ "next_batch": "s1", "rooms": { "join": [] } }),
             json!({ "next_batch": "s1", "rooms": { "join": { "!r:x": [] } } }),
