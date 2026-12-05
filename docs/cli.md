@@ -100,8 +100,10 @@ So each owner starts their own `run` in a terminal of their own: a `run` started
 script without one still answers listings, but nobody can grant or decide anything in
 it, so its agent can ask nothing and its held replies wait, then expire.
 
-`run` stops on `quit` at its terminal, or on SIGINT or SIGTERM (Ctrl-C, `kill`) as if
-`quit` had been typed; closing its standard input does not stop it.
+`run` stops on `quit` at its terminal. Once its owner loop is running, the first SIGINT
+or SIGTERM (Ctrl-C, `kill`) asks for the same shutdown as `quit`; a signal before the
+loop has started, or a second one, ends it at once. Closing its standard input does not
+stop it.
 
 `init` and the three `pair` commands run without a terminal (#71):
 

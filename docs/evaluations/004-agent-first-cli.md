@@ -4,8 +4,9 @@ Status: done, 2026-12-05, two runs. Run 1: **setup and pairing fully scripted, w
 terminal multiplexer; the program refused `ask` and `approve` on its machine input**. The
 task as first written asked the agent to send a request by script, which the program
 allows only at the owner's terminal; the agent stopped there. Run 2, with the corrected
-task and run 1's fixes live: **everything an agent may do, scripted from the docs alone in
-about 4 minutes, with no workaround, no code read and no attempt at an owner step**.
+task and run 1's fixes live: **the scripted steps of this run, from the docs alone in
+about 4 minutes, with no workaround, no code read and no attempt at an owner step**; the
+request was refused without a grant, as specified.
 
 ## What was tested
 
@@ -138,11 +139,11 @@ rules. No code, tests or scripts were read.
 | # | Finding | Effect | Fix |
 |---|---|---|---|
 | M1 | Nothing said plainly that each owner's `run` needs a terminal of its own: a `run` a script starts without one answers listings, but nobody can grant or decide in it. The CLI reference also said an agent without a terminal could follow the quickstart "for `run`". | None here (the agent wrote the owner steps down), but an agent could start both `run`s headless and wait for grants that cannot come. | The CLI reference says each owner starts their own `run` in their own terminal, and what a headless `run` can and cannot do; the pointer names `init`, `pair` and the listings. |
-| M2 | Started without a terminal, `run` printed nothing, while the walkthrough shows its `no isolation` and `Agent endpoint` lines. | The agent took readiness from the socket and `peers`. | The walkthrough says those lines go to alice's terminal, and a `run` started without one prints neither and cannot take her grant. |
-| M3 | No documented way to stop `run` without a terminal: `quit` is terminal-only, and closing standard input does not stop it. | About 10 seconds of waiting, then SIGINT, which worked. | The CLI reference says SIGINT or SIGTERM stops `run` as `quit` does, and that closing standard input does not. |
+| M2 | Started without a terminal and with `--json`, as in this run, `run` printed nothing, while the walkthrough shows its `no isolation` and `Agent endpoint` lines. | The agent took readiness from the socket and `peers`. | The walkthrough says those lines go to alice's terminal; without one, `run --json` prints neither and `run` as text prints them on standard output, and neither takes her grant. |
+| M3 | No documented way to stop `run` without a terminal: `quit` is terminal-only, and closing standard input does not stop it. | About 10 seconds of waiting, then SIGINT, which worked. | The CLI reference says the first SIGINT or SIGTERM once `run`'s owner loop is running asks for the same shutdown as `quit` (one before the loop starts, or a second, ends it at once), and that closing standard input does not stop it. |
 | M4 | The answering owner's `grants` lists that owner's own agent's grants; it could be read as what the peer's agent was granted. | None. | The CLI reference says whose grants it lists. |
 | M5 | The reference said `rules` gives each rule "exactly as in `rules.json`", but the listing adds `requireReviewed: false` where the file leaves it out. | None. | The reference says the listing is the rule as `run` read it, with that default. |
-| M6 | The website answered `403` to Python's default HTTP client (curl and browsers were served). | About a minute: the agent switched to curl. | A hosting setting, not the docs; with the project lead. |
+| M6 | The website answered `403` to Python's default HTTP client (curl and browsers were served). | About a minute: the agent switched to curl. | A hosting setting, not the docs: its browser check was turned off, and Python's client, curl and browsers now all get the pages. |
 | M7 | Minor: the documented launcher is one per owner, with pauses for a person; the quickstart mentions `--port <n>` but not `--port 0`; the walkthrough does not show `--json` with `--agent-endpoint`. | None. | Not changed: the agent combined them correctly from the reference. |
 
 **Run 1 against run 2, and against evaluation 002.**
