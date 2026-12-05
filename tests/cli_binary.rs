@@ -1192,3 +1192,55 @@ fn the_owners_files_are_owner_only_under_a_loose_umask() {
         }
     }
 }
+
+/// #111, with the built program: Alice asks the moment her `run` has started, without
+/// waiting for her pairing to join Bob's room (`until_active` is deliberately not used).
+/// The question is not lost: it waits until the room is joined, "Asked as" is printed
+/// only once it is committed, the answer comes, and Alice is never told it was not sent.
+/// Whether the question falls inside the window is a race, and on a fast machine it
+/// usually does not. The test prints the pairing's state at a `peers` sample just before
+/// the question, which cannot show where the question itself falls. It guards the
+/// first-use path either way. The deterministic check of the window is tests/exchange.rs
+/// (a_request_while_the_room_is_joined_is_not_now_and_goes_once_joined).
+#[test]
+fn a_question_asked_at_once_after_pairing_is_answered() {
+    let root = scratch("cli-first-ask");
+    let relay = DevRelay::start(&format!("t-{}-first-ask", std::process::id()));
+    let (alice, bob) = (Owner::new(&root, "alice"), Owner::new(&root, "bob"));
+    for (owner, name) in [(&alice, "alice"), (&bob, "bob")] {
+        owner.once(&["init", "--relay", &relay.url, "--user", name], "");
+    }
+    let (invite, _) = alice.once(&["pair", "invite"], "");
+    let (acceptance, _) = bob.once(&["pair", "accept"], &invite);
+    alice.once(&["pair", "confirm"], &acceptance);
+    bob_records(&bob.dir, "pairing-0001");
+
+    let b = bob.run();
+    b.wait_for(0, "3 rule(s), 3 fact(s) loaded, 0 fact record(s) rejected.");
+    let mut a = alice.run();
+    let at = a.wait_for(0, "agent-inbox is running.").1;
+    // At once, without waiting: a sample of the pairing's state at this `peers`, which
+    // cannot show where the question itself falls.
+    a.type_line("peers");
+    a.type_line("ask pairing-0001 fact.lookup example-garden-app");
+    a.wait_for(at, "Your question (one line):");
+    a.type_line("When is the seed order due?");
+    let (asked, next) = a.wait_for(at, "Asked as ");
+    let id = request_id(&asked);
+    a.wait_for(next, &format!("Reply to {id} from pairing-0001: answer"));
+    let text = a.text();
+    assert!(!text.contains("was not sent"), "{text}");
+    let sampled = if text.contains("(awaiting-room)") {
+        "awaiting-room"
+    } else {
+        "active"
+    };
+    eprintln!("the pairing was {sampled} at the peers sample just before the question");
+
+    for (owner, mut running) in [("alice", a), ("bob", b)] {
+        running.type_line("quit");
+        drop(running.stdin.take());
+        let status = wait_exit(&mut running.child, &format!("{owner}'s run"));
+        assert!(status.success(), "{owner}'s run ended with {status}");
+    }
+}

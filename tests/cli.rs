@@ -82,6 +82,27 @@ impl Screen {
             self.text()
         );
     }
+    /// The request ID of the `n`-th question asked (counting from 0), waiting at most
+    /// `seconds` for its complete `Asked as` line. That line is printed once the question
+    /// is committed, which can be after the `Done.` that acknowledges it.
+    async fn asked(&self, n: usize, seconds: u64) -> String {
+        for _ in 0..seconds * 10 {
+            let text = self.text();
+            let complete = text
+                .split_inclusive('\n')
+                .filter(|l| l.ends_with('\n') && l.starts_with("Asked as "))
+                .nth(n);
+            if let Some(line) = complete {
+                return line
+                    .trim_end()
+                    .trim_start_matches("Asked as ")
+                    .trim_end_matches('.')
+                    .to_owned();
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("question {n} was not asked:\n{}", self.text());
+    }
 }
 
 const BILLING: &str = "Invoice 7 for the seed order is 120 euros.";
@@ -112,18 +133,6 @@ fn bob_records(dir: &Path, pairing: &str) {
         }
     ]);
     std::fs::write(dir.join("facts.json"), serde_json::to_vec(&facts).unwrap()).unwrap();
-}
-
-/// The request ID that the program printed for the n-th question asked.
-fn asked(screen: &str, n: usize) -> String {
-    let line = screen
-        .lines()
-        .filter(|l| l.starts_with("Asked as "))
-        .nth(n)
-        .unwrap_or_else(|| panic!("question {n} was not asked:\n{screen}"));
-    line.trim_start_matches("Asked as ")
-        .trim_end_matches('.')
-        .to_owned()
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -188,7 +197,7 @@ async fn two_owners_pair_ask_and_approve_through_the_program() {
             "ask {pa} fact.lookup example-garden-app 30\nWhat deadline did we agree for the seed order?\n"
         );
         keys_a.write_all(lines.as_bytes()).await.unwrap();
-        let first = asked(&screen_a.wait_for("Asked as ", 10).await, 0);
+        let first = screen_a.asked(0, 30).await;
         let shown = screen_a
             .wait_for(&format!("* Reply to {first} from {pa}: answer"), 30)
             .await;
@@ -199,8 +208,7 @@ async fn two_owners_pair_ask_and_approve_through_the_program() {
             "ask {pa} billing.question example-garden-app 30\nWhat is the invoice amount for the seed order?\n"
         );
         keys_a.write_all(lines.as_bytes()).await.unwrap();
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        let second = asked(&screen_a.text(), 1);
+        let second = screen_a.asked(1, 30).await;
         let alert = screen_b
             .wait_for("A reply is waiting for your review", 30)
             .await;
@@ -274,8 +282,7 @@ async fn two_owners_pair_ask_and_approve_through_the_program() {
             "ask {pa} activity.query example-garden-app 30\nWhat did the owner work on for the seed order?\n"
         );
         keys_a.write_all(lines.as_bytes()).await.unwrap();
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        let third = asked(&screen_a.text(), 2);
+        let third = screen_a.asked(2, 30).await;
         let needle = format!("* Reply to {third} from {pa}: ");
         for _ in 0..300 {
             if screen_a.text().contains(&needle) {

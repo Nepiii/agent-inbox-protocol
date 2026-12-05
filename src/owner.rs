@@ -87,6 +87,9 @@ pub enum Unsent {
     NotNow(String),
     /// It will not be sent: the pairing is not active, or the request has expired.
     Never(String),
+    /// It may have been committed: the commit got past the queue, but its outcome is
+    /// not known. It can be tried again; the peer treats a repeat as one.
+    Uncertain(String),
 }
 
 /// What became of an agent's request at its take.
@@ -378,6 +381,128 @@ pub enum AgentEvent {
     GrantReport(GrantEnd),
 }
 
+/// Tells the console what became of the owner's own questions since it was last told:
+/// committed, not sent, or not known. On the fields it uses, so that it can also run
+/// while the channel is taking in news.
+fn tell_asks_of(
+    console: &mut impl Console,
+    committed: &mut Vec<(String, String)>,
+    unsent: &mut Vec<(String, String, String)>,
+    uncertain: &mut Vec<(String, String, String)>,
+    reported: &std::sync::atomic::AtomicBool,
+) {
+    reported.store(false, std::sync::atomic::Ordering::SeqCst);
+    for (pairing_id, request_id) in std::mem::take(committed) {
+        console.committed(&pairing_id, &request_id);
+    }
+    for (pairing_id, request_id, why) in std::mem::take(unsent) {
+        console.unsent(&pairing_id, &request_id, &why);
+    }
+    for (pairing_id, request_id, why) in std::mem::take(uncertain) {
+        console.uncertain(&pairing_id, &request_id, &why);
+    }
+}
+
+/// The requester side's part of `expire`, on the fields it uses, so that it can also run
+/// while the channel is taking in news: grants of a pairing that is gone end with it,
+/// what is due ends, final statuses not handed off become owner lines (H5), and grants
+/// that ended while a write of theirs was unconfirmed get their final report once every
+/// such write has settled.
+fn expire_agents_of<L: Line>(
+    requester: &mut Requester,
+    line: &L,
+    events: &mut Vec<AgentEvent>,
+    now: OffsetDateTime,
+) {
+    let gone: Vec<String> = requester
+        .grants(now)
+        .into_iter()
+        .map(|g| g.peer)
+        .filter(|p| line.gone(p))
+        .collect();
+    for pairing in gone {
+        requester.pairing_gone(&pairing);
+    }
+    requester.expire(now);
+    for request_id in requester.take_notices() {
+        events.push(AgentEvent::NotHandedOff { request_id });
+    }
+    for end in requester.settled_reports(|q| line.settlement(q), now) {
+        events.push(AgentEvent::GrantReport(end));
+    }
+}
+
+/// The earliest deadline of the owner's own questions (waiting or asked) and of the
+/// agent requester's. A free function, so that it can be read while the channel is in
+/// use.
+fn questions_due(
+    asks: &[(String, Value)],
+    asked: &std::collections::BTreeMap<(String, String), OffsetDateTime>,
+    requester: &Requester,
+) -> Option<OffsetDateTime> {
+    asks.iter()
+        .filter_map(|(_, message)| crate::inbox::expiry_of(message))
+        .chain(asked.values().copied())
+        .chain(requester.next_deadline())
+        .min()
+}
+
+/// The owner's own questions, as `prune_questions` changes them.
+struct Questions<'a> {
+    asks: &'a mut Vec<(String, Value)>,
+    asked: &'a mut std::collections::BTreeMap<(String, String), OffsetDateTime>,
+    in_commit: &'a mut std::collections::BTreeSet<(String, String)>,
+    maybe_sent: &'a mut std::collections::BTreeSet<(String, String)>,
+    unsent: &'a mut Vec<(String, String, String)>,
+    uncertain: &'a mut Vec<(String, String, String)>,
+    reported: &'a std::sync::atomic::AtomicBool,
+}
+
+/// The owner's own questions go at their deadline and with their pairing, like
+/// everything else, and are not kept in memory beyond that. One still waiting to be
+/// committed is told when it goes: as not sent, or, if a commit of it may have got past
+/// the queue (interrupted, or with an uncertain outcome), as not known.
+fn prune_questions(q: Questions<'_>, now: OffsetDateTime, gone: impl Fn(&str) -> bool) {
+    let live = |pairing: &str, until: Option<OffsetDateTime>| {
+        !gone(pairing) && until.is_some_and(|t| now < t)
+    };
+    let mut told = false;
+    q.asks.retain(|(pairing, message)| {
+        if live(pairing, crate::inbox::expiry_of(message)) {
+            return true;
+        }
+        let key = (
+            pairing.clone(),
+            message["messageId"].as_str().unwrap_or_default().to_owned(),
+        );
+        let gone = gone(pairing);
+        let maybe = q.in_commit.remove(&key) | q.maybe_sent.remove(&key);
+        let (pairing_id, request_id) = key;
+        if maybe {
+            let why = if gone {
+                "its pairing is no longer active"
+            } else {
+                "its deadline passed"
+            };
+            q.uncertain.push((pairing_id, request_id, why.to_owned()));
+        } else {
+            let why = if gone {
+                "its pairing is no longer active"
+            } else {
+                "its deadline passed before it could be sent"
+            };
+            q.unsent.push((pairing_id, request_id, why.to_owned()));
+        }
+        told = true;
+        false
+    });
+    q.asked
+        .retain(|(pairing, _), until| live(pairing, Some(*until)));
+    if told {
+        q.reported.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 /// Where the owner's commands come from and where the answers go.
 pub trait Console {
     /// The next command; `None` when there will be no more. May be dropped before it
@@ -389,8 +514,16 @@ pub trait Console {
     fn settled(&mut self, _key: &ItemKey, _released: Released) {}
     /// An answer to a request this owner sent has arrived.
     fn arrived(&mut self, _arrival: Arrival) {}
+    /// A request this owner asked to send was committed: it is stored encrypted and will
+    /// be delivered (or deleted, undelivered, at its deadline). Called once for each, and
+    /// only for a request that was committed.
+    fn committed(&mut self, _pairing_id: &str, _request_id: &str) {}
     /// A request this owner asked to send will not be sent.
     fn unsent(&mut self, _pairing_id: &str, _request_id: &str, _why: &str) {}
+    /// A request this owner asked to send is no longer tried, and whether it was sent
+    /// is not known: a commit of it may have got past the queue (it was interrupted, or
+    /// its outcome was uncertain) before it expired or its pairing went.
+    fn uncertain(&mut self, _pairing_id: &str, _request_id: &str, _why: &str) {}
     /// A request was refused without anything being composed: the uniform refusal is
     /// owed to the peer. `scope` is the type and project of a well-formed request (for
     /// example one the rules refuse), and `None` for an invalid one, of which nothing is
@@ -426,6 +559,19 @@ pub struct Owner<A: AlertSurface, C: Channel> {
     asked: std::collections::BTreeMap<(String, String), OffsetDateTime>,
     /// Requests that will not be sent, until the console is told.
     unsent: Vec<(String, String, String)>,
+    /// The owner's own requests committed since the console was last told.
+    committed: Vec<(String, String)>,
+    /// Requests no longer tried whose sending is not known, until the console is told.
+    uncertain: Vec<(String, String, String)>,
+    /// Requests whose commit is under way, as (pairing, request ID). One still here when
+    /// the next attempt starts was dropped mid-commit and may have got past the queue.
+    in_commit: std::collections::BTreeSet<(String, String)>,
+    /// Requests a commit of which may have got past the queue (interrupted, or with an
+    /// uncertain outcome) and that have not been committed since.
+    maybe_sent: std::collections::BTreeSet<(String, String)>,
+    /// Set when a report about the owner's own requests is waiting for the console, so
+    /// that the loop takes a turn and tells it at once.
+    asks_reported: std::sync::Arc<std::sync::atomic::AtomicBool>,
     refused: Vec<(ItemKey, Option<(String, String)>)>,
     clock: Box<dyn Fn() -> OffsetDateTime>,
     task_ids: Box<dyn FnMut() -> String>,
@@ -474,6 +620,11 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
             asks: Vec::new(),
             asked: std::collections::BTreeMap::new(),
             unsent: Vec::new(),
+            committed: Vec::new(),
+            uncertain: Vec::new(),
+            in_commit: Default::default(),
+            maybe_sent: Default::default(),
+            asks_reported: Default::default(),
             refused: Vec::new(),
             channel,
             clock: Box::new(clock),
@@ -544,6 +695,18 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
         self.desk.next_expiry()
     }
 
+    /// Tells the console what became of the owner's own questions since it was last told:
+    /// committed, not sent, or not known.
+    fn tell_asks(&mut self, console: &mut impl Console) {
+        tell_asks_of(
+            console,
+            &mut self.committed,
+            &mut self.unsent,
+            &mut self.uncertain,
+            &self.asks_reported,
+        );
+    }
+
     /// Destroys every held reply whose deadline is reached or whose pairing is revoked
     /// or halted. Local: nothing is sent and the channel is not used.
     pub fn expire(&mut self) -> Vec<ItemKey> {
@@ -553,13 +716,19 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
         // The owner's own questions, waiting or asked, go at their deadline and with
         // their pairing, like everything else.
         let line = &self.line;
-        let live = |pairing: &str, until: Option<OffsetDateTime>| {
-            !line.gone(pairing) && until.is_some_and(|t| now < t)
-        };
-        self.asks
-            .retain(|(pairing, message)| live(pairing, crate::inbox::expiry_of(message)));
-        self.asked
-            .retain(|(pairing, _), until| live(pairing, Some(*until)));
+        prune_questions(
+            Questions {
+                asks: &mut self.asks,
+                asked: &mut self.asked,
+                in_commit: &mut self.in_commit,
+                maybe_sent: &mut self.maybe_sent,
+                unsent: &mut self.unsent,
+                uncertain: &mut self.uncertain,
+                reported: &self.asks_reported,
+            },
+            now,
+            |pairing| line.gone(pairing),
+        );
         self.expire_agents(now);
         destroyed
     }
@@ -567,24 +736,7 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
     /// The requester side's part of `expire`: grants of a pairing that is gone end with
     /// it, and what is due ends.
     fn expire_agents(&mut self, now: OffsetDateTime) {
-        let gone: Vec<String> = self
-            .requester
-            .grants(now)
-            .into_iter()
-            .map(|g| g.peer)
-            .filter(|p| self.line.gone(p))
-            .collect();
-        for pairing in gone {
-            self.requester.pairing_gone(&pairing);
-        }
-        self.requester.expire(now);
-        self.agent_notices();
-        // Grants that ended while a write of theirs was unconfirmed get their final
-        // report once every such write has settled.
-        let line = &self.line;
-        for end in self.requester.settled_reports(|q| line.settlement(q), now) {
-            self.agent_events.push(AgentEvent::GrantReport(end));
-        }
+        expire_agents_of(&mut self.requester, &self.line, &mut self.agent_events, now);
     }
 
     /// Final statuses that were not handed off become owner lines (H5).
@@ -602,16 +754,15 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
 
     /// The earliest deadline of the owner's own questions, waiting or asked.
     fn asks_due(&self) -> Option<OffsetDateTime> {
-        self.asks
-            .iter()
-            .filter_map(|(_, message)| crate::inbox::expiry_of(message))
-            .chain(self.asked.values().copied())
-            .chain(self.requester.next_deadline())
-            .min()
+        questions_due(&self.asks, &self.asked, &self.requester)
     }
 
     /// Passes on only an answer to a question this owner asked that peer and that has
     /// not expired; the reply ends the question. Anything else is dropped unseen.
+    ///
+    /// A reply proves that its question reached the peer. A question still waiting to
+    /// be committed (its commit uncertain or interrupted) is settled by it: it is no
+    /// longer tried, and it is told as committed, before the reply is shown.
     fn solicited(&mut self, arrival: &Arrival) -> bool {
         let key = (arrival.pairing_id.clone(), arrival.in_reply_to.clone());
         let now = (self.clock)();
@@ -619,6 +770,15 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
             Some(until) if now < *until => {
                 if arrival.task.is_some() {
                     self.asked.remove(&key);
+                }
+                let waiting = self.asks.len();
+                self.asks.retain(|(pairing, message)| {
+                    !(*pairing == key.0 && message["messageId"].as_str() == Some(&key.1))
+                });
+                self.in_commit.remove(&key);
+                self.maybe_sent.remove(&key);
+                if self.asks.len() < waiting {
+                    self.committed.push(key);
                 }
                 true
             }
@@ -714,7 +874,7 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
                 TakeResult::Declined | TakeResult::NotTaken(Unsent::Never(_)) => {
                     self.requester.never_taken(&take.handle, now);
                 }
-                TakeResult::NotTaken(Unsent::NotNow(_)) => {
+                TakeResult::NotTaken(Unsent::NotNow(_) | Unsent::Uncertain(_)) => {
                     self.requester.not_taken_now(&take.handle);
                     return;
                 }
@@ -852,19 +1012,46 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
             let Some((pairing_id, message)) = self.asks.first().cloned() else {
                 return;
             };
+            let key = (
+                pairing_id.clone(),
+                message["messageId"].as_str().unwrap_or_default().to_owned(),
+            );
+            // A commit of this request still marked as under way was dropped before its
+            // outcome was seen: it may have got past the queue.
+            if !self.in_commit.insert(key.clone()) {
+                self.maybe_sent.insert(key.clone());
+            }
             let committed = self.channel.request(&pairing_id, &message).await;
+            self.in_commit.remove(&key);
             // Only now is it taken off the list: if this was dropped half-way, the
             // request is committed again, and the peer treats the two as one.
             let asked = self.asks.remove(0);
             match committed {
-                Ok(()) => {}
+                Ok(()) => {
+                    self.maybe_sent.remove(&key);
+                    self.committed.push(key);
+                    self.asks_reported
+                        .store(true, std::sync::atomic::Ordering::SeqCst);
+                }
                 Err(Unsent::NotNow(_)) => self.asks.push(asked),
+                Err(Unsent::Uncertain(_)) => {
+                    self.maybe_sent.insert(key);
+                    self.asks.push(asked);
+                }
                 Err(Unsent::Never(why)) => {
-                    let request_id = message["messageId"].as_str().unwrap_or_default();
-                    // It will never be sent, so it will never be answered.
-                    self.asked
-                        .remove(&(pairing_id.clone(), request_id.to_owned()));
-                    self.unsent.push((pairing_id, request_id.to_owned(), why));
+                    // It will never be sent now, so it will never be answered.
+                    self.asked.remove(&key);
+                    let (pairing_id, request_id) = key;
+                    if self
+                        .maybe_sent
+                        .remove(&(pairing_id.clone(), request_id.clone()))
+                    {
+                        self.uncertain.push((pairing_id, request_id, why));
+                    } else {
+                        self.unsent.push((pairing_id, request_id, why));
+                    }
+                    self.asks_reported
+                        .store(true, std::sync::atomic::Ordering::SeqCst);
                 }
             }
         }
@@ -979,9 +1166,7 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
             for (key, released) in self.desk.take_finished() {
                 console.settled(&key, released);
             }
-            for (pairing_id, request_id, why) in std::mem::take(&mut self.unsent) {
-                console.unsent(&pairing_id, &request_id, &why);
-            }
+            self.tell_asks(console);
             for (key, scope) in std::mem::take(&mut self.refused) {
                 console.refused(&key, scope.as_ref().map(|(t, p)| (t.as_str(), p.as_str())));
             }
@@ -1020,6 +1205,9 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
                         line.changed_since(seen).await;
                     }
                 };
+                // A report about the owner's own questions (committed, or not sent) is
+                // a reason for a turn, so that the console is told at once.
+                let asks_reported = self.asks_reported.clone();
                 // What is held goes through the gate on every turn: an approved reply
                 // that could not be handed over before is handed over now.
                 let settling = self.settle();
@@ -1095,7 +1283,9 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
                     // Something was sent, refused or destroyed, perhaps while the rest
                     // of the pass is still waiting: the console is told at the start
                     // of the next turn, which begins now.
-                    if reported.as_mut().poll(cx).is_ready() {
+                    if reported.as_mut().poll(cx).is_ready()
+                        || asks_reported.load(std::sync::atomic::Ordering::SeqCst)
+                    {
                         return Poll::Ready(Woke::Settled);
                     }
                     if delivering.as_mut().poll(cx).is_ready() {
@@ -1115,6 +1305,7 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
                     for (key, released) in self.desk.take_finished() {
                         console.settled(&key, released);
                     }
+                    self.tell_asks(console);
                     for (key, scope) in std::mem::take(&mut self.refused) {
                         console
                             .refused(&key, scope.as_ref().map(|(t, p)| (t.as_str(), p.as_str())));
@@ -1143,10 +1334,12 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
                     // ciphertext stored by it), held replies and stored ciphertext that
                     // are due are destroyed while the taking-in goes on.
                     let taken = {
-                        let asks_due = self.asks_due();
                         let mut taking = pin!(self.channel.take_in(news));
                         loop {
                             let seen = line.version();
+                            // Read again on each pass: a deadline that was reached and
+                            // acted on must not wake this loop again at once.
+                            let asks_due = questions_due(&self.asks, &self.asked, &self.requester);
                             let woken = {
                                 let due = reached(&mut held, &line, asks_due, &sleep_until);
                                 let changed = line.changed_since(seen);
@@ -1171,15 +1364,39 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
                             owe_staged(&mut self.desk, &line, now);
                             self.desk.expire(now);
                             self.desk.discard(|pairing| line.gone(pairing));
-                            // The owner's own questions, too (their text is in memory).
-                            let live = |pairing: &str, until: Option<OffsetDateTime>| {
-                                !line.gone(pairing) && until.is_some_and(|t| now < t)
-                            };
-                            self.asks.retain(|(pairing, message)| {
-                                live(pairing, crate::inbox::expiry_of(message))
-                            });
-                            self.asked
-                                .retain(|(pairing, _), until| live(pairing, Some(*until)));
+                            // The owner's own questions, too (their text is in memory), with
+                            // the same reports as `expire`.
+                            prune_questions(
+                                Questions {
+                                    asks: &mut self.asks,
+                                    asked: &mut self.asked,
+                                    in_commit: &mut self.in_commit,
+                                    maybe_sent: &mut self.maybe_sent,
+                                    unsent: &mut self.unsent,
+                                    uncertain: &mut self.uncertain,
+                                    reported: &self.asks_reported,
+                                },
+                                now,
+                                |pairing| line.gone(pairing),
+                            );
+                            // The agent requester's deadlines too, which the timer
+                            // above includes; then what was decided is told at once.
+                            expire_agents_of(
+                                &mut self.requester,
+                                &line,
+                                &mut self.agent_events,
+                                now,
+                            );
+                            tell_asks_of(
+                                console,
+                                &mut self.committed,
+                                &mut self.unsent,
+                                &mut self.uncertain,
+                                &self.asks_reported,
+                            );
+                            for event in std::mem::take(&mut self.agent_events) {
+                                console.agent_event(event);
+                            }
                             let mut pruning = pin!(line.prune());
                             let finished = std::future::poll_fn(|cx| {
                                 if let Poll::Ready(taken) = taking.as_mut().poll(cx) {
@@ -1193,8 +1410,13 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
                             }
                         }
                     };
+                    // What became of the owner's own questions is told before any
+                    // answer to them: "Asked as" before the reply.
+                    self.tell_asks(console);
                     for arrival in self.channel.arrived() {
                         if self.solicited(&arrival) {
+                            // A question this reply settled is told first.
+                            self.tell_asks(console);
                             console.arrived(arrival);
                             continue;
                         }

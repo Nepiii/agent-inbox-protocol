@@ -2542,7 +2542,9 @@ impl<T: Transport> crate::owner::Channel for Agent<T> {
         let deadline = crate::inbox::expiry_of(message);
         let sent = match self.commit(pairing_id, || Some(content), deadline).await {
             Ok(Queued::Stored(_)) => Ok(()),
-            Ok(Queued::Uncertain(why)) => Err(AgentError::State(why)),
+            // Past the queue, with an outcome that is not known: not "not now", which
+            // would mean nothing was queued.
+            Ok(Queued::Uncertain(why)) => return Err(Unsent::Uncertain(why)),
             Err(NotQueued::Agent(e)) => Err(e),
             Err(NotQueued::Expired | NotQueued::Declined) => {
                 Err(AgentError::Protocol("the request has expired"))
@@ -2551,10 +2553,15 @@ impl<T: Transport> crate::owner::Channel for Agent<T> {
         match sent {
             Ok(()) => Ok(()),
             Err(AgentError::Protocol(why)) => Err(Unsent::Never(why.into())),
-            Err(e) if self.pairing_state(pairing_id) != Some(&PairingState::Active) => {
-                Err(Unsent::Never(e.to_string()))
-            }
-            Err(e) => Err(Unsent::NotNow(e.to_string())),
+            // A pairing still waiting for its room (after `pair confirm`, until `run` has
+            // joined it) becomes active on a later sync: not now, and tried again until
+            // the request's deadline. Any other inactive pairing never will.
+            Err(e) => match self.pairing_state(pairing_id) {
+                Some(PairingState::Active | PairingState::AwaitingRoom) => {
+                    Err(Unsent::NotNow(e.to_string()))
+                }
+                _ => Err(Unsent::Never(e.to_string())),
+            },
         }
     }
 
