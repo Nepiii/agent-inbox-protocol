@@ -96,6 +96,14 @@ drive that terminal is outside it (see what the terminal rule does and does not 
 below).
 An AI agent sends its requests through the bridge, under a grant its owner typed
 ([below](#an-ai-agent-asking-through-the-inbox)); `ask` is the owner's own question.
+So each owner starts their own `run` in a terminal of their own: a `run` started by a
+script without one still answers listings, but nobody can grant or decide anything in
+it, so its agent can ask nothing and its held replies wait, then expire.
+
+`run` stops on `quit` at its terminal. Once its owner loop is running, the first SIGINT
+or SIGTERM (Ctrl-C, `kill`) asks for the same shutdown as `quit`; a signal before the
+loop has started, or a second one, ends it at once. Closing its standard input does not
+stop it.
 
 `init` and the three `pair` commands run without a terminal (#71):
 
@@ -111,9 +119,9 @@ An AI agent sends its requests through the bridge, under a grant its owner typed
   `pair accept` or `pair confirm` as one line of compact JSON on standard input (in
   Python, `json.dumps(result["invite"])`).
 - **A failed `init`** can leave a partial owner directory behind: start again in a new,
-  empty one. `relay returned HTTP 400` means the relay refused the registration; one
-  known cause is a user name already registered on that relay, for example by an earlier
-  attempt ([evaluation 004](evaluations/004-agent-first-cli.md)): choose an unused name.
+  empty one. A user name the relay already has (from an earlier attempt, for example)
+  is refused as `this user name is already taken on this relay: choose another --user`;
+  any other refusal of the registration gives the relay's HTTP status.
 - **Exit codes:** 0 done; 1 refused (usage, input, a rule); 2 the relay cannot be
   reached; 3 a secret is missing, empty, not valid text or does not open the store; 4 the
   store is in use by another process (for example a running `run`).
@@ -152,8 +160,10 @@ are: every owner command (`show`, `approve`, `refuse`, `edit`, `ask`, `grant`, `
   `held` gives `requestId`, `pairing`, `requestType`, `project`, `state`, `receivedAt` and
   `expiresAt` (`state` is `awaiting-decision` or `decided`; `receivedAt` is when the reply
   was held); `rules` gives `peer`, `requestType`, `project`, `decision` and
-  `requireReviewed`, each rule exactly as in `rules.json`; `peers` gives `pairing` and
-  `state`; `grants` gives `templates`, `requestType`, `project` and `expiresAt`.
+  `requireReviewed`, each rule as `run` read it from `rules.json` (`requireReviewed` is
+  `false` where the file leaves it out); `peers` gives `pairing` and `state`;
+  `grants` gives `templates`, `requestType`, `project` and `expiresAt`: the grants this
+  owner made to their own agent, not what a peer's agent was granted.
 
   No listing carries a question, a reply, a fact, provenance, a revision or a grant's
   purpose, nor any request refused before your rules. The revision you approve is the
@@ -192,7 +202,9 @@ runs as you (configuration C), with synthetic data only. See the
 [threat model](spec/v0.1/threat-model.md), sections 3.4 and 3.5 and risk R-15.
 
 An AI agent or a script that has no terminal of its own can follow the
-[quickstart](guide/quickstart.md) for `run`, with synthetic data only:
+[quickstart](guide/quickstart.md) for `init`, `pair` and `run`'s listings, with
+synthetic data only; each owner's grants and decisions stay at that owner's own
+`run` terminal:
 
 - **Secrets: injected into each owner command, never typed or passed by the script.**
   The secret manager, or a launcher you trust, puts `AGENT_INBOX_STORE_PASSPHRASE` and
