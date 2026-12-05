@@ -902,6 +902,27 @@ fn the_bridge_program_sends_nothing_to_an_endpoint_of_another_account() {
     }
 }
 
+/// The passive listener's oracle (`read_line_within`) tells a bare newline from the
+/// end: a peer that sends only `\n` gives `"\n"`, a peer that closes having sent nothing
+/// gives `""`, and a line keeps its newline. So "nothing was received" in the AR3 tests
+/// means no byte at all crossed, not merely no text.
+#[test]
+fn the_passive_oracle_counts_every_byte() {
+    use bridge_support::{read_line_within, BOUND};
+    let read = |send: Option<&[u8]>| {
+        let (mut mine, mut theirs) = UnixStream::pair().unwrap();
+        mine.set_nonblocking(true).unwrap();
+        if let Some(bytes) = send {
+            theirs.write_all(bytes).unwrap();
+        }
+        drop(theirs);
+        read_line_within(&mut mine, BOUND)
+    };
+    assert_eq!(read(Some(b"\n")), "\n", "a bare newline");
+    assert_eq!(read(None), "", "the end with nothing sent");
+    assert_eq!(read(Some(b"{}\nmore")), "{}\n", "a line keeps its newline");
+}
+
 /// The program's own `run --agent-endpoint`, as shipped for this platform (the release
 /// program in scripts/rust-check.sh and scripts/macos-check.sh): an endpoint whose
 /// socket path would be one byte over the platform's bound (107 on Linux, 103 on macOS)

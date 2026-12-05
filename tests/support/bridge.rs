@@ -162,7 +162,8 @@ pub fn accept_within(listener: &UnixListener, bound: Duration) -> Option<UnixStr
 }
 
 /// What a non-blocking `stream` sends up to its first newline or its end, within
-/// `bound`: the line (without its newline), or everything sent before the end. Panics
+/// `bound`: every byte that came, the newline included, so that an empty result means
+/// that nothing at all crossed (a bare newline is `"\n"`, not `""`). Panics
 /// if neither a newline nor the end came in time. Bounded by `poll`, not by a socket
 /// option, which macOS refuses on a socket whose peer has gone.
 pub fn read_line_within(stream: &mut UnixStream, bound: Duration) -> String {
@@ -191,7 +192,7 @@ pub fn read_line_within(stream: &mut UnixStream, bound: Duration) -> String {
             Ok(k) => {
                 got.extend_from_slice(&chunk[..k]);
                 if let Some(end) = got.iter().position(|&b| b == b'\n') {
-                    got.truncate(end);
+                    got.truncate(end + 1);
                     break;
                 }
             }
