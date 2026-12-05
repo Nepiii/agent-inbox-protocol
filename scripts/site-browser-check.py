@@ -88,8 +88,10 @@ PROBE_JS = (b"(function(){var v=[],c={expected:null,copied:null};"
             b"c.copied=t;return Promise.resolve()}}})}catch(e){}"
             b"setTimeout(function(){var b=document.querySelector('pre .copy');if(b){var k=b.parentNode.querySelector('code');"
             b"c.expected=k?k.textContent:null;b.click()}},11000);"
-            # The home page: choose the second example, as a visitor would, and read the words.
-            b"setTimeout(function(){var e=document.querySelector('.ether [data-pick=\"1\"]');if(e)e.click()},10000);"
+            # The home page: choose the second example as soon as the page is there, before its
+            # scene has loaded, as a quick visitor would; the choice must survive the mounting.
+            b"document.addEventListener('DOMContentLoaded',function(){"
+            b"var e=document.querySelector('.ether [data-pick=\"1\"]');if(e)e.click()});"
             b"setTimeout(function(){document.documentElement.setAttribute('data-aip-probe',JSON.stringify({"
             b"cookie:document.cookie,href:location.href,csp:v,copy:c,"
             b"sw:document.documentElement.scrollWidth,iw:window.innerWidth,"
@@ -420,7 +422,8 @@ def scene_problems(label, got, motion, step=None):
 
 def chosen_example_problems(label, got):
     """With the scene still (reduced motion) or absent (no WebGL), the second example, chosen
-    with its button, must be on screen in words: all three steps, the answer included."""
+    with its button before the scene loaded, must be on screen in words once the page has
+    settled: all three steps, the answer included."""
     hero = (got["probe"] or {}).get("hero") or {}
     text = hero.get("text") or ""
     if "invoice amount" not in text or "120 euros" not in text or "approves" not in text:

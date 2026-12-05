@@ -58,6 +58,11 @@ CASES = {
                                   1, "index.html without WebGL: the story switched to the scene although it could not start"),
     "second example unreadable": ({"_astro/ether-scene.js": SCENE.replace("120 euros", "")},
                                   1, "the second example, chosen with its button, is not readable on screen"),
+    "choice lost when the scene mounts": ({"_astro/ether-scene.js": SCENE.replace(
+        # Mounted later (as the real scene is, when the page is idle), resetting the story.
+        "h.classList.add('live'); }", "h.classList.add('live'); setTimeout(() => { document.querySelector('.story').innerHTML = "
+        "'<li class=card>Step 1</li><li class=card>Step 2</li><li class=card>Step 3</li>'; }, 1500); }")},
+        1, "index.html with reduced motion: the second example, chosen with its button, is not readable on screen"),
     "cards hidden without WebGL": ({"_astro/home.css": HOME_CSS + ".story li:nth-child(n+2) { display: none; }\n"},
                                    1, "index.html without WebGL: 1 of the 3 story cards are visible"),
     # Docs search and copy: a leak that happens only in search mode, a search box without an

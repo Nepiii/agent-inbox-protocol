@@ -78,7 +78,8 @@ const fragment = /* glsl */ `
 
 export interface EtherScene { setStory(i: number): void; setPaused(paused: boolean): void; stop(): void }
 
-export function mountEtherScene(host: HTMLElement, canvas: HTMLCanvasElement): EtherScene | null {
+// `chosen`: an example the visitor picked before the scene loaded; it is kept from the first frame.
+export function mountEtherScene(host: HTMLElement, canvas: HTMLCanvasElement, chosen: number | null = null): EtherScene | null {
   let renderer: WebGLRenderer;
   try {
     renderer = new WebGLRenderer({ canvas, antialias: false, alpha: true, powerPreference: 'low-power' });
@@ -226,7 +227,8 @@ export function mountEtherScene(host: HTMLElement, canvas: HTMLCanvasElement): E
     if (host.dataset.story !== String(storyIndex)) host.dataset.story = String(storyIndex);
   };
   let drawn = 0;
-  let pinned: number | null = null; // an example the visitor chose: it loops alone
+  // An example the visitor chose (before or after loading): it loops alone.
+  let pinned: number | null = chosen === null ? null : Math.max(0, Math.min(STORIES.length - 1, chosen));
   const draw = (seconds: number) => {
     drawn = seconds;
     const n = Math.floor(seconds / LOOP);
@@ -251,7 +253,7 @@ export function mountEtherScene(host: HTMLElement, canvas: HTMLCanvasElement): E
   const STILL = [6.4, 7.6];
   redraw = () => draw(drawn);
   resize();
-  if (still) draw(STILL[0]);
+  if (still) draw(STILL[pinned ?? 0]);
   else draw(0);
   host.dataset.ready = 'true';
   const io = new IntersectionObserver(([e]) => { visible = e.isIntersecting; resume(); });

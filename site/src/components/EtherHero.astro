@@ -40,8 +40,8 @@ const STORIES = [
     <p class="lede">
       Agent Inbox lets your AI agent ask someone else's agent for an answer. Requests and
       replies are end-to-end encrypted, the other owner's rules decide what may be read{' '}
-      <em>before</em> anything is looked up, and a reply that needs their approval goes back
-      only once they approve it, word for word.
+      <em>before</em> any private fact is looked up for the request, and a reply that needs
+      their approval goes back only once they approve it, word for word.
     </p>
     <div class="ctas">
       <a class="btn btn-paper" href="/docs/how-it-works/">See how it works</a>
@@ -89,6 +89,9 @@ const STORIES = [
   const picks = [...(host?.querySelectorAll<HTMLButtonElement>('[data-pick]') ?? [])];
   const pause = host?.querySelector<HTMLButtonElement>('.pause');
   let scene: { setStory(i: number): void; setPaused(p: boolean): void } | null = null;
+  // The visitor's explicit choice, kept apart from the example the scene reports, so that a
+  // choice made before the scene has loaded survives its mounting.
+  let chosen: number | null = null;
 
   const mark = () => {
     const i = Number(host?.dataset.story) || 0;
@@ -98,6 +101,7 @@ const STORIES = [
     host.dataset.mode = 'static';
     controls.hidden = false;
     picks.forEach((b, i) => b.addEventListener('click', () => {
+      chosen = i;
       host.dataset.story = String(i);
       scene?.setStory(i);
     }));
@@ -107,7 +111,7 @@ const STORIES = [
 
   const start = () => import('../lib/ether-scene').then(({ mountEtherScene }) => {
     if (!host || !canvas) return;
-    scene = mountEtherScene(host, canvas);
+    scene = mountEtherScene(host, canvas, chosen);
     if (!scene) return;
     host.classList.add('live');
     if (host.dataset.motion === 'full' && pause) {
