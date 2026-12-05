@@ -35,8 +35,8 @@ What is compared:
 - its --json result fields ("`init` gives `userId`, ...", "`run --json` gives ...", for
   run's listings "`held` gives ..."): the same field names for each command and listing,
   each declared once, none for a command or listing the program does not have;
-- its --json error objects, written as code spans (`{"error": …, "exit": …}`): the same key
-  sets;
+- its --json error and warning objects, written as code spans (`{"error": …, "exit": …}`,
+  `{"warning": …, "text": …}`): the same key sets;
 - the program's environment variables, and any AGENT_INBOX_ variable the docs name.
 
 A documented command, flag, run command, exit code, field, error object or variable that
@@ -300,21 +300,27 @@ def check(help_, repo):
                 problems.append(f"{REFERENCE}: {what}'s '{listing}' listing documented {sorted(gives[(listing,)])}, "
                                 f"the program gives {sorted(fields)}")
 
-    # The --json error objects, both ways.
+    # The --json error and warning objects, both ways.
     documented_objects = {frozenset(re.findall(r'"(\w+)"', body)) for body in re.findall(r"`\{([^`]*)\}`", reference)}
     real_objects = set()
     for command in commands.values():
         if command["json"]:
-            for key in ("error", "requestError"):
+            for key in ("error", "requestError", "warning"):
                 if command["json"].get(key):
                     real_objects.add(frozenset(command["json"][key]))
+
+    def kind(keys):
+        return "warning object" if "warning" in keys else "error object"
+
     for keys in sorted(real_objects - documented_objects, key=sorted):
-        problems.append(f"{REFERENCE}: the --json error object with {sorted(keys)} is not documented "
-                        f"(as a code span such as `{{\"error\": ...}}`)")
-    # A documented object with an "error" key is an error object; other JSON spans (a
-    # request written as JSON) are examples, not declarations.
-    for keys in sorted({k for k in documented_objects if "error" in k} - real_objects, key=sorted):
-        problems.append(f"{REFERENCE}: a --json error object with {sorted(keys)} is documented; "
+        example = "warning" if "warning" in keys else "error"
+        problems.append(f"{REFERENCE}: the --json {kind(keys)} with {sorted(keys)} is not documented "
+                        f"(as a code span such as `{{\"{example}\": ...}}`)")
+    # A documented object with an "error" or a "warning" key declares such an object;
+    # other JSON spans (a request written as JSON) are examples, not declarations.
+    declared = {k for k in documented_objects if "error" in k or "warning" in k}
+    for keys in sorted(declared - real_objects, key=sorted):
+        problems.append(f"{REFERENCE}: a --json {kind(keys)} with {sorted(keys)} is documented; "
                         "the program writes none")
 
     # Environment variables.

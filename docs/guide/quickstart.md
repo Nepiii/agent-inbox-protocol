@@ -141,9 +141,9 @@ Each `ask` prints `Your question (one line):`; type the question shown.
 
 | Who | Types | Sees |
 |---|---|---|
-| alice | `ask pairing-0001 fact.lookup example-garden-app`, then `When is the seed order due?` | `Asked as req-…` and `Done.`, then the answer `1. Seed order is due on 2030-03-01.` with its source `note:example-001` |
+| alice | `ask pairing-0001 fact.lookup example-garden-app`, then `When is the seed order due?` | `Done.`, then `Asked as req-…` once the question is committed, then the answer `1. Seed order is due on 2030-03-01.` with its source `note:example-001` |
 | bob | | `* Reply to request req-… from pairing-0001: sent.` (automatic rule) |
-| alice | `ask pairing-0001 billing.question example-garden-app`, then `What is the invoice amount for the seed order?` | `Asked as req-…` and `Done.`; no answer yet |
+| alice | `ask pairing-0001 billing.question example-garden-app`, then `What is the invoice amount for the seed order?` | `Done.`, then `Asked as req-…` once the question is committed; no answer yet |
 | bob | | `* A reply is waiting for your review. Type: held` |
 | bob | `held` | `1. request req-… from pairing-0001: billing.question / example-garden-app, revision N, …` (no text) |
 | bob | `show 1` | the reply in full: `Invoice 7 for the seed order is 120 euros.` with its source |
@@ -153,7 +153,7 @@ Each `ask` prints `Your question (one line):`; type the question shown.
 | alice | | the answer, with exactly the edited text |
 | alice | `ask pairing-0001 activity.query example-garden-app 30`, then `What did the owner work on for the seed order?` | `refused`: the uniform refusal |
 | bob | | `* Reply to request req-… from pairing-0001: activity.query / example-garden-app, refused (the peer gets the uniform refusal).` |
-| alice | `ask pairing-0001 billing.question example-garden-app`, then `Is invoice 7 paid?` | `Asked as req-…` and `Done.`; no answer yet |
+| alice | `ask pairing-0001 billing.question example-garden-app`, then `Is invoice 7 paid?` | `Done.`, then `Asked as req-…` once the question is committed; no answer yet |
 | bob | | `* A reply is waiting for your review. Type: held` |
 | bob | `held`, `show 1`, then `refuse 1 <revision>` with the revision just shown | `refused (the peer gets the uniform refusal).` |
 | alice | | `refused` |

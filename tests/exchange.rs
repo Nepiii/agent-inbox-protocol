@@ -3691,3 +3691,63 @@ async fn a_bad_answer_to_the_own_key_query_never_leads_to_publication() {
         assert_eq!(uploads(&tap), uploads_before, "{variant}");
     }
 }
+
+/// #111: after `pair confirm`, the inviter's pairing waits for the invitee's room until a
+/// sync joins it. A request asked in that window is "not now" (tried again by the owner
+/// loop until its deadline), not "never": nothing is sent while the pairing is not
+/// active, and once the room is joined the same request is committed and reaches the
+/// peer. Control: on a revoked pairing, a request is "never".
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_while_the_room_is_joined_is_not_now_and_goes_once_joined() {
+    use agent_inbox::owner::{Channel, Unsent};
+    let mut alice = party("awaiting-room", "alice").await;
+    let mut bob = party("awaiting-room", "bob").await;
+    let invite = alice
+        .agent
+        .create_invite(std::time::Duration::from_secs(600))
+        .await
+        .unwrap();
+    let (pb, acceptance) = bob.agent.accept_invite(&invite).await.unwrap();
+    let pa = alice.agent.confirm(&acceptance).await.unwrap();
+    assert_eq!(
+        alice.agent.pairing_state(&pa),
+        Some(&PairingState::AwaitingRoom)
+    );
+
+    let message = request_with_id("req-awaiting-1");
+    match alice.agent.request(&pa, &message).await {
+        Err(Unsent::NotNow(_)) => {}
+        other => panic!("expected not now while the room is joined, got {other:?}"),
+    }
+
+    // The room is joined on a sync; then the same request goes, and bob gets it.
+    for _ in 0..20 {
+        alice.agent.sync_once(200).await.unwrap();
+        if alice.agent.pairing_state(&pa) == Some(&PairingState::Active) {
+            break;
+        }
+    }
+    assert_eq!(alice.agent.pairing_state(&pa), Some(&PairingState::Active));
+    alice.agent.request(&pa, &message).await.unwrap();
+    // Committed (stored encrypted); the owner loop delivers it, as here.
+    alice.agent.flush_outgoing().await.unwrap();
+    let got = bob.agent.sync_once(500).await.unwrap();
+    assert_eq!(got.len(), 1, "dropped: {:?}", bob.agent.dropped());
+    assert_eq!(got[0].pairing_id, pb);
+    assert!(
+        matches!(&got[0].parsed, Parsed::Request { request_id, .. } if request_id == "req-awaiting-1"),
+        "{:?}",
+        got[0].parsed
+    );
+
+    // Control: a revoked pairing never becomes active again.
+    alice.agent.revoke(&pa).await.unwrap();
+    match alice
+        .agent
+        .request(&pa, &request_with_id("req-awaiting-2"))
+        .await
+    {
+        Err(Unsent::Never(_)) => {}
+        other => panic!("expected never on a revoked pairing, got {other:?}"),
+    }
+}

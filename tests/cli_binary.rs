@@ -1192,3 +1192,234 @@ fn the_owners_files_are_owner_only_under_a_loose_umask() {
         }
     }
 }
+
+/// #111, with the built program: Alice asks the moment her `run` has started, without
+/// waiting for her pairing to join Bob's room (`until_active` is deliberately not used).
+/// The question is not lost: it waits until the room is joined, "Asked as" is printed
+/// only once it is committed, the answer comes, and Alice is never told it was not sent.
+/// Whether the question falls inside the window is a race, and on a fast machine it
+/// usually does not. The test prints the pairing's state at a `peers` sample just before
+/// the question, which cannot show where the question itself falls. It guards the
+/// first-use path either way. The deterministic check of the window is tests/exchange.rs
+/// (a_request_while_the_room_is_joined_is_not_now_and_goes_once_joined).
+#[test]
+fn a_question_asked_at_once_after_pairing_is_answered() {
+    let root = scratch("cli-first-ask");
+    let relay = DevRelay::start(&format!("t-{}-first-ask", std::process::id()));
+    let (alice, bob) = (Owner::new(&root, "alice"), Owner::new(&root, "bob"));
+    for (owner, name) in [(&alice, "alice"), (&bob, "bob")] {
+        owner.once(&["init", "--relay", &relay.url, "--user", name], "");
+    }
+    let (invite, _) = alice.once(&["pair", "invite"], "");
+    let (acceptance, _) = bob.once(&["pair", "accept"], &invite);
+    alice.once(&["pair", "confirm"], &acceptance);
+    bob_records(&bob.dir, "pairing-0001");
+
+    let b = bob.run();
+    b.wait_for(0, "3 rule(s), 3 fact(s) loaded, 0 fact record(s) rejected.");
+    let mut a = alice.run();
+    let at = a.wait_for(0, "agent-inbox is running.").1;
+    // At once, without waiting: a sample of the pairing's state at this `peers`, which
+    // cannot show where the question itself falls.
+    a.type_line("peers");
+    a.type_line("ask pairing-0001 fact.lookup example-garden-app");
+    a.wait_for(at, "Your question (one line):");
+    a.type_line("When is the seed order due?");
+    let (asked, next) = a.wait_for(at, "Asked as ");
+    let id = request_id(&asked);
+    a.wait_for(next, &format!("Reply to {id} from pairing-0001: answer"));
+    let text = a.text();
+    assert!(!text.contains("was not sent"), "{text}");
+    let sampled = if text.contains("(awaiting-room)") {
+        "awaiting-room"
+    } else {
+        "active"
+    };
+    eprintln!("the pairing was {sampled} at the peers sample just before the question");
+
+    for (owner, mut running) in [("alice", a), ("bob", b)] {
+        running.type_line("quit");
+        drop(running.stdin.take());
+        let status = wait_exit(&mut running.child, &format!("{owner}'s run"));
+        assert!(status.success(), "{owner}'s run ended with {status}");
+    }
+}
+
+/// Reads a child's stream line by line as it comes, into shared text.
+fn collect(
+    stream: impl std::io::Read + Send + 'static,
+) -> std::sync::Arc<std::sync::Mutex<String>> {
+    let text = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    let into = text.clone();
+    std::thread::spawn(move || {
+        for line in std::io::BufRead::lines(BufReader::new(stream)) {
+            let Ok(line) = line else { break };
+            let mut text = into.lock().unwrap();
+            text.push_str(&line);
+            text.push('\n');
+        }
+    });
+    text
+}
+
+/// Waits, at most the usual bound, until `text` holds a line for which `found` is true.
+fn wait_line(
+    text: &std::sync::Arc<std::sync::Mutex<String>>,
+    what: &str,
+    found: impl Fn(&str) -> bool,
+) {
+    let start = std::time::Instant::now();
+    loop {
+        if text.lock().unwrap().lines().any(&found) {
+            return;
+        }
+        assert!(
+            start.elapsed() < common::process::WAIT,
+            "no {what} line; so far: {}",
+            text.lock().unwrap()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+/// A pipe for a child's standard error that is already full (its buffer filled before
+/// the child starts, and never read) or already closed (its read end gone). Both ends are
+/// close-on-exec (as `std::io::pipe` makes them); the child gets the write end as its
+/// descriptor 2.
+fn stderr_pipe(full: bool) -> (std::io::PipeWriter, Option<std::io::PipeReader>) {
+    use std::os::fd::AsRawFd;
+    let (read, write) = std::io::pipe().unwrap();
+    if !full {
+        drop(read);
+        return (write, None);
+    }
+    let fd = write.as_raw_fd();
+    // SAFETY: plain flag reads and changes on a descriptor owned here, each checked.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    assert!(flags >= 0, "F_GETFL: {}", std::io::Error::last_os_error());
+    let set = unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) };
+    assert_eq!(set, 0, "F_SETFL: {}", std::io::Error::last_os_error());
+    let mut w = &write;
+    // Large writes first; a write of 4096 bytes is all or nothing, so up to 4095 bytes
+    // may still be free: those are filled one at a time, until not one more fits.
+    let chunk = [b'x'; 4096];
+    while std::io::Write::write(&mut w, &chunk).is_ok() {}
+    while std::io::Write::write(&mut w, b"x").is_ok() {}
+    // Blocking again, as a pipe nobody reads is to its writer.
+    let set = unsafe { libc::fcntl(fd, libc::F_SETFL, flags) };
+    assert_eq!(set, 0, "F_SETFL: {}", std::io::Error::last_os_error());
+    (write, Some(read))
+}
+
+/// Waits, at most the usual bound, until the owner loop behind `socket` answers an agent:
+/// an `inbox_grants` call through the bridge, answered with the (empty) grant list. Only
+/// the owner loop answers it, so it is running. The socket may not be there, or not yet
+/// listening, when this starts; each try is a new bridge.
+fn owner_loop_answers(socket: &Path) {
+    let start = std::time::Instant::now();
+    loop {
+        let reply = Mcp::start(socket, my_uid()).tool("inbox_grants", serde_json::json!({}));
+        if reply.get("grants").is_some() {
+            assert_eq!(reply["grants"], serde_json::json!([]), "{reply}");
+            return;
+        }
+        assert!(
+            start.elapsed() < common::process::WAIT,
+            "the owner loop did not answer; last reply: {reply}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+/// Without a controlling terminal, `run` serving an agent endpoint still says that the
+/// agent runs with no isolation: on standard error, which `--json` keeps free of anything
+/// but objects. With `--json`, one JSON object with exactly `warning` and `text` (what
+/// `--help --json` declares); without it, the plain line. Standard output carries no
+/// owner text with `--json`. Each run is stopped with SIGTERM only once its owner loop
+/// has answered an agent, and must stop cleanly. (With a terminal the warning is on the
+/// terminal, as the other tests here show.)
+#[test]
+fn a_headless_run_warns_of_no_isolation_on_standard_error() {
+    let root = scratch("cli-headless");
+    let relay = DevRelay::start(&format!("t-{}-headless", std::process::id()));
+    let alice = Owner::new(&root, "alice");
+    alice.once(&["init", "--relay", &relay.url, "--user", "alice"], "");
+    std::fs::write(
+        alice.dir.join("templates.json"),
+        serde_json::to_vec(&example("templates")).unwrap(),
+    )
+    .unwrap();
+    let endpoint = root.join("ep");
+    let socket = endpoint.join("inbox.sock");
+    const WARNING: &str = "no isolation: the agent runs as you and can read everything you can";
+    let args = |json: bool| {
+        let mut args = vec!["run", "--non-interactive"];
+        if json {
+            args.insert(0, "--json");
+        }
+        args.extend(["--agent-endpoint", endpoint.to_str().unwrap()]);
+        args
+    };
+    let stop = |child: &mut std::process::Child, what: &str| {
+        assert!(Command::new("kill")
+            .args(["-TERM", &child.id().to_string()])
+            .status()
+            .unwrap()
+            .success());
+        let status = wait_exit(child, what);
+        drop(child.stdin.take());
+        assert!(status.success(), "{what}: {status}");
+        // A clean stop ends the owner loop and removes the socket.
+        assert!(!socket.exists(), "{what}: the socket was left behind");
+    };
+
+    // The warning, read as it comes: with --json one object, without it the line.
+    for json in [true, false] {
+        let mut child = alice
+            .command(&args(json))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let out = collect(child.stdout.take().unwrap());
+        let err = collect(child.stderr.take().unwrap());
+        wait_line(&err, "warning", |l| l.contains(WARNING));
+        owner_loop_answers(&socket);
+        stop(&mut child, if json { "run --json" } else { "run" });
+        let err = err.lock().unwrap().clone();
+        let lines: Vec<&str> = err.lines().filter(|l| !l.trim().is_empty()).collect();
+        if json {
+            assert_eq!(lines.len(), 1, "standard error: {err}");
+            let object: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
+            assert_eq!(
+                object,
+                serde_json::json!({ "warning": "no-isolation", "text": WARNING })
+            );
+            let out = out.lock().unwrap().clone();
+            assert!(out.trim().is_empty(), "standard output with --json: {out}");
+        } else {
+            assert!(lines.contains(&WARNING), "standard error: {err}");
+        }
+    }
+
+    // Standard error that nobody reads (full) or that is closed: the warning is best
+    // effort, and run starts and stops as usual. The evidence is the owner loop answering
+    // an agent, then the stop: SIGTERM ends a started owner loop cleanly (exit 0, socket
+    // removed). A start held up by a blocked write never reaches the loop, so no answer
+    // comes; a write that panicked would end the program with an error.
+    for (case, full) in [("full", true), ("closed", false)] {
+        let (stderr, keep) = stderr_pipe(full);
+        let mut child = alice
+            .command(&args(false))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::from(stderr))
+            .spawn()
+            .unwrap();
+        let _out = collect(child.stdout.take().unwrap());
+        owner_loop_answers(&socket);
+        stop(&mut child, &format!("run with standard error {case}"));
+        drop(keep);
+    }
+}
