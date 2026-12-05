@@ -117,7 +117,8 @@ stop it.
   is one JSON object on standard error, `{"error": …, "exit": …}`, and never contains a
   secret. `invite` and `acceptance` are JSON objects: give each to the other side's
   `pair accept` or `pair confirm` as one line of compact JSON on standard input (in
-  Python, `json.dumps(result["invite"])`).
+  Python, `json.dumps(result["invite"])`). A line longer than 64 KiB, or one that is not
+  text, is refused without reading further; a real one is under 1 KiB.
 - **A failed `init`** can leave a partial owner directory behind: start again in a new,
   empty one. A user name the relay already has (from an earlier attempt, for example)
   is refused as `this user name is already taken on this relay: choose another --user`;

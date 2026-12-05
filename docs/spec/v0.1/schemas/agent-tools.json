@@ -178,6 +178,7 @@
               "error": {
                 "enum": [
                   "inbox-unavailable",
+                  "result-too-large",
                   "invalid-call",
                   "not-permitted"
                 ]
@@ -276,6 +277,7 @@
               "error": {
                 "enum": [
                   "inbox-unavailable",
+                  "result-too-large",
                   "invalid-call",
                   "not-permitted",
                   "too-many-open"
@@ -408,6 +410,7 @@
               "error": {
                 "enum": [
                   "inbox-unavailable",
+                  "result-too-large",
                   "invalid-call",
                   "not-permitted",
                   "unknown-handle"

@@ -259,7 +259,11 @@ Errors are codes without payload: `inbox-unavailable`, `invalid-call` (the call'
 arguments do not fit the tool: a missing, extra or wrongly typed argument; nothing of
 them is repeated), `not-permitted` (no such grant for this caller, ended, expired, no ask
 left, pairing not active, template not in the grant), `invalid-input`, `too-many-open`
-(the owner's existing limit of open questions), and `unknown-handle`. Only an
+(the owner's existing limit of open questions), `unknown-handle`, and `result-too-large`
+(any tool: the result would be longer than 1 MiB, the most the bridge reads; it is not
+sent, nothing of it is left out silently, and the session stays open; for `inbox_grants`
+this means the grants and their templates are too many or too long: ask the owner to end
+some grants or shorten their templates). Only an
 `invalid-input` result, from `inbox_ask`, may carry `input`. `invalid-input` names the input only when the name is
 one the template declares, and never repeats a value; a missing, extra or unknown input
 name gives `invalid-input` with no name, so nothing the caller made up is echoed.
