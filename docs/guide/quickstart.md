@@ -49,6 +49,9 @@ scripts/dev-relay.sh
 
 On first use it installs the pinned relay (Tuwunel), downloaded from its GitHub
 releases (`github.com/matrix-construct/tuwunel`) and checked against its pinned SHA-256.
+It needs bubblewrap (the relay runs in its sandbox, with no route out), python3 and `ss`
+(iproute2); each missing one stops it with a message naming it
+([docs/cli.md, the local relay](../cli.md#the-local-relay)).
 It prints a warning that open registration is enabled, which is expected for this local
 relay, then `local relay ready: http://127.0.0.1:8008 ...`. Ctrl-C stops it.
 `scripts/dev-relay.sh reset`, while it is stopped, deletes its accounts and data. If port
