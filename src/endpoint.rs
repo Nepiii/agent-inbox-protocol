@@ -80,6 +80,10 @@ pub fn socket_path(dir: &Path) -> Result<PathBuf, String> {
 }
 /// The longest line accepted from a bridge.
 pub const MAX_LINE: usize = 64 * 1024;
+/// The longest result line written to a bridge, without its newline: what the bridge
+/// reads ([`crate::bridge::MAX_REPLY`]). A longer result is not written; the call gets
+/// `result-too-large` instead, and the session stays open.
+pub const MAX_RESULT: usize = 1024 * 1024;
 /// The most sessions at once; a further connection is closed with nothing sent.
 pub const MAX_SESSIONS: usize = 4;
 /// How long a write to a bridge may take.
@@ -537,6 +541,18 @@ fn serve_session(
             text
         };
         let content = frame(&result);
+        // A result the bridge would not read whole is not written: the call gets
+        // `result-too-large`, nothing of the result is sent or left out silently, and the
+        // session stays open. (An answer is within protocol 5.1 and far under the limit;
+        // if one ever were over it, it is not handed off.)
+        let (content, gate) = if content.len() - 1 > MAX_RESULT {
+            if let Some((_, handle)) = gate {
+                undelivered(handle);
+            }
+            (frame(&error(Failure::TooLarge)), None)
+        } else {
+            (content, gate)
+        };
         // H3: a final status is written only if its write begins through its gate. The
         // gate is the cutoff: opened before an end, the write is begun and completes
         // (an answer of our own peer to our own agent, already committed; Product
@@ -686,6 +702,7 @@ fn call(
 enum Failure {
     Unavailable,
     InvalidCall,
+    TooLarge,
     Agent(AgentError),
 }
 
@@ -694,6 +711,7 @@ fn error(e: Failure) -> Value {
     match e {
         Failure::Unavailable => out["error"] = json!("inbox-unavailable"),
         Failure::InvalidCall => out["error"] = json!("invalid-call"),
+        Failure::TooLarge => out["error"] = json!("result-too-large"),
         Failure::Agent(e) => {
             out["error"] = json!(e.code());
             if let AgentError::InvalidInput(Some(name)) = e {
@@ -950,6 +968,7 @@ mod tests {
             vec![
                 error(Failure::Unavailable),
                 error(Failure::InvalidCall),
+                error(Failure::TooLarge),
                 error(Failure::Agent(AgentError::NotPermitted)),
                 error(Failure::Agent(AgentError::InvalidInput(Some(
                     "item".into(),
@@ -959,7 +978,12 @@ mod tests {
                 error(Failure::Agent(AgentError::UnknownHandle)),
             ]
         };
-        let common = ["inbox-unavailable", "invalid-call", "not-permitted"];
+        let common = [
+            "inbox-unavailable",
+            "invalid-call",
+            "not-permitted",
+            "result-too-large",
+        ];
         for (tool, own) in [
             ("inbox_grants", vec![]),
             ("inbox_ask", vec!["invalid-input", "too-many-open"]),

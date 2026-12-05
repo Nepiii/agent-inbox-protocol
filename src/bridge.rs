@@ -370,9 +370,10 @@ impl Mcp {
 /// call connects and verifies again, as a new session.
 /// The longest MCP message the bridge reads from its standard input, in bytes.
 pub const MAX_MESSAGE: usize = 64 * 1024;
-/// The longest reply line the bridge reads from the endpoint, in bytes: far more than any
-/// result can be (an answer is within protocol 5.1), however its text is escaped.
-pub const MAX_REPLY: usize = 1024 * 1024;
+/// The longest reply line the bridge reads from the endpoint, in bytes: what the endpoint
+/// writes at most ([`crate::endpoint::MAX_RESULT`]); a longer result reaches the agent as
+/// `result-too-large`.
+pub const MAX_REPLY: usize = crate::endpoint::MAX_RESULT;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub struct Socket {
@@ -841,39 +842,61 @@ mod tests {
         assert!(up.0.is_empty());
     }
 
-    /// The endpoint's reply is read only up to MAX_REPLY: a longer one ends the session
-    /// (`inbox-unavailable` to the agent) without being read further.
+    /// The endpoint's reply is read only up to MAX_REPLY: a longer one, though valid, ends
+    /// the session (`inbox-unavailable` to the agent) without being read to its end. The
+    /// stand-in endpoint writes a finite, valid reply of 8 MiB with a write timeout, so a
+    /// reader without the limit gets a result and fails the test instead of hanging; and
+    /// the stand-in cannot write all of it, because the bridge stops reading.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn a_reply_over_the_limit_ends_the_session() {
         use std::io::{Read as _, Write as _};
-        let dir = std::env::temp_dir().join(format!("bridge-reply-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("inbox.sock");
+        use std::os::unix::fs::DirBuilderExt as _;
+        // A fresh private directory, created exclusively (an existing one fails the test,
+        // and nothing is removed that this test did not create). Short, for the socket
+        // path's limit.
+        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!("br{}-{n}", std::process::id()));
+        std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        let path = dir.join("s");
         let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let total = 8 * MAX_REPLY;
         let endpoint = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
+            let limit = Some(std::time::Duration::from_secs(10));
+            stream.set_read_timeout(limit).unwrap();
+            stream.set_write_timeout(limit).unwrap();
             let mut byte = [0u8; 1];
             while stream.read(&mut byte).unwrap_or(0) == 1 && byte[0] != b'\n' {}
-            // A reply without end: count what could be written before the bridge left.
-            let piece = [b' '; 64 * 1024];
+            let head = br#"{"id":1,"result":{"pad":""#;
+            let tail = b"\"}}\n";
+            let mut reply = Vec::with_capacity(total);
+            reply.extend_from_slice(head);
+            reply.resize(total - tail.len(), b'x');
+            reply.extend_from_slice(tail);
             let mut written = 0usize;
-            while stream.write_all(&piece).is_ok() {
+            for piece in reply.chunks(64 * 1024) {
+                if stream.write_all(piece).is_err() {
+                    break;
+                }
                 written += piece.len();
             }
             written
         });
         let uid = unsafe { libc::geteuid() };
         let mut socket = Socket::new(path, uid);
-        assert_eq!(socket.call("inbox_grants", &Map::new()), None);
-        assert!(socket.connection.is_none());
+        let got = socket.call("inbox_grants", &Map::new());
+        let connected = socket.connection.is_some();
+        drop(socket);
         let written = endpoint.join().unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(got, None, "a reply over the limit was taken");
+        assert!(!connected, "the session was not ended");
         assert!(
-            written > MAX_REPLY && written < 8 * MAX_REPLY,
-            "{written} bytes written"
+            written < total,
+            "the bridge read the whole {total}-byte reply"
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
