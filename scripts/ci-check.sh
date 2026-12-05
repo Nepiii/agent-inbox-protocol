@@ -32,6 +32,8 @@ python3 -I "$here/spec-examples-check.py" || fail=1
 "$here/spec-examples-check-test.sh" || fail=1
 # The acceptance run's check of the release test summary refuses every other shape.
 "$here/release-summary-check-test.sh" || fail=1
+# The release job's check of each tar against its build job's digest fails closed.
+"$here/release-publish-check-test.sh" || fail=1
 # The test-only symbol scan fails closed when a program cannot be read.
 "$here/test-only-scan-test.sh" || fail=1
 # The Linux release checks fail closed on an unreadable or unexpected program.

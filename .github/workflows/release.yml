@@ -423,9 +423,11 @@ jobs:
         run: |
           set -euo pipefail
           check() {
+            local actual
             [[ "$2" =~ ^[0-9a-f]{64}$ ]] || { echo "$1: not a SHA-256 from its build job: '$2'" >&2; exit 1; }
             [ -f "$1" ] && [ ! -L "$1" ] || { echo "$1 is missing" >&2; exit 1; }
-            [ "$(sha256sum "$1" | cut -d' ' -f1)" = "$2" ] || { echo "$1 is not what its build job made" >&2; exit 1; }
+            actual="$(sha256sum "$1" | cut -d' ' -f1)" || { echo "$1 could not be hashed" >&2; exit 1; }
+            [ "$actual" = "$2" ] || { echo "$1 is not what its build job made" >&2; exit 1; }
           }
           check built/linux-x86_64/agent-inbox-linux-x86_64.tar "$LINUX"
           check built/linux-x86_64-musl/agent-inbox-linux-x86_64-musl.tar "$LINUX_MUSL"
