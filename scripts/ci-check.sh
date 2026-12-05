@@ -21,6 +21,8 @@ grep -q 'pull_request_target' .github/workflows/*.yml && { echo "lint: pull_requ
 # No file under a licence that is accepted for unmodified dependencies only.
 "$here/no-vendored-copyleft.sh" || fail=1
 "$here/no-vendored-copyleft-test.sh" || fail=1
+# The GitHub App token broker and its adapters, against a stub and a throwaway key.
+python3 -I "$here/github-app-test.py" > /dev/null 2>&1 || { python3 -I "$here/github-app-test.py"; fail=1; }
 
 # Static analysis (actionlint + shellcheck).
 "$here/static-checks.sh" || fail=1
