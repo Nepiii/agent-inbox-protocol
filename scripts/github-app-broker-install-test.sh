@@ -79,6 +79,61 @@ run 1 "$work/s/link" agents "$token"
 fresh
 run 1 "$work/s/missing" agents "$token"
 
+# Something appears at the target after the early check, just before publishing: a file or a
+# link. The exclusive link refuses it; what appeared is left exactly as it was.
+# (install_token calls before_publish; these redefinitions replace the script's empty one.)
+fresh
+# shellcheck disable=SC2329
+before_publish() { printf 'raced\n' > "$1"; }
+run 1 "$work/s/state" agents "$token"
+grep -qF "refused: something appeared" "$work/out" || bad "late file: not reported as a refusal"
+[ "$(cat "$work/s/state/infisical-token-agents")" = raced ] || bad "late file was changed"
+fresh
+printf 'outside\n' > "$work/outside"
+# shellcheck disable=SC2329
+before_publish() { ln -s "$work/outside" "$1"; }
+run 1 "$work/s/state" agents "$token"
+[ "$(cat "$work/outside")" = outside ] && [ -L "$work/s/state/infisical-token-agents" ] || bad "late link was followed or replaced"
+rm -f "$work/outside"
+# shellcheck disable=SC2329
+before_publish() { :; }
+
+# The --token path itself (token_mode), on a pseudo-terminal with shell tracing switched on
+# beforehand: the prompt appears, the token is not echoed or traced anywhere in what the
+# terminal shows, and the file holds it. Not covered here: main's root and program checks and
+# the real /var/lib/aip-github, which need root.
+fresh
+python3 -I - "$here/github-app-broker-install.sh" "$work/s/state" "$me" "$token" > "$work/pty" 2>&1 <<'PY' || bad "terminal path: $(cat "$work/pty")"
+import os, pty, sys, termios, time
+script, state, owner, token = sys.argv[1:]
+pid, fd = pty.fork()
+if pid == 0:
+    os.execv("/bin/bash", ["bash", "-c", '. "$1"; set -x; token_mode "$2" agents "$3"', "bash", script, state, owner])
+seen, deadline = b"", time.monotonic() + 60
+def more():
+    global seen
+    try:
+        chunk = os.read(fd, 4096)
+    except OSError:
+        return False
+    seen += chunk
+    return bool(chunk)
+# Wait for the prompt, then for the terminal's echo to be off, before typing.
+while b"(not shown): " not in seen:
+    assert time.monotonic() < deadline and more(), "no prompt: %r" % seen
+while termios.tcgetattr(fd)[3] & termios.ECHO:
+    assert time.monotonic() < deadline, "echo never went off"
+    time.sleep(0.01)
+os.write(fd, token.encode() + b"\n")
+while more():
+    pass
+status = os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
+assert status == 0, "exit %d: %r" % (status, seen)
+assert token.encode() not in seen, "the token appeared on the terminal"
+assert b"installed: " in seen, seen
+PY
+[ "$(cat "$work/s/state/infisical-token-agents" 2>/dev/null)" = "$token" ] || bad "terminal path: wrong or missing file"
+
 # Both Apps, one after the other, in the same directory.
 fresh
 run 0 "$work/s/state" agents "$token"

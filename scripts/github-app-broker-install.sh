@@ -25,7 +25,8 @@
 # The second form reads one App's Infisical machine-identity token from the terminal, without
 # echo, and puts it at /var/lib/aip-github/infisical-token-<app> (aip-github, 0600). Only as a
 # new file: if anything is already there, it is left as it is and nothing is written. The token
-# never appears in a command line, the shell history or the output.
+# never appears in a command line, the shell history, a shell trace or the output. Use a private
+# terminal that is not being recorded.
 set -euo pipefail
 
 # Root-controlled: this directory, the files copied from it, and every program the broker or
@@ -42,40 +43,81 @@ root_only() {
 
 # install_token DIR APP TOKEN OWNER: puts TOKEN at DIR/infisical-token-APP, owned by OWNER, 0600.
 # DIR must be a real directory (not a link) of OWNER's, mode 0700. Nothing may be at the target,
-# not even a dangling link; whatever is there is left unchanged. The token is written in a fresh
-# staging directory beside DIR, which only the caller can reach, so nothing OWNER controls can
-# redirect the write; it is then renamed into DIR without replacing anything, and the result must
-# be that same file: a regular file, one link, OWNER's, mode 0600. Any other outcome stops with
-# the target as it is. Returns 2 for a bad argument, 1 for a refused or unexpected state.
+# not even a dangling link; whatever is there is left unchanged.
+# The token is written in a fresh staging directory beside DIR, which only the caller can reach,
+# so nothing OWNER controls can redirect the write. It is published with an exclusive hard link
+# (link(2), which refuses an occupied destination and never follows or replaces what is there),
+# and the staging link is removed only after the target is confirmed to be that same file. DIR
+# must be the same directory (device and inode, still OWNER's, 0700, not a link) before and after.
+# The end state must be a regular file, one link, OWNER's, mode 0600, the staged inode. Any
+# other outcome stops with the target as it is. Returns 2 for a bad argument, 1 for a refused
+# or unexpected state.
 install_token() {
-  local dir="$1" app="$2" token="$3" owner="$4" target stage staged ino got
+  local dir="$1" app="$2" token="$3" owner="$4" target stage staged ino dir_id got
   case "$app" in agents|review) ;; *) echo "no such App: $app (agents or review)" >&2; return 2 ;; esac
   [[ "$token" =~ ^[A-Za-z0-9._-]{20,4096}$ ]] || {
     echo "not an Infisical token (20 to 4096 letters, digits, '.', '_' or '-'); nothing written" >&2; return 2; }
-  if [ -L "$dir" ] || [ ! -d "$dir" ]; then echo "not a directory: $dir" >&2; return 1; fi
-  [ "$(stat -c '%U %a' "$dir")" = "$owner 700" ] || {
-    echo "$dir must be $owner's, mode 0700 (run the install first)" >&2; return 1; }
+  token_dir_ok "$dir" "$owner" || return 1
+  dir_id="$(stat -c '%d:%i' "$dir")"
   target="$dir/infisical-token-$app"
   if [ -e "$target" ] || [ -L "$target" ]; then
     echo "already there, left unchanged: $target (to replace it, remove it first)" >&2; return 1
   fi
   stage="$(mktemp -d "$(dirname "$dir")/.aip-token.XXXXXX")" || return 1
   staged="$stage/token"
-  if ! [ "$(stat -c %d "$stage")" = "$(stat -c %d "$dir")" ] \
+  if ! [ "$(stat -c %d "$stage")" = "${dir_id%%:*}" ] \
      || ! ( umask 077 && printf '%s\n' "$token" > "$staged" ) \
      || ! chown "$owner:" "$staged" || ! chmod 0600 "$staged"; then
     rm -rf "$stage"; echo "could not stage the token beside $dir; nothing written" >&2; return 1
   fi
   ino="$(stat -c %i "$staged")"
-  # No clobber: an atomic rename that fails if anything appeared at the target meanwhile.
-  mv -n -T "$staged" "$target" 2>/dev/null || :
-  if [ -e "$staged" ]; then
-    rm -rf "$stage"; echo "something appeared at $target meanwhile; left unchanged, nothing written" >&2; return 1
+  before_publish "$target"
+  if ! ln -T -- "$staged" "$target" 2>/dev/null; then
+    rm -rf "$stage"
+    if [ -e "$target" ] || [ -L "$target" ]; then
+      echo "refused: something appeared at $target meanwhile; left unchanged, nothing written" >&2
+    else
+      echo "could not publish $target (an I/O or file system error); nothing written, stop and report it" >&2
+    fi
+    return 1
   fi
-  rmdir "$stage"
+  # Published: the target and the staging link are one file (two links) until the second goes.
+  got="$(stat -c '%F|%h|%U|%a|%i' "$target" 2>/dev/null)" || got=missing
+  if [ "$got" != "regular file|2|$owner|600|$ino" ] || ! token_dir_ok "$dir" "$owner" \
+     || [ "$(stat -c '%d:%i' "$dir")" != "$dir_id" ]; then
+    rm -rf "$stage"; echo "unexpected state at $target ($got); left as it is, stop and report it" >&2; return 1
+  fi
+  if ! rm -f -- "$staged" || ! rmdir "$stage"; then
+    echo "could not remove the staging directory $stage; stop and report it" >&2; return 1
+  fi
   got="$(stat -c '%F|%h|%U|%a|%i' "$target" 2>/dev/null)" || got=missing
   [ "$got" = "regular file|1|$owner|600|$ino" ] || {
     echo "unexpected state at $target ($got); left as it is, stop and report it" >&2; return 1; }
+}
+
+# The state directory: a real directory (not a link) of OWNER's, mode 0700.
+token_dir_ok() {
+  if [ -L "$1" ] || [ ! -d "$1" ]; then echo "not a directory: $1" >&2; return 1; fi
+  [ "$(stat -c '%U %a' "$1")" = "$2 700" ] || { echo "$1 must be $2's, mode 0700 (run the install first)" >&2; return 1; }
+}
+
+# Called just before publishing, with the target path; nothing here. The self-test redefines it
+# to make something appear at the target after the early check.
+before_publish() { :; }
+
+# token_mode DIR APP OWNER: the --token path. Shell tracing goes off first and stays off until
+# exit, so the token is never expanded into a trace; the token is read from the terminal without
+# echo and handed to install_token.
+token_mode() {
+  { set +x; } 2>/dev/null
+  local dir="$1" app="$2" owner="$3" token=""
+  case "$app" in agents|review) ;; *) echo "no such App: $app (agents or review)" >&2; return 2 ;; esac
+  [ -t 0 ] || { echo "--token reads the token from a terminal" >&2; return 2; }
+  IFS= read -rs -p "Paste the aip-github-$app machine-identity token, then Enter (not shown): " token \
+    || { echo >&2; echo "no token read; nothing written" >&2; return 2; }
+  echo >&2
+  install_token "$dir" "$app" "$token" "$owner" || return $?
+  echo "installed: $dir/infisical-token-$app ($owner, 0600)"
 }
 
 main() {
@@ -101,14 +143,7 @@ main() {
   done
 
   if [ "$mode" = token ]; then
-    local app="$2" token=""
-    case "$app" in agents|review) ;; *) echo "no such App: $app (agents or review)" >&2; exit 2 ;; esac
-    [ -t 0 ] || { echo "--token reads the token from a terminal" >&2; exit 2; }
-    IFS= read -rs -p "Paste the aip-github-$app machine-identity token, then Enter (not shown): " token \
-      || { echo >&2; echo "no token read; nothing written" >&2; exit 2; }
-    echo >&2
-    install_token /var/lib/aip-github "$app" "$token" aip-github || exit $?
-    echo "installed: /var/lib/aip-github/infisical-token-$app (aip-github, 0600)"
+    token_mode /var/lib/aip-github "$2" aip-github || exit $?
     return
   fi
 
@@ -151,5 +186,6 @@ EOF
   echo "  bash $here/github-app-broker-install.sh --token review   # reads only /github-apps/review AIP_REVIEW_APP_KEY"
 }
 
-# Run as a program; the self-test (github-app-broker-install-test.sh) sources it for install_token.
+# Run as a program; the self-test (github-app-broker-install-test.sh) sources it for install_token
+# and token_mode.
 if [ "${BASH_SOURCE[0]}" = "$0" ]; then main "$@"; fi
