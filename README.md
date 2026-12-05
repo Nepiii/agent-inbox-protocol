@@ -31,8 +31,11 @@ data. [Overview](docs/guide/README.md) · [How it works](docs/guide/how-it-works
 ## Try it
 
 Synthetic data only, on one machine with a local test relay (Linux). You need git, curl,
-python3, `ss` (iproute2) and bubblewrap (the relay runs in its sandbox), and about 2 GB of
-disk for the clone and the build; the build fetches its pinned Rust toolchain itself.
+a C compiler and linker (your distribution's standard C build tools: the build compiles
+SQLite and parts of the TLS library), python3, `ss` (iproute2), `flock` and `setsid`
+(util-linux), and bubblewrap (the relay runs in its sandbox). The build fetches its pinned
+Rust toolchain itself; the clone and the build took about 1.9 GB of disk in
+[evaluation 005](docs/evaluations/005-readme-front-door.md).
 
 - **People:** the [quickstart](docs/guide/quickstart.md) builds the program, starts the
   relay, pairs two owners, and asks, approves and refuses.
