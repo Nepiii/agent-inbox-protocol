@@ -13,15 +13,15 @@ from pathlib import Path
 
 CHECK = Path(__file__).resolve().parent / "site-browser-check.py"
 HOME = ('<!doctype html><html><head><title>Home</title><meta name="viewport" content="width=device-width, initial-scale=1">'
-        '<link rel="stylesheet" href="/_astro/home.css"></head><body><div class="protocol-hero"><ol class="steps">'
-        + ''.join(f'<li><p>Step {n}</p></li>' for n in range(1, 6)) + '</ol></div>{body}'
-        '<script type="module" src="/_astro/protocol-scene.js"></script></body></html>')
-HOME_CSS = ".live .steps p { display: none; }\n"
+        '<link rel="stylesheet" href="/_astro/home.css"></head><body><section class="ether"><ol class="story">'
+        + ''.join(f'<li class="card">Step {n}</li>' for n in range(1, 4)) + '</ol></section>{body}'
+        '<script type="module" src="/_astro/ether-scene.js"></script></body></html>')
+HOME_CSS = ".live .card { opacity: .5; }\n"
 # A stand-in for the scene: only with WebGL does it mark itself drawn, in the motion mode the
-# browser asks for, and switch the step bar on.
-SCENE = ("const h = document.querySelector('.protocol-hero'); const r = matchMedia('(prefers-reduced-motion: reduce)').matches;"
+# browser asks for, and switch the story to the scene.
+SCENE = ("const h = document.querySelector('.ether'); const r = matchMedia('(prefers-reduced-motion: reduce)').matches;"
          " const gl = document.createElement('canvas').getContext('webgl');"
-         " if (h && gl) { h.dataset.motion = r ? 'reduced' : 'full'; h.dataset.step = r ? '4' : '1'; h.dataset.ready = 'true';"
+         " if (h && gl) { h.dataset.motion = r ? 'reduced' : 'full'; h.dataset.phase = r ? 'reply' : 'rest'; h.dataset.ready = 'true';"
          " h.classList.add('live'); }\n")
 DOCS = ('<!doctype html><html><head><title>Docs</title></head><body><div data-docs-search><ol class="results"></ol></div>'
         '<article class="doc"><pre><code>agent-inbox pair invite</code></pre></article>'
@@ -44,15 +44,15 @@ CASES = {
                                  1, "docs/index.html: the rendered page does not carry its own title"),
     "deferred code not loaded": ({"index.html": '<!doctype html><html><head><title>Home</title></head><body></body></html>'},
                                  1, "deferred scene code was not loaded"),
-    "scene that does not draw": ({"_astro/protocol-scene.js": "export {};\n"}, 1, "index.html: the protocol scene did not draw"),
-    "reduced motion ignored": ({"_astro/protocol-scene.js": SCENE.replace("const r = matchMedia", "const r = false && matchMedia")},
-                               1, "index.html with reduced motion: the protocol scene ran with motion 'full'"),
+    "scene that does not draw": ({"_astro/ether-scene.js": "export {};\n"}, 1, "index.html: the sky scene did not draw"),
+    "reduced motion ignored": ({"_astro/ether-scene.js": SCENE.replace("const r = matchMedia", "const r = false && matchMedia")},
+                               1, "index.html with reduced motion: the sky scene ran with motion 'full'"),
     "page wider than a phone": ({"index.html": HOME.format(body='<div style="width:600px">wide</div>')},
                                 1, "index.html at 390 px: the page's own width was 608 px, not 390"),
-    "step bar on without WebGL": ({"_astro/protocol-scene.js": SCENE.replace("if (h && gl)", "if (h)")},
-                                  1, "index.html without WebGL: the step bar switched on although the scene could not start"),
-    "captions hidden without WebGL": ({"_astro/home.css": HOME_CSS + ".steps li:nth-child(n+2) p { display: none; }\n"},
-                                      1, "index.html without WebGL: 1 of the 5 step captions are visible"),
+    "story switched without WebGL": ({"_astro/ether-scene.js": SCENE.replace("if (h && gl)", "if (h)")},
+                                  1, "index.html without WebGL: the story switched to the scene although it could not start"),
+    "cards hidden without WebGL": ({"_astro/home.css": HOME_CSS + ".story li:nth-child(n+2) { display: none; }\n"},
+                                   1, "index.html without WebGL: 1 of the 3 story cards are visible"),
     # Docs search and copy: a leak that happens only in search mode, a search box without an
     # index, and copy buttons that write something else than the code.
     "search-mode leak": ({"docs/index.html": DOCS, "docs/search.json": "[]",
@@ -80,7 +80,7 @@ HEADER_CASES = {
 
 
 def site(root, overrides):
-    files = {"index.html": HOME.format(body="<p>home</p>"), "_astro/protocol-scene.js": SCENE, "_astro/home.css": HOME_CSS,
+    files = {"index.html": HOME.format(body="<p>home</p>"), "_astro/ether-scene.js": SCENE, "_astro/home.css": HOME_CSS,
              "docs/index.html": '<!doctype html><html><head><title>Docs</title></head><body><p>docs</p></body></html>'}
     files.update(overrides)
     for rel, text in files.items():

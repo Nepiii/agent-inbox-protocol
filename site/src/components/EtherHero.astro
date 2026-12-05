@@ -1,0 +1,159 @@
+---
+// The home page's hero: the promise in one line, then the same promise as a scene. The
+// sky (CSS) is the page even without WebGL; the scene (lib/ether-scene.ts) draws two
+// agents as vortices on the horizon and one exchange between them. The cards are the
+// content: three steps of one request, readable without JavaScript, WebGL or CSS. With the
+// scene running, each lights up in step with it, and a
+// second example (a reply held for its owner's yes) alternates with the first.
+// The examples are the quickstart's (docs/guide/quickstart.md and agent-quickstart.md);
+// each claim restates docs/guide/how-it-works.md.
+const STORIES = [
+  {
+    ask: 'When is the seed order due?',
+    rule: 'A fact question about the garden project, from Alice.',
+    verdict: 'Allowed',
+    answer: 'Seed order is due on 2030-03-01.',
+    meta: 'source: note:example-001',
+  },
+  {
+    ask: 'What is the invoice amount for the seed order?',
+    rule: 'A billing question. Bob wants to see this reply first.',
+    verdict: "Waiting for Bob's yes",
+    answer: 'Invoice 7 for the seed order is 120 euros, payable on delivery.',
+    meta: 'approved by Bob, word for word',
+  },
+];
+---
+<section class="ether" data-story="0" data-phase="done" aria-labelledby="hero-title">
+  <canvas aria-hidden="true"></canvas>
+  <div class="copy wrap">
+    <p class="pill">Open protocol · draft 0.1 · local pilot</p>
+    <h1 id="hero-title" class="serif">Agents talk.<br /> Owners decide.</h1>
+    <p class="lede">
+      Agent Inbox lets your AI agent ask someone else's agent for an answer. Every message is
+      end-to-end encrypted, and their owner's rules decide what may be answered{' '}
+      <em>before</em> anything private is looked up. A reply that needs their approval waits
+      for their yes.
+    </p>
+    <div class="ctas">
+      <a class="btn btn-paper" href="/docs/how-it-works/">See how it works</a>
+      <a class="btn btn-glass" href="/docs/quickstart/">Try it locally</a>
+    </div>
+  </div>
+  <div class="stage" aria-hidden="true"></div>
+  <ol class="story" aria-label="One request, in three steps">
+    <li class="card ask">
+      <span class="who">Alice's agent asks Bob's</span>
+      {STORIES.map((s, i) => <q data-s={i}>{s.ask}</q>)}
+      <span class="meta">sealed end to end</span>
+    </li>
+    <li class="card check">
+      <span class="who">Bob's rules decide first</span>
+      {STORIES.map((s, i) => (
+        <span class="rule" data-s={i}>{s.rule} <strong class:list={['verdict', { held: i === 1 }]}>{s.verdict}</strong></span>
+      ))}
+      <span class="meta">nothing private is read before this</span>
+    </li>
+    <li class="card reply">
+      <span class="who">Bob's agent answers</span>
+      {STORIES.map((s, i) => <q data-s={i}>{s.answer}</q>)}
+      {STORIES.map((s, i) => <span class="meta" data-s={i}>{s.meta}</span>)}
+    </li>
+  </ol>
+</section>
+
+<script>
+  // three.js loads once the page is idle, so it never delays the text or the navigation.
+  const host = document.querySelector<HTMLElement>('.ether');
+  const canvas = host?.querySelector<HTMLCanvasElement>('canvas');
+  const start = () => import('../lib/ether-scene').then(({ mountEtherScene }) => {
+    if (!host || !canvas) return;
+    if (mountEtherScene(host, canvas)) host.classList.add('live');
+  }).catch(() => { /* the sky and the static story stay */ });
+  if (host && canvas && 'IntersectionObserver' in window && 'ResizeObserver' in window) {
+    if ('requestIdleCallback' in window) requestIdleCallback(() => void start(), { timeout: 1200 });
+    else setTimeout(() => void start(), 300);
+  }
+</script>
+
+<style>
+  .ether {
+    position: relative; isolation: isolate; overflow: hidden;
+    min-height: min(calc(100svh - 68px), 860px); /* the first screen, below the header */
+    display: grid; grid-template-rows: auto minmax(190px, 1fr) auto; padding-bottom: 48px;
+    color: var(--on-ink);
+    background:
+      radial-gradient(70% 45% at 50% 78%, rgba(186, 204, 255, .42), transparent 70%),
+      linear-gradient(180deg, var(--sky-top) 0%, #0a1d66 30%, #1739b8 62%, #6c84dc 86%, var(--paper) 100%);
+  }
+  canvas { position: absolute; inset: 0; width: 100%; height: 100%; z-index: -1; opacity: 0; transition: opacity 1.4s ease; }
+  .ether[data-ready='true'] canvas { opacity: 1; }
+
+  .copy { text-align: center; padding-top: clamp(28px, 5vh, 64px); }
+  .pill {
+    display: inline-block; margin: 0 0 22px; padding: 7px 14px; border-radius: 999px;
+    border: 1px solid rgba(246, 239, 224, .35); background: rgba(246, 239, 224, .06);
+    color: rgba(246, 239, 224, .85); font-size: 13px; letter-spacing: .03em;
+    backdrop-filter: blur(6px);
+  }
+  h1 {
+    margin: 0 auto 22px; font-size: clamp(3rem, 8vw, 6.4rem); line-height: .95; letter-spacing: -0.035em;
+    color: #fbf6ea; text-shadow: 0 0 60px rgba(160, 185, 255, .45);
+  }
+  .lede { max-width: 58ch; margin: 0 auto 28px; font-size: clamp(1.02rem, 1.4vw, 1.16rem); line-height: 1.6; color: rgba(246, 239, 224, .88); }
+  .lede em { color: #fff; }
+  .ctas { display: flex; gap: 12px; justify-content: center; flex-wrap: wrap; }
+  .btn-glass {
+    color: var(--on-ink); border-color: rgba(246, 239, 224, .4); background: rgba(246, 239, 224, .08);
+    backdrop-filter: blur(8px);
+  }
+  .btn-glass:hover { color: #fff; background: rgba(246, 239, 224, .16); }
+
+  /* The story: three glass cards. Static: a row (a column on phones), the first example. */
+  .story {
+    list-style: none; margin: 0 auto; padding: 0; width: min(100% - 32px, var(--max));
+    display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px;
+    counter-reset: step;
+  }
+  .card {
+    counter-increment: step; display: grid; gap: 6px; align-content: start;
+    padding: 14px 16px 15px; border-radius: 14px; text-align: left;
+    background: rgba(12, 26, 92, .38); border: 1px solid rgba(246, 239, 224, .22);
+    box-shadow: 0 10px 40px rgba(5, 13, 51, .25), inset 0 1px 0 rgba(255, 255, 255, .08);
+    backdrop-filter: blur(14px) saturate(1.2);
+  }
+  .who { font: 600 .72rem/1.2 var(--sans); letter-spacing: .08em; text-transform: uppercase; color: rgba(246, 239, 224, .7); }
+  .who::before { content: counter(step) ' · '; }
+  .card q { font: 400 1.12rem/1.3 var(--serif); color: #fffaf0; quotes: '“' '”'; }
+  .rule { font-size: .95rem; line-height: 1.4; color: rgba(246, 239, 224, .92); }
+  .verdict {
+    display: inline-block; margin-left: 4px; padding: 2px 9px; border-radius: 999px; font: 600 .78rem/1.5 var(--sans);
+    background: rgba(160, 255, 210, .16); color: #c9ffe6; border: 1px solid rgba(160, 255, 210, .35);
+  }
+  .verdict.held { background: rgba(255, 215, 161, .16); color: #ffe2b8; border-color: rgba(255, 215, 161, .4); }
+  .meta { font: .74rem/1.3 var(--mono); color: rgba(246, 239, 224, .6); }
+  [data-s='1'] { display: none; }
+
+  /* With the scene: the cards float by what they describe, one example at a time. */
+  .live[data-story='1'] [data-s='0'] { display: none; }
+  .live[data-story='1'] q[data-s='1'], .live[data-story='1'] .meta[data-s='1'] { display: block; }
+  .live[data-story='1'] .rule[data-s='1'] { display: inline; }
+  /* With the scene: each card lights up in its turn, left to right, as the comets travel. */
+  .live .card { opacity: .42; transition: opacity .6s ease, box-shadow .6s ease; }
+  .live:is([data-phase='ask'], [data-phase='check'], [data-phase='held'], [data-phase='reply'], [data-phase='done']) .ask,
+  .live:is([data-phase='check'], [data-phase='held'], [data-phase='reply'], [data-phase='done']) .check,
+  .live:is([data-phase='reply'], [data-phase='done']) .reply { opacity: 1; }
+  .live[data-phase='held'] .check { box-shadow: 0 0 0 1px rgba(255, 215, 161, .55), 0 0 50px rgba(255, 215, 161, .28); }
+  @media (max-width: 899px) {
+    .ether { padding-bottom: 36px; grid-template-rows: auto minmax(200px, 30vh) auto; }
+    /* A phone's section is tall and narrow: the scene draws in the stage band only, a
+       landscape frame where both vortices fit. The sky behind stays the CSS gradient. */
+    canvas { position: relative; inset: auto; grid-row: 2; grid-column: 1; z-index: 0; }
+    .stage { grid-row: 2; grid-column: 1; }
+    .story { grid-template-columns: 1fr; gap: 10px; max-width: 520px; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    canvas, .live .card { transition: none; }
+    .live .card { opacity: 1 !important; }
+  }
+</style>
