@@ -809,7 +809,9 @@ async fn run_with_extras<R: AsyncBufRead + Unpin, W: Write + Clone + 'static>(
                         // SAFETY: `copy` was just made here and is owned by nothing else.
                         let mut stderr =
                             unsafe { <std::fs::File as std::os::fd::FromRawFd>::from_raw_fd(copy) };
-                        std::thread::spawn(move || {
+                        // A thread that cannot be made is no reason not to start: the
+                        // error is dropped, and with it the copy and the line.
+                        let _ = std::thread::Builder::new().spawn(move || {
                             use std::io::Write as _;
                             let _ = stderr.write_all(line.as_bytes());
                         });

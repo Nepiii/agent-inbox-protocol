@@ -1284,26 +1284,21 @@ fn wait_line(
 
 /// A pipe for a child's standard error that is already full (its buffer filled before
 /// the child starts, and never read) or already closed (its read end gone). Both ends are
-/// close-on-exec; the child gets the write end as its descriptor 2.
-fn stderr_pipe(full: bool) -> (std::fs::File, Option<std::fs::File>) {
-    use std::os::fd::FromRawFd;
-    let mut fds = [0; 2];
-    // SAFETY: `fds` has room for the two descriptors.
-    assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
-    // SAFETY: both descriptors were just made here and are owned by nothing else.
-    let (read, write) = unsafe {
-        (
-            std::fs::File::from_raw_fd(fds[0]),
-            std::fs::File::from_raw_fd(fds[1]),
-        )
-    };
+/// close-on-exec (as `std::io::pipe` makes them); the child gets the write end as its
+/// descriptor 2.
+fn stderr_pipe(full: bool) -> (std::io::PipeWriter, Option<std::io::PipeReader>) {
+    use std::os::fd::AsRawFd;
+    let (read, write) = std::io::pipe().unwrap();
     if !full {
         drop(read);
         return (write, None);
     }
-    // SAFETY: plain flag changes on a descriptor owned here.
-    let flags = unsafe { libc::fcntl(fds[1], libc::F_GETFL) };
-    unsafe { libc::fcntl(fds[1], libc::F_SETFL, flags | libc::O_NONBLOCK) };
+    let fd = write.as_raw_fd();
+    // SAFETY: plain flag reads and changes on a descriptor owned here, each checked.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    assert!(flags >= 0, "F_GETFL: {}", std::io::Error::last_os_error());
+    let set = unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) };
+    assert_eq!(set, 0, "F_SETFL: {}", std::io::Error::last_os_error());
     let mut w = &write;
     // Large writes first; a write of 4096 bytes is all or nothing, so up to 4095 bytes
     // may still be free: those are filled one at a time, until not one more fits.
@@ -1311,16 +1306,38 @@ fn stderr_pipe(full: bool) -> (std::fs::File, Option<std::fs::File>) {
     while std::io::Write::write(&mut w, &chunk).is_ok() {}
     while std::io::Write::write(&mut w, b"x").is_ok() {}
     // Blocking again, as a pipe nobody reads is to its writer.
-    unsafe { libc::fcntl(fds[1], libc::F_SETFL, flags) };
+    let set = unsafe { libc::fcntl(fd, libc::F_SETFL, flags) };
+    assert_eq!(set, 0, "F_SETFL: {}", std::io::Error::last_os_error());
     (write, Some(read))
+}
+
+/// Waits, at most the usual bound, until the owner loop behind `socket` answers an agent:
+/// an `inbox_grants` call through the bridge, answered with the (empty) grant list. Only
+/// the owner loop answers it, so it is running. The socket may not be there, or not yet
+/// listening, when this starts; each try is a new bridge.
+fn owner_loop_answers(socket: &Path) {
+    let start = std::time::Instant::now();
+    loop {
+        let reply = Mcp::start(socket, my_uid()).tool("inbox_grants", serde_json::json!({}));
+        if reply.get("grants").is_some() {
+            assert_eq!(reply["grants"], serde_json::json!([]), "{reply}");
+            return;
+        }
+        assert!(
+            start.elapsed() < common::process::WAIT,
+            "the owner loop did not answer; last reply: {reply}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
 }
 
 /// Without a controlling terminal, `run` serving an agent endpoint still says that the
 /// agent runs with no isolation: on standard error, which `--json` keeps free of anything
 /// but objects. With `--json`, one JSON object with exactly `warning` and `text` (what
 /// `--help --json` declares); without it, the plain line. Standard output carries no
-/// owner text with `--json`. Both runs are stopped with SIGTERM, cleanly. (With a
-/// terminal the warning is on the terminal, as the other tests here show.)
+/// owner text with `--json`. Each run is stopped with SIGTERM only once its owner loop
+/// has answered an agent, and must stop cleanly. (With a terminal the warning is on the
+/// terminal, as the other tests here show.)
 #[test]
 fn a_headless_run_warns_of_no_isolation_on_standard_error() {
     let root = scratch("cli-headless");
@@ -1368,6 +1385,7 @@ fn a_headless_run_warns_of_no_isolation_on_standard_error() {
         let out = collect(child.stdout.take().unwrap());
         let err = collect(child.stderr.take().unwrap());
         wait_line(&err, "warning", |l| l.contains(WARNING));
+        owner_loop_answers(&socket);
         stop(&mut child, if json { "run --json" } else { "run" });
         let err = err.lock().unwrap().clone();
         let lines: Vec<&str> = err.lines().filter(|l| !l.trim().is_empty()).collect();
@@ -1386,10 +1404,10 @@ fn a_headless_run_warns_of_no_isolation_on_standard_error() {
     }
 
     // Standard error that nobody reads (full) or that is closed: the warning is best
-    // effort, and run starts and stops as usual. The evidence is the stop: SIGTERM ends a
-    // started owner loop cleanly (exit 0, socket removed). A start held up by a blocked
-    // write never reaches the loop, and the signal then ends the program at once (exit
-    // 143, socket left); a write that panicked would end it with an error.
+    // effort, and run starts and stops as usual. The evidence is the owner loop answering
+    // an agent, then the stop: SIGTERM ends a started owner loop cleanly (exit 0, socket
+    // removed). A start held up by a blocked write never reaches the loop, so no answer
+    // comes; a write that panicked would end the program with an error.
     for (case, full) in [("full", true), ("closed", false)] {
         let (stderr, keep) = stderr_pipe(full);
         let mut child = alice
@@ -1399,8 +1417,8 @@ fn a_headless_run_warns_of_no_isolation_on_standard_error() {
             .stderr(Stdio::from(stderr))
             .spawn()
             .unwrap();
-        let out = collect(child.stdout.take().unwrap());
-        wait_line(&out, "running", |l| l.contains("agent-inbox is running."));
+        let _out = collect(child.stdout.take().unwrap());
+        owner_loop_answers(&socket);
         stop(&mut child, &format!("run with standard error {case}"));
         drop(keep);
     }
