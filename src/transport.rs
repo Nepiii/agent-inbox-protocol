@@ -37,17 +37,24 @@ impl std::fmt::Debug for TransportError {
     }
 }
 
-/// The most bytes of one relay response the agent reads, error responses included. A
-/// response that says or turns out to be longer is refused as [`TransportError::TooLarge`]
-/// before any of it is parsed. Normal responses are far smaller: across the test suites
+/// The most bytes of one relay response body the agent buffers for JSON parsing, for
+/// success and error statuses alike. A body declared longer is refused at once, and a
+/// streamed one as soon as the piece that crosses the limit arrives (that piece has been
+/// read by the HTTP client, but is not kept), as [`TransportError::TooLarge`] and before
+/// any JSON is parsed. This bounds what is buffered for parsing, not the bytes read from
+/// the connection or the HTTP client's own buffers. Normal responses are far smaller:
+/// across the test suites
 /// (3,338 calls, 2026-12-05) the largest was a `/sync` of about 12 KB, and a Matrix
 /// event is at most 64 KiB.
 pub const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 
-/// The longest one relay call may take, from sending the request to the last byte of the
-/// response. It is longer than the longest wait the agent asks the relay for (a `/sync`
-/// waits at most 60 seconds), so only a relay that stops answering, or answers too slowly,
-/// reaches it; the call then fails as [`TransportError::Unreachable`].
+/// How long the HTTP exchange of one relay call (sending the request and receiving the
+/// response) may take before it is given up on, if it has not already ended; the
+/// existing connect and idle-read timeouts can end it earlier. Preparing the request and
+/// parsing the JSON afterwards are not part of it. It is longer than the longest wait the
+/// agent asks the relay for (a `/sync` waits at most 60 seconds), so only a relay that
+/// stops answering, or answers too slowly, reaches it; the call then fails as
+/// [`TransportError::Unreachable`].
 pub const REQUEST_DEADLINE: std::time::Duration = std::time::Duration::from_secs(120);
 
 /// HTTP method subset the client uses.
@@ -157,8 +164,8 @@ impl Transport for HttpTransport {
         }
         let unreachable =
             |e: reqwest::Error| TransportError::Unreachable(e.without_url().to_string());
-        // The whole call, response body included, within the deadline; the body is read
-        // in pieces and refused as soon as it would pass the limit.
+        // The HTTP exchange, response body included, within the deadline; the body is
+        // buffered piece by piece and refused as soon as a piece would pass the limit.
         let exchange = async {
             let mut resp = req.send().await.map_err(unreachable)?;
             let status = resp.status().as_u16();
@@ -246,9 +253,10 @@ mod tests {
         written
     }
 
-    /// One response body is read only up to MAX_RESPONSE_BYTES, for any status: a larger
-    /// one is refused as it arrives (or at once, when its declared length is larger),
-    /// before any of it is parsed. One of exactly the limit is read and parsed.
+    /// At most MAX_RESPONSE_BYTES of one response body are buffered for parsing, for any
+    /// status: a larger body is refused once the piece that crosses the limit arrives (or
+    /// at once, when its declared length is larger), before any JSON is parsed. A body of
+    /// exactly the limit is buffered and parsed.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_response_body_is_read_only_up_to_the_limit() {
         let max = MAX_RESPONSE_BYTES as u64;
@@ -322,7 +330,9 @@ mod tests {
     }
 
     /// A relay that stops answering, or answers too slowly to finish within the deadline,
-    /// is given up on at the deadline, whatever it still sends: as unreachable.
+    /// is given up on at the deadline, whatever it still sends: as unreachable. The
+    /// trickling body stays far under the size limit, so this is the deadline, not the
+    /// size refusal.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_call_ends_at_its_deadline() {
         let deadline = std::time::Duration::from_secs(1);
