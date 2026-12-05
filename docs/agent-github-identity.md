@@ -31,4 +31,4 @@ the owner's personal account. This page says what that would change and what it 
 - **Review independence is not enforced.** All agents run as one operating-system user on one machine, so any of them could ask the broker for the reviewer's token. What the Apps add is a clear record: every push, merge and review status is attributed to an App, not to the owner. Separating the reviewer, with its own OS account and nothing the builders can reach, is a later decision for the owner.
 - **One App for the lead and the builders.** GitHub cannot tell them apart; who merges is the team's policy.
 
-The synthetic tests are `scripts/github-app-test.py`: a throwaway key, a stub of GitHub's token endpoint, and real `git` runs.
+The synthetic tests are `scripts/github-app-test.py`: a throwaway key, a stub of GitHub's token endpoint, and real `git` runs. The installer's token placement (`--token agents|review`, read from the terminal without echo, written only as a new private file the broker owns) is tested by `scripts/github-app-broker-install-test.sh`.
