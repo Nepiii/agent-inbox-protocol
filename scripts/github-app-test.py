@@ -38,6 +38,9 @@ CONFIG = {"api": broker.API, "repo_id": REPO_ID, "apps": {
     "agents": {"app_id": 111, "installation_id": 2221, "infisical": {"project_id": "p", "environment": "prod", "path": "/github-apps/agents"}},
     "review": {"app_id": 333, "installation_id": 4441, "infisical": {"project_id": "p", "environment": "prod", "path": "/github-apps/review"}}}}
 FAKE_TOKEN = "ghs_" + "A" * 36
+# PEM-shaped non-keys for the refusal tests, built at run time so that this file carries no
+# private-key block (the secret scan rightly refuses one).
+BEGIN, END = "-----BEGIN " + "PRIVATE KEY-----\n", "-----END " + "PRIVATE KEY-----\n"
 
 
 class Stub(http.server.BaseHTTPRequestHandler):
@@ -133,7 +136,7 @@ class BrokerTest(unittest.TestCase):
                 mint("agents", mode)
 
     def test_oversized_key_refused_before_signing(self):
-        big = "-----BEGIN PRIVATE KEY-----\n" + ("A" * 64 + "\n") * 300 + "-----END PRIVATE KEY-----\n"
+        big = BEGIN + ("A" * 64 + "\n") * 300 + END
         with self.assertRaisesRegex(broker.Refused, "larger than any RSA key"):
             broker.signed_jwt(111, big)
 
@@ -152,7 +155,7 @@ class BrokerTest(unittest.TestCase):
         """Review's reproduction: a PEM-shaped 5,055-byte non-key, larger than the pipe, must be
         refused promptly, not hang in the key write."""
         import time as _t
-        junk = "-----BEGIN PRIVATE KEY-----\n" + ("QUFB" * 16 + "\n") * 75 + "-----END PRIVATE KEY-----\n"
+        junk = BEGIN + ("QUFB" * 16 + "\n") * 75 + END
         self.assertGreater(len(junk), 4096)
         real, tiny = self.small_pipes()
         broker.os.pipe = tiny
