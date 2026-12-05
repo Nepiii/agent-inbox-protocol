@@ -7,7 +7,7 @@ name: release
 #   together with the owner gate (docs/release-procedure.md, "Before release is enabled"):
 #   a repository rule blocking the creation of version tags for everyone, lifted only by
 #   the owner to tag an approved candidate, and a check in plan that the tagged commit has
-#   a green dry run. Once enabled, a pushed version tag will produce the three programs,
+#   a green dry run. Once enabled, a pushed version tag will produce the four programs,
 #   SHA256SUMS, build provenance attestations and a DRAFT release, visible only to the
 #   repository's writers until it is published by hand.
 # - Every run now is a dry run: the same builds and checks, with nothing uploaded,
@@ -163,7 +163,11 @@ jobs:
       - name: SHA-256 of the tar
         id: tar
         run: |
-          sum="$(sha256sum target/linux-artifact/agent-inbox-linux-x86_64.tar | cut -d' ' -f1)"
+          set -euo pipefail
+          tar=target/linux-artifact/agent-inbox-linux-x86_64.tar
+          [ -f "$tar" ] && [ ! -L "$tar" ] || { echo "$tar is missing" >&2; exit 1; }
+          sum="$(sha256sum "$tar" | cut -d' ' -f1)"
+          [[ "$sum" =~ ^[0-9a-f]{64}$ ]] || { echo "not a SHA-256 of $tar: '$sum'" >&2; exit 1; }
           echo "agent-inbox-linux-x86_64.tar sha256: $sum"
           echo "sha256=$sum" >> "$GITHUB_OUTPUT"
 
@@ -234,7 +238,11 @@ jobs:
       - name: SHA-256 of the tar
         id: tar
         run: |
-          sum="$(sha256sum target/linux-musl-artifact/agent-inbox-linux-x86_64-musl.tar | cut -d' ' -f1)"
+          set -euo pipefail
+          tar=target/linux-musl-artifact/agent-inbox-linux-x86_64-musl.tar
+          [ -f "$tar" ] && [ ! -L "$tar" ] || { echo "$tar is missing" >&2; exit 1; }
+          sum="$(sha256sum "$tar" | cut -d' ' -f1)"
+          [[ "$sum" =~ ^[0-9a-f]{64}$ ]] || { echo "not a SHA-256 of $tar: '$sum'" >&2; exit 1; }
           echo "agent-inbox-linux-x86_64-musl.tar sha256: $sum"
           echo "sha256=$sum" >> "$GITHUB_OUTPUT"
 
@@ -244,6 +252,69 @@ jobs:
         with:
           name: linux-x86_64-musl
           path: target/linux-musl-artifact/agent-inbox-linux-x86_64-musl.tar
+          if-no-files-found: error
+          retention-days: 1
+
+  # The same for Linux on 64-bit Arm (aarch64): the same scripts on GitHub's Arm image of
+  # the same Ubuntu 22.04 (glibc 2.35), so the same glibc floor applies.
+  linux-aarch64:
+    name: linux aarch64 (tests, release build, checks, tar)
+    needs: plan
+    runs-on: ubuntu-22.04-arm
+    timeout-minutes: 45
+    outputs:
+      tar_sha256: ${{ steps.tar.outputs.sha256 }}
+    steps:
+      - name: Check out the exact commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.plan.outputs.commit }}
+          persist-credentials: false
+
+      - name: Set up pinned Python (as in ci.yml; this image's own python3 is older)
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12.16"
+
+      # As in ci.yml: the test relay runs in a bubblewrap sandbox with no network (#47).
+      - name: Relay sandbox (bubblewrap from the runner's Ubuntu archive only)
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y --no-install-recommends bubblewrap
+          apt-cache policy bubblewrap
+          bwrap --version
+          if ! bwrap --unshare-all --ro-bind / / true; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+            bwrap --unshare-all --ro-bind / / true
+          fi
+
+      - name: Agent tests on that commit (scripts/rust-check.sh)
+        env:
+          EXPECTED_HEAD: ${{ needs.plan.outputs.commit }}
+        run: scripts/rust-check.sh
+
+      - name: Release build, checks and tar (scripts/linux-release-check.sh)
+        env:
+          EXPECTED_HEAD: ${{ needs.plan.outputs.commit }}
+        run: scripts/linux-release-check.sh
+
+      - name: SHA-256 of the tar
+        id: tar
+        run: |
+          set -euo pipefail
+          tar=target/linux-artifact/agent-inbox-linux-aarch64.tar
+          [ -f "$tar" ] && [ ! -L "$tar" ] || { echo "$tar is missing" >&2; exit 1; }
+          sum="$(sha256sum "$tar" | cut -d' ' -f1)"
+          [[ "$sum" =~ ^[0-9a-f]{64}$ ]] || { echo "not a SHA-256 of $tar: '$sum'" >&2; exit 1; }
+          echo "agent-inbox-linux-aarch64.tar sha256: $sum"
+          echo "sha256=$sum" >> "$GITHUB_OUTPUT"
+
+      - name: Hand the tar to the release job (tag runs only; kept 1 day)
+        if: needs.plan.outputs.release == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: linux-aarch64
+          path: target/linux-artifact/agent-inbox-linux-aarch64.tar
           if-no-files-found: error
           retention-days: 1
 
@@ -271,7 +342,11 @@ jobs:
       - name: SHA-256 of the tar
         id: tar
         run: |
-          sum="$(shasum -a 256 target/macos-artifact/agent-inbox-macos-arm64.tar | cut -d' ' -f1)"
+          set -euo pipefail
+          tar=target/macos-artifact/agent-inbox-macos-arm64.tar
+          [ -f "$tar" ] && [ ! -L "$tar" ] || { echo "$tar is missing" >&2; exit 1; }
+          sum="$(shasum -a 256 "$tar" | cut -d' ' -f1)"
+          [[ "$sum" =~ ^[0-9a-f]{64}$ ]] || { echo "not a SHA-256 of $tar: '$sum'" >&2; exit 1; }
           echo "agent-inbox-macos-arm64.tar sha256: $sum"
           echo "sha256=$sum" >> "$GITHUB_OUTPUT"
 
@@ -287,7 +362,7 @@ jobs:
   # Dry runs end here, saying so.
   dry-run:
     name: dry run (nothing uploaded, attested or released)
-    needs: [plan, linux, linux-musl, macos]
+    needs: [plan, linux, linux-musl, linux-aarch64, macos]
     if: needs.plan.outputs.release != 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -297,20 +372,26 @@ jobs:
           COMMIT: ${{ needs.plan.outputs.commit }}
           LINUX: ${{ needs.linux.outputs.tar_sha256 }}
           LINUX_MUSL: ${{ needs.linux-musl.outputs.tar_sha256 }}
+          LINUX_ARM: ${{ needs.linux-aarch64.outputs.tar_sha256 }}
           MACOS: ${{ needs.macos.outputs.tar_sha256 }}
         run: |
-          echo "dry run of $COMMIT: all three programs built and checked."
+          set -euo pipefail
+          for v in LINUX LINUX_MUSL LINUX_ARM MACOS; do
+            [[ "${!v}" =~ ^[0-9a-f]{64}$ ]] || { echo "$v: not a SHA-256 from its build job: '${!v}'" >&2; exit 1; }
+          done
+          echo "dry run of $COMMIT: all four programs built and checked."
           echo "agent-inbox-linux-x86_64.tar sha256: $LINUX"
           echo "agent-inbox-linux-x86_64-musl.tar sha256: $LINUX_MUSL"
+          echo "agent-inbox-linux-aarch64.tar sha256: $LINUX_ARM"
           echo "agent-inbox-macos-arm64.tar sha256: $MACOS"
           echo "skipped: artifact upload, SHA256SUMS, provenance attestation, draft release"
 
-  # The only job that writes. It checks the three tars against the SHA-256 their build jobs
-  # printed, names them with the version, writes SHA256SUMS, attests all three, and creates
+  # The only job that writes. It checks the four tars against the SHA-256 their build jobs
+  # printed, names them with the version, writes SHA256SUMS, attests all four, and creates
   # a draft release. It runs no code from the repository except reading the release notes.
   release:
     name: release (checksums, provenance attestation, draft release)
-    needs: [plan, linux, linux-musl, macos]
+    needs: [plan, linux, linux-musl, linux-aarch64, macos]
     if: needs.plan.outputs.release == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -327,7 +408,7 @@ jobs:
           sparse-checkout: docs/releases
           sparse-checkout-cone-mode: false
 
-      - name: Download the three tars
+      - name: Download the four tars
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: built
@@ -337,21 +418,30 @@ jobs:
           TAG: ${{ needs.plan.outputs.tag }}
           LINUX: ${{ needs.linux.outputs.tar_sha256 }}
           LINUX_MUSL: ${{ needs.linux-musl.outputs.tar_sha256 }}
+          LINUX_ARM: ${{ needs.linux-aarch64.outputs.tar_sha256 }}
           MACOS: ${{ needs.macos.outputs.tar_sha256 }}
         run: |
           set -euo pipefail
-          check() { [ "$(sha256sum "$1" | cut -d' ' -f1)" = "$2" ] || { echo "$1 is not what its build job made" >&2; exit 1; }; }
+          check() {
+            local actual
+            [[ "$2" =~ ^[0-9a-f]{64}$ ]] || { echo "$1: not a SHA-256 from its build job: '$2'" >&2; exit 1; }
+            [ -f "$1" ] && [ ! -L "$1" ] || { echo "$1 is missing" >&2; exit 1; }
+            actual="$(sha256sum "$1" | cut -d' ' -f1)" || { echo "$1 could not be hashed" >&2; exit 1; }
+            [ "$actual" = "$2" ] || { echo "$1 is not what its build job made" >&2; exit 1; }
+          }
           check built/linux-x86_64/agent-inbox-linux-x86_64.tar "$LINUX"
           check built/linux-x86_64-musl/agent-inbox-linux-x86_64-musl.tar "$LINUX_MUSL"
+          check built/linux-aarch64/agent-inbox-linux-aarch64.tar "$LINUX_ARM"
           check built/macos-arm64/agent-inbox-macos-arm64.tar "$MACOS"
           mkdir dist
           cp built/linux-x86_64/agent-inbox-linux-x86_64.tar "dist/agent-inbox-$TAG-linux-x86_64.tar"
           cp built/linux-x86_64-musl/agent-inbox-linux-x86_64-musl.tar "dist/agent-inbox-$TAG-linux-x86_64-musl.tar"
+          cp built/linux-aarch64/agent-inbox-linux-aarch64.tar "dist/agent-inbox-$TAG-linux-aarch64.tar"
           cp built/macos-arm64/agent-inbox-macos-arm64.tar "dist/agent-inbox-$TAG-macos-arm64.tar"
           (cd dist && sha256sum agent-inbox-*.tar > SHA256SUMS)
           cat dist/SHA256SUMS
 
-      - name: Build provenance attestation for the three tars
+      - name: Build provenance attestation for the four tars
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: dist/agent-inbox-*.tar

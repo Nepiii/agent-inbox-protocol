@@ -44,7 +44,8 @@ ROOT = Path(__file__).resolve().parent.parent
 OUTPUT = ROOT / "THIRD-PARTY-NOTICES"
 TEXTS = ROOT / "scripts" / "notices"
 # The targets the release programs are built for (.github/workflows/release.yml).
-TARGETS = ("x86_64-unknown-linux-gnu", "x86_64-unknown-linux-musl", "aarch64-apple-darwin")
+TARGETS = ("x86_64-unknown-linux-gnu", "x86_64-unknown-linux-musl", "aarch64-unknown-linux-gnu",
+           "aarch64-apple-darwin")
 # The static Linux build (x86_64-unknown-linux-musl) links the musl C library that the Rust
 # toolchain ships for that target (its self-contained libc.a). Rust 1.100.1 builds it from
 # musl 1.2.5 (rust-lang/rust, src/ci/docker/scripts/musl.sh at that tag). Another toolchain
