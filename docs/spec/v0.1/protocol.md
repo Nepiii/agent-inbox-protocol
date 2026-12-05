@@ -284,8 +284,7 @@ pilot and not a compatibility commitment (decision Q1). Its `content` is:
 A receiver checks these after it has decrypted and decoded the event, and before it builds
 the question, matches it, keeps it or shows it, and before any rule or fact is
 consulted; anything over them is malformed (8.2): a request gets the uniform refusal,
-and a reply is dropped and never answered. The decoded event itself is bounded by the
-transport (an event is at most 64 KiB in Matrix). Characters are Unicode scalar values.
+and a reply is dropped and never answered. Characters are Unicode scalar values.
 
 | What | Limit |
 |---|---|
