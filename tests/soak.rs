@@ -76,14 +76,119 @@ fn soak_grant(a: &mut Running, at: &mut usize, asks: u32) -> String {
         .to_owned()
 }
 
+/// How often the processes are sampled during the run.
+const SAMPLE_EVERY: std::time::Duration = std::time::Duration::from_secs(30);
+/// The baseline is the first sample taken at least this long after the start: by then
+/// every process has done each kind of work at least once.
+const WARM_UP: std::time::Duration = std::time::Duration::from_secs(30);
+/// A run shorter than this cannot have a warm baseline distinct from its final sample.
+const MIN_COMPARED_SECS: u64 = 60;
+
+/// Resident memory (KiB), open descriptors and, of those, sockets, per process.
+type Sample = (u64, usize, usize);
+
+/// The report and the samples of one run.
+struct Recorder {
+    out: String,
+    report: PathBuf,
+    times: Vec<u128>,
+    samples: Vec<(std::time::Duration, Vec<Sample>)>,
+}
+
+impl Recorder {
+    /// Samples every process, with the answer times since the last sample, and writes
+    /// the report so far.
+    #[cfg(target_os = "linux")]
+    fn sample(
+        &mut self,
+        elapsed: std::time::Duration,
+        asks: u64,
+        answered: u64,
+        pids: &[(&str, u32)],
+        kind: &str,
+    ) {
+        self.times.sort_unstable();
+        let times = &self.times;
+        let pct = |q: f64| {
+            times
+                .get(((times.len() as f64 - 1.0) * q) as usize)
+                .copied()
+                .unwrap_or(0)
+        };
+        let (p50, p95, max) = (pct(0.5), pct(0.95), times.last().copied().unwrap_or(0));
+        let mut row = Vec::new();
+        for (name, pid) in pids {
+            let s = sample(*pid).unwrap_or_else(|| panic!("{name} ({pid}) is gone"));
+            self.out.push_str(&format!(
+                "{},{asks},{answered},{name},{},{},{},{p50},{p95},{max},{kind}\n",
+                elapsed.as_secs(),
+                s.0,
+                s.1,
+                s.2
+            ));
+            row.push(s);
+        }
+        self.samples.push((elapsed, row));
+        std::fs::write(&self.report, &self.out).unwrap();
+        self.times.clear();
+    }
+}
+
+/// What grew too much from `base` to `end`, per process: descriptors or sockets by more
+/// than 4, resident memory past 1.5 times plus 16 MiB.
+fn growth_problems(names: &[&str], base: &[Sample], end: &[Sample]) -> Vec<String> {
+    let mut problems = Vec::new();
+    for (n, name) in names.iter().enumerate() {
+        let ((b_rss, b_fds, b_sockets), (e_rss, e_fds, e_sockets)) = (base[n], end[n]);
+        if e_fds > b_fds + 4 || e_sockets > b_sockets + 4 {
+            problems.push(format!(
+                "{name}: descriptors {b_fds}/{b_sockets} -> {e_fds}/{e_sockets}"
+            ));
+        }
+        if e_rss > b_rss * 3 / 2 + 16 * 1024 {
+            problems.push(format!(
+                "{name}: resident memory {b_rss} KiB -> {e_rss} KiB"
+            ));
+        }
+    }
+    problems
+}
+
+/// The growth rule's controls: growth seen only in the final sample trips it, for each
+/// measure; growth within the allowance, or none, does not.
+#[test]
+fn growth_only_at_the_end_trips_the_gate() {
+    let names = ["alice", "bob", "bridge"];
+    let base = [(16_000, 25, 6), (16_000, 20, 2), (5_000, 5, 2)];
+    assert!(growth_problems(&names, &base, &base).is_empty());
+    let within = [
+        (16_000 * 3 / 2 + 16 * 1024, 29, 10),
+        (16_000, 24, 6),
+        (5_000, 9, 6),
+    ];
+    assert!(growth_problems(&names, &base, &within).is_empty());
+    for (what, end) in [
+        (
+            "memory",
+            [(16_000 * 3 / 2 + 16 * 1024 + 1, 25, 6), base[1], base[2]],
+        ),
+        ("descriptors", [base[0], (16_000, 25, 2), base[2]]),
+        ("sockets", [base[0], base[1], (5_000, 5, 7)]),
+    ] {
+        let problems = growth_problems(&names, &base, &end);
+        assert_eq!(problems.len(), 1, "{what}: {problems:?}");
+    }
+}
+
 /// #49 step 2, a soak of the whole path: Alice's `run` serves an agent endpoint, an MCP
 /// client asks Bob through the bridge every `AGENT_INBOX_SOAK_PAUSE_MS` (default 2000) for
 /// `AGENT_INBOX_SOAK_SECS` (default 300), and Bob's `run` answers from synthetic facts,
 /// all over the local relay. Every 30 seconds the resident memory, open descriptors and
 /// sockets of both owners and the bridge are recorded with the answer times since the
-/// last sample, to `AGENT_INBOX_SOAK_REPORT` (default target/soak-report.csv). At the end
-/// it checks for growth: descriptors and sockets no more than at the first sample after
-/// warm-up plus 4, resident memory no more than 1.5 times it plus 16 MiB. Every answer
+/// last sample, to `AGENT_INBOX_SOAK_REPORT` (default target/soak-report.csv), and once
+/// more at the end (the row of kind `final`). Growth is checked from the first sample at
+/// least 30 seconds in to the final one (`growth_problems`); a run under a minute has no
+/// such pair and is reported as a smoke run. Every answer
 /// must be the fact. `AGENT_INBOX_SOAK_EP` may name a shorter endpoint directory. Built and
 /// run only with the `soak` feature (scripts/soak.sh).
 #[cfg(target_os = "linux")]
@@ -145,13 +250,17 @@ fn soak_the_owner_and_agent_loop() {
         ("bridge", mcp.process.child.id()),
     ];
 
-    let mut out =
-        String::from("elapsed_s,asks,answered,process,rss_kib,fds,sockets,p50_ms,p95_ms,max_ms\n");
+    let mut rec = Recorder {
+        out: String::from(
+            "elapsed_s,asks,answered,process,rss_kib,fds,sockets,p50_ms,p95_ms,max_ms,kind\n",
+        ),
+        report: report.clone(),
+        times: Vec::new(),
+        samples: Vec::new(),
+    };
     let mut grant = String::new();
     let mut grant_left = 0;
     let (mut asks, mut answered) = (0u64, 0u64);
-    let mut times: Vec<u128> = Vec::new();
-    let mut samples: Vec<Vec<(u64, usize, usize)>> = Vec::new();
     let started = std::time::Instant::now();
     let mut next_sample = std::time::Duration::ZERO;
     while started.elapsed() < std::time::Duration::from_secs(secs) {
@@ -193,57 +302,48 @@ fn soak_the_owner_and_agent_loop() {
             assert_eq!(answer["statements"][0]["text"], DEADLINE, "ask {asks}");
         }
         answered += 1;
-        times.push(asked_at.elapsed().as_millis());
+        rec.times.push(asked_at.elapsed().as_millis());
 
         if started.elapsed() >= next_sample {
-            times.sort_unstable();
-            let pct = |q: f64| {
-                times
-                    .get(((times.len() as f64 - 1.0) * q) as usize)
-                    .copied()
-                    .unwrap_or(0)
-            };
-            let (p50, p95, max) = (pct(0.5), pct(0.95), times.last().copied().unwrap_or(0));
-            let mut row = Vec::new();
-            for (name, pid) in pids {
-                let s = sample(pid).unwrap_or_else(|| panic!("{name} ({pid}) is gone"));
-                out.push_str(&format!(
-                    "{},{asks},{answered},{name},{},{},{},{p50},{p95},{max}\n",
-                    started.elapsed().as_secs(),
-                    s.0,
-                    s.1,
-                    s.2
-                ));
-                row.push(s);
-            }
-            samples.push(row);
-            std::fs::write(&report, &out).unwrap();
-            times.clear();
-            next_sample += std::time::Duration::from_secs(30);
+            rec.sample(started.elapsed(), asks, answered, &pids, "periodic");
+            next_sample += SAMPLE_EVERY;
         }
         std::thread::sleep(std::time::Duration::from_millis(pause_ms));
     }
-    std::fs::write(&report, &out).unwrap();
+    // The final sample, of the processes still running, with the answer times since the
+    // last periodic one: what the growth check compares.
+    rec.sample(started.elapsed(), asks, answered, &pids, "final");
     eprintln!(
         "soak: {asks} asks, {answered} answered in {:?}; report {}",
         started.elapsed(),
         report.display()
     );
 
-    // Growth, against the second sample (the first is taken before anything is warm).
-    let base = samples.get(1).unwrap_or(&samples[0]).clone();
-    let last = samples.last().unwrap();
-    for (n, (name, _)) in pids.iter().enumerate() {
-        let (b_rss, b_fds, b_sockets) = base[n];
-        let (l_rss, l_fds, l_sockets) = last[n];
-        assert!(
-            l_fds <= b_fds + 4 && l_sockets <= b_sockets + 4,
-            "{name}: descriptors {b_fds}/{b_sockets} -> {l_fds}/{l_sockets}"
-        );
-        assert!(
-            l_rss <= b_rss * 3 / 2 + 16 * 1024,
-            "{name}: resident memory {b_rss} KiB -> {l_rss} KiB"
-        );
+    // Growth: from the first sample taken once warm (WARM_UP in) to the final one. A run
+    // too short to have both, distinct, is a smoke run and says so.
+    let (end_at, end) = rec.samples.last().unwrap().clone();
+    match rec
+        .samples
+        .iter()
+        .find(|(at, _)| *at >= WARM_UP && *at < end_at)
+    {
+        Some((base_at, base)) => {
+            eprintln!(
+                "soak: growth from {}s to {}s",
+                base_at.as_secs(),
+                end_at.as_secs()
+            );
+            let names: Vec<&str> = pids.iter().map(|(n, _)| *n).collect();
+            let problems = growth_problems(&names, base, &end);
+            assert!(problems.is_empty(), "growth: {problems:?}");
+        }
+        None => {
+            assert!(
+                secs < MIN_COMPARED_SECS,
+                "a {secs}-second run has no warm sample before its final one"
+            );
+            eprintln!("soak: smoke run of {secs} s, too short to compare growth (needs {MIN_COMPARED_SECS} s)");
+        }
     }
 
     drop(mcp.process.stdin.take());

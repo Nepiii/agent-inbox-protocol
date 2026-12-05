@@ -30,6 +30,8 @@ export AGENT_INBOX_BIN="$CARGO_TARGET_DIR/release/agent-inbox"
 secs="${AGENT_INBOX_SOAK_SECS:-300}"
 report="$CARGO_TARGET_DIR/soak-report.csv"
 echo "== soak: ${secs} s on $(git rev-parse HEAD)"
+# A fresh report: what is printed below belongs to this run, or there is none.
+rm -f "$report"
 status=0
 AGENT_INBOX_SOAK_SECS="$secs" AGENT_INBOX_SOAK_REPORT="$report" \
   scripts/cargo.sh test --locked --features test-support,soak --test soak -- --nocapture \

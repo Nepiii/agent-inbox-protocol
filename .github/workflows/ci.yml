@@ -130,7 +130,8 @@ jobs:
   soak:
     name: soak (owner and agent loop, 5 minutes, release program)
     needs: ci
-    if: github.event_name != 'pull_request'
+    # Exactly those two events: not pull requests, and not a manual run either.
+    if: github.event_name == 'schedule' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
     runs-on: ubuntu-latest
     timeout-minutes: 40
     steps:
