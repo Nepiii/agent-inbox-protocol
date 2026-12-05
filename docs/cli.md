@@ -281,11 +281,12 @@ supported yet (#48), and a harness account other than yours is refused.
     to `/private/var`, and a path through a link is refused, as everywhere. Give its real
     path instead, for example `"$(realpath "$TMPDIR")/agent-inbox-alice"`, and check that
     the socket path fits 103 bytes.
-  - An access-control list can let others in whatever the mode says. So every directory
-    in the endpoint's path must have no access-control entry that allows anything.
-    Entries that only deny are accepted, such as the one a home directory has. Inspect
-    them with `ls -led`, read-only. If one allows, choose a new, dedicated short
-    directory under directories that pass. Don't change existing access-control lists.
+  - An access-control list can let others in whatever the mode says. So, besides the
+    owner and mode rules above, no directory in the endpoint's path, the endpoint
+    directory included, may have an access-control entry that allows anything. Entries
+    that only deny are accepted, such as the one a home directory has. Inspect them with
+    `ls -led`, read-only. If one allows, choose a new, dedicated short directory under
+    directories that pass. Don't change existing access-control lists.
 - Nothing is allowed until you `grant`. Every input value your agent chooses is sent to
   the peer, encrypted; an input's form limits its format, not its meaning.
 - The agent harness starts `agent-inbox bridge --socket <dir>/inbox.sock --owner-uid

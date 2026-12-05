@@ -271,7 +271,7 @@ fn no_access_granted(path: &Path) -> Result<(), String> {
 
     let refused = |folder: &Path, why: &str| {
         format!(
-            "{}: {why}; the endpoint directory and every directory above it must have no access-control entry that lets others in (see chmod -N)",
+            "{}: {why}; the endpoint directory and every directory above it must have no access-control entry that lets others in. Inspect them with ls -led, and choose a new, dedicated endpoint directory under directories that pass; don't change existing access-control lists",
             folder.display()
         )
     };

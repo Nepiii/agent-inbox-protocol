@@ -148,15 +148,22 @@ For the endpoint directory on a Mac:
 
 - `$XDG_RUNTIME_DIR` is usually not set. `$TMPDIR` goes through the `/var` link, and the
   endpoint refuses a path through a link. Use its real path.
-- The endpoint checks every directory in the path, not only its parent. Each must be
-  yours or root's, not writable by others, and have no access-control entry that allows
+- The endpoint directory itself must be yours and private (mode 700). `run` makes it
+  that way when it creates it.
+- The directories above it follow the rule in the
+  [command reference](../cli.md#an-ai-agent-asking-through-the-inbox): yours or root's,
+  and not writable by group or others (sticky directories such as `/tmp` are accepted).
+  The suggested path below passes these checks: CI on macOS serves an endpoint under
+  `$TMPDIR`'s real path.
+- On a Mac, no directory in the path may have an access-control entry that allows
   anything. Entries that only deny are fine, such as a home directory's.
-- Inspect, read-only. If a directory has an entry that allows, choose a new, dedicated
-  short directory under directories that pass. Don't change an existing directory's
-  access-control list.
+- Inspect, read-only. If a directory fails, choose a new, dedicated short directory under
+  directories that pass. Don't change an existing directory's access-control list.
+
+This checks the existing directories above a new endpoint directory, `/` included:
 
 ```
-ep="$(realpath "$TMPDIR")/agent-inbox-alice"   # /private/var/folders/…
+ep="$(realpath "$TMPDIR")/agent-inbox-alice"   # /private/var/folders/…; run makes it
 printf '%s' "$ep/inbox.sock" | wc -c          # at most 103
-d="$(dirname "$ep")"; while [ "$d" != / ]; do ls -led "$d"; d="$(dirname "$d")"; done
+d="$(dirname "$ep")"; while :; do ls -led "$d"; [ "$d" = / ] && break; d="$(dirname "$d")"; done
 ```
