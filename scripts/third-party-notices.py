@@ -4,6 +4,8 @@
 The release tars carry the program and this file. It is generated, never edited:
 - the Rust standard library's own notice (COPYRIGHT-library.html of the pinned toolchain,
   as text), since std is linked into every Rust program;
+- musl libc's COPYRIGHT, for the static Linux build, which links the musl that the pinned
+  toolchain ships (the version per toolchain is recorded in MUSL below);
 - every crate the release programs are built from: the normal (not build or dev)
   dependencies of agent-inbox, proc-macros left out (they run in the compiler and are not
   in the program), resolved by `cargo metadata --locked` for each release target and
@@ -42,7 +44,13 @@ ROOT = Path(__file__).resolve().parent.parent
 OUTPUT = ROOT / "THIRD-PARTY-NOTICES"
 TEXTS = ROOT / "scripts" / "notices"
 # The targets the release programs are built for (.github/workflows/release.yml).
-TARGETS = ("x86_64-unknown-linux-gnu", "aarch64-apple-darwin")
+TARGETS = ("x86_64-unknown-linux-gnu", "x86_64-unknown-linux-musl", "aarch64-apple-darwin")
+# The static Linux build (x86_64-unknown-linux-musl) links the musl C library that the Rust
+# toolchain ships for that target (its self-contained libc.a). Rust 1.100.1 builds it from
+# musl 1.2.5 (rust-lang/rust, src/ci/docker/scripts/musl.sh at that tag). Another toolchain
+# stops the generator until its musl version is checked and its COPYRIGHT is added here.
+MUSL = {"1.100.1": ("1.2.5", "musl-1.2.5-COPYRIGHT",
+                    "f9bc4423732350eb0b3f7ed7e91d530298476f8fec0c6c427a1c04ade22655af")}
 CRATES_IO = "registry+https://github.com/rust-lang/crates.io-index"
 LICENCE_FILE = re.compile(r"^(LICEN[CS]E|COPYING|COPYRIGHT|NOTICE|UNLICENSE)", re.I)
 RULE = "-" * 78
@@ -128,6 +136,11 @@ def std_notice():
 def generate():
     lock = hashlib.sha256((ROOT / "Cargo.lock").read_bytes()).hexdigest()
     channel, std = std_notice()
+    if channel not in MUSL:
+        raise Failure(f"the musl version of toolchain {channel} is not recorded in MUSL: check it and add its COPYRIGHT")
+    musl_version, musl_file, musl_sha256 = MUSL[channel]
+    if hashlib.sha256((TEXTS / musl_file).read_bytes()).hexdigest() != musl_sha256:
+        raise Failure(f"scripts/notices/{musl_file} is not the pinned musl {musl_version} COPYRIGHT")
     crates = release_crates()
     checksums = lock_checksums()
     out = [
@@ -147,6 +160,13 @@ def generate():
         RULE,
         "",
         std,
+        RULE,
+        f"musl libc {musl_version} (in the static Linux build, x86_64-unknown-linux-musl, only)",
+        RULE,
+        "",
+        "Source: https://musl.libc.org/releases/musl-" + musl_version + ".tar.gz",
+        "",
+        text_of(TEXTS / musl_file),
     ]
     first_seen = {}  # text sha256 -> "crate version, file"
     standard = set()
