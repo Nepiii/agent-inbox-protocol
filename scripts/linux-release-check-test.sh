@@ -114,4 +114,51 @@ expect fail "readelf -V fails" 'n="$(newest_glibc "'"$p"'")"' \
   FAKE_VERSIONS="$(versions GLIBC_2.17)" FAKE_EXIT=1
 expect fail "an empty version never passes the floor" 'check_glibc_floor ""'
 
+# The tar: exactly THIRD-PARTY-NOTICES (644) and agent-inbox (755), with the right bytes.
+printf 'synthetic program' > "$tmp/prog"
+printf 'synthetic notices\n' > "$tmp/notices"
+printf 'other notices\n' > "$tmp/other-notices"
+psha="$(sha256sum "$tmp/prog" | cut -d' ' -f1)"
+# A tar made by hand, from files with the given modes: handmade <tar> <name:mode>...
+handmade() {
+  local tar="$1" dir entry names=()
+  shift
+  dir="$(mktemp -d "$tmp/hand.XXXXXX")"
+  for entry in "$@"; do
+    case "${entry%%:*}" in
+      agent-inbox) cp "$tmp/prog" "$dir/agent-inbox" ;;
+      THIRD-PARTY-NOTICES) cp "$tmp/notices" "$dir/THIRD-PARTY-NOTICES" ;;
+      *) printf 'extra' > "$dir/${entry%%:*}" ;;
+    esac
+    chmod "${entry##*:}" "$dir/${entry%%:*}"
+    names+=("${entry%%:*}")
+  done
+  tar --format=ustar --owner=0 --group=0 --numeric-owner -cf "$tar" -C "$dir" "${names[@]}"
+}
+expect pass "the tar as made: notices and program, modes and bytes" \
+  'make_tar "'"$tmp/prog"'" "'"$tmp/notices"'" "'"$tmp/made.tar"'" 0; check_tar "'"$tmp/made.tar"'" '"$psha"' "'"$tmp/notices"'"'
+handmade "$tmp/missing.tar" agent-inbox:755
+expect fail "THIRD-PARTY-NOTICES missing" 'check_tar "'"$tmp/missing.tar"'" '"$psha"' "'"$tmp/notices"'"'
+handmade "$tmp/extra.tar" THIRD-PARTY-NOTICES:644 agent-inbox:755 README:644
+expect fail "an extra entry" 'check_tar "'"$tmp/extra.tar"'" '"$psha"' "'"$tmp/notices"'"'
+expect fail "THIRD-PARTY-NOTICES altered (not the committed file)" \
+  'make_tar "'"$tmp/prog"'" "'"$tmp/notices"'" "'"$tmp/alt.tar"'" 0; check_tar "'"$tmp/alt.tar"'" '"$psha"' "'"$tmp/other-notices"'"'
+expect fail "a different program" \
+  'make_tar "'"$tmp/prog"'" "'"$tmp/notices"'" "'"$tmp/prog.tar"'" 0; check_tar "'"$tmp/prog.tar"'" 0000 "'"$tmp/notices"'"'
+handmade "$tmp/modes.tar" THIRD-PARTY-NOTICES:755 agent-inbox:755
+expect fail "THIRD-PARTY-NOTICES with mode 755" 'check_tar "'"$tmp/modes.tar"'" '"$psha"' "'"$tmp/notices"'"'
+handmade "$tmp/noexec.tar" THIRD-PARTY-NOTICES:644 agent-inbox:644
+expect fail "agent-inbox not executable" 'check_tar "'"$tmp/noexec.tar"'" '"$psha"' "'"$tmp/notices"'"'
+# Only regular files at the top level: an entry under a directory, or a symlink, fails.
+mkdir -p "$tmp/sub/doc"
+cp "$tmp/prog" "$tmp/sub/agent-inbox" && chmod 755 "$tmp/sub/agent-inbox"
+cp "$tmp/notices" "$tmp/sub/doc/THIRD-PARTY-NOTICES" && chmod 644 "$tmp/sub/doc/THIRD-PARTY-NOTICES"
+tar --format=ustar --owner=0 --group=0 --numeric-owner -cf "$tmp/subdir.tar" -C "$tmp/sub" doc/THIRD-PARTY-NOTICES agent-inbox
+expect fail "THIRD-PARTY-NOTICES under a directory" 'check_tar "'"$tmp/subdir.tar"'" '"$psha"' "'"$tmp/notices"'"'
+mkdir -p "$tmp/link"
+cp "$tmp/prog" "$tmp/link/agent-inbox" && chmod 755 "$tmp/link/agent-inbox"
+cp "$tmp/notices" "$tmp/link/real" && ln -s real "$tmp/link/THIRD-PARTY-NOTICES"
+tar --format=ustar --owner=0 --group=0 --numeric-owner -cf "$tmp/link.tar" -C "$tmp/link" THIRD-PARTY-NOTICES agent-inbox
+expect fail "THIRD-PARTY-NOTICES a symlink" 'check_tar "'"$tmp/link.tar"'" '"$psha"' "'"$tmp/notices"'"'
+
 exit "$fails"

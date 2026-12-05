@@ -103,8 +103,9 @@ for the pilot (`<commit>` below):
      -n agent-inbox-macos-arm64-<commit> -D ~/aip-pilot/download
    ```
 
-3. **Look inside the tar before you unpack it.** It must hold exactly one line, a
-   regular executable file named `agent-inbox`. Then unpack only that:
+3. **Look inside the tar before you unpack it.** It must hold exactly two lines: a
+   regular file named `THIRD-PARTY-NOTICES` (the licence notices) and a regular
+   executable file named `agent-inbox`. Then unpack only the program:
 
    ```
    tar -tvf ~/aip-pilot/download/agent-inbox-macos-arm64.tar
