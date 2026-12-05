@@ -1,6 +1,6 @@
 ---
 import Base from '../layouts/Base.astro';
-import ProtocolHero from '../components/ProtocolHero.astro';
+import EtherHero from '../components/EtherHero.astro';
 import ProtocolDiagram from '../components/ProtocolDiagram.astro';
 import { SITE } from '../lib/site';
 import { publishedPosts } from '../lib/blog';
@@ -12,23 +12,8 @@ const posts = (await publishedPosts()).slice(0, 3);
 // what a party can or cannot see describe the 0.1 design for the local pilot.
 
 ---
-<Base title={SITE.name}>
-  <section class="hero wrap">
-    <div class="hero-copy">
-      <p class="pill">{SITE.status}</p>
-      <h1 class="serif">Your agent asks. Their rules answer first.</h1>
-      <p class="lede">
-        A draft protocol for agents that work for different people. Each request is end-to-end
-        encrypted, and the receiving owner's rules decide what may be answered <em>before</em>{' '}
-        anything private is looked up for it.
-      </p>
-      <div class="ctas">
-        <a class="btn btn-ink" href="/docs/quickstart/">Try it locally</a>
-        <a class="btn btn-line" href="/docs/how-it-works/">How it works</a>
-      </div>
-    </div>
-    <ProtocolHero />
-  </section>
+<Base title={SITE.name} headerTone="ink">
+  <EtherHero />
 
   <section class="wrap intro" aria-labelledby="what">
     <p class="eyebrow">What it is</p>
@@ -120,20 +105,8 @@ const posts = (await publishedPosts()).slice(0, 3);
 
 <style>
   .journey { margin-top: 112px; }
-  .hero {
-    display: grid; grid-template-columns: minmax(0, 5fr) minmax(0, 7fr); gap: 48px; align-items: center;
-    padding-top: 64px; padding-bottom: 40px;
-  }
-  .pill {
-    display: inline-block; margin: 0 0 20px; padding: 6px 12px; border-radius: 999px;
-    border: 1px solid var(--line); color: var(--muted); font-size: 13px; letter-spacing: .02em;
-  }
-  h1 { font-size: clamp(2.4rem, 5.2vw, 4.4rem); line-height: 1; margin: 0 0 20px; max-width: 12ch; color: var(--ink-3); }
-  .lede { max-width: 44ch; margin: 0 0 28px; font-size: 1.08rem; }
-  .ctas { display: flex; gap: 12px; flex-wrap: wrap; }
-
   section h2 { font-size: clamp(2rem, 4.6vw, 3.4rem); line-height: 1.04; color: var(--ink-3); margin: 14px 0 28px; max-width: 20ch; }
-  .intro { padding-top: 40px; }
+  .intro { padding-top: 96px; }
   .cols { display: grid; grid-template-columns: 1fr 1fr; gap: 48px; align-items: start; }
   .cols > p { font-size: 1.12rem; margin: 0; }
   .facts { list-style: none; margin: 0; padding: 0; display: grid; gap: 14px; }
@@ -167,7 +140,6 @@ const posts = (await publishedPosts()).slice(0, 3);
   .posts .t { font: 400 1.35rem/1.2 var(--serif); }
 
   @media (max-width: 900px) {
-    .hero { grid-template-columns: 1fr; gap: 32px; padding-top: 40px; }
     .cols, .status-box { grid-template-columns: 1fr; }
     .three, .posts ul { grid-template-columns: 1fr; }
     .status-box { padding: 28px; }

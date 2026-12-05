@@ -7,7 +7,7 @@ network interface is loopback and a connection to an outside address fails as un
 so a request to another host is attempted at most, never sent. Chrome's network log
 records each attempted request with the origin that initiated it. Requests initiated by a
 page (its scripts, styles, images, fetches, including code loaded late, such as the home
-page's protocol scene) must all go to the local server. Chrome's own background traffic is
+page's sky scene) must all go to the local server. Chrome's own background traffic is
 initiated by no origin and is not the page's. Each page gets a virtual time budget so idle
 callbacks and timers run.
 
@@ -33,8 +33,8 @@ Layout: no page is wider than the window (no horizontal scroll). The home page i
 in a 390 px phone viewport (set through Chrome's DevTools protocol, because headless Chrome
 makes no window narrower than 500 px; the page must report 390 as its own width), with
 reduced motion, and with WebGL disabled. Its scene must draw in full motion at 390 px and as
-its one still frame with reduced motion. Without WebGL the step bar must not switch on, and all
-five step captions must stay visible. Each time its protocol scene must have
+its one still frame with reduced motion. Without WebGL the story must not switch to the scene, and
+all three story cards must stay visible. Each time its sky scene must have
 drawn (WebGL in software), in full motion or, with reduced motion, as its one still frame.
 
 Before the site, the same instrument runs on a synthetic control page that requests an
@@ -88,20 +88,25 @@ PROBE_JS = (b"(function(){var v=[],c={expected:null,copied:null};"
             b"c.copied=t;return Promise.resolve()}}})}catch(e){}"
             b"setTimeout(function(){var b=document.querySelector('pre .copy');if(b){var k=b.parentNode.querySelector('code');"
             b"c.expected=k?k.textContent:null;b.click()}},11000);"
+            # The home page: choose the second example as soon as the page is there, before its
+            # scene has loaded, as a quick visitor would; the choice must survive the mounting.
+            b"document.addEventListener('DOMContentLoaded',function(){"
+            b"var e=document.querySelector('.ether [data-pick=\"1\"]');if(e)e.click()});"
             b"setTimeout(function(){document.documentElement.setAttribute('data-aip-probe',JSON.stringify({"
             b"cookie:document.cookie,href:location.href,csp:v,copy:c,"
             b"sw:document.documentElement.scrollWidth,iw:window.innerWidth,"
-            b"hero:(function(){var h=document.querySelector('.protocol-hero');"
-            b"return h?{ready:h.dataset.ready||null,motion:h.dataset.motion||null,step:h.dataset.step||null,"
-            b"live:h.classList.contains('live'),caps:[].filter.call(h.querySelectorAll('.steps p'),function(p){"
-            b"var r=p.getBoundingClientRect();return r.width>2&&r.height>2}).length}:null})()"
+            b"hero:(function(){var h=document.querySelector('.ether');"
+            b"return h?{ready:h.dataset.ready||null,motion:h.dataset.motion||null,step:h.dataset.phase||null,"
+            b"live:h.classList.contains('live'),caps:[].filter.call(h.querySelectorAll('.story .card'),function(p){"
+            b"var r=p.getBoundingClientRect();return r.width>2&&r.height>2}).length,"
+            b"text:[].map.call(h.querySelectorAll('.story .card'),function(p){return p.innerText}).join(' | ')}:null})()"
             b"}))},12000)})();")
-HOME_SCENE = "/_astro/protocol-scene"
+HOME_SCENE = "/_astro/ether-scene"
 PHONE_WIDTH = 390
 REDUCED = ["--force-prefers-reduced-motion"]
 NO_WEBGL = ["--disable-webgl", "--disable-3d-apis"]
-STEPS = 5
-STILL_STEP = "4"  # the reduced-motion still frame: Bob's rules have let the request in
+STEPS = 3  # the story cards
+STILL_STEP = "reply"  # the reduced-motion still frame: the answer on its way back
 REPO = Path(__file__).resolve().parent.parent
 PROBE_RE = re.compile(r'data-aip-probe="([^"]*)"')
 TITLE_RE = re.compile(r"<title>(.*?)</title>", re.S)
@@ -399,39 +404,50 @@ def check_docs_search(chrome, origin, work, dist):
 
 
 def scene_problems(label, got, motion, step=None):
-    """The home page's protocol scene drew, in the expected motion mode (and at the expected step)."""
+    """The home page's sky scene drew, in the expected motion mode (and at the expected phase)."""
     hero = (got["probe"] or {}).get("hero")
     if not hero:
-        return [f"{label}: no protocol scene on the home page"]
+        return [f"{label}: no sky scene on the home page"]
     problems = []
     if hero.get("ready") != "true":
-        problems.append(f"{label}: the protocol scene did not draw")
+        problems.append(f"{label}: the sky scene did not draw")
     if hero.get("motion") != motion:
-        problems.append(f"{label}: the protocol scene ran with motion {hero.get('motion')!r}, expected {motion!r}")
+        problems.append(f"{label}: the sky scene ran with motion {hero.get('motion')!r}, expected {motion!r}")
     if step and hero.get("step") != step:
-        problems.append(f"{label}: the still frame shows step {hero.get('step')!r}, expected {step!r}")
+        problems.append(f"{label}: the still frame shows phase {hero.get('step')!r}, expected {step!r}")
     if hero.get("live") is not True:
-        problems.append(f"{label}: the step bar did not switch on after the scene drew")
+        problems.append(f"{label}: the story did not switch to the scene after it drew")
     return problems
 
 
+def chosen_example_problems(label, got):
+    """With the scene still (reduced motion) or absent (no WebGL), the second example, chosen
+    with its button before the scene loaded, must be on screen in words once the page has
+    settled: all three steps, the answer included."""
+    hero = (got["probe"] or {}).get("hero") or {}
+    text = hero.get("text") or ""
+    if "invoice amount" not in text or "120 euros" not in text or "approves" not in text:
+        return [f"{label}: the second example, chosen with its button, is not readable on screen ({text[:120]!r})"]
+    return []
+
+
 def static_steps_problems(label, got):
-    """Without WebGL the scene cannot start: the step bar must stay off, all captions visible."""
+    """Without WebGL the scene cannot start: the story stays static, all cards visible."""
     hero = (got["probe"] or {}).get("hero")
     if not hero:
-        return [f"{label}: no protocol scene on the home page"]
+        return [f"{label}: no sky scene on the home page"]
     problems = []
     if hero.get("ready") == "true" or hero.get("live") is not False:
-        problems.append(f"{label}: the step bar switched on although the scene could not start")
+        problems.append(f"{label}: the story switched to the scene although it could not start")
     if hero.get("caps") != STEPS:
-        problems.append(f"{label}: {hero.get('caps')} of the {STEPS} step captions are visible")
+        problems.append(f"{label}: {hero.get('caps')} of the {STEPS} story cards are visible")
     return problems
 
 
 def check_home_variants(chrome, origin, work, dist):
     """The home page in a 390 px phone viewport, with reduced motion and without WebGL: every
     ordinary assertion, plus what the scene must do in each."""
-    if b"protocol-hero" not in (dist / "index.html").read_bytes():
+    if b'class="ether' not in (dist / "index.html").read_bytes():
         return []
     title = TITLE_RE.search((dist / "index.html").read_text())
     url = origin + "/"
@@ -450,15 +466,18 @@ def check_home_variants(chrome, origin, work, dist):
     got = load(chrome, url, work, REDUCED)
     problems += page_problems(label, "/", url, got, origin, title)
     problems += scene_problems(label, got, "reduced", STILL_STEP)
+    problems += chosen_example_problems(label, got)
 
     label = "index.html without WebGL"
     got = load(chrome, url, work, NO_WEBGL)
     problems += page_problems(label, "/", url, got, origin, title)
     problems += static_steps_problems(label, got)
+    problems += chosen_example_problems(label, got)
 
     if not problems:
         print(f"site browser check: home page at {PHONE_WIDTH} px and with reduced motion: scene drawn, no sideways "
-              f"scroll; without WebGL: all {STEPS} step captions visible, step bar off")
+              f"scroll; with reduced motion and without WebGL: the second example readable through its button, "
+              f"all {STEPS} story cards visible, the story static without WebGL")
     return problems
 
 
