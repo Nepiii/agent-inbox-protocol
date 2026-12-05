@@ -2,12 +2,102 @@
 //! that needs no rule, fact or project: kind, usable request ID, version, extension.
 
 use serde_json::{json, Value};
+use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 
 /// Unstable placeholder name for the pilot (spec decision Q1).
 pub const EVENT_TYPE: &str = "io.github.nepiii.agent_inbox.v0.message";
 pub const AIP_VERSION: &str = "0.1";
 pub const REQUEST_EXT: &str = "urn:agent-inbox:v0:request";
 pub const REPLY_EXT: &str = "urn:agent-inbox:v0:reply";
+
+// ---- limits (spec 5.1) ------------------------------------------------------------------
+
+/// The most text parts of a request, and of an answer's artifact.
+pub const MAX_PARTS: usize = 16;
+/// The most characters (Unicode scalar values) of a request's text parts in all, and of
+/// an answer's text parts in all.
+pub const MAX_TEXT_CHARS: usize = 4000;
+/// The most characters of a provenance `source`.
+pub const MAX_SOURCE_CHARS: usize = 128;
+/// The most bytes of a `project`.
+pub const MAX_PROJECT_BYTES: usize = 128;
+
+/// The characters of `text`, counted only up to `limit + 1`: enough to tell whether it is
+/// over `limit`, without reading further.
+pub fn chars_up_to(text: &str, limit: usize) -> usize {
+    text.chars().take(limit + 1).count()
+}
+
+/// A wire time (spec 5.1): RFC 3339 in UTC, written `YYYY-MM-DDTHH:MM:SS`, optionally a
+/// fraction of 1 to 9 digits, then an uppercase `Z`. Any other form, offset or letter case
+/// is not a wire time. Owner files and stored state keep their own formats.
+pub fn utc_time(text: &str) -> Option<OffsetDateTime> {
+    let b = text.as_bytes();
+    if !(20..=30).contains(&b.len()) || b[b.len() - 1] != b'Z' {
+        return None;
+    }
+    let digits = |r: std::ops::Range<usize>| b[r].iter().all(u8::is_ascii_digit);
+    let shape = digits(0..4)
+        && b[4] == b'-'
+        && digits(5..7)
+        && b[7] == b'-'
+        && digits(8..10)
+        && b[10] == b'T'
+        && digits(11..13)
+        && b[13] == b':'
+        && digits(14..16)
+        && b[16] == b':'
+        && digits(17..19);
+    let fraction = &b[19..b.len() - 1];
+    let fraction_ok = fraction.is_empty()
+        || (fraction[0] == b'.'
+            && (2..=10).contains(&fraction.len())
+            && fraction[1..].iter().all(u8::is_ascii_digit));
+    if !(shape && fraction_ok) {
+        return None;
+    }
+    OffsetDateTime::parse(text, &Rfc3339).ok()
+}
+
+/// Section 8.3 within the limits (5.1), for a reply with the outcome `answer`: exactly one
+/// artifact, with 1 to [`MAX_PARTS`] text parts of at most [`MAX_TEXT_CHARS`] characters
+/// in all, and one provenance entry per part, each with a `source` of 1 to
+/// [`MAX_SOURCE_CHARS`] characters, a `project` of 1 to [`MAX_PROJECT_BYTES`] bytes and a
+/// wire time `recordedAt`. Replies with other outcomes carry no artifact that is read.
+fn answer_is_well_formed(task: &Value) -> bool {
+    if task["metadata"][REPLY_EXT]["outcome"].as_str() != Some("answer") {
+        return true;
+    }
+    let Some([artifact]) = task["artifacts"].as_array().map(Vec::as_slice) else {
+        return false;
+    };
+    let (Some(parts), Some(provenance)) = (
+        artifact["parts"].as_array(),
+        artifact["metadata"][REPLY_EXT]["provenance"].as_array(),
+    ) else {
+        return false;
+    };
+    if parts.is_empty() || parts.len() > MAX_PARTS || provenance.len() != parts.len() {
+        return false;
+    }
+    let mut chars = 0;
+    for part in parts {
+        let Some(text) = part["text"].as_str() else {
+            return false;
+        };
+        chars += chars_up_to(text, MAX_TEXT_CHARS);
+        if chars > MAX_TEXT_CHARS {
+            return false;
+        }
+    }
+    provenance.iter().all(|entry| {
+        let source = entry["source"].as_str().unwrap_or_default();
+        let project = entry["project"].as_str().unwrap_or_default();
+        (1..=MAX_SOURCE_CHARS).contains(&chars_up_to(source, MAX_SOURCE_CHARS))
+            && (1..=MAX_PROJECT_BYTES).contains(&project.len())
+            && entry["recordedAt"].as_str().and_then(utc_time).is_some()
+    })
+}
 
 /// An outgoing envelope.
 #[derive(Clone, Debug, PartialEq)]
@@ -138,7 +228,7 @@ pub fn parse(content: &Value) -> Parsed {
                 .and_then(Value::as_str)
                 .filter(|id| usable_id(id));
             match (id, task) {
-                (Some(id), Some(task)) => Parsed::Reply {
+                (Some(id), Some(task)) if answer_is_well_formed(task) => Parsed::Reply {
                     in_reply_to: id.to_owned(),
                     task: task.clone(),
                 },
@@ -188,6 +278,152 @@ mod tests {
         assert!(
             matches!(parse(&example("refusal")), Parsed::Reply { in_reply_to, .. } if in_reply_to == "req-0002")
         );
+    }
+
+    /// Wire times (5.1 L1): UTC with an uppercase Z, seconds, and an optional fraction of
+    /// 1 to 9 digits. Nothing else, also when it names the same instant.
+    #[test]
+    fn wire_times_are_utc_with_z_only() {
+        for good in [
+            "2030-02-12T10:00:00Z",
+            "2030-02-12T10:00:00.5Z",
+            "2030-02-12T10:00:00.123456789Z",
+            "0000-01-01T00:00:00Z",
+        ] {
+            assert!(utc_time(good).is_some(), "{good}");
+        }
+        for bad in [
+            "",
+            "2030-02-12T10:00:00z",
+            "2030-02-12t10:00:00Z",
+            "2030-02-12 10:00:00Z",
+            "2030-02-12T10:00:00+00:00",
+            "2030-02-12T11:00:00+01:00",
+            "9999-12-31T23:59:59-23:59",
+            "2030-02-12T10:00Z",
+            "2030-02-12T10:00:00.Z",
+            "2030-02-12T10:00:00.1234567890Z",
+            "2030-02-30T10:00:00Z",
+            "2030-02-12T24:00:00Z",
+            " 2030-02-12T10:00:00Z",
+            "2030-02-12T10:00:00Z ",
+            "+2030-02-12T10:00:00Z",
+            "２030-02-12T10:00:00Z",
+        ] {
+            assert!(utc_time(bad).is_none(), "{bad}");
+        }
+    }
+
+    /// An `answer` reply is a reply only within the limits (5.1) and with well-formed
+    /// provenance; otherwise it is dropped like any invalid reply, never answered.
+    #[test]
+    fn an_answer_reply_is_dropped_outside_the_limits() {
+        let reply = example("reply");
+        assert!(matches!(parse(&reply), Parsed::Reply { .. }));
+        let artifact = "/body/task/artifacts/0";
+        let with = |parts: usize, chars_each: usize| {
+            let mut c = reply.clone();
+            let a = c.pointer_mut(artifact).unwrap();
+            let entry = a["metadata"][REPLY_EXT]["provenance"][0].clone();
+            a["parts"] = json!(vec![json!({ "text": "s".repeat(chars_each) }); parts]);
+            a["metadata"][REPLY_EXT]["provenance"] = json!(vec![entry; parts]);
+            c
+        };
+        // Exactly at the limits.
+        assert!(matches!(
+            parse(&with(MAX_PARTS, MAX_TEXT_CHARS / MAX_PARTS)),
+            Parsed::Reply { .. }
+        ));
+        assert!(matches!(
+            parse(&with(1, MAX_TEXT_CHARS)),
+            Parsed::Reply { .. }
+        ));
+        let mut multibyte = with(1, 0);
+        multibyte.pointer_mut(artifact).unwrap()["parts"][0]["text"] =
+            json!("é".repeat(MAX_TEXT_CHARS));
+        assert!(matches!(parse(&multibyte), Parsed::Reply { .. }));
+
+        let dropped = |c: &Value, what: &str| {
+            assert_eq!(parse(c), Parsed::Drop(EnvelopeDrop::InvalidReply), "{what}");
+        };
+        dropped(&with(MAX_PARTS + 1, 1), "17 parts");
+        dropped(&with(1, MAX_TEXT_CHARS + 1), "4001 characters");
+        dropped(
+            &with(2, MAX_TEXT_CHARS / 2 + 1),
+            "4002 characters in two parts",
+        );
+        dropped(&with(0, 0), "no parts");
+        type Edit = Box<dyn Fn(&mut Value)>;
+        let edits: Vec<(&str, Edit)> = vec![
+            ("no artifact", Box::new(|a| *a = json!(null))),
+            (
+                "parts not a list",
+                Box::new(|a| a["parts"] = json!({ "text": "x" })),
+            ),
+            (
+                "a part without text",
+                Box::new(|a| a["parts"][0] = json!({ "data": 1 })),
+            ),
+            (
+                "one provenance entry too few",
+                Box::new(|a| a["metadata"][REPLY_EXT]["provenance"] = json!([])),
+            ),
+            (
+                "provenance not a list",
+                Box::new(|a| a["metadata"][REPLY_EXT]["provenance"] = json!({})),
+            ),
+            (
+                "empty source",
+                Box::new(|a| a["metadata"][REPLY_EXT]["provenance"][0]["source"] = json!("")),
+            ),
+            (
+                "source over 128 characters",
+                Box::new(|a| {
+                    a["metadata"][REPLY_EXT]["provenance"][0]["source"] =
+                        json!("s".repeat(MAX_SOURCE_CHARS + 1))
+                }),
+            ),
+            (
+                "project over 128 bytes",
+                Box::new(|a| {
+                    a["metadata"][REPLY_EXT]["provenance"][0]["project"] =
+                        json!("p".repeat(MAX_PROJECT_BYTES + 1))
+                }),
+            ),
+            (
+                "recordedAt with an offset",
+                Box::new(|a| {
+                    a["metadata"][REPLY_EXT]["provenance"][0]["recordedAt"] =
+                        json!("2030-02-10T10:00:00+01:00")
+                }),
+            ),
+            (
+                "recordedAt missing",
+                Box::new(|a| {
+                    a["metadata"][REPLY_EXT]["provenance"][0]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("recordedAt");
+                }),
+            ),
+        ];
+        for (what, edit) in edits {
+            let mut c = reply.clone();
+            edit(c.pointer_mut(artifact).unwrap());
+            dropped(&c, what);
+        }
+        let mut two = reply.clone();
+        let a = two.pointer(artifact).unwrap().clone();
+        two["body"]["task"]["artifacts"] = json!([a.clone(), a]);
+        dropped(&two, "two artifacts");
+        // Exactly 128 characters of source and bytes of project are fine.
+        let mut edge = reply.clone();
+        let p = &mut edge.pointer_mut(artifact).unwrap()["metadata"][REPLY_EXT]["provenance"][0];
+        p["source"] = json!("é".repeat(MAX_SOURCE_CHARS));
+        p["project"] = json!("p".repeat(MAX_PROJECT_BYTES));
+        assert!(matches!(parse(&edge), Parsed::Reply { .. }));
+        // A refusal carries no artifact, and none is required.
+        assert!(matches!(parse(&example("refusal")), Parsed::Reply { .. }));
     }
 
     #[test]

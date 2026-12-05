@@ -394,6 +394,56 @@ async fn a_billing_answer_is_held_until_the_owner_approves_exactly_it() {
     );
 }
 
+/// Protocol 5.1: an answer is at most 4000 characters in all. An edit that keeps it there
+/// is made; one that would take it past, across two statements, is refused before
+/// anything changes: the revision, the text and what can be approved stay as they were.
+#[tokio::test]
+async fn an_edit_keeps_the_answer_within_the_limit() {
+    let mut owner = Owner::new("edit-limit");
+    let second = json!({
+        "id": "fact-billing-2", "project": PROJECT, "answers": ["billing.question"],
+        "statement": "Invoice 8 for the seed order is 80 euros.",
+        "provenance": { "source": "note:example-004", "recordedAt": "2030-02-10T09:00:00Z" },
+        "synonyms": ["invoice"], "reviewed": true,
+    });
+    owner
+        .facts
+        .put(ValidFact::new(serde_json::from_value(second).unwrap()).unwrap());
+    assert_eq!(
+        owner
+            .receive("req-b1", "billing.question", BILLING_QUESTION)
+            .await,
+        Released::Held
+    );
+    let shown = owner.desk.review(&key("req-b1")).unwrap();
+    assert_eq!(shown.statements.len(), 2);
+    let other = shown.statements[1].chars().count();
+
+    // Exactly 4000 characters across the two statements (multibyte ones count once).
+    let fits = "\u{e9}".repeat(4000 - other);
+    let revision = owner.desk.edit_statement(&key("req-b1"), 0, &fits).unwrap();
+    let before = owner.desk.review(&key("req-b1")).unwrap();
+    assert_eq!(before.revision, revision);
+
+    // One more: refused, and nothing changed.
+    let over = "\u{e9}".repeat(4001 - other);
+    assert!(matches!(
+        owner.desk.edit_statement(&key("req-b1"), 0, &over),
+        Err(ReleaseError::TooLong)
+    ));
+    let after = owner.desk.review(&key("req-b1")).unwrap();
+    assert_eq!(after.revision, before.revision);
+    assert_eq!(after.snapshot, before.snapshot);
+
+    // What is approved and sent is the answer within the limit.
+    assert_eq!(
+        owner.approve(&key("req-b1"), after.revision).await.unwrap(),
+        Released::Sent
+    );
+    let sent = format!("{:?}", owner.outbox.out);
+    assert!(!sent.contains(&over));
+}
+
 /// Consent is to what was shown. An edit makes a new revision: approving the revision
 /// seen before the edit is refused, and it does not become valid again when the text is
 /// changed back.

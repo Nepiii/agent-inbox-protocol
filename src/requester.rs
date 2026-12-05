@@ -245,10 +245,18 @@ fn parse_template(record: &Value) -> Result<Template, &'static str> {
     let request_type = text_field("type")
         .filter(|t| REQUEST_TYPES.contains(t))
         .ok_or("unregistered request type")?;
-    let project = text_field("project").ok_or("no project")?;
+    let project = text_field("project")
+        .filter(|p| p.len() <= crate::envelope::MAX_PROJECT_BYTES)
+        .ok_or("no project, or one longer than 128 bytes")?;
     let text = text_field("text").ok_or("no text")?;
     if text.chars().any(|c| c.is_control()) {
         return Err("its text has a control character");
+    }
+    // Rendered, each placeholder becomes a value of at most 64 characters (the longest an
+    // input's grammar allows); the question must stay within the limit (spec 5.1).
+    let longest = text.chars().count() + 64 * text.matches('{').count();
+    if longest > crate::envelope::MAX_TEXT_CHARS {
+        return Err("its text, with its inputs filled in, could be longer than 4000 characters");
     }
     let valid_minutes = object["validMinutes"]
         .as_i64()
@@ -1550,7 +1558,20 @@ mod tests {
                 "control character",
                 Box::new(|v| v["text"] = json!("Is {x}\u{1b}[2J late?")),
             ),
+            (
+                "text that could render over 4000 characters",
+                Box::new(|v| v["text"] = json!(format!("Is {{x}} late?{}", "a".repeat(3937 - 12)))),
+            ),
+            (
+                "project over 128 bytes",
+                Box::new(|v| v["project"] = json!("p".repeat(129))),
+            ),
         ];
+        // At the limit: 3936 characters with one placeholder renders to at most 4000.
+        assert!(
+            broken(&|v| v["text"] = json!(format!("Is {{x}} late?{}", "a".repeat(3936 - 12))))
+                .is_empty()
+        );
         for (name, edit) in cases {
             assert_eq!(broken(&*edit).len(), 1, "{name} must reject the template");
         }

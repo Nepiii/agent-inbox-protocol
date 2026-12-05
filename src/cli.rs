@@ -1121,6 +1121,13 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                 project,
                 minutes,
             }) => {
+                // A peer refuses a longer question (spec 5.1): say so instead of sending it.
+                if crate::envelope::chars_up_to(line, crate::envelope::MAX_TEXT_CHARS)
+                    > crate::envelope::MAX_TEXT_CHARS
+                {
+                    self.say("A question is at most 4000 characters. Nothing was sent.");
+                    return None;
+                }
                 let now = OffsetDateTime::now_utc().replace_nanosecond(0).ok()?;
                 let stamp = |t: OffsetDateTime| t.format(&Rfc3339).unwrap_or_default();
                 // "Asked as" is printed once the request is committed (`committed`), not
@@ -1253,6 +1260,11 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                     self.say("The validity is a number of minutes, at most seven days.");
                     return None;
                 };
+                // A peer refuses a longer project (spec 5.1). The name is not repeated.
+                if project.len() > crate::envelope::MAX_PROJECT_BYTES {
+                    self.say("A project name is at most 128 bytes. Nothing was asked.");
+                    return None;
+                }
                 self.waiting = Some(Waiting::Question {
                     pairing_id: (*peer).to_owned(),
                     request_type: (*request_type).to_owned(),
@@ -3416,6 +3428,54 @@ mod tests {
         );
         // The question itself is not printed back.
         assert!(!printed(&t).contains("\nheld\n"));
+    }
+
+    /// An owner's `ask` with a project over 128 bytes is refused before the question is
+    /// asked, without repeating the name; one of exactly 128 bytes is asked.
+    #[tokio::test]
+    async fn an_ask_with_a_project_over_the_limit_is_refused() {
+        let over = "é".repeat(64) + "x";
+        let at_limit = "é".repeat(64);
+        let input = format!(
+            "ask pairing-0001 fact.lookup {over} 30\nask pairing-0001 fact.lookup {at_limit} 30\nq\n"
+        );
+        let mut t = terminal(Box::leak(input.into_boxed_str()));
+        let Some(Command::Ask { message, .. }) = t.next().await else {
+            panic!()
+        };
+        let printed = printed(&t);
+        assert!(printed.contains("A project name is at most 128 bytes. Nothing was asked."));
+        assert!(!printed.contains(&over));
+        assert_eq!(printed.matches("Your question (one line):").count(), 1);
+        assert_eq!(
+            message["metadata"][REQUEST_EXT]["project"],
+            at_limit.as_str()
+        );
+    }
+
+    /// An owner's question over the limit (spec 5.1) is not sent: it is refused in words,
+    /// and one at the limit is sent as typed, with a role and wire times a peer accepts.
+    #[tokio::test]
+    async fn a_question_over_the_limit_is_not_sent() {
+        let ask = "ask pairing-0001 fact.lookup example-garden-app 30";
+        let over = "q".repeat(crate::envelope::MAX_TEXT_CHARS + 1);
+        let at_limit = "é".repeat(crate::envelope::MAX_TEXT_CHARS);
+        let input = format!("{ask}\n{over}\n{ask}\n{at_limit}\n");
+        // The helper reads from a `&'static str`; this test owns its input for its life.
+        let mut t = terminal(Box::leak(input.into_boxed_str()));
+        let Some(Command::Ask { message, .. }) = t.next().await else {
+            panic!()
+        };
+        assert!(printed(&t).contains("A question is at most 4000 characters. Nothing was sent."));
+        assert_eq!(message["parts"][0]["text"], at_limit.as_str());
+        assert_eq!(message["role"], "ROLE_USER");
+        let meta = &message["metadata"][REQUEST_EXT];
+        for name in ["createdAt", "expiresAt"] {
+            assert!(
+                crate::envelope::utc_time(meta[name].as_str().unwrap()).is_some(),
+                "{name}"
+            );
+        }
     }
 
     /// An arriving reply is shown with its statements and where each comes from.
