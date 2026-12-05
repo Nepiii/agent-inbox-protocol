@@ -45,6 +45,7 @@ import ssl
 import stat
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -66,7 +67,8 @@ PERMISSIONS = {
 SECRET = {"agents": "AIP_AGENTS_APP_KEY", "review": "AIP_REVIEW_APP_KEY"}
 INFISICAL_TOKEN_RE = re.compile(r"[A-Za-z0-9._-]{20,4096}")
 GITHUB_TOKEN_RE = re.compile(r"ghs_[A-Za-z0-9]{20,255}")
-MAX_KEY = 16384  # an RSA key of up to 8192 bits fits; far below a pipe buffer, so the write never blocks
+MAX_KEY = 16384  # an RSA key of up to 8192 bits fits
+SIGN_SECONDS = 30  # one deadline for handing over the key and signing
 PEM_RE = re.compile(r"-----BEGIN (RSA )?PRIVATE KEY-----\n[A-Za-z0-9+/=\n]+-----END (RSA )?PRIVATE KEY-----\n?")
 
 
@@ -167,19 +169,50 @@ def signed_jwt(app_id, key_pem, now=None, openssl=OPENSSL):
     head = b64url(json.dumps({"alg": "RS256", "typ": "JWT"}, separators=(",", ":")).encode())
     body = b64url(json.dumps({"iat": now - 60, "exp": now + 540, "iss": app_id}, separators=(",", ":")).encode())
     data = f"{head}.{body}".encode()
+    # openssl starts first, holding the pipe's read end; a writer thread streams the key into
+    # it while openssl reads, and one deadline covers the whole exchange. The key is either
+    # written in full and signed with, or the signing is refused: no write can block forever,
+    # whatever the pipe's size.
+    key = key_pem.encode()
     read_end, write_end = os.pipe()
-    try:
-        os.write(write_end, key_pem.encode())  # at most MAX_KEY bytes: within the pipe buffer, never blocks
-        os.close(write_end)
-        write_end = -1
-        run = subprocess.run([openssl, "dgst", "-sha256", "-sign", f"/dev/fd/{read_end}"], input=data,
-                             capture_output=True, pass_fds=(read_end,), env=SAFE_ENV, timeout=30)
-    except (OSError, subprocess.SubprocessError):
-        raise Refused("openssl could not sign the App's JWT") from None
-    finally:
-        os.close(read_end)
-        if write_end >= 0:
+    deadline = time.monotonic() + SIGN_SECONDS
+    written = threading.Event()
+
+    def feed():
+        try:
+            view = memoryview(key)
+            while view:
+                view = view[os.write(write_end, view):]
+            written.set()
+        except OSError:
+            pass
+        finally:
             os.close(write_end)
+    try:
+        proc = subprocess.Popen([openssl, "dgst", "-sha256", "-sign", f"/dev/fd/{read_end}"],
+                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                pass_fds=(read_end,), env=SAFE_ENV)
+    except OSError:
+        os.close(read_end)
+        os.close(write_end)
+        raise Refused("openssl could not sign the App's JWT") from None
+    os.close(read_end)
+    writer = threading.Thread(target=feed, daemon=True)
+    writer.start()
+    try:
+        out, _ = proc.communicate(data, timeout=max(0.1, deadline - time.monotonic()))
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.communicate()
+        raise Refused("openssl did not sign the App's JWT in time") from None
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+    # openssl has exited: a writer still blocked gets EPIPE now; wait for it within the deadline.
+    writer.join(max(0.1, deadline - time.monotonic()))
+    if writer.is_alive() or not written.is_set():
+        raise Refused("the App's key could not be handed to openssl in full")
+    run = subprocess.CompletedProcess(proc.args, proc.returncode, out)
     if run.returncode != 0 or not run.stdout:
         raise Refused("openssl could not sign the App's JWT")
     return f"{head}.{body}.{b64url(run.stdout)}"

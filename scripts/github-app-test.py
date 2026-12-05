@@ -137,6 +137,55 @@ class BrokerTest(unittest.TestCase):
         with self.assertRaisesRegex(broker.Refused, "larger than any RSA key"):
             broker.signed_jwt(111, big)
 
+    def small_pipes(self):
+        """os.pipe as the broker sees it, but with the smallest pipe the kernel allows."""
+        import fcntl
+        real = os.pipe
+
+        def tiny():
+            r, w = real()
+            fcntl.fcntl(w, 1031, 4096)  # F_SETPIPE_SZ: one page at most
+            return r, w
+        return real, tiny
+
+    def test_small_pipe_junk_key_refused_promptly(self):
+        """Review's reproduction: a PEM-shaped 5,055-byte non-key, larger than the pipe, must be
+        refused promptly, not hang in the key write."""
+        import time as _t
+        junk = "-----BEGIN PRIVATE KEY-----\n" + ("QUFB" * 16 + "\n") * 75 + "-----END PRIVATE KEY-----\n"
+        self.assertGreater(len(junk), 4096)
+        real, tiny = self.small_pipes()
+        broker.os.pipe = tiny
+        try:
+            start = _t.monotonic()
+            with self.assertRaises(broker.Refused):
+                broker.signed_jwt(111, junk)
+            self.assertLess(_t.monotonic() - start, 10)
+        finally:
+            broker.os.pipe = real
+
+    def test_small_pipe_real_large_key_signs(self):
+        """A real 8192-bit RSA key, larger than the pipe, is streamed in full and signs."""
+        big = TMP / "big.pem"
+        if not big.exists():
+            subprocess.run(["openssl", "genrsa", "-out", str(big), "8192"], check=True, capture_output=True)
+        pub = TMP / "big.pub"
+        subprocess.run(["openssl", "rsa", "-in", str(big), "-pubout", "-out", str(pub)], check=True, capture_output=True)
+        self.assertGreater(big.stat().st_size, 4096)
+        real, tiny = self.small_pipes()
+        broker.os.pipe = tiny
+        try:
+            jwt = broker.signed_jwt(111, big.read_text())
+        finally:
+            broker.os.pipe = real
+        head, claims, sig = jwt.split(".")
+        sig_file = TMP / "bigsig"
+        import base64
+        sig_file.write_bytes(base64.urlsafe_b64decode(sig + "=" * (-len(sig) % 4)))
+        ok = subprocess.run(["openssl", "dgst", "-sha256", "-verify", str(pub), "-signature", str(sig_file)],
+                            input=f"{head}.{claims}".encode(), capture_output=True).returncode
+        self.assertEqual(ok, 0)
+
     def test_wrong_key_is_refused_by_github(self):
         with self.assertRaisesRegex(broker.Refused, "HTTP 401"):
             mint("agents", key=OTHER_KEY)
