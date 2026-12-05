@@ -365,7 +365,9 @@ the pilot path; the acceptance run does so with the release build.
 ## The relay account and its login
 
 - `init` registers the account on the local relay. Open registration is a property of
-  the local pilot relay, not a recommendation for any other relay.
+  the local pilot relay, not a recommendation for any other relay. If the relay already
+  has an account of that name, `init` says so and is refused (exit 1): choose another
+  `--user`.
 - Each command first checks and locks the store directory, and refuses it if it is not
   private to you or is in use, before it reads any file in it or contacts the relay.
   It then opens the store and deletes undelivered messages that are due (before it

@@ -477,9 +477,12 @@ pub async fn init(
             body: challenge,
         }) => {
             body["auth"]["session"] = challenge["session"].clone();
-            anonymous.call(Method::Post, &path, Some(body)).await?
+            anonymous
+                .call(Method::Post, &path, Some(body))
+                .await
+                .map_err(registration_failure)?
         }
-        Err(e) => return Err(e.into()),
+        Err(e) => return Err(registration_failure(e)),
     };
     let (Some(user_id), Some(token)) = (
         registered["user_id"].as_str(),
@@ -541,6 +544,18 @@ pub async fn pair_accept(
     let accepted = session.agent.accept_invite(invite).await;
     session.close().await;
     Ok(accepted?)
+}
+
+/// A failed registration, as the owner sees it. A user name the relay already has
+/// (Matrix: HTTP 400 with `M_USER_IN_USE`) is said in words; anything else is reported
+/// as before. Either way it is a refusal, and nothing of the relay's answer is shown.
+fn registration_failure(e: TransportError) -> Failure {
+    match &e {
+        TransportError::Status { status: 400, body } if body["errcode"] == "M_USER_IN_USE" => {
+            Failure::refused("this user name is already taken on this relay: choose another --user")
+        }
+        _ => e.into(),
+    }
 }
 
 /// `pair confirm`: returns the local pairing ID. The room is joined by `run`.

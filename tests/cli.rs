@@ -709,3 +709,72 @@ async fn due_ciphertext_is_deleted_with_the_passphrase_alone() {
     );
     assert!(!contacted(&listener), "the relay was contacted");
 }
+
+/// A user name the relay already has is refused in words at `init`: what happened and
+/// the safe step (another `--user`), as a refusal (exit 1), with no advice to reset any
+/// relay. The failed `init` may leave its directory, lock and an empty `crypto/` (made
+/// by the directory check before the relay is contacted), but no `config.json` and no
+/// key material. Any other refusal of the registration keeps its plain report (here a
+/// user name the relay does not accept), and a fresh name is registered (control).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_taken_user_name_is_refused_in_words() {
+    let relay = &relay().base;
+    let root = scratch("cli-taken");
+    let owner = Fixed::new("taken");
+    let name = format!("cli-taken-{}", std::process::id());
+    cli::init(
+        &root.join("first"),
+        relay,
+        &name,
+        "TAKENDEVICE",
+        &mut &owner,
+    )
+    .await
+    .unwrap();
+
+    let second = root.join("second");
+    let refused = cli::init(&second, relay, &name, "TAKENDEVICE2", &mut &owner)
+        .await
+        .expect_err("a taken name was registered again");
+    let Failure(why, exit) = refused;
+    assert!(why.contains("already taken on this relay"), "{why}");
+    assert!(why.ends_with("choose another --user"), "{why}");
+    assert!(!why.contains("reset"), "a reset is suggested: {why}");
+    assert_eq!(exit, cli::Exit::Refused);
+    assert!(!why.contains(&owner.password), "{why}");
+    assert!(
+        !second.join("config.json").exists(),
+        "an owner file was written"
+    );
+    // The directory check before any contact may make the directory, its lock and an
+    // empty `crypto/`; no key material was made.
+    assert_eq!(
+        std::fs::read_dir(second.join("crypto")).map_or(0, |d| d.count()),
+        0,
+        "a store was made"
+    );
+
+    // Another refusal of the registration: not reported as a taken name.
+    let other = cli::init(
+        &root.join("bad-name"),
+        relay,
+        "Not A Valid Name!",
+        "BADDEVICE",
+        &mut &owner,
+    )
+    .await
+    .expect_err("an invalid user name was registered");
+    assert!(!other.0.contains("already taken"), "{}", other.0);
+    assert_eq!(other.1, cli::Exit::Refused);
+
+    // Control: a fresh name is registered.
+    cli::init(
+        &root.join("fresh"),
+        relay,
+        &format!("{name}-fresh"),
+        "FRESHDEVICE",
+        &mut &owner,
+    )
+    .await
+    .unwrap();
+}
