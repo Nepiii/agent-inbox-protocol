@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # The macOS build for the two-machine pilot (#47, #48): on an Apple silicon runner, the
 # tests that apply on macOS, the release program, checks of that program, and a tar that
-# holds only it. Run by CI on GitHub's arm64 macOS runner (.github/workflows/macos.yml).
+# holds it and THIRD-PARTY-NOTICES. Run by CI on GitHub's arm64 macOS runner (.github/workflows/macos.yml).
 #
 # On macOS the program runs the owner's side (`init`, `pair`, `run`) and the agent's
 # side (`run --agent-endpoint`, `bridge`, #68); the relay stays on Linux. The tests here
@@ -91,22 +91,34 @@ for line in sys.stdin:
         print(m["executable"])')"
 scripts/test-only-scan.sh "$bin" "$control"
 
-# The tar: one regular file, agent-inbox, mode 755, no owner names and no macOS metadata
-# (no ._ files, no extended attributes). It is checked after it is written.
+# The tar: two regular files, THIRD-PARTY-NOTICES mode 644 (the committed file, which the
+# Linux release check proves is generated from this Cargo.lock) and agent-inbox mode 755;
+# no owner names and no macOS metadata (no ._ files, no extended attributes). It is
+# checked after it is written, by listing it and extracting both files again.
 echo "== artifact"
 out=target/macos-artifact
 rm -rf "$out"
-mkdir -p "$out/files"
+mkdir -p "$out/files" "$out/check"
+[ -f THIRD-PARTY-NOTICES ] || fail "THIRD-PARTY-NOTICES is missing"
 cp "$bin" "$out/files/agent-inbox"
+cp THIRD-PARTY-NOTICES "$out/files/THIRD-PARTY-NOTICES"
 chmod 755 "$out/files/agent-inbox"
+chmod 644 "$out/files/THIRD-PARTY-NOTICES"
+sha="$(shasum -a 256 "$bin" | cut -d' ' -f1)"
 COPYFILE_DISABLE=1 tar --format ustar --no-mac-metadata --no-xattrs --uid 0 --gid 0 --uname "" --gname "" \
-  -cf "$out/agent-inbox-macos-arm64.tar" -C "$out/files" agent-inbox
+  -cf "$out/agent-inbox-macos-arm64.tar" -C "$out/files" THIRD-PARTY-NOTICES agent-inbox
 listing="$(tar -tvf "$out/agent-inbox-macos-arm64.tar")"
 echo "$listing"
-[ "$(printf '%s\n' "$listing" | wc -l | tr -d ' ')" = 1 ] || fail "the tar holds more than one entry"
-case "$listing" in
-  -rwxr-xr-x*" agent-inbox") ;;
-  *) fail "the tar's entry is not the executable agent-inbox" ;;
-esac
-echo "agent-inbox sha256: $(shasum -a 256 "$out/files/agent-inbox" | cut -d' ' -f1)"
+[ "$(printf '%s\n' "$listing" | wc -l | tr -d ' ')" = 2 ] || fail "the tar does not hold exactly two entries"
+printf '%s\n' "$listing" | grep -qE '^-rw-r--r-- .* THIRD-PARTY-NOTICES$' \
+  || fail "the tar has no THIRD-PARTY-NOTICES with mode 644"
+printf '%s\n' "$listing" | grep -qE '^-rwxr-xr-x .* agent-inbox$' \
+  || fail "the tar has no executable agent-inbox with mode 755"
+tar -xf "$out/agent-inbox-macos-arm64.tar" -C "$out/check" agent-inbox THIRD-PARTY-NOTICES
+[ "$(shasum -a 256 "$out/check/agent-inbox" | cut -d' ' -f1)" = "$sha" ] \
+  || fail "the program in the tar is not the program checked"
+cmp -s "$out/check/THIRD-PARTY-NOTICES" THIRD-PARTY-NOTICES \
+  || fail "THIRD-PARTY-NOTICES in the tar is not the committed one"
+echo "agent-inbox sha256: $sha"
+echo "THIRD-PARTY-NOTICES sha256: $(shasum -a 256 THIRD-PARTY-NOTICES | cut -d' ' -f1)"
 echo "commit: $head"
