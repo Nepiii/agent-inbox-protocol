@@ -794,8 +794,26 @@ async fn run_with_extras<R: AsyncBufRead + Unpin, W: Write + Clone + 'static>(
                 let _ = writeln!(output, "{}", crate::endpoint::NO_ISOLATION);
                 // Without a controlling terminal, the warning reaches standard error too:
                 // the notices above may go nowhere (`--json`) or into a captured stream.
+                // Best effort, and never in the owner's way: written from a thread of its
+                // own, so that a standard error nobody reads (a full pipe) cannot hold up
+                // the start, and one that is closed cannot stop the program (the error is
+                // ignored, never a panic). It writes to its own copy of the descriptor, so
+                // that a write that never finishes holds no lock the rest of the program
+                // needs for standard error. There is no other place it goes instead.
                 if let Some(form) = extras.stderr_warning {
-                    eprintln!("{}", no_isolation_warning(form));
+                    let line = format!("{}\n", no_isolation_warning(form));
+                    // SAFETY: duplicates descriptor 2 (close-on-exec); a negative result
+                    // means there is no standard error to write to.
+                    let copy = unsafe { libc::fcntl(2, libc::F_DUPFD_CLOEXEC, 0) };
+                    if copy >= 0 {
+                        // SAFETY: `copy` was just made here and is owned by nothing else.
+                        let mut stderr =
+                            unsafe { <std::fs::File as std::os::fd::FromRawFd>::from_raw_fd(copy) };
+                        std::thread::spawn(move || {
+                            use std::io::Write as _;
+                            let _ = stderr.write_all(line.as_bytes());
+                        });
+                    }
                 }
                 let _ = writeln!(
                     output,

@@ -1245,6 +1245,76 @@ fn a_question_asked_at_once_after_pairing_is_answered() {
     }
 }
 
+/// Reads a child's stream line by line as it comes, into shared text.
+fn collect(
+    stream: impl std::io::Read + Send + 'static,
+) -> std::sync::Arc<std::sync::Mutex<String>> {
+    let text = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    let into = text.clone();
+    std::thread::spawn(move || {
+        for line in std::io::BufRead::lines(BufReader::new(stream)) {
+            let Ok(line) = line else { break };
+            let mut text = into.lock().unwrap();
+            text.push_str(&line);
+            text.push('\n');
+        }
+    });
+    text
+}
+
+/// Waits, at most the usual bound, until `text` holds a line for which `found` is true.
+fn wait_line(
+    text: &std::sync::Arc<std::sync::Mutex<String>>,
+    what: &str,
+    found: impl Fn(&str) -> bool,
+) {
+    let start = std::time::Instant::now();
+    loop {
+        if text.lock().unwrap().lines().any(&found) {
+            return;
+        }
+        assert!(
+            start.elapsed() < common::process::WAIT,
+            "no {what} line; so far: {}",
+            text.lock().unwrap()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+/// A pipe for a child's standard error that is already full (its buffer filled before
+/// the child starts, and never read) or already closed (its read end gone). Both ends are
+/// close-on-exec; the child gets the write end as its descriptor 2.
+fn stderr_pipe(full: bool) -> (std::fs::File, Option<std::fs::File>) {
+    use std::os::fd::FromRawFd;
+    let mut fds = [0; 2];
+    // SAFETY: `fds` has room for the two descriptors.
+    assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
+    // SAFETY: both descriptors were just made here and are owned by nothing else.
+    let (read, write) = unsafe {
+        (
+            std::fs::File::from_raw_fd(fds[0]),
+            std::fs::File::from_raw_fd(fds[1]),
+        )
+    };
+    if !full {
+        drop(read);
+        return (write, None);
+    }
+    // SAFETY: plain flag changes on a descriptor owned here.
+    let flags = unsafe { libc::fcntl(fds[1], libc::F_GETFL) };
+    unsafe { libc::fcntl(fds[1], libc::F_SETFL, flags | libc::O_NONBLOCK) };
+    let mut w = &write;
+    // Large writes first; a write of 4096 bytes is all or nothing, so up to 4095 bytes
+    // may still be free: those are filled one at a time, until not one more fits.
+    let chunk = [b'x'; 4096];
+    while std::io::Write::write(&mut w, &chunk).is_ok() {}
+    while std::io::Write::write(&mut w, b"x").is_ok() {}
+    // Blocking again, as a pipe nobody reads is to its writer.
+    unsafe { libc::fcntl(fds[1], libc::F_SETFL, flags) };
+    (write, Some(read))
+}
+
 /// Without a controlling terminal, `run` serving an agent endpoint still says that the
 /// agent runs with no isolation: on standard error, which `--json` keeps free of anything
 /// but objects. With `--json`, one JSON object with exactly `warning` and `text` (what
@@ -1253,7 +1323,6 @@ fn a_question_asked_at_once_after_pairing_is_answered() {
 /// terminal the warning is on the terminal, as the other tests here show.)
 #[test]
 fn a_headless_run_warns_of_no_isolation_on_standard_error() {
-    use std::io::Read;
     let root = scratch("cli-headless");
     let relay = DevRelay::start(&format!("t-{}-headless", std::process::id()));
     let alice = Owner::new(&root, "alice");
@@ -1264,68 +1333,75 @@ fn a_headless_run_warns_of_no_isolation_on_standard_error() {
     )
     .unwrap();
     let endpoint = root.join("ep");
-    for json in [true, false] {
+    let socket = endpoint.join("inbox.sock");
+    const WARNING: &str = "no isolation: the agent runs as you and can read everything you can";
+    let args = |json: bool| {
         let mut args = vec!["run", "--non-interactive"];
         if json {
             args.insert(0, "--json");
         }
         args.extend(["--agent-endpoint", endpoint.to_str().unwrap()]);
-        let mut child = alice
-            .command(&args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let read = |stream: Box<dyn Read + Send>| {
-            std::thread::spawn(move || {
-                let mut text = String::new();
-                BufReader::new(stream).read_to_string(&mut text).unwrap();
-                text
-            })
-        };
-        let out = read(Box::new(child.stdout.take().unwrap()));
-        let err = read(Box::new(child.stderr.take().unwrap()));
-        // Serving has started once the socket is there; the warning is written just
-        // after it is served.
-        let socket = endpoint.join("inbox.sock");
-        let start = std::time::Instant::now();
-        while !socket.exists() {
-            assert!(
-                start.elapsed() < common::process::WAIT,
-                "the endpoint was never served"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(100));
-        }
-        std::thread::sleep(std::time::Duration::from_millis(500));
+        args
+    };
+    let stop = |child: &mut std::process::Child, what: &str| {
         assert!(Command::new("kill")
             .args(["-TERM", &child.id().to_string()])
             .status()
             .unwrap()
             .success());
-        let status = wait_exit(&mut child, "alice's headless run");
+        let status = wait_exit(child, what);
         drop(child.stdin.take());
-        let (out, err) = (out.join().unwrap(), err.join().unwrap());
-        assert!(status.success(), "{status}: {err}");
-        let warned: Vec<&str> = err.lines().filter(|l| !l.trim().is_empty()).collect();
+        assert!(status.success(), "{what}: {status}");
+        // A clean stop ends the owner loop and removes the socket.
+        assert!(!socket.exists(), "{what}: the socket was left behind");
+    };
+
+    // The warning, read as it comes: with --json one object, without it the line.
+    for json in [true, false] {
+        let mut child = alice
+            .command(&args(json))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let out = collect(child.stdout.take().unwrap());
+        let err = collect(child.stderr.take().unwrap());
+        wait_line(&err, "warning", |l| l.contains(WARNING));
+        stop(&mut child, if json { "run --json" } else { "run" });
+        let err = err.lock().unwrap().clone();
+        let lines: Vec<&str> = err.lines().filter(|l| !l.trim().is_empty()).collect();
         if json {
-            assert_eq!(warned.len(), 1, "standard error: {err}");
-            let object: serde_json::Value = serde_json::from_str(warned[0]).unwrap();
+            assert_eq!(lines.len(), 1, "standard error: {err}");
+            let object: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
             assert_eq!(
                 object,
-                serde_json::json!({
-                    "warning": "no-isolation",
-                    "text": "no isolation: the agent runs as you and can read everything you can"
-                })
+                serde_json::json!({ "warning": "no-isolation", "text": WARNING })
             );
+            let out = out.lock().unwrap().clone();
             assert!(out.trim().is_empty(), "standard output with --json: {out}");
         } else {
-            assert!(
-                warned.contains(
-                    &"no isolation: the agent runs as you and can read everything you can"
-                ),
-                "standard error: {err}"
-            );
+            assert!(lines.contains(&WARNING), "standard error: {err}");
         }
+    }
+
+    // Standard error that nobody reads (full) or that is closed: the warning is best
+    // effort, and run starts and stops as usual. The evidence is the stop: SIGTERM ends a
+    // started owner loop cleanly (exit 0, socket removed). A start held up by a blocked
+    // write never reaches the loop, and the signal then ends the program at once (exit
+    // 143, socket left); a write that panicked would end it with an error.
+    for (case, full) in [("full", true), ("closed", false)] {
+        let (stderr, keep) = stderr_pipe(full);
+        let mut child = alice
+            .command(&args(false))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::from(stderr))
+            .spawn()
+            .unwrap();
+        let out = collect(child.stdout.take().unwrap());
+        wait_line(&out, "running", |l| l.contains("agent-inbox is running."));
+        stop(&mut child, &format!("run with standard error {case}"));
+        drop(keep);
     }
 }
