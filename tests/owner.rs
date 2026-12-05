@@ -428,10 +428,20 @@ struct Script {
     settled: Vec<(OffsetDateTime, ItemKey, Released)>,
     refused: Vec<(ItemKey, Option<(String, String)>)>,
     events: Vec<(OffsetDateTime, AgentEvent)>,
+    committed: Vec<(String, String)>,
+    unsent: Vec<(String, String, String)>,
     clock: Clock,
 }
 
 impl Console for Script {
+    fn committed(&mut self, pairing_id: &str, request_id: &str) {
+        self.committed
+            .push((pairing_id.to_owned(), request_id.to_owned()));
+    }
+    fn unsent(&mut self, pairing_id: &str, request_id: &str, why: &str) {
+        self.unsent
+            .push((pairing_id.to_owned(), request_id.to_owned(), why.to_owned()));
+    }
     fn agent_event(&mut self, event: AgentEvent) {
         self.events.push((self.clock.now(), event));
     }
@@ -471,6 +481,10 @@ struct Bench {
     refused: Vec<(ItemKey, Option<(String, String)>)>,
     /// What the loop told the owner about the agent, in the last run.
     events: Vec<(OffsetDateTime, AgentEvent)>,
+    /// The owner's own requests the loop reported committed, in the last run.
+    committed: Vec<(String, String)>,
+    /// The owner's own requests the loop reported as not sent, in the last run.
+    unsent: Vec<(String, String, String)>,
 }
 
 fn bench(name: &str) -> Bench {
@@ -508,6 +522,8 @@ fn bench(name: &str) -> Bench {
         arrived: Vec::new(),
         refused: Vec::new(),
         events: Vec::new(),
+        committed: Vec::new(),
+        unsent: Vec::new(),
     }
 }
 
@@ -554,6 +570,8 @@ impl Bench {
             settled: Vec::new(),
             refused: Vec::new(),
             events: Vec::new(),
+            committed: Vec::new(),
+            unsent: Vec::new(),
             clock,
         };
         self.owner
@@ -563,6 +581,8 @@ impl Bench {
         self.arrived = script.arrived;
         self.refused = script.refused;
         self.events = script.events;
+        self.committed = script.committed;
+        self.unsent = script.unsent;
         script.answers
     }
 }
@@ -1242,6 +1262,55 @@ async fn an_answer_before_the_commit_is_noted_still_reaches_the_console() {
     assert_eq!(b.arrived.len(), 1, "the answer was dropped as unsolicited");
 }
 
+/// A question that cannot be committed yet ("not now", as while a pairing is still
+/// joining its room) is tried again on later turns and committed once that works. The
+/// owner is told it is committed (the terminal's "Asked as") only then, and once; never
+/// before, and never as not sent.
+#[tokio::test(start_paused = true)]
+async fn a_question_is_reported_committed_only_once_it_is() {
+    let mut b = bench("question-committed");
+    b.wire.borrow_mut().requests_down = true;
+    let answers = b
+        .run(vec![
+            (
+                "2030-02-12T10:01:00Z",
+                Command::Ask {
+                    pairing_id: PEER.into(),
+                    message: question("req-q2", "2030-02-12T10:30:00Z"),
+                },
+            ),
+            ("2030-02-12T10:02:00Z", Command::Stop),
+        ])
+        .await;
+    assert!(matches!(answers[0].1, Outcome::Done));
+    assert!(b.committed.is_empty(), "told before it was committed");
+    assert!(b.unsent.is_empty(), "{:?}", b.unsent);
+    assert_eq!(
+        b.owner.pending_questions(),
+        1,
+        "dropped while it could still go"
+    );
+    b.wire.borrow_mut().requests_down = false;
+    // A turn of the loop (any command) tries the waiting question again.
+    b.run(vec![
+        ("2030-02-12T10:05:00Z", Command::Held),
+        ("2030-02-12T10:05:01Z", Command::Stop),
+    ])
+    .await;
+    assert_eq!(
+        b.committed,
+        [(PEER.to_owned(), "req-q2".to_owned())],
+        "committed, and told once"
+    );
+    assert!(b.unsent.is_empty(), "{:?}", b.unsent);
+    assert_eq!(
+        b.wire.borrow().asked,
+        [(PEER.to_owned(), "req-q2".to_owned())]
+    );
+    b.run(vec![("2030-02-12T10:06:00Z", Command::Stop)]).await;
+    assert!(b.committed.is_empty(), "told twice");
+}
+
 /// A question that cannot be committed while the relay is down waits in memory only
 /// until its deadline: then it is gone, also while the relay is still down, and it is
 /// not sent when the relay comes back. The number of open questions is bounded.
@@ -1264,6 +1333,16 @@ async fn an_unsent_question_is_dropped_at_its_deadline_and_open_questions_are_bo
         .await;
     assert!(matches!(answers[0].1, Outcome::Done));
     assert_eq!(b.owner.pending_questions(), 0, "kept past its deadline");
+    // The owner is told: never committed, and not sent, with the reason.
+    assert!(b.committed.is_empty(), "{:?}", b.committed);
+    assert_eq!(
+        b.unsent,
+        [(
+            PEER.to_owned(),
+            "req-q1".to_owned(),
+            "its deadline passed before it could be sent".to_owned()
+        )]
+    );
     b.wire.borrow_mut().requests_down = false;
     assert!(run_until(&mut b, "2030-02-12T10:20:00Z").await);
     assert!(b.wire.borrow().asked.is_empty(), "sent after its deadline");

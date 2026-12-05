@@ -2551,10 +2551,15 @@ impl<T: Transport> crate::owner::Channel for Agent<T> {
         match sent {
             Ok(()) => Ok(()),
             Err(AgentError::Protocol(why)) => Err(Unsent::Never(why.into())),
-            Err(e) if self.pairing_state(pairing_id) != Some(&PairingState::Active) => {
-                Err(Unsent::Never(e.to_string()))
-            }
-            Err(e) => Err(Unsent::NotNow(e.to_string())),
+            // A pairing still waiting for its room (after `pair confirm`, until `run` has
+            // joined it) becomes active on a later sync: not now, and tried again until
+            // the request's deadline. Any other inactive pairing never will.
+            Err(e) => match self.pairing_state(pairing_id) {
+                Some(PairingState::Active | PairingState::AwaitingRoom) => {
+                    Err(Unsent::NotNow(e.to_string()))
+                }
+                _ => Err(Unsent::Never(e.to_string())),
+            },
         }
     }
 

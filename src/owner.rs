@@ -389,6 +389,10 @@ pub trait Console {
     fn settled(&mut self, _key: &ItemKey, _released: Released) {}
     /// An answer to a request this owner sent has arrived.
     fn arrived(&mut self, _arrival: Arrival) {}
+    /// A request this owner asked to send was committed: it is stored encrypted and will
+    /// be delivered (or deleted, undelivered, at its deadline). Called once for each, and
+    /// only for a request that was committed.
+    fn committed(&mut self, _pairing_id: &str, _request_id: &str) {}
     /// A request this owner asked to send will not be sent.
     fn unsent(&mut self, _pairing_id: &str, _request_id: &str, _why: &str) {}
     /// A request was refused without anything being composed: the uniform refusal is
@@ -426,6 +430,8 @@ pub struct Owner<A: AlertSurface, C: Channel> {
     asked: std::collections::BTreeMap<(String, String), OffsetDateTime>,
     /// Requests that will not be sent, until the console is told.
     unsent: Vec<(String, String, String)>,
+    /// The owner's own requests committed since the console was last told.
+    committed: Vec<(String, String)>,
     refused: Vec<(ItemKey, Option<(String, String)>)>,
     clock: Box<dyn Fn() -> OffsetDateTime>,
     task_ids: Box<dyn FnMut() -> String>,
@@ -474,6 +480,7 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
             asks: Vec::new(),
             asked: std::collections::BTreeMap::new(),
             unsent: Vec::new(),
+            committed: Vec::new(),
             refused: Vec::new(),
             channel,
             clock: Box::new(clock),
@@ -556,8 +563,23 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
         let live = |pairing: &str, until: Option<OffsetDateTime>| {
             !line.gone(pairing) && until.is_some_and(|t| now < t)
         };
-        self.asks
-            .retain(|(pairing, message)| live(pairing, crate::inbox::expiry_of(message)));
+        // A question still waiting to be committed is told as not sent when it goes: the
+        // owner was told nothing else about it.
+        let mut gone = Vec::new();
+        self.asks.retain(|(pairing, message)| {
+            let keep = live(pairing, crate::inbox::expiry_of(message));
+            if !keep {
+                let why = if line.gone(pairing) {
+                    "its pairing is no longer active"
+                } else {
+                    "its deadline passed before it could be sent"
+                };
+                let request_id = message["messageId"].as_str().unwrap_or_default();
+                gone.push((pairing.clone(), request_id.to_owned(), why.to_owned()));
+            }
+            keep
+        });
+        self.unsent.extend(gone);
         self.asked
             .retain(|(pairing, _), until| live(pairing, Some(*until)));
         self.expire_agents(now);
@@ -857,7 +879,10 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
             // request is committed again, and the peer treats the two as one.
             let asked = self.asks.remove(0);
             match committed {
-                Ok(()) => {}
+                Ok(()) => {
+                    let request_id = message["messageId"].as_str().unwrap_or_default();
+                    self.committed.push((pairing_id, request_id.to_owned()));
+                }
                 Err(Unsent::NotNow(_)) => self.asks.push(asked),
                 Err(Unsent::Never(why)) => {
                     let request_id = message["messageId"].as_str().unwrap_or_default();
@@ -978,6 +1003,9 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
             outcomes.borrow_and_update();
             for (key, released) in self.desk.take_finished() {
                 console.settled(&key, released);
+            }
+            for (pairing_id, request_id) in std::mem::take(&mut self.committed) {
+                console.committed(&pairing_id, &request_id);
             }
             for (pairing_id, request_id, why) in std::mem::take(&mut self.unsent) {
                 console.unsent(&pairing_id, &request_id, &why);
