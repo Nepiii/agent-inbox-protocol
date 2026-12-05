@@ -76,7 +76,7 @@ const fragment = /* glsl */ `
   }
 `;
 
-export interface EtherScene { stop(): void }
+export interface EtherScene { setStory(i: number): void; setPaused(paused: boolean): void; stop(): void }
 
 export function mountEtherScene(host: HTMLElement, canvas: HTMLCanvasElement): EtherScene | null {
   let renderer: WebGLRenderer;
@@ -226,10 +226,11 @@ export function mountEtherScene(host: HTMLElement, canvas: HTMLCanvasElement): E
     if (host.dataset.story !== String(storyIndex)) host.dataset.story = String(storyIndex);
   };
   let drawn = 0;
+  let pinned: number | null = null; // an example the visitor chose: it loops alone
   const draw = (seconds: number) => {
     drawn = seconds;
     const n = Math.floor(seconds / LOOP);
-    const storyIndex = n % STORIES.length;
+    const storyIndex = pinned ?? n % STORIES.length;
     const phase = frame(seconds - n * LOOP, STORIES[storyIndex]);
     uniforms.time.value = seconds;
     renderer.render(scene, camera);
@@ -246,9 +247,11 @@ export function mountEtherScene(host: HTMLElement, canvas: HTMLCanvasElement): E
   };
   const resume = () => { if (running && visible && !document.hidden && !raf) { last = performance.now(); raf = requestAnimationFrame(tick); } };
 
+  // The still frame of each example: its answer on the way back.
+  const STILL = [6.4, 7.6];
   redraw = () => draw(drawn);
   resize();
-  if (still) draw(6.4); // the answer on its way back, the first story
+  if (still) draw(STILL[0]);
   else draw(0);
   host.dataset.ready = 'true';
   const io = new IntersectionObserver(([e]) => { visible = e.isIntersecting; resume(); });
@@ -258,6 +261,18 @@ export function mountEtherScene(host: HTMLElement, canvas: HTMLCanvasElement): E
   resume();
 
   return {
+    // The visitor's choice: that example alone, from its beginning (or its still frame).
+    setStory(i: number) {
+      pinned = Math.max(0, Math.min(STORIES.length - 1, i));
+      if (still) { draw(STILL[pinned]); return; }
+      clock = 0;
+      draw(clock);
+    },
+    setPaused(paused: boolean) {
+      running = !still && !paused;
+      if (!running && raf) { cancelAnimationFrame(raf); raf = 0; }
+      resume();
+    },
     stop() {
       running = false;
       if (raf) cancelAnimationFrame(raf);

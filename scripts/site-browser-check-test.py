@@ -14,12 +14,17 @@ from pathlib import Path
 CHECK = Path(__file__).resolve().parent / "site-browser-check.py"
 HOME = ('<!doctype html><html><head><title>Home</title><meta name="viewport" content="width=device-width, initial-scale=1">'
         '<link rel="stylesheet" href="/_astro/home.css"></head><body><section class="ether"><ol class="story">'
-        + ''.join(f'<li class="card">Step {n}</li>' for n in range(1, 4)) + '</ol></section>{body}'
+        + ''.join(f'<li class="card">Step {n}</li>' for n in range(1, 4)) + '</ol>'
+        '<button data-pick="1">Needs approval</button></section>{body}'
         '<script type="module" src="/_astro/ether-scene.js"></script></body></html>')
 HOME_CSS = ".live .card { opacity: .5; }\n"
 # A stand-in for the scene: only with WebGL does it mark itself drawn, in the motion mode the
 # browser asks for, and switch the story to the scene.
-SCENE = ("const h = document.querySelector('.ether'); const r = matchMedia('(prefers-reduced-motion: reduce)').matches;"
+# The example button works with or without WebGL, as on the real page.
+SCENE = ("const pick = document.querySelector('[data-pick=\"1\"]'); if (pick) pick.addEventListener('click', () => {"
+         " document.querySelector('.story').innerHTML = '<li class=card>What is the invoice amount?</li>"
+         "<li class=card>Bob approves it</li><li class=card>120 euros</li>'; });"
+         " const h = document.querySelector('.ether'); const r = matchMedia('(prefers-reduced-motion: reduce)').matches;"
          " const gl = document.createElement('canvas').getContext('webgl');"
          " if (h && gl) { h.dataset.motion = r ? 'reduced' : 'full'; h.dataset.phase = r ? 'reply' : 'rest'; h.dataset.ready = 'true';"
          " h.classList.add('live'); }\n")
@@ -51,6 +56,8 @@ CASES = {
                                 1, "index.html at 390 px: the page's own width was 608 px, not 390"),
     "story switched without WebGL": ({"_astro/ether-scene.js": SCENE.replace("if (h && gl)", "if (h)")},
                                   1, "index.html without WebGL: the story switched to the scene although it could not start"),
+    "second example unreadable": ({"_astro/ether-scene.js": SCENE.replace("120 euros", "")},
+                                  1, "the second example, chosen with its button, is not readable on screen"),
     "cards hidden without WebGL": ({"_astro/home.css": HOME_CSS + ".story li:nth-child(n+2) { display: none; }\n"},
                                    1, "index.html without WebGL: 1 of the 3 story cards are visible"),
     # Docs search and copy: a leak that happens only in search mode, a search box without an

@@ -88,13 +88,16 @@ PROBE_JS = (b"(function(){var v=[],c={expected:null,copied:null};"
             b"c.copied=t;return Promise.resolve()}}})}catch(e){}"
             b"setTimeout(function(){var b=document.querySelector('pre .copy');if(b){var k=b.parentNode.querySelector('code');"
             b"c.expected=k?k.textContent:null;b.click()}},11000);"
+            # The home page: choose the second example, as a visitor would, and read the words.
+            b"setTimeout(function(){var e=document.querySelector('.ether [data-pick=\"1\"]');if(e)e.click()},10000);"
             b"setTimeout(function(){document.documentElement.setAttribute('data-aip-probe',JSON.stringify({"
             b"cookie:document.cookie,href:location.href,csp:v,copy:c,"
             b"sw:document.documentElement.scrollWidth,iw:window.innerWidth,"
             b"hero:(function(){var h=document.querySelector('.ether');"
             b"return h?{ready:h.dataset.ready||null,motion:h.dataset.motion||null,step:h.dataset.phase||null,"
             b"live:h.classList.contains('live'),caps:[].filter.call(h.querySelectorAll('.story .card'),function(p){"
-            b"var r=p.getBoundingClientRect();return r.width>2&&r.height>2}).length}:null})()"
+            b"var r=p.getBoundingClientRect();return r.width>2&&r.height>2}).length,"
+            b"text:[].map.call(h.querySelectorAll('.story .card'),function(p){return p.innerText}).join(' | ')}:null})()"
             b"}))},12000)})();")
 HOME_SCENE = "/_astro/ether-scene"
 PHONE_WIDTH = 390
@@ -415,6 +418,16 @@ def scene_problems(label, got, motion, step=None):
     return problems
 
 
+def chosen_example_problems(label, got):
+    """With the scene still (reduced motion) or absent (no WebGL), the second example, chosen
+    with its button, must be on screen in words: all three steps, the answer included."""
+    hero = (got["probe"] or {}).get("hero") or {}
+    text = hero.get("text") or ""
+    if "invoice amount" not in text or "120 euros" not in text or "approves" not in text:
+        return [f"{label}: the second example, chosen with its button, is not readable on screen ({text[:120]!r})"]
+    return []
+
+
 def static_steps_problems(label, got):
     """Without WebGL the scene cannot start: the story stays static, all cards visible."""
     hero = (got["probe"] or {}).get("hero")
@@ -450,15 +463,18 @@ def check_home_variants(chrome, origin, work, dist):
     got = load(chrome, url, work, REDUCED)
     problems += page_problems(label, "/", url, got, origin, title)
     problems += scene_problems(label, got, "reduced", STILL_STEP)
+    problems += chosen_example_problems(label, got)
 
     label = "index.html without WebGL"
     got = load(chrome, url, work, NO_WEBGL)
     problems += page_problems(label, "/", url, got, origin, title)
     problems += static_steps_problems(label, got)
+    problems += chosen_example_problems(label, got)
 
     if not problems:
         print(f"site browser check: home page at {PHONE_WIDTH} px and with reduced motion: scene drawn, no sideways "
-              f"scroll; without WebGL: all {STEPS} story cards visible, the story static")
+              f"scroll; with reduced motion and without WebGL: the second example readable through its button, "
+              f"all {STEPS} story cards visible, the story static without WebGL")
     return problems
 
 
