@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/usr/bin/python3 -IS
 """How seats use the GitHub App broker (scripts/github-app-token.py): a git credential helper and a
 gh wrapper. Installed as /usr/local/bin/aip-gh-adapter by scripts/github-app-broker-install.sh.
 
@@ -23,17 +23,22 @@ user today.
   an old stored credential cannot win; followRedirects=false stops a redirect taking the request
   (and a credential prompt) elsewhere.
 - gh: only a finite set of commands (pr, issue, run, workflow, release, api, each with a fixed
-  list of subcommands); `gh api` only on this repository's REST routes (no full URLs, no
-  graphql, no other host); `--hostname` refused; `-R/--repo`, if given, must be this
-  repository, and is added if missing. The real gh gets a fresh environment: every inherited
-  GitHub token, host, repository, config directory and proxy setting removed, an empty
-  config directory of its own (no aliases, extensions or stored credentials), and the
-  broker's token in GH_TOKEN, never in an argument.
+  list of subcommands). Refused: any repository or host option (`-R`, `--repo`, `--hostname`,
+  in any spelling; the wrapper adds `-R Nepiii/agent-inbox-protocol` itself) and any argument
+  holding a URL (`://`), so a pull request or run cannot be named by another repository's URL.
+  `gh api` takes only this repository's REST routes, checked after normalisation: plain
+  segments of letters, digits, `.`, `_` and `-`, none of them `.` or `..`, no empty segment, no
+  percent-encoding, under exactly repos/Nepiii/agent-inbox-protocol. The real gh runs with
+  a small explicit environment, nothing else inherited: PATH, LANG, a HOME and XDG directories
+  and GH_CONFIG_DIR in a new empty temporary directory removed afterwards (no aliases,
+  extensions, stored credentials or caller TLS settings), GH_HOST=github.com, no prompts, no
+  pager, and the broker's token in GH_TOKEN, never in an argument.
 """
 import os
 import re
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 REPO = "Nepiii/agent-inbox-protocol"
@@ -49,8 +54,8 @@ GH_COMMANDS = {
     "release": {"list", "view", "download"},
     "api": None,
 }
-DROPPED_ENV = re.compile(r"(GH|GITHUB)_[A-Z_]*|(?i:(http|https|all|no)_proxy)")
-ROUTE = re.compile(r"/?repos/" + re.escape(REPO) + r"(/[A-Za-z0-9._~%/-]*)?(\?[A-Za-z0-9._~%&=+,-]*)?")
+SEGMENT = re.compile(r"[A-Za-z0-9._-]+")
+QUERY = re.compile(r"[A-Za-z0-9_.-]+=[A-Za-z0-9_.,:-]*(&[A-Za-z0-9_.-]+=[A-Za-z0-9_.,:-]*)*")
 
 
 class Refused(Exception):
@@ -89,10 +94,23 @@ def credential_answer(action, text, environ, mint):
     return f"username=x-access-token\npassword={token}\n"
 
 
-def gh_plan(argv, environ, mint, config_dir):
-    """The real gh's arguments and environment, or a refusal."""
-    if any(a == "--hostname" or a.startswith("--hostname=") for a in argv):
-        raise Refused("--hostname is refused: this wrapper talks to github.com only")
+def route_ok(route):
+    """This repository's REST route, normalised: plain segments only, under repos/<owner>/<repo>."""
+    path, _, query = route.lstrip("/").partition("?")
+    if query and not QUERY.fullmatch(query):
+        return False
+    segments = path.split("/")
+    return (segments[:3] == ["repos", *REPO.split("/")]
+            and all(SEGMENT.fullmatch(s) and s not in (".", "..") for s in segments))
+
+
+def gh_plan(argv, environ, mint, home):
+    """The real gh's arguments and environment, or a refusal. `home` is a new empty directory."""
+    for a in argv:
+        if a in ("-R", "--repo", "--hostname") or a.startswith(("-R", "--repo=", "--hostname=")):
+            raise Refused(f"{a}: repository and host options are refused; this wrapper adds -R {REPO}")
+        if "://" in a:
+            raise Refused(f"{a!r}: an argument holding a URL is refused (name pull requests and runs by number)")
     words = [a for a in argv if not a.startswith("-")]
     if not words or words[0] not in GH_COMMANDS:
         raise Refused(f"gh {words[0] if words else ''}: not a command this wrapper allows "
@@ -100,26 +118,26 @@ def gh_plan(argv, environ, mint, config_dir):
     command = words[0]
     if command == "api":
         route = words[1] if len(words) > 1 else ""
-        if "://" in route or route.startswith("graphql") or not ROUTE.fullmatch(route):
+        if not route_ok(route):
             raise Refused(f"gh api {route!r}: only this repository's REST routes (repos/{REPO}/...)")
-        return [GH, *argv], gh_env(environ, mint, config_dir)
+        return [GH, *argv], gh_env(environ, mint, home)
     sub = words[1] if len(words) > 1 else ""
     if sub not in GH_COMMANDS[command]:
         raise Refused(f"gh {command} {sub}: not a subcommand this wrapper allows")
-    out = list(argv)
-    repos = [out[i + 1] for i, a in enumerate(out[:-1]) if a in ("-R", "--repo")]
-    repos += [a.split("=", 1)[1] for a in out if a.startswith("--repo=")]
-    if any(r != REPO for r in repos):
-        raise Refused(f"only {REPO}")
-    if not repos:
-        out += ["-R", REPO]
-    return [GH, *out], gh_env(environ, mint, config_dir)
+    return [GH, *argv, "-R", REPO], gh_env(environ, mint, home)
 
 
-def gh_env(environ, mint, config_dir):
-    env = {k: v for k, v in environ.items() if not DROPPED_ENV.fullmatch(k)}
-    env.update({"GH_CONFIG_DIR": str(config_dir), "GH_HOST": HOST, "GH_PROMPT_DISABLED": "1",
-                "GH_NO_UPDATE_NOTIFIER": "1", "GH_TOKEN": mint(app_of(environ))})
+def gh_env(environ, mint, home):
+    """A small explicit environment: nothing of the caller's but the App choice and a terminal width."""
+    home = Path(home)
+    env = {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", "HOME": str(home),
+           "XDG_CONFIG_HOME": str(home / "config"), "XDG_CACHE_HOME": str(home / "cache"),
+           "XDG_STATE_HOME": str(home / "state"), "XDG_DATA_HOME": str(home / "data"),
+           "GH_CONFIG_DIR": str(home / "gh"), "GH_HOST": HOST, "GH_PROMPT_DISABLED": "1",
+           "GH_NO_UPDATE_NOTIFIER": "1", "GH_PAGER": "cat", "PAGER": "cat", "NO_COLOR": "1",
+           "GH_TOKEN": mint(app_of(environ))}
+    if re.fullmatch(r"[0-9]{1,4}", environ.get("COLUMNS", "")):
+        env["COLUMNS"] = environ["COLUMNS"]
     return env
 
 
@@ -129,10 +147,9 @@ def main(argv):
             sys.stdout.write(credential_answer(argv[2], sys.stdin.read(), os.environ, broker_mint))
             return 0
         if argv[1:2] == ["gh"]:
-            config_dir = Path.home() / ".config" / "aip-gh-adapter"
-            config_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-            args, env = gh_plan(argv[2:], os.environ, broker_mint, config_dir)
-            os.execve(GH, args, env)
+            with tempfile.TemporaryDirectory(prefix="aip-gh-") as home:
+                args, env = gh_plan(argv[2:], os.environ, broker_mint, home)
+                return subprocess.run(args, env=env, cwd=os.getcwd()).returncode
     except Refused as exc:
         print(f"aip-gh-adapter: refused: {exc}", file=sys.stderr)
         return 1

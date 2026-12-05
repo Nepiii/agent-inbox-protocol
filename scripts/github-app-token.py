@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/usr/bin/python3 -IS
 """The GitHub App token broker: one short-lived installation token for this repository, for one
 of the team's two GitHub Apps, without the App's private key ever reaching a seat.
 
@@ -15,6 +15,8 @@ The two Apps and what their tokens may do (fixed here, so that review sees them)
 - review (review-security): statuses write; contents, pull requests and issues read.
 Every token is limited to this one repository.
 
+The interpreter is the system Python, isolated (-I) and without site packages (-S), named by
+absolute path in the first line, so nothing from the caller's environment shapes its startup.
 Before any credential is read:
   1. the environment is reduced to a fixed minimal set;
   2. the configuration (/etc/aip-github/config.json) must be a root-owned regular file that only
@@ -64,6 +66,7 @@ PERMISSIONS = {
 SECRET = {"agents": "AIP_AGENTS_APP_KEY", "review": "AIP_REVIEW_APP_KEY"}
 INFISICAL_TOKEN_RE = re.compile(r"[A-Za-z0-9._-]{20,4096}")
 GITHUB_TOKEN_RE = re.compile(r"ghs_[A-Za-z0-9]{20,255}")
+MAX_KEY = 16384  # an RSA key of up to 8192 bits fits; far below a pipe buffer, so the write never blocks
 PEM_RE = re.compile(r"-----BEGIN (RSA )?PRIVATE KEY-----\n[A-Za-z0-9+/=\n]+-----END (RSA )?PRIVATE KEY-----\n?")
 
 
@@ -137,11 +140,15 @@ def infisical_key(app, config, state=STATE, uid=None):
                "--env", coords["environment"], "--path", coords["path"], "--expand=false", "--include-imports=false",
                "--secret-overriding=false", "--plain", "--silent"]
     try:
-        result = subprocess.run(command, check=True, capture_output=True, text=True, timeout=30,
+        # A fixed working directory the broker owns: no seat's repository configuration
+        # (an .infisical.json, for example) can become an input.
+        result = subprocess.run(command, check=True, capture_output=True, text=True, timeout=30, cwd=state,
                                 env={**SAFE_ENV, "HOME": str(state), "INFISICAL_TOKEN": token,
                                      "INFISICAL_DISABLE_TELEMETRY": "1", "INFISICAL_DISABLE_UPDATE_CHECK": "true"})
     except (OSError, subprocess.SubprocessError):
         raise Refused(f"Infisical could not provide the {app} App's key") from None
+    if len(result.stdout.encode()) > MAX_KEY:
+        raise Refused(f"Infisical's value for the {app} App's key is larger than any RSA key")
     return result.stdout
 
 
@@ -152,6 +159,8 @@ def b64url(data):
 def signed_jwt(app_id, key_pem, now=None, openssl=OPENSSL):
     """An RS256 JWT for the App, valid nine minutes. The key goes to openssl on an inherited pipe
     (/dev/fd/N), the data on standard input: never a file, never an argument."""
+    if len(key_pem.encode()) > MAX_KEY:
+        raise Refused("the App's key is larger than any RSA key it could be")
     if not PEM_RE.fullmatch(key_pem.strip() + "\n"):
         raise Refused("the App's key is not a PEM private key")
     now = int(time.time()) if now is None else now
@@ -160,7 +169,7 @@ def signed_jwt(app_id, key_pem, now=None, openssl=OPENSSL):
     data = f"{head}.{body}".encode()
     read_end, write_end = os.pipe()
     try:
-        os.write(write_end, key_pem.encode())  # a PEM key fits in the pipe buffer
+        os.write(write_end, key_pem.encode())  # at most MAX_KEY bytes: within the pipe buffer, never blocks
         os.close(write_end)
         write_end = -1
         run = subprocess.run([openssl, "dgst", "-sha256", "-sign", f"/dev/fd/{read_end}"], input=data,

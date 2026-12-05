@@ -1,8 +1,12 @@
 # The agents' GitHub identity
 
-The team's AI agents work on this repository through two GitHub Apps, not through the owner's
-personal account. This page says what that changes and what it does not. (Status: prepared and
-tested with synthetic credentials; not live yet.)
+**Status: planned, not live.** The broker and adapters below are written and tested with
+synthetic credentials only. No App exists yet, nothing is installed, and the agents still use
+the owner's personal token. Everything on this page describes the intended setup, and holds
+only once it has been installed and verified.
+
+The plan: the team's AI agents work on this repository through two GitHub Apps, not through
+the owner's personal account. This page says what that would change and what it would not.
 
 ## Two Apps
 
@@ -11,13 +15,14 @@ tested with synthetic credentials; not live yet.)
 | `aip-agents` | the lead and the builders | push branches, open and merge pull requests, edit issues, change workflow files in a pull request; read Actions and checks |
 | `aip-review` | the security reviewer | post the `independent-review` status; read the code, pull requests and issues |
 
-- **What neither App may do:** administer the repository (so neither can change a ruleset or a setting), read or write secrets, or rerun or start Actions workflows. Both are installed on this repository only.
-- **The review check:** the protected branch's required `independent-review` check counts only a status posted by `aip-review`.
-- **Release tags:** only the owner can create them. A tag ruleset whose only bypass is the repository-admin role, which on this personal repository is the owner alone.
+- **What neither App may do:** administer the repository (so neither can change a ruleset or a setting), read or write secrets, or start or rerun Actions workflows through the API. Both would be installed on this repository only.
+- **Actions, plainly:** `aip-agents` can push branches and open pull requests, and those trigger workflows; a change to a workflow file in a pull request runs that changed workflow. So what workflows can reach (repository secrets, OIDC trust, publishing or release rights) must be limited to trusted refs and jobs. That is checked by the owner before any App is installed.
+- **The review check (planned):** the protected branch's required `independent-review` check would count only a status posted by `aip-review`. This is set only after the exact-head behaviour has been verified.
+- **Release tags (planned):** only the owner would be able to create, move or delete them, through a tag ruleset whose only bypass is the repository-admin role, which on this personal repository is the owner alone today. It is applied only after a test on a harmless tag namespace shows the agents' App refused for create, update and delete. If owner-only bypass cannot be shown, tags stay blocked for everyone.
 
 ## Tokens, not keys
 
-- **Where the keys stay:** the Apps' private keys stay in the project's secret store and in a small broker (`scripts/github-app-token.py`), run as its own account.
+- **Where the keys stay:** the Apps' private keys stay in the project's secret store and in a small broker (`scripts/github-app-token.py`), run as its own account and installed by the owner from one approved commit, checked against published digests.
 - **What an agent gets:** a token for this repository only, with exactly its App's permissions, valid for one hour.
 - **The adapters** (`scripts/github-app-adapters.py`) keep git and gh on this repository and drop any older credential. They prevent mistakes, not misuse.
 

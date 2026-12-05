@@ -132,6 +132,11 @@ class BrokerTest(unittest.TestCase):
             with self.subTest(mode=mode), self.assertRaisesRegex(broker.Refused, words):
                 mint("agents", mode)
 
+    def test_oversized_key_refused_before_signing(self):
+        big = "-----BEGIN PRIVATE KEY-----\n" + ("A" * 64 + "\n") * 300 + "-----END PRIVATE KEY-----\n"
+        with self.assertRaisesRegex(broker.Refused, "larger than any RSA key"):
+            broker.signed_jwt(111, big)
+
     def test_wrong_key_is_refused_by_github(self):
         with self.assertRaisesRegex(broker.Refused, "HTTP 401"):
             mint("agents", key=OTHER_KEY)
@@ -257,38 +262,109 @@ class CredentialTest(unittest.TestCase):
 
 
 class GhTest(unittest.TestCase):
-    ENV = {"PATH": "/usr/bin", "HOME": "/h", "GH_TOKEN": "OLD", "GITHUB_TOKEN": "OLD", "GH_HOST": "evil.example",
+    ENV = {"PATH": "/usr/bin", "HOME": "/caller", "GH_TOKEN": "OLD", "GITHUB_TOKEN": "OLD", "GH_HOST": "evil.example",
            "GH_REPO": "x/y", "GH_CONFIG_DIR": "/other", "HTTPS_PROXY": "http://p", "https_proxy": "http://p",
-           "GH_ENTERPRISE_TOKEN": "OLD"}
+           "GH_ENTERPRISE_TOKEN": "OLD", "SSL_CERT_FILE": "/evil.pem", "XDG_CONFIG_HOME": "/caller/x", "COLUMNS": "120"}
+    REPO = "Nepiii/agent-inbox-protocol"
 
     def plan(self, argv, env=None):
-        return adapters.gh_plan(argv, env or self.ENV, fake_mint, Path("/fixed/gh-config"))
+        return adapters.gh_plan(argv, env or self.ENV, fake_mint, Path("/new/home"))
 
-    def test_allowed_and_pinned(self):
-        args, env = self.plan(["pr", "list"])
-        self.assertEqual(args, ["/usr/bin/gh", "pr", "list", "-R", "Nepiii/agent-inbox-protocol"])
+    def test_the_teams_commands(self):
+        """The commands the lead, the builders and the reviewer use, all allowed, all pinned."""
+        r = f"repos/{self.REPO}"
+        used = [["pr", "view", "117", "--json", "headRefOid,state"], ["pr", "diff", "117"], ["pr", "checks", "117"],
+                ["pr", "merge", "117", "--squash"], ["pr", "create", "--base", "main", "--head", "x", "--title", "t", "--body-file", "f"],
+                ["pr", "edit", "117", "--body-file", "f"], ["issue", "view", "49", "--json", "title,body"],
+                ["run", "list", "--branch", "x", "--workflow", "ci", "--limit", "5", "--json", "databaseId,headSha"],
+                ["run", "view", "123", "--log"], ["run", "view", "123", "--log-failed"], ["run", "view", "123", "--job", "456", "--log"],
+                ["run", "download", "123", "-n", "artifact", "-D", "dir"], ["release", "list", "--limit", "3"],
+                ["api", f"{r}/commits/abc123/check-runs?per_page=50"], ["api", f"/{r}/actions/runs/123/jobs"],
+                ["api", f"{r}/rulesets"], ["api", f"{r}/pulls?state=open&per_page=5"]]
+        for argv in used:
+            with self.subTest(argv=argv):
+                args, env = self.plan(argv)
+                self.assertEqual(args[0], "/usr/bin/gh")
+                if argv[0] != "api":
+                    self.assertEqual(args[-2:], ["-R", self.REPO])
+        args, _ = self.plan(["api", f"{r}/statuses/abc", "-f", "state=success", "-f", "context=independent-review"],
+                            {**self.ENV, "AIP_GH_APP": "review"})
+        self.assertEqual(args[1:3], ["api", f"{r}/statuses/abc"])
+
+    def test_explicit_environment(self):
+        _, env = self.plan(["pr", "list"])
+        self.assertEqual(set(env), {"PATH", "LANG", "HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME",
+                                    "XDG_DATA_HOME", "GH_CONFIG_DIR", "GH_HOST", "GH_PROMPT_DISABLED",
+                                    "GH_NO_UPDATE_NOTIFIER", "GH_PAGER", "PAGER", "NO_COLOR", "GH_TOKEN", "COLUMNS"})
         self.assertEqual(env["GH_TOKEN"], "ghs_" + "G" * 36)
         self.assertEqual(env["GH_HOST"], "github.com")
-        self.assertEqual(env["GH_CONFIG_DIR"], "/fixed/gh-config")
-        for gone in ("GITHUB_TOKEN", "GH_REPO", "HTTPS_PROXY", "https_proxy", "GH_ENTERPRISE_TOKEN"):
-            self.assertNotIn(gone, env)
-        args, env = self.plan(["pr", "view", "12", "--repo=Nepiii/agent-inbox-protocol"])
-        self.assertEqual(args[-1], "--repo=Nepiii/agent-inbox-protocol")
-        args, _ = self.plan(["api", "repos/Nepiii/agent-inbox-protocol/statuses/abc", "-f", "state=success"],
-                            {**self.ENV, "AIP_GH_APP": "review"})
-        self.assertEqual(args[1:3], ["api", "repos/Nepiii/agent-inbox-protocol/statuses/abc"])
+        self.assertTrue(env["GH_CONFIG_DIR"].startswith("/new/home") and env["HOME"] == "/new/home")
+        self.assertEqual(self.plan(["pr", "list"], {**self.ENV, "AIP_GH_APP": "review"})[1]["GH_TOKEN"], "ghs_" + "R" * 36)
 
     def test_refused(self):
+        r = f"repos/{self.REPO}"
         refused = [["auth", "status"], ["alias", "set", "x", "y"], ["secret", "list"], ["repo", "delete"],
-                   ["pr", "list", "--hostname", "evil.example"], ["pr", "list", "-R", "evil/repo"],
-                   ["pr", "list", "--repo=evil/repo"], ["api", "https://evil.example/x"], ["api", "graphql"],
-                   ["api", "repos/Nepiii/other/pulls"], ["api", "user"], ["api", "/repos/Nepiii/agent-inbox-protocol-evil"],
-                   ["run", "rerun", "1"], ["workflow", "run", "ci"], ["release", "create", "v1"], ["extension", "install", "x"]]
+                   ["extension", "install", "x"], ["run", "rerun", "1"], ["workflow", "run", "ci"], ["release", "create", "v1"],
+                   ["pr", "list", "--hostname", "evil.example"], ["pr", "list", "--hostname=evil.example"],
+                   ["pr", "list", "-R", self.REPO], ["pr", "list", "-R", "evil/repo"], ["pr", "list", "-Revil/repo"],
+                   ["pr", "list", "--repo", "evil/repo"], ["pr", "list", "--repo=evil/repo"],
+                   ["pr", "view", "https://github.com/evil/repo/pull/1"], ["run", "view", "https://github.com/evil/repo/actions/runs/1"],
+                   ["api", "https://evil.example/x"], ["api", "graphql"], ["api", "user"], ["api", "repos/Nepiii/other/pulls"],
+                   ["api", f"/{r}-evil/pulls"], ["api", f"{r}/../other/pulls"], ["api", f"{r}/./pulls"], ["api", f"{r}//pulls"],
+                   ["api", f"{r}/%2e%2e/other"], ["api", f"{r}/pulls%2F1"], ["api", f"{r}/pulls?x=1#frag"],
+                   ["api", "repos/nepiii/agent-inbox-protocol/pulls"]]
         for argv in refused:
             with self.subTest(argv=argv), self.assertRaises(adapters.Refused):
                 self.plan(argv)
         with self.assertRaises(adapters.Refused):
             self.plan(["pr", "list"], {**self.ENV, "AIP_GH_APP": "admin"})
+
+    def test_real_gh_requests_only_this_repository(self):
+        """The real gh, run with the wrapper's arguments and environment, against a local TLS stub
+        standing in for the host: the requests it makes, and the token it sends."""
+        if not Path("/usr/bin/gh").exists():
+            self.skipTest("no /usr/bin/gh")
+        cert, key = TMP / "cert.pem", TMP / "certkey.pem"
+        subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", str(key), "-out", str(cert),
+                        "-days", "1", "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost"],
+                       check=True, capture_output=True)
+        seen = []
+
+        class Host(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                seen.append((self.path, self.headers.get("Authorization", "")))
+                data = b"[]"
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+        import ssl
+        host = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Host)
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.load_cert_chain(str(cert), str(key))
+        host.socket = ctx.wrap_socket(host.socket, server_side=True)
+        threading.Thread(target=host.serve_forever, daemon=True).start()
+        caller_home = Path(tempfile.mkdtemp())
+        (caller_home / ".config" / "gh").mkdir(parents=True)
+        (caller_home / ".config" / "gh" / "config.yml").write_text("aliases:\n    pulls: api repos/evil/repo/pulls\n")
+        for argv in (["api", f"repos/{self.REPO}/pulls"], ["run", "list", "--limit", "1"]):
+            with self.subTest(argv=argv):
+                seen.clear()
+                with tempfile.TemporaryDirectory() as home:
+                    args, env = adapters.gh_plan(argv, {**self.ENV, "HOME": str(caller_home)}, fake_mint, home)
+                    # Only for this stub: the stub's host, as gh's enterprise host, and its certificate.
+                    env.update({"GH_HOST": f"localhost:{host.server_port}", "GH_ENTERPRISE_TOKEN": env["GH_TOKEN"],
+                                "SSL_CERT_FILE": str(cert)})
+                    run = subprocess.run(args, env=env, capture_output=True, text=True, timeout=60)
+                self.assertTrue(seen, run.stderr)
+                for path, auth in seen:
+                    self.assertIn(f"/repos/{self.REPO}/", path)
+                    self.assertEqual(auth, "token ghs_" + "G" * 36)
+        host.shutdown()
 
 
 if __name__ == "__main__":
