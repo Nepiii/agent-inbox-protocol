@@ -149,5 +149,16 @@ handmade "$tmp/modes.tar" THIRD-PARTY-NOTICES:755 agent-inbox:755
 expect fail "THIRD-PARTY-NOTICES with mode 755" 'check_tar "'"$tmp/modes.tar"'" '"$psha"' "'"$tmp/notices"'"'
 handmade "$tmp/noexec.tar" THIRD-PARTY-NOTICES:644 agent-inbox:644
 expect fail "agent-inbox not executable" 'check_tar "'"$tmp/noexec.tar"'" '"$psha"' "'"$tmp/notices"'"'
+# Only regular files at the top level: an entry under a directory, or a symlink, fails.
+mkdir -p "$tmp/sub/doc"
+cp "$tmp/prog" "$tmp/sub/agent-inbox" && chmod 755 "$tmp/sub/agent-inbox"
+cp "$tmp/notices" "$tmp/sub/doc/THIRD-PARTY-NOTICES" && chmod 644 "$tmp/sub/doc/THIRD-PARTY-NOTICES"
+tar --format=ustar --owner=0 --group=0 --numeric-owner -cf "$tmp/subdir.tar" -C "$tmp/sub" doc/THIRD-PARTY-NOTICES agent-inbox
+expect fail "THIRD-PARTY-NOTICES under a directory" 'check_tar "'"$tmp/subdir.tar"'" '"$psha"' "'"$tmp/notices"'"'
+mkdir -p "$tmp/link"
+cp "$tmp/prog" "$tmp/link/agent-inbox" && chmod 755 "$tmp/link/agent-inbox"
+cp "$tmp/notices" "$tmp/link/real" && ln -s real "$tmp/link/THIRD-PARTY-NOTICES"
+tar --format=ustar --owner=0 --group=0 --numeric-owner -cf "$tmp/link.tar" -C "$tmp/link" THIRD-PARTY-NOTICES agent-inbox
+expect fail "THIRD-PARTY-NOTICES a symlink" 'check_tar "'"$tmp/link.tar"'" '"$psha"' "'"$tmp/notices"'"'
 
 exit "$fails"
