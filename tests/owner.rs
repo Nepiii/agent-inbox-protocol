@@ -1486,6 +1486,60 @@ async fn a_question_that_may_have_been_sent_is_not_reported_unsent() {
     }
 }
 
+/// #111: a reply proves that its question reached the peer. A question whose commit was
+/// uncertain, and so is still being tried, is settled by its reply: it is told as
+/// committed before the reply is shown, and it is never tried again or reported as not
+/// known afterwards.
+#[tokio::test(start_paused = true)]
+async fn a_reply_settles_a_question_whose_commit_was_uncertain() {
+    let mut b = bench("ask-reply-settles");
+    b.wire.borrow_mut().requests_uncertain = true;
+    let (wire, clock) = (b.wire.clone(), b.clock);
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            tokio::task::spawn_local(async move {
+                clock.go_to("2030-02-12T10:02:00Z").await;
+                let mut wire = wire.borrow_mut();
+                wire.arrivals.push(reply_to("req-r1", "answer"));
+                wire.news.push_back((vec![], false));
+            });
+            b.run(vec![
+                (
+                    "2030-02-12T10:01:00Z",
+                    Command::Ask {
+                        pairing_id: PEER.into(),
+                        message: question("req-r1", "2030-02-12T10:10:00Z"),
+                    },
+                ),
+                ("2030-02-12T10:05:00Z", Command::Stop),
+            ])
+            .await
+        })
+        .await;
+    let place = |entry: &str| b.order.iter().position(|e| e == entry);
+    let committed = place("committed:req-r1").expect("not settled by its reply");
+    let arrived = place("arrived:req-r1").expect("the reply was not shown");
+    assert!(committed < arrived, "{:?}", b.order);
+    assert_eq!(b.owner.pending_questions(), 0, "still being tried");
+
+    // Past its deadline, with the relay taking commits again: no retry, no report.
+    b.wire.borrow_mut().requests_uncertain = false;
+    b.run(vec![
+        ("2030-02-12T10:08:00Z", Command::Held),
+        ("2030-02-12T10:12:00Z", Command::Stop),
+    ])
+    .await;
+    assert!(
+        b.wire.borrow().asked.is_empty(),
+        "tried again after its reply"
+    );
+    assert!(
+        b.committed.is_empty() && b.uncertain.is_empty() && b.unsent.is_empty(),
+        "{:?}",
+        b.order
+    );
+}
+
 /// A question that cannot be committed while the relay is down waits in memory only
 /// until its deadline: then it is gone, also while the relay is still down, and it is
 /// not sent when the relay comes back. The number of open questions is bounded.
@@ -3076,6 +3130,72 @@ mod over_the_socket {
             "{all:?}"
         );
         drop(endpoint);
+    }
+
+    /// #111: the agent requester's deadlines are acted on while news is being taken in,
+    /// as the owner's own are: a grant that ends while taking in is held does not make
+    /// the loop spin (its deadline, once reached, would otherwise wake it again at once,
+    /// with no yield). Run on a thread of its own and waited for with a real-time bound,
+    /// so that a spin fails the test instead of holding it up. Afterwards the grant has
+    /// ended.
+    #[test]
+    fn a_grant_that_ends_while_news_is_taken_in_does_not_spin_the_loop() {
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .start_paused(true)
+                .build()
+                .unwrap();
+            let grants = runtime.block_on(async {
+                let (mut b, endpoint) = socket_bench("grant-ends-in-news");
+                {
+                    let mut wire = b.wire.borrow_mut();
+                    wire.take_in_stalled = true;
+                    wire.later
+                        .push_back((at("2030-02-12T10:03:00Z"), Vec::new(), false));
+                }
+                let (wire, clock) = (b.wire.clone(), b.clock);
+                let answers = tokio::task::LocalSet::new()
+                    .run_until(async {
+                        tokio::task::spawn_local(async move {
+                            clock.go_to("2030-02-12T10:20:00Z").await;
+                            wire.borrow_mut().take_in_stalled = false;
+                        });
+                        b.run(vec![
+                            (
+                                START,
+                                Command::Grant(GrantSpec {
+                                    peer: PEER.into(),
+                                    templates: vec!["delivery-date".into()],
+                                    purpose: "Plan the planting week".into(),
+                                    max_asks: 5,
+                                    minutes: 5,
+                                }),
+                            ),
+                            ("2030-02-12T10:25:00Z", Command::Grants),
+                            ("2030-02-12T10:26:00Z", Command::Stop),
+                        ])
+                        .await
+                    })
+                    .await;
+                drop(endpoint);
+                answers
+            });
+            let _ = done_tx.send(grants);
+        });
+        let answers = done_rx
+            .recv_timeout(std::time::Duration::from_secs(60))
+            .expect("the loop made no progress: it spun on a reached deadline");
+        assert!(
+            matches!(answers[0].1, Outcome::Granted(_)),
+            "{:?}",
+            answers[0].1
+        );
+        match &answers[1].1 {
+            Outcome::Grants(live) => assert!(live.is_empty(), "the grant did not end: {live:?}"),
+            other => panic!("{other:?}"),
+        }
     }
 
     /// Idle bridges holding every session do not hold up the owner: commands are served

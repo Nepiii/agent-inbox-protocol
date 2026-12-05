@@ -381,6 +381,57 @@ pub enum AgentEvent {
     GrantReport(GrantEnd),
 }
 
+/// Tells the console what became of the owner's own questions since it was last told:
+/// committed, not sent, or not known. On the fields it uses, so that it can also run
+/// while the channel is taking in news.
+fn tell_asks_of(
+    console: &mut impl Console,
+    committed: &mut Vec<(String, String)>,
+    unsent: &mut Vec<(String, String, String)>,
+    uncertain: &mut Vec<(String, String, String)>,
+    reported: &std::sync::atomic::AtomicBool,
+) {
+    reported.store(false, std::sync::atomic::Ordering::SeqCst);
+    for (pairing_id, request_id) in std::mem::take(committed) {
+        console.committed(&pairing_id, &request_id);
+    }
+    for (pairing_id, request_id, why) in std::mem::take(unsent) {
+        console.unsent(&pairing_id, &request_id, &why);
+    }
+    for (pairing_id, request_id, why) in std::mem::take(uncertain) {
+        console.uncertain(&pairing_id, &request_id, &why);
+    }
+}
+
+/// The requester side's part of `expire`, on the fields it uses, so that it can also run
+/// while the channel is taking in news: grants of a pairing that is gone end with it,
+/// what is due ends, final statuses not handed off become owner lines (H5), and grants
+/// that ended while a write of theirs was unconfirmed get their final report once every
+/// such write has settled.
+fn expire_agents_of<L: Line>(
+    requester: &mut Requester,
+    line: &L,
+    events: &mut Vec<AgentEvent>,
+    now: OffsetDateTime,
+) {
+    let gone: Vec<String> = requester
+        .grants(now)
+        .into_iter()
+        .map(|g| g.peer)
+        .filter(|p| line.gone(p))
+        .collect();
+    for pairing in gone {
+        requester.pairing_gone(&pairing);
+    }
+    requester.expire(now);
+    for request_id in requester.take_notices() {
+        events.push(AgentEvent::NotHandedOff { request_id });
+    }
+    for end in requester.settled_reports(|q| line.settlement(q), now) {
+        events.push(AgentEvent::GrantReport(end));
+    }
+}
+
 /// The earliest deadline of the owner's own questions (waiting or asked) and of the
 /// agent requester's. A free function, so that it can be read while the channel is in
 /// use.
@@ -647,17 +698,13 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
     /// Tells the console what became of the owner's own questions since it was last told:
     /// committed, not sent, or not known.
     fn tell_asks(&mut self, console: &mut impl Console) {
-        self.asks_reported
-            .store(false, std::sync::atomic::Ordering::SeqCst);
-        for (pairing_id, request_id) in std::mem::take(&mut self.committed) {
-            console.committed(&pairing_id, &request_id);
-        }
-        for (pairing_id, request_id, why) in std::mem::take(&mut self.unsent) {
-            console.unsent(&pairing_id, &request_id, &why);
-        }
-        for (pairing_id, request_id, why) in std::mem::take(&mut self.uncertain) {
-            console.uncertain(&pairing_id, &request_id, &why);
-        }
+        tell_asks_of(
+            console,
+            &mut self.committed,
+            &mut self.unsent,
+            &mut self.uncertain,
+            &self.asks_reported,
+        );
     }
 
     /// Destroys every held reply whose deadline is reached or whose pairing is revoked
@@ -689,24 +736,7 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
     /// The requester side's part of `expire`: grants of a pairing that is gone end with
     /// it, and what is due ends.
     fn expire_agents(&mut self, now: OffsetDateTime) {
-        let gone: Vec<String> = self
-            .requester
-            .grants(now)
-            .into_iter()
-            .map(|g| g.peer)
-            .filter(|p| self.line.gone(p))
-            .collect();
-        for pairing in gone {
-            self.requester.pairing_gone(&pairing);
-        }
-        self.requester.expire(now);
-        self.agent_notices();
-        // Grants that ended while a write of theirs was unconfirmed get their final
-        // report once every such write has settled.
-        let line = &self.line;
-        for end in self.requester.settled_reports(|q| line.settlement(q), now) {
-            self.agent_events.push(AgentEvent::GrantReport(end));
-        }
+        expire_agents_of(&mut self.requester, &self.line, &mut self.agent_events, now);
     }
 
     /// Final statuses that were not handed off become owner lines (H5).
@@ -729,6 +759,10 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
 
     /// Passes on only an answer to a question this owner asked that peer and that has
     /// not expired; the reply ends the question. Anything else is dropped unseen.
+    ///
+    /// A reply proves that its question reached the peer. A question still waiting to
+    /// be committed (its commit uncertain or interrupted) is settled by it: it is no
+    /// longer tried, and it is told as committed, before the reply is shown.
     fn solicited(&mut self, arrival: &Arrival) -> bool {
         let key = (arrival.pairing_id.clone(), arrival.in_reply_to.clone());
         let now = (self.clock)();
@@ -736,6 +770,15 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
             Some(until) if now < *until => {
                 if arrival.task.is_some() {
                     self.asked.remove(&key);
+                }
+                let waiting = self.asks.len();
+                self.asks.retain(|(pairing, message)| {
+                    !(*pairing == key.0 && message["messageId"].as_str() == Some(&key.1))
+                });
+                self.in_commit.remove(&key);
+                self.maybe_sent.remove(&key);
+                if self.asks.len() < waiting {
+                    self.committed.push(key);
                 }
                 true
             }
@@ -1336,6 +1379,24 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
                                 now,
                                 |pairing| line.gone(pairing),
                             );
+                            // The agent requester's deadlines too, which the timer
+                            // above includes; then what was decided is told at once.
+                            expire_agents_of(
+                                &mut self.requester,
+                                &line,
+                                &mut self.agent_events,
+                                now,
+                            );
+                            tell_asks_of(
+                                console,
+                                &mut self.committed,
+                                &mut self.unsent,
+                                &mut self.uncertain,
+                                &self.asks_reported,
+                            );
+                            for event in std::mem::take(&mut self.agent_events) {
+                                console.agent_event(event);
+                            }
                             let mut pruning = pin!(line.prune());
                             let finished = std::future::poll_fn(|cx| {
                                 if let Poll::Ready(taken) = taking.as_mut().poll(cx) {
@@ -1354,6 +1415,8 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
                     self.tell_asks(console);
                     for arrival in self.channel.arrived() {
                         if self.solicited(&arrival) {
+                            // A question this reply settled is told first.
+                            self.tell_asks(console);
                             console.arrived(arrival);
                             continue;
                         }
