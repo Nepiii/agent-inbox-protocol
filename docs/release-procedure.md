@@ -64,6 +64,14 @@ In both, from the same exact commit:
   image that builds the shipped program. Its glibc (2.35) sets the oldest glibc the
   program needs, so it also runs on Debian 12 and Ubuntu 22.04. CI tests on a newer
   image; this job is the proof on the shipping one.
+- `linux-musl` runs the same tests and checks for the static build, in one step with one
+  fresh private build root made for the run (`AIP_MUSL_TARGET_DIR`, removed after)
+  (`RUST_CHECK_TARGET` and `RELEASE_TARGET` set to `x86_64-unknown-linux-musl`, with
+  `musl-tools` from the runner's archive for the C parts): step 3 of
+  `scripts/linux-release-check.sh` then checks that the program is a static PIE (ELF type
+  DYN with the PIE flag, no interpreter, a dynamic table for self-relocation only: no
+  shared library and no load-path tags), logged as `linkage: static PIE`, and the tar is
+  `agent-inbox-linux-x86_64-musl.tar`.
 - `macos` runs `scripts/macos-check.sh`, as `.github/workflows/macos.yml` does.
 - Each build job prints its tar's SHA-256.
 
@@ -72,7 +80,7 @@ Only for a tag, the `release` job then runs. It is the only job with write permi
 
 1. checks each tar against the SHA-256 its build job printed;
 2. names the tars with the tag and writes `SHA256SUMS`;
-3. makes a build provenance attestation for both tars;
+3. makes a build provenance attestation for the three tars;
 4. creates the draft release with the notes.
 
 A draft is visible only to the repository's writers until it is published by hand.
@@ -104,7 +112,9 @@ and each run records its commit, its runners and its SHA-256 values in its log.
    the candidate, the dry run's Linux job is the exact-commit test run. From the dry run,
    record:
    - the run;
-   - both tars' SHA-256;
+   - the three tars' SHA-256;
+   - the line `linkage: static PIE (no interpreter, no shared library, no load-path tags)` from the
+     musl job;
    - the line `newest glibc symbol: GLIBC_<x.y> (floor <x.y>)` from the Linux job, which
      must agree with the notes.
 
@@ -147,7 +157,7 @@ and each run records its commit, its runners and its SHA-256 values in its log.
      --source-ref refs/tags/v0.1.0 --source-digest <candidate commit> --deny-self-hosted-runners
    ```
 
-   Do the same for the macOS tar. Unpack each tar: it must hold exactly two files,
+   Do the same for the static Linux tar and the macOS tar. Unpack each tar: it must hold exactly two files,
    `agent-inbox` and `THIRD-PARTY-NOTICES`, and the notices' `Cargo.lock sha256` line must
    be the SHA-256 of the candidate commit's `Cargo.lock`. On a matching machine, run
    `agent-inbox --help`. review-security makes
