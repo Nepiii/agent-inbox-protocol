@@ -8,6 +8,14 @@ alice's store, rules or secrets: it asks only what alice's **grants** allow, wit
 configuration C. **Synthetic data only, and no isolation:** the agent runs as alice, so
 it could still read everything she can, her store included, directly.
 
+**On a Mac.** The agent's side works on macOS on Apple silicon, tested in CI there (the
+program is built for macOS 14.0 and later). Two things differ:
+- The relay runs on Linux only. The owners reach a relay on a Linux machine, as described
+  in [two machines](../two-machines.md).
+- The endpoint directory has its own advice, given in step 1.
+
+The limits are the same: synthetic data only, and no isolation.
+
 ## 1. The owners, as in the quickstart
 
 Follow the [quickstart](quickstart.md) steps 1 to 5: build, the relay, both owners,
@@ -29,7 +37,20 @@ pairing, and bob's rules and facts. bob runs `run` as in step 6. Alice's side di
   ```
 
   If it is not set, not yours and private, or too long, choose another short directory
-  of your own instead. Then, with `<endpoint>` the absolute path you chose:
+  of your own instead.
+
+  On a Mac, `$XDG_RUNTIME_DIR` is usually not set. Use the real path of `$TMPDIR`: as
+  given, it goes through the `/var` link, and the endpoint refuses a path through a link.
+  Then check that the socket path fits, and that no access-control entry lets others in.
+  A deny-only entry, such as a home directory's, is fine:
+
+  ```
+  ep="$(realpath "$TMPDIR")/agent-inbox-alice"   # /private/var/folders/…
+  printf '%s' "$ep/inbox.sock" | wc -c          # at most 103
+  ls -led "$(dirname "$ep")"                     # yours, drwx------, no "allow" entry
+  ```
+
+  Then, with `<endpoint>` the absolute path you chose:
 
   ```
   target/release/agent-inbox --dir <dir-a> run --agent-endpoint <endpoint>

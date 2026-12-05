@@ -124,6 +124,22 @@ process. What it can reach otherwise depends on the boundary configuration
   rows below holds against it. Allowed with synthetic data only, and stated as `no
   isolation` at start and in every tool result.
 
+**Platforms.** The endpoint and the bridge run on Linux and on macOS, with the same
+checks and the same limits: configuration C only, synthetic data only, no isolation
+claim. What differs is how the kernel is asked:
+- **The peer's UID** (AR3): `SO_PEERCRED` on Linux; `getpeereid` on macOS, the effective
+  UID the kernel recorded at connection.
+- **A close while a call waits** (AR6): `POLLRDHUP` on Linux; a kqueue read filter's
+  end-of-stream on macOS.
+- **The socket path's bound:** 107 bytes on Linux, 103 on macOS.
+- **Access-control lists:** on macOS, the endpoint directory and every directory above it
+  must also have no access-control entry that allows anything, since those can let others
+  in whatever the mode says.
+
+Tested in CI on Linux (x86_64) and on macOS on Apple silicon (arm64). The macOS tests run
+with the relay leg in memory: an agent on a Mac meeting a peer through a real relay is
+the two-machine pilot's to show (#48).
+
 | Can see (configuration A) | Cannot see |
 |---|---|
 | Its own live grants: peer pairing ID, type, project, purpose label, template text, asks left, expiry | Rules, facts, other pairings, pins, keys, the store, held replies, approval records |
