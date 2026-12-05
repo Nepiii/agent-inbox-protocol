@@ -40,8 +40,10 @@ pairing, and bob's rules and facts. bob runs `run` as in step 6. Alice's side di
 
 ## 2. alice grants
 
-Inside alice's `run`, one grant per request type (a grant's templates all share its type
-and project):
+alice types these at her `run`'s controlling terminal: `run`'s standard input and the
+bridge do not accept a grant (a process running as the same user that can drive that
+terminal is outside this; see the [CLI reference](../cli.md#driving-agent-inbox-from-an-agent-or-a-script)). Inside alice's `run`, one grant per
+request type (a grant's templates all share its type and project):
 
 | alice types | Then |
 |---|---|
