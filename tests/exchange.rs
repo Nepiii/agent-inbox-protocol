@@ -668,11 +668,11 @@ async fn cleartext_device_fields_carry_no_trust() {
                 }
             }
         });
-        let dropped_before = bob.agent.dropped().len();
+        let dropped_before = bob.agent.dropped_total();
         let got = deliver(&mut alice, &pa, &mut bob, &Envelope::request(request())).await;
-        let dropped = bob.agent.dropped().len() - dropped_before;
+        let dropped = bob.agent.dropped_total() - dropped_before;
         assert_eq!(
-            got.len() + dropped,
+            got.len() as u64 + dropped,
             1,
             "{variant}: event neither accepted nor discarded exactly once"
         );
@@ -1102,6 +1102,96 @@ fn request_with_id(id: &str) -> Value {
     let mut message = request();
     message["messageId"] = json!(id);
     message
+}
+
+fn since_on_disk(party: &Party) -> Value {
+    let state: Value =
+        serde_json::from_slice(&std::fs::read(party.dir.join("state.json")).unwrap()).unwrap();
+    state["since"].clone()
+}
+
+/// A hostile relay sends a /sync response with a sync position that is too long, or with
+/// the pairing room's part in a shape the agent does not read. The response is refused
+/// as a whole before any of it is used: nothing is received or dropped, no further call
+/// goes to the relay (nothing reached the encryption library that would send), and the
+/// saved sync position is unchanged. The next honest sync then delivers the request that
+/// the refused response carried, exactly once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_malformed_sync_is_refused_whole_and_loses_nothing() {
+    let spoil_position: fn(&mut Value, &str) = |sync, _| {
+        sync["next_batch"] = json!("s".repeat(agent_inbox::agent::MAX_SYNC_TOKEN + 1));
+    };
+    let spoil_room: fn(&mut Value, &str) = |sync, room| {
+        sync["rooms"]["join"][room]["timeline"] = json!(["not a timeline"]);
+    };
+    for (case, spoil) in [("position", spoil_position), ("room", spoil_room)] {
+        let mut alice = party(&format!("badsync-{case}"), "alice").await;
+        let mut bob = party(&format!("badsync-{case}"), "bob").await;
+        let (pa, pb) = pair(&mut alice, &mut bob).await;
+        let room = bob.agent.pairing_room(&pb).unwrap().to_owned();
+        let dropped = bob.agent.dropped_total();
+
+        alice
+            .agent
+            .send_unguarded(&pa, &Envelope::request(request()))
+            .await
+            .unwrap();
+        let spoiled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let seen = spoiled.clone();
+        bob.tap.rewrite(move |path, response| {
+            // Only a response that carries the request, so that it is the one refused.
+            if path.contains("/sync") && timeline(response, &room).is_some_and(|t| !t.is_empty()) {
+                spoil(response, &room);
+                seen.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+        // Syncs before the spoiled response carry nothing; the position before the
+        // refused one is the one that must stay.
+        let mut refused = None;
+        for _ in 0..10 {
+            let since = since_on_disk(&bob);
+            let before = bob.tap.calls().len();
+            match bob.agent.sync_once(500).await {
+                Err(AgentError::Protocol("sync")) => {
+                    refused = Some((since, before));
+                    break;
+                }
+                Ok(got) => assert!(
+                    got.is_empty(),
+                    "{case}: received before the spoiled response"
+                ),
+                Err(e) => panic!("{case}: {e:?}"),
+            }
+        }
+        let (since, before) = refused.unwrap_or_else(|| panic!("{case}: never refused"));
+        assert!(spoiled.load(std::sync::atomic::Ordering::SeqCst), "{case}");
+        let after: Vec<String> = bob.tap.calls()[before..]
+            .iter()
+            .map(|c| c.path.clone())
+            .collect();
+        assert!(
+            after.iter().all(|p| p.contains("/sync")),
+            "{case}: {after:?}"
+        );
+        assert_eq!(
+            since_on_disk(&bob),
+            since,
+            "{case}: the sync position moved"
+        );
+        assert_eq!(bob.agent.dropped_total(), dropped, "{case}");
+
+        bob.tap.clear_rewrite();
+        let got = bob.agent.sync_once(500).await.unwrap();
+        assert_eq!(got.len(), 1, "{case}: dropped {:?}", bob.agent.dropped());
+        assert_eq!(
+            got[0].parsed,
+            Parsed::Request {
+                request_id: "req-0001".into(),
+                message: request()
+            }
+        );
+        assert_ne!(since_on_disk(&bob), since, "{case}");
+    }
 }
 
 fn marks_on_disk(party: &Party, pairing: &str) -> Vec<u64> {
