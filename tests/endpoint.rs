@@ -238,6 +238,8 @@ fn an_unsafe_directory_is_refused_and_a_stale_socket_replaced() {
 /// the first keeps working: a live socket is never replaced.
 #[test]
 fn a_live_endpoint_is_never_replaced() {
+    // No child process may start while this runs (bridge_support::SPAWNING).
+    let _serial = bridge_support::spawning();
     let d = dir("collision");
     let (first, calls) = Endpoint::serve(&d, me()).unwrap();
     let second = Endpoint::serve(&d, me()).err().unwrap();
@@ -249,8 +251,8 @@ fn a_live_endpoint_is_never_replaced() {
         json!([])
     );
     drop(c);
-    drop(first);
     // Once it has ended, the directory can be served again.
+    drop(first);
     let (_again, _calls) = Endpoint::serve(&d, me()).unwrap();
     drop(owner);
 }
@@ -752,6 +754,7 @@ fn the_temporary_directory_through_its_link_is_refused_and_its_real_path_served(
 #[cfg(target_os = "macos")]
 #[test]
 fn access_control_entries_that_allow_are_refused() {
+    let _serial = bridge_support::spawning();
     let chmod = |args: &[&str], path: &std::path::Path| {
         let done = std::process::Command::new("/bin/chmod")
             .args(args)
@@ -865,6 +868,7 @@ fn a_connection_whose_watcher_cannot_be_set_up_is_refused() {
 #[test]
 fn the_bridge_program_sends_nothing_to_an_endpoint_of_another_account() {
     use bridge_support::{accept_within, read_line_within, Bridge, BOUND};
+    let _serial = bridge_support::spawning();
     for (owner_uid, expect_sent) in [(me() + 1, false), (me(), true)] {
         let d = dir("bridge-program");
         std::fs::create_dir(&d).unwrap();
@@ -937,6 +941,7 @@ fn the_passive_oracle_counts_every_byte() {
 #[test]
 fn run_refuses_an_endpoint_path_over_the_bound_before_anything() {
     use bridge_support::{program, wait_within, BOUND};
+    let _serial = bridge_support::spawning();
     let base = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("r{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
     std::fs::create_dir_all(&base).unwrap();
