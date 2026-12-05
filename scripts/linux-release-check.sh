@@ -21,17 +21,21 @@
 #   7. the tar holds exactly two entries: THIRD-PARTY-NOTICES (mode 644), byte for byte
 #      the committed file, and the executable agent-inbox (mode 755), whose bytes hash to
 #      the SHA-256 printed (both checked by extracting them again).
+#    With RELEASE_TARGET=x86_64-unknown-linux-musl (the static build, #85), step 3 is instead:
+#      x86_64; no program interpreter (no PT_INTERP) and no dynamic segment or section, so
+#      the kernel runs it as it is, with no loader and no shared library; and the tar is
+#      agent-inbox-linux-x86_64-musl.tar. Every other step is the same code.
 # These are checks of the file's declared dependencies and loader; they do not observe
 # every library a process could load at run time.
 #
-# Stable log lines (the release workflow and its docs read them): "architecture:",
+# Stable log lines (the release workflow and its docs read them): "target:", "linkage:", "architecture:",
 # "interpreter:", "newest glibc symbol:", "dynamic libraries:", "test-only symbols in the
 # release binary:", "agent-inbox sha256:", "THIRD-PARTY-NOTICES sha256:", "commit:".
 #
 # The SHA-256 printed here is of the program this run built. It is not a signature or an
 # attestation; the release workflow adds those.
 #
-# Usage: EXPECTED_HEAD=<commit> scripts/linux-release-check.sh
+# Usage: EXPECTED_HEAD=<commit> [RELEASE_TARGET=x86_64-unknown-linux-musl] scripts/linux-release-check.sh
 set -euo pipefail
 
 # The newest glibc version the released program may need: the 0.1 release is built on
@@ -136,6 +140,20 @@ check_glibc_floor() {
     || fail "the program needs glibc $newest, newer than the floor $GLIBC_FLOOR"
 }
 
+# A static program: readelf finds no program interpreter, no dynamic segment and no
+# dynamic section. A failed or empty read never passes.
+check_static_elf() {
+  local segments dynamic
+  segments="$(readelf -l -W "$1")" || fail "readelf -l cannot read $1"
+  printf '%s\n' "$segments" | grep -q 'Program Headers:' || fail "no program headers read from $1"
+  if printf '%s\n' "$segments" | grep -qE '^ *(INTERP|DYNAMIC) '; then
+    fail "the program is not static: it has an interpreter or a dynamic segment"
+  fi
+  dynamic="$(readelf -d "$1")" || fail "readelf -d cannot read $1"
+  printf '%s\n' "$dynamic" | grep -q 'There is no dynamic section' \
+    || fail "the program is not static: it has a dynamic section"
+}
+
 # The release tar, from the program and THIRD-PARTY-NOTICES: agent-inbox mode 755 and
 # THIRD-PARTY-NOTICES mode 644, owner 0, name order, the given time.
 # Usage: make_tar <program> <notices> <tar> <epoch>
@@ -184,6 +202,17 @@ fi
 cd "$(git rev-parse --show-toplevel)"
 [ "$(uname -s) $(uname -m)" = "Linux x86_64" ] || fail "needs Linux on x86_64"
 [ -n "${EXPECTED_HEAD:-}" ] || fail "EXPECTED_HEAD is not set"
+target_args=()
+case "${RELEASE_TARGET:-}" in
+  "") tar_name=agent-inbox-linux-x86_64.tar; out=target/linux-artifact ;;
+  x86_64-unknown-linux-musl)
+    command -v musl-gcc >/dev/null || fail "musl-gcc is needed for $RELEASE_TARGET (the musl-tools package)"
+    export CC_x86_64_unknown_linux_musl=musl-gcc CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc
+    target_args=(--target "$RELEASE_TARGET")
+    tar_name=agent-inbox-linux-x86_64-musl.tar; out=target/linux-musl-artifact ;;
+  *) fail "RELEASE_TARGET=$RELEASE_TARGET is not a release target" ;;
+esac
+echo "target: ${RELEASE_TARGET:-x86_64-unknown-linux-gnu}"
 
 echo "== checkout"
 head="$(git rev-parse HEAD)"
@@ -192,10 +221,10 @@ head="$(git rev-parse HEAD)"
 echo "HEAD $head, clean"
 
 echo "== toolchain"
-scripts/dev-toolchain.sh
+scripts/dev-toolchain.sh ${RELEASE_TARGET:+"$RELEASE_TARGET"}
 
 echo "== release build"
-bin="$(scripts/cargo.sh build --locked --release --bin agent-inbox \
+bin="$(scripts/cargo.sh build --locked --release "${target_args[@]}" --bin agent-inbox \
   --message-format=json-render-diagnostics | executable_from_cargo)"
 echo "built: $bin"
 [ -f "$bin" ] && [ ! -L "$bin" ] || fail "cargo's reported executable is not a regular file: $bin"
@@ -206,18 +235,24 @@ case "$machine" in
   "Advanced Micro Devices X86-64") echo "architecture: x86_64" ;;
   *) fail "the program is not x86_64 (readelf says: $machine)" ;;
 esac
-interpreter="$(interpreter_of "$bin")"
-echo "interpreter: $interpreter"
-check_interpreter "$interpreter"
-check_no_loader_tags "$bin"
-libraries="$(needed_libraries "$bin")"
-echo "dynamic libraries: $libraries"
-check_libraries "$libraries"
-newest="$(newest_glibc "$bin")"
-echo "newest glibc symbol: GLIBC_$newest (floor $GLIBC_FLOOR)"
-check_glibc_floor "$newest"
+if [ -n "${RELEASE_TARGET:-}" ]; then
+  check_static_elf "$bin"
+  echo "linkage: static (no interpreter, no dynamic segment or section)"
+else
+  echo "linkage: dynamic"
+  interpreter="$(interpreter_of "$bin")"
+  echo "interpreter: $interpreter"
+  check_interpreter "$interpreter"
+  check_no_loader_tags "$bin"
+  libraries="$(needed_libraries "$bin")"
+  echo "dynamic libraries: $libraries"
+  check_libraries "$libraries"
+  newest="$(newest_glibc "$bin")"
+  echo "newest glibc symbol: GLIBC_$newest (floor $GLIBC_FLOOR)"
+  check_glibc_floor "$newest"
+fi
 
-control="$(scripts/cargo.sh test --locked --features test-support --test cli --no-run --message-format=json 2>/dev/null \
+control="$(scripts/cargo.sh test --locked --features test-support "${target_args[@]}" --test cli --no-run --message-format=json 2>/dev/null \
   | python3 -I -c 'import json, sys
 for line in sys.stdin:
     try:
@@ -235,14 +270,13 @@ echo "== third-party notices"
 python3 -I scripts/third-party-notices.py --check || fail "THIRD-PARTY-NOTICES is not current"
 
 echo "== artifact"
-out=target/linux-artifact
 rm -rf "$out"
 mkdir -p "$out"
 sha="$(sha256sum "$bin" | cut -d' ' -f1)"
 # Owner, modes, order and time fixed (the time is the commit's), so the tar's metadata
 # depends only on the commit and the bytes of the two files.
-make_tar "$bin" THIRD-PARTY-NOTICES "$out/agent-inbox-linux-x86_64.tar" "$(git log -1 --format=%ct "$head")"
-check_tar "$out/agent-inbox-linux-x86_64.tar" "$sha" THIRD-PARTY-NOTICES
+make_tar "$bin" THIRD-PARTY-NOTICES "$out/$tar_name" "$(git log -1 --format=%ct "$head")"
+check_tar "$out/$tar_name" "$sha" THIRD-PARTY-NOTICES
 echo "agent-inbox sha256: $sha"
 echo "THIRD-PARTY-NOTICES sha256: $(sha256sum THIRD-PARTY-NOTICES | cut -d' ' -f1)"
 echo "commit: $head"

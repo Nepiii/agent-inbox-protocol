@@ -15,6 +15,12 @@
 # taken from the environment. With EXPECTED_HEAD set (the CI acceptance job sets it to
 # the pull request's head), the checked-out commit must be exactly that one, with no
 # tracked file modified.
+#
+# With RUST_CHECK_TARGET=x86_64-unknown-linux-musl (the static Linux build, #85; the
+# release workflow's linux-musl job), the library, program and integration tests, the
+# SQLite report and the release-program checks run on that target, built with musl-gcc
+# (the musl-tools package). Formatting, lints and the doc tests (which check what compiles,
+# whatever the target) stay on the host's own target.
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 # No local build or test run on a nearly full shared disk (skipped in CI).
@@ -45,11 +51,24 @@ unset CARGO_BUILD_TARGET_DIR
 export CARGO_TARGET_DIR="$PWD/target"
 echo "build directory: $CARGO_TARGET_DIR; test relay: $AGENT_INBOX_TEST_RELAY"
 
-scripts/dev-toolchain.sh
+target_args=()
+release_dir="$CARGO_TARGET_DIR/release"
+case "${RUST_CHECK_TARGET:-}" in
+  "") ;;
+  x86_64-unknown-linux-musl)
+    command -v musl-gcc >/dev/null || { echo "musl-gcc is needed for $RUST_CHECK_TARGET (the musl-tools package)" >&2; exit 1; }
+    export CC_x86_64_unknown_linux_musl=musl-gcc CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc
+    target_args=(--target "$RUST_CHECK_TARGET")
+    release_dir="$CARGO_TARGET_DIR/$RUST_CHECK_TARGET/release" ;;
+  *) echo "RUST_CHECK_TARGET=$RUST_CHECK_TARGET is not a target this check supports" >&2; exit 1 ;;
+esac
+
+scripts/dev-toolchain.sh ${RUST_CHECK_TARGET:+"$RUST_CHECK_TARGET"}
 scripts/test-relay.sh
 
 echo "== runner"
 echo "test process: uid $(id -u), gid $(id -g); $(uname -sm)"
+echo "test target: ${RUST_CHECK_TARGET:-the host default}"
 scripts/cargo.sh --version
 echo "== directories above the test stores (owner:group mode path)"
 scratch="$CARGO_TARGET_DIR/tmp"
@@ -79,21 +98,21 @@ trap 'rm -f "$log" "$log.release"' EXIT
 set +e
 scripts/cargo.sh test --locked --doc 2>&1 | tee "$log"
 doc_status="${PIPESTATUS[0]}"
-scripts/cargo.sh test --locked --no-fail-fast --features test-support --lib --bins --tests 2>&1 | tee -a "$log"
+scripts/cargo.sh test --locked --no-fail-fast --features test-support "${target_args[@]}" --lib --bins --tests 2>&1 | tee -a "$log"
 status="${PIPESTATUS[0]}"
 set -e
 [ "$doc_status" = 0 ] || status="$doc_status"
 
 echo "== linked SQLite"
-scripts/cargo.sh test --locked --features test-support --test sqlite_version -- --nocapture 2>/dev/null \
+scripts/cargo.sh test --locked --features test-support "${target_args[@]}" --test sqlite_version -- --nocapture 2>/dev/null \
   | grep -E '^linked SQLite ' || { echo "the linked SQLite version was not reported" >&2; exit 1; }
 
 # In the acceptance run: the program as shipped (release build, default features) has
 # none of the test-only entry points; the test build that uses one does (control).
 if [ -n "${EXPECTED_HEAD:-}" ]; then
   echo "== release build"
-  scripts/cargo.sh build --locked --release --bin agent-inbox
-  control="$(scripts/cargo.sh test --locked --features test-support --test cli --no-run --message-format=json 2>/dev/null \
+  scripts/cargo.sh build --locked --release "${target_args[@]}" --bin agent-inbox
+  control="$(scripts/cargo.sh test --locked --features test-support "${target_args[@]}" --test cli --no-run --message-format=json 2>/dev/null \
     | python3 -I -c 'import json, sys
 for line in sys.stdin:
     try:
@@ -102,12 +121,12 @@ for line in sys.stdin:
         continue
     if m.get("reason") == "compiler-artifact" and m.get("executable") and m["target"]["name"] == "cli":
         print(m["executable"])')"
-  scripts/test-only-scan.sh "$CARGO_TARGET_DIR/release/agent-inbox" "$control"
+  scripts/test-only-scan.sh "$release_dir/agent-inbox" "$control"
 
   # The pilot path through that same release binary, as separate processes, with the
   # relay started by scripts/dev-relay.sh (tests/cli_binary.rs).
   echo "== the release binary through the pilot path"
-  release="$CARGO_TARGET_DIR/release/agent-inbox"
+  release="$release_dir/agent-inbox"
   echo "binary: $release, sha256 $(sha256sum "$release" | cut -d' ' -f1)"
   AGENT_INBOX_BIN="$release" scripts/cargo.sh test --locked --features test-support --test cli_binary 2>&1 \
     | tee "$log.release" | grep -E '^test |^test result' \

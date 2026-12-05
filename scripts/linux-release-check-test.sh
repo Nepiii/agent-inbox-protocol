@@ -114,6 +114,26 @@ expect fail "readelf -V fails" 'n="$(newest_glibc "'"$p"'")"' \
   FAKE_VERSIONS="$(versions GLIBC_2.17)" FAKE_EXIT=1
 expect fail "an empty version never passes the floor" 'check_glibc_floor ""'
 
+# The static build (RELEASE_TARGET=x86_64-unknown-linux-musl): no interpreter, no dynamic
+# segment, no dynamic section; a failed or empty read never passes.
+static_segments="Program Headers:
+  Type           Offset   VirtAddr           PhysAddr           FileSiz  MemSiz   Flg Align
+  LOAD           0x000000 0x0000000000400000 0x0000000000400000 0x001000 0x001000 R   0x1000
+  GNU_STACK      0x000000 0x0000000000000000 0x0000000000000000 0x000000 0x000000 RW  0x10"
+no_dynamic="
+There is no dynamic section in this file."
+expect pass "a static program" 'check_static_elf "'"$p"'"' FAKE_PROGRAM="$static_segments" FAKE_DYNAMIC="$no_dynamic"
+expect fail "an interpreter" 'check_static_elf "'"$p"'"' \
+  FAKE_PROGRAM="$static_segments
+  INTERP         0x000318 0x0000000000400318 0x0000000000400318 0x00001c 0x00001c R   0x1" FAKE_DYNAMIC="$no_dynamic"
+expect fail "a dynamic segment" 'check_static_elf "'"$p"'"' \
+  FAKE_PROGRAM="$static_segments
+  DYNAMIC        0x002d98 0x0000000000403d98 0x0000000000403d98 0x0001f0 0x0001f0 RW  0x8" FAKE_DYNAMIC="$no_dynamic"
+expect fail "a dynamic section" 'check_static_elf "'"$p"'"' FAKE_PROGRAM="$static_segments" FAKE_DYNAMIC="$ok_libs"
+expect fail "no program headers read" 'check_static_elf "'"$p"'"' FAKE_PROGRAM="" FAKE_DYNAMIC="$no_dynamic"
+expect fail "readelf fails on the static program" 'check_static_elf "'"$p"'"' \
+  FAKE_PROGRAM="$static_segments" FAKE_DYNAMIC="$no_dynamic" FAKE_EXIT=1
+
 # The tar: exactly THIRD-PARTY-NOTICES (644) and agent-inbox (755), with the right bytes.
 printf 'synthetic program' > "$tmp/prog"
 printf 'synthetic notices\n' > "$tmp/notices"
