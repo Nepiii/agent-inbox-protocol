@@ -225,6 +225,14 @@ case "${RELEASE_TARGET:-}" in
     command -v musl-gcc >/dev/null || fail "musl-gcc is needed for $RELEASE_TARGET (the musl-tools package)"
     export CC_x86_64_unknown_linux_musl=musl-gcc  # the C parts; the final link is the toolchain's own
     target_args=(--target "$RELEASE_TARGET")
+    # The same fixed build directory as scripts/rust-check.sh uses for this target (short, for
+    # the tests' socket paths), so the program packaged here is the one the tests ran.
+    export CARGO_TARGET_DIR="$HOME/.aip-musl"
+    mkdir -p -m 0700 "$CARGO_TARGET_DIR"
+    if [ -L "$CARGO_TARGET_DIR" ] || [ "$(stat -c %u "$CARGO_TARGET_DIR")" != "$(id -u)" ] \
+        || [ "$(stat -c %a "$CARGO_TARGET_DIR")" != 700 ]; then
+      fail "$CARGO_TARGET_DIR must be a directory of this user's, mode 0700, not a link"
+    fi
     tar_name=agent-inbox-linux-x86_64-musl.tar; out=target/linux-musl-artifact ;;
   *) fail "RELEASE_TARGET=$RELEASE_TARGET is not a release target" ;;
 esac

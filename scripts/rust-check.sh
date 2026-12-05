@@ -59,6 +59,17 @@ case "${RUST_CHECK_TARGET:-}" in
     command -v musl-gcc >/dev/null || { echo "musl-gcc is needed for $RUST_CHECK_TARGET (the musl-tools package)" >&2; exit 1; }
     export CC_x86_64_unknown_linux_musl=musl-gcc  # the C parts; the final link is the toolchain's own
     target_args=(--target "$RUST_CHECK_TARGET")
+    # With --target, Cargo nests the tests' scratch directory one level deeper
+    # (<target dir>/<triple>/tmp), and the tests' Unix socket paths under it would pass the
+    # 107-byte bound inside a checkout's target/. So the build directory for this target is a
+    # short private one: fixed, in the user's home, a real directory owned by this user, 0700.
+    export CARGO_TARGET_DIR="$HOME/.aip-musl"
+    mkdir -p -m 0700 "$CARGO_TARGET_DIR"
+    if [ -L "$CARGO_TARGET_DIR" ] || [ "$(stat -c %u "$CARGO_TARGET_DIR")" != "$(id -u)" ] \
+        || [ "$(stat -c %a "$CARGO_TARGET_DIR")" != 700 ]; then
+      echo "$CARGO_TARGET_DIR must be a directory of this user's, mode 0700, not a link" >&2; exit 1
+    fi
+    echo "build directory for $RUST_CHECK_TARGET: $CARGO_TARGET_DIR"
     release_dir="$CARGO_TARGET_DIR/$RUST_CHECK_TARGET/release" ;;
   *) echo "RUST_CHECK_TARGET=$RUST_CHECK_TARGET is not a target this check supports" >&2; exit 1 ;;
 esac
@@ -71,7 +82,7 @@ echo "test process: uid $(id -u), gid $(id -g); $(uname -sm)"
 echo "test target: ${RUST_CHECK_TARGET:-the host default}"
 scripts/cargo.sh --version
 echo "== directories above the test stores (owner:group mode path)"
-scratch="$CARGO_TARGET_DIR/tmp"
+scratch="$CARGO_TARGET_DIR${RUST_CHECK_TARGET:+/$RUST_CHECK_TARGET}/tmp"  # CARGO_TARGET_TMPDIR
 mkdir -p "$scratch"
 dir="$(cd "$scratch" && pwd -P)"
 while :; do
