@@ -142,6 +142,32 @@ pub enum DropReason {
     Envelope(EnvelopeDrop),
 }
 
+/// How many of the most recent discarded events [`Agent::dropped`] keeps.
+pub const MAX_DROPS_KEPT: usize = 64;
+
+/// The longest sync position (`next_batch`) the agent takes from the relay, in bytes. The
+/// position is opaque, sent back on the next sync and saved with the state; relays use
+/// short ones (tens of bytes).
+pub const MAX_SYNC_TOKEN: usize = 1024;
+
+/// Why events were discarded: the most recent [`MAX_DROPS_KEPT`] reasons and a count of
+/// all of them. A reason carries no content, so this holds nothing of what was received.
+#[derive(Default)]
+struct DropLog {
+    recent: std::collections::VecDeque<DropReason>,
+    total: u64,
+}
+
+impl DropLog {
+    fn push(&mut self, why: DropReason) {
+        if self.recent.len() == MAX_DROPS_KEPT {
+            self.recent.pop_front();
+        }
+        self.recent.push_back(why);
+        self.total = self.total.saturating_add(1);
+    }
+}
+
 /// An authenticated envelope from an active pairing.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Received {
@@ -510,7 +536,7 @@ pub struct Agent<T: Transport> {
     user_id: OwnedUserId,
     dir: PathBuf,
     state: State,
-    dropped: Vec<DropReason>,
+    dropped: DropLog,
     /// Held for the agent's lifetime: one writer per store.
     _lock: std::fs::File,
     /// Set when the state could not be written. Nothing is admitted or sent afterwards.
@@ -636,7 +662,7 @@ impl<T: Transport> Agent<T> {
             user_id,
             dir: dir.to_owned(),
             state,
-            dropped: Vec::new(),
+            dropped: DropLog::default(),
             _lock: lock,
             halted: Arc::new(AtomicBool::new(false)),
             outgoing,
@@ -1178,9 +1204,15 @@ impl<T: Transport> Agent<T> {
             .and_then(|p| p.room_id.as_deref())
     }
 
-    /// Events discarded so far, oldest first.
-    pub fn dropped(&self) -> &[DropReason] {
-        &self.dropped
+    /// Why the most recent discarded events (at most [`MAX_DROPS_KEPT`]) were
+    /// discarded, oldest first.
+    pub fn dropped(&self) -> Vec<DropReason> {
+        self.dropped.recent.iter().copied().collect()
+    }
+
+    /// How many events were discarded since the agent was opened.
+    pub fn dropped_total(&self) -> u64 {
+        self.dropped.total
     }
 
     // ---- pairing (section 4) ----------------------------------------------------
@@ -1949,9 +1981,14 @@ impl<T: Transport> Agent<T> {
         self.line().sync(timeout_ms).await
     }
 
-    /// Takes in one `/sync` response obtained by [`Agent::sync_wait`].
+    /// Takes in one `/sync` response obtained by [`Agent::sync_wait`]. A response whose
+    /// structure or sync position is not acceptable ([`check_sync`]) is refused as a whole
+    /// before anything of it reaches the encryption library or the state: no new position
+    /// is saved, and the next sync asks again from the same one (what the relay returns
+    /// then is up to the relay).
     pub async fn sync_apply(&mut self, v: Value) -> Result<Vec<Received>, AgentError> {
         self.ensure_running()?;
+        check_sync(&v)?;
         let next_batch = v
             .get("next_batch")
             .and_then(Value::as_str)
@@ -2716,6 +2753,63 @@ fn typed<R: IncomingResponse>(body: &Value) -> Result<R, AgentError> {
     R::try_from_http_response(response).map_err(|_| AgentError::Protocol("typed response"))
 }
 
+/// The structure of the parts of a `/sync` response the agent reads, checked before any
+/// of it is used: an object with a sync position of 1 to [`MAX_SYNC_TOKEN`] bytes; where
+/// present (and not null), a `to_device` object; and `rooms` and `rooms.join` objects
+/// whose rooms are objects, whose `state` and `timeline` are objects, and whose `events`
+/// are arrays of objects. The sections the encryption library reads (to-device events,
+/// device lists, key counts) are converted to their types before the library is called,
+/// which checks them further. This is a check of structure only: what each event says is
+/// checked where the event is used.
+fn check_sync(v: &Value) -> Result<(), AgentError> {
+    fn present<'a>(v: &'a Value, key: &str) -> Option<&'a Value> {
+        v.get(key).filter(|x| !x.is_null())
+    }
+    let bad = || AgentError::Protocol("sync");
+    if !v.is_object() {
+        return Err(bad());
+    }
+    let position = v
+        .get("next_batch")
+        .and_then(Value::as_str)
+        .ok_or_else(bad)?;
+    if !(1..=MAX_SYNC_TOKEN).contains(&position.len()) {
+        return Err(bad());
+    }
+    if present(v, "to_device").is_some_and(|t| !t.is_object()) {
+        return Err(bad());
+    }
+    let Some(rooms) = present(v, "rooms") else {
+        return Ok(());
+    };
+    if !rooms.is_object() {
+        return Err(bad());
+    }
+    let Some(join) = present(rooms, "join") else {
+        return Ok(());
+    };
+    for room in join.as_object().ok_or_else(bad)?.values() {
+        if !room.is_object() {
+            return Err(bad());
+        }
+        for part in ["state", "timeline"] {
+            let Some(part) = present(room, part) else {
+                continue;
+            };
+            if !part.is_object() {
+                return Err(bad());
+            }
+            if let Some(events) = present(part, "events") {
+                let events = events.as_array().ok_or_else(bad)?;
+                if !events.iter().all(Value::is_object) {
+                    return Err(bad());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn field<D: serde::de::DeserializeOwned + Default>(
     v: &Value,
     path: &[&str],
@@ -2824,6 +2918,70 @@ mod tests {
     use ruma::{events::ToDeviceEventType, user_id, OwnedUserId};
 
     use super::*;
+
+    /// The sync position and the parts of a /sync response the agent reads are checked
+    /// before any of it is used; anything else is a protocol error for the whole response.
+    #[test]
+    fn a_sync_response_is_checked_whole_before_use() {
+        let event = json!({ "type": "m.room.encrypted", "content": {} });
+        let room = json!({ "timeline": { "events": [event] }, "state": { "events": [] } });
+        let good = [
+            json!({ "next_batch": "s1" }),
+            json!({ "next_batch": "s".repeat(MAX_SYNC_TOKEN) }),
+            json!({ "next_batch": "s1", "rooms": null }),
+            json!({ "next_batch": "s1", "to_device": null }),
+            json!({ "next_batch": "s1", "to_device": {} }),
+            json!({ "next_batch": "s1", "to_device": { "events": [] } }),
+            json!({ "next_batch": "s1", "rooms": { "leave": {} } }),
+            json!({ "next_batch": "s1", "rooms": { "join": { "!r:x": room } } }),
+            json!({ "next_batch": "s1", "rooms": { "join": { "!r:x": {} } } }),
+            json!({ "next_batch": "s1", "rooms": { "join": { "!r:x": { "timeline": { "events": null } } } } }),
+        ];
+        for v in &good {
+            assert!(check_sync(v).is_ok(), "{v}");
+        }
+        let bad = [
+            json!([]),
+            json!({}),
+            json!({ "next_batch": 1 }),
+            json!({ "next_batch": "" }),
+            json!({ "next_batch": "s".repeat(MAX_SYNC_TOKEN + 1) }),
+            json!({ "next_batch": "s1", "to_device": [] }),
+            json!({ "next_batch": "s1", "to_device": "x" }),
+            json!({ "next_batch": "s1", "to_device": 1 }),
+            json!({ "next_batch": "s1", "rooms": [] }),
+            json!({ "next_batch": "s1", "rooms": { "join": [] } }),
+            json!({ "next_batch": "s1", "rooms": { "join": { "!r:x": [] } } }),
+            json!({ "next_batch": "s1", "rooms": { "join": { "!r:x": { "timeline": [] } } } }),
+            json!({ "next_batch": "s1", "rooms": { "join": { "!r:x": { "state": "x" } } } }),
+            json!({ "next_batch": "s1", "rooms": { "join": { "!r:x": { "timeline": { "events": {} } } } } }),
+            json!({ "next_batch": "s1", "rooms": { "join": { "!r:x": { "timeline": { "events": [1] } } } } }),
+            json!({ "next_batch": "s1", "rooms": { "join": { "!r:x": { "state": { "events": [null] } } } } }),
+        ];
+        for v in &bad {
+            assert!(
+                matches!(check_sync(v), Err(AgentError::Protocol("sync"))),
+                "{v}"
+            );
+        }
+    }
+
+    /// The drop log keeps the most recent reasons only, and counts all of them.
+    #[test]
+    fn the_drop_log_is_bounded_and_counts_everything() {
+        let mut log = DropLog::default();
+        for _ in 0..MAX_DROPS_KEPT {
+            log.push(DropReason::Replayed);
+        }
+        for _ in 0..1000 {
+            log.push(DropReason::NotEncrypted);
+        }
+        log.push(DropReason::Undecryptable);
+        assert_eq!(log.recent.len(), MAX_DROPS_KEPT);
+        assert_eq!(log.recent.back(), Some(&DropReason::Undecryptable));
+        assert!(!log.recent.contains(&DropReason::Replayed));
+        assert_eq!(log.total, MAX_DROPS_KEPT as u64 + 1001);
+    }
 
     fn request(recipients: &[(&str, DeviceIdOrAllDevices)]) -> ToDeviceRequest {
         let mut messages: BTreeMap<OwnedUserId, BTreeMap<DeviceIdOrAllDevices, _>> =
