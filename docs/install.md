@@ -14,7 +14,8 @@ set up from the repository, as in the quickstart's second step.
 | `agent-inbox-<tag>-macos-arm64.tar` | The owner's program for macOS 14 or later on Apple silicon: `init`, `pair` and `run` only. It is **not signed and not notarized** by Apple. |
 | `SHA256SUMS` | The SHA-256 of each tar. |
 
-Each tar holds exactly one file, `agent-inbox`. Both programs are built by the repository's
+Each tar holds exactly two files: the program, `agent-inbox`, and `THIRD-PARTY-NOTICES`, the
+licence notices of the software built into it. Both programs are built by the repository's
 release workflow (`.github/workflows/release.yml`) on GitHub's hosted runners, from the
 commit the release tag points at, after that commit's tests have passed there.
 
@@ -58,7 +59,7 @@ command fails.
 ## 4. Unpack and run
 
 ```
-tar -xf "agent-inbox-$TAG-linux-x86_64.tar"   # one file: agent-inbox
+tar -xf "agent-inbox-$TAG-linux-x86_64.tar"   # agent-inbox and THIRD-PARTY-NOTICES
 ./agent-inbox --help
 ```
 

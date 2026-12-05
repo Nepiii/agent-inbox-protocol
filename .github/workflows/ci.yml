@@ -65,6 +65,13 @@ jobs:
       - name: Documented command line matches the program (scripts/cli-docs-check.sh)
         run: scripts/cli-docs-check.sh
 
+      # THIRD-PARTY-NOTICES, which every release tar carries, is exactly what the generator
+      # makes from this Cargo.lock and toolchain; then the check's own self-test.
+      - name: Third-party notices are current (scripts/third-party-notices.py --check)
+        run: |
+          python3 -I scripts/third-party-notices.py --check
+          scripts/third-party-notices-test.sh
+
       - name: Website build (audited offline npm install, pinned Node, no third-party requests)
         run: scripts/site-build.sh
 
