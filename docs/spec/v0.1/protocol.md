@@ -151,7 +151,8 @@ channel they already trust. No new mechanism is introduced, and what the owner d
 unchanged: pass one invite and one acceptance.
 
 1. **Invite.** Alice's agent creates an [invite](examples/invite.json): `inviteId`, her
-   pin and an expiry. Alice gives it to Bob out of band.
+   pin and an expiry, `expiresAt`, a wire time (5.1 L1). Alice gives it to Bob out of
+   band. An invite whose `expiresAt` is in any other form is not an invite.
 2. **Acceptance.** Bob's agent binds Alice from the invite (4.1 B1), creates the pairing
    room, invites Alice's user ID, and produces an [acceptance](examples/acceptance.json):
    the same `inviteId`, Bob's pin, and the `roomId` of the room it created. Bob gives it
@@ -293,11 +294,12 @@ and a reply is dropped and never answered. Characters are Unicode scalar values.
 | A provenance `source` | 1 to 128 characters. |
 | A `project` | 1 to 128 bytes, in a request and in provenance. |
 
-- L1. **Wire times.** Every time on the wire (`createdAt`, `expiresAt`, provenance
-  `recordedAt`) is RFC 3339 in UTC, written `YYYY-MM-DDTHH:MM:SS`, optionally followed by a
-  `.` and 1 to 9 digits, and then an uppercase `Z`. A time with an offset, a lowercase `t`
-  or `z`, or another form is malformed. This is a format rule; the checks of what a time
-  means (R3, D4) still apply. Owners' own files keep their formats (section 7).
+- L1. **Wire times.** Every time on the wire (a request's `createdAt` and
+  `expiresAt`, provenance `recordedAt`, and an invite's `expiresAt`) is RFC 3339 in UTC,
+  written `YYYY-MM-DDTHH:MM:SS`, optionally followed by a `.` and 1 to 9 digits, and then
+  an uppercase `Z`. A time with an offset, a lowercase `t` or `z`, or another form is
+  malformed. This is a format rule; the checks of what a time means (R3, D4, P1) still
+  apply. Owners' own files keep their formats (section 7).
 - L2. A sender stays within these limits: an owner's question over 4000 characters, or
   one about a project over 128 bytes, is not sent; a template that could render a longer
   question is rejected when templates are loaded; a reply is composed from the matching

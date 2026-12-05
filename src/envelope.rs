@@ -59,6 +59,27 @@ pub fn utc_time(text: &str) -> Option<OffsetDateTime> {
     OffsetDateTime::parse(text, &Rfc3339).ok()
 }
 
+/// A wire time (5.1 L1) as a serde field: written in UTC with `Z`, read only in that form
+/// (any other form, offset or letter case is an error). For wire types only; owner files
+/// and stored state keep their own formats.
+pub mod wire_time {
+    use serde::{de::Error as _, Deserialize as _, Deserializer, Serializer};
+    use time::{format_description::well_known::Rfc3339, OffsetDateTime, UtcOffset};
+
+    pub fn serialize<S: Serializer>(t: &OffsetDateTime, s: S) -> Result<S::Ok, S::Error> {
+        let text = t
+            .checked_to_offset(UtcOffset::UTC)
+            .and_then(|t| t.format(&Rfc3339).ok())
+            .ok_or_else(|| serde::ser::Error::custom("a time that cannot be written in UTC"))?;
+        s.serialize_str(&text)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<OffsetDateTime, D::Error> {
+        let text = String::deserialize(d)?;
+        super::utc_time(&text).ok_or_else(|| D::Error::custom("not a wire time (UTC, with Z)"))
+    }
+}
+
 /// Section 8.3 within the limits (5.1), for a reply with the outcome `answer`: exactly one
 /// artifact, with 1 to [`MAX_PARTS`] text parts of at most [`MAX_TEXT_CHARS`] characters
 /// in all, and one provenance entry per part, each with a `source` of 1 to

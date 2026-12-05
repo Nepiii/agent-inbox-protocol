@@ -25,7 +25,8 @@ pub struct Invite {
     pub kind: InviteKind,
     pub invite_id: String,
     pub inviter: Pin,
-    #[serde(with = "time::serde::rfc3339")]
+    /// A wire time (protocol 5.1): UTC, written with `Z`; read only in that form.
+    #[serde(with = "crate::envelope::wire_time")]
     pub expires_at: OffsetDateTime,
 }
 
@@ -92,4 +93,43 @@ pub struct Pairing {
 pub struct IssuedInvite {
     #[serde(with = "time::serde::rfc3339")]
     pub expires_at: OffsetDateTime,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn example() -> serde_json::Value {
+        serde_json::from_str(include_str!("../docs/spec/v0.1/examples/invite.json")).unwrap()
+    }
+
+    /// An invite's expiry is a wire time (protocol 5.1 L1): the spec's example and an
+    /// invite as this agent writes it are read; the same instant with an offset, or with a
+    /// lowercase z, is not an invite.
+    #[test]
+    fn an_invite_expiry_is_a_wire_time() {
+        let read = |v: &serde_json::Value| serde_json::from_value::<Invite>(v.clone());
+        assert!(read(&example()).is_ok());
+        for bad in [
+            "2030-02-01T13:00:00+01:00",
+            "2030-02-01T12:00:00z",
+            "2030-02-01T12:00:00+00:00",
+        ] {
+            let mut v = example();
+            v["expiresAt"] = serde_json::json!(bad);
+            assert!(read(&v).is_err(), "{bad}");
+        }
+        // As written: now, with nanoseconds, in UTC; read back the same.
+        let mut ours = read(&example()).unwrap();
+        ours.expires_at = OffsetDateTime::now_utc() + time::Duration::minutes(30);
+        let text = serde_json::to_value(&ours).unwrap();
+        assert!(text["expiresAt"].as_str().unwrap().ends_with('Z'), "{text}");
+        assert_eq!(read(&text).unwrap(), ours);
+        // An expiry with another offset is written in UTC.
+        ours.expires_at = ours
+            .expires_at
+            .to_offset(time::UtcOffset::from_hms(2, 0, 0).unwrap());
+        let text = serde_json::to_value(&ours).unwrap();
+        assert!(text["expiresAt"].as_str().unwrap().ends_with('Z'), "{text}");
+    }
 }
