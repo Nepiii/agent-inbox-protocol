@@ -81,9 +81,9 @@ pub fn socket_path(dir: &Path) -> Result<PathBuf, String> {
 /// The longest line accepted from a bridge.
 pub const MAX_LINE: usize = 64 * 1024;
 /// The longest result line written to a bridge, without its newline: what the bridge
-/// reads ([`crate::bridge::MAX_REPLY`]). A longer result is not written; the call gets
-/// `result-too-large` instead, and the session stays open.
-pub const MAX_RESULT: usize = 1024 * 1024;
+/// reads ([`crate::bridge::MAX_REPLY`], the one source of this value). A longer result is
+/// not written; the call gets `result-too-large` instead, and the session stays open.
+pub const MAX_RESULT: usize = crate::bridge::MAX_REPLY;
 /// The most sessions at once; a further connection is closed with nothing sent.
 pub const MAX_SESSIONS: usize = 4;
 /// How long a write to a bridge may take.

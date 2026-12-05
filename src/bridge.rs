@@ -370,10 +370,10 @@ impl Mcp {
 /// call connects and verifies again, as a new session.
 /// The longest MCP message the bridge reads from its standard input, in bytes.
 pub const MAX_MESSAGE: usize = 64 * 1024;
-/// The longest reply line the bridge reads from the endpoint, in bytes: what the endpoint
-/// writes at most ([`crate::endpoint::MAX_RESULT`]); a longer result reaches the agent as
-/// `result-too-large`.
-pub const MAX_REPLY: usize = crate::endpoint::MAX_RESULT;
+/// The longest reply line the bridge reads from the endpoint, in bytes, without its
+/// newline. The endpoint writes no longer result line (`endpoint::MAX_RESULT` is this
+/// value); a longer result reaches the agent as `result-too-large`.
+pub const MAX_REPLY: usize = 1024 * 1024;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub struct Socket {
