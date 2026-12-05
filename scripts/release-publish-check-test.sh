@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# shellcheck disable=SC2016  # the fake program and the check are code for an inner shell, expanded there
 # Tests the release job's check() in .github/workflows/release.yml, extracted from the workflow
 # itself (so the code tested is the code that runs): a tar passes only when it is a regular
 # file whose SHA-256 is computed successfully and equals the 64-hex digest its build job
