@@ -138,6 +138,10 @@ class Operations(unittest.TestCase):
         self.assertEqual(got["statuses"][0]["creator_id"], 41898282)
         self.assertEqual(got["check_runs"][0]["app_slug"], "github-actions")
         self.assertNotIn(TOKEN, out + err)
+        # The statuses with the review token; the check runs with none (no checks permission).
+        auth = {s["path"].split("/")[-1].split("?")[0]: s["auth"] for s in Stub.seen}
+        self.assertEqual(auth["status"], f"Bearer {TOKEN}")
+        self.assertIsNone(auth["check-runs"])
 
     def test_post_on_the_live_head(self):
         code, out, err = go("post", "147", SHA, "success", ROW)
@@ -198,14 +202,71 @@ class Refusals(unittest.TestCase):
         self.assertEqual(Stub.seen, [])
 
 
+class FakeStat:
+    def __init__(self, uid, mode):
+        self.st_uid, self.st_mode = uid, mode
+
+
+def fake_fs(entries):
+    """lstat and realpath over a map {path: (uid, mode, link target or None)}: deterministic,
+    whatever the uid the test's namespace shows for the real system directories."""
+    def lstat(p):
+        p = str(p)
+        if p not in entries:
+            raise FileNotFoundError(p)
+        uid, mode, target = entries[p]
+        return FakeStat(uid, (0o120777 if target else mode))
+    def realpath(p):
+        p = str(p)
+        for _ in range(10):
+            parts, out = p.strip("/").split("/"), ""
+            changed = False
+            for part in parts:
+                out = f"{out}/{part}"
+                target = entries.get(out, (0, 0, None))[2]
+                if target:
+                    out, changed = target, True
+            if not changed:
+                return out
+            p = out
+        raise OSError("link loop")
+    return lstat, realpath
+
+
+ROOT_DIR, ROOT_FILE = 0o040755, 0o100755
+BASE = {"/": (0, ROOT_DIR, None), "/usr": (0, ROOT_DIR, None), "/usr/local": (0, ROOT_DIR, None),
+        "/usr/local/bin": (0, ROOT_DIR, None), "/usr/local/bin/aip-gh-review": (0, ROOT_FILE, None),
+        "/usr/bin": (0, ROOT_DIR, None), "/usr/bin/python3": (0, 0, "/usr/bin/python3.12"),
+        "/usr/bin/python3.12": (0, ROOT_FILE, None), "/srv": (0, ROOT_DIR, None),
+        "/srv/evil": (1000, ROOT_DIR, None), "/srv/evil/prog": (1000, ROOT_FILE, None)}
+
+
 class LaunchChain(unittest.TestCase):
-    def test_root_only(self):
-        mine = TMP / "mine"
-        mine.write_text("x")
-        with self.assertRaises(review.Refused):
-            review.root_only(mine)  # owned by the test's user, not root
-        if os.getuid() != 0:
-            review.root_only("/usr/bin")  # root-owned up to /
+    def check(self, path, changes=None):
+        lstat, realpath = fake_fs({**BASE, **(changes or {})})
+        review.root_only(path, lstat=lstat, realpath=realpath)
+
+    def test_root_only_accepts_a_root_chain_and_a_root_link(self):
+        self.check("/usr/local/bin/aip-gh-review")
+        self.check("/usr/bin/python3")  # a root-owned link to a root-owned file
+
+    def test_root_only_refusals(self):
+        cases = {
+            "a group-writable directory on the given path": ("/usr/local/bin/aip-gh-review",
+                                                             {"/usr/local": (0, 0o040775, None)}),
+            "a file not owned by root": ("/usr/local/bin/aip-gh-review", {"/usr/local/bin/aip-gh-review": (1000, ROOT_FILE, None)}),
+            "a link to a target outside root control": ("/usr/local/bin/aip-gh-review",
+                                                        {"/usr/local/bin/aip-gh-review": (0, 0, "/srv/evil/prog")}),
+            "a link owned by another user": ("/usr/bin/python3", {"/usr/bin/python3": (1000, 0, "/usr/bin/python3.12")}),
+            "a missing component": ("/usr/local/bin/missing", None),
+            # The given path matters too: a root link to a root file, but from a writable directory.
+            "a link in a writable directory": ("/drop/aip-gh-review",
+                                               {"/drop": (0, 0o041777, None),
+                                                "/drop/aip-gh-review": (0, 0, "/usr/local/bin/aip-gh-review")}),
+        }
+        for name, (path, changes) in cases.items():
+            with self.subTest(name), self.assertRaises(review.Refused):
+                self.check(path, changes)
 
     def test_loader_variables_refused(self):
         for name in ("LD_PRELOAD", "LD_LIBRARY_PATH", "PYTHONPATH", "PYTHONSTARTUP", "DYLD_INSERT_LIBRARIES"):

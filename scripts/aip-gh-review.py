@@ -22,10 +22,15 @@ Every argument is checked before a token is asked for. Output is one JSON object
 named below; a refusal is one line on stderr and exit 1; bad usage exits 2.
 
 The launch chain must be trusted: this program, its interpreter, sudo, the broker and the
-configuration, and every directory above them, are root-owned with no group or other write
-(checked at every start), and the caller starts it with an empty environment (for example
-`env -i /usr/local/bin/aip-gh-review ...`): loader and interpreter variables act before any code
-here runs, so finding one is refused, as a tripwire, not a protection.
+configuration are root-owned with no group or other write, along the path as given and along the
+path its links resolve to, every directory above included (checked at every start). The launch
+policy that lets it run outside a sandbox must start this literal root path itself, with an
+environment it controls being clean at that first exec: no `env` or shell wrapper, which would
+start with the caller's environment. Loader and interpreter variables act before any code here
+runs, so finding one is refused, as a tripwire, not a protection.
+
+The check runs of a commit are read without a token (the repository is public): the review
+App's permissions do not include checks, and are not widened for this.
 
 It constrains the operation, not who runs it: every seat of the shared account could run it.
 """
@@ -94,16 +99,20 @@ def read_config(path=CONFIG):
     return API, repo
 
 
-def root_only(path):
-    """A file and every directory above it: root-owned, no group or other write."""
-    p = Path(os.path.realpath(path))
-    for q in (p, *p.parents):
-        try:
-            st = os.stat(q)
-        except OSError:
-            raise Refused(f"the launch chain is incomplete: {q} is missing") from None
-        if st.st_uid != 0 or st.st_mode & 0o022:
-            raise Refused(f"the launch chain is not root-controlled: {q}")
+def root_only(path, lstat=os.lstat, realpath=os.path.realpath, owner=0):
+    """A file and every directory above it, root-owned with no group or other write: along the
+    path as given (each component as it is, a link included) and along the path it resolves to.
+    `lstat`, `realpath` and `owner` exist for the tests only."""
+    given = Path(os.path.abspath(path))
+    for chain in ((given, *given.parents), (Path(realpath(given)), *Path(realpath(given)).parents)):
+        for q in chain:
+            try:
+                st = lstat(q)
+            except OSError:
+                raise Refused(f"the launch chain is incomplete: {q} is missing") from None
+            # A link's own mode bits mean nothing; its owner and its target (the second chain) do.
+            if st.st_uid != owner or (not stat.S_ISLNK(st.st_mode) and st.st_mode & 0o022):
+                raise Refused(f"the launch chain is not root-controlled: {q}")
 
 
 def trusted_launch(program):
@@ -147,9 +156,10 @@ def opener():
 
 
 def call(open_url, method, url, token, body=None, want=(200,)):
+    """One request; with token None, none is sent (a public read)."""
     data = json.dumps(body).encode() if body is not None else None
     request = urllib.request.Request(url, data=data, method=method, headers={
-        "Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json",
+        **({"Authorization": f"Bearer {token}"} if token is not None else {}), "Accept": "application/vnd.github+json",
         "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "aip-gh-review",
         **({"Content-Type": "application/json"} if data is not None else {})})
     try:
@@ -198,7 +208,8 @@ def op_pr(base, number, token, open_url):
 
 def op_checks(base, sha, token, open_url):
     combined = call(open_url, "GET", f"{base}/commits/{sha}/status", token)
-    runs = call(open_url, "GET", f"{base}/commits/{sha}/check-runs?per_page=100", token)
+    # No token: the review App has no checks permission, and the repository's check runs are public.
+    runs = call(open_url, "GET", f"{base}/commits/{sha}/check-runs?per_page=100", None)
     if not isinstance(combined, dict) or not isinstance(combined.get("statuses"), list):
         raise Refused("GitHub's answer has no statuses")
     if not isinstance(runs, dict) or not isinstance(runs.get("check_runs"), list) \

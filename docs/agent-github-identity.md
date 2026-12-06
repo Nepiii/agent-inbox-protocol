@@ -56,10 +56,12 @@ request's live head, author and state; read a commit's statuses and check runs; 
 request into `main`, with a description that names the review row. It gets the token from the broker
 itself, keeps it in memory, and never prints or stores it.
 
-It must be started with an empty environment (for example `env -i /usr/local/bin/aip-gh-review ...`),
-and it refuses to run unless it, its interpreter, `sudo`, the broker and the configuration are all
-root-controlled. It limits what can be done, not who does it: every seat of the shared account could
-run it.
+The policy that lets it run outside the sandbox must start that literal root path itself, with a
+clean environment at that first start: no `env` or shell wrapper, which would start with the caller's
+environment. It refuses to run unless it, its interpreter, `sudo`, the broker and the configuration
+are root-controlled along the path as given and the path its links resolve to. Check runs are read
+without a token, as the repository is public; the review App has no checks permission. It limits what
+can be done, not who does it: every seat of the shared account could run it.
 
 ## What this does not do yet
 
