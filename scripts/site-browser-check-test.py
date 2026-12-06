@@ -19,24 +19,22 @@ HOME = ('<!doctype html><html><head><title>Home</title><meta name="viewport" con
         + ''.join(f'<li class="card">Step {n}</li>' for n in range(1, 4)) + '</ol>'
         '<div class="picks"><button data-pick="0" aria-pressed="true">Allowed</button>'
         '<button data-pick="1" aria-pressed="false">Needs approval</button></div>'
-        '<button class="pause" aria-pressed="false">Pause</button></section>{body}'
+        '</section>{body}'
         '<script type="module" src="/_astro/ether-scene.js"></script></body></html>')
 HOME_CSS = ".live .card { opacity: .8; }\nbutton:focus-visible { outline: 3px solid #000; outline-offset: 2px; }\n"
 # A stand-in for the scene: only with WebGL does it mark itself drawn, in the motion mode the
 # browser asks for, and switch the story to the scene.
 # The example buttons work with or without WebGL, as on the real page: each selects itself alone
-# (aria-pressed) and shows its example (data-story); Pause flips its aria-pressed.
+# (aria-pressed) and shows its example (data-story).
 HERO_STATE = ("document.querySelectorAll('[data-pick]').forEach(b => b.addEventListener('click', () => {"
               " document.querySelectorAll('[data-pick]').forEach(o => o.setAttribute('aria-pressed', String(o === b)));"
-              " document.querySelector('.ether').dataset.story = b.dataset.pick; }));"
-              " const pz = document.querySelector('.pause'); if (pz) pz.addEventListener('click', () =>"
-              " pz.setAttribute('aria-pressed', String(pz.getAttribute('aria-pressed') !== 'true')));")
+              " document.querySelector('.ether').dataset.story = b.dataset.pick; }));")
 SCENE = (HERO_STATE +"const pick = document.querySelector('[data-pick=\"1\"]'); if (pick) pick.addEventListener('click', () => {"
          " document.querySelector('.story').innerHTML = '<li class=card>What is the invoice amount?</li>"
          "<li class=card>Bob approves it</li><li class=card>120 euros</li>'; });"
          " const h = document.querySelector('.ether'); const r = matchMedia('(prefers-reduced-motion: reduce)').matches;"
          " const gl = document.createElement('canvas').getContext('webgl');"
-         " if (h && gl) { h.dataset.motion = r ? 'reduced' : 'full'; h.dataset.phase = r ? 'reply' : 'rest'; h.dataset.ready = 'true';"
+         " if (h && gl) { h.dataset.motion = r ? 'reduced' : 'full'; h.dataset.phase = r ? 'rest' : 'intro'; h.dataset.ready = 'true';"
          " h.classList.add('live'); }\n")
 DOCS = ('<!doctype html><html><head><title>Docs</title></head><body><h1>Docs</h1><div data-docs-search><ol class="results"></ol></div>'
         '<article class="doc"><pre><code>agent-inbox pair invite</code></pre></article>'
@@ -108,13 +106,13 @@ CASES = {
         1, "docs/other/index.html: a \"the same link\": focus changes nothing visible"),
     "focus ring always there": ({"docs/index.html": A11Y_PAGE.format(
         '<a href="#x" style="outline: none; box-shadow: 0 0 0 2px #000">a link</a>')}, 1, "focus changes nothing visible"),
-    # The hero: a control only a mouse can use (Enter on a div never arrives as a click), no
-    # Pause, and examples that do not show which one is selected.
+    # The example: a control only a mouse can use (Enter on a div never arrives as a click), a
+    # single question, and questions that do not show which one is selected.
     "hero control mouse-only": ({"index.html": HOME.format(body="<p>home</p>").replace(
-        "</section>", '<div role="button" tabindex="0" aria-pressed="false">Pick</div></section>')},
+        "</section>", '<div role="button" tabindex="0" data-pick="2" aria-pressed="false">Pick</div></section>')},
         1, "did not respond to Enter"),
-    "hero without Pause": ({"index.html": HOME.format(body="<p>home</p>").replace(
-        '<button class="pause" aria-pressed="false">Pause</button>', '')}, 1, "Pause button(s), needs one"),
+    "example with one question": ({"index.html": HOME.format(body="<p>home</p>").replace(
+        '<button data-pick="1" aria-pressed="false">Needs approval</button>', '')}, 1, "question button(s), needs at least two"),
     "hero selection not shown": ({"_astro/ether-scene.js": SCENE.replace(
         "o.setAttribute('aria-pressed', String(o === b))", "0")}, 1, "did not select it alone"),
 }
