@@ -66,7 +66,11 @@ PERMISSIONS = {
 }
 SECRET = {"agents": "AIP_AGENTS_APP_KEY", "review": "AIP_REVIEW_APP_KEY"}
 INFISICAL_TOKEN_RE = re.compile(r"[A-Za-z0-9._-]{20,4096}")
-GITHUB_TOKEN_RE = re.compile(r"ghs_[A-Za-z0-9]{20,255}")
+# An installation token: ghs_ and then, since GitHub's 2026 format, a JWT-based body of about 520
+# characters with '.', '-' and '_' (GitHub's own suggested check is ghs_[A-Za-z0-9._-]{36,}); the
+# older 40-character tokens match too. Bounded, and nothing a header or credential line could not
+# carry (no space, no line break, no '/').
+GITHUB_TOKEN_RE = re.compile(r"ghs_[A-Za-z0-9._-]{36,2048}")
 MAX_KEY = 16384  # an RSA key of up to 8192 bits fits
 SIGN_SECONDS = 30  # one deadline for handing over the key and signing
 PEM_RE = re.compile(r"-----BEGIN (RSA )?PRIVATE KEY-----\n[A-Za-z0-9+/=\n]+-----END (RSA )?PRIVATE KEY-----\n?")
