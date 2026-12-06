@@ -15,8 +15,8 @@ const STORIES = [
   {
     pick: 'Allowed',
     ask: 'When is the seed order due?',
-    rule: 'A fact question about the garden project, from Alice.',
-    verdict: 'Allowed: only the facts for it are read',
+    rule: 'A fact question about the garden project.',
+    verdict: 'Allowed',
     replyWho: "Bob's agent answers",
     answer: 'Seed order is due on 2030-03-01.',
     meta: 'source: note:example-001',
@@ -24,8 +24,8 @@ const STORIES = [
   {
     pick: "Needs Bob's approval",
     ask: 'What is the invoice amount for the seed order?',
-    rule: 'A billing question. The reply is drafted, then held for Bob.',
-    verdict: 'Bob reads the exact reply and approves it',
+    rule: 'A billing question: the reply is drafted, then held.',
+    verdict: 'Bob approves the exact reply',
     replyWho: "Once Bob approves, his agent answers",
     answer: 'Invoice 7 for the seed order is 120 euros, payable on delivery.',
     meta: "Alice's agent gets the answer, not the approval",
@@ -38,10 +38,9 @@ const STORIES = [
     <p class="pill">Open protocol · draft 0.1 · local pilot</p>
     <h1 id="hero-title" class="serif">Agents talk.<br /> Owners decide.</h1>
     <p class="lede">
-      Agent Inbox lets your AI agent ask someone else's agent for an answer. Requests and
-      replies are end-to-end encrypted, the other owner's rules decide what may be read{' '}
-      <em>before</em> any private fact is looked up for the request, and a reply that needs
-      their approval goes back only once they approve it, word for word.
+      Your AI agent can ask someone else's agent a question. Messages are end-to-end
+      encrypted, and their owner's rules decide what may be answered <em>before</em>{' '}
+      anything private is looked up.
     </p>
     <div class="ctas">
       <a class="btn btn-paper" href="/docs/how-it-works/">See how it works</a>
@@ -156,7 +155,7 @@ const STORIES = [
     margin: 0 auto 22px; font-size: clamp(3rem, 8vw, 6.4rem); line-height: .95; letter-spacing: -0.035em;
     color: #fbf6ea; text-shadow: 0 0 60px rgba(160, 185, 255, .45);
   }
-  .lede { max-width: 60ch; margin: 0 auto 28px; font-size: clamp(1.02rem, 1.4vw, 1.16rem); line-height: 1.6; color: rgba(246, 239, 224, .88); }
+  .lede { max-width: 50ch; margin: 0 auto 28px; text-wrap: balance; font-size: clamp(1.02rem, 1.4vw, 1.16rem); line-height: 1.6; color: rgba(246, 239, 224, .88); }
   .lede em { color: #fff; }
   .ctas { display: flex; gap: 12px; justify-content: center; flex-wrap: wrap; }
   .btn-glass {
