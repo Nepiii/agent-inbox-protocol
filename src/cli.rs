@@ -517,16 +517,15 @@ pub async fn init(
     ) else {
         return fail("the relay's answer to the registration is incomplete");
     };
-    // The account registered must be the one asked for, on this device, before it is used
-    // or saved: a relay that answers with another account is refused.
+    // The account registered must be the one asked for, on this device, before its token
+    // is used or anything about it is saved: the answer must name a user ID whose localpart
+    // is the user asked for, and exactly the device asked for (the Matrix registration
+    // answer carries the device when login is not inhibited). The homeserver part is not
+    // compared: registration is given no homeserver name to compare it with.
     let asked = ruma::UserId::parse(user_id)
         .ok()
         .is_some_and(|id| id.localpart() == user);
-    if !asked
-        || registered["device_id"]
-            .as_str()
-            .is_some_and(|d| d != device_id)
-    {
+    if !asked || registered["device_id"].as_str() != Some(device_id) {
         return fail("the relay registered an account or device other than the one asked for");
     }
     let config = Config {
@@ -3853,8 +3852,9 @@ mod tests {
         }
     }
 
-    /// The account a relay registers must be the one asked for, on the device asked for:
-    /// an answer naming another is refused before anything is saved.
+    /// The account a relay registers must be the one asked for, on exactly the device asked
+    /// for: an answer naming another, or no device, is refused before its token is used or
+    /// any identity, configuration or store is made.
     #[tokio::test]
     async fn a_registration_of_another_account_is_refused() {
         for (answer, what) in [
@@ -3867,8 +3867,20 @@ mod tests {
                 "device",
             ),
             (
-                json!({ "user_id": "not a user id", "access_token": "t" }),
+                json!({ "user_id": "not a user id", "access_token": "t", "device_id": "DEV" }),
                 "malformed",
+            ),
+            (
+                json!({ "user_id": "@alice:relay.test", "access_token": "t" }),
+                "no device",
+            ),
+            (
+                json!({ "user_id": "@alice:relay.test", "access_token": "t", "device_id": 7 }),
+                "device not a string",
+            ),
+            (
+                json!({ "user_id": "@alice:relay.test", "access_token": "t", "device_id": null }),
+                "device null",
             ),
         ] {
             let dir = std::env::temp_dir().join(format!("reg-{what}-{}", std::process::id()));
@@ -3882,9 +3894,23 @@ mod tests {
                 text.contains("other than the one asked for"),
                 "{what}: {text}"
             );
+            // The directory, its lock and its empty crypto directory exist (made when the
+            // directory was claimed, before the relay was asked); no identity, configuration
+            // or store content was made, and the token was not used (the stand-in answers one
+            // request only, so a follow-up could not have succeeded).
+            let crypto = dir.join("crypto");
             assert!(
-                !dir.join("config.json").exists(),
-                "{what}: something was saved"
+                !crypto.exists() || std::fs::read_dir(&crypto).unwrap().next().is_none(),
+                "{what}: the store has content"
+            );
+            let made: Vec<String> = std::fs::read_dir(&dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            assert!(
+                made.iter()
+                    .all(|name| name == "agent.lock" || name == "crypto"),
+                "{what}: made {made:?}"
             );
             let _ = std::fs::remove_dir_all(&dir);
         }
