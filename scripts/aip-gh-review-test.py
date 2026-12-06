@@ -1,0 +1,230 @@
+#!/usr/bin/env python3
+"""Tests of scripts/aip-gh-review.py with synthetic credentials only: a local stub of the three
+GitHub routes (recording every request), a fake broker that prints a synthetic token, and the
+module's test-only seams (config, broker, opener, trust), which nothing on the command line or in
+the environment can reach. Run: python3 -I scripts/aip-gh-review-test.py
+"""
+import contextlib
+import http.server
+import importlib.machinery
+import importlib.util
+import io
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+loader = importlib.machinery.SourceFileLoader("aip_gh_review", str(HERE / "aip-gh-review.py"))
+spec = importlib.util.spec_from_loader("aip_gh_review", loader)
+review = importlib.util.module_from_spec(spec)
+loader.exec_module(review)
+
+REPO = 1475856590
+SHA = "a" * 40
+OTHER = "b" * 40
+TOKEN = "ghs_SYNTHETIC" + "x" * 40  # a synthetic token, never a real one
+ROW = "qitem-20261206201412-356effbb"
+TMP = Path(tempfile.mkdtemp())
+BROKER_LOG = TMP / "broker.log"
+BROKER = ["/bin/sh", "-c", f"echo ran >> {BROKER_LOG}; printf '%s\\n' {TOKEN}"]
+BAD_BROKER = ["/bin/sh", "-c", "echo 'refused: secret detail' >&2; exit 3"]
+
+
+class Stub(http.server.BaseHTTPRequestHandler):
+    seen = []
+    pr = {}
+    mode = "ok"
+
+    def log_message(self, *args):
+        pass
+
+    def reply(self, code, body, raw=None):
+        data = raw if raw is not None else json.dumps(body).encode()
+        self.send_response(code)
+        if code in (301, 302):
+            self.send_header("Location", "http://127.0.0.1:9/elsewhere")
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def record(self, body=None):
+        Stub.seen.append({"method": self.command, "path": self.path, "auth": self.headers.get("Authorization"),
+                          "body": body})
+
+    def do_GET(self):
+        self.record()
+        if Stub.mode == "redirect":
+            return self.reply(302, {})
+        if Stub.mode == "500":
+            return self.reply(500, {"message": "boom"})
+        if Stub.mode == "huge":
+            return self.reply(200, None, raw=b"[" + b"0," * (review.MAX_ANSWER // 2) + b"0]")
+        base = f"/repositories/{REPO}"
+        if self.path == f"{base}/pulls/147":
+            return self.reply(200, Stub.pr)
+        if self.path == f"{base}/commits/{SHA}/status":
+            return self.reply(200, {"statuses": [{"context": "ci", "state": "success",
+                                                  "creator": {"login": "github-actions[bot]", "id": 41898282}}]})
+        if self.path == f"{base}/commits/{SHA}/check-runs?per_page=100":
+            runs = [{"name": "ci", "status": "completed", "conclusion": "success", "app": {"slug": "github-actions"}}]
+            return self.reply(200, {"total_count": 2 if Stub.mode == "partial" else 1, "check_runs": runs})
+        return self.reply(404, {"message": "Not Found"})
+
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        self.record(body)
+        creator = {"login": "agent-inbox-review[bot]", "id": review.REVIEW_BOT_ID}
+        if Stub.mode == "other-creator":
+            creator = {"login": "someone", "id": 42}
+        if self.path == f"/repositories/{REPO}/statuses/{SHA}":
+            return self.reply(201, {"state": body["state"], "context": body["context"], "creator": creator})
+        return self.reply(404, {"message": "Not Found"})
+
+
+server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Stub)
+threading.Thread(target=server.serve_forever, daemon=True).start()
+API = f"http://127.0.0.1:{server.server_address[1]}"
+
+
+def good_pr(**changes):
+    pr = {"number": 147, "state": "open", "draft": False, "head": {"sha": SHA},
+          "base": {"ref": "main", "repo": {"id": REPO}}, "user": {"login": "agent-inbox-agents[bot]", "id": 365564007}}
+    for key, value in changes.items():
+        if key == "head_sha":
+            pr["head"]["sha"] = value
+        elif key == "base_ref":
+            pr["base"]["ref"] = value
+        elif key == "base_repo":
+            pr["base"]["repo"]["id"] = value
+        else:
+            pr[key] = value
+    return pr
+
+
+def go(*args, broker=BROKER, mode="ok", pr=None):
+    """Runs the launcher on argv; returns (exit, stdout, stderr)."""
+    Stub.seen.clear()
+    Stub.mode = mode
+    Stub.pr = pr or good_pr()
+    BROKER_LOG.unlink(missing_ok=True)
+    out, err = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        code = review.run(["aip-gh-review", *args], config=(API, REPO), broker=broker,
+                          open_url=review.opener(), trust=False)
+    return code, out.getvalue(), err.getvalue()
+
+
+class Operations(unittest.TestCase):
+    def test_pr(self):
+        code, out, err = go("pr", "147")
+        self.assertEqual(code, 0, err)
+        got = json.loads(out)
+        self.assertEqual(got["head_sha"], SHA)
+        self.assertEqual(got["author_id"], 365564007)
+        self.assertEqual([s["path"] for s in Stub.seen], [f"/repositories/{REPO}/pulls/147"])
+        self.assertEqual(Stub.seen[0]["auth"], f"Bearer {TOKEN}")
+        self.assertNotIn(TOKEN, out + err)
+
+    def test_checks(self):
+        code, out, err = go("checks", SHA)
+        self.assertEqual(code, 0, err)
+        got = json.loads(out)
+        self.assertEqual(got["statuses"][0]["creator_id"], 41898282)
+        self.assertEqual(got["check_runs"][0]["app_slug"], "github-actions")
+        self.assertNotIn(TOKEN, out + err)
+
+    def test_post_on_the_live_head(self):
+        code, out, err = go("post", "147", SHA, "success", ROW)
+        self.assertEqual(code, 0, err)
+        self.assertEqual([s["method"] for s in Stub.seen], ["GET", "POST"])
+        post = Stub.seen[1]
+        self.assertEqual(post["path"], f"/repositories/{REPO}/statuses/{SHA}")
+        self.assertEqual(post["body"], {"state": "success", "context": "independent-review",
+                                        "description": f"Independent review, row {ROW}"})
+        self.assertEqual(json.loads(out)["creator_id"], review.REVIEW_BOT_ID)
+        self.assertNotIn(TOKEN, out + err)
+
+    def test_post_refused_before_writing(self):
+        cases = {"moved head": good_pr(head_sha=OTHER), "closed": good_pr(state="closed"),
+                 "draft": good_pr(draft=True), "other base branch": good_pr(base_ref="release"),
+                 "other base repository": good_pr(base_repo=42)}
+        for name, pr in cases.items():
+            with self.subTest(name):
+                code, out, err = go("post", "147", SHA, "success", ROW, pr=pr)
+                self.assertEqual(code, 1)
+                self.assertIn("nothing was posted", err)
+                self.assertEqual([s["method"] for s in Stub.seen], ["GET"], "a status was posted")
+
+    def test_post_by_another_creator_is_refused(self):
+        code, out, err = go("post", "147", SHA, "success", ROW, mode="other-creator")
+        self.assertEqual(code, 1)
+        self.assertIn("not the review App's bot", err)
+
+
+class Refusals(unittest.TestCase):
+    def test_usage_never_reaches_the_broker_or_github(self):
+        bad = [[], ["pr"], ["pr", "0"], ["pr", "12a"], ["pr", "147", "x"], ["checks", SHA[:39]], ["checks", SHA.upper()],
+               ["post", "147", SHA, "approved", ROW], ["post", "147", SHA, "success", "qitem-a b"],
+               ["post", "147", SHA, "success", "https://x"], ["post", "147", SHA, "success", "row"],
+               ["post", SHA, "success", ROW], ["post", "147", SHA, "success", ROW, "extra"], ["merge", "147"],
+               ["api", "repos/x"], ["credential", "get"]]
+        for argv in bad:
+            with self.subTest(argv=argv):
+                code, out, err = go(*argv)
+                self.assertEqual(code, 2)
+                self.assertEqual(Stub.seen, [])
+                self.assertFalse(BROKER_LOG.exists(), "the broker ran for a refused command line")
+
+    def test_github_refusals(self):
+        for mode, words in (("redirect", "redirect"), ("500", "HTTP 500"), ("huge", "larger than expected"),
+                            ("partial", "check runs")):
+            with self.subTest(mode=mode):
+                code, out, err = go("checks" if mode == "partial" else "pr", SHA if mode == "partial" else "147", mode=mode)
+                self.assertEqual(code, 1)
+                self.assertIn(words, err)
+                self.assertEqual(out, "")
+
+    def test_broker_failure(self):
+        code, out, err = go("pr", "147", broker=BAD_BROKER)
+        self.assertEqual(code, 1)
+        self.assertIn("gave no review token", err)
+        self.assertNotIn("secret detail", err)
+        self.assertEqual(Stub.seen, [])
+
+
+class LaunchChain(unittest.TestCase):
+    def test_root_only(self):
+        mine = TMP / "mine"
+        mine.write_text("x")
+        with self.assertRaises(review.Refused):
+            review.root_only(mine)  # owned by the test's user, not root
+        if os.getuid() != 0:
+            review.root_only("/usr/bin")  # root-owned up to /
+
+    def test_loader_variables_refused(self):
+        for name in ("LD_PRELOAD", "LD_LIBRARY_PATH", "PYTHONPATH", "PYTHONSTARTUP", "DYLD_INSERT_LIBRARIES"):
+            with self.subTest(name), self.assertRaises(review.Refused):
+                review.clean_environment({"PATH": "/usr/bin", name: "/tmp/x"})
+        review.clean_environment({"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"})
+
+    def test_production_paths_are_fixed(self):
+        """Run as a program, it reads only the fixed production paths: without them (as here) it
+        refuses, whatever the environment says, and makes no request."""
+        Stub.seen.clear()
+        env = {"PATH": "/usr/bin:/bin", "AIP_API": API, "GH_TOKEN": TOKEN, "HTTPS_PROXY": API}
+        run = subprocess.run([sys.executable, "-I", str(HERE / "aip-gh-review.py"), "pr", "147"], env=env,
+                             capture_output=True, text=True, timeout=60)
+        self.assertEqual(run.returncode, 1)
+        self.assertIn("refused", run.stderr)
+        self.assertEqual(Stub.seen, [])
+        self.assertNotIn(TOKEN, run.stdout + run.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=1)
