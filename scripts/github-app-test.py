@@ -38,6 +38,8 @@ CONFIG = {"api": broker.API, "repo_id": REPO_ID, "apps": {
     "agents": {"app_id": 111, "installation_id": 2221, "infisical": {"project_id": "p", "environment": "prod", "path": "/github-apps/agents"}},
     "review": {"app_id": 333, "installation_id": 4441, "infisical": {"project_id": "p", "environment": "prod", "path": "/github-apps/review"}}}}
 FAKE_TOKEN = "ghs_" + "A" * 36
+# A token in GitHub's 2026 format: ghs_, the App's ID, and a JWT-like body, about 520 characters.
+STATELESS_TOKEN = "ghs_111_" + "eyJhbGciOiJFUzI1NiJ9." + "Ab-_" * 110 + "." + "Zz9-" * 10
 # PEM-shaped non-keys for the refusal tests, built at run time so that this file carries no
 # private-key block (the secret scan rightly refuses one).
 BEGIN, END = "-----BEGIN " + "PRIVATE KEY-----\n", "-----END " + "PRIVATE KEY-----\n"
@@ -72,6 +74,13 @@ class Stub(http.server.BaseHTTPRequestHandler):
             self.send_header("Location", "http://127.0.0.1:9/elsewhere")
             self.end_headers()
             return
+        if Stub.mode == "stateless":
+            answer["token"] = STATELESS_TOKEN
+        for name, bad in (("token-newline", FAKE_TOKEN + "\nX-Evil: 1"), ("token-space", "ghs_" + "A" * 20 + " " + "A" * 20),
+                          ("token-slash", "ghs_" + "A" * 20 + "/" + "A" * 20), ("token-long", "ghs_" + "A" * 2049),
+                          ("token-short", "ghs_" + "A" * 35)):
+            if Stub.mode == name:
+                answer["token"] = bad
         if Stub.mode == "wider":
             answer["permissions"] = {**perms, "administration": "write"}
         if Stub.mode == "two-repos":
@@ -127,10 +136,20 @@ class BrokerTest(unittest.TestCase):
         self.assertEqual(Stub.seen[-1]["body"]["permissions"], broker.PERMISSIONS["review"])
         self.assertEqual({k for k, v in broker.PERMISSIONS["review"].items() if v == "write"}, {"statuses"})
 
+    def test_stateless_token_format(self):
+        """GitHub's 2026 installation tokens (about 520 characters, with '.', '-' and '_') are taken."""
+        self.assertGreater(len(STATELESS_TOKEN), 500)
+        self.assertEqual(mint("agents", "stateless"), STATELESS_TOKEN)
+        self.assertTrue(adapters.TOKEN_RE.fullmatch(STATELESS_TOKEN))
+        self.assertTrue(adapters.TOKEN_RE.fullmatch(FAKE_TOKEN))
+        self.assertEqual(adapters.TOKEN_RE.pattern, broker.GITHUB_TOKEN_RE.pattern)
+
     def test_refusals(self):
         cases = {"redirect": "redirect", "wider": "permissions", "two-repos": "exactly this repository",
                  "all-repos": "exactly this repository", "status-200": "not 201", "not-json": "not JSON",
-                 "no-token": "no installation token"}
+                 "no-token": "no installation token", "token-newline": "no installation token",
+                 "token-space": "no installation token", "token-slash": "no installation token",
+                 "token-long": "no installation token", "token-short": "no installation token"}
         for mode, words in cases.items():
             with self.subTest(mode=mode), self.assertRaisesRegex(broker.Refused, words):
                 mint("agents", mode)

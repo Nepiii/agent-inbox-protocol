@@ -69,10 +69,13 @@ def app_of(environ):
     return app
 
 
+# The broker's own check of an installation token (scripts/github-app-token.py, GITHUB_TOKEN_RE).
+TOKEN_RE = re.compile(r"ghs_[A-Za-z0-9._-]{36,2048}")
+
 def broker_mint(app):
     run = subprocess.run([*BROKER, app], capture_output=True, text=True, timeout=60, env={"PATH": "/usr/bin:/bin"})
     token = run.stdout.strip()
-    if run.returncode != 0 or not re.fullmatch(r"ghs_[A-Za-z0-9]{20,255}", token):
+    if run.returncode != 0 or not TOKEN_RE.fullmatch(token):
         raise Refused("the broker gave no token")
     return token
 
