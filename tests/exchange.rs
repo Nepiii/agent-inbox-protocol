@@ -2865,14 +2865,18 @@ async fn undelivered_ciphertext_is_bounded_by_its_deadline_and_its_pairing() {
     assert!(now() > soon);
     tap.hang(Some("/_matrix/"));
     let passphrase = common::passphrase();
-    let starting = common::spawn_guard::quietly_async(Agent::open(
+    let mut starting = Box::pin(common::spawn_guard::quietly_async(Agent::open(
         tap.clone(),
         &account.user_id,
         &account.device_id,
         &dir,
         &passphrase,
         Some(&account.password),
-    ));
+    )));
+    // The lock is taken (under the guard) before the time limit starts.
+    assert!(common::spawn_guard::first_step(starting.as_mut())
+        .await
+        .is_pending());
     assert!(
         tokio::time::timeout(Duration::from_secs(3), starting)
             .await
@@ -2988,14 +2992,18 @@ async fn a_start_discards_stored_ciphertext_that_has_no_active_pairing() {
 
     tap.hang(Some("/_matrix/"));
     let passphrase = common::passphrase();
-    let starting = common::spawn_guard::quietly_async(Agent::open(
+    let mut starting = Box::pin(common::spawn_guard::quietly_async(Agent::open(
         tap.clone(),
         &account.user_id,
         &account.device_id,
         &dir,
         &passphrase,
         Some(&account.password),
-    ));
+    )));
+    // The lock is taken (under the guard) before the time limit starts.
+    assert!(common::spawn_guard::first_step(starting.as_mut())
+        .await
+        .is_pending());
     assert!(tokio::time::timeout(Duration::from_secs(3), starting)
         .await
         .is_err());

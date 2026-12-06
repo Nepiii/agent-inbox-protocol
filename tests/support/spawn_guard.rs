@@ -8,11 +8,13 @@
 //! threads of one process, so this is kept apart by one guard:
 //!
 //! - every child is started through [`spawn`], [`output`] or [`status`]: under the guard,
-//!   which is kept until the child holds none of the regular files this process had open
-//!   when it was started (on Linux, read from `/proc`; elsewhere, a short settle);
-//! - every lock is opened through [`quietly`] or [`quietly_async`], once no child is
-//!   being started (the guard is taken and released): a copy of a lock dropped before
-//!   then exists only in a child started before the drop, which has settled by then.
+//!   which is kept until the child holds none of the close-on-exec files and directories
+//!   this process had open when it was started (the copies its `exec` closes; a file given
+//!   on purpose, such as standard output redirected to a file, stays and is not waited for) (on Linux, read from `/proc`, failing the test if that
+//!   cannot be confirmed; elsewhere, a short settle, a heuristic);
+//! - every lock is taken through [`quietly`] or [`quietly_async`], under the guard: so a
+//!   lock is never taken between a starter's snapshot and its fork, and every lock a child
+//!   can inherit is in the snapshot its starter waits on.
 //!
 //! The guard is re-entrant on one thread, so a test may also hold it for its whole run
 //! ([`hold`]), as the endpoint tests do. The program itself is not affected: it starts no
@@ -53,21 +55,38 @@ pub fn hold() -> Held {
     Held(Some(guard))
 }
 
-/// Waits until no child is being started (every child started so far holds no copy of
-/// a file this process had open when it started), then opens a lock. A copy of a lock
-/// dropped before this call exists only in a child started before the drop, and such a
-/// child has settled once the guard is free; a child started after the drop has no copy
-/// of it. So the open itself runs outside the guard: an open that waits (on the relay)
-/// holds nothing up.
+/// Opens a lock under the guard: no child is being started while it is taken, so no
+/// child started from here on can have a copy that the starter does not know about (the
+/// starter snapshots this process's files under the guard, before it forks).
 pub fn quietly<T>(open: impl FnOnce() -> T) -> T {
-    drop(hold());
+    let _held = hold();
     open()
 }
 
-/// [`quietly`] for an asynchronous open, such as `Agent::open`.
+/// [`quietly`] for an asynchronous open such as `Agent::open`, which takes its lock
+/// synchronously, before its first wait: the guard is held for that first poll only, and
+/// released before the open waits on anything (the relay), so that nothing is held up
+/// by an open that waits.
 pub async fn quietly_async<F: std::future::Future>(open: F) -> F::Output {
-    drop(hold());
-    open.await
+    use std::task::Poll;
+    let mut open = std::pin::pin!(open);
+    let first = {
+        let _held = hold();
+        std::future::poll_fn(|cx| Poll::Ready(open.as_mut().poll(cx))).await
+    };
+    match first {
+        Poll::Ready(done) => done,
+        Poll::Pending => open.await,
+    }
+}
+
+/// Runs a future's first step now: for an open made with [`quietly_async`], the step that
+/// takes the guard and the lock. A test that limits how long an open may take calls this
+/// first, so that the limit times the open, not the wait for the guard.
+pub async fn first_step<F: std::future::Future>(
+    mut open: std::pin::Pin<&mut F>,
+) -> std::task::Poll<F::Output> {
+    std::future::poll_fn(|cx| std::task::Poll::Ready(open.as_mut().poll(cx))).await
 }
 
 /// Starts a child under the guard, and keeps the guard until the child no longer holds
@@ -75,8 +94,8 @@ pub async fn quietly_async<F: std::future::Future>(open: F) -> F::Output {
 pub fn spawn(command: &mut Command) -> std::io::Result<Child> {
     let _held = hold();
     let ours = open_files();
-    let child = command.spawn()?;
-    settle(child.id(), &ours);
+    let mut child = command.spawn()?;
+    settle(&mut child, &ours);
     Ok(child)
 }
 
@@ -92,34 +111,124 @@ pub fn status(command: &mut Command) -> std::io::Result<ExitStatus> {
     command.status()
 }
 
-/// The regular files this process has open, as (device, inode).
+/// The regular files and directories this process has open, as (device, inode): what a
+/// lock is held on (an agent's store and a marker store lock a file; an endpoint locks its
+/// directory).
 #[cfg(target_os = "linux")]
 fn open_files() -> std::collections::HashSet<(u64, u64)> {
-    files_of("self")
+    files_of("self", true)
+        .ok()
+        .flatten()
+        .expect("this process's open files cannot be read from /proc")
 }
 
+/// The regular files and directories process `pid` has open: `Ok(None)` if it is gone or
+/// has exited (a zombie holds nothing), and an error if they cannot be read now. A process
+/// that is exiting cannot be read for a moment (Linux releases its memory before its files,
+/// and refuses `/proc/<pid>/fd` in between, with EACCES), so the caller tries again.
 #[cfg(target_os = "linux")]
-fn files_of(pid: &str) -> std::collections::HashSet<(u64, u64)> {
+fn files_of(
+    pid: &str,
+    close_on_exec_only: bool,
+) -> std::io::Result<Option<std::collections::HashSet<(u64, u64)>>> {
+    use std::os::unix::fs::MetadataExt;
+    let gone = |e: &std::io::Error| e.kind() == std::io::ErrorKind::NotFound || exited(pid);
+    let entries = match std::fs::read_dir(format!("/proc/{pid}/fd")) {
+        Ok(entries) => entries,
+        Err(e) if gone(&e) => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let mut files = std::collections::HashSet::new();
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(e) if gone(&e) => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        if close_on_exec_only && !close_on_exec(pid, &entry.file_name().to_string_lossy()) {
+            continue;
+        }
+        match std::fs::metadata(entry.path()) {
+            Ok(m) if m.is_file() || m.is_dir() => {
+                files.insert((m.dev(), m.ino()));
+            }
+            Ok(_) => {}
+            // That descriptor was closed meanwhile.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) if gone(&e) => return Ok(None),
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(Some(files))
+}
+
+/// Whether descriptor `fd` of `pid` is close-on-exec (`O_CLOEXEC` in its fdinfo flags):
+/// the copies an `exec` closes. Others are given to a child on purpose (its standard
+/// input, output and error, when they are files) and stay. Every lock is opened
+/// close-on-exec. A descriptor closed meanwhile counts as not.
+#[cfg(target_os = "linux")]
+fn close_on_exec(pid: &str, fd: &str) -> bool {
+    const O_CLOEXEC: u32 = 0o2000000;
+    std::fs::read_to_string(format!("/proc/{pid}/fdinfo/{fd}")).is_ok_and(|info| {
+        info.lines()
+            .find_map(|l| l.strip_prefix("flags:"))
+            .and_then(|f| u32::from_str_radix(f.trim(), 8).ok())
+            .is_some_and(|flags| flags & O_CLOEXEC != 0)
+    })
+}
+
+/// The paths of the child's descriptors that are among `ours`, for the failure message.
+#[cfg(target_os = "linux")]
+fn shared_paths(pid: &str, ours: &std::collections::HashSet<(u64, u64)>) -> Vec<String> {
     use std::os::unix::fs::MetadataExt;
     let Ok(entries) = std::fs::read_dir(format!("/proc/{pid}/fd")) else {
-        return Default::default();
+        return Vec::new();
     };
     entries
         .flatten()
-        .filter_map(|e| std::fs::metadata(e.path()).ok())
-        .filter(|m| m.is_file())
-        .map(|m| (m.dev(), m.ino()))
+        .filter(|e| std::fs::metadata(e.path()).is_ok_and(|m| ours.contains(&(m.dev(), m.ino()))))
+        .map(|e| {
+            let target = std::fs::read_link(e.path()).unwrap_or_default();
+            format!(
+                "{} -> {}",
+                e.file_name().to_string_lossy(),
+                target.display()
+            )
+        })
         .collect()
 }
 
-/// Waits until the child holds none of `ours` (it has exec'd and closed its copies, or
-/// it is gone). Bounded: a child given one of our files on purpose keeps it.
+/// Whether `pid` has exited (a zombie not yet waited for, or dead): its descriptors are
+/// all closed then, and Linux refuses to list them (EACCES).
 #[cfg(target_os = "linux")]
-fn settle(pid: u32, ours: &std::collections::HashSet<(u64, u64)>) {
+fn exited(pid: &str) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/stat")).map_or(true, |stat| {
+        // The state follows the command name, which is in parentheses and may hold spaces.
+        stat.rsplit_once(')')
+            .and_then(|(_, rest)| rest.split_whitespace().next())
+            .is_some_and(|state| matches!(state, "Z" | "X"))
+    })
+}
+
+/// Waits until the child holds none of `ours` (it has exec'd and closed its copies, or it
+/// is gone). If it still does after two seconds, the child is ended and the test fails:
+/// the guard is never given up on an assumption.
+#[cfg(target_os = "linux")]
+fn settle(child: &mut Child, ours: &std::collections::HashSet<(u64, u64)>) {
+    let pid = child.id().to_string();
     let start = std::time::Instant::now();
-    while start.elapsed() < std::time::Duration::from_secs(2)
-        && !files_of(&pid.to_string()).is_disjoint(ours)
-    {
+    loop {
+        let why = match files_of(&pid, false) {
+            Ok(None) => return,
+            Ok(Some(theirs)) if theirs.is_disjoint(ours) => return,
+            Ok(Some(_)) => format!("it still held {:?}", shared_paths(&pid, ours)),
+            Err(e) => format!("its files could not be read: {e}"),
+        };
+        if start.elapsed() > std::time::Duration::from_secs(2) {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("child {pid} was not confirmed free of this process's files after 2 s: {why}");
+        }
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
 }
@@ -127,8 +236,10 @@ fn settle(pid: u32, ours: &std::collections::HashSet<(u64, u64)>) {
 #[cfg(not(target_os = "linux"))]
 fn open_files() {}
 
-/// Without `/proc`: a settle long enough for an `exec` to close its copies.
+/// Without `/proc` (macOS): a settle long enough for an `exec` to close its copies. This
+/// is a heuristic, not a check; the tests whose scenario reopens a lock at once also hold
+/// the guard for the whole scenario (`spawning()` in the endpoint tests).
 #[cfg(not(target_os = "linux"))]
-fn settle(_pid: u32, _ours: &()) {
+fn settle(_child: &mut Child, _ours: &()) {
     std::thread::sleep(std::time::Duration::from_millis(100));
 }
