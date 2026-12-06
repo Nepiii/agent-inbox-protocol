@@ -1,6 +1,7 @@
 ---
 import Base from '../layouts/Base.astro';
 import EtherHero from '../components/EtherHero.astro';
+import InboxDemo from '../components/InboxDemo.astro';
 import ProtocolDiagram from '../components/ProtocolDiagram.astro';
 import { SITE } from '../lib/site';
 import { publishedPosts } from '../lib/blog';
@@ -14,6 +15,7 @@ const posts = (await publishedPosts()).slice(0, 3);
 ---
 <Base title={SITE.name} headerTone="ink">
   <EtherHero />
+  <InboxDemo />
 
   <section class="wrap intro" aria-labelledby="what">
     <p class="eyebrow">What it is</p>
