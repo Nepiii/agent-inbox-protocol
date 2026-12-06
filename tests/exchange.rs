@@ -96,28 +96,28 @@ async fn restart_keeps_identity_and_pairing_and_the_store_needs_its_key() {
         dir,
     } = bob;
     drop(agent);
-    let wrong = Agent::open(
+    let wrong = common::spawn_guard::quietly_async(Agent::open(
         tap.clone(),
         &account.user_id,
         &account.device_id,
         &dir,
         "not-the-passphrase",
         None,
-    )
+    ))
     .await;
     assert!(
         matches!(wrong, Err(AgentError::StorePassphrase)),
         "store opened with the wrong passphrase, or refused it with an unclear error"
     );
     // No password on reopen: the identity already exists, nothing is uploaded again.
-    let agent = Agent::open(
+    let agent = common::spawn_guard::quietly_async(Agent::open(
         tap.clone(),
         &account.user_id,
         &account.device_id,
         &dir,
         &passphrase(),
         None,
-    )
+    ))
     .await
     .unwrap();
     let mut bob = Party {
@@ -1309,18 +1309,28 @@ async fn unavailable_replay_state_means_nothing_is_accepted() {
     let path = dir.join("state.json");
     let intact = std::fs::read(&path).unwrap();
     let reopen = || {
-        Agent::open(
+        common::spawn_guard::quietly_async(Agent::open(
             tap.clone(),
             &account.user_id,
             &account.device_id,
             &dir,
             "",
             None,
-        )
+        ))
     };
     let reopen_ok = |pass: String| {
         let (tap, account, dir) = (tap.clone(), account.clone(), dir.clone());
-        async move { Agent::open(tap, &account.user_id, &account.device_id, &dir, &pass, None).await }
+        async move {
+            common::spawn_guard::quietly_async(Agent::open(
+                tap,
+                &account.user_id,
+                &account.device_id,
+                &dir,
+                &pass,
+                None,
+            ))
+            .await
+        }
     };
     let _ = reopen;
 
@@ -1545,14 +1555,14 @@ async fn old_room_is_refused_when_pairing_again() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_store_cannot_be_opened_twice() {
     let bob = party("onewriter", "bob").await;
-    let second = Agent::open(
+    let second = common::spawn_guard::quietly_async(Agent::open(
         bob.tap.clone(),
         &bob.account.user_id,
         &bob.account.device_id,
         &bob.dir,
         &passphrase(),
         None,
-    )
+    ))
     .await;
     assert!(
         matches!(second, Err(AgentError::StoreBusy)),
@@ -1566,14 +1576,14 @@ async fn a_store_cannot_be_opened_twice() {
         dir,
     } = bob;
     drop(agent);
-    Agent::open(
+    common::spawn_guard::quietly_async(Agent::open(
         tap,
         &account.user_id,
         &account.device_id,
         &dir,
         &passphrase(),
         None,
-    )
+    ))
     .await
     .unwrap();
 }
@@ -1599,14 +1609,14 @@ async fn missing_state_with_surviving_key_store_is_refused() {
     } = bob;
     drop(agent);
     std::fs::remove_file(dir.join("state.json")).unwrap();
-    let reopened = Agent::open(
+    let reopened = common::spawn_guard::quietly_async(Agent::open(
         tap,
         &account.user_id,
         &account.device_id,
         &dir,
         &passphrase(),
         None,
-    )
+    ))
     .await;
     assert!(
         matches!(reopened, Err(AgentError::State(_))),
@@ -1643,14 +1653,14 @@ async fn a_store_directory_open_to_others_is_not_opened() {
     for loose in [0o770, 0o750, 0o707] {
         chmod(&fresh, loose);
         let asked = tap.calls().len();
-        let refused = Agent::open(
+        let refused = common::spawn_guard::quietly_async(Agent::open(
             tap.clone(),
             &account.user_id,
             &account.device_id,
             &fresh,
             &common::passphrase(),
             Some(&account.password),
-        )
+        ))
         .await;
         assert!(
             matches!(&refused, Err(AgentError::State(why)) if why.contains("must be mode 700")),
@@ -1673,14 +1683,14 @@ async fn a_store_directory_open_to_others_is_not_opened() {
         open_dir.join("link").join("new-store"),
     ] {
         let asked = tap.calls().len();
-        let refused = Agent::open(
+        let refused = common::spawn_guard::quietly_async(Agent::open(
             tap.clone(),
             &account.user_id,
             &account.device_id,
             &alias,
             &common::passphrase(),
             Some(&account.password),
-        )
+        ))
         .await;
         assert!(
             matches!(&refused, Err(AgentError::State(why)) if why.contains("link")),
@@ -1701,14 +1711,14 @@ async fn a_store_directory_open_to_others_is_not_opened() {
     let elsewhere = open_dir.join("copy-of-the-database");
     std::fs::hard_link(&database, &elsewhere).unwrap();
     let asked = tap.calls().len();
-    let refused = Agent::open(
+    let refused = common::spawn_guard::quietly_async(Agent::open(
         tap.clone(),
         &account.user_id,
         &account.device_id,
         &fresh,
         &common::passphrase(),
         Some(&account.password),
-    )
+    ))
     .await;
     assert!(
         matches!(&refused, Err(AgentError::State(why)) if why.contains("another name")),
@@ -2038,14 +2048,14 @@ async fn interrupted_first_setup_is_resumed_on_reopen() {
         let dir = scratch(&format!("{test}-alice"));
         let tap = Tap::new(&account);
         let open_once = || {
-            Agent::open(
+            common::spawn_guard::quietly_async(Agent::open(
                 tap.clone(),
                 &account.user_id,
                 &account.device_id,
                 &dir,
                 "synthetic-store",
                 Some(&account.password),
-            )
+            ))
         };
 
         tap.interrupt(Some(cut));
@@ -2182,14 +2192,14 @@ async fn a_different_own_identity_on_the_relay_is_refused() {
             .count()
     };
     let uploads_before = uploads(&tap);
-    let reopened = Agent::open(
+    let reopened = common::spawn_guard::quietly_async(Agent::open(
         tap.clone(),
         &account.user_id,
         &account.device_id,
         &dir,
         &passphrase(),
         Some(&account.password),
-    )
+    ))
     .await;
     assert!(
         matches!(reopened, Err(AgentError::State(_))),
@@ -2210,14 +2220,14 @@ async fn a_different_own_identity_on_the_relay_is_refused() {
     // Honest relay again: same agent, same identity, and it still has its private keys
     // (it can produce its pin and a peer can pair with it).
     tap.clear_rewrite();
-    let agent = Agent::open(
+    let agent = common::spawn_guard::quietly_async(Agent::open(
         tap.clone(),
         &account.user_id,
         &account.device_id,
         &dir,
         &passphrase(),
         None,
-    )
+    ))
     .await
     .unwrap();
     assert_eq!(agent.pin().await.unwrap(), pin);
@@ -2260,14 +2270,14 @@ async fn an_existing_identity_is_never_replaced() {
     let second = login_second_device(&alice.account, "SECONDDEVICE").await;
     let second_tap = Tap::new(&second);
     let fresh = scratch("noreplace-second");
-    let opened = Agent::open(
+    let opened = common::spawn_guard::quietly_async(Agent::open(
         second_tap.clone(),
         &second.user_id,
         &second.device_id,
         &fresh,
         &passphrase(),
         Some(&second.password),
-    )
+    ))
     .await;
     assert!(
         matches!(opened, Err(AgentError::State(_))),
@@ -2285,14 +2295,14 @@ async fn an_existing_identity_is_never_replaced() {
     drop(agent);
     std::fs::remove_dir_all(dir.join("crypto")).unwrap();
     let before = uploads(&tap);
-    let opened = Agent::open(
+    let opened = common::spawn_guard::quietly_async(Agent::open(
         tap.clone(),
         &account.user_id,
         &account.device_id,
         &dir,
         &passphrase(),
         Some(&account.password),
-    )
+    ))
     .await;
     assert!(
         opened.is_err(),
@@ -2400,7 +2410,7 @@ fn owner_for(
     agent_inbox::owner::Owner::new(
         RuleTable::new(rules).unwrap(),
         MemoryFacts::new(facts).observed(read),
-        MarkerStore::create(&dir.join("markers.json")).unwrap(),
+        common::spawn_guard::quietly(|| MarkerStore::create(&dir.join("markers.json"))).unwrap(),
         RelayAlerts::default(),
         agent,
         clock,
@@ -2855,14 +2865,14 @@ async fn undelivered_ciphertext_is_bounded_by_its_deadline_and_its_pairing() {
     assert!(now() > soon);
     tap.hang(Some("/_matrix/"));
     let passphrase = common::passphrase();
-    let starting = Agent::open(
+    let starting = common::spawn_guard::quietly_async(Agent::open(
         tap.clone(),
         &account.user_id,
         &account.device_id,
         &dir,
         &passphrase,
         Some(&account.password),
-    );
+    ));
     assert!(
         tokio::time::timeout(Duration::from_secs(3), starting)
             .await
@@ -2978,14 +2988,14 @@ async fn a_start_discards_stored_ciphertext_that_has_no_active_pairing() {
 
     tap.hang(Some("/_matrix/"));
     let passphrase = common::passphrase();
-    let starting = Agent::open(
+    let starting = common::spawn_guard::quietly_async(Agent::open(
         tap.clone(),
         &account.user_id,
         &account.device_id,
         &dir,
         &passphrase,
         Some(&account.password),
-    );
+    ));
     assert!(tokio::time::timeout(Duration::from_secs(3), starting)
         .await
         .is_err());
@@ -3516,14 +3526,14 @@ async fn subtle_or_malformed_own_identity_answers_are_refused() {
                 .count()
         };
         let uploads_before = uploads(&tap);
-        let reopened = Agent::open(
+        let reopened = common::spawn_guard::quietly_async(Agent::open(
             tap.clone(),
             &account.user_id,
             &account.device_id,
             &dir,
             &passphrase(),
             Some(&account.password),
-        )
+        ))
         .await;
         // Which guard refused matters: the first two kinds are decided before the answer
         // reaches the encryption library; only the stripped signature, whose key material
@@ -3561,14 +3571,14 @@ async fn subtle_or_malformed_own_identity_answers_are_refused() {
         );
 
         tap.clear_rewrite();
-        let agent = Agent::open(
+        let agent = common::spawn_guard::quietly_async(Agent::open(
             tap.clone(),
             &account.user_id,
             &account.device_id,
             &dir,
             &passphrase(),
             None,
-        )
+        ))
         .await
         .unwrap();
         assert_eq!(
@@ -3700,14 +3710,14 @@ async fn a_bad_answer_to_the_own_key_query_never_leads_to_publication() {
         let dir = scratch(&format!("{test}-new"));
         let tap = Tap::new(&account);
         bad_answers(&tap, account.user_id.clone(), variant);
-        let opened = Agent::open(
+        let opened = common::spawn_guard::quietly_async(Agent::open(
             tap.clone(),
             &account.user_id,
             &account.device_id,
             &dir,
             &passphrase(),
             Some(&account.password),
-        )
+        ))
         .await;
         assert!(
             opened.is_err(),
@@ -3720,14 +3730,14 @@ async fn a_bad_answer_to_the_own_key_query_never_leads_to_publication() {
             "{variant}: an identity was published on a bad answer"
         );
         tap.clear_rewrite();
-        let agent = Agent::open(
+        let agent = common::spawn_guard::quietly_async(Agent::open(
             tap.clone(),
             &account.user_id,
             &account.device_id,
             &dir,
             &passphrase(),
             Some(&account.password),
-        )
+        ))
         .await
         .unwrap();
         assert!(
@@ -3749,14 +3759,14 @@ async fn a_bad_answer_to_the_own_key_query_never_leads_to_publication() {
         let state_before = std::fs::read(dir.join("state.json")).unwrap();
         let uploads_before = uploads(&tap);
         bad_answers(&tap, account.user_id.clone(), variant);
-        let reopened = Agent::open(
+        let reopened = common::spawn_guard::quietly_async(Agent::open(
             tap.clone(),
             &account.user_id,
             &account.device_id,
             &dir,
             &passphrase(),
             Some(&account.password),
-        )
+        ))
         .await;
         assert!(
             reopened.is_err(),
@@ -3774,14 +3784,14 @@ async fn a_bad_answer_to_the_own_key_query_never_leads_to_publication() {
             "{variant}"
         );
         tap.clear_rewrite();
-        let agent = Agent::open(
+        let agent = common::spawn_guard::quietly_async(Agent::open(
             tap.clone(),
             &account.user_id,
             &account.device_id,
             &dir,
             &passphrase(),
             None,
-        )
+        ))
         .await
         .unwrap();
         assert_eq!(agent.pin().await.unwrap(), pin, "{variant}");
