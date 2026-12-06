@@ -227,11 +227,15 @@ fn a_dropped_relay_cleanup_keeps_what_it_may_not_delete() {
     let repo_copy = synthetic_relay_data("relay-cleanup-held", n);
     let dir = repo_copy.join(".relay/dev").join(n);
     let lock_path = repo_copy.join(".relay/dev").join(format!("{n}.lock"));
-    let holder = std::fs::File::options()
-        .append(true)
-        .open(&lock_path)
-        .unwrap();
-    holder.lock().unwrap();
+    // Opened and locked under the spawn guard, as every lock a test takes is.
+    let holder = common::spawn_guard::quietly(|| {
+        let holder = std::fs::File::options()
+            .append(true)
+            .open(&lock_path)
+            .unwrap();
+        holder.lock().unwrap();
+        holder
+    });
     // Held: nothing is deleted.
     let why = delete_relay_data_in(&repo_copy, n).expect_err("deleted while the name was held");
     assert!(why.contains("still held"), "{why}");

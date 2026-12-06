@@ -419,7 +419,15 @@ pub fn delete_relay_data(name: &str) -> Result<(), String> {
 ///
 /// The lock file always stays: removing it could let two holders lock two different
 /// files under the same name (the script keeps it for the same reason).
+///
+/// It runs under the spawn guard, as every lock a test takes is opened: no child is
+/// being started while its files are open, so no child holds a copy of the lock after
+/// it returns. Taking the guard does not panic.
 pub fn delete_relay_data_in(repo: &Path, name: &str) -> Result<(), String> {
+    super::spawn_guard::quietly(|| delete_relay_data_guarded(repo, name))
+}
+
+fn delete_relay_data_guarded(repo: &Path, name: &str) -> Result<(), String> {
     use std::os::unix::ffi::OsStrExt;
     if name.is_empty() || name == "." || name == ".." || name.contains('/') || name.contains('\0') {
         return Err("the name is not one path component".into());
