@@ -167,14 +167,17 @@ const STORIES = [
 
   .story-wrap { width: min(100% - 32px, var(--max)); margin: 0 auto; display: grid; gap: 12px; }
   .controls:not([hidden]) { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; }
-  .picks { display: inline-flex; padding: 3px; border-radius: 999px; background: rgba(5, 13, 51, .35); border: 1px solid rgba(246, 239, 224, .2); }
+  .picks { display: inline-flex; padding: 3px; border-radius: 999px; background: rgba(5, 13, 51, .62); border: 1px solid rgba(246, 239, 224, .2); }
   .controls button {
-    font: 600 .82rem/1 var(--sans); color: rgba(246, 239, 224, .82); background: transparent;
+    font: 600 .82rem/1 var(--sans); color: rgba(246, 239, 224, .94); background: transparent;
     border: 0; border-radius: 999px; padding: 8px 14px; cursor: pointer;
   }
   .picks button[aria-pressed='true'] { background: rgba(246, 239, 224, .92); color: var(--ink-3); }
-  .controls .pause { border: 1px solid rgba(246, 239, 224, .3); }
+  .controls .pause { border: 1px solid rgba(246, 239, 224, .3); background: rgba(5, 13, 51, .62); }
   .controls button:focus-visible { outline: 2px solid #fff; outline-offset: 2px; }
+  /* Over the sky, which runs from near black to near white, one colour cannot always show: a
+     white ring with a dark halo, so one of the two always stands out. */
+  .ether :focus-visible { outline-color: #fff; box-shadow: 0 0 0 6px #050d33; }
 
   /* The story: three glass cards in a row (a column on phones). */
   .story {
@@ -184,11 +187,11 @@ const STORIES = [
   .card {
     display: grid; gap: 6px; align-content: start;
     padding: 14px 16px 15px; border-radius: 14px; text-align: left;
-    background: rgba(12, 26, 92, .38); border: 1px solid rgba(246, 239, 224, .22);
+    background: rgba(8, 20, 76, .74); border: 1px solid rgba(246, 239, 224, .22);
     box-shadow: 0 10px 40px rgba(5, 13, 51, .25), inset 0 1px 0 rgba(255, 255, 255, .08);
     backdrop-filter: blur(14px) saturate(1.2);
   }
-  .who { font: 600 .72rem/1.2 var(--sans); letter-spacing: .08em; text-transform: uppercase; color: rgba(246, 239, 224, .7); }
+  .who { font: 600 .72rem/1.2 var(--sans); letter-spacing: .08em; text-transform: uppercase; color: rgba(246, 239, 224, .86); }
   .ask .who::before { content: '1 · '; }
   .check .who::before { content: '2 · '; }
   .reply .who::before { content: '3 · '; }
@@ -199,7 +202,7 @@ const STORIES = [
     background: rgba(160, 255, 210, .16); color: #c9ffe6; border: 1px solid rgba(160, 255, 210, .35);
   }
   .verdict.held { background: rgba(255, 215, 161, .16); color: #ffe2b8; border-color: rgba(255, 215, 161, .4); }
-  .meta { font: .74rem/1.3 var(--mono); color: rgba(246, 239, 224, .6); }
+  .meta { font: .74rem/1.3 var(--mono); color: rgba(246, 239, 224, .82); }
 
   /* One example at a time: the first without JavaScript, the chosen one with it. */
   [data-s='1'] { display: none; }
@@ -208,9 +211,10 @@ const STORIES = [
   .ether[data-story='1'] .rule[data-s='1'] { display: inline; }
 
   /* Playing: each card lights up in its turn; the answer is not shown before it is sent. */
-  .ether[data-mode='playing'] .card { opacity: .5; transition: opacity .6s ease, box-shadow .6s ease; }
+  /* A card lights up (its border) when its step is reached; its text stays at full contrast. */
+  .ether[data-mode='playing'] .card { border-color: rgba(246, 239, 224, .1); transition: opacity .6s ease, box-shadow .6s ease, border-color .6s ease; }
   .ether[data-mode='playing']:is([data-phase='ask'], [data-phase='check'], [data-phase='held'], [data-phase='reply'], [data-phase='done']) .ask,
-  .ether[data-mode='playing']:is([data-phase='check'], [data-phase='held'], [data-phase='reply'], [data-phase='done']) .check { opacity: 1; }
+  .ether[data-mode='playing']:is([data-phase='check'], [data-phase='held'], [data-phase='reply'], [data-phase='done']) .check { border-color: rgba(246, 239, 224, .55); }
   .ether[data-mode='playing'] .reply { opacity: 0; visibility: hidden; }
   .ether[data-mode='playing']:is([data-phase='reply'], [data-phase='done']) .reply { opacity: 1; visibility: visible; }
   .ether[data-mode='playing'][data-phase='held'] .check { box-shadow: 0 0 0 1px rgba(255, 215, 161, .55), 0 0 50px rgba(255, 215, 161, .28); }

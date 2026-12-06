@@ -32,6 +32,8 @@ img { max-width: 100%; height: auto; display: block; }
 a { color: var(--ink); text-underline-offset: 0.18em; text-decoration-thickness: 1px; }
 a:hover { color: var(--ink-3); }
 :focus-visible { outline: 2px solid var(--ink); outline-offset: 3px; border-radius: 2px; }
+/* On the dark surfaces (the ink header, the footer, code blocks) the ink ring would vanish. */
+.site-header.ink :focus-visible, .site-footer :focus-visible, .prose pre :focus-visible { outline-color: var(--on-ink); }
 
 .wrap { width: min(100% - 32px, var(--max)); margin-inline: auto; }
 .serif { font-family: var(--serif); font-weight: 400; letter-spacing: -0.015em; }

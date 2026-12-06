@@ -13,11 +13,11 @@ from pathlib import Path
 
 CHECK = Path(__file__).resolve().parent / "site-browser-check.py"
 HOME = ('<!doctype html><html><head><title>Home</title><meta name="viewport" content="width=device-width, initial-scale=1">'
-        '<link rel="stylesheet" href="/_astro/home.css"></head><body><section class="ether"><ol class="story">'
+        '<link rel="stylesheet" href="/_astro/home.css"></head><body><h1>Home</h1><section class="ether"><ol class="story">'
         + ''.join(f'<li class="card">Step {n}</li>' for n in range(1, 4)) + '</ol>'
         '<button data-pick="1">Needs approval</button></section>{body}'
         '<script type="module" src="/_astro/ether-scene.js"></script></body></html>')
-HOME_CSS = ".live .card { opacity: .5; }\n"
+HOME_CSS = ".live .card { opacity: .8; }\n"
 # A stand-in for the scene: only with WebGL does it mark itself drawn, in the motion mode the
 # browser asks for, and switch the story to the scene.
 # The example button works with or without WebGL, as on the real page.
@@ -28,9 +28,10 @@ SCENE = ("const pick = document.querySelector('[data-pick=\"1\"]'); if (pick) pi
          " const gl = document.createElement('canvas').getContext('webgl');"
          " if (h && gl) { h.dataset.motion = r ? 'reduced' : 'full'; h.dataset.phase = r ? 'reply' : 'rest'; h.dataset.ready = 'true';"
          " h.classList.add('live'); }\n")
-DOCS = ('<!doctype html><html><head><title>Docs</title></head><body><div data-docs-search><ol class="results"></ol></div>'
+DOCS = ('<!doctype html><html><head><title>Docs</title></head><body><h1>Docs</h1><div data-docs-search><ol class="results"></ol></div>'
         '<article class="doc"><pre><code>agent-inbox pair invite</code></pre></article>'
         '<script type="module" src="/_astro/docs.js"></script></body></html>')
+A11Y_PAGE = '<!doctype html><html><head><title>Docs</title></head><body><h1>Docs</h1>{}</body></html>'
 CASES = {
     "clean": ({}, 0, None),
     "outside image": ({"index.html": HOME.format(body='<img src="https://example.com/x.png">')}, 1, "requested https://example.com/x.png"),
@@ -76,6 +77,19 @@ CASES = {
                                 "_astro/docs.js": "for (const pre of document.querySelectorAll('pre')) { const b = document.createElement('button');"
                                                   " b.className = 'copy'; b.onclick = () => navigator.clipboard.writeText('other'); pre.append(b); }\n"},
                                1, "did not copy exactly that code block's text"),
+    # Accessibility: one fault of each kind on an otherwise clean page.
+    "image without alt": ({"docs/index.html": A11Y_PAGE.format(
+        '<img src="data:image/gif;base64,R0lGODlhAQABAAAAACw=" width="10" height="10">')}, 1, "no alt attribute"),
+    "skipped heading level": ({"docs/index.html": A11Y_PAGE.format('<h3>Too deep</h3>')}, 1, "h1 is followed by h3"),
+    "faint text": ({"docs/index.html": A11Y_PAGE.format('<p style="color: #bbb">faint</p>')}, 1, "needs 4.5:1"),
+    "no focus indicator": ({"docs/index.html": A11Y_PAGE.format('<a href="#x" style="outline: none">a link</a>')},
+                           1, "no visible focus indicator"),
+    "unnamed button": ({"docs/index.html": A11Y_PAGE.format('<button style="width: 20px; height: 20px"></button>')},
+                       1, "no accessible name"),
+    # A hero control that only a mouse can use: Enter on a div never arrives as a click.
+    "hero control mouse-only": ({"index.html": HOME.format(body="<p>home</p>").replace(
+        "</section>", '<div role="button" tabindex="0">Pick</div></section>')},
+        1, "did not respond to Enter"),
 }
 # With the site's own headers (site/headers), as the check runs on the real build: a clean site
 # passes, and a page breaking the Content-Security-Policy is a finding.
@@ -93,7 +107,7 @@ HEADER_CASES = {
 
 def site(root, overrides):
     files = {"index.html": HOME.format(body="<p>home</p>"), "_astro/ether-scene.js": SCENE, "_astro/home.css": HOME_CSS,
-             "docs/index.html": '<!doctype html><html><head><title>Docs</title></head><body><p>docs</p></body></html>'}
+             "docs/index.html": '<!doctype html><html><head><title>Docs</title></head><body><h1>Docs</h1><p>docs</p></body></html>'}
     files.update(overrides)
     for rel, text in files.items():
         path = root / rel
