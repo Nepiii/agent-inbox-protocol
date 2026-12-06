@@ -305,6 +305,22 @@ and a reply is dropped and never answered. Characters are Unicode scalar values.
   question is rejected when templates are loaded; a reply is composed from the matching
   facts in order while its parts and text fit; and an owner's edit that would take a held
   answer past 4000 characters in all is refused, leaving it as it was.
+- L3. **Not bounded in 0.1: replay state.** The agent keeps one replay mark (T4) for each
+  Megolm session from which it has admitted a room event for a pairing (transport
+  admission, T4.3), for as long as the pairing exists (T4.5), and nothing limits how many.
+  Revoking a pairing keeps its record, room ID and marks included (P9). The marks take
+  persistent storage, and the state file that holds them is rewritten at each admission.
+  A bound that suspends the pairing instead of growing, with a step that retires a revoked
+  pairing to a record of its room, is planned after the pilot (#134).
+- L4. **No repeated keys.** JSON in which an object has the same key twice, at any depth,
+  is malformed where the agent reads it from another party: a relay response, an invite
+  or acceptance, an agent's MCP message, an endpoint call and a line of `run`'s machine
+  channel (each refused as malformed input already is). JSON parsers disagree on which
+  value a repeated key keeps, so no reading of it is safe. A sender MUST NOT repeat a key.
+  A decrypted payload is the exception in 0.1: the pinned encryption library parses the
+  plaintext before the agent sees it (matrix-sdk-crypto 0.20, `InboundGroupSession::decrypt`),
+  keeping the last value of a repeated key and replacing invalid UTF-8, so the agent cannot
+  refuse either there (threat model R-18; #137).
 
 ## 6. Request
 

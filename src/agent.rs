@@ -2919,6 +2919,34 @@ mod tests {
 
     use super::*;
 
+    /// Mutation (#49): the /sync check never panics, and a response it passes has a sync
+    /// position within its bound.
+    #[test]
+    fn mutated_sync_responses_are_checked_without_panic() {
+        use crate::mutate::{each_case, mutate_value};
+        let seed = json!({
+            "next_batch": "s72594_4483_1934",
+            "to_device": { "events": [{ "type": "m.room.encrypted", "content": {} }] },
+            "device_lists": { "changed": ["@a:x"] },
+            "rooms": { "join": { "!r:x": {
+                "state": { "events": [] },
+                "timeline": { "events": [{ "type": "m.room.encrypted", "content": {} }] }
+            } } }
+        });
+        each_case(
+            "agent::check_sync",
+            0xEC,
+            std::time::Duration::from_secs(1),
+            |rng, _| {
+                let mutant = mutate_value(rng, &seed);
+                if check_sync(&mutant).is_ok() {
+                    let position = mutant["next_batch"].as_str().unwrap();
+                    assert!((1..=MAX_SYNC_TOKEN).contains(&position.len()));
+                }
+            },
+        );
+    }
+
     /// The sync position and the parts of a /sync response the agent reads are checked
     /// before any of it is used; anything else is a protocol error for the whole response.
     #[test]

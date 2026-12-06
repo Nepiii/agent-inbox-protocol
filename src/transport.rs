@@ -189,7 +189,8 @@ impl Transport for HttpTransport {
             .map_err(|_| {
                 TransportError::Unreachable("the relay did not answer in time".to_owned())
             })??;
-        let body: Value = serde_json::from_slice(&bytes).map_err(|_| TransportError::NotJson)?;
+        // Not JSON, or JSON with a repeated key (protocol 5.1 L4).
+        let body = crate::envelope::strict_json(&bytes).ok_or(TransportError::NotJson)?;
         if (200..300).contains(&status) {
             Ok(body)
         } else {
@@ -382,6 +383,11 @@ mod tests {
             ("200 OK", r#"{"next_batch":"s1"}"#, "ok"),
             ("404 Not Found", r#"{"errcode":"M_NOT_FOUND"}"#, "status"),
             ("200 OK", "not json", "notjson"),
+            (
+                "200 OK",
+                r#"{"next_batch":"s1","next_batch":"s2"}"#,
+                "notjson",
+            ),
         ] {
             let (transport, relay_thread) = relay(LONG, move |s| {
                 let answer = format!(
