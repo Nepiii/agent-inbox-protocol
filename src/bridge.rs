@@ -230,7 +230,8 @@ fn ok(id: Value, result: Value) -> Value {
 impl Mcp {
     /// Handles one line from the client; returns the line to answer with, if any.
     pub fn handle(&mut self, line: &str, upstream: &mut impl Upstream) -> Option<Value> {
-        let Ok(message) = serde_json::from_str::<Value>(line) else {
+        // A repeated key is a parse error too (protocol 5.1 L4).
+        let Some(message) = crate::envelope::strict_json(line.as_bytes()) else {
             return Some(error(Value::Null, -32700, "Parse error", None));
         };
         let Some(object) = message.as_object() else {
@@ -482,6 +483,52 @@ pub fn run(mut input: impl BufRead, mut output: impl Write, upstream: &mut impl 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An MCP message with a repeated key is a parse error (5.1 L4), with no id.
+    #[test]
+    fn a_message_with_a_repeated_key_is_a_parse_error() {
+        let mut mcp = Mcp::default();
+        let mut up = Recorded::default();
+        let repeated = r#"{"jsonrpc":"2.0","id":1,"id":2,"method":"ping"}"#;
+        let reply = mcp.handle(repeated, &mut up).unwrap();
+        assert_eq!(reply["error"]["code"], -32700);
+        assert_eq!(reply["id"], Value::Null);
+        assert!(up.0.is_empty());
+    }
+
+    /// Mutation (#49): the MCP handler never panics on a mutated message, and whatever it
+    /// answers is one JSON-RPC 2.0 object.
+    #[test]
+    fn mutated_messages_are_handled_without_panic() {
+        use crate::mutate::{each_case, mutate_bytes, mutate_value};
+        let seeds = [
+            json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "_meta": meta(), "name": "inbox_grants", "arguments": {} } }),
+            json!({ "jsonrpc": "2.0", "id": "a", "method": "initialize", "params": { "protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": { "name": "x", "version": "0" } } }),
+            json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": { "_meta": meta() } }),
+        ];
+        each_case(
+            "bridge::Mcp::handle",
+            0xE4,
+            std::time::Duration::from_secs(1),
+            |rng, n| {
+                let mut mcp = Mcp::default();
+                let mut up = Recorded(
+                    Vec::new(),
+                    Some(json!({ "isolation": "none", "grants": [] })),
+                );
+                let seed = &seeds[n % seeds.len()];
+                for line in [
+                    mutate_value(rng, seed).to_string(),
+                    String::from_utf8_lossy(&mutate_bytes(rng, seed.to_string().as_bytes()))
+                        .into_owned(),
+                ] {
+                    if let Some(reply) = mcp.handle(&line, &mut up) {
+                        assert_eq!(reply["jsonrpc"], "2.0", "{reply}");
+                    }
+                }
+            },
+        );
+    }
 
     #[derive(Default)]
     struct Recorded(Vec<(String, Value)>, Option<Value>);

@@ -2534,6 +2534,38 @@ pub fn parse(args: &[String]) -> Result<(PathBuf, Invocation, Mode), Failure> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A machine-channel request with a repeated key is malformed (5.1 L4; the typed
+    /// request refuses a repeated field).
+    #[test]
+    fn a_machine_request_with_a_repeated_key_is_malformed() {
+        assert!(parse_request(r#"{"command":"held"}"#).is_some());
+        assert!(parse_request(r#"{"command":"held","command":"held"}"#).is_none());
+        assert!(parse_request(r#"{"id":"a","id":"b","command":"held"}"#).is_none());
+    }
+
+    /// Mutation (#49): the machine channel's parser never panics on a mutated request.
+    #[test]
+    fn mutated_machine_requests_are_parsed_without_panic() {
+        use crate::mutate::{each_case, mutate_bytes, mutate_value};
+        let seeds = [
+            json!({ "command": "held" }),
+            json!({ "id": "r-1", "command": "peers" }),
+        ];
+        each_case(
+            "cli::parse_request",
+            0xE5,
+            std::time::Duration::from_secs(1),
+            |rng, n| {
+                let seed = &seeds[n % seeds.len()];
+                let _ = parse_request(&mutate_value(rng, seed).to_string());
+                let _ = parse_request(&String::from_utf8_lossy(&mutate_bytes(
+                    rng,
+                    seed.to_string().as_bytes(),
+                )));
+            },
+        );
+    }
     use crate::release::Review;
 
     fn terminal(input: &'static str) -> Terminal<&'static [u8], Vec<u8>> {
