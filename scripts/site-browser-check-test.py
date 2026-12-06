@@ -27,6 +27,9 @@ HOME = ('<!doctype html><html><head><title>Home</title><meta name="viewport" con
         + ''.join(f'<li class="card">Step {n}</li>' for n in range(1, 4)) + '</ol>'
         '<div class="picks"><button data-pick="0" aria-pressed="true">Allowed</button>'
         '<button data-pick="1" aria-pressed="false">Needs approval</button></div>'
+        '<div class="reply" data-decision="pending"><q class="draft">The invoice is 120 euros.</q>'
+        '<button data-decide="approved">Approve</button><button data-decide="refused">Refuse</button>'
+        '<button data-decide="pending" hidden>Decide again</button></div>'
         '</section>{body}'
         '<script type="module" src="/_astro/ether-scene.js"></script></body></html>')
 HOME_CSS = ".live .card { opacity: .8; }\nbutton:focus-visible { outline: 3px solid #000; outline-offset: 2px; }\n"
@@ -36,10 +39,18 @@ HOME_CSS = ".live .card { opacity: .8; }\nbutton:focus-visible { outline: 3px so
 # (aria-pressed) and shows its example (data-story).
 HERO_STATE = ("document.querySelectorAll('[data-pick]').forEach(b => b.addEventListener('click', () => {"
               " document.querySelectorAll('[data-pick]').forEach(o => o.setAttribute('aria-pressed', String(o === b)));"
-              " document.querySelector('.ether').dataset.story = b.dataset.pick; }));")
+              " document.querySelector('.ether').dataset.story = b.dataset.pick; }));"
+              # The held reply: Approve or Refuse, then Decide again; the focus moves to the button
+              # that replaces the one pressed, and a refusal hides the draft.
+              " const rp = document.querySelector('.reply'); if (rp) rp.querySelectorAll('[data-decide]').forEach(b =>"
+              " b.addEventListener('click', () => { const d = b.dataset.decide; rp.dataset.decision = d;"
+              " const ap = rp.querySelector('[data-decide=\"approved\"]'), rf = rp.querySelector('[data-decide=\"refused\"]'),"
+              " ag = rp.querySelector('[data-decide=\"pending\"]'); ap.hidden = rf.hidden = d !== 'pending';"
+              " ag.hidden = d === 'pending'; rp.querySelector('.draft').hidden = d === 'refused';"
+              " (d === 'pending' ? ap : ag).focus(); }));")
 SCENE = (HERO_STATE +"const pick = document.querySelector('[data-pick=\"1\"]'); if (pick) pick.addEventListener('click', () => {"
          " document.querySelector('.story').innerHTML = '<li class=card>What is the invoice amount?</li>"
-         "<li class=card>Bob approves it</li><li class=card>120 euros</li>'; });"
+         "<li class=card>Needs Bob\\'s approval</li><li class=card>120 euros</li>'; });"
          " const h = document.querySelector('.ether'); const r = matchMedia('(prefers-reduced-motion: reduce)').matches;"
          " const gl = document.createElement('canvas').getContext('webgl');"
          " if (h && gl) { h.dataset.motion = r ? 'reduced' : 'full'; h.dataset.phase = r ? 'rest' : 'intro'; h.dataset.ready = 'true';"
@@ -77,7 +88,7 @@ CASES = {
                                   1, "index.html without WebGL: the story switched to the scene although it could not start"),
     "second example unreadable": ({"_astro/ether-scene.js": sub(SCENE, "120 euros", "")},
                                   1, "the second example, chosen with its button, is not readable on screen"),
-    "choice lost when the scene mounts": ({"_astro/ether-scene.js": sub(SCENE, 
+    "choice lost when the scene mounts": ({"_astro/ether-scene.js": sub(SCENE,
         # Mounted later (as the real scene is, when the page is idle), resetting the story.
         "h.classList.add('live');", "h.classList.add('live'); setTimeout(() => { document.querySelector('.story').innerHTML = "
         "'<li class=card>Step 1</li><li class=card>Step 2</li><li class=card>Step 3</li>'; }, 1500);")},
@@ -116,10 +127,10 @@ CASES = {
         '<a href="#x" style="outline: none; box-shadow: 0 0 0 2px #000">a link</a>')}, 1, "focus changes nothing visible"),
     # The example: a control only a mouse can use (Enter on a div never arrives as a click), a
     # single question, and questions that do not show which one is selected.
-    "hero control mouse-only": ({"index.html": sub(HOME.format(body="<p>home</p>"), 
+    "hero control mouse-only": ({"index.html": sub(HOME.format(body="<p>home</p>"),
         "</section>", '<div role="button" tabindex="0" data-pick="2" aria-pressed="false">Pick</div></section>')},
         1, "did not respond to Enter"),
-    "example with one question": ({"index.html": sub(HOME.format(body="<p>home</p>"), 
+    "example with one question": ({"index.html": sub(HOME.format(body="<p>home</p>"),
         '<button data-pick="1" aria-pressed="false">Needs approval</button>', '')}, 1, "question button(s), needs at least two"),
     # The hero has no Pause button, so it must come to rest by itself, and then stay still.
     "scene that never rests": ({"_astro/ether-scene.js": sub(SCENE, "h.dataset.phase = 'rest'; }, 1000)", "0; }, 1000)")},
@@ -129,7 +140,13 @@ CASES = {
         " document.querySelector('.ether').prepend(cv); const g = cv.getContext('2d'); let n = 0;"
         " (function f() { g.fillStyle = 'hsl(' + (n++ % 360) + ',80%,50%)'; g.fillRect(0, 0, 200, 100);"
         " requestAnimationFrame(f); })();\n")}, 1, "still moves on its own at rest"),
-    "hero selection not shown": ({"_astro/ether-scene.js": sub(SCENE, 
+    # The held reply: a refusal that still shows the draft, and focus dropped when the pressed
+    # button disappears.
+    "refusal still shows the draft": ({"_astro/ether-scene.js": sub(SCENE, "rp.querySelector('.draft').hidden = d === 'refused';", "")},
+                                      1, "must not be after a refusal"),
+    "decision drops the focus": ({"_astro/ether-scene.js": sub(SCENE, "(d === 'pending' ? ap : ag).focus();", "")},
+                                 1, "that replaced the one pressed"),
+    "hero selection not shown": ({"_astro/ether-scene.js": sub(SCENE,
         "o.setAttribute('aria-pressed', String(o === b))", "0")}, 1, "did not select it alone"),
 }
 # With the site's own headers (site/headers), as the check runs on the real build: a clean site

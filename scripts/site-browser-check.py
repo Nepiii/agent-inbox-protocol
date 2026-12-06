@@ -51,7 +51,10 @@ draws its mark once and then rests (nothing moves on its own, so it has no Pause
 requires its rest phase within 10 s and then two identical captures of its canvas a second apart), and the
 example below it must offer at least two questions, each a button with aria-pressed "true" or
 "false", operated with real key presses: each one, with Enter or Space, selects itself alone and
-shows itself; each press arrives as a click.
+shows itself; each press arrives as a click. Where the example holds a reply for the owner
+(data-decide buttons), Approve, Decide again and Refuse are pressed from the keyboard: each must
+set the decision, leave the focus on the button that replaces it, and show the drafted reply
+only while pending or approved, never after a refusal.
 A control page with planted faults (and a working focus ring, which must pass) must have each
 fault reported.
 
@@ -612,7 +615,7 @@ def chosen_example_problems(label, got):
     settled: all three steps, the answer included."""
     hero = (got["probe"] or {}).get("hero") or {}
     text = hero.get("text") or ""
-    if "invoice amount" not in text or "120 euros" not in text or "approves" not in text:
+    if "invoice amount" not in text or "120 euros" not in text or "approval" not in text:
         return [f"{label}: the second example, chosen with its button, is not readable on screen ({text[:120]!r})"]
     return []
 
@@ -975,6 +978,7 @@ def a11y_page(pipe, session, url, label, hero):
             found["keyboard"].append(f"{label}: {name}: not reached with Tab")
     if hero:
         found["keyboard"] += hero_keys(pipe, session, label, len(targets))
+        found["keyboard"] += decide_keys(pipe, session, label, len(targets))
     return found, stats
 
 
@@ -1002,6 +1006,71 @@ def hero_rests(pipe, session, label):
         return [f"{label}: the hero's scene still moves on its own at rest ({changed} pixel(s) changed in a second, "
                 f"with no input), and the hero has no Pause button"]
     return []
+
+
+DECIDE_STATE = ("(() => { const seen = e => { const s = getComputedStyle(e); const r = e.getBoundingClientRect();"
+                " return s.display !== 'none' && s.visibility === 'visible' && r.width > 0 && r.height > 0; };"
+                " const holder = document.querySelector('[data-decision]');"
+                " return {decision: holder ? holder.dataset.decision : null,"
+                " focus: (document.activeElement && document.activeElement.dataset) ? (document.activeElement.dataset.decide || null) : null,"
+                " draft: [...document.querySelectorAll('.reply q, .reply .draft')].some(seen),"
+                " buttons: [...document.querySelectorAll('[data-decide]')].filter(seen).map(b => b.dataset.decide)}; })()")
+
+
+def decide_keys(pipe, session, label, count):
+    """Where the example holds a reply for the owner (buttons with data-decide), the decision is
+    operated from the keyboard alone, with real key presses: Approve with Enter, then Decide again
+    with Enter, then Refuse with Space, then Decide again. After each: the holder's data-decision
+    is the decision; the focus is on the button that replaced the one pressed (never dropped to
+    the page); the drafted reply is visible while pending or approved, and not visible once refused.
+    No data-decide buttons at all: nothing to check."""
+    if not evaluate(pipe, session, "document.querySelectorAll('[data-decide]').length", label):
+        return []
+    # The example whose reply is held: select each question until decision buttons are visible.
+    picks = evaluate(pipe, session, HERO_BUTTONS, label)
+    shown = False
+    for b in picks:
+        for _ in range(2 * count + 6):
+            press(pipe, session, TAB)
+            if evaluate(pipe, session, "window.__aip.focus()", label).get("k") == b["k"]:
+                break
+        press(pipe, session, ENTER)
+        time.sleep(0.3)
+        if evaluate(pipe, session, DECIDE_STATE, label)["buttons"]:
+            shown = True
+            break
+    if not shown:
+        return [f"{label}: the example has decision buttons, but no question shows them"]
+    targets = evaluate(pipe, session, "window.__aip.tabbable()", label)  # the decision buttons are now in the order
+    problems = []
+    steps = [("approved", ENTER, "approved", "pending", True), ("pending", ENTER, "pending", "approved", True),
+             ("refused", SPACE, "refused", "pending", False), ("pending", ENTER, "pending", "approved", True)]
+    for decide, key, want, focus_after, draft in steps:
+        target = evaluate(pipe, session, f"(document.querySelector('[data-decide=\"{decide}\"]') || {{dataset: {{}}}}).dataset.aipK || null",
+                          label)
+        if evaluate(pipe, session, "(document.activeElement && document.activeElement.dataset || {}).decide || null", label) != decide:
+            for _ in range(2 * len(targets) + 6):
+                press(pipe, session, TAB)
+                if target and evaluate(pipe, session, "window.__aip.focus()", label).get("k") == target:
+                    break
+            else:
+                problems.append(f"{label}: the example's {decide!r} decision button is not reached with Tab")
+                break
+        press(pipe, session, key)
+        time.sleep(0.3)
+        got = evaluate(pipe, session, DECIDE_STATE, label)
+        name = f"the example's {decide!r} decision, with {key[1]}"
+        if got["decision"] != want:
+            problems.append(f"{label}: {name}: the decision shows {got['decision']!r}, needs {want!r}")
+        if got["focus"] != focus_after:
+            problems.append(f"{label}: {name}: focus is on {got['focus']!r}, needs the {focus_after!r} button that "
+                            f"replaced the one pressed")
+        if got["draft"] != draft:
+            problems.append(f"{label}: {name}: the drafted reply is {'not ' if not got['draft'] else ''}visible, "
+                            f"{'needs to be' if draft else 'must not be after a refusal'}")
+        if problems:
+            break
+    return problems
 
 
 def hero_keys(pipe, session, label, count):

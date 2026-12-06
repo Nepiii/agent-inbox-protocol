@@ -15,7 +15,7 @@ const STORIES = [
   {
     ask: 'What is the invoice amount for the seed order?',
     rule: 'A billing question: the reply is drafted, then held.',
-    verdict: 'Bob approves the exact reply',
+    verdict: 'Needs Bob\'s approval',
     answer: 'Invoice 7 for the seed order is 120 euros, payable on delivery.',
     meta: '',
   },
@@ -51,10 +51,10 @@ const STORIES = [
       <span class="meta" data-s="0">{STORIES[0].meta}</span>
 
       <span class="who" data-s="1" data-d="pending">Bob's inbox: a draft waits for him</span>
-      <span class="who" data-s="1" data-d="approved">Sent to Alice's agent, word for word</span>
-      <span class="who" data-s="1" data-d="refused">Refused: nothing is sent</span>
+      <span class="who" data-s="1" data-d="approved">Approved: sent to Alice's agent, word for word</span>
+      <span class="who" data-s="1" data-d="refused">Refused: the draft is destroyed</span>
       <q data-s="1" data-d="pending approved">{STORIES[1].answer}</q>
-      <span class="note" data-s="1" data-d="refused">Alice's agent learns the request was refused, not why.</span>
+      <span class="note" data-s="1" data-d="refused">Alice's agent gets only a refusal, with no reason given. The draft is never sent.</span>
       <span class="actions" data-s="1" data-d="pending" hidden>
         <button type="button" class="btn btn-ink" data-decide="approved">Approve</button>
         <button type="button" class="btn btn-line" data-decide="refused">Refuse</button>
@@ -74,7 +74,7 @@ const STORIES = [
   const status = demo?.querySelector<HTMLElement>('.status');
   const SAID: Record<string, string> = {
     approved: 'Approved. The reply is sent to Alice\'s agent, word for word.',
-    refused: 'Refused. Nothing is sent; Alice\'s agent learns the request was refused, not why.',
+    refused: 'Refused. The draft is destroyed, never sent; Alice\'s agent gets only a refusal, with no reason given.',
     pending: '',
   };
   if (demo) {
