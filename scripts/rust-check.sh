@@ -186,8 +186,12 @@ for suite, passed, failed, ignored, filtered in rows:
 counts = {}
 for s, passed, failed, *_ in rows:
     counts[s] = counts.get(s, 0) + passed + failed
+# tests/soak.rs is built only with the `soak` feature and runs for minutes: scripts/soak.sh
+# runs it (CI: on pushes to main and daily), not this check.
+optional = {"tests/soak.rs"}
 required = ["unittests src/lib.rs"] + sorted(
     f"tests/{p.name}" for p in pathlib.Path("tests").glob("*.rs")
+    if f"tests/{p.name}" not in optional
 )
 for name in required:
     if name not in counts:

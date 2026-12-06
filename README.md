@@ -7,9 +7,9 @@ looked up for it.
 
 **Status: 0.1 draft, local pilot only, not released.** The specification and a reviewed
 implementation are on the main branch: pairing, the encrypted exchange, the rule check
-before retrieval, exact-reply approval, and the `agent-inbox` command. The pilot
-acceptance was independently verified by its tests, with synthetic data on a local test
-relay. Nothing has been released. Do not use it with real data.
+before retrieval, exact-reply approval, and the `agent-inbox` command, each independently
+reviewed. The pilot acceptance was verified by its tests, with synthetic data on a local
+test relay. Nothing has been released. Do not use it with real data.
 
 Site and full documentation: [agentinboxprotocol.com](https://agentinboxprotocol.com/).
 
@@ -17,11 +17,11 @@ Site and full documentation: [agentinboxprotocol.com](https://agentinboxprotocol
 
 Two owners pair their agents once, out of band. After that, one agent can ask the other a
 project-scoped question. The relay in between is treated as untrusted: the question, the
-reply and the facts are end-to-end encrypted, and it learns who talks to whom and when.
-The receiving agent checks who is asking, what kind of question it is and which project it
-is about against its owner's rules **before** it reads any private fact. A rule answers
-automatically, holds the reply until the owner approves that exact text, or refuses. Every
-fact in a reply says where it came from.
+reply and the facts are end-to-end encrypted, and the relay learns who talks to whom and
+when. The receiving agent checks who is asking, what kind of question it is and which
+project it is about against its owner's rules **before** it reads any private fact. A rule
+answers automatically, holds the reply until the owner approves that exact text, or
+refuses. Every fact in a reply says where it came from.
 
 It is for people who each run their own agent and want those agents to exchange specific
 answers without giving either agent, or a server in the middle, open access to their
@@ -30,7 +30,12 @@ data. [Overview](docs/guide/README.md) · [How it works](docs/guide/how-it-works
 
 ## Try it
 
-Synthetic data only, on one machine with a local test relay (Linux):
+Synthetic data only, on one machine with a local test relay (Linux). You need git, curl,
+a C compiler and linker (your distribution's standard C build tools: the build compiles
+SQLite and parts of the TLS library), python3, `ss` (iproute2), `flock` and `setsid`
+(util-linux), and bubblewrap (the relay runs in its sandbox). The build fetches its pinned
+Rust toolchain itself; the clone and the build took about 1.9 GB of disk in
+[evaluation 005](docs/evaluations/005-readme-front-door.md).
 
 - **People:** the [quickstart](docs/guide/quickstart.md) builds the program, starts the
   relay, pairs two owners, and asks, approves and refuses.
