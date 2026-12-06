@@ -80,11 +80,14 @@ its request ID, peer, type and project only. A request refused before your rules
 consulted (malformed, outside its validity, or older than the replay barrier) is shown
 with its peer alone: nothing it contains is shown.
 
-When the agent suspends a pairing, one line says so when it happens: the pairing, the
-agent's reason (a failed check of the peer's identity or device, or full replay
-capacity, see Limits) and what to do. A suspended pairing sends and accepts nothing
-more. The line is printed again at each start of `run` for as long as the pairing stays
-suspended. It contains nothing the peer wrote.
+When the agent suspends a pairing, `run` prints one line about it once it has finished
+handling the news that caused it: the pairing, the agent's reason and what to do. The
+reasons include, for example, a failed check of the peer's identity or device, an
+unexpected member in the pairing room, and full replay capacity (see Limits). A
+suspended pairing sends and accepts nothing more. The line is printed again at each
+start of `run` for as long as the pairing stays suspended. It contains nothing the peer
+wrote. With `--non-interactive`, the line is written on a best-effort basis, like other
+output there. `peers` is the place to check a pairing's state.
 
 ## Driving agent-inbox from an agent or a script
 
