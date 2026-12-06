@@ -46,6 +46,7 @@ import urllib.request
 from pathlib import Path
 
 CONFIG = Path("/etc/aip-github/config.json")
+LAUNCHER = "/usr/local/bin/aip-gh-review"  # the installed path: the only one it runs as
 BROKER = ["/usr/bin/sudo", "-n", "-u", "aip-github", "/usr/local/bin/aip-gh-token", "review"]
 API = "https://api.github.com"
 CONTEXT = "independent-review"
@@ -99,28 +100,54 @@ def read_config(path=CONFIG):
     return API, repo
 
 
-def root_only(path, lstat=os.lstat, realpath=os.path.realpath, owner=0):
-    """A file and every directory above it, root-owned with no group or other write: along the
-    path as given (each component as it is, a link included) and along the path it resolves to.
-    `lstat`, `realpath` and `owner` exist for the tests only."""
-    given = Path(os.path.abspath(path))
-    for chain in ((given, *given.parents), (Path(realpath(given)), *Path(realpath(given)).parents)):
-        for q in chain:
-            try:
-                st = lstat(q)
-            except OSError:
-                raise Refused(f"the launch chain is incomplete: {q} is missing") from None
-            # A link's own mode bits mean nothing; its owner and its target (the second chain) do.
-            if st.st_uid != owner or (not stat.S_ISLNK(st.st_mode) and st.st_mode & 0o022):
-                raise Refused(f"the launch chain is not root-controlled: {q}")
+def root_only(path, lstat=os.lstat, readlink=os.readlink, owner=0, _depth=0):
+    """Walks the path one component at a time from /, the way the kernel resolves it: every
+    directory must be owned by `owner` (root) with no group or other write; every link must be
+    owned by root, and its target is walked the same way, from its own start, before going on (so
+    every hop and every directory above every hop is checked, not only the first and last).
+    Returns the resolved path. `lstat`, `readlink` and `owner` exist for the tests only."""
+    if _depth > 16:
+        raise Refused(f"the launch chain has too many links: {path}")
+
+    def checked(q, link_ok):
+        try:
+            st = lstat(q)
+        except OSError:
+            raise Refused(f"the launch chain is incomplete: {q} is missing") from None
+        is_link = stat.S_ISLNK(st.st_mode)
+        if st.st_uid != owner or (not is_link and st.st_mode & 0o022) or (is_link and not link_ok):
+            raise Refused(f"the launch chain is not root-controlled: {q}")
+        return is_link
+
+    current = Path("/")
+    checked(current, False)
+    for part in Path(os.path.normpath(os.path.abspath(path))).parts[1:]:
+        nxt = current / part
+        if checked(nxt, True):
+            target = readlink(nxt)
+            hop = Path(os.path.normpath(target if os.path.isabs(target) else os.path.join(current, target)))
+            current = root_only(hop, lstat, readlink, owner, _depth + 1)
+        else:
+            current = nxt
+    return current
 
 
-def trusted_launch(program):
-    """This program, its interpreter, sudo, the broker and the configuration are root-controlled,
-    and the environment holds nothing that acts before Python code runs."""
-    for path in (program, PYTHON, SUDO, BROKER_PROGRAM, CONFIG):
-        root_only(path)
-    clean_environment(os.environ)
+def trusted_launch(program, environ, lstat=os.lstat, readlink=os.readlink, owner=0):
+    """This program is the installed launcher itself: started by its literal path, a regular
+    root-owned file (not a link) only root can write. It, its interpreter, sudo, the broker and the
+    configuration are root-controlled, every link hop included, and the environment holds nothing
+    that acts before Python code runs. All but `program` and `environ` exist for the tests only."""
+    if os.path.normpath(os.path.abspath(program)) != LAUNCHER:
+        raise Refused(f"must be started as {LAUNCHER}, not {program}")
+    try:
+        st = lstat(LAUNCHER)
+    except OSError:
+        raise Refused(f"{LAUNCHER} is missing") from None
+    if not stat.S_ISREG(st.st_mode) or st.st_uid != owner or st.st_mode & 0o022:
+        raise Refused(f"{LAUNCHER} must be a regular root-owned file only root can write, not a link")
+    for path in (LAUNCHER, PYTHON, SUDO, BROKER_PROGRAM, CONFIG):
+        root_only(path, lstat, readlink, owner)
+    clean_environment(environ)
 
 
 def clean_environment(environ):
@@ -287,7 +314,7 @@ def run(argv, *, config=None, broker=BROKER, open_url=None, trust=True):
         return 2
     try:
         if trust:
-            trusted_launch(argv[0])
+            trusted_launch(argv[0], os.environ)
         api, repo = config if config is not None else read_config()
         base = f"{api}/repositories/{repo}"
         token = mint(broker)
@@ -305,16 +332,23 @@ def run(argv, *, config=None, broker=BROKER, open_url=None, trust=True):
     return 0
 
 
-def main():
-    program = os.path.realpath(__file__)
+def launch(program, argv, environ, **seams):
+    """The production entry point: the launch chain and environment checked for the path the
+    program was started by (not a resolved one), then the environment cleared, then the work.
+    `seams` (lstat, readlink, owner) exist for the tests only."""
     try:
-        trusted_launch(program)  # before anything else: the chain, and no loader variables
+        trusted_launch(program, environ, **seams)
     except Refused as exc:
         print(f"aip-gh-review: refused: {exc}", file=sys.stderr)
         return 1
-    os.environ.clear()
-    os.environ.update({"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"})
-    return run([program, *sys.argv[1:]])
+    environ.clear()
+    environ.update({"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"})
+    return run([LAUNCHER, *argv[1:]], trust=False)
+
+
+def main():
+    # __file__ is the path the program was started by, as given: never resolved before the check.
+    return launch(__file__, sys.argv, os.environ)
 
 
 if __name__ == "__main__":

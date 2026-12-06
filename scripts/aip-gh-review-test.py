@@ -208,65 +208,99 @@ class FakeStat:
 
 
 def fake_fs(entries):
-    """lstat and realpath over a map {path: (uid, mode, link target or None)}: deterministic,
-    whatever the uid the test's namespace shows for the real system directories."""
+    """lstat and readlink over a map {path: (uid, mode, link target or None)}: deterministic,
+    whatever uid the test's namespace shows for the real system directories."""
     def lstat(p):
         p = str(p)
         if p not in entries:
             raise FileNotFoundError(p)
         uid, mode, target = entries[p]
-        return FakeStat(uid, (0o120777 if target else mode))
-    def realpath(p):
-        p = str(p)
-        for _ in range(10):
-            parts, out = p.strip("/").split("/"), ""
-            changed = False
-            for part in parts:
-                out = f"{out}/{part}"
-                target = entries.get(out, (0, 0, None))[2]
-                if target:
-                    out, changed = target, True
-            if not changed:
-                return out
-            p = out
-        raise OSError("link loop")
-    return lstat, realpath
+        return FakeStat(uid, 0o120777 if target else mode)
+
+    def readlink(p):
+        target = entries.get(str(p), (0, 0, None))[2]
+        if not target:
+            raise OSError("not a link")
+        return target
+    return {"lstat": lstat, "readlink": readlink}
 
 
-ROOT_DIR, ROOT_FILE = 0o040755, 0o100755
-BASE = {"/": (0, ROOT_DIR, None), "/usr": (0, ROOT_DIR, None), "/usr/local": (0, ROOT_DIR, None),
-        "/usr/local/bin": (0, ROOT_DIR, None), "/usr/local/bin/aip-gh-review": (0, ROOT_FILE, None),
-        "/usr/bin": (0, ROOT_DIR, None), "/usr/bin/python3": (0, 0, "/usr/bin/python3.12"),
-        "/usr/bin/python3.12": (0, ROOT_FILE, None), "/srv": (0, ROOT_DIR, None),
-        "/srv/evil": (1000, ROOT_DIR, None), "/srv/evil/prog": (1000, ROOT_FILE, None)}
+D, F = 0o040755, 0o100755
+TRUSTED = {"/": (0, D, None), "/usr": (0, D, None), "/usr/local": (0, D, None), "/usr/local/bin": (0, D, None),
+           "/usr/local/bin/aip-gh-review": (0, F, None), "/usr/local/bin/aip-gh-token": (0, F, None),
+           "/usr/bin": (0, D, None), "/usr/bin/python3": (0, 0, "python3.12"), "/usr/bin/python3.12": (0, F, None),
+           "/usr/bin/sudo": (0, 0o104755, None), "/etc": (0, D, None), "/etc/aip-github": (0, D, None),
+           "/etc/aip-github/config.json": (0, 0o100644, None), "/etc/alternatives": (0, D, None),
+           "/opt": (0, D, None), "/opt/evil": (1000, D, None), "/opt/evil/python3": (1000, F, None),
+           "/drop": (0, 0o041777, None)}
 
 
 class LaunchChain(unittest.TestCase):
     def check(self, path, changes=None):
-        lstat, realpath = fake_fs({**BASE, **(changes or {})})
-        review.root_only(path, lstat=lstat, realpath=realpath)
+        return review.root_only(path, **fake_fs({**TRUSTED, **(changes or {})}))
 
-    def test_root_only_accepts_a_root_chain_and_a_root_link(self):
-        self.check("/usr/local/bin/aip-gh-review")
-        self.check("/usr/bin/python3")  # a root-owned link to a root-owned file
+    def test_root_only_follows_every_hop(self):
+        self.assertEqual(str(self.check("/usr/local/bin/aip-gh-review")), "/usr/local/bin/aip-gh-review")
+        self.assertEqual(str(self.check("/usr/bin/python3")), "/usr/bin/python3.12")  # a relative root link
+        # Two root-owned hops, through a root directory: fine.
+        two = {"/usr/bin/python3": (0, 0, "/etc/alternatives/python3"),
+               "/etc/alternatives/python3": (0, 0, "/usr/bin/python3.12")}
+        self.assertEqual(str(self.check("/usr/bin/python3", two)), "/usr/bin/python3.12")
 
     def test_root_only_refusals(self):
         cases = {
             "a group-writable directory on the given path": ("/usr/local/bin/aip-gh-review",
                                                              {"/usr/local": (0, 0o040775, None)}),
-            "a file not owned by root": ("/usr/local/bin/aip-gh-review", {"/usr/local/bin/aip-gh-review": (1000, ROOT_FILE, None)}),
-            "a link to a target outside root control": ("/usr/local/bin/aip-gh-review",
-                                                        {"/usr/local/bin/aip-gh-review": (0, 0, "/srv/evil/prog")}),
-            "a link owned by another user": ("/usr/bin/python3", {"/usr/bin/python3": (1000, 0, "/usr/bin/python3.12")}),
+            "a file not owned by root": ("/usr/local/bin/aip-gh-review", {"/usr/local/bin/aip-gh-review": (1000, F, None)}),
+            "a link to a target outside root control": ("/usr/bin/python3", {"/usr/bin/python3": (0, 0, "/opt/evil/python3")}),
+            "an intermediate hop outside root control": ("/usr/bin/python3", {
+                "/usr/bin/python3": (0, 0, "/etc/alternatives/python3"),
+                "/etc/alternatives/python3": (0, 0, "/opt/evil/python3")}),
+            "an intermediate link owned by another user": ("/usr/bin/python3", {
+                "/usr/bin/python3": (0, 0, "/etc/alternatives/python3"),
+                "/etc/alternatives/python3": (1000, 0, "/usr/bin/python3.12")}),
+            "a link owned by another user": ("/usr/bin/python3", {"/usr/bin/python3": (1000, 0, "python3.12")}),
+            "a link in a writable directory": ("/drop/aip-gh-review", {"/drop/aip-gh-review": (0, 0, "/usr/local/bin/aip-gh-review")}),
+            "a link loop": ("/usr/bin/python3", {"/usr/bin/python3": (0, 0, "/usr/bin/python3")}),
             "a missing component": ("/usr/local/bin/missing", None),
-            # The given path matters too: a root link to a root file, but from a writable directory.
-            "a link in a writable directory": ("/drop/aip-gh-review",
-                                               {"/drop": (0, 0o041777, None),
-                                                "/drop/aip-gh-review": (0, 0, "/usr/local/bin/aip-gh-review")}),
         }
         for name, (path, changes) in cases.items():
             with self.subTest(name), self.assertRaises(review.Refused):
                 self.check(path, changes)
+
+    def test_entry_point(self):
+        good_env = {"PATH": "/usr/bin:/bin"}
+        review.trusted_launch(review.LAUNCHER, good_env, **fake_fs(TRUSTED))
+        refusals = {
+            "started from another path": ("/tmp/copy/aip-gh-review", TRUSTED, good_env),
+            "started through a link": ("/drop/aip-gh-review", {**TRUSTED, "/drop/aip-gh-review": (0, 0, review.LAUNCHER)}, good_env),
+            "the installed launcher is a link": (review.LAUNCHER, {**TRUSTED, review.LAUNCHER: (0, 0, "/opt/evil/python3")}, good_env),
+            # Only the rule that the installed launcher is a regular file catches this one: a
+            # root-owned link to a root-owned file passes every chain check.
+            "the installed launcher is a root link to a root file": (review.LAUNCHER, {
+                **TRUSTED, review.LAUNCHER: (0, 0, "/usr/local/bin/aip-gh-token")}, good_env),
+            "the installed launcher is group-writable": (review.LAUNCHER, {**TRUSTED, review.LAUNCHER: (0, 0o100775, None)}, good_env),
+            "an intermediate interpreter hop outside root control": (review.LAUNCHER, {
+                **TRUSTED, "/usr/bin/python3": (0, 0, "/etc/alternatives/python3"),
+                "/etc/alternatives/python3": (0, 0, "/opt/evil/python3")}, good_env),
+            "a loader variable": (review.LAUNCHER, TRUSTED, {**good_env, "LD_PRELOAD": "/tmp/x.so"}),
+        }
+        for name, (program, fs, env) in refusals.items():
+            with self.subTest(name), self.assertRaises(review.Refused):
+                review.trusted_launch(program, env, **fake_fs(fs))
+
+    def test_launch_refuses_before_any_work(self):
+        """The production entry point, run with the real file system: started as this checkout's
+        file, not the installed launcher, it refuses before reading a configuration or running the
+        broker."""
+        Stub.seen.clear()
+        BROKER_LOG.unlink(missing_ok=True)
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            code = review.launch(str(HERE / "aip-gh-review.py"), ["x", "pr", "147"], {"PATH": "/usr/bin"})
+        self.assertEqual(code, 1)
+        self.assertIn("must be started as /usr/local/bin/aip-gh-review", err.getvalue())
+        self.assertEqual(Stub.seen, [])
 
     def test_loader_variables_refused(self):
         for name in ("LD_PRELOAD", "LD_LIBRARY_PATH", "PYTHONPATH", "PYTHONSTARTUP", "DYLD_INSERT_LIBRARIES"):
@@ -275,8 +309,7 @@ class LaunchChain(unittest.TestCase):
         review.clean_environment({"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"})
 
     def test_production_paths_are_fixed(self):
-        """Run as a program, it reads only the fixed production paths: without them (as here) it
-        refuses, whatever the environment says, and makes no request."""
+        """Run as a program from this checkout, with a hostile environment, it refuses and makes no request."""
         Stub.seen.clear()
         env = {"PATH": "/usr/bin:/bin", "AIP_API": API, "GH_TOKEN": TOKEN, "HTTPS_PROXY": API}
         run = subprocess.run([sys.executable, "-I", str(HERE / "aip-gh-review.py"), "pr", "147"], env=env,
