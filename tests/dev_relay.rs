@@ -222,6 +222,7 @@ fn synthetic_relay_data(case: &str, name: &str) -> PathBuf {
 /// lock taken here stands in for a relay that did not stop.
 #[test]
 fn a_dropped_relay_cleanup_keeps_what_it_may_not_delete() {
+    use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
     let n = "t-held";
     let repo_copy = synthetic_relay_data("relay-cleanup-held", n);
     let dir = repo_copy.join(".relay/dev").join(n);
@@ -242,6 +243,38 @@ fn a_dropped_relay_cleanup_keeps_what_it_may_not_delete() {
         .expect_err("deleted a directory the script did not make");
     assert!(why.contains("not made by the script"), "{why}");
     assert!(dir.join("db/data").is_file() && lock_path.is_file());
+    // A FIFO in place of the lock file (with no reader) is refused within a deadline,
+    // not waited on, and is left as it is.
+    let fifo_name = "t-fifo";
+    let fifo_dir = repo_copy.join(".relay/dev").join(fifo_name);
+    private_dir(&fifo_dir);
+    std::fs::write(fifo_dir.join(".dev-relay"), b"").unwrap();
+    let fifo = repo_copy
+        .join(".relay/dev")
+        .join(format!("{fifo_name}.lock"));
+    let c = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let in_thread = repo_copy.clone();
+    std::thread::spawn(move || {
+        let _ = tx.send(delete_relay_data_in(&in_thread, fifo_name));
+    });
+    let answer = rx.recv_timeout(std::time::Duration::from_secs(5));
+    if answer.is_err() {
+        // Release the blocked open, so that the test fails instead of hanging.
+        let _ = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&fifo);
+        panic!("the cleanup blocked on a FIFO in place of the lock file");
+    }
+    let why = answer.unwrap().expect_err("a FIFO lock was taken");
+    assert!(why.contains("not a regular file"), "{why}");
+    assert!(fifo_dir.join(".dev-relay").is_file());
+    assert!(std::fs::symlink_metadata(&fifo)
+        .unwrap()
+        .file_type()
+        .is_fifo());
     // Not one path component: refused before anything is opened.
     for bad in ["", ".", "..", "../dev/t-held", "a/b"] {
         let why = delete_relay_data_in(&repo_copy, bad).expect_err(bad);

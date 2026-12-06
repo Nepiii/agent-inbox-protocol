@@ -437,10 +437,19 @@ pub fn delete_relay_data_in(repo: &Path, name: &str) -> Result<(), String> {
     if st.st_uid != uid || st.st_mode & 0o777 != 0o700 {
         return Err(".relay/dev is not this user's with mode 700".into());
     }
+    // A FIFO or device there must not block the open: its type is checked first, without
+    // following a link, and the open itself does not wait (the opened file is checked
+    // again below, in case it was replaced in between).
+    let lock_name = format!("{name}.lock");
+    let named = stat_at(&dev, lock_name.as_bytes())
+        .map_err(|e| format!("its lock file cannot be read: {e}"))?;
+    if named.st_mode & libc::S_IFMT != libc::S_IFREG {
+        return Err("its lock file is not a regular file of this user's".into());
+    }
     let lock = open_at(
         Some(&dev),
-        format!("{name}.lock").as_bytes(),
-        libc::O_WRONLY | libc::O_APPEND,
+        lock_name.as_bytes(),
+        libc::O_WRONLY | libc::O_APPEND | libc::O_NONBLOCK,
     )
     .map_err(|e| format!("its lock file cannot be opened: {e}"))?;
     let st = fstat(&lock)?;
