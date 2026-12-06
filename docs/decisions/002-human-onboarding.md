@@ -62,8 +62,9 @@ reason; nothing is written until every answer is good:
 - the directory: it is either absent, or empty and private. An existing inbox is never
   overwritten: setup stops and prints the exact command to use it (`status`), or to
   start fresh in a new directory;
-- the relay: one `GET /_matrix/client/versions`, with a 5-second limit and nothing sent
-  but that request;
+- the relay: one `GET /_matrix/client/versions`, with a 5-second limit, under the
+  existing literal-loopback policy: no redirect followed, no proxy, no credentials, and
+  nothing sent but that request;
 - the name: the same rules as `init --user`;
 - the passphrase: entered twice, and equal.
 
@@ -83,74 +84,118 @@ reason; nothing is written until every answer is good:
 
 ## 3. Pairing without pasting JSON
 
-### 3a. The invite as a file
+### 3a. The invite and the acceptance as files
 
 ```
-alice$ agent-inbox --dir ~/agent-inbox pair invite --out invite.aip
-Invite written to invite.aip (valid for 60 minutes). Send it to Bob.
-Your fingerprint (Bob will read it to you): 3141 5926 5358 9793 2384 6264
+alice$ cd /home/alice/agent-inbox
+alice$ agent-inbox --dir . pair invite --out invite.aip
+pair: invite written to invite.aip (valid for 60 minutes)
+Send invite.aip to Bob. Then call him and read him this code:
+  03141 59265 35897 93238 46264
 
-bob$ agent-inbox --dir ~/agent-inbox pair accept invite.aip
-Alice's fingerprint, as this invite gives it: 3141 5926 5358 9793 2384 6264
-Ask Alice to read her fingerprint to you. Does it match? [y/N] y
-pair: accepted Alice's invite (fingerprint matched)
-Acceptance written to acceptance.aip. Send it to Alice.
-Your fingerprint (Alice will read it to you): 2718 2818 2845 9045 2353 6028
+bob$ cd /home/bob/agent-inbox
+bob$ agent-inbox --dir . pair accept invite.aip
+The code of this invite file: 03141 59265 35897 93238 46264
+Ask Alice to read you the code her agent printed. Same digits? [y/N] y
+pair: accepted Alice's invite (code matched)
+Send acceptance.aip to Alice. Then read her this code:
+  02718 28182 84590 45235 36028
 
-alice$ agent-inbox --dir ~/agent-inbox pair confirm acceptance.aip
-Bob's fingerprint, as this acceptance gives it: 2718 2818 2845 9045 2353 6028
-Ask Bob to read his fingerprint to you. Does it match? [y/N] y
-pair: paired with @bob:relay.example as pairing-0001 (fingerprint matched)
+alice$ agent-inbox --dir . pair confirm acceptance.aip
+The code of this acceptance file: 02718 28182 84590 45235 36028
+Ask Bob to read you the code his agent printed. Same digits? [y/N] y
+pair: paired with @bob:relay.example as pairing-0001 (code matched)
 Next, open a second terminal, keep it open, and run there:
   cd /home/alice/agent-inbox
   agent-inbox --dir . run
 ```
 
-- **Files, not pastes.** `--out <file>` writes the invite or acceptance, a single JSON
-  object, to a new file of the owner's only (the file must not exist yet). `pair accept`
-  and `pair confirm` take a file path. Reading standard input stays for scripts.
+(The digits are illustrations, of π and e.)
+
+- **Files, not pastes.** `--out <file>` writes the invite or acceptance to a new file of
+  the owner's only; the file must not exist yet. `pair accept` and `pair confirm` take a
+  file path.
 - **Files are untrusted.** They travel by any channel the people use (email, chat,
-  AirDrop), and none of them is assumed to protect integrity. That is why the fingerprint
-  comparison below is mandatory, not optional.
+  AirDrop). None of these is assumed to protect integrity, which is why the comparison in
+  3b is mandatory.
 
-### 3b. The fingerprint: what a person compares
+### 3b. The transaction code: what the people compare
 
-Spec P2 requires the out-of-band channel to protect integrity. With a file sent by email,
-it may not. The person-to-person comparison restores that: Alice reads her fingerprint
-to Bob over a channel where they recognise each other (a call, in person), and Bob
-compares it with what his agent derived from the file.
+Spec P2 requires the out-of-band channel to protect integrity. A file sent by email may
+not. The comparison restores that.
 
-**How the fingerprint is made:**
-- a pin's fingerprint is `SHA-256("aip-0.1 pin" ‖ userId ‖ 0x00 ‖ deviceId ‖ 0x00 ‖
-  masterKey ‖ 0x00 ‖ deviceKey)`, truncated to 80 bits;
-- it is shown as 24 decimal digits in groups of four (here, as an illustration, digits
-  of π and e). Digits are easy to read aloud in any language and hard to confuse.
-- It depends only on the pin, never on the invite ID, expiry or room, so a person's
-  fingerprint is the same in every pairing. It can be printed once and kept, for example
-  on a card or in a profile.
+**What the code covers:** the exact bytes of the file, not only the pin. The acceptance
+carries the room ID that P9 binds, and the invite carries its invite ID and expiry. All of
+it must be the sender's, so the code is taken over everything the receiver acts on:
 
-**Why 80 bits, and not a short SAS:** an attacker who controls the file channel
-substitutes their own pin and must make its fingerprint equal the genuine one. That is a
-second preimage against a fixed target, so it costs about 2^80 key generations. A
-shorter code, or one computed over both pins together, can be ground by the attacker
-choosing their key after seeing the other side. Matrix SAS avoids this with a commitment
-and both sides online; P3 still allows SAS where both are online.
+- `code = first 80 bits of SHA-256("aip-0.1 pairing code\0" ‖ kind ‖ "\0" ‖ file bytes)`.
+  `kind` is `invite` or `acceptance`, so an invite's code can never match an acceptance's.
+- The receiver reads the file once into a bounded buffer (at most 16 KiB). It computes
+  the code over that buffer, then parses the same buffer: strictly, refusing repeated
+  keys (5.1 L4) and anything but one JSON object of the right kind. So the bytes compared
+  are the bytes acted on.
 
-**Where each check happens:**
-- Bob confirms Alice's fingerprint **before** his agent binds her (B1) and creates the
-  room. A "no" ends there: no pin is stored and no room is made.
-- Alice confirms Bob's **before** her agent binds him and joins.
-- Neither agent pairs on an unconfirmed fingerprint.
+**How it is shown:**
+- The 80-bit value is written as a fixed-width, 25-digit decimal number (2^80 − 1 has 25
+  digits), with leading zeros, in five groups of five.
+- Tests pin the encoding with golden vectors, including values with leading zeros.
 
-**Scripts and agents:** the confirmation can be given as
-`--fingerprint <24 digits as read>`, which must match, so that nothing is ever
-auto-confirmed. There is no `--yes` that skips the comparison.
+**Who compares what:**
+- The sender's agent prints the code of the file it wrote, and the sender reads it aloud.
+- The receiver's agent computes the code of the file it received, and the receiver
+  compares the two.
+- The reading happens over a channel on which they recognise each other: a call, or in
+  person. A code inside the same file or message, or in an unauthenticated profile, does
+  not count. The output says so in plain words.
 
-### 3c. A short code instead of a file: not now
+**What it costs an attacker:** someone who controls the file channel and changes
+anything in the file must make the 80 bits of its digest equal to the code the genuine
+sender reads out. That target is fixed before the attacker can see it, and printed from a
+file the attacker does not control. So it is a comparison of 80 digest bits against a
+fixed target. P3 still allows Matrix SAS where both people are online.
+
+**Before and after the "yes":**
+- Bob's agent binds nothing until Bob answers yes: no pin is stored, no room is made, and
+  nothing is signed. A "no", an empty line, end of input or a wrong `--code` changes
+  nothing.
+- Alice's agent does nothing with an acceptance before Alice's yes. Above all, a
+  declined or mismatched acceptance **does not consume Alice's invite**, so a forged or
+  mistyped file cannot block a later genuine one. The invite stays single-use: it is
+  consumed only by the acceptance that is confirmed.
+- After the yes, every existing check runs at that moment, not when the file was read:
+  the expiry, single use, a fresh room (P9) and binding (B1).
+- Declining does not prevent the same file from being presented again, and the note
+  makes no such claim.
+
+**An optional, separate display:** a stable fingerprint of a person's whole pin, the
+same in every pairing, may be shown by `status` for people who want to keep one. It is
+never a substitute for the transaction code.
+
+### 3c. Automation and standard input (the lead's decision, 2026-12-06)
+
+A person at a terminal always compares the code aloud; that path has no flag.
+
+When no owner terminal answers the prompt (standard input, or `--non-interactive`), the
+command requires exactly one of these two, and refuses without one:
+
+- **`--code <25 digits>`.** It is compared exactly as a typed answer is. It means
+  something only when the code reached the automation over a **different channel from
+  the file**. A code taken from the sender's agent over the same channel as the invite
+  verifies nothing, and the docs say so plainly, so that it never reads as security it
+  does not give.
+- **`--trust-channel`.** It says plainly that this pairing's trust rests on the channel
+  the file came through, which must protect integrity (P2), as all pairing did before
+  this decision. The command prints that this is the basis of the pairing.
+
+There is no silent unverified route, and no flag skips the comparison on the
+interactive path. This is a breaking change before 1.0, and it is accepted. The same PR
+updates evaluation 004's harness and the two-machines guide.
+
+### 3d. A short code instead of a file: not now
 
 A short code that fetches the invite from somewhere needs a place that stores invites:
 the relay, or a new service. That is a new mechanism, and data leaving the machine for
-it. The fingerprint check would still be needed, so the code saves only the file
+it. The transaction code would still be needed, so a short code saves only the file
 transfer. We propose files first, and a short code only if evaluation 006 shows the file
 transfer itself is the obstacle.
 
@@ -159,8 +204,8 @@ transfer itself is the obstacle.
 Today: `show 1`, then `approve 1 2`, where 2 is the revision shown. The pilot showed the
 revision number is easy to get wrong, or to type as `<revision>`.
 
-**Proposed:** `approve <n>` and `refuse <n>`, with no revision, when exactly one revision
-of that reply has been shown in full:
+**Proposed:** `approve <n>` and `refuse <n>` with no revision, when exactly one eligible
+revision of that reply is currently recorded as shown in full:
 
 ```
 > show 1
@@ -171,19 +216,31 @@ Reply 1 approved (revision 2).
 ```
 
 **The same exact-revision safety:**
-- The revision proposed is the one recorded as shown in full (the `shown` set). It is
-  never "the latest" or "the current".
-- If more than one revision of the reply was shown (after an edit), or none was, the
-  short form is refused with the reason, and the full form `approve <n> <revision>` is
-  asked for.
-- The question names the revision. Only `y` or `yes` decides; anything else, or an empty
-  line, is no.
-- The decision then goes through the unchanged `Approve { key, revision }`, so a reply
-  that changed since is still not approved.
-- A question that was not kept still leaves only `refuse`.
+- **What is captured, and when.** At the prompt, the CLI captures the reply's stable key
+  (not the listing number), the shown revision and the operation (approve or refuse).
+  The yes acts on exactly that; the listing number is never looked up again.
+- **Where the prompt and answer happen.** The prompt must have been written to the
+  owner's terminal, and the answer comes from the owner's terminal only.
+- **Rechecked at the yes.** The shown record must still allow it, and the held reply
+  must still be at that revision; otherwise nothing is decided and the reason is shown.
+  An approval still needs its question to have been shown (A1); refusal does not.
+- **What counts as no.** Only `y` or `yes` decides. No, an empty line or end of input
+  cancels and decides nothing.
+- **When the short form is refused.** If no eligible shown revision is recorded, the
+  short form is refused with the reason and the full form `approve <n> <revision>` is
+  asked for. The CLI records only the latest shown revision of a reply, so this says "the
+  one eligible revision currently recorded as shown", not every revision ever shown.
+- **The decision itself** goes through the unchanged `Approve { key, revision }` and
+  `Decline { key, revision }`.
+- **Machine mode.** `run --non-interactive` and the endpoint have no prompt, so they keep
+  requiring the explicit revision. A "yes" from the machine side never decides.
 
-**For agents:** machine mode (`run --non-interactive`, the endpoint) keeps requiring the
-explicit revision; there is no prompt to answer there.
+**Tests:**
+- the listing changes between the prompt and the yes;
+- the item expires, is invalidated or goes stale meanwhile;
+- the display was incomplete, or the prompt could not be written;
+- a yes arrives from the machine side;
+- end of input at the prompt.
 
 ## 5. Copy-safe output, stable success lines, and `status`
 
@@ -204,8 +261,8 @@ These come from the guide's needs (build-web), so that a person never edits or g
 **Each step ends with one stable success line** that the guide can quote word for word:
 - `setup: done, inbox at <the real path>`;
 - `pair: invite written to <file>`;
-- `pair: accepted <name>'s invite (fingerprint matched)`;
-- `pair: paired with <user ID> as pairing-NNNN (fingerprint matched)`.
+- `pair: accepted <name>'s invite (code matched)`;
+- `pair: paired with <user ID> as pairing-NNNN (code matched)`.
 
 A failure line names the step and the next thing to do.
 
@@ -223,27 +280,48 @@ see where a person got stuck.
   a quoted path where one is needed;
 - each success line is fixed text, apart from its values.
 
-## 6. Questions for review-security
+## 6. Review-security's view (2026-12-06), and what changed
 
-1. Is a mandatory 80-bit pin fingerprint, compared by the people before each agent binds
-   the other, enough to treat the file channel as untrusted (P2), given the second-preimage
-   argument in 3b?
-2. Should the fingerprint cover the whole pin (user ID, device ID, both keys), as
-   proposed, or only the master key?
-3. Is the invitee-side check before binding (no pin stored, no room made on "no")
-   sufficient, or should a declined invite also be recorded as used?
-4. Any objection to `--fingerprint` as the scripted confirmation, with no skip flag?
-5. For approval: any case in which proposing the single shown revision could approve
-   something the person did not see?
+The first draft proposed a pin-only fingerprint. Review-security's answers:
+
+1. **Untrusted file transfer: go, with conditions.** It is acceptable with a mandatory
+   authenticator compared over an independently authenticated channel. A pin-only
+   fingerprint is not enough: the acceptance's room ID (P9) and the invite's ID and
+   expiry lie outside it. Now 3b: a code over the exact file bytes, with the buffer
+   compared being the buffer acted on.
+2. **The encoding.** 80 bits need 25 decimal digits, not 24, at a fixed width with
+   leading zeros and golden vectors. The security claim is a fixed-target comparison of
+   80 digest bits. Now 3b.
+3. **Declining.** A decline or mismatch must change nothing and must not consume the
+   invite. Live prerequisites are checked at the yes. Input is bounded and ambiguous JSON
+   refused. The tests cover a wrong code, a changed room, a changed invite ID, a changed
+   expiry and a substituted pin, each with no side effects. Now 3b and 7.
+4. **`--code`.** It is fine only as an expected code from the operator or trusted
+   automation. It is not proof that a person took part. Standard input takes the same
+   comparison, with no unverified route under the "mandatory" claim. Now 3c, settled
+   by the lead: `--code` from another channel, or an explicit `--trust-channel`.
+5. **The approval shorthand: go,** if the prompt captures the stable key, the exact
+   shown revision and the operation, answers come from the owner's terminal only, the
+   state is rechecked at the yes, and no or end of input cancels. Now 4.
+
+For the setup PR:
+- The relay check uses the existing literal-loopback policy, follows no redirect, uses
+  no proxy and sends no credentials.
+- Every value inserted into a printed command is quoted, and terminal control characters
+  are shown inert.
 
 ## 7. Order of work
 
 1. This note, reviewed and agreed.
 2. PR A: `approve <n>` / `refuse <n>` with confirmation. Small, and independent of
    pairing.
-3. PR B: pair files and fingerprints, with the spec text (P2, the pairing steps) and
-   tests, including a substituted pin in a file being refused by a "no" and by a wrong
-   `--fingerprint`.
+3. PR B: pair files and the transaction code, with the spec text (P2, the pairing steps)
+   and tests, including standard input refused without `--code` or `--trust-channel`,
+   with evaluation 004's harness and the two-machines guide updated in the same PR. Each
+   case must leave no side effect (no pin, no room, no signature, and the
+   invite not consumed): a wrong code, a "no", end of input, a changed room ID, a changed
+   invite ID, a changed expiry and a substituted pin. Golden vectors fix the code's
+   encoding.
 4. PR C: `setup` and `status`.
 
 Each PR updates `docs/cli.md`; build-web's guide follows them, and evaluation 006
