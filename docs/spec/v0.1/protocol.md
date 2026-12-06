@@ -306,12 +306,12 @@ and a reply is dropped and never answered. Characters are Unicode scalar values.
   facts in order while its parts and text fit; and an owner's edit that would take a held
   answer past 4000 characters in all is refused, leaving it as it was.
 - L3. **Not bounded in 0.1: replay state.** The agent keeps one replay mark (T4) for each
-  Megolm session the peer of a pairing has used, for as long as the pairing exists (T4.5),
-  and nothing limits how many. A peer adds one each time its sending session rotates (by
-  default after 100 messages or a week); revoking a pairing keeps its record, room ID and
-  marks included (P9). Pilot use adds a few marks a week. A bound that suspends the pairing
-  instead of growing, with a step that retires a revoked pairing to a record of its room,
-  is planned after the pilot (#134).
+  Megolm session from which it has admitted a room event for a pairing (transport
+  admission, T4.3), for as long as the pairing exists (T4.5), and nothing limits how many.
+  Revoking a pairing keeps its record, room ID and marks included (P9). The marks take
+  persistent storage, and the state file that holds them is rewritten at each admission.
+  A bound that suspends the pairing instead of growing, with a step that retires a revoked
+  pairing to a record of its room, is planned after the pilot (#134).
 
 ## 6. Request
 
