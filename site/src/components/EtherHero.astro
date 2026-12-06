@@ -1,8 +1,9 @@
 ---
-// The home page's hero: the promise in one line, and the project's mark as an object
-// (lib/ether-scene.ts): two linked rings, drawn once on load, that then rest and only lean
-// toward the pointer. Nothing here moves on its own after the first three seconds, so there
-// is nothing to pause. Without JavaScript or WebGL the flat mark stands in for the object.
+// The home page's hero: the promise in one line over the ink sky, and below it a paper
+// ground stippled like a print (lib/ether-scene.ts): ripples from one agent, stopped by the
+// other's ring of rules except at its one opening. The ripples spread once on load, then the
+// picture rests and only follows the pointer and the scroll, so there is nothing to pause.
+// Without JavaScript or WebGL the flat mark stands on the ground instead.
 // The story of one request is told below the hero, by InboxDemo.astro.
 import Logo from './Logo.astro';
 ---
@@ -21,8 +22,9 @@ import Logo from './Logo.astro';
     </div>
   </div>
   <div class="stage" aria-hidden="true">
+    <span class="ground"></span>
     <canvas></canvas>
-    <span class="mark"><Logo size={168} /></span>
+    <span class="mark"><Logo size={150} /></span>
   </div>
 </section>
 
@@ -37,7 +39,7 @@ import Logo from './Logo.astro';
     else fallback();
   }).catch(fallback);
   if (host && canvas && 'IntersectionObserver' in window && 'ResizeObserver' in window) {
-    host.dataset.scene = 'pending'; // the flat mark steps aside for the object
+    host.dataset.scene = 'pending'; // the flat mark steps aside for the picture
     if ('requestIdleCallback' in window) requestIdleCallback(() => void start(), { timeout: 1200 });
     else setTimeout(() => void start(), 300);
   }
@@ -46,17 +48,18 @@ import Logo from './Logo.astro';
 <style>
   .ether {
     position: relative; isolation: isolate; overflow: hidden;
-    min-height: min(calc(100svh - 68px), 860px); /* the first screen, below the header */
-    display: grid; grid-template-rows: auto minmax(260px, 1fr); padding-bottom: 56px;
+    min-height: min(calc(100svh - 68px), 900px); /* the first screen, below the header */
+    display: grid; grid-template-rows: auto minmax(300px, 1fr);
     color: var(--on-ink);
-    background:
-      radial-gradient(46% 38% at 50% 74%, rgba(150, 176, 255, .34), transparent 70%),
-      linear-gradient(180deg, var(--sky-top) 0%, #0a1d66 34%, #1739b8 80%, #4a66d2 94%, var(--paper) 100%);
+    background: linear-gradient(180deg, var(--sky-top) 0%, #0a1d66 30%, #1739b8 72%);
   }
-  .stage { position: relative; }
-  canvas { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; transition: opacity .8s ease; }
+  /* The ground: paper, rising to a curved horizon; it runs on into the page below. */
+  .stage { position: relative; margin-top: 34px; }
+  .ground, canvas { position: absolute; inset: 0; width: 100%; height: 100%; clip-path: ellipse(82% 100% at 50% 100%); }
+  .ground { background: var(--paper); }
+  canvas { opacity: 0; transition: opacity .6s ease; }
   .ether[data-ready='true'] canvas { opacity: 1; }
-  .mark { position: absolute; inset: 0; display: grid; place-items: center; color: var(--on-ink); }
+  .mark { position: absolute; inset: 0; display: grid; place-items: center; color: var(--ink); }
   .ether[data-scene='pending'] .mark, .ether.live .mark { display: none; }
 
   .copy { text-align: center; padding-top: clamp(28px, 5vh, 64px); }
@@ -83,7 +86,8 @@ import Logo from './Logo.astro';
   .ether :focus-visible { outline-color: #fff; box-shadow: 0 0 0 6px #050d33; }
 
   @media (max-width: 899px) {
-    .ether { padding-bottom: 40px; grid-template-rows: auto minmax(240px, 34vh); }
+    .ether { grid-template-rows: auto minmax(280px, 38vh); }
+    .ground, canvas { clip-path: ellipse(120% 100% at 50% 100%); }
   }
   @media (prefers-reduced-motion: reduce) {
     canvas { transition: none !important; }

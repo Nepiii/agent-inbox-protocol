@@ -1,114 +1,173 @@
-// The home page's mark, as a real object: two rings linked like a chain, one per owner's agent.
-// The larger one carries, inside it, a second ring with a single opening (its owner's rules)
-// around a warm core (what its owner knows). On load the rings are drawn, once, in about three
-// seconds; then the piece rests. It never moves on its own again: it only leans toward the
-// pointer and turns a little as the page scrolls. Reduced motion: the finished piece, still.
-// The host's data-phase is 'intro' while it is drawn and 'rest' after.
+// The home page's illustration: a paper ground under the ink sky, stippled like a print. Two
+// solid dots are two owners' agents. Ripples spread from the asking one across the whole
+// ground; around the other stands a ring with a single opening (its owner's rules). The ring
+// stops the ripples: behind it the ground stays calm, and inside it only what came through
+// the opening spreads, toward the dot at its centre. That is the protocol in one picture:
+// nothing reaches an owner's facts except through their rules.
+// The ripples spread once, in under four seconds, then the picture rests. After that it only
+// answers the visitor: the rings glide a little with the pointer and the scroll. Reduced
+// motion: the finished picture, still. The host's data-phase is 'intro', then 'rest'.
 import {
-  Color, DirectionalLight, Group, HemisphereLight, Mesh, MeshStandardMaterial, PerspectiveCamera, Scene,
-  SphereGeometry, TorusGeometry, WebGLRenderer,
+  BufferAttribute, BufferGeometry, CircleGeometry, Color, Mesh, MeshBasicMaterial, PerspectiveCamera, Points, Scene,
+  ShaderMaterial, Vector2, WebGLRenderer,
 } from 'three';
 
-const TAU = Math.PI * 2;
-const INTRO = 3; // seconds
+const INTRO = 3.8; // seconds
+const ALICE = new Vector2(-5.6, 1.0);
+const BOB = new Vector2(3.2, -0.4);
+const RING = 3.3;        // radius of Bob's ring
+const GAP = 0.26;        // half-angle of its opening, in radians
+const REACH = 24;        // how far the ripples spread
+const toAlice = ALICE.clone().sub(BOB).normalize();
+const GATE = BOB.clone().addScaledVector(toAlice, RING);
+
+function mulberry32(seed: number) {
+  return () => {
+    seed |= 0; seed = (seed + 0x6d2b79f5) | 0;
+    let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
 const clamp01 = (x: number) => Math.min(1, Math.max(0, x));
 const smooth = (x: number) => { const c = clamp01(x); return c * c * (3 - 2 * c); };
-const span = (t: number, from: number, to: number) => clamp01((t - from) / (to - from));
+const rgb = (hex: string) => [1, 3, 5].map(i => parseInt(hex.slice(i, i + 2), 16) / 255);
+
+// Every grain of the ground is one point. Whether it shows, and how large, comes from how
+// much ink the picture wants where it lies: stippling.
+const vertex = /* glsl */ `
+  attribute vec2 seed;
+  uniform vec2 alice, bob, gate;
+  uniform float ring, gap, phase, front, pixelRatio, grain;
+  varying float vDark, vFade;
+  void main() {
+    vec2 p = position.xz;
+    vec2 fromBob = p - bob;
+    float dB = length(fromBob), dA = distance(p, alice);
+    float ink = 0.0, path = dA, dark = 0.0;
+    if (abs(dB - ring) < 0.21) {
+      // The ring itself, solid except for its opening.
+      float across = acos(clamp(dot(fromBob / max(dB, 1e-4), normalize(gate - bob)), -1.0, 1.0));
+      ink = across > gap ? 1.0 : 0.0; dark = 1.0;
+    } else if (dB < ring) {
+      // Inside: only what came through the opening, fading toward the centre.
+      float dG = distance(p, gate);
+      path = distance(alice, gate) + dG;
+      float w = smoothstep(0.3, 0.8, 0.5 + 0.5 * cos(4.4 * path - phase));
+      ink = w / (1.0 + dG * 0.16) * smoothstep(0.7, 1.3, dB) * smoothstep(0.21, 0.6, ring - dB);
+    } else {
+      float w = smoothstep(0.3, 0.8, 0.5 + 0.5 * cos(4.4 * dA - phase));
+      ink = w * mix(1.0, 0.5, smoothstep(3.0, 22.0, dA)) * smoothstep(0.4, 0.9, dA) * smoothstep(0.21, 0.6, dB - ring);
+      // Behind the ring, as seen from where the ripples start, the ground stays calm.
+      vec2 d = (p - alice) / max(dA, 1e-4), m = alice - bob;
+      float b = dot(m, d), disc = b * b - dot(m, m) + ring * ring;
+      if (disc > 0.0 && -b - sqrt(disc) > 0.0 && -b - sqrt(disc) < dA) ink *= 1.0 - 0.95 * smoothstep(0.0, 1.2, disc);
+    }
+    float reveal = 1.0 - smoothstep(front - 1.4, front, path);
+    // A little grain everywhere, as on paper; ink where the picture wants it.
+    float want = 0.035 + 0.965 * ink * reveal;
+    vec4 mv = modelViewMatrix * vec4(position, 1.0);
+    gl_Position = projectionMatrix * mv;
+    float size = seed.x < want ? (1.5 + 1.7 * seed.y + dark * 1.1) * grain * pixelRatio * (15.0 / -mv.z) : 0.0;
+    if (size <= 0.0) gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+    gl_PointSize = size;
+    vDark = dark;
+    // Dissolve into the page at the bottom edge.
+    vFade = smoothstep(-1.0, -0.72, gl_Position.y / gl_Position.w);
+  }
+`;
+const fragment = /* glsl */ `
+  uniform vec3 inkColor, darkColor;
+  varying float vDark, vFade;
+  void main() {
+    float d = length(gl_PointCoord - 0.5);
+    float a = (1.0 - smoothstep(0.34, 0.5, d)) * vFade * 0.92;
+    if (a < 0.02) discard;
+    gl_FragColor = vec4(mix(inkColor, darkColor, vDark) * a, a);
+  }
+`;
 
 export interface EtherScene { stop(): void }
 
 export function mountEtherScene(host: HTMLElement, canvas: HTMLCanvasElement): EtherScene | null {
   let renderer: WebGLRenderer;
   try {
-    renderer = new WebGLRenderer({ canvas, antialias: true, alpha: true, powerPreference: 'low-power' });
+    renderer = new WebGLRenderer({ canvas, antialias: false, alpha: true, powerPreference: 'low-power' });
   } catch {
     return null;
   }
   const still = matchMedia('(prefers-reduced-motion: reduce)').matches;
   host.dataset.motion = still ? 'reduced' : 'full';
+  const small = matchMedia('(max-width: 760px)').matches;
   renderer.setClearColor(0x000000, 0);
 
   const scene = new Scene();
-  const camera = new PerspectiveCamera(30, 2, 0.1, 100);
-  scene.add(new HemisphereLight(new Color('#dfe7ff'), new Color('#1739b8'), 1.25));
-  const key = new DirectionalLight(new Color('#fff1d6'), 2.6);
-  key.position.set(3, 5, 6);
-  const rim = new DirectionalLight(new Color('#9db4ff'), 1.8);
-  rim.position.set(-5, 2, -4);
-  scene.add(key, rim);
+  const camera = new PerspectiveCamera(34, 2, 0.1, 200);
 
-  // lean: follows the pointer and the scroll. piece: the mark itself, in its resting pose.
-  const lean = new Group(), piece = new Group();
-  scene.add(lean);
-  lean.add(piece);
-  piece.position.x = -0.65;
-
-  const ivory = new MeshStandardMaterial({ color: new Color('#f6efe0'), roughness: 0.36, metalness: 0.12 });
-  const ember = new MeshStandardMaterial({ color: new Color('#ffd7a1'), emissive: new Color('#ffab3d'), emissiveIntensity: 1.1, roughness: 0.5 });
-
-  // Each ring is redrawn as an arc while the intro plays, like a line being inked.
-  const R_OUTER = 2.0, R_DIAL = 1.42, R_SMALL = 1.3, GAP = 0.62;
-  const rings = [
-    { mesh: new Mesh(new TorusGeometry(R_OUTER, 0.11, 20, 128), ivory), radius: R_OUTER, tube: 0.11, full: TAU, from: 0.0, to: 1.5 },
-    { mesh: new Mesh(new TorusGeometry(R_SMALL, 0.09, 20, 96), ivory), radius: R_SMALL, tube: 0.09, full: TAU, from: 0.5, to: 2.0 },
-  ];
-  const [outer, small] = rings.map(r => r.mesh);
-  // The rules: a dashed ring inside the large one, as in the flat mark, with one wider opening
-  // that faces the small ring: the one way in.
-  const DASHES = 7, PAD = 0.15, dash = (TAU - GAP - (DASHES - 1) * PAD) / DASHES;
-  const dial = new Group();
-  for (let i = 0; i < DASHES; i++) {
-    const mesh = new Mesh(new TorusGeometry(R_DIAL, 0.06, 16, 24, dash), ivory);
-    mesh.rotation.z = GAP / 2 + i * (dash + PAD);
-    dial.add(mesh);
-    rings.push({ mesh, radius: R_DIAL, tube: 0.06, full: dash, from: 1.2 + i * 0.14, to: 1.7 + i * 0.14 });
-  }
-  // The small ring passes through the large one: its plane is turned, its centre on the other's rim.
-  small.position.x = R_OUTER;
-  small.rotation.x = Math.PI / 2 - 0.45;
-  outer.rotation.z = Math.PI / 2;
-  const core = new Mesh(new SphereGeometry(0.2, 32, 20), ember);
-  piece.add(outer, small, dial, core);
-
-  const arcs = (t: number) => {
-    for (const r of rings) {
-      const k = smooth(span(t, r.from, r.to));
-      r.mesh.visible = k > 0.002;
-      if (!r.mesh.visible) continue;
-      r.mesh.geometry.dispose();
-      r.mesh.geometry = new TorusGeometry(r.radius, r.tube, r.tube > 0.06 ? 20 : 16, Math.max(6, Math.round(20 * r.full * k)), r.full * k);
+  // The grains: a jittered grid over the ground, wider than any frame.
+  const rand = mulberry32(11);
+  const step = small ? 0.14 : 0.095;
+  const pos: number[] = [], seed: number[] = [];
+  for (let x = -26; x < 26; x += step) {
+    for (let z = -22; z < 10; z += step) {
+      pos.push(x + (rand() - 0.5) * step, 0, z + (rand() - 0.5) * step);
+      seed.push(rand(), rand());
     }
+  }
+  const geometry = new BufferGeometry();
+  geometry.setAttribute('position', new BufferAttribute(new Float32Array(pos), 3));
+  geometry.setAttribute('seed', new BufferAttribute(new Float32Array(seed), 2));
+  const uniforms = {
+    alice: { value: ALICE }, bob: { value: BOB }, gate: { value: GATE },
+    ring: { value: RING }, gap: { value: GAP }, phase: { value: 0 }, front: { value: 0 },
+    pixelRatio: { value: 1 }, grain: { value: 1 },
+    inkColor: { value: rgb('#1739b8') }, darkColor: { value: rgb('#0a1d66') },
   };
-  const pose = (t: number) => {
-    const k = smooth(span(t, 0, INTRO));
-    // The piece turns into its resting pose while it is drawn.
-    piece.rotation.set(-0.42 + 0.5 * (1 - k), 0.5 - 1.5 * (1 - k), -0.12);
-    const lit = smooth(span(t, 2.1, INTRO));
-    core.scale.setScalar(0.001 + lit);
-    ember.emissiveIntensity = 1.1 * lit;
-  };
+  const material = new ShaderMaterial({
+    uniforms, vertexShader: vertex, fragmentShader: fragment,
+    transparent: true, depthWrite: false, depthTest: false, premultipliedAlpha: true,
+  });
+  const grains = new Points(geometry, material);
+  grains.frustumCulled = false;
+  scene.add(grains);
 
-  // Lean: eased toward the pointer (mouse only) and the scroll position.
-  let leanX = 0, leanY = 0, pointerX = 0, pointerY = 0, scrollTurn = 0;
+  // The two agents: flat, solid dots on the ground, as in the mark.
+  const dotMaterial = new MeshBasicMaterial({ color: new Color('#050d33'), depthTest: false });
+  const disc = new CircleGeometry(1, 48);
+  const dot = (at: Vector2, radius: number) => {
+    const mesh = new Mesh(disc, dotMaterial);
+    mesh.rotation.x = -Math.PI / 2;
+    mesh.position.set(at.x, 0, at.y);
+    mesh.userData.radius = radius;
+    mesh.renderOrder = 1;
+    scene.add(mesh);
+    return mesh;
+  };
+  const aliceDot = dot(ALICE, 0.26), bobDot = dot(BOB, 0.38);
+  const arrival = ALICE.distanceTo(GATE) + RING; // the ripples' path to Bob's dot
+
+  // phase: where the rings stand. It follows the pointer and the scroll, eased.
+  let phase = 0, wantPhase = 0, pointer = 0, scrolled = 0;
   let raf = 0, last = 0, clock = still ? INTRO : 0, visible = true, stopped = false;
-  const settled = () => clock >= INTRO && Math.abs(pointerY + scrollTurn - leanY) < 0.0005 && Math.abs(pointerX - leanX) < 0.0005;
+  const settled = () => clock >= INTRO && Math.abs(wantPhase - phase) < 0.002;
   const draw = () => {
-    if (clock < INTRO) arcs(clock);
-    pose(clock);
-    lean.rotation.set(leanX, leanY, 0);
+    const k = clamp01(clock / INTRO);
+    const front = REACH * (1 - (1 - k) * (1 - k)) + (k >= 1 ? 99 : 0); // fast at first, slowing
+    uniforms.front.value = front;
+    uniforms.phase.value = phase;
+    aliceDot.scale.setScalar(aliceDot.userData.radius * (0.001 + smooth(clock / 0.5)));
+    bobDot.scale.setScalar(bobDot.userData.radius * (0.001 + smooth((front - arrival) / 2)));
     renderer.render(scene, camera);
-    const phase = clock < INTRO ? 'intro' : 'rest';
-    if (host.dataset.phase !== phase) host.dataset.phase = phase;
+    const now = clock < INTRO ? 'intro' : 'rest';
+    if (host.dataset.phase !== now) host.dataset.phase = now;
   };
   const tick = (now: number) => {
     raf = 0;
     if (stopped || !visible || document.hidden) return;
     const dt = Math.max(0, Math.min(0.05, (now - last) / 1000));
     last = now;
-    if (clock < INTRO) { clock = Math.min(INTRO, clock + dt); if (clock >= INTRO) arcs(INTRO); }
-    const ease = 1 - Math.exp(-dt * 4);
-    leanX += (pointerX - leanX) * ease;
-    leanY += (pointerY + scrollTurn - leanY) * ease;
+    clock = Math.min(INTRO, clock + dt);
+    phase += (wantPhase - phase) * (1 - Math.exp(-dt * 3));
     draw();
     // Nothing left to move: stop drawing until the visitor moves the pointer or scrolls.
     if (!settled()) raf = requestAnimationFrame(tick);
@@ -123,12 +182,15 @@ export function mountEtherScene(host: HTMLElement, canvas: HTMLCanvasElement): E
     const w = canvas.clientWidth, h = canvas.clientHeight;
     if (!w || !h) return;
     renderer.setPixelRatio(Math.min(devicePixelRatio || 1, 2));
+    uniforms.pixelRatio.value = renderer.getPixelRatio();
+    uniforms.grain.value = Math.min(1.25, Math.max(0.7, h / 420));
     renderer.setSize(w, h, false);
     camera.aspect = w / h;
-    // Far enough for the whole piece, leaning included, in both directions.
+    // Step back until both agents and the ring fit the frame's width, at the same angle.
     const tan = Math.tan((camera.fov * Math.PI) / 360);
-    camera.position.set(0, 0, Math.max(2.35 / tan, 3.2 / (tan * camera.aspect)));
-    camera.lookAt(0, 0, 0);
+    const s = Math.max(1, 8.4 / (tan * camera.aspect) / Math.hypot(6.5, 13));
+    camera.position.set(0, 6.5 * s, 12.5 * s);
+    camera.lookAt(0, 0, -0.5 * s);
     camera.updateProjectionMatrix();
     draw(); // a resize clears the canvas
   };
@@ -136,23 +198,21 @@ export function mountEtherScene(host: HTMLElement, canvas: HTMLCanvasElement): E
   const onPointer = (e: PointerEvent) => {
     if (e.pointerType !== 'mouse') return;
     const box = host.getBoundingClientRect();
-    pointerY = ((e.clientX - box.left) / box.width - 0.5) * 0.7;
-    pointerX = ((e.clientY - box.top) / box.height - 0.5) * 0.4;
+    pointer = ((e.clientX - box.left) / box.width - 0.5) * 5;
+    wantPhase = pointer + scrolled;
     wake();
   };
-  const onLeave = () => { pointerX = 0; pointerY = 0; wake(); };
   const onScroll = () => {
     const box = host.getBoundingClientRect();
-    scrollTurn = clamp01(-box.top / Math.max(1, box.height)) * 0.9;
+    scrolled = clamp01(-box.top / Math.max(1, box.height)) * 9;
+    wantPhase = pointer + scrolled;
     wake();
   };
   if (!still) {
     host.addEventListener('pointermove', onPointer, { passive: true });
-    host.addEventListener('pointerleave', onLeave, { passive: true });
     addEventListener('scroll', onScroll, { passive: true });
   }
 
-  if (still) arcs(INTRO);
   resize();
   const ro = new ResizeObserver(resize);
   ro.observe(canvas);
@@ -169,10 +229,8 @@ export function mountEtherScene(host: HTMLElement, canvas: HTMLCanvasElement): E
       io.disconnect(); ro.disconnect();
       document.removeEventListener('visibilitychange', wake);
       host.removeEventListener('pointermove', onPointer);
-      host.removeEventListener('pointerleave', onLeave);
       removeEventListener('scroll', onScroll);
-      for (const r of rings) r.mesh.geometry.dispose();
-      core.geometry.dispose(); ivory.dispose(); ember.dispose(); renderer.dispose();
+      geometry.dispose(); material.dispose(); disc.dispose(); dotMaterial.dispose(); renderer.dispose();
     },
   };
 }
