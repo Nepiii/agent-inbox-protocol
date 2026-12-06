@@ -41,6 +41,8 @@ SCENE = (HERO_STATE +"const pick = document.querySelector('[data-pick=\"1\"]'); 
 DOCS = ('<!doctype html><html><head><title>Docs</title></head><body><h1>Docs</h1><div data-docs-search><ol class="results"></ol></div>'
         '<article class="doc"><pre><code>agent-inbox pair invite</code></pre></article>'
         '<script type="module" src="/_astro/docs.js"></script></body></html>')
+TWO_PAGES = ('<!doctype html><html><head><title>Docs</title><style>{style}</style></head><body><h1>Docs</h1>'
+             '<p><a href="#x">the same link</a></p></body></html>')
 A11Y_PAGE = '<!doctype html><html><head><title>Docs</title></head><body><h1>Docs</h1>{}</body></html>'
 CASES = {
     "clean": ({}, 0, None),
@@ -98,6 +100,12 @@ CASES = {
                        1, "no accessible name"),
     "invisible label": ({"docs/index.html": A11Y_PAGE.format(
         '<button><span style="visibility: hidden">Invisible label</span></button>')}, 1, "no accessible name"),
+    # The same link markup and size on two pages, its focus ring removed on the second by that page's
+    # own stylesheet: each page's focus must be measured on that page, so the second is flagged.
+    "same control, ring removed on one page": ({
+        "docs/index.html": TWO_PAGES.format(style="a:focus-visible { outline: 3px solid #000; outline-offset: 4px; }"),
+        "docs/other/index.html": TWO_PAGES.format(style="a:focus-visible { outline: none; }")},
+        1, "docs/other/index.html: a \"the same link\": focus changes nothing visible"),
     "focus ring always there": ({"docs/index.html": A11Y_PAGE.format(
         '<a href="#x" style="outline: none; box-shadow: 0 0 0 2px #000">a link</a>')}, 1, "focus changes nothing visible"),
     # The hero: a control only a mouse can use (Enter on a div never arrives as a click), no

@@ -258,12 +258,7 @@ function focus() {
   // The area WCAG 2.4.13 asks to change: a 2 px perimeter of each of the control's boxes (a link
   // that wraps has one per line).
   const need = [...e.getClientRects()].reduce((a, q) => a + 4 * (q.width + q.height), 0);
-  // The control's markup and the chain of elements above it (tags and classes): the same control
-  // in the same place (a header link on every page) renders the same, so it is measured once.
-  const chain = [];
-  for (let n = e.parentElement; n; n = n.parentElement) chain.push(n.tagName + '.' + [...n.classList].sort().join('.'));
-  const sig = chain.join('<') + '|' + e.outerHTML.replace(/ data-aip-[kc]="\d+"/g, '') + '|' + Math.round(r.width) + 'x' + Math.round(r.height);
-  return {k: e.dataset.aipK || null, desc: desc(e), rect: box(r, 0), pad: Math.ceil(reach) + 3, need, sig};
+  return {k: e.dataset.aipK || null, desc: desc(e), rect: box(r, 0), pad: Math.ceil(reach) + 3, need};
 }
 // For a screenshot of the backgrounds alone: every text made transparent (inline, so the page's
 // Content-Security-Policy allows it), then restored.
@@ -908,7 +903,7 @@ def focus_change(pipe, session, label, f, animated):
     return changed, int(f["need"])
 
 
-def a11y_page(pipe, session, url, label, hero, seen=None):
+def a11y_page(pipe, session, url, label, hero):
     """One page's accessibility findings, by category, and what was measured."""
     found = {c: [] for c in A11Y_CATEGORIES}
     pipe.call("Emulation.setEmulatedMedia", {"features": [{"name": "prefers-color-scheme", "value": "light"}]}, session)
@@ -919,14 +914,14 @@ def a11y_page(pipe, session, url, label, hero, seen=None):
         raise InstrumentFailure(f"{label}: the page did not finish loading for the accessibility pass")
     if evaluate(pipe, session, "location.href", label) != url:
         # A page that ends elsewhere is already a finding of the ordinary load (its title).
-        return found, {"measured": 0, "unmeasured": 0, "stops": 0, "reused": 0}
+        return found, {"measured": 0, "unmeasured": 0, "stops": 0}
     if hero and not wait_for(pipe, session, "(() => { const p = document.querySelector('.ether .pause');"
                              " return !p || !p.hidden; })()", label, 40):
         found["keyboard"].append(f"{label}: the hero's Pause button never appeared")
     time.sleep(1)
     if evaluate(pipe, session, A11Y_LIB, label) is not True:
         raise InstrumentFailure(f"{label}: the accessibility audit did not install")
-    stats = {"measured": 0, "unmeasured": 0, "stops": 0, "reused": 0}
+    stats = {"measured": 0, "unmeasured": 0, "stops": 0}
     for scheme, contrast_only in (("light", False), ("dark", True)):
         pipe.call("Emulation.setEmulatedMedia", {"features": [{"name": "prefers-color-scheme", "value": scheme}]}, session)
         got = evaluate(pipe, session, f"window.__aip.audit({json.dumps(contrast_only)})", label)
@@ -963,12 +958,8 @@ def a11y_page(pipe, session, url, label, hero, seen=None):
         if f.get("body") or f.get("k") is None or f["k"] in reached:
             continue
         reached.add(f["k"])
-        if seen is not None and not animated and f["sig"] in seen:
-            stats["reused"] += 1
-            continue
+        # Every stop is measured on its own page: the same markup can render differently elsewhere.
         changed, need = focus_change(pipe, session, label, f, animated)
-        if seen is not None:
-            seen[f["sig"]] = (changed, need)
         if changed < need:
             found["focus"].append(f"{label}: {f['desc']}: " + (
                 "focus changes nothing visible" if changed == 0 else
@@ -1101,22 +1092,20 @@ def check_a11y(chrome, origin, work, dist, pages):
     reach and visible focus; on the home page, the hero's controls operated by keyboard."""
     pipe, session = a11y_session(chrome, work)
     found = {c: [] for c in A11Y_CATEGORIES}
-    measured = unmeasured = stops = reused = 0
-    seen = {}  # a focus measurement per control signature, across pages
+    measured = unmeasured = stops = 0
     try:
         for page in pages:
             hero = page == "index.html" and b'class="ether' in (dist / page).read_bytes()
-            page_found, stats = a11y_page(pipe, session, origin + "/" + page, page, hero, seen)
+            page_found, stats = a11y_page(pipe, session, origin + "/" + page, page, hero)
             for c in A11Y_CATEGORIES:
                 found[c] += page_found[c]
             measured, unmeasured, stops = measured + stats["measured"], unmeasured + stats["unmeasured"], stops + stats["stops"]
-            reused += stats["reused"]
     finally:
         pipe.close()
     counts = ", ".join(f"{c} {len(found[c])}" for c in A11Y_CATEGORIES)
     print(f"site browser check: accessibility on {len(pages)} page(s): {measured} text element(s) measured for contrast in "
-          f"the light and dark colour-scheme preferences ({unmeasured} not measurable), {stops} Tab stop(s) ({stops - reused} "
-          f"focus measurement(s); {reused} identical control(s) in an identical place reused one); findings: {counts}")
+          f"the light and dark colour-scheme preferences ({unmeasured} not measurable), {stops} Tab stop(s), each focus "
+          f"measured on its own page; findings: {counts}")
     return [p for c in A11Y_CATEGORIES for p in found[c]]
 
 
