@@ -3,7 +3,9 @@
 condition and must fail with exit 1; a clean one must pass. Run inside the boundary:
     scripts/loopback-only.sh python3 -I scripts/site-browser-check-test.py
 """
+import concurrent.futures
 import importlib.machinery
+import os
 import importlib.util
 import subprocess
 import sys
@@ -13,15 +15,23 @@ from pathlib import Path
 
 CHECK = Path(__file__).resolve().parent / "site-browser-check.py"
 HOME = ('<!doctype html><html><head><title>Home</title><meta name="viewport" content="width=device-width, initial-scale=1">'
-        '<link rel="stylesheet" href="/_astro/home.css"></head><body><h1>Home</h1><section class="ether"><ol class="story">'
+        '<link rel="stylesheet" href="/_astro/home.css"></head><body><h1>Home</h1><section class="ether" data-story="0"><ol class="story">'
         + ''.join(f'<li class="card">Step {n}</li>' for n in range(1, 4)) + '</ol>'
-        '<button data-pick="1">Needs approval</button></section>{body}'
+        '<div class="picks"><button data-pick="0" aria-pressed="true">Allowed</button>'
+        '<button data-pick="1" aria-pressed="false">Needs approval</button></div>'
+        '<button class="pause" aria-pressed="false">Pause</button></section>{body}'
         '<script type="module" src="/_astro/ether-scene.js"></script></body></html>')
-HOME_CSS = ".live .card { opacity: .8; }\n"
+HOME_CSS = ".live .card { opacity: .8; }\nbutton:focus-visible { outline: 3px solid #000; outline-offset: 2px; }\n"
 # A stand-in for the scene: only with WebGL does it mark itself drawn, in the motion mode the
 # browser asks for, and switch the story to the scene.
-# The example button works with or without WebGL, as on the real page.
-SCENE = ("const pick = document.querySelector('[data-pick=\"1\"]'); if (pick) pick.addEventListener('click', () => {"
+# The example buttons work with or without WebGL, as on the real page: each selects itself alone
+# (aria-pressed) and shows its example (data-story); Pause flips its aria-pressed.
+HERO_STATE = ("document.querySelectorAll('[data-pick]').forEach(b => b.addEventListener('click', () => {"
+              " document.querySelectorAll('[data-pick]').forEach(o => o.setAttribute('aria-pressed', String(o === b)));"
+              " document.querySelector('.ether').dataset.story = b.dataset.pick; }));"
+              " const pz = document.querySelector('.pause'); if (pz) pz.addEventListener('click', () =>"
+              " pz.setAttribute('aria-pressed', String(pz.getAttribute('aria-pressed') !== 'true')));")
+SCENE = (HERO_STATE +"const pick = document.querySelector('[data-pick=\"1\"]'); if (pick) pick.addEventListener('click', () => {"
          " document.querySelector('.story').innerHTML = '<li class=card>What is the invoice amount?</li>"
          "<li class=card>Bob approves it</li><li class=card>120 euros</li>'; });"
          " const h = document.querySelector('.ether'); const r = matchMedia('(prefers-reduced-motion: reduce)').matches;"
@@ -83,13 +93,22 @@ CASES = {
     "skipped heading level": ({"docs/index.html": A11Y_PAGE.format('<h3>Too deep</h3>')}, 1, "h1 is followed by h3"),
     "faint text": ({"docs/index.html": A11Y_PAGE.format('<p style="color: #bbb">faint</p>')}, 1, "needs 4.5:1"),
     "no focus indicator": ({"docs/index.html": A11Y_PAGE.format('<a href="#x" style="outline: none">a link</a>')},
-                           1, "no visible focus indicator"),
+                           1, "focus changes nothing visible"),
     "unnamed button": ({"docs/index.html": A11Y_PAGE.format('<button style="width: 20px; height: 20px"></button>')},
                        1, "no accessible name"),
-    # A hero control that only a mouse can use: Enter on a div never arrives as a click.
+    "invisible label": ({"docs/index.html": A11Y_PAGE.format(
+        '<button><span style="visibility: hidden">Invisible label</span></button>')}, 1, "no accessible name"),
+    "focus ring always there": ({"docs/index.html": A11Y_PAGE.format(
+        '<a href="#x" style="outline: none; box-shadow: 0 0 0 2px #000">a link</a>')}, 1, "focus changes nothing visible"),
+    # The hero: a control only a mouse can use (Enter on a div never arrives as a click), no
+    # Pause, and examples that do not show which one is selected.
     "hero control mouse-only": ({"index.html": HOME.format(body="<p>home</p>").replace(
-        "</section>", '<div role="button" tabindex="0">Pick</div></section>')},
+        "</section>", '<div role="button" tabindex="0" aria-pressed="false">Pick</div></section>')},
         1, "did not respond to Enter"),
+    "hero without Pause": ({"index.html": HOME.format(body="<p>home</p>").replace(
+        '<button class="pause" aria-pressed="false">Pause</button>', '')}, 1, "Pause button(s), needs one"),
+    "hero selection not shown": ({"_astro/ether-scene.js": SCENE.replace(
+        "o.setAttribute('aria-pressed', String(o === b))", "0")}, 1, "did not select it alone"),
 }
 # With the site's own headers (site/headers), as the check runs on the real build: a clean site
 # passes, and a page breaking the Content-Security-Policy is a finding.
@@ -193,16 +212,26 @@ def main():
     failures = silent_browser_checks()
     runs = [(name, case, ["--no-site-headers"]) for name, case in CASES.items()]
     runs += [(name, case, []) for name, case in HEADER_CASES.items()]
-    for name, (overrides, code, needle), flags in runs:
+
+    def one(run_spec):
+        name, (overrides, code, needle), flags = run_spec
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             site(root, overrides)
             run = subprocess.run([sys.executable, "-I", str(CHECK), *flags, str(root)], capture_output=True, text=True,
-                                 timeout=600)
+                                 timeout=900)
             ok = run.returncode == code and (needle is None or needle in run.stderr)
-            print(f"{'ok' if ok else 'FAIL'}: {name}: exit {run.returncode}")
-            if not ok:
-                failures.append(f"{name}: expected exit {code} with {needle!r}, got {run.returncode}: {run.stderr[-400:]}")
+            return name, ok, run.returncode, (None if ok else
+                                               f"{name}: expected exit {code} with {needle!r}, got {run.returncode}: "
+                                               f"{run.stderr[-400:]}")
+
+    # Each case is independent (its own directory, server port and browser profiles), so several run
+    # at once; results are reported in the cases' own order.
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, min(4, (os.cpu_count() or 2) - 1))) as pool:
+        for name, ok, code, failure in pool.map(one, runs):
+            print(f"{'ok' if ok else 'FAIL'}: {name}: exit {code}")
+            if failure:
+                failures.append(failure)
     if failures:
         print("site browser check controls FAILED:\n- " + "\n- ".join(failures), file=sys.stderr)
         return 1

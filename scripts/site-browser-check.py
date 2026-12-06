@@ -37,17 +37,21 @@ its one still frame with reduced motion. Without WebGL the story must not switch
 all three story cards must stay visible. Each time its sky scene must have
 drawn (WebGL in software), in full motion or, with reduced motion, as its one still frame.
 
-Accessibility, on every page (through the DevTools protocol, at 1280 x 900; over a gradient,
-contrast is measured from a screenshot of the backgrounds with the page's text made transparent, and
-must hold behind 95% of the area of the text's own line boxes): every image has an
-alt attribute and every SVG or canvas is hidden from assistive technology or is role="img" with a
-name; headings start at h1 and never skip a level; text meets WCAG AA contrast (4.5:1, or 3:1 for
-large text) against the CSS backgrounds behind it, under both the light and the dark colour-scheme
-preference; every control has an accessible name; Tab from the top reaches every control, each
-showing a focus indicator with at least 3:1 contrast. On the home page, the hero's controls are
-operated with real key presses (Pause with Enter, the examples with Enter and Space, Pause again
-with Space): each press must arrive as a click and set or flip its aria-pressed. A control page
-with one planted fault of each kind must have each reported.
+Accessibility, on every page (through the DevTools protocol, at 1280 x 900), a regression gate
+rather than proof of WCAG conformance: every image has an alt attribute and every SVG or canvas is
+hidden from assistive technology or is role="img" with a name; headings start at h1 and never skip
+a level; text meets WCAG AA contrast (4.5:1, or 3:1 for large text) under both the light and the
+dark colour-scheme preference, against the CSS backgrounds behind it, or, over a gradient, behind
+95% of the area of its own line boxes in a screenshot of the backgrounds with the text made
+transparent (a heuristic); every control has a name in the browser's own accessibility tree; Tab
+from the top reaches every control, and focusing each must change pixels around it by at least 3:1
+over at least a 2 px perimeter's area, the same pixels compared focused and unfocused (as WCAG 2.4.13
+measures; pixels an animated canvas changes on its own are excluded). On the home page, the hero
+must have a Pause button and at least two examples, each with aria-pressed "true" or "false", and is
+operated with real key presses: Pause with Enter flips Pause; each example, with Enter or Space,
+selects itself alone and shows itself; Pause with Space flips it back; each press arrives as a click.
+A control page with planted faults (and a working focus ring, which must pass) must have each
+fault reported.
 
 Before the site, the same instrument runs on a synthetic control page that requests an
 image by host name, an image by IP address, makes a delayed fetch, and sets a session and a
@@ -171,28 +175,6 @@ function desc(e) {
   const t = (e.getAttribute('aria-label') || e.textContent || '').trim().replace(/\s+/g, ' ').slice(0, 40);
   return t ? d + ' "' + t + '"' : d;
 }
-function textName(e) {
-  let t = '';
-  for (const n of e.childNodes) {
-    if (n.nodeType === 3) t += n.textContent;
-    else if (n.nodeType === 1) {
-      if (n.getAttribute('aria-hidden') === 'true' || getComputedStyle(n).display === 'none') continue;
-      const tag = n.tagName.toLowerCase();
-      if (tag === 'img') t += ' ' + (n.getAttribute('alt') || '');
-      else if (tag === 'svg') t += ' ' + (n.getAttribute('aria-label') || (n.querySelector('title') || {}).textContent || '');
-      else t += ' ' + ((n.getAttribute('aria-label') || '').trim() || textName(n));
-    }
-  }
-  return t.replace(/\s+/g, ' ').trim();
-}
-function accName(e) {
-  const lb = e.getAttribute('aria-labelledby');
-  if (lb) { const t = lb.split(/\s+/).map(id => (document.getElementById(id) || {}).textContent || '').join(' ').trim(); if (t) return t; }
-  const al = (e.getAttribute('aria-label') || '').trim(); if (al) return al;
-  if (e.labels && e.labels.length) { const t = [...e.labels].map(l => l.textContent).join(' ').trim(); if (t) return t; }
-  if (/^(submit|button|reset)$/.test(e.type || '') && e.value) return e.value;
-  return textName(e) || (e.getAttribute('title') || '').trim();
-}
 const CONTROLS = 'a[href],button,input:not([type=hidden]),select,textarea,summary,[role=button],[role=link],[role=tab],' +
   '[role=checkbox],[role=switch],[role=menuitem],[tabindex]:not([tabindex="-1"])';
 function tabbable() {
@@ -201,7 +183,7 @@ function tabbable() {
   return list.map(desc);
 }
 function audit(contrastOnly) {
-  const out = {images: [], headings: [], contrast: [], names: [], samples: [], measured: 0, unmeasured: 0};
+  const out = {images: [], headings: [], contrast: [], controls: [], samples: [], measured: 0, unmeasured: 0};
   if (!contrastOnly) {
     for (const img of document.querySelectorAll('img'))
       if (!img.hasAttribute('alt') && !hiddenAT(img)) out.images.push(desc(img) + ': no alt attribute');
@@ -223,8 +205,10 @@ function audit(contrastOnly) {
       prev = lvl;
     }
     if (!hs.length) out.headings.push('the page has no heading');
+    // Names come from the browser's own accessibility tree (read by the caller): each visible
+    // control is marked with data-aip-c.
     for (const c of document.querySelectorAll(CONTROLS))
-      if (visible(c) && !hiddenAT(c) && !accName(c)) out.names.push(desc(c) + ': no accessible name');
+      if (visible(c) && !hiddenAT(c)) { c.dataset.aipC = String(out.controls.length); out.controls.push(desc(c)); }
   }
   for (const e of document.body.querySelectorAll('*')) {
     if (/^(SCRIPT|STYLE|NOSCRIPT|TEMPLATE)$/.test(e.tagName) || e.closest('svg')) continue;
@@ -258,27 +242,28 @@ function audit(contrastOnly) {
   return out;
 }
 function focus() {
+  // The focused control's box, and how far beyond it its focus styling can paint (outline and
+  // box-shadow), for the caller's before/after screenshots.
   const e = document.activeElement;
   if (!e || e === document.body || e === document.documentElement) return {body: true};
-  const s = getComputedStyle(e);
-  // The indicator's colours: the outline's, and a box-shadow ring's. A two-tone indicator (a light
-  // outline with a dark halo) passes when either colour has the contrast.
-  const colors = [];
-  const outlined = s.outlineStyle !== 'none' && (s.outlineStyle === 'auto' || parseFloat(s.outlineWidth) > 0);
-  if (outlined) colors.push(s.outlineColor);
-  if (s.boxShadow && s.boxShadow !== 'none') { const c = (s.boxShadow.match(STOP) || [null])[0]; if (c) colors.push(c); }
-  let worst = null, sample = null;
-  if (colors.length) {
-    const bgs = backdrop(e.parentElement || e), cs = colors.map(rgba);
-    if (backdrop.gradient) {
-      // The band around the element, measured from pixels.
-      const r = e.getBoundingClientRect(), off = Math.max(parseFloat(s.outlineOffset) || 0, 0);
-      const w = outlined ? Math.max(parseFloat(s.outlineWidth) || 1, 1) : 3;
-      const shadow = colors.length > 1 || !outlined;
-      sample = {desc: desc(e), areas: [box(r, off + w)], inner: box(r, shadow ? 0 : off), colors: cs, need: 3};
-    } else if (bgs) worst = Math.max(...cs.map(c => Math.min(...bgs.map(b => ratio(over(c, b), b)))));
+  // Wholly in view, at once (the pass turns smooth scrolling off), before it is measured.
+  e.scrollIntoView({block: 'center', inline: 'nearest', behavior: 'instant'});
+  const s = getComputedStyle(e), r = e.getBoundingClientRect();
+  let reach = 0;
+  if (s.outlineStyle !== 'none') reach = Math.max(parseFloat(s.outlineOffset) || 0, 0) + (parseFloat(s.outlineWidth) || 0);
+  for (const layer of (s.boxShadow === 'none' ? '' : s.boxShadow).split(/,(?![^(]*\))/)) {
+    const n = (layer.replace(STOP, '').match(/-?[\d.]+px/g) || []).map(parseFloat);
+    if (n.length >= 2) reach = Math.max(reach, Math.max(Math.abs(n[0]), Math.abs(n[1])) + (n[2] || 0) + (n[3] || 0));
   }
-  return {k: e.dataset.aipK || null, desc: desc(e), ring: colors.length > 0, ratio: worst, sample};
+  // The area WCAG 2.4.13 asks to change: a 2 px perimeter of each of the control's boxes (a link
+  // that wraps has one per line).
+  const need = [...e.getClientRects()].reduce((a, q) => a + 4 * (q.width + q.height), 0);
+  // The control's markup and the chain of elements above it (tags and classes): the same control
+  // in the same place (a header link on every page) renders the same, so it is measured once.
+  const chain = [];
+  for (let n = e.parentElement; n; n = n.parentElement) chain.push(n.tagName + '.' + [...n.classList].sort().join('.'));
+  const sig = chain.join('<') + '|' + e.outerHTML.replace(/ data-aip-[kc]="\d+"/g, '') + '|' + Math.round(r.width) + 'x' + Math.round(r.height);
+  return {k: e.dataset.aipK || null, desc: desc(e), rect: box(r, 0), pad: Math.ceil(reach) + 3, need, sig};
 }
 // For a screenshot of the backgrounds alone: every text made transparent (inline, so the page's
 // Content-Security-Policy allows it), then restored.
@@ -689,7 +674,9 @@ TAB, ENTER, SPACE = ("Tab", "Tab", 9, None), ("Enter", "Enter", 13, "\r"), (" ",
 HERO_BUTTONS = ("[...document.querySelectorAll('.ether button, .ether [role=button]')]"
                 ".filter(b => !b.hidden && getComputedStyle(b).display !== 'none')"
                 ".map(b => ({k: b.dataset.aipK || null, pause: b.classList.contains('pause'),"
-                " pressed: b.getAttribute('aria-pressed'), name: b.textContent.trim()}))")
+                " pressed: b.getAttribute('aria-pressed'), name: b.textContent.trim(), pick: b.dataset.pick || null}))")
+HERO_STATE = ("({story: (document.querySelector('.ether') || {dataset: {}}).dataset.story || null, pressed: Object.fromEntries("
+              "[...document.querySelectorAll('.ether [data-aip-k]')].map(b => [b.dataset.aipK, b.getAttribute('aria-pressed')]))})")
 CLICKS = ("window.__aipClicks = []; document.addEventListener('click', e => { const b = e.target.closest &&"
           " e.target.closest('button, [role=button]'); if (b) window.__aipClicks.push(b.dataset.aipK || null); }, true); true")
 
@@ -764,11 +751,23 @@ def png_pixels(data):
     return width, height, bpp, out
 
 
+def _linear(v):
+    v /= 255
+    return v / 12.92 if v <= 0.04045 else ((v + 0.055) / 1.055) ** 2.4
+
+
+LINEAR = [_linear(v) for v in range(256)]  # 8-bit sRGB channel to linear light
+
+
+def luminance(c):
+    """Relative luminance of an sRGB colour (channels 0 to 255, integers or not)."""
+    if all(isinstance(v, int) for v in c[:3]):
+        return 0.2126 * LINEAR[c[0]] + 0.7152 * LINEAR[c[1]] + 0.0722 * LINEAR[c[2]]
+    return 0.2126 * _linear(c[0]) + 0.7152 * _linear(c[1]) + 0.0722 * _linear(c[2])
+
+
 def contrast_ratio(a, b):
-    def lum(c):
-        lin = [v / 12.92 if v <= 0.04045 else ((v + 0.055) / 1.055) ** 2.4 for v in (x / 255 for x in c[:3])]
-        return 0.2126 * lin[0] + 0.7152 * lin[1] + 0.0722 * lin[2]
-    x, y = lum(a), lum(b)
+    x, y = luminance(a), luminance(b)
     return (max(x, y) + 0.05) / (min(x, y) + 0.05)
 
 
@@ -806,8 +805,8 @@ def pixel_contrast(pipe, session, label, samples):
 
 
 def sample_worst(px, width, height, bpp, x0, y0, areas, inner, colors):
-    """The ratio that 95% of the sampled pixels of `areas` (less `inner`) reach. At each pixel the
-    best of `colors` counts: a two-tone indicator shows wherever one of its colours stands out."""
+    """The ratio that 95% of the sampled pixels of `areas` (less `inner`) reach with the text's
+    colour (`colors` holds that one colour) composited over them."""
     values = []
     for x, y, w, h in areas:
         step = max(1, int(((w * h) / 2500) ** 0.5))
@@ -828,7 +827,88 @@ def sample_worst(px, width, height, bpp, x0, y0, areas, inner, colors):
     return values[int(len(values) * 0.05)]
 
 
-def a11y_page(pipe, session, url, label, hero):
+def unnamed(pipe, session, controls):
+    """The marked controls (data-aip-c) with an interactive role in the browser's accessibility
+    tree (a link, a button, a form field...) whose name there is empty, or that the tree does not
+    expose at all. A focusable element without such a role (a code block made scrollable by
+    keyboard) needs no name."""
+    if not controls:
+        return []
+    marked = {}
+    stack = [pipe.call("DOM.getDocument", {"depth": -1}, session)["root"]]
+    while stack:
+        node = stack.pop()
+        attrs = node.get("attributes") or []
+        for name, value in zip(attrs[::2], attrs[1::2]):
+            if name == "data-aip-c":
+                marked[node["backendNodeId"]] = int(value)
+        stack += node.get("children") or []
+    names, plain = {}, set()
+    for node in pipe.call("Accessibility.getFullAXTree", {}, session, timeout=60)["nodes"]:
+        if node.get("backendDOMNodeId") in marked and not node.get("ignored"):
+            i = marked[node["backendDOMNodeId"]]
+            if str((node.get("role") or {}).get("value") or "") not in INTERACTIVE_ROLES:
+                plain.add(i)
+            names[i] = str((node.get("name") or {}).get("value") or "").strip()
+    if len(marked) != len(controls):
+        raise InstrumentFailure(f"{len(controls)} control(s) were marked but {len(marked)} found in the DOM")
+    return [desc for i, desc in enumerate(controls) if i not in plain and not names.get(i)]
+
+
+INTERACTIVE_ROLES = {"button", "link", "textbox", "searchbox", "combobox", "checkbox", "radio", "switch", "tab",
+                     "menuitem", "menuitemcheckbox", "menuitemradio", "option", "slider", "spinbutton", "listbox",
+                     "treeitem", "DisclosureTriangle", "PopUpButton", "ToggleButton"}
+
+
+def capture(pipe, session, clip):
+    """A region of the page as it is on screen (document coordinates). Not beyond the viewport: that
+    lays the page out at its full height, which moves sticky elements away from where they were
+    focused. Tab has already scrolled the control into view."""
+    shot = pipe.call("Page.captureScreenshot", {"format": "png", "clip": {**clip, "scale": 1}}, session, timeout=60)
+    return png_pixels(base64.b64decode(shot["data"]))
+
+
+def focus_change(pipe, session, label, f, animated):
+    """How visibly focus changes a control, as WCAG 2.4.13 measures it: the same pixels with the
+    control focused and unfocused, around it as far as its focus styling reaches. Returns the
+    number of pixels that change by at least 3:1, and the area required (a 2 px perimeter of
+    the control). On a page with an animated canvas, pixels that change between two unfocused
+    captures are excluded, so the animation is never taken for an indicator."""
+    # The control must be standing still (no scroll or layout still moving it).
+    where = f"JSON.stringify(document.querySelector('[data-aip-k=\"{f['k']}\"]').getBoundingClientRect())"
+    last = evaluate(pipe, session, where, label)
+    for _ in range(20):
+        time.sleep(0.05)
+        now = evaluate(pipe, session, where, label)
+        if now == last:
+            break
+        last = now
+    f = {**f, **evaluate(pipe, session, "window.__aip.focus()", label)}
+    x, y, w, h = f["rect"]
+    pad = max(4, int(f["pad"]))
+    clip = {"x": max(0, int(x) - pad), "y": max(0, int(y) - pad), "width": int(w) + 2 * pad + 1,
+            "height": int(h) + 2 * pad + 1}
+    on = capture(pipe, session, clip)
+    evaluate(pipe, session, "document.activeElement.blur(); true", label)
+    time.sleep(0.1)
+    off = capture(pipe, session, clip)
+    still = capture(pipe, session, clip) if animated else None
+    evaluate(pipe, session, f"document.querySelector('[data-aip-k=\"{f['k']}\"]').focus(); true", label)
+    (width, height, bpp, a), (_, _, _, b) = on, off
+    c = still[3] if still is not None else None
+    changed = 0
+    for i in range(0, width * height * bpp, bpp):
+        pa, pb = a[i:i + 3], b[i:i + 3]
+        if pa == pb:
+            continue
+        if c is not None and c[i:i + 3] != pb and contrast_ratio(pb, c[i:i + 3]) >= 1.2:
+            continue
+        if contrast_ratio(pa, pb) >= 3:
+            changed += 1
+    return changed, int(f["need"])
+
+
+def a11y_page(pipe, session, url, label, hero, seen=None):
     """One page's accessibility findings, by category, and what was measured."""
     found = {c: [] for c in A11Y_CATEGORIES}
     pipe.call("Emulation.setEmulatedMedia", {"features": [{"name": "prefers-color-scheme", "value": "light"}]}, session)
@@ -839,22 +919,24 @@ def a11y_page(pipe, session, url, label, hero):
         raise InstrumentFailure(f"{label}: the page did not finish loading for the accessibility pass")
     if evaluate(pipe, session, "location.href", label) != url:
         # A page that ends elsewhere is already a finding of the ordinary load (its title).
-        return found, {"measured": 0, "unmeasured": 0, "stops": 0}
+        return found, {"measured": 0, "unmeasured": 0, "stops": 0, "reused": 0}
     if hero and not wait_for(pipe, session, "(() => { const p = document.querySelector('.ether .pause');"
                              " return !p || !p.hidden; })()", label, 40):
         found["keyboard"].append(f"{label}: the hero's Pause button never appeared")
     time.sleep(1)
     if evaluate(pipe, session, A11Y_LIB, label) is not True:
         raise InstrumentFailure(f"{label}: the accessibility audit did not install")
-    stats = {"measured": 0, "unmeasured": 0, "stops": 0}
+    stats = {"measured": 0, "unmeasured": 0, "stops": 0, "reused": 0}
     for scheme, contrast_only in (("light", False), ("dark", True)):
         pipe.call("Emulation.setEmulatedMedia", {"features": [{"name": "prefers-color-scheme", "value": scheme}]}, session)
         got = evaluate(pipe, session, f"window.__aip.audit({json.dumps(contrast_only)})", label)
         stats["measured"] += got["measured"]
         stats["unmeasured"] += got["unmeasured"]
-        for category in ("images", "headings", "names", "contrast"):
+        for category in ("images", "headings", "contrast"):
             tag = f" ({scheme} scheme)" if category == "contrast" else ""
             found[category] += [f"{label}{tag}: {p}" for p in got[category]]
+        if not contrast_only:
+            found["names"] += [f"{label}: {d}: no accessible name" for d in unnamed(pipe, session, got["controls"])]
         if got["samples"]:
             for name, value, need in pixel_contrast(pipe, session, label, got["samples"]):
                 found["contrast"].append(f"{label} ({scheme} scheme): {name}: " + (
@@ -862,11 +944,17 @@ def a11y_page(pipe, session, url, label, hero):
                     f"{value:.2f}:1 behind 95% of it, needs {need}:1"))
     pipe.call("Emulation.setEmulatedMedia", {"features": [{"name": "prefers-color-scheme", "value": "light"}]}, session)
 
-    # Keyboard: Tab from the top through the page; every control must be reached, each showing
-    # a focus indicator with at least 3:1 contrast against what is behind it.
+    # Keyboard: Tab from the top through the page; every control must be reached, and focusing it
+    # must visibly change it (focus_change).
     targets = evaluate(pipe, session, "window.__aip.tabbable()", label)
-    evaluate(pipe, session, "window.scrollTo(0, 0); document.activeElement && document.activeElement.blur(); true", label)
-    reached, rings = set(), []
+    animated = evaluate(pipe, session, "!!document.querySelector('canvas')", label)
+    # Smooth scrolling off for the pass (inline, which the page's CSP allows), so a control Tab moves
+    # to is where it stays while it is measured.
+    evaluate(pipe, session, "document.documentElement.style.setProperty('scroll-behavior', 'auto', 'important');"
+             " for (const e of document.querySelectorAll('*')) if (getComputedStyle(e).scrollBehavior === 'smooth')"
+             " e.style.setProperty('scroll-behavior', 'auto', 'important');"
+             " window.scrollTo(0, 0); document.activeElement && document.activeElement.blur(); true", label)
+    reached = set()
     for _ in range(2 * len(targets) + 6):
         if len(reached) == len(targets):
             break
@@ -875,18 +963,16 @@ def a11y_page(pipe, session, url, label, hero):
         if f.get("body") or f.get("k") is None or f["k"] in reached:
             continue
         reached.add(f["k"])
-        if not f["ring"]:
-            found["focus"].append(f"{label}: {f['desc']}: no visible focus indicator")
-        elif f.get("sample"):
-            rings.append(f["sample"])
-        elif f["ratio"] is None:
-            found["focus"].append(f"{label}: {f['desc']}: focus indicator over a background image, contrast not measurable")
-        elif f["ratio"] < 3 - 0.005:
-            found["focus"].append(f"{label}: {f['desc']}: focus indicator {f['ratio']:.2f}:1, needs 3:1")
-    if rings:
-        for name, value, need in pixel_contrast(pipe, session, label, rings):
-            found["focus"].append(f"{label}: {name}: " + ("focus indicator not captured" if value is None else
-                                                          f"focus indicator {value:.2f}:1 over 95% of its band, needs {need}:1"))
+        if seen is not None and not animated and f["sig"] in seen:
+            stats["reused"] += 1
+            continue
+        changed, need = focus_change(pipe, session, label, f, animated)
+        if seen is not None:
+            seen[f["sig"]] = (changed, need)
+        if changed < need:
+            found["focus"].append(f"{label}: {f['desc']}: " + (
+                "focus changes nothing visible" if changed == 0 else
+                f"focus changes {changed} px by 3:1, needs {need} (a 2 px perimeter)"))
     stats["stops"] = len(reached)
     for k, name in enumerate(targets):
         if str(k) not in reached:
@@ -897,23 +983,32 @@ def a11y_page(pipe, session, url, label, hero):
 
 
 def hero_keys(pipe, session, label, count):
-    """The hero's controls, operated from the keyboard alone: Pause with Enter, each example
-    (the last first) with Enter or Space, then Pause again with Space. Each press must reach the
-    control as a click and, where it has aria-pressed, set it (an example) or flip it (Pause)."""
+    """The hero's controls, operated from the keyboard alone. There must be a Pause button and at
+    least two examples, each with an explicit aria-pressed ("true" or "false"). Pause with Enter
+    must flip Pause; each example (the last first, with Enter, then Space) must select itself,
+    deselect the others and show itself (the hero's data-story); Pause with Space must flip it
+    back. Each press must also arrive as a click."""
     buttons = evaluate(pipe, session, HERO_BUTTONS, label)
-    if not buttons:
-        return [f"{label}: no hero controls found"]
-    evaluate(pipe, session, CLICKS, label)
     pauses = [b for b in buttons if b["pause"]]
-    picks = [b for b in buttons if not b["pause"]][::-1]
-    plan = ([(pauses[0], ENTER)] if pauses else []) + [(b, ENTER if i % 2 == 0 else SPACE) for i, b in enumerate(picks)] \
-        + ([(pauses[0], SPACE)] if pauses else [])
+    picks = [b for b in buttons if not b["pause"]]
     problems = []
+    if len(pauses) != 1:
+        problems.append(f"{label}: the hero has {len(pauses)} Pause button(s), needs one")
+    if len(picks) < 2:
+        problems.append(f"{label}: the hero has {len(picks)} example button(s), needs at least two")
+    for b in buttons:
+        if b["pressed"] not in ("true", "false"):
+            problems.append(f"{label}: the hero's {b['name'] or 'unnamed'} control has aria-pressed {b['pressed']!r}, "
+                            f"needs \"true\" or \"false\"")
+        if b["k"] is None:
+            problems.append(f"{label}: the hero's {b['name'] or 'unnamed'} control is not in the keyboard order")
+    if problems:
+        return problems
+    evaluate(pipe, session, CLICKS, label)
+    pause = pauses[0]
+    plan = [(pause, ENTER)] + [(b, ENTER if i % 2 == 0 else SPACE) for i, b in enumerate(picks[::-1])] + [(pause, SPACE)]
     for button, key in plan:
-        name = f"the hero's {button['name'] or 'unnamed'} control"
-        if button["k"] is None:
-            problems.append(f"{label}: {name} is not in the keyboard order")
-            continue
+        name = f"the hero's {button['name']} control"
         for _ in range(2 * count + 6):
             press(pipe, session, TAB)
             if evaluate(pipe, session, "window.__aip.focus()", label).get("k") == button["k"]:
@@ -921,16 +1016,25 @@ def hero_keys(pipe, session, label, count):
         else:
             problems.append(f"{label}: {name}: not reached with Tab")
             continue
-        state = f"document.querySelector('[data-aip-k=\"{button['k']}\"]')"
-        before = evaluate(pipe, session, f"{state}.getAttribute('aria-pressed')", label)
+        before = evaluate(pipe, session, HERO_STATE, label)
         clicks = evaluate(pipe, session, "window.__aipClicks.length", label)
         press(pipe, session, key)
         time.sleep(0.3)
-        after = evaluate(pipe, session, f"{state}.getAttribute('aria-pressed')", label)
+        after = evaluate(pipe, session, HERO_STATE, label)
         new = evaluate(pipe, session, f"window.__aipClicks.slice({clicks})", label)
-        expected = None if before is None else ("true" if not button["pause"] else ("false" if before == "true" else "true"))
-        if button["k"] not in new or (expected is not None and after != expected):
-            problems.append(f"{label}: {name} did not respond to {key[1]} (aria-pressed {before!r} -> {after!r})")
+        if button["k"] not in new:
+            problems.append(f"{label}: {name} did not respond to {key[1]} (no click)")
+            continue
+        if button["pause"]:
+            want = "false" if before["pressed"][button["k"]] == "true" else "true"
+            if after["pressed"][button["k"]] != want:
+                problems.append(f"{label}: {name}: {key[1]} left aria-pressed {after['pressed'][button['k']]!r}, needs {want!r}")
+        else:
+            others = [b["k"] for b in picks if b["k"] != button["k"]]
+            if after["pressed"][button["k"]] != "true" or any(after["pressed"][k] != "false" for k in others):
+                problems.append(f"{label}: {name}: {key[1]} did not select it alone (aria-pressed {after['pressed']})")
+            if after["story"] != button["pick"]:
+                problems.append(f"{label}: {name}: {key[1]} shows example {after['story']!r}, needs {button['pick']!r}")
     return problems
 
 
@@ -944,6 +1048,7 @@ def a11y_session(chrome, work):
         session = pipe.call("Target.attachToTarget", {"targetId": target, "flatten": True})["sessionId"]
         pipe.call("Emulation.setDeviceMetricsOverride", A11Y_VIEWPORT, session)
         pipe.call("Emulation.setFocusEmulationEnabled", {"enabled": True}, session)
+        pipe.call("Accessibility.enable", {}, session)
     except InstrumentFailure:
         pipe.close()
         raise
@@ -957,13 +1062,18 @@ def run_a11y_control(chrome, work):
     control.mkdir()
     (control / "index.html").write_text(
         "<!doctype html><html><head><title>aip accessibility control</title>"
-        "<style>.faint { color: #aaa; background: #fff; } a.bare:focus { outline: none; }</style></head><body>"
+        "<style>.faint { color: #aaa; background: #fff; } a.bare:focus { outline: none; }"
+        " a.always { outline: none; box-shadow: 0 0 0 2px #000; }"
+        " a.ring:focus-visible { outline: none; box-shadow: 0 0 0 3px #000; }</style></head><body>"
         "<h1>Control</h1><h3>A skipped level</h3>"
         '<img src="data:image/gif;base64,R0lGODlhAQABAAAAACw=" width="10" height="10">'
         '<svg width="10" height="10"><rect width="10" height="10"/></svg>'
         '<p class="faint">Faint text</p>'
         '<button><svg width="10" height="10" aria-hidden="true"><rect width="10" height="10"/></svg></button>'
-        '<a class="bare" href="#x">A link without a focus ring</a></body></html>')
+        '<button><span style="visibility: hidden">Invisible label</span></button>'
+        '<a class="bare" href="#x">A link without a focus ring</a>'
+        '<a class="always" href="#y">A link whose ring is always there</a>'
+        '<a class="ring" href="#z">A link with a working focus ring</a></body></html>')
     server, origin = serve(control)
     pipe, session = a11y_session(chrome, work)
     try:
@@ -971,12 +1081,19 @@ def run_a11y_control(chrome, work):
     finally:
         pipe.close()
         server.shutdown()
-    missing = [c for c in ("images", "headings", "contrast", "names", "focus") if not found[c]]
-    if missing or len(found["images"]) < 2:
-        raise InstrumentFailure("the accessibility control page's planted faults were not all reported: "
-                                + ", ".join(missing or ["the second image fault"]))
+    expected = {"images": ["no alt attribute", "neither aria-hidden"], "headings": ["h1 is followed by h3"],
+                "contrast": ["Faint text"], "names": ["button: no accessible name", "Invisible label"],
+                "focus": ["without a focus ring", "always there"]}
+    missing = [f"{c}: {needle}" for c, needles in expected.items() for needle in needles
+               if not any(needle in p for p in found[c])]
+    if any("working focus ring" in p for p in found["focus"]):
+        missing.append("the working focus ring was reported as a fault (a false positive)")
+    if missing:
+        raise InstrumentFailure("the accessibility control page's planted faults were not all reported as expected: "
+                                + "; ".join(missing))
     print("site browser check: accessibility control page: a missing alt, an unhidden SVG, a skipped heading level, "
-          "low contrast, an unnamed button and a missing focus indicator, each reported")
+          "low contrast, an unnamed button, a button whose only label is invisible, no focus ring and a ring that is "
+          "always there each reported; a working focus ring passed")
 
 
 def check_a11y(chrome, origin, work, dist, pages):
@@ -984,19 +1101,22 @@ def check_a11y(chrome, origin, work, dist, pages):
     reach and visible focus; on the home page, the hero's controls operated by keyboard."""
     pipe, session = a11y_session(chrome, work)
     found = {c: [] for c in A11Y_CATEGORIES}
-    measured = unmeasured = stops = 0
+    measured = unmeasured = stops = reused = 0
+    seen = {}  # a focus measurement per control signature, across pages
     try:
         for page in pages:
             hero = page == "index.html" and b'class="ether' in (dist / page).read_bytes()
-            page_found, stats = a11y_page(pipe, session, origin + "/" + page, page, hero)
+            page_found, stats = a11y_page(pipe, session, origin + "/" + page, page, hero, seen)
             for c in A11Y_CATEGORIES:
                 found[c] += page_found[c]
             measured, unmeasured, stops = measured + stats["measured"], unmeasured + stats["unmeasured"], stops + stats["stops"]
+            reused += stats["reused"]
     finally:
         pipe.close()
     counts = ", ".join(f"{c} {len(found[c])}" for c in A11Y_CATEGORIES)
     print(f"site browser check: accessibility on {len(pages)} page(s): {measured} text element(s) measured for contrast in "
-          f"the light and dark colour-scheme preferences ({unmeasured} not measurable), {stops} Tab stop(s); findings: {counts}")
+          f"the light and dark colour-scheme preferences ({unmeasured} not measurable), {stops} Tab stop(s) ({stops - reused} "
+          f"focus measurement(s); {reused} identical control(s) in an identical place reused one); findings: {counts}")
     return [p for c in A11Y_CATEGORIES for p in found[c]]
 
 
