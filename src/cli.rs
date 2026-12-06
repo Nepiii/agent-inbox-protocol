@@ -3662,6 +3662,33 @@ mod tests {
         }
     }
 
+    /// A terminal that takes everything until a line containing `marker` is written, and
+    /// fails from then on: that line, its flush and everything after it.
+    struct BreaksAt {
+        marker: &'static str,
+        taken: Vec<u8>,
+        broken: bool,
+    }
+    impl Write for BreaksAt {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if self.broken {
+                return Err(std::io::Error::other("broken"));
+            }
+            self.taken.extend_from_slice(buf);
+            if String::from_utf8_lossy(&self.taken).contains(self.marker) {
+                self.broken = true;
+                return Err(std::io::Error::other("broken"));
+            }
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            if self.broken {
+                return Err(std::io::Error::other("broken"));
+            }
+            Ok(())
+        }
+    }
+
     /// Consent is to what was shown: `approve` or `refuse` of a revision is accepted
     /// only after that exact revision of that reply was shown in full. Listed but not
     /// shown: refused. Shown, then edited: the new revision is not shown yet, refused.
@@ -3837,6 +3864,31 @@ approve 1
         // A display that reached nowhere records nothing, so nothing can be asked.
         broken.answer(Outcome::Review(Box::new(seen)));
         assert!(broken.next().await.is_none(), "decided without a prompt");
+
+        // The full display reached the terminal, but the question did not: the owner's
+        // `y` decides nothing.
+        let mut t = Terminal::new(
+            "held\nshow 1\napprove 1\ny\n".as_bytes(),
+            BreaksAt {
+                marker: "[y/N]",
+                taken: Vec::new(),
+                broken: false,
+            },
+        );
+        assert!(matches!(t.next().await, Some(Command::Summary)));
+        t.answer(Outcome::Summary(vec![summary("req-b1")]));
+        assert!(matches!(t.next().await, Some(Command::Review(_))));
+        t.answer(Outcome::Review(Box::new(review())));
+        assert!(
+            t.shown
+                .contains_key(&(ItemKey::new("pairing-0001", "req-b1"), 7)),
+            "the display did not count"
+        );
+        assert!(
+            !matches!(t.next().await, Some(Command::Approve { .. })),
+            "decided after a question that did not reach the terminal"
+        );
+        assert!(t.out.broken, "the question was never written");
 
         use tokio::io::AsyncWriteExt;
         let (mut t, mut owner, answers) = two_inputs("y\nyes\n");
