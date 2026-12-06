@@ -86,8 +86,10 @@ reasons include, for example, a failed check of the peer's identity or device, a
 unexpected member in the pairing room, and full replay capacity (see Limits). A
 suspended pairing sends and accepts nothing more. The line is printed again at each
 start of `run` for as long as the pairing stays suspended. It contains nothing the peer
-wrote. With `--non-interactive`, the line is written on a best-effort basis, like other
-output there. `peers` is the place to check a pairing's state.
+wrote. Without an owner terminal (`--non-interactive`, or no terminal at all), it
+depends on the output: as text, the line goes to standard output on a best-effort basis,
+like other output there; with `--json`, `run`'s notices are not printed at all, this
+one included. `peers` is the place to check a pairing's state.
 
 ## Driving agent-inbox from an agent or a script
 
