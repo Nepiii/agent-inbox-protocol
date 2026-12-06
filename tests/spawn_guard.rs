@@ -81,13 +81,17 @@ fn a_child_that_keeps_one_of_our_files_is_not_let_through() {
     let file = std::fs::File::create(dir.join("held")).unwrap();
     let _dir_handle = std::fs::File::open(&dir).unwrap();
 
-    // A child that execs at once: settles, and holds nothing of ours afterwards.
-    let child = spawn_guard::spawn(std::process::Command::new("sleep").arg("1")).unwrap();
-    let theirs = std::fs::read_dir(format!("/proc/{}/fd", child.id()))
+    // A child that execs at once settles, and then shares none of our close-on-exec files
+    // (whatever else it inherits from the environment that started this test).
+    let ours = spawn_guard::open_files();
+    let mut child = spawn_guard::spawn(std::process::Command::new("sleep").arg("5")).unwrap();
+    let theirs = spawn_guard::files_of(&child.id().to_string(), false)
         .unwrap()
-        .count();
-    assert!(theirs <= 3, "the child still has {theirs} descriptors");
-    let mut child = child;
+        .expect("the child is running");
+    assert!(
+        theirs.is_disjoint(&ours),
+        "the child still shares our files"
+    );
     child.kill().unwrap();
     child.wait().unwrap();
 
@@ -97,13 +101,20 @@ fn a_child_that_keeps_one_of_our_files_is_not_let_through() {
     quick.wait().unwrap();
 
     // A descriptor of ours that is not close-on-exec (as standard output redirected to a
-    // file is, when the test binary runs as `tests > log`) is inherited on purpose and
-    // stays in the child: it is not waited for, and the start settles.
+    // file is, when the test binary runs as `tests > log`) is inherited on purpose: it is
+    // the only handle to its file here (the close-on-exec original is closed first), it
+    // stays in a child that keeps running, and the start does not wait for it.
     let log = std::fs::File::create(dir.join("log")).unwrap();
     // SAFETY: duplicates a descriptor owned here; `dup` does not set close-on-exec.
     let inherited = unsafe { libc::dup(std::os::fd::AsRawFd::as_raw_fd(&log)) };
     assert!(inherited >= 0);
-    let mut given = spawn_guard::spawn(std::process::Command::new("sleep").arg("1")).unwrap();
+    drop(log);
+    let start = std::time::Instant::now();
+    let mut given = spawn_guard::spawn(std::process::Command::new("sleep").arg("5")).unwrap();
+    assert!(
+        start.elapsed() < Duration::from_secs(1),
+        "the start waited for a descriptor given on purpose"
+    );
     given.kill().unwrap();
     given.wait().unwrap();
     // SAFETY: closes the duplicate made above, owned by nothing else.
@@ -120,4 +131,29 @@ fn a_child_that_keeps_one_of_our_files_is_not_let_through() {
     });
     assert!(started.is_err(), "a child holding our file was let through");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// What the monitor reads from /proc is parsed strictly: a flags line it cannot read, or a
+/// stat line without a state, is not taken as "not close-on-exec" or "exited".
+#[test]
+fn the_monitor_reads_proc_strictly() {
+    assert_eq!(
+        spawn_guard::cloexec_in_fdinfo("pos:\t0\nflags:\t02100002\nmnt_id:\t9\n"),
+        Some(true)
+    );
+    assert_eq!(
+        spawn_guard::cloexec_in_fdinfo("pos:\t0\nflags:\t0100002\n"),
+        Some(false)
+    );
+    for bad in ["", "pos:\t0\n", "flags:\tzz\n", "flags:\n"] {
+        assert_eq!(spawn_guard::cloexec_in_fdinfo(bad), None, "{bad:?}");
+    }
+    assert_eq!(spawn_guard::state_in_stat("12 (sleep) Z 1 12"), Some("Z"));
+    assert_eq!(
+        spawn_guard::state_in_stat("12 (a (b)) c) R 1 12"),
+        Some("R")
+    );
+    for bad in ["", "12 sleep Z 1", "12 (sleep)"] {
+        assert_eq!(spawn_guard::state_in_stat(bad), None, "{bad:?}");
+    }
 }

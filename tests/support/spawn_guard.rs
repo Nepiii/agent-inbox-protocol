@@ -115,11 +115,12 @@ pub fn status(command: &mut Command) -> std::io::Result<ExitStatus> {
 /// lock is held on (an agent's store and a marker store lock a file; an endpoint locks its
 /// directory).
 #[cfg(target_os = "linux")]
-fn open_files() -> std::collections::HashSet<(u64, u64)> {
-    files_of("self", true)
-        .ok()
-        .flatten()
-        .expect("this process's open files cannot be read from /proc")
+pub fn open_files() -> std::collections::HashSet<(u64, u64)> {
+    match files_of("self", true) {
+        Ok(Some(files)) => files,
+        Ok(None) => unreachable!("this process is running"),
+        Err(e) => panic!("this process's open files cannot be read from /proc: {e}"),
+    }
 }
 
 /// The regular files and directories process `pid` has open: `Ok(None)` if it is gone or
@@ -127,7 +128,7 @@ fn open_files() -> std::collections::HashSet<(u64, u64)> {
 /// that is exiting cannot be read for a moment (Linux releases its memory before its files,
 /// and refuses `/proc/<pid>/fd` in between, with EACCES), so the caller tries again.
 #[cfg(target_os = "linux")]
-fn files_of(
+pub fn files_of(
     pid: &str,
     close_on_exec_only: bool,
 ) -> std::io::Result<Option<std::collections::HashSet<(u64, u64)>>> {
@@ -145,8 +146,14 @@ fn files_of(
             Err(e) if gone(&e) => return Ok(None),
             Err(e) => return Err(e),
         };
-        if close_on_exec_only && !close_on_exec(pid, &entry.file_name().to_string_lossy()) {
-            continue;
+        if close_on_exec_only {
+            match close_on_exec(pid, &entry.file_name().to_string_lossy()) {
+                Ok(Some(true)) => {}
+                // Not close-on-exec (given on purpose), or closed meanwhile.
+                Ok(Some(false) | None) => continue,
+                Err(e) if gone(&e) => return Ok(None),
+                Err(e) => return Err(e),
+            }
         }
         match std::fs::metadata(entry.path()) {
             Ok(m) if m.is_file() || m.is_dir() => {
@@ -165,16 +172,36 @@ fn files_of(
 /// Whether descriptor `fd` of `pid` is close-on-exec (`O_CLOEXEC` in its fdinfo flags):
 /// the copies an `exec` closes. Others are given to a child on purpose (its standard
 /// input, output and error, when they are files) and stay. Every lock is opened
-/// close-on-exec. A descriptor closed meanwhile counts as not.
+/// close-on-exec. `Ok(None)`: the descriptor was closed meanwhile. A record that cannot
+/// be read or understood is an error, not a "no".
 #[cfg(target_os = "linux")]
-fn close_on_exec(pid: &str, fd: &str) -> bool {
+fn close_on_exec(pid: &str, fd: &str) -> std::io::Result<Option<bool>> {
+    match std::fs::read_to_string(format!("/proc/{pid}/fdinfo/{fd}")) {
+        Ok(info) => cloexec_in_fdinfo(&info).map(Some).ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("/proc/{pid}/fdinfo/{fd} has no flags line"),
+            )
+        }),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// `O_CLOEXEC` from an fdinfo record (`flags:` in octal), or `None` if it has no such line.
+pub fn cloexec_in_fdinfo(info: &str) -> Option<bool> {
     const O_CLOEXEC: u32 = 0o2000000;
-    std::fs::read_to_string(format!("/proc/{pid}/fdinfo/{fd}")).is_ok_and(|info| {
-        info.lines()
-            .find_map(|l| l.strip_prefix("flags:"))
-            .and_then(|f| u32::from_str_radix(f.trim(), 8).ok())
-            .is_some_and(|flags| flags & O_CLOEXEC != 0)
-    })
+    let flags = info.lines().find_map(|l| l.strip_prefix("flags:"))?;
+    u32::from_str_radix(flags.trim(), 8)
+        .ok()
+        .map(|flags| flags & O_CLOEXEC != 0)
+}
+
+/// The state letter of a `/proc/<pid>/stat` line, or `None` if it is not one. The state
+/// follows the command name, which is in parentheses and may hold spaces and `)`.
+pub fn state_in_stat(stat: &str) -> Option<&str> {
+    let (_, rest) = stat.rsplit_once(')')?;
+    rest.split_whitespace().next()
 }
 
 /// The paths of the child's descriptors that are among `ours`, for the failure message.
@@ -198,16 +225,16 @@ fn shared_paths(pid: &str, ours: &std::collections::HashSet<(u64, u64)>) -> Vec<
         .collect()
 }
 
-/// Whether `pid` has exited (a zombie not yet waited for, or dead): its descriptors are
-/// all closed then, and Linux refuses to list them (EACCES).
+/// Whether `pid` has exited: it is gone, or its state reads Z (a zombie not yet waited
+/// for) or X (dead). Its descriptors are all closed then, and Linux refuses to list a
+/// zombie's (EACCES). Anything else, an unreadable or unexpected state included, is not
+/// proof of exit.
 #[cfg(target_os = "linux")]
 fn exited(pid: &str) -> bool {
-    std::fs::read_to_string(format!("/proc/{pid}/stat")).map_or(true, |stat| {
-        // The state follows the command name, which is in parentheses and may hold spaces.
-        stat.rsplit_once(')')
-            .and_then(|(_, rest)| rest.split_whitespace().next())
-            .is_some_and(|state| matches!(state, "Z" | "X"))
-    })
+    match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+        Ok(stat) => state_in_stat(&stat).is_some_and(|state| matches!(state, "Z" | "X")),
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+    }
 }
 
 /// Waits until the child holds none of `ours` (it has exec'd and closed its copies, or it
