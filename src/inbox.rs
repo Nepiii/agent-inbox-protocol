@@ -1091,6 +1091,70 @@ fn matches_question(fact: &Fact, question: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// Mutation (#49, invariant (c)): a mutated request that is not a request (rejected by
+    /// Request::parse) reaches no rule and no fact, records no marker, and gets the uniform
+    /// refusal.
+    #[test]
+    fn a_mutated_request_that_is_not_one_reaches_no_rule_and_no_fact() {
+        use crate::mutate::{each_case, mutate_value};
+        use std::cell::Cell;
+        struct CountedRules(Cell<usize>);
+        impl Rules for CountedRules {
+            fn lookup(&self, _: &str, _: &str, _: &str) -> Option<Rule> {
+                self.0.set(self.0.get() + 1);
+                None
+            }
+        }
+        struct CountedFacts(Cell<usize>);
+        impl FactSource for CountedFacts {
+            fn facts(&self, _: &str, _: &str) -> Result<Vec<ValidFact>, SourceError> {
+                self.0.set(self.0.get() + 1);
+                Ok(Vec::new())
+            }
+        }
+        let dir = std::env::temp_dir().join(format!("inbox-mut-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut markers = MarkerStore::create(&dir.join("markers.json")).unwrap();
+        let example: Value =
+            serde_json::from_str(include_str!("../docs/spec/v0.1/examples/request.json")).unwrap();
+        let seed = example["content"]["body"]["message"].clone();
+        let now = OffsetDateTime::parse("2030-02-12T10:01:00Z", &Rfc3339).unwrap();
+        let mut checked = 0;
+        each_case(
+            "inbox::Responder (invalid requests)",
+            0xED,
+            std::time::Duration::from_secs(1),
+            |rng, _| {
+                let mutant = mutate_value(rng, &seed);
+                if Request::parse(&mutant).is_some() {
+                    return;
+                }
+                checked += 1;
+                let (rules, facts) = (CountedRules(Cell::new(0)), CountedFacts(Cell::new(0)));
+                let live =
+                    |m: &MarkerStore| m.data.markers.values().map(BTreeMap::len).sum::<usize>();
+                let before = live(&markers);
+                let mut responder = Responder {
+                    facts: &facts,
+                    rules: &rules,
+                    markers: &mut markers,
+                };
+                let handled = responder
+                    .handle("pairing-0001", &mutant, now, "task-mut")
+                    .unwrap();
+                assert!(matches!(handled, Handled::Refuse), "{handled:?}");
+                assert_eq!(
+                    (rules.0.get(), facts.0.get()),
+                    (0, 0),
+                    "a rule or fact was consulted"
+                );
+                assert_eq!(live(&markers), before, "a marker was recorded");
+            },
+        );
+        assert!(checked > 0, "no mutant was an invalid request");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// Mutation (#49): Request::parse never panics, and a request it accepts is within the
     /// wire rules: role, wire times, project, parts and characters (5.1).
