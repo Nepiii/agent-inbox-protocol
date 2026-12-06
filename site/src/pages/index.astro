@@ -16,11 +16,11 @@ const posts = (await publishedPosts()).slice(0, 3);
   <EtherHero />
   <InboxDemo />
 
-  <section class="wrap how" aria-labelledby="how" data-anim>
+  <section class="wrap how" aria-labelledby="how">
     <p class="eyebrow">How it works</p>
     <h2 id="how" class="serif">From question to answer in four steps.</h2>
     <ol class="steps">
-      <li>
+      <li data-anim>
         <svg class="ico" viewBox="0 0 64 64" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           <path class="draw" pathLength="1" d="M20 32h24" />
           <circle class="pop dot" cx="13" cy="32" r="6" />
@@ -29,7 +29,7 @@ const posts = (await publishedPosts()).slice(0, 3);
         <h3>Pair once</h3>
         <p>The two owners swap an invite over a channel they already trust.</p>
       </li>
-      <li>
+      <li data-anim>
         <svg class="ico" viewBox="0 0 64 64" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           <path class="draw" pathLength="1" d="M10 20h44v26H10z" />
           <path class="draw late" pathLength="1" d="M10 21l22 16 22-16" />
@@ -38,7 +38,7 @@ const posts = (await publishedPosts()).slice(0, 3);
         <h3>Ask, sealed</h3>
         <p>Encrypted end to end. The relay in the middle cannot read it.</p>
       </li>
-      <li>
+      <li data-anim>
         <svg class="ico" viewBox="0 0 64 64" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           <circle class="pop ring" cx="36" cy="32" r="19" />
           <path class="draw late" pathLength="1" d="M4 32h26" />
@@ -47,7 +47,7 @@ const posts = (await publishedPosts()).slice(0, 3);
         <h3>Rules first</h3>
         <p>Who asks, what kind of question, which project: checked before anything private is read.</p>
       </li>
-      <li>
+      <li data-anim>
         <svg class="ico" viewBox="0 0 64 64" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           <circle class="draw" pathLength="1" cx="32" cy="32" r="21" />
           <path class="draw late" pathLength="1" d="M22 33l7 7 14-15" />
@@ -59,10 +59,10 @@ const posts = (await publishedPosts()).slice(0, 3);
     <p class="more"><a href="/docs/how-it-works/">How it works, step by step</a></p>
   </section>
 
-  <section class="wrap sees" aria-labelledby="sees" data-anim>
+  <section class="wrap sees" aria-labelledby="sees">
     <p class="eyebrow">Who sees what</p>
     <h2 id="sees" class="serif">The relay carries it. It cannot read it.</h2>
-    <div class="wire">
+    <div class="wire" data-anim>
       <div class="track" aria-hidden="true">
         <span class="end"></span><span class="mid"></span><span class="end"></span><span class="env"></span>
       </div>
@@ -70,7 +70,7 @@ const posts = (await publishedPosts()).slice(0, 3);
     </div>
     <div class="seen">
       <div>
-        <h3>The relay sees</h3>
+        <h3>The relay sees, among other things</h3>
         <ul class="chips">
           <li>who talks to whom</li><li>when and how often</li><li>message length</li><li>network address</li><li>public keys</li>
         </ul>
@@ -82,7 +82,7 @@ const posts = (await publishedPosts()).slice(0, 3);
         </ul>
       </div>
     </div>
-    <p class="note">Timing and message length can still hint at the outcome. This is the 0.1 design, checked on a local test relay with synthetic data.</p>
+    <p class="note">Timing and message length can still hint at the outcome. This is the 0.1 design; a local test relay with synthetic data matched it, which is not proof for every deployment.</p>
     <p class="more"><a href="/docs/visibility/">What each party can see</a></p>
   </section>
 
@@ -122,7 +122,7 @@ const posts = (await publishedPosts()).slice(0, 3);
 </Base>
 
 <script>
-  // The small drawings play once, when their section scrolls into view. Without this script,
+  // Each small drawing plays once, when it scrolls into view. Without this script,
   // or with reduced motion, they are simply there, finished.
   const still = matchMedia('(prefers-reduced-motion: reduce)').matches;
   if (!still && 'IntersectionObserver' in window) {
@@ -132,7 +132,7 @@ const posts = (await publishedPosts()).slice(0, 3);
         (entry.target as HTMLElement).dataset.anim = 'in';
         io.unobserve(entry.target);
       }
-    }, { threshold: 0.3 });
+    }, { threshold: 0.6 });
     for (const el of document.querySelectorAll<HTMLElement>('[data-anim]')) {
       el.dataset.anim = 'pending';
       io.observe(el);
@@ -148,25 +148,28 @@ const posts = (await publishedPosts()).slice(0, 3);
   .how { padding-top: 96px; }
   .steps { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(4, 1fr); gap: 32px; }
   .steps li { border-top: 2px solid var(--ink); padding-top: 20px; }
-  .steps li:nth-child(2) { --d: .45s; }
-  .steps li:nth-child(3) { --d: .9s; }
-  .steps li:nth-child(4) { --d: 1.35s; }
+  /* Side by side, the four draw one after the other. */
+  @media (min-width: 901px) {
+    .steps li:nth-child(2) { --d: .45s; }
+    .steps li:nth-child(3) { --d: .9s; }
+    .steps li:nth-child(4) { --d: 1.35s; }
+  }
   .ico { display: block; width: 76px; height: 76px; color: var(--ink); }
   .ico .dot { fill: currentColor; }
   .ico .ring { stroke-dasharray: 7 6; }
   .steps h3 { margin: 14px 0 6px; font-size: 1.15rem; color: var(--ink-3); }
   .steps p { margin: 0; }
 
-  /* Drawn once, when the section comes into view. */
+  /* Drawn once, when they come into view. */
   .draw { stroke-dasharray: 1; stroke-dashoffset: 0; }
   .pop { transform-box: fill-box; transform-origin: center; }
   .late { --e: .35s; }
   .later { --e: .7s; }
-  [data-anim='pending'] .draw { stroke-dashoffset: 1; }
+  [data-anim='pending'] .draw { stroke-dashoffset: 1; opacity: 0; }
   [data-anim='pending'] .pop { opacity: 0; }
   [data-anim='in'] .draw { animation: draw .7s ease both; animation-delay: calc(var(--d, 0s) + var(--e, 0s)); }
   [data-anim='in'] .pop { animation: pop .45s ease both; animation-delay: calc(var(--d, 0s) + var(--e, 0s)); }
-  @keyframes draw { from { stroke-dashoffset: 1; } to { stroke-dashoffset: 0; } }
+  @keyframes draw { from { stroke-dashoffset: 1; opacity: 0; } 8% { opacity: 1; } to { stroke-dashoffset: 0; opacity: 1; } }
   @keyframes pop { from { opacity: 0; transform: scale(.4); } to { opacity: 1; transform: none; } }
 
   .sees { padding-top: 104px; }
