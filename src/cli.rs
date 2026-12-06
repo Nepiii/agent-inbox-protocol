@@ -3915,7 +3915,12 @@ mod tests {
                 "device null",
             ),
         ] {
-            let dir = std::env::temp_dir().join(format!("reg-{what}-{}", std::process::id()));
+            // The store refuses a linked path, and macOS reaches its temporary directory
+            // through /var -> /private/var, so name the real path.
+            let dir = std::env::temp_dir()
+                .canonicalize()
+                .unwrap()
+                .join(format!("reg-{what}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             let relay = one_answer_relay(answer);
             let refused = init(&dir, &relay, "alice", "DEV", &mut TwoSecrets).await;
