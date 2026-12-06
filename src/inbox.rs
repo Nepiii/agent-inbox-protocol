@@ -1092,6 +1092,61 @@ fn matches_question(fact: &Fact, question: &str) -> bool {
 mod tests {
     use super::*;
 
+    /// Mutation (#49): Request::parse never panics, and a request it accepts is within the
+    /// wire rules: role, wire times, project, parts and characters (5.1).
+    #[test]
+    fn mutated_requests_are_parsed_within_the_rules() {
+        use crate::envelope::{chars_up_to, utc_time};
+        use crate::mutate::{each_case, mutate_value};
+        let example: Value =
+            serde_json::from_str(include_str!("../docs/spec/v0.1/examples/request.json")).unwrap();
+        let seed = example["content"]["body"]["message"].clone();
+        each_case(
+            "inbox::Request::parse",
+            0xE8,
+            std::time::Duration::from_secs(1),
+            |rng, _| {
+                let mutant = mutate_value(rng, &seed);
+                if let Some(request) = Request::parse(&mutant) {
+                    assert_eq!(mutant["role"], "ROLE_USER");
+                    let ext = &mutant["metadata"][REQUEST_EXT];
+                    assert!(utc_time(ext["createdAt"].as_str().unwrap()).is_some());
+                    assert!(utc_time(ext["expiresAt"].as_str().unwrap()).is_some());
+                    assert!(request.project.len() <= MAX_PROJECT_BYTES);
+                    let parts = mutant["parts"].as_array().unwrap();
+                    assert!(parts.len() <= MAX_PARTS);
+                    let chars: usize = parts
+                        .iter()
+                        .map(|p| chars_up_to(p["text"].as_str().unwrap(), MAX_TEXT_CHARS))
+                        .sum();
+                    assert!(chars <= MAX_TEXT_CHARS);
+                }
+            },
+        );
+    }
+
+    /// Mutation (#49): facts are loaded without panic, and every fact loaded is within
+    /// what a reply may carry.
+    #[test]
+    fn mutated_facts_are_loaded_within_the_rules() {
+        use crate::mutate::{each_case, mutate_value};
+        let seed: Value =
+            serde_json::from_str(include_str!("../docs/spec/v0.1/examples/fact.json")).unwrap();
+        each_case(
+            "inbox::load_facts",
+            0xE9,
+            std::time::Duration::from_secs(1),
+            |rng, _| {
+                let (facts, _rejected) = load_facts(&Value::Array(vec![mutate_value(rng, &seed)]));
+                for fact in &facts {
+                    assert!(fact.statement.chars().count() <= MAX_TEXT_CHARS);
+                    assert!(fact.provenance.source.chars().count() <= MAX_SOURCE_CHARS);
+                    assert!(fact.project.len() <= MAX_PROJECT_BYTES);
+                }
+            },
+        );
+    }
+
     /// The parts of an admitted question are kept exactly, with their boundaries, for the
     /// owner's review (A1); matching still uses them joined. Their `Debug` withholds them.
     #[test]

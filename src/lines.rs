@@ -51,6 +51,30 @@ pub fn read_line_within(input: &mut impl BufRead, max: usize) -> std::io::Result
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Mutation (#49): the bounded reader never panics and never returns a line over its
+    /// limit.
+    #[test]
+    fn mutated_input_is_read_within_the_limit() {
+        use crate::mutate::{each_case, mutate_bytes};
+        each_case(
+            "lines::read_line_within",
+            0xE7,
+            std::time::Duration::from_secs(1),
+            |rng, n| {
+                let max = 1 + n % 64;
+                let bytes = mutate_bytes(rng, b"{\"id\":1}\nsecond line\n");
+                let mut input = &bytes[..];
+                for _ in 0..4 {
+                    match read_line_within(&mut input, max).unwrap() {
+                        LineRead::Line(line) => assert!(line.len() <= max),
+                        LineRead::End => break,
+                        _ => {}
+                    }
+                }
+            },
+        );
+    }
     use std::io::{BufReader, Read};
 
     /// An input without end that counts what was taken from it.
