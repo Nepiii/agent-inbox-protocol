@@ -76,9 +76,14 @@ reason; nothing is written until every answer is good:
   copy as one line.
 - It writes no rules or facts for the person. It says where they are (`rules.json`,
   `facts.json`) and that they start empty.
-- If it is interrupted, nothing is left half-made. Init's existing behaviour (a lock and
-  an empty `crypto/` only, removed on failure) is kept, and `setup` runs again from the
-  start.
+- If it is interrupted, nothing is left half-made **on this machine**. Init's existing
+  local behaviour (a lock and an empty `crypto/` only, removed on failure) is kept.
+  The relay account is another matter: `init` registers it before it publishes the
+  identity and writes the configuration. So an interruption after registration can leave
+  that account taken on the relay while the local directory is clean. PR C checks what
+  `init` then does with the same name and password, and documents the recovery it
+  proves (logging in to the reserved account, or choosing another name). It does not
+  claim a relay rollback.
 
 **Not in setup:** choosing or starting a relay; the docs describe the cases.
 
@@ -89,19 +94,26 @@ reason; nothing is written until every answer is good:
 ```
 alice$ cd /home/alice/agent-inbox
 alice$ agent-inbox --dir . pair invite --out invite.aip
-pair: invite written to invite.aip (valid for 60 minutes)
-Send invite.aip to Bob. Then call him and read him this code:
+pair: invite written to /home/alice/agent-inbox/invite.aip (valid for 60 minutes)
+Send that file to Bob. Then call him and read him this code:
   03141 59265 35897 93238 46264
 
 bob$ cd /home/bob/agent-inbox
 bob$ agent-inbox --dir . pair accept invite.aip
+pair: no invite.aip in /home/bob/agent-inbox. Give its full path, for example:
+  agent-inbox --dir . pair accept /home/bob/Downloads/invite.aip
+bob$ agent-inbox --dir . pair accept /home/bob/Downloads/invite.aip
 The code of this invite file: 03141 59265 35897 93238 46264
 Ask Alice to read you the code her agent printed. Same digits? [y/N] y
 pair: accepted Alice's invite (code matched)
-Send acceptance.aip to Alice. Then read her this code:
+pair: acceptance written to /home/bob/agent-inbox/acceptance.aip
+Send that file to Alice. Then read her this code:
   02718 28182 84590 45235 36028
+Next, open a second terminal, keep it open, and run there:
+  cd /home/bob/agent-inbox
+  agent-inbox --dir . run
 
-alice$ agent-inbox --dir . pair confirm acceptance.aip
+alice$ agent-inbox --dir . pair confirm /home/alice/Downloads/acceptance.aip
 The code of this acceptance file: 02718 28182 84590 45235 36028
 Ask Bob to read you the code his agent printed. Same digits? [y/N] y
 pair: paired with @bob:relay.example as pairing-0001 (code matched)
@@ -112,9 +124,22 @@ Next, open a second terminal, keep it open, and run there:
 
 (The digits are illustrations, of π and e.)
 
+An invite that has expired (60 minutes by default) is refused with what to do:
+
+```
+pair: this invite expired at 2030-02-12 11:00 UTC. Ask Alice for a new one.
+In her inbox folder, she runs:
+  agent-inbox --dir . pair invite --out invite.aip
+```
+
+Bob's agent cannot know Alice's directory, so it names her inbox folder in words rather
+than as a path; her own `setup` output gave her that folder's `cd` line.
+
 - **Files, not pastes.** `--out <file>` writes the invite or acceptance to a new file of
-  the owner's only; the file must not exist yet. `pair accept` and `pair confirm` take a
-  file path.
+  the owner's only; the file must not exist yet. The success line gives its absolute
+  path, so that the person can find it to attach. `pair accept` and `pair confirm` take
+  a file path, relative or absolute. A file that is not there is refused with the folder
+  that was looked in and the full-path form of the command.
 - **Files are untrusted.** They travel by any channel the people use (email, chat,
   AirDrop). None of these is assumed to protect integrity, which is why the comparison in
   3b is mandatory.
@@ -129,16 +154,23 @@ carries the room ID that P9 binds, and the invite carries its invite ID and expi
 it must be the sender's, so the code is taken over everything the receiver acts on:
 
 - `code = first 80 bits of SHA-256("aip-0.1 pairing code\0" ‖ kind ‖ "\0" ‖ file bytes)`.
-  `kind` is `invite` or `acceptance`, so an invite's code can never match an acceptance's.
+  `kind` is `invite` or `acceptance`. It separates the digest inputs of the two kinds,
+  but equal truncated outputs remain possible: the receiver also enforces the expected
+  kind when it parses, and never takes a matching code as proof of kind.
 - The receiver reads the file once into a bounded buffer (at most 16 KiB). It computes
   the code over that buffer, then parses the same buffer: strictly, refusing repeated
   keys (5.1 L4) and anything but one JSON object of the right kind. So the bytes compared
   are the bytes acted on.
 
 **How it is shown:**
-- The 80-bit value is written as a fixed-width, 25-digit decimal number (2^80 − 1 has 25
-  digits), with leading zeros, in five groups of five.
-- Tests pin the encoding with golden vectors, including values with leading zeros.
+- The first 10 bytes of the digest are read as one big-endian 80-bit integer. It is
+  written as a fixed-width, 25-digit decimal number (2^80 − 1 has 25 digits), with
+  leading zeros, in five groups of five.
+- Accepted as an answer or as `--code`: exactly 25 ASCII digits, either all together or
+  in the five groups of five separated by single spaces. Anything else is refused as
+  malformed, not compared.
+- Tests pin the conversion and the syntax with golden vectors, including values with
+  leading zeros.
 
 **Who compares what:**
 - The sender's agent prints the code of the file it wrote, and the sender reads it aloud.
@@ -166,6 +198,10 @@ fixed target. P3 still allows Matrix SAS where both people are online.
   the expiry, single use, a fresh room (P9) and binding (B1).
 - Declining does not prevent the same file from being presented again, and the note
   makes no such claim.
+- The no-effects guarantee covers a decline or mismatch **before** the pairing begins.
+  It is not a promise that a failure after the yes (for example, the relay failing while
+  the room is made) rolls back an invite already consumed. Those failures keep today's
+  behaviour, and the person pairs again with a new invite.
 
 **An optional, separate display:** a stable fingerprint of a person's whole pin, the
 same in every pairing, may be shown by `status` for people who want to keep one. It is
@@ -179,16 +215,22 @@ When no owner terminal answers the prompt (standard input, or `--non-interactive
 command requires exactly one of these two, and refuses without one:
 
 - **`--code <25 digits>`.** It is compared exactly as a typed answer is. It means
-  something only when the code reached the automation over a **different channel from
-  the file**. A code taken from the sender's agent over the same channel as the invite
-  verifies nothing, and the docs say so plainly, so that it never reads as security it
-  does not give.
-- **`--trust-channel`.** It says plainly that this pairing's trust rests on the channel
-  the file came through, which must protect integrity (P2), as all pairing did before
-  this decision. The command prints that this is the basis of the pairing.
+  something only when the code came **from the expected sender over a channel that
+  authenticates that sender and protects integrity, independently of the file's
+  channel**. Merely a different channel is not enough. A code taken from the sender's
+  agent over the same channel as the file verifies nothing, and the docs say so plainly,
+  so that it never reads as security it does not give.
+- **`--trust-channel`.** This is an assertion by whoever runs the command that the
+  file's channel itself already authenticates the expected sender and protects integrity
+  (P2), as all pairing did before this decision. The CLI verifies nothing for it. The
+  success line states that basis, `(trusted channel, no code compared)`, and never says
+  a code matched.
 
-There is no silent unverified route, and no flag skips the comparison on the
-interactive path. This is a breaking change before 1.0, and it is accepted. The same PR
+There is no default and no fallback. Neither flag is accepted on the owner-terminal
+path, where the code is always compared aloud.
+
+**Tests:** both flags together, neither flag, each flag alone, and each flag on the
+interactive route (refused). This is a breaking change before 1.0, and it is accepted. The same PR
 updates evaluation 004's harness and the two-machines guide.
 
 ### 3d. A short code instead of a file: not now
@@ -260,9 +302,12 @@ These come from the guide's needs (build-web), so that a person never edits or g
 
 **Each step ends with one stable success line** that the guide can quote word for word:
 - `setup: done, inbox at <the real path>`;
-- `pair: invite written to <file>`;
+- `pair: invite written to <absolute path>`;
 - `pair: accepted <name>'s invite (code matched)`;
-- `pair: paired with <user ID> as pairing-NNNN (code matched)`.
+- `pair: acceptance written to <absolute path>`;
+- `pair: paired with <user ID> as pairing-NNNN (code matched)`;
+- with `--trust-channel`, `(trusted channel, no code compared)` in place of
+  `(code matched)`.
 
 A failure line names the step and the next thing to do.
 
@@ -271,7 +316,23 @@ A failure line names the step and the next thing to do.
 - whether the relay answers (the same `/versions` check, with a 5-second limit);
 - the pairings, each with its peer's user ID and state.
 
-It prints no secret and changes nothing; it takes the store's lock only while it reads.
+It prints no secret and changes nothing. It takes the store's lock only while it reads,
+and it does not reuse the normal store opening as is: that opening's start-up cleanup
+deletes due ciphertext, so `status` opens the store without it.
+
+```
+$ cd /home/alice/agent-inbox
+$ agent-inbox --dir . status
+Passphrase for your inbox's keys (not shown):
+status: inbox at /home/alice/agent-inbox opens (user @alice:relay.example)
+status: relay at http://127.0.0.1:8008 answers
+status: 1 pairing
+  pairing-0001  @bob:relay.example  active
+```
+
+"You're done when `status` shows your pairing as `active`." A suspended pairing shows
+`suspended` and the agent's reason. A relay that does not answer shows
+`status: relay at ... does not answer`, followed by what to check.
 The guide uses it as "you're done when status says ...", and evaluation 006 uses it to
 see where a person got stuck.
 
