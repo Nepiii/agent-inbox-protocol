@@ -16,8 +16,8 @@ use std::{
 };
 
 use common::process::{
-    dev_relay_once, environ_names, listener_pid, net_namespace, relay_pid_under, repo, run_bounded,
-    DevRelay, Running,
+    delete_relay_data, dev_relay_once, environ_names, listener_pid, net_namespace, relay_pid_under,
+    repo, DevRelay, Running,
 };
 
 fn leaf(name: &str) -> PathBuf {
@@ -197,29 +197,44 @@ fn a_running_relay_cannot_be_reset_and_a_stopped_one_can() {
 
 const SYNTHETIC_FAILURE: &str = "a synthetic test failure";
 
-/// The cleanup a dropped relay runs is bounded: a process that does not end in time is
-/// stopped and reaped, and reported as a failure rather than a panic. `sleep` stands in
-/// for a reset that stalls.
+/// The cleanup a dropped relay runs deletes nothing while the name is held, and only a
+/// directory the script made: the same checks as the script's reset, in the test's own
+/// process. A synthetic directory and a lock taken here stand in for a relay that did not
+/// stop.
 #[test]
-fn a_stalled_cleanup_is_stopped_within_its_bound() {
-    let child = common::spawn_guard::spawn(
-        std::process::Command::new("sleep")
-            .arg("60")
-            .stdin(std::process::Stdio::null()),
-    )
-    .unwrap();
-    let pid = child.id();
-    let started = std::time::Instant::now();
-    let result = run_bounded(child, std::time::Duration::from_secs(1));
-    let took = started.elapsed();
-    let why = result.expect_err("a stalled cleanup was reported as done");
-    assert!(why.contains("did not end within"), "{why}");
-    assert!(took < std::time::Duration::from_secs(10), "took {took:?}");
-    // Reaped: no zombie keeps its pid.
-    assert!(
-        !Path::new(&format!("/proc/{pid}")).exists(),
-        "the stopped cleanup was not reaped"
-    );
+fn a_dropped_relay_cleanup_keeps_what_it_may_not_delete() {
+    let n = name("held");
+    let dir = leaf(&n);
+    let lock_path = repo().join(".relay/dev").join(format!("{n}.lock"));
+    // The managed root, as the script makes it.
+    let root = repo().join(".relay/dev");
+    if !root.exists() {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .recursive(true)
+            .create(&root)
+            .unwrap();
+    }
+    private_dir(&dir);
+    std::fs::write(dir.join(".dev-relay"), b"").unwrap();
+    std::fs::write(dir.join("data"), b"synthetic").unwrap();
+    let holder = std::fs::File::create(&lock_path).unwrap();
+    holder.lock().unwrap();
+    // Held: nothing is deleted, and the lock file stays.
+    let why = delete_relay_data(&n).expect_err("deleted while the name was held");
+    assert!(why.contains("still held"), "{why}");
+    assert!(dir.join("data").is_file() && lock_path.is_file());
+    drop(holder);
+    // Not marked as the script's: nothing is deleted, and the lock file stays.
+    std::fs::remove_file(dir.join(".dev-relay")).unwrap();
+    let why = delete_relay_data(&n).expect_err("deleted a directory the script did not make");
+    assert!(why.contains("not made by the script"), "{why}");
+    assert!(dir.join("data").is_file() && lock_path.is_file());
+    // Free and marked: both go.
+    std::fs::write(dir.join(".dev-relay"), b"").unwrap();
+    delete_relay_data(&n).unwrap();
+    assert!(!dir.exists() && !lock_path.exists());
 }
 
 /// A test that ends without `stop` (an early return, a failed assertion) leaves no relay
