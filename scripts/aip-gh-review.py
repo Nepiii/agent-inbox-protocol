@@ -100,15 +100,24 @@ def read_config(path=CONFIG):
     return API, repo
 
 
-def root_only(path, lstat=os.lstat, readlink=os.readlink, owner=0, _depth=0):
-    """Walks the path one component at a time from /, the way the kernel resolves it: every
-    directory must be owned by `owner` (root) with no group or other write; every link must be
-    owned by root, and its target is walked the same way, from its own start, before going on (so
-    every hop and every directory above every hop is checked, not only the first and last).
-    Returns the resolved path. `lstat`, `readlink` and `owner` exist for the tests only."""
-    if _depth > 16:
-        raise Refused(f"the launch chain has too many links: {path}")
+def path_parts(text, absolute):
+    """A path's components, taken literally: no normalisation, and none of '', '.' or '..'
+    (collapsing '..' across a link could skip a component the kernel would use)."""
+    if not isinstance(text, str) or absolute != text.startswith("/"):
+        raise Refused(f"the launch chain has an unexpected path: {text!r}")
+    parts = text.split("/")[1:] if absolute else text.split("/")
+    if not parts or any(p in ("", ".", "..") for p in parts):
+        raise Refused(f"the launch chain has a path with an empty, '.' or '..' component: {text!r}")
+    return parts
 
+
+def root_only(path, lstat=os.lstat, readlink=os.readlink, owner=0):
+    """Walks an absolute path one component at a time from /, the way the kernel resolves it:
+    every directory must be owned by `owner` (root) with no group or other write; every link must
+    be owned by root, and its target, taken literally, is walked the same way (from / if absolute,
+    from the link's directory if relative) before going on. So every hop and every directory above
+    every hop is checked. Paths and targets with '', '.' or '..' components are refused, never
+    normalised. Returns the resolved path. `lstat`, `readlink` and `owner` exist for the tests."""
     def checked(q, link_ok):
         try:
             st = lstat(q)
@@ -119,17 +128,25 @@ def root_only(path, lstat=os.lstat, readlink=os.readlink, owner=0, _depth=0):
             raise Refused(f"the launch chain is not root-controlled: {q}")
         return is_link
 
-    current = Path("/")
-    checked(current, False)
-    for part in Path(os.path.normpath(os.path.abspath(path))).parts[1:]:
-        nxt = current / part
-        if checked(nxt, True):
-            target = readlink(nxt)
-            hop = Path(os.path.normpath(target if os.path.isabs(target) else os.path.join(current, target)))
-            current = root_only(hop, lstat, readlink, owner, _depth + 1)
-        else:
-            current = nxt
-    return current
+    def walk(start, parts, depth):
+        if depth > 16:
+            raise Refused(f"the launch chain has too many links: {path}")
+        current = start
+        for part in parts:
+            nxt = f"{current.rstrip('/')}/{part}"
+            if checked(nxt, True):
+                target = readlink(nxt)
+                if target.startswith("/"):
+                    checked("/", False)
+                    current = walk("/", path_parts(target, True), depth + 1)
+                else:
+                    current = walk(current, path_parts(target, False), depth + 1)
+            else:
+                current = nxt
+        return current
+
+    checked("/", False)
+    return Path(walk("/", path_parts(str(path), True), 0))
 
 
 def trusted_launch(program, environ, lstat=os.lstat, readlink=os.readlink, owner=0):
@@ -137,7 +154,7 @@ def trusted_launch(program, environ, lstat=os.lstat, readlink=os.readlink, owner
     root-owned file (not a link) only root can write. It, its interpreter, sudo, the broker and the
     configuration are root-controlled, every link hop included, and the environment holds nothing
     that acts before Python code runs. All but `program` and `environ` exist for the tests only."""
-    if os.path.normpath(os.path.abspath(program)) != LAUNCHER:
+    if program != LAUNCHER:  # literally: no normalisation of what the caller gave
         raise Refused(f"must be started as {LAUNCHER}, not {program}")
     try:
         st = lstat(LAUNCHER)
@@ -145,7 +162,7 @@ def trusted_launch(program, environ, lstat=os.lstat, readlink=os.readlink, owner
         raise Refused(f"{LAUNCHER} is missing") from None
     if not stat.S_ISREG(st.st_mode) or st.st_uid != owner or st.st_mode & 0o022:
         raise Refused(f"{LAUNCHER} must be a regular root-owned file only root can write, not a link")
-    for path in (LAUNCHER, PYTHON, SUDO, BROKER_PROGRAM, CONFIG):
+    for path in (LAUNCHER, PYTHON, SUDO, BROKER_PROGRAM, str(CONFIG)):
         root_only(path, lstat, readlink, owner)
     clean_environment(environ)
 

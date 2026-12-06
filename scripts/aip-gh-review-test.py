@@ -262,6 +262,12 @@ class LaunchChain(unittest.TestCase):
             "a link owned by another user": ("/usr/bin/python3", {"/usr/bin/python3": (1000, 0, "python3.12")}),
             "a link in a writable directory": ("/drop/aip-gh-review", {"/drop/aip-gh-review": (0, 0, "/usr/local/bin/aip-gh-review")}),
             "a link loop": ("/usr/bin/python3", {"/usr/bin/python3": (0, 0, "/usr/bin/python3")}),
+            # '..' after a link means the parent of the link's target: collapsing it first would
+            # check /usr/bin/python3.12 while the kernel opens /opt/evil/python3.12. Refused.
+            "'..' across a link in a target": ("/usr/bin/python3", {
+                "/usr/bin/python3": (0, 0, "sub/../python3.12"), "/usr/bin/sub": (0, 0, "/opt/evil/dir")}),
+            "'.' in a target": ("/usr/bin/python3", {"/usr/bin/python3": (0, 0, "./python3.12")}),
+            "'..' in the given path": ("/usr/local/../bin/python3.12", None),
             "a missing component": ("/usr/local/bin/missing", None),
         }
         for name, (path, changes) in cases.items():
@@ -284,6 +290,9 @@ class LaunchChain(unittest.TestCase):
                 **TRUSTED, "/usr/bin/python3": (0, 0, "/etc/alternatives/python3"),
                 "/etc/alternatives/python3": (0, 0, "/opt/evil/python3")}, good_env),
             "a loader variable": (review.LAUNCHER, TRUSTED, {**good_env, "LD_PRELOAD": "/tmp/x.so"}),
+            "started as a non-literal path ('.')": ("/usr/local/bin/./aip-gh-review", TRUSTED, good_env),
+            "started as a non-literal path ('//')": ("/usr//local/bin/aip-gh-review", TRUSTED, good_env),
+            "started as a non-literal path ('..')": ("/usr/local/bin/../bin/aip-gh-review", TRUSTED, good_env),
         }
         for name, (program, fs, env) in refusals.items():
             with self.subTest(name), self.assertRaises(review.Refused):
