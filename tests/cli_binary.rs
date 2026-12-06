@@ -1286,6 +1286,26 @@ fn a_changed_pairing_file_is_refused_and_changes_nothing() {
     assert_eq!(status, Some(1), "{err}");
     assert_eq!(state(&bob), before);
 
+    // An output that cannot be written (its folder is missing): refused after the
+    // comparison and before accepting, so nothing is stored and no room is made.
+    let (status, _, err) = attempt(
+        &bob,
+        &[
+            "--non-interactive",
+            "pair",
+            "accept",
+            "invite.aip",
+            "--code",
+            &invite_code,
+            "--out",
+            "missing/acceptance.aip",
+        ],
+    );
+    assert_eq!(status, Some(1), "{err}");
+    assert!(err.contains("nothing was done"), "{err}");
+    assert_eq!(state(&bob), before, "bob's state changed");
+    assert!(!root.join("missing").exists());
+
     // The genuine file with its code: accepted; the acceptance is written next to it.
     let (status, out, err) = attempt(
         &bob,
@@ -1345,6 +1365,13 @@ fn a_changed_pairing_file_is_refused_and_changes_nothing() {
     );
     assert_eq!(status, Some(0), "{err}");
     assert!(out.contains("as pairing-0001 (code matched)"), "{out}");
+
+    // An invite to a place that cannot be written: nothing is issued.
+    let before = state(&alice);
+    let (status, _, err) = attempt(&alice, &["pair", "invite", "--out", "missing/invite.aip"]);
+    assert_eq!(status, Some(1), "{err}");
+    assert!(err.contains("nothing was done"), "{err}");
+    assert_eq!(state(&alice), before);
 
     // An existing file is not replaced, and nothing is issued for it.
     let before = state(&alice);

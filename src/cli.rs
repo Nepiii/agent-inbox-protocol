@@ -777,31 +777,77 @@ pub fn run_next(dir: &Path) -> Vec<String> {
     }
 }
 
-/// Writes a pairing file that must not exist yet, readable by its owner only.
-pub fn write_pairing_file(path: &Path, bytes: &[u8]) -> Result<(), Failure> {
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options.open(path).map_err(|e| {
-        if e.kind() == std::io::ErrorKind::AlreadyExists {
-            Failure::refused(format!(
-                "{} exists already; nothing was written. Give another name with --out",
-                inert(&path.to_string_lossy())
-            ))
-        } else {
-            Failure::refused(format!(
-                "{} cannot be written: {e}",
-                inert(&path.to_string_lossy())
-            ))
+/// A pairing file's place, taken before anything changes state: the file is created
+/// new (never replacing one), empty and readable by its owner only, so that a
+/// destination that cannot be written stops the command before an invite is issued or
+/// a pairing is made. Dropped unfilled (the step after it failed), the empty file is
+/// removed again, if it is still the one made here.
+pub struct ReservedFile {
+    path: PathBuf,
+    file: Option<std::fs::File>,
+}
+
+impl ReservedFile {
+    pub fn reserve(path: &Path) -> Result<Self, Failure> {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
         }
-    })?;
-    file.write_all(bytes)
-        .and_then(|()| file.sync_all())
-        .map_err(|e| Failure::refused(format!("the file cannot be written: {e}")))
+        let file = options.open(path).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::AlreadyExists {
+                Failure::refused(format!(
+                    "{} exists already; nothing was done. Give another name with --out",
+                    inert(&path.to_string_lossy())
+                ))
+            } else {
+                Failure::refused(format!(
+                    "{} cannot be written ({e}); nothing was done",
+                    inert(&path.to_string_lossy())
+                ))
+            }
+        })?;
+        Ok(Self {
+            path: path.to_owned(),
+            file: Some(file),
+        })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Writes the file and keeps it.
+    pub fn fill(mut self, bytes: &[u8]) -> std::io::Result<()> {
+        let mut file = self.file.take().ok_or(std::io::ErrorKind::Other)?;
+        let written = file.write_all(bytes).and_then(|()| file.sync_all());
+        if written.is_err() {
+            // Not kept half-written: put back, so that dropping removes it.
+            self.file = Some(file);
+        }
+        written
+    }
+}
+
+impl Drop for ReservedFile {
+    fn drop(&mut self) {
+        let Some(file) = self.file.take() else {
+            return;
+        };
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let same = match (file.metadata(), std::fs::symlink_metadata(&self.path)) {
+                (Ok(ours), Ok(there)) => ours.dev() == there.dev() && ours.ino() == there.ino(),
+                _ => false,
+            };
+            if same {
+                let _ = std::fs::remove_file(&self.path);
+            }
+        }
+    }
 }
 
 // ---- the live process ------------------------------------------------------------------------
@@ -3456,15 +3502,28 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("invite.aip");
-        write_pairing_file(&path, b"synthetic\n").unwrap();
-        assert_eq!(std::fs::read(&path).unwrap(), b"synthetic\n");
+        let reserved = ReservedFile::reserve(&path).unwrap();
+        // Taken at once, empty and private, before anything else happens.
+        assert_eq!(std::fs::read(&path).unwrap(), b"");
         assert_eq!(
             std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
             0o600
         );
-        let e = write_pairing_file(&path, b"other\n").unwrap_err();
+        reserved.fill(b"synthetic\n").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"synthetic\n");
+        // An existing file is never replaced.
+        let e = ReservedFile::reserve(&path).err().unwrap();
         assert!(e.0.contains("exists already"), "{}", e.0);
         assert_eq!(std::fs::read(&path).unwrap(), b"synthetic\n");
+        // Unfilled (the step after it failed): removed again.
+        let other = dir.join("acceptance.aip");
+        drop(ReservedFile::reserve(&other).unwrap());
+        assert!(!other.exists(), "an empty reserved file was left");
+        // A place that cannot be written: refused, nothing made.
+        let e = ReservedFile::reserve(&dir.join("missing/acceptance.aip"))
+            .err()
+            .unwrap();
+        assert!(e.0.contains("nothing was done"), "{}", e.0);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

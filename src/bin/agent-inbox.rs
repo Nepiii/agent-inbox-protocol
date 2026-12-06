@@ -166,22 +166,24 @@ async fn command(args: &[String], secrets: EnvOrTerminal) -> Result<(), Failure>
         }
         Invocation::PairInvite { minutes, out } => {
             let cwd = std::env::current_dir()?;
-            // An existing file stops the command before anything is asked or opened, so
-            // that no invite is issued for a file that cannot be written.
+            // The file's place is taken before anything is asked or opened: a
+            // destination that cannot be written stops the command before an invite is
+            // issued. If issuing fails, the empty file is removed again.
             let target = out.as_ref().map(|out| cli::absolute(out, &cwd));
-            if let Some(target) = &target {
-                if std::fs::symlink_metadata(target).is_ok() {
-                    return Err(Failure::refused(format!(
-                        "{} exists already; nothing was done. Give another name with --out",
-                        cli::inert_path(target)
-                    )));
-                }
-            }
+            let reserved = target
+                .as_deref()
+                .map(cli::ReservedFile::reserve)
+                .transpose()?;
             let invite = cli::pair_invite(&dir, minutes, &mut secrets).await?;
             let bytes = pairfile::to_file(&invite);
             let code = pairfile::code(Kind::Invite, &bytes);
-            if let Some(target) = &target {
-                cli::write_pairing_file(target, &bytes)?;
+            if let Some(reserved) = reserved {
+                let path = cli::inert_path(reserved.path());
+                reserved.fill(&bytes).map_err(|e| {
+                    Failure::refused(format!(
+                        "an invite was issued, but it could not be written to {path} ({e}). Without its file it cannot be used, and it expires by itself: run pair invite again"
+                    ))
+                })?;
             }
             if mode.json {
                 // `text` is exactly what the code is taken over: pass it on as it is.
@@ -214,24 +216,27 @@ async fn command(args: &[String], secrets: EnvOrTerminal) -> Result<(), Failure>
             let basis =
                 cli::check_pairing(Kind::Invite, &bytes, check, mode, &mut cli::ask_on_terminal)?;
             // A file given in, a file out: by default acceptance.aip next to where the
-            // command is run. Checked before anything is done, so that an existing file
-            // stops the command before the room is made.
+            // command is run. Its place is taken now, after the comparison and before
+            // anything changes state: a destination that cannot be written stops the
+            // command before a pin is stored or a room is made. If accepting fails, the
+            // empty file is removed again.
             let target = out
                 .or_else(|| input.as_ref().map(|_| PathBuf::from("acceptance.aip")))
                 .map(|out| cli::absolute(&out, &cwd));
-            if let Some(target) = &target {
-                if std::fs::symlink_metadata(target).is_ok() {
-                    return Err(Failure::refused(format!(
-                        "{} exists already; nothing was done. Give another name with --out",
-                        cli::inert_path(target)
-                    )));
-                }
-            }
+            let reserved = target
+                .as_deref()
+                .map(cli::ReservedFile::reserve)
+                .transpose()?;
             let (pairing, acceptance) = cli::pair_accept(&dir, &invite, &mut secrets).await?;
             let file = pairfile::to_file(&acceptance);
             let code = pairfile::code(Kind::Acceptance, &file);
-            if let Some(target) = &target {
-                cli::write_pairing_file(target, &file)?;
+            if let Some(reserved) = reserved {
+                let path = cli::inert_path(reserved.path());
+                reserved.fill(&file).map_err(|e| {
+                    Failure::refused(format!(
+                        "{pairing} was made, but its acceptance could not be written to {path} ({e}). Without it the inviter cannot confirm: in run, revoke {pairing}, then pair again"
+                    ))
+                })?;
             }
             if mode.json {
                 let result = serde_json::json!({

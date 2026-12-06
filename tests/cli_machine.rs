@@ -795,6 +795,18 @@ while status is None and time.monotonic() < grace and b"passphrase:" not in seen
         status = st
     else:
         time.sleep(0.05)
+# What the child wrote just before it ended may still be in the terminal: read it.
+while True:
+    r, _, _ = select.select([fd], [], [], 0.2)
+    if not r:
+        break
+    try:
+        chunk = os.read(fd, 4096)
+    except OSError:
+        break
+    if not chunk:
+        break
+    seen += chunk
 if status is None:
     try:
         os.kill(pid, 9)

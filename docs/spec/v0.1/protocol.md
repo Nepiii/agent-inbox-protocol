@@ -179,10 +179,17 @@ Rules:
     object of the expected kind, strictly (5.1 L4).
   - The owners compare the two codes over a channel on which they recognise each other.
   - An agent acts on a received invite or acceptance only after its owner confirms that
-    the codes match. Without an owner at a terminal, it acts only once the expected code
-    is given (it means something only when it came over an independently authenticated
-    channel) or the caller asserts that the file's channel itself protects integrity.
-  - Before that, nothing is stored, sent or signed, and an invite is not consumed.
+    the codes match. Without an owner at a terminal, it acts only on one of two:
+    - the expected code, compared exactly. It counts only when it came from the expected
+      sender over a channel that authenticates that sender and protects integrity,
+      independently of the channel that brought the file; a code that came with the file
+      verifies nothing.
+    - an assertion by the caller that the channel that brought the file itself
+      authenticates the expected sender and protects integrity (P2). Nothing is compared,
+      and the result says so.
+  - Before that, nothing is stored, sent or signed, and an invite is not consumed. An
+    output file is created, new, before anything changes state, so that a destination
+    that cannot be written stops the command first.
 - P3. Owners MAY replace the exchange of fingerprints with Matrix
   [SAS verification](https://spec.matrix.org/v1.19/client-server-api/#short-authentication-string-sas-verification)
   performed by the library; the result is the same pin, and 4.1 applies unchanged.
