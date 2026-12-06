@@ -51,12 +51,12 @@ import Logo from './Logo.astro';
     min-height: min(calc(100svh - 68px), 900px); /* the first screen, below the header */
     display: grid; grid-template-rows: auto minmax(300px, 1fr);
     color: var(--on-ink);
-    background: linear-gradient(180deg, var(--sky-top) 0%, #0a1d66 30%, #1739b8 72%);
+    background: linear-gradient(180deg, var(--sky-top) 0%, #0a1d66 26%, #1739b8 58%, #3f5ccb 100%);
   }
   /* The ground: paper, rising to a curved horizon; it runs on into the page below. */
   .stage { position: relative; margin-top: 34px; }
-  .ground, canvas { position: absolute; inset: 0; width: 100%; height: 100%; clip-path: ellipse(82% 100% at 50% 100%); }
-  .ground { background: var(--paper); }
+  .ground, canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
+  .ground { background: linear-gradient(180deg, rgb(239 228 204 / 0) 0%, var(--paper) 44%); }
   canvas { opacity: 0; transition: opacity .6s ease; }
   .ether[data-ready='true'] canvas { opacity: 1; }
   .mark { position: absolute; inset: 0; display: grid; place-items: center; color: var(--ink); }
@@ -87,7 +87,6 @@ import Logo from './Logo.astro';
 
   @media (max-width: 899px) {
     .ether { grid-template-rows: auto minmax(280px, 38vh); }
-    .ground, canvas { clip-path: ellipse(120% 100% at 50% 100%); }
   }
   @media (prefers-reduced-motion: reduce) {
     canvas { transition: none !important; }

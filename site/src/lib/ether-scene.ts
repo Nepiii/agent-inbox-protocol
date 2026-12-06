@@ -1,25 +1,22 @@
-// The home page's illustration: a paper ground under the ink sky, stippled like a print. Two
-// solid dots are two owners' agents. Ripples spread from the asking one across the whole
-// ground; around the other stands a ring with a single opening (its owner's rules). The ring
-// stops the ripples: behind it the ground stays calm, and inside it only what came through
-// the opening spreads, toward the dot at its centre. That is the protocol in one picture:
-// nothing reaches an owner's facts except through their rules.
-// The ripples spread once, in under four seconds, then the picture rests. After that it only
-// answers the visitor: the rings glide a little with the pointer and the scroll. Reduced
-// motion: the finished picture, still. The host's data-phase is 'intro', then 'rest'.
+// The home page's illustration: paper under the ink sky, stippled like a print. Two solid dots
+// are two owners' agents, and a sheaf of lines runs from one to the other: the connection the
+// protocol sets up between them. The lines leave the asking agent, fan out, and all meet again
+// at the other; dashes travel along them, the way a question does. The straight line between
+// the two is the boldest. Above, the sky dissolves into the paper grain by grain.
+// The lines grow once from the asking agent to the other, in under four seconds, then the
+// picture rests. After that it only answers the visitor: the dashes glide along the lines with
+// the pointer and the scroll. Reduced motion: the finished picture, still. The host's
+// data-phase is 'intro', then 'rest'.
 import {
   BufferAttribute, BufferGeometry, CircleGeometry, Color, Mesh, MeshBasicMaterial, PerspectiveCamera, Points, Scene,
   ShaderMaterial, Vector2, WebGLRenderer,
 } from 'three';
 
 const INTRO = 3.8; // seconds
-const ALICE = new Vector2(-5.6, 1.0);
-const BOB = new Vector2(3.2, -0.4);
-const RING = 3.3;        // radius of Bob's ring
-const GAP = 0.26;        // half-angle of its opening, in radians
-const REACH = 24;        // how far the ripples spread
-const toAlice = ALICE.clone().sub(BOB).normalize();
-const GATE = BOB.clone().addScaledVector(toAlice, RING);
+const ALICE = new Vector2(-5.4, 1.1);
+const BOB = new Vector2(5.0, -0.1);
+const SPAN = 3.9;        // how far the outermost line bows away from the straight one
+const GAP = 0.72;        // distance between two lines, where they are widest apart
 
 function mulberry32(seed: number) {
   return () => {
@@ -37,43 +34,43 @@ const rgb = (hex: string) => [1, 3, 5].map(i => parseInt(hex.slice(i, i + 2), 16
 // much ink the picture wants where it lies: stippling.
 const vertex = /* glsl */ `
   attribute vec2 seed;
-  uniform vec2 alice, bob, gate;
-  uniform float ring, gap, phase, front, pixelRatio, grain;
+  uniform vec2 alice, bob;
+  uniform float span, gap, phase, front, pixelRatio, grain;
   varying float vDark, vFade;
   void main() {
     vec2 p = position.xz;
-    vec2 fromBob = p - bob;
-    float dB = length(fromBob), dA = distance(p, alice);
-    float ink = 0.0, path = dA, dark = 0.0;
-    if (abs(dB - ring) < 0.21) {
-      // The ring itself, solid except for its opening.
-      float across = acos(clamp(dot(fromBob / max(dB, 1e-4), normalize(gate - bob)), -1.0, 1.0));
-      ink = across > gap ? 1.0 : 0.0; dark = 1.0;
-    } else if (dB < ring) {
-      // Inside: only what came through the opening, fading toward the centre.
-      float dG = distance(p, gate);
-      path = distance(alice, gate) + dG;
-      float w = smoothstep(0.3, 0.8, 0.5 + 0.5 * cos(4.4 * path - phase));
-      ink = w / (1.0 + dG * 0.16) * smoothstep(0.7, 1.3, dB) * smoothstep(0.21, 0.6, ring - dB);
-    } else {
-      float w = smoothstep(0.3, 0.8, 0.5 + 0.5 * cos(4.4 * dA - phase));
-      ink = w * mix(1.0, 0.5, smoothstep(3.0, 22.0, dA)) * smoothstep(0.4, 0.9, dA) * smoothstep(0.21, 0.6, dB - ring);
-      // Behind the ring, as seen from where the ripples start, the ground stays calm.
-      vec2 d = (p - alice) / max(dA, 1e-4), m = alice - bob;
-      float b = dot(m, d), disc = b * b - dot(m, m) + ring * ring;
-      if (disc > 0.0 && -b - sqrt(disc) > 0.0 && -b - sqrt(disc) < dA) ink *= 1.0 - 0.95 * smoothstep(0.0, 1.2, disc);
-    }
-    float reveal = 1.0 - smoothstep(front - 1.4, front, path);
-    // A little grain everywhere, as on paper; ink where the picture wants it.
-    float want = 0.035 + 0.965 * ink * reveal;
+    vec2 a = p - alice, b = p - bob;
+    float dA = length(a), dB = length(b);
+    // Every circle through both agents is one line of the sheaf. bow: how far the one through
+    // this grain swings away from the straight line. along: 0 at the asking agent, 1 at the other.
+    float angle = acos(clamp(dot(a, b) / max(dA * dB, 1e-4), -1.0, 1.0));
+    float bow = 0.5 * distance(alice, bob) * cos(0.5 * angle) / max(sin(0.5 * angle), 1e-3);
+    float along = dA / max(dA + dB, 1e-4);
+    float line = smoothstep(0.34, 0.74, 0.5 + 0.5 * cos(6.2832 * bow / gap));
+    float dash = 0.68 + 0.32 * smoothstep(0.25, 0.75, 0.5 + 0.5 * cos(34.0 * along - phase));
+    float dark = 1.0 - smoothstep(0.12, 0.3, bow);
+    float ink = line * mix(dash, 1.0, dark) * (1.0 - smoothstep(span - 1.3, span, bow))
+      * smoothstep(0.35, 0.8, dA) * smoothstep(0.35, 0.8, dB);
+    float reveal = 1.0 - smoothstep(front - 0.1, front, along);
     vec4 mv = modelViewMatrix * vec4(position, 1.0);
     gl_Position = projectionMatrix * mv;
-    float size = seed.x < want ? (1.5 + 1.7 * seed.y + dark * 1.1) * grain * pixelRatio * (15.0 / -mv.z) : 0.0;
+    float height = gl_Position.y / gl_Position.w;
+    // A little grain everywhere, as on paper; ink where the picture wants it. Far away the
+    // ground gives way to the sky.
+    float want = (0.035 + 0.965 * ink * reveal) * (1.0 - smoothstep(0.45, 0.8, height));
+    float size = seed.x < want
+      ? (1.5 + 1.7 * seed.y + dark * ink * 0.9) * grain * pixelRatio * (15.0 / -mv.z) : 0.0;
+    if (position.y > 0.5) {
+      // A grain of the sky: placed on the frame itself, not on the ground.
+      gl_Position = vec4(position.x, position.z, 0.0, 1.0);
+      height = 1.0; dark = 0.0; ink = 0.0;
+      size = (1.6 + 2.2 * seed.y) * grain * pixelRatio;
+    }
     if (size <= 0.0) gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
     gl_PointSize = size;
-    vDark = dark;
+    vDark = dark * step(0.5, ink);
     // Dissolve into the page at the bottom edge.
-    vFade = smoothstep(-1.0, -0.72, gl_Position.y / gl_Position.w);
+    vFade = smoothstep(-1.0, -0.72, height);
   }
 `;
 const fragment = /* glsl */ `
@@ -106,20 +103,28 @@ export function mountEtherScene(host: HTMLElement, canvas: HTMLCanvasElement): E
 
   // The grains: a jittered grid over the ground, wider than any frame.
   const rand = mulberry32(11);
-  const step = small ? 0.14 : 0.095;
+  const step = small ? 0.09 : 0.07;
   const pos: number[] = [], seed: number[] = [];
-  for (let x = -26; x < 26; x += step) {
-    for (let z = -22; z < 10; z += step) {
+  for (let x = -22; x < 22; x += step) {
+    for (let z = -12; z < 9; z += step) {
       pos.push(x + (rand() - 0.5) * step, 0, z + (rand() - 0.5) * step);
       seed.push(rand(), rand());
     }
+  }
+  // The sky's grains: it comes down into the paper grain by grain, thickest just under the
+  // top of the frame and thinning out by the middle.
+  const haze = (v: number) => smooth(v / 0.1) * (1 - smooth((v - 0.08) / 0.36));
+  for (let i = small ? 16000 : 52000; i > 0; i--) {
+    const v = rand() * 0.46;
+    if (rand() > haze(v)) continue;
+    pos.push(rand() * 2 - 1, 1, 1 - 2 * v);
+    seed.push(rand(), rand());
   }
   const geometry = new BufferGeometry();
   geometry.setAttribute('position', new BufferAttribute(new Float32Array(pos), 3));
   geometry.setAttribute('seed', new BufferAttribute(new Float32Array(seed), 2));
   const uniforms = {
-    alice: { value: ALICE }, bob: { value: BOB }, gate: { value: GATE },
-    ring: { value: RING }, gap: { value: GAP }, phase: { value: 0 }, front: { value: 0 },
+    alice: { value: ALICE }, bob: { value: BOB }, span: { value: SPAN }, gap: { value: GAP }, phase: { value: 0 }, front: { value: 0 },
     pixelRatio: { value: 1 }, grain: { value: 1 },
     inkColor: { value: rgb('#1739b8') }, darkColor: { value: rgb('#0a1d66') },
   };
@@ -143,20 +148,19 @@ export function mountEtherScene(host: HTMLElement, canvas: HTMLCanvasElement): E
     scene.add(mesh);
     return mesh;
   };
-  const aliceDot = dot(ALICE, 0.26), bobDot = dot(BOB, 0.38);
-  const arrival = ALICE.distanceTo(GATE) + RING; // the ripples' path to Bob's dot
+  const aliceDot = dot(ALICE, 0.3), bobDot = dot(BOB, 0.3);
 
-  // phase: where the rings stand. It follows the pointer and the scroll, eased.
+  // phase: where the dashes stand along the lines. It follows the pointer and the scroll, eased.
   let phase = 0, wantPhase = 0, pointer = 0, scrolled = 0;
   let raf = 0, last = 0, clock = still ? INTRO : 0, visible = true, stopped = false;
   const settled = () => clock >= INTRO && Math.abs(wantPhase - phase) < 0.002;
   const draw = () => {
     const k = clamp01(clock / INTRO);
-    const front = REACH * (1 - (1 - k) * (1 - k)) + (k >= 1 ? 99 : 0); // fast at first, slowing
+    const front = 1.12 * (1 - (1 - k) * (1 - k)) + (k >= 1 ? 9 : 0); // fast at first, slowing
     uniforms.front.value = front;
     uniforms.phase.value = phase;
     aliceDot.scale.setScalar(aliceDot.userData.radius * (0.001 + smooth(clock / 0.5)));
-    bobDot.scale.setScalar(bobDot.userData.radius * (0.001 + smooth((front - arrival) / 2)));
+    bobDot.scale.setScalar(bobDot.userData.radius * (0.001 + smooth((front - 0.95) / 0.15)));
     renderer.render(scene, camera);
     const now = clock < INTRO ? 'intro' : 'rest';
     if (host.dataset.phase !== now) host.dataset.phase = now;
@@ -188,9 +192,9 @@ export function mountEtherScene(host: HTMLElement, canvas: HTMLCanvasElement): E
     camera.aspect = w / h;
     // Step back until both agents and the ring fit the frame's width, at the same angle.
     const tan = Math.tan((camera.fov * Math.PI) / 360);
-    const s = Math.max(1, 8.4 / (tan * camera.aspect) / Math.hypot(6.5, 13));
-    camera.position.set(0, 6.5 * s, 12.5 * s);
-    camera.lookAt(0, 0, -0.5 * s);
+    const s = Math.max(0.74, 8.0 / (tan * camera.aspect) / Math.hypot(6.5, 13));
+    camera.position.set(0, 8.6 * s, 11 * s);
+    camera.lookAt(0, 0, 0.2 * s);
     camera.updateProjectionMatrix();
     draw(); // a resize clears the canvas
   };
