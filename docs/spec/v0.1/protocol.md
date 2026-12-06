@@ -86,8 +86,11 @@ Matrix references are to
      again: a retired room is never used again, so its old sessions can never be
      presented to a pairing (B4), and an event in it belongs to no pairing and is not
      admitted. Only a revoked pairing can be retired, and retiring cannot be undone. If
-     the write fails, the agent halts (item 6), and the pairing is still revoked, with
-     its marks, when it is opened again.
+     the write fails, the agent halts (item 6). The state then opens either as it was
+     (the pairing revoked, with its marks) or as retired (its room in the record of
+     used rooms), never as a mix: the new state replaces the old in one step, and only
+     a failure after that step (syncing its directory) leaves it applied. In both
+     states the room stays refused.
   6. If the marks of a pairing are missing, unreadable or cannot be written, the agent
      accepts nothing for that pairing and halts it. A new pairing uses a new room (P9),
      so the old sessions are not accepted for it (B4). The store has one writer at a

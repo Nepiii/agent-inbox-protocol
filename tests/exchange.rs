@@ -4015,8 +4015,9 @@ async fn a_new_session_past_a_pairings_bound_suspends_it_first() {
 }
 
 /// If the suspension at the bound cannot be written, the agent halts as for any failed
-/// write: nothing is handed on. Reopened, the pairing is as it was on disk, and the same
-/// new session suspends it then.
+/// write: nothing is handed on. Here the write fails before the state file is replaced,
+/// so reopened, the pairing is as it was on disk, and the same new session suspends it
+/// then.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_failed_write_of_the_suspension_halts_the_agent() {
     use agent_inbox::agent::MAX_MARKS_PER_PAIRING;
@@ -4218,10 +4219,12 @@ async fn at_the_stores_bound_retiring_old_pairings_recovers() {
     assert_eq!(bob.agent.pairing_state(&pb3), Some(&PairingState::Active));
 }
 
-/// If the retiring write fails, the agent halts; reopened, the pairing is still revoked,
-/// with its marks, and its room is not yet in the record of used rooms.
+/// If the retiring write fails before the state file is replaced (its temporary file
+/// cannot be made), the agent halts; reopened, the pairing is still revoked, with its
+/// marks, and its room is not yet in the record of used rooms. (A failure after the
+/// replacement, syncing the directory, may leave the retirement applied; T4.5.)
 #[tokio::test(flavor = "multi_thread")]
-async fn a_failed_retire_leaves_the_revoked_pairing_as_it_was() {
+async fn a_retire_failing_before_its_write_leaves_the_revoked_pairing() {
     let mut alice = party("retirewrite", "alice").await;
     let mut bob = party("retirewrite", "bob").await;
     let (pa, pb) = pair(&mut alice, &mut bob).await;

@@ -1378,8 +1378,10 @@ impl<T: Transport> Agent<T> {
     /// its room is kept in the record of used rooms, in one write of the state: the room
     /// stays refused for any new pairing (P9), and the capacity its marks took is free
     /// again (T4.7). The pairing ID is not reused. Only a revoked pairing can be retired;
-    /// nothing else changes. If the write fails, the agent halts as for any failed write,
-    /// and the pairing is still revoked, with its marks, when it is opened again.
+    /// nothing else changes. If the write fails, the agent halts as for any failed write.
+    /// Reopened, the state is the old one (still revoked, with its marks) when the write
+    /// failed before replacing the file, and may be the new one (retired) when it failed
+    /// after, syncing the directory; never a mix, and in both the room stays refused.
     pub fn retire(&mut self, pairing_id: &str) -> Result<(), AgentError> {
         if self.halted.load(Ordering::Relaxed) {
             return Err(AgentError::Halted);
