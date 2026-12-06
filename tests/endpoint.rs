@@ -20,6 +20,8 @@ use serde_json::{json, Value};
 
 #[path = "support/bridge.rs"]
 mod bridge_support;
+#[path = "support/spawn_guard.rs"]
+mod spawn_guard;
 
 fn me() -> u32 {
     // SAFETY: `geteuid` has no preconditions and cannot fail.
@@ -123,7 +125,7 @@ fn owner_thread(
 #[test]
 fn one_session_per_connection_and_results_carry_isolation() {
     let dir = dir("sessions");
-    let (endpoint, calls) = Endpoint::serve(&dir, me()).unwrap();
+    let (endpoint, calls) = spawn_guard::quietly(|| Endpoint::serve(&dir, me())).unwrap();
     let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o7777;
     assert_eq!(mode(&dir), 0o700, "made for the owner only");
     assert_eq!(mode(endpoint.socket()) & 0o077, 0);
@@ -170,7 +172,7 @@ fn one_session_per_connection_and_results_carry_isolation() {
 #[test]
 fn with_the_owner_loop_gone_every_call_fails_closed() {
     let dir = dir("gone");
-    let (endpoint, calls) = Endpoint::serve(&dir, me()).unwrap();
+    let (endpoint, calls) = spawn_guard::quietly(|| Endpoint::serve(&dir, me())).unwrap();
     // The owner loop takes the opening, then exits.
     let owner = std::thread::spawn(move || {
         let mut calls = calls;
@@ -196,13 +198,13 @@ fn an_unsafe_directory_is_refused_and_a_stale_socket_replaced() {
     let d = dir("group");
     std::fs::create_dir(&d).unwrap();
     std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o770)).unwrap();
-    assert!(Endpoint::serve(&d, me()).is_err());
+    assert!(spawn_guard::quietly(|| Endpoint::serve(&d, me())).is_err());
     // Something other than its own socket inside.
     let d = dir("foreign");
     std::fs::create_dir(&d).unwrap();
     std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o700)).unwrap();
     std::fs::write(d.join("notes.txt"), "synthetic").unwrap();
-    assert!(Endpoint::serve(&d, me()).is_err());
+    assert!(spawn_guard::quietly(|| Endpoint::serve(&d, me())).is_err());
     assert!(
         d.join("notes.txt").exists(),
         "nothing is deleted but its own socket"
@@ -212,14 +214,14 @@ fn an_unsafe_directory_is_refused_and_a_stale_socket_replaced() {
     std::fs::create_dir(&d).unwrap();
     std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o700)).unwrap();
     std::fs::write(d.join(SOCKET_NAME), "synthetic").unwrap();
-    assert!(Endpoint::serve(&d, me()).is_err());
+    assert!(spawn_guard::quietly(|| Endpoint::serve(&d, me())).is_err());
     // Reached through a link.
     let d = dir("link");
     let real = d.with_file_name("real");
     std::fs::create_dir(&real).unwrap();
     std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o700)).unwrap();
     std::os::unix::fs::symlink(&real, &d).unwrap();
-    assert!(Endpoint::serve(&d, me()).is_err());
+    assert!(spawn_guard::quietly(|| Endpoint::serve(&d, me())).is_err());
     // A parent others can write to is refused by the same rule as a store's parents
     // (`check_above`, unit-tested in src/storedir.rs). It is not rebuilt here: every
     // directory of this checkout lies below a private home directory, which shields it.
@@ -230,7 +232,7 @@ fn an_unsafe_directory_is_refused_and_a_stale_socket_replaced() {
     let socket = d.join(SOCKET_NAME);
     drop(std::os::unix::net::UnixListener::bind(&socket).unwrap());
     assert!(socket.exists());
-    let (second, _calls) = Endpoint::serve(&d, me()).unwrap();
+    let (second, _calls) = spawn_guard::quietly(|| Endpoint::serve(&d, me())).unwrap();
     assert_eq!(second.socket(), socket);
 }
 
@@ -241,8 +243,10 @@ fn a_live_endpoint_is_never_replaced() {
     // No child process may start while this runs (bridge_support::SPAWNING).
     let _serial = bridge_support::spawning();
     let d = dir("collision");
-    let (first, calls) = Endpoint::serve(&d, me()).unwrap();
-    let second = Endpoint::serve(&d, me()).err().unwrap();
+    let (first, calls) = spawn_guard::quietly(|| Endpoint::serve(&d, me())).unwrap();
+    let second = spawn_guard::quietly(|| Endpoint::serve(&d, me()))
+        .err()
+        .unwrap();
     assert!(second.contains("in use"), "{second}");
     let owner = owner_thread(calls);
     let mut c = Client::connect(&first);
@@ -253,7 +257,7 @@ fn a_live_endpoint_is_never_replaced() {
     drop(c);
     // Once it has ended, the directory can be served again.
     drop(first);
-    let (_again, _calls) = Endpoint::serve(&d, me()).unwrap();
+    let (_again, _calls) = spawn_guard::quietly(|| Endpoint::serve(&d, me())).unwrap();
     drop(owner);
 }
 
@@ -263,7 +267,7 @@ fn a_live_endpoint_is_never_replaced() {
 fn sessions_are_bounded() {
     use agent_inbox::endpoint::MAX_SESSIONS;
     let d = dir("bounded");
-    let (endpoint, mut calls) = Endpoint::serve(&d, me()).unwrap();
+    let (endpoint, mut calls) = spawn_guard::quietly(|| Endpoint::serve(&d, me())).unwrap();
     let mut held = Vec::new();
     for _ in 0..MAX_SESSIONS {
         held.push(UnixStream::connect(endpoint.socket()).unwrap());
@@ -291,7 +295,7 @@ fn sessions_are_bounded() {
 #[test]
 fn a_close_while_a_call_waits_is_seen_and_nothing_is_handed_off() {
     let d = dir("close-race");
-    let (endpoint, mut calls) = Endpoint::serve(&d, me()).unwrap();
+    let (endpoint, mut calls) = spawn_guard::quietly(|| Endpoint::serve(&d, me())).unwrap();
     let mut c = Client::connect(&endpoint);
     let AgentRequest::Opened(flag) = calls.blocking_recv().unwrap().request else {
         panic!("no opening");
@@ -328,7 +332,7 @@ fn a_close_while_a_call_waits_is_seen_and_nothing_is_handed_off() {
 #[test]
 fn a_written_final_status_is_confirmed() {
     let d = dir("delivered");
-    let (endpoint, mut calls) = Endpoint::serve(&d, me()).unwrap();
+    let (endpoint, mut calls) = spawn_guard::quietly(|| Endpoint::serve(&d, me())).unwrap();
     let mut c = Client::connect(&endpoint);
     let _opened = calls.blocking_recv().unwrap();
     let answering = std::thread::spawn(move || {
@@ -348,7 +352,9 @@ fn a_written_final_status_is_confirmed() {
 #[test]
 fn another_harness_account_is_not_served_yet() {
     let d = dir("other-uid");
-    let refused = Endpoint::serve(&d, me() + 1).err().unwrap();
+    let refused = spawn_guard::quietly(|| Endpoint::serve(&d, me() + 1))
+        .err()
+        .unwrap();
     assert!(refused.contains("#48"), "{refused}");
     assert!(!d.exists(), "nothing was created");
 }
@@ -491,7 +497,7 @@ fn nothing_is_written_once_the_permission_ends_before_the_write() {
 #[test]
 fn queued_data_is_not_a_close_and_a_close_behind_it_is_seen() {
     let d = dir("queued");
-    let (endpoint, mut calls) = Endpoint::serve(&d, me()).unwrap();
+    let (endpoint, mut calls) = spawn_guard::quietly(|| Endpoint::serve(&d, me())).unwrap();
     let mut c = Client::connect(&endpoint);
     let Some(AgentRequest::Opened(flag)) = recv_within(&mut calls, BOUND).map(|c| c.request) else {
         panic!("no opening");
@@ -693,7 +699,7 @@ fn the_socket_path_bound_is_exact() {
             .len(),
         MAX_SOCKET_PATH
     );
-    let (endpoint, mut calls) = Endpoint::serve(&at, me()).unwrap();
+    let (endpoint, mut calls) = spawn_guard::quietly(|| Endpoint::serve(&at, me())).unwrap();
     assert_eq!(endpoint.socket().as_os_str().len(), MAX_SOCKET_PATH);
     let _c = Client::connect(&endpoint);
     assert!(matches!(
@@ -735,10 +741,13 @@ fn the_temporary_directory_through_its_link_is_refused_and_its_real_path_served(
             .file_type()
             .is_symlink()
     );
-    let refused = Endpoint::serve(&linked.join("a"), me()).err().unwrap();
+    let refused = spawn_guard::quietly(|| Endpoint::serve(&linked.join("a"), me()))
+        .err()
+        .unwrap();
     assert!(refused.contains("link"), "{refused}");
     assert!(!real.join("a").exists(), "made behind the link");
-    let (endpoint, _calls) = Endpoint::serve(&real.join("a"), me()).unwrap();
+    let (endpoint, _calls) =
+        spawn_guard::quietly(|| Endpoint::serve(&real.join("a"), me())).unwrap();
     assert!(endpoint.socket().starts_with("/private/"));
     drop(endpoint);
     let _ = std::fs::remove_dir_all(&real);
@@ -756,18 +765,16 @@ fn the_temporary_directory_through_its_link_is_refused_and_its_real_path_served(
 fn access_control_entries_that_allow_are_refused() {
     let _serial = bridge_support::spawning();
     let chmod = |args: &[&str], path: &std::path::Path| {
-        let done = std::process::Command::new("/bin/chmod")
-            .args(args)
-            .arg(path)
-            .status()
-            .unwrap();
+        let done = spawn_guard::status(
+            std::process::Command::new("/bin/chmod")
+                .args(args)
+                .arg(path),
+        )
+        .unwrap();
         assert!(done.success(), "chmod {args:?} failed");
     };
     let listed = |path: &std::path::Path| {
-        let out = std::process::Command::new("/bin/ls")
-            .arg("-lde")
-            .arg(path)
-            .output()
+        let out = spawn_guard::output(std::process::Command::new("/bin/ls").arg("-lde").arg(path))
             .unwrap();
         assert!(out.status.success());
         String::from_utf8(out.stdout).unwrap()
@@ -782,7 +789,7 @@ fn access_control_entries_that_allow_are_refused() {
     // No list.
     let d = private("acl-none");
     assert!(!listed(&d).contains(" allow ") && !listed(&d).contains(" deny "));
-    drop(Endpoint::serve(&d, me()).unwrap());
+    drop(spawn_guard::quietly(|| Endpoint::serve(&d, me())).unwrap());
 
     // Deny entries only: two, for two principals (`chmod +a` merges entries of the same
     // principal and kind into one).
@@ -790,7 +797,7 @@ fn access_control_entries_that_allow_are_refused() {
     chmod(&["+a", "everyone deny delete"], &d);
     chmod(&["+a", "group:staff deny delete"], &d);
     assert_eq!(listed(&d).matches(" deny ").count(), 2, "{}", listed(&d));
-    let served = Endpoint::serve(&d, me());
+    let served = spawn_guard::quietly(|| Endpoint::serve(&d, me()));
     chmod(&["-N"], &d);
     drop(served.unwrap());
 
@@ -804,7 +811,7 @@ fn access_control_entries_that_allow_are_refused() {
         shown.find(" allow ").unwrap(),
     );
     assert!(deny < allow, "{shown}");
-    let refused = Endpoint::serve(&d, me()).err();
+    let refused = spawn_guard::quietly(|| Endpoint::serve(&d, me())).err();
     chmod(&["-N"], &d);
     let refused = refused.expect("an allow entry after a deny entry was accepted");
     assert!(refused.contains("not deny-only"), "{refused}");
@@ -816,14 +823,14 @@ fn access_control_entries_that_allow_are_refused() {
         &above,
     );
     assert!(listed(&above).contains(" allow "));
-    let refused = Endpoint::serve(&above.join("a"), me()).err();
+    let refused = spawn_guard::quietly(|| Endpoint::serve(&above.join("a"), me())).err();
     let made = above.join("a").exists();
     chmod(&["-N"], &above);
     let refused = refused.expect("an allow entry above was accepted");
     assert!(refused.contains("not deny-only"), "{refused}");
     assert!(!made, "made below a directory that lets others in");
     // Control: the same directory without the entry is served.
-    drop(Endpoint::serve(&above.join("a"), me()).unwrap());
+    drop(spawn_guard::quietly(|| Endpoint::serve(&above.join("a"), me())).unwrap());
 }
 
 /// AR6: the close watcher is set up before a session is admitted. When its setup fails
@@ -849,7 +856,7 @@ fn a_connection_whose_watcher_cannot_be_set_up_is_refused() {
     drop(endpoint);
 
     let d = dir("watch-ok");
-    let (endpoint, mut calls) = Endpoint::serve(&d, me()).unwrap();
+    let (endpoint, mut calls) = spawn_guard::quietly(|| Endpoint::serve(&d, me())).unwrap();
     let _c = Client::connect(&endpoint);
     assert!(matches!(
         recv_within(&mut calls, BOUND).map(|c| c.request),
@@ -950,17 +957,18 @@ fn run_refuses_an_endpoint_path_over_the_bound_before_anything() {
     let fixed = 1 + SOCKET_NAME.len();
     let room = MAX_SOCKET_PATH - base.as_os_str().len() - 1 - fixed;
     let run = |endpoint: &std::path::Path| {
-        let mut child = std::process::Command::new(program())
-            .arg("--dir")
-            .arg(&owner)
-            .args(["run", "--non-interactive", "--agent-endpoint"])
-            .arg(endpoint)
-            .env_clear()
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .unwrap();
+        let mut child = spawn_guard::spawn(
+            std::process::Command::new(program())
+                .arg("--dir")
+                .arg(&owner)
+                .args(["run", "--non-interactive", "--agent-endpoint"])
+                .arg(endpoint)
+                .env_clear()
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped()),
+        )
+        .unwrap();
         let status = wait_within(&mut child, BOUND);
         if status.is_none() {
             let _ = child.kill();
@@ -1034,7 +1042,7 @@ fn a_result_over_the_limit_is_refused_and_the_session_stays_open() {
     let pads = [exact, exact + 1, 0];
 
     let dir = dir("result-limit");
-    let (endpoint, mut calls) = Endpoint::serve(&dir, me()).unwrap();
+    let (endpoint, mut calls) = spawn_guard::quietly(|| Endpoint::serve(&dir, me())).unwrap();
     let owner = std::thread::spawn(move || {
         let mut seen = Vec::new();
         let mut next = pads.iter();

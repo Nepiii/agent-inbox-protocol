@@ -4,6 +4,8 @@
 #![allow(dead_code)]
 
 pub mod process;
+#[path = "../support/spawn_guard.rs"]
+pub mod spawn_guard;
 
 use std::{
     net::TcpListener,
@@ -45,11 +47,11 @@ impl Relay {
         }
         let pid = process::relay_pid_under(self.launcher_pid)
             .expect("the relay process was not found under its launcher");
-        assert!(Command::new("kill")
-            .args(["-TERM", &pid.to_string()])
-            .status()
-            .unwrap()
-            .success());
+        assert!(
+            spawn_guard::status(Command::new("kill").args(["-TERM", &pid.to_string()]))
+                .unwrap()
+                .success()
+        );
         // Waits for the event (the process is gone), not for a time; the bound only
         // turns a hang into a failure.
         let gone = (0..240).any(|_| {
@@ -152,14 +154,15 @@ pub fn start_relay_with_env(name: &str, env: &[(&str, &str)]) -> Relay {
     // Not waited on by design: the relay must outlive this function, and the wrapper
     // ends it once the test process is gone.
     #[allow(clippy::zombie_processes)]
-    let launcher = Command::new("sh")
-        .arg("-c")
-        .arg(wrapped)
-        .envs(env.iter().copied())
-        .current_dir(&dir)
-        .stdin(Stdio::null())
-        .spawn()
-        .unwrap();
+    let launcher = spawn_guard::spawn(
+        Command::new("sh")
+            .arg("-c")
+            .arg(wrapped)
+            .envs(env.iter().copied())
+            .current_dir(&dir)
+            .stdin(Stdio::null()),
+    )
+    .unwrap();
     let launcher_pid = launcher.id();
     let port = match synapse_port {
         Some(port) => port,
@@ -185,16 +188,17 @@ pub fn start_relay_with_env(name: &str, env: &[(&str, &str)]) -> Relay {
     let base = format!("http://127.0.0.1:{port}");
     let ready = (0..120).any(|_| {
         std::thread::sleep(Duration::from_millis(250));
-        Command::new("curl")
-            .args([
-                "-fsS",
-                "-o",
-                "/dev/null",
-                &format!("{base}/_matrix/client/versions"),
-            ])
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success())
+        spawn_guard::status(
+            Command::new("curl")
+                .args([
+                    "-fsS",
+                    "-o",
+                    "/dev/null",
+                    &format!("{base}/_matrix/client/versions"),
+                ])
+                .stderr(Stdio::null()),
+        )
+        .is_ok_and(|s| s.success())
     });
     assert!(
         ready,
@@ -329,14 +333,15 @@ rc_login:
          root: { level: DEBUG, handlers: [console] }\ndisable_existing_loggers: false\n",
     )
     .unwrap();
-    let generated = Command::new(&python)
-        .args(["-m", "synapse.app.homeserver", "--generate-keys", "-c"])
-        .arg(dir.join("homeserver.yaml"))
-        .current_dir(dir)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .unwrap();
+    let generated = spawn_guard::status(
+        Command::new(&python)
+            .args(["-m", "synapse.app.homeserver", "--generate-keys", "-c"])
+            .arg(dir.join("homeserver.yaml"))
+            .current_dir(dir)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null()),
+    )
+    .unwrap();
     assert!(generated.success(), "synapse --generate-keys failed");
     // A developer-machine cross-check only, not sandboxed: not the relay of the evidence.
     format!(
@@ -597,14 +602,14 @@ pub fn passphrase() -> String {
 }
 
 pub async fn open(account: &Account, tap: &Tap, dir: &Path) -> Agent<Tap> {
-    Agent::open(
+    spawn_guard::quietly_async(Agent::open(
         tap.clone(),
         &account.user_id,
         &account.device_id,
         dir,
         &passphrase(),
         Some(&account.password),
-    )
+    ))
     .await
     .unwrap()
 }

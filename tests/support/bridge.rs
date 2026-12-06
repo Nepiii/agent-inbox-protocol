@@ -19,19 +19,10 @@ use serde_json::{json, Value};
 /// How long any one step may take, in wall-clock time.
 pub const BOUND: Duration = Duration::from_secs(20);
 
-/// Held for the whole of each test that starts child processes, and of each test that
-/// needs a file lock released the moment it drops it, so that the two never run at the
-/// same time. A child starts with copies of every open file of this test process, and
-/// its `exec` closes them; that close can finish shortly after `Command::spawn` has
-/// returned. A lock (`flock`) dropped by another test meanwhile stays held by the copy
-/// for that moment, and a test that serves the same directory again at once would see
-/// it in use (seen in about one run in eight of the endpoint suite, never with the
-/// spawning tests left out). Tests run in parallel threads, so they are kept apart.
-pub static SPAWNING: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-/// [`SPAWNING`], also when a test that held it failed.
-pub fn spawning() -> std::sync::MutexGuard<'static, ()> {
-    SPAWNING.lock().unwrap_or_else(|e| e.into_inner())
+/// Held for the whole of a test that must not meet a child's copy of a lock at any
+/// point (the shared guard of tests/support/spawn_guard.rs, re-entrant on one thread).
+pub fn spawning() -> crate::spawn_guard::Held {
+    crate::spawn_guard::hold()
 }
 
 /// The program: `AGENT_INBOX_BIN` (the release program, in scripts/rust-check.sh and
@@ -69,17 +60,18 @@ impl Bridge {
     pub fn start(socket: &Path, owner_uid: u32) -> Bridge {
         // The calling test holds `SPAWNING` (tests/endpoint.rs), or runs in a suite with
         // no lock-release test (tests/owner.rs).
-        let mut child = Command::new(program())
-            .arg("bridge")
-            .arg("--socket")
-            .arg(socket)
-            .args(["--owner-uid", &owner_uid.to_string()])
-            .env_clear()
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
+        let mut child = crate::spawn_guard::spawn(
+            Command::new(program())
+                .arg("bridge")
+                .arg("--socket")
+                .arg(socket)
+                .args(["--owner-uid", &owner_uid.to_string()])
+                .env_clear()
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null()),
+        )
+        .unwrap();
         let output = child.stdout.take().unwrap();
         let (lines_tx, lines) = mpsc::channel();
         // Reads the bridge's output line by line; ends (and so disconnects the channel)

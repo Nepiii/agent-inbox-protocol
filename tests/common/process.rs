@@ -22,7 +22,7 @@ pub fn repo() -> PathBuf {
 /// that one error is retried, a bounded number of times.
 pub fn spawn(command: &mut Command) -> Child {
     for _ in 0..100 {
-        match command.spawn() {
+        match super::spawn_guard::spawn(command) {
             Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy => {
                 std::thread::sleep(Duration::from_millis(20));
             }
@@ -262,9 +262,9 @@ pub fn stop(child: &mut Child, grace: Duration) {
         }
     };
     let term = |child: &Child| {
-        let _ = Command::new("kill")
-            .args(["-TERM", &child.id().to_string()])
-            .status();
+        let _ = super::spawn_guard::status(
+            Command::new("kill").args(["-TERM", &child.id().to_string()]),
+        );
     };
     if ended(child, Duration::ZERO) {
         return;
@@ -363,11 +363,11 @@ impl DevRelay {
     /// deletes its data.
     pub fn stop(mut self) {
         let pid = self.script.child.id().to_string();
-        assert!(Command::new("kill")
-            .args(["-TERM", &pid])
-            .status()
-            .unwrap()
-            .success());
+        assert!(
+            super::spawn_guard::status(Command::new("kill").args(["-TERM", &pid]))
+                .unwrap()
+                .success()
+        );
         let status = wait_exit(&mut self.script.child, "the relay script");
         assert!(status.success(), "the relay script ended with {status}");
         self.script.wait_for(0, "local relay stopped");
@@ -409,10 +409,10 @@ pub fn environ_names(pid: u32) -> Result<Vec<String>, &'static str> {
 
 /// The pid of the process that listens on 127.0.0.1:`port`, from `ss`.
 pub fn listener_pid(port: u16) -> Option<u32> {
-    let out = Command::new("ss")
-        .args(["-Hltnp", &format!("sport = :{port}")])
-        .output()
-        .ok()?;
+    let out = super::spawn_guard::output(
+        Command::new("ss").args(["-Hltnp", &format!("sport = :{port}")]),
+    )
+    .ok()?;
     let text = String::from_utf8_lossy(&out.stdout).into_owned();
     let at = text.find("pid=")? + 4;
     text[at..]
