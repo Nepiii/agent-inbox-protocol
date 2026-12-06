@@ -528,7 +528,7 @@ fn bench(name: &str) -> Bench {
     let owner = Owner::new(
         RuleTable::new(serde_json::from_value(example("rules")).unwrap()).unwrap(),
         MemoryFacts::new(facts).observed(read.clone()),
-        MarkerStore::create(&dir.join("markers.json")).unwrap(),
+        spawn_guard::quietly(|| MarkerStore::create(&dir.join("markers.json"))).unwrap(),
         Alerts::default(),
         Recorder {
             wire: wire.clone(),
@@ -2615,6 +2615,8 @@ async fn an_answer_is_handed_off_only_once_written() {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[path = "support/bridge.rs"]
 mod bridge_support;
+#[path = "support/spawn_guard.rs"]
+mod spawn_guard;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod over_the_socket {
@@ -2653,8 +2655,10 @@ mod over_the_socket {
             n += 1;
             format!("{n:032x}")
         });
-        let (endpoint, calls) =
-            agent_inbox::endpoint::Endpoint::serve(&endpoint_dir(name), me()).unwrap();
+        let (endpoint, calls) = spawn_guard::quietly(|| {
+            agent_inbox::endpoint::Endpoint::serve(&endpoint_dir(name), me())
+        })
+        .unwrap();
         b.owner.serve_agents(requester, me(), calls);
         (b, endpoint)
     }
@@ -2784,19 +2788,21 @@ mod over_the_socket {
                 Arc::new(AtomicBool::new(false)),
             );
             let (r1, r2) = (reached.clone(), release.clone());
-            let (endpoint, calls) = agent_inbox::endpoint::Endpoint::serve_with_write_barrier(
-                &endpoint_dir(case),
-                me(),
-                Arc::new(move |stage: &'static str| {
-                    if stage != pause_at {
-                        return;
-                    }
-                    r1.store(true, SeqCst);
-                    while !r2.load(SeqCst) {
-                        std::thread::sleep(std::time::Duration::from_millis(2));
-                    }
-                }),
-            )
+            let (endpoint, calls) = spawn_guard::quietly(|| {
+                agent_inbox::endpoint::Endpoint::serve_with_write_barrier(
+                    &endpoint_dir(case),
+                    me(),
+                    Arc::new(move |stage: &'static str| {
+                        if stage != pause_at {
+                            return;
+                        }
+                        r1.store(true, SeqCst);
+                        while !r2.load(SeqCst) {
+                            std::thread::sleep(std::time::Duration::from_millis(2));
+                        }
+                    }),
+                )
+            })
             .unwrap();
             b.owner.serve_agents(requester, me(), calls);
             // In the expiry case the grant ends at 10:16, while the write waits.
