@@ -396,6 +396,15 @@ impl LoginOnUse {
             .ok_or(TransportError::NotApproved(
                 "the login answer has no access token",
             ))?;
+        // The session must be this agent's own account and device, as configured: a token
+        // for any other is not used.
+        if answer["user_id"].as_str() != Some(self.user_id.as_str())
+            || answer["device_id"].as_str() != Some(self.device_id.as_str())
+        {
+            return Err(TransportError::NotApproved(
+                "the relay logged in another account or device",
+            ));
+        }
         HttpTransport::new(self.relay.clone(), token)
     }
 }
@@ -508,6 +517,18 @@ pub async fn init(
     ) else {
         return fail("the relay's answer to the registration is incomplete");
     };
+    // The account registered must be the one asked for, on this device, before it is used
+    // or saved: a relay that answers with another account is refused.
+    let asked = ruma::UserId::parse(user_id)
+        .ok()
+        .is_some_and(|id| id.localpart() == user);
+    if !asked
+        || registered["device_id"]
+            .as_str()
+            .is_some_and(|d| d != device_id)
+    {
+        return fail("the relay registered an account or device other than the one asked for");
+    }
     let config = Config {
         relay: relay.to_owned(),
         user_id: user_id.to_owned(),
@@ -3792,6 +3813,120 @@ mod tests {
         }
         assert!(parse(&args("run")).is_err(), "no directory");
         assert!(parse(&args("--dir a run --minutes 5")).is_err());
+    }
+
+    /// A stand-in relay on a loopback port that answers one request with `body` (200),
+    /// after reading its head and body; returns its base address.
+    fn one_answer_relay(body: serde_json::Value) -> String {
+        use std::io::{Read as _, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut seen = Vec::new();
+            let mut byte = [0u8; 1];
+            while !seen.ends_with(b"\r\n\r\n") && stream.read(&mut byte).unwrap_or(0) == 1 {
+                seen.push(byte[0]);
+            }
+            let head = String::from_utf8_lossy(&seen).to_lowercase();
+            let length: usize = head
+                .lines()
+                .find_map(|l| l.strip_prefix("content-length:"))
+                .and_then(|n| n.trim().parse().ok())
+                .unwrap_or(0);
+            let mut rest = vec![0u8; length];
+            let _ = stream.read_exact(&mut rest);
+            let text = body.to_string();
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{text}",
+                text.len()
+            );
+        });
+        format!("http://127.0.0.1:{port}")
+    }
+
+    struct TwoSecrets;
+    impl Secrets for TwoSecrets {
+        fn get(&mut self, _: Secret) -> Result<String, Failure> {
+            Ok("synthetic-secret".into())
+        }
+    }
+
+    /// The account a relay registers must be the one asked for, on the device asked for:
+    /// an answer naming another is refused before anything is saved.
+    #[tokio::test]
+    async fn a_registration_of_another_account_is_refused() {
+        for (answer, what) in [
+            (
+                json!({ "user_id": "@mallory:relay.test", "access_token": "t", "device_id": "DEV" }),
+                "user",
+            ),
+            (
+                json!({ "user_id": "@alice:relay.test", "access_token": "t", "device_id": "OTHER" }),
+                "device",
+            ),
+            (
+                json!({ "user_id": "not a user id", "access_token": "t" }),
+                "malformed",
+            ),
+        ] {
+            let dir = std::env::temp_dir().join(format!("reg-{what}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let relay = one_answer_relay(answer);
+            let refused = init(&dir, &relay, "alice", "DEV", &mut TwoSecrets).await;
+            let Err(Failure(text, _)) = refused else {
+                panic!("{what}: registered")
+            };
+            assert!(
+                text.contains("other than the one asked for"),
+                "{what}: {text}"
+            );
+            assert!(
+                !dir.join("config.json").exists(),
+                "{what}: something was saved"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// A login answered with another account's or device's session is not used.
+    #[tokio::test]
+    async fn a_login_as_another_account_is_refused() {
+        for (answer, what) in [
+            (
+                json!({ "user_id": "@mallory:relay.test", "device_id": "DEV", "access_token": "t" }),
+                "user",
+            ),
+            (
+                json!({ "user_id": "@alice:relay.test", "device_id": "OTHER", "access_token": "t" }),
+                "device",
+            ),
+            (json!({ "access_token": "t" }), "missing"),
+        ] {
+            let config = Config {
+                relay: one_answer_relay(answer),
+                user_id: "@alice:relay.test".into(),
+                device_id: "DEV".into(),
+            };
+            let (transport, slot) = LoginOnUse::new(&config);
+            *slot.lock().unwrap() = Some("synthetic-secret".into());
+            assert!(
+                matches!(transport.login().await, Err(TransportError::NotApproved(_))),
+                "{what}: logged in"
+            );
+        }
+        // Control: this account and device.
+        let config = Config {
+            relay: one_answer_relay(
+                json!({ "user_id": "@alice:relay.test", "device_id": "DEV", "access_token": "t" }),
+            ),
+            user_id: "@alice:relay.test".into(),
+            device_id: "DEV".into(),
+        };
+        let (transport, slot) = LoginOnUse::new(&config);
+        *slot.lock().unwrap() = Some("synthetic-secret".into());
+        assert!(transport.login().await.is_ok());
     }
 
     /// A file that cannot be parsed is reported by name and position, not by content.
