@@ -11,6 +11,9 @@ publish = false
 [features]
 # Exposes `Agent::send_unguarded` to the transport tests. Never enabled in a normal build.
 test-support = []
+# Builds the soak test (tests/soak.rs), which runs for minutes: only scripts/soak.sh
+# enables it. Nothing in the program depends on it.
+soak = []
 
 [[bin]]
 name = "agent-inbox"
@@ -27,6 +30,10 @@ required-features = ["test-support"]
 [[test]]
 name = "cli_machine"
 required-features = ["test-support"]
+
+[[test]]
+name = "soak"
+required-features = ["test-support", "soak"]
 
 [dependencies]
 # Encryption is done only by the matrix-sdk crates (spec T6). Exact pins; evidence and
