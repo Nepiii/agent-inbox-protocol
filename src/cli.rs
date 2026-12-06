@@ -1206,9 +1206,13 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                 match self.shown.get(&(key.clone(), revision)) {
                     Some(&question_shown) if question_shown || !approve => {}
                     _ => {
-                        self.say(
-                            "It changed since it was shown. Nothing was decided. Show it again.",
-                        );
+                        let again = match self.listed.iter().position(|k| *k == key) {
+                            Some(i) => format!("Show it again: show {}", i + 1),
+                            None => "Type held, then show it again from that list.".to_owned(),
+                        };
+                        self.say(format!(
+                            "It changed since it was shown. Nothing was decided. {again}"
+                        ));
                         return None;
                     }
                 }
@@ -1568,7 +1572,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                     let hint = match self.listed.iter().position(|k| *k == review.key) {
                         Some(i) => format!("To send exactly this, type: approve {}", i + 1),
                         None => format!(
-                            "To send exactly this: approve it with revision {} (type held for its number)",
+                            "To send exactly this, type held, then approve its number from that list (revision {}).",
                             review.revision
                         ),
                     };
@@ -3818,7 +3822,8 @@ approve 1
             !matches!(got, Ok(Some(Command::Approve { .. }))),
             "decided a settled reply"
         );
-        assert!(String::from_utf8_lossy(&t.out).contains("It changed since it was shown"));
+        assert!(String::from_utf8_lossy(&t.out)
+            .contains("It changed since it was shown. Nothing was decided. Show it again: show 1"));
     }
 
     /// A question that did not reach the owner's terminal cannot be answered, and a `y`
