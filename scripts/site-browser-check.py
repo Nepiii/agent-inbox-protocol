@@ -47,7 +47,8 @@ transparent (a heuristic); every control has a name in the browser's own accessi
 from the top reaches every control, and focusing each must change pixels around it by at least 3:1
 over at least a 2 px perimeter's area, the same pixels compared focused and unfocused (as WCAG 2.4.13
 measures; pixels an animated canvas changes on its own are excluded). On the home page, the hero
-draws its mark once and then rests (nothing moves on its own, so it has no Pause button), and the
+draws its mark once and then rests (nothing moves on its own, so it has no Pause button: the check
+requires its rest phase within 10 s and then two identical captures of its canvas a second apart), and the
 example below it must offer at least two questions, each a button with aria-pressed "true" or
 "false", operated with real key presses: each one, with Enter or Space, selects itself alone and
 shows itself; each press arrives as a click.
@@ -284,12 +285,13 @@ function showText() {
 window.__aip = {audit, tabbable, focus, hideText, showText, ratio, over};
 return true;
 })()"""
-A11Y_CATEGORIES = ("images", "headings", "contrast", "names", "focus", "keyboard")
+A11Y_CATEGORIES = ("images", "headings", "contrast", "names", "focus", "keyboard", "motion")
 HOME_SCENE = "/_astro/ether-scene"
 PHONE_WIDTH = 390
 REDUCED = ["--force-prefers-reduced-motion"]
 NO_WEBGL = ["--disable-webgl", "--disable-3d-apis"]
 STEPS = 3  # the story cards
+REST_SECONDS = 10  # the hero scene's intro (3.8 s) must have ended by then
 STILL_STEP = "rest"  # the reduced-motion still frame: the finished mark, at rest
 REPO = Path(__file__).resolve().parent.parent
 PROBE_RE = re.compile(r'data-aip-probe="([^"]*)"')
@@ -919,6 +921,8 @@ def a11y_page(pipe, session, url, label, hero):
     if hero and not wait_for(pipe, session, "(() => { const h = document.querySelector('.ether');"
                              " return !h || h.dataset.ready === 'true' || h.dataset.scene === 'none'; })()", label, 40):
         found["keyboard"].append(f"{label}: the hero's scene never drew or gave way to the flat mark")
+    if hero:
+        found["motion"] += hero_rests(pipe, session, label)
     time.sleep(1)
     if evaluate(pipe, session, A11Y_LIB, label) is not True:
         raise InstrumentFailure(f"{label}: the accessibility audit did not install")
@@ -972,6 +976,32 @@ def a11y_page(pipe, session, url, label, hero):
     if hero:
         found["keyboard"] += hero_keys(pipe, session, label, len(targets))
     return found, stats
+
+
+def hero_rests(pipe, session, label):
+    """The hero has no Pause button because nothing in it moves on its own for long (WCAG 2.2.2):
+    a drawn scene must reach its rest phase within REST_SECONDS, and then its canvas must not change
+    by itself: two captures a second apart, with no pointer or scroll input, are identical."""
+    if evaluate(pipe, session, "(document.querySelector('.ether') || {dataset: {}}).dataset.ready", label) != "true":
+        return []  # no scene drawn (no WebGL): nothing moves
+    if not wait_for(pipe, session, "document.querySelector('.ether').dataset.phase === 'rest'", label, REST_SECONDS):
+        return [f"{label}: the hero's scene never came to rest within {REST_SECONDS} s, and the hero has no Pause button"]
+    box = evaluate(pipe, session, "(() => { const c = document.querySelector('.ether canvas'); if (!c) return null;"
+                   " const r = c.getBoundingClientRect(); return [r.left + scrollX, r.top + scrollY, r.width, r.height]; })()",
+                   label)
+    if not box or box[2] < 1 or box[3] < 1:
+        return []
+    clip = {"x": max(0, int(box[0])), "y": max(0, int(box[1])), "width": max(1, int(min(box[2], 1280))),
+            "height": max(1, int(min(box[3], 900)))}
+    time.sleep(0.5)
+    first = capture(pipe, session, clip)
+    time.sleep(1)
+    second = capture(pipe, session, clip)
+    if first[3] != second[3]:
+        changed = sum(1 for i in range(0, len(first[3]), first[2]) if first[3][i:i + 3] != second[3][i:i + 3])
+        return [f"{label}: the hero's scene still moves on its own at rest ({changed} pixel(s) changed in a second, "
+                f"with no input), and the hero has no Pause button"]
+    return []
 
 
 def hero_keys(pipe, session, label, count):

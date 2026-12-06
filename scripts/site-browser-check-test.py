@@ -14,6 +14,14 @@ import time
 from pathlib import Path
 
 CHECK = Path(__file__).resolve().parent / "site-browser-check.py"
+def sub(text, old, new):
+    """text with `old` replaced by `new`; `old` must occur exactly once, or a case would silently
+    test the clean site instead of its fault."""
+    if text.count(old) != 1:
+        raise SystemExit(f"site-browser-check-test: a case's target occurs {text.count(old)} time(s): {old[:60]!r}")
+    return text.replace(old, new)
+
+
 HOME = ('<!doctype html><html><head><title>Home</title><meta name="viewport" content="width=device-width, initial-scale=1">'
         '<link rel="stylesheet" href="/_astro/home.css"></head><body><h1>Home</h1><section class="ether" data-story="0"><ol class="story">'
         + ''.join(f'<li class="card">Step {n}</li>' for n in range(1, 4)) + '</ol>'
@@ -35,7 +43,7 @@ SCENE = (HERO_STATE +"const pick = document.querySelector('[data-pick=\"1\"]'); 
          " const h = document.querySelector('.ether'); const r = matchMedia('(prefers-reduced-motion: reduce)').matches;"
          " const gl = document.createElement('canvas').getContext('webgl');"
          " if (h && gl) { h.dataset.motion = r ? 'reduced' : 'full'; h.dataset.phase = r ? 'rest' : 'intro'; h.dataset.ready = 'true';"
-         " h.classList.add('live'); }\n")
+         " h.classList.add('live'); setTimeout(() => { h.dataset.phase = 'rest'; }, 1000); }\n")
 DOCS = ('<!doctype html><html><head><title>Docs</title></head><body><h1>Docs</h1><div data-docs-search><ol class="results"></ol></div>'
         '<article class="doc"><pre><code>agent-inbox pair invite</code></pre></article>'
         '<script type="module" src="/_astro/docs.js"></script></body></html>')
@@ -61,18 +69,18 @@ CASES = {
     "deferred code not loaded": ({"index.html": '<!doctype html><html><head><title>Home</title></head><body></body></html>'},
                                  1, "deferred scene code was not loaded"),
     "scene that does not draw": ({"_astro/ether-scene.js": "export {};\n"}, 1, "index.html: the sky scene did not draw"),
-    "reduced motion ignored": ({"_astro/ether-scene.js": SCENE.replace("const r = matchMedia", "const r = false && matchMedia")},
+    "reduced motion ignored": ({"_astro/ether-scene.js": sub(SCENE, "const r = matchMedia", "const r = false && matchMedia")},
                                1, "index.html with reduced motion: the sky scene ran with motion 'full'"),
     "page wider than a phone": ({"index.html": HOME.format(body='<div style="width:600px">wide</div>')},
                                 1, "index.html at 390 px: the page's own width was 608 px, not 390"),
-    "story switched without WebGL": ({"_astro/ether-scene.js": SCENE.replace("if (h && gl)", "if (h)")},
+    "story switched without WebGL": ({"_astro/ether-scene.js": sub(SCENE, "if (h && gl)", "if (h)")},
                                   1, "index.html without WebGL: the story switched to the scene although it could not start"),
-    "second example unreadable": ({"_astro/ether-scene.js": SCENE.replace("120 euros", "")},
+    "second example unreadable": ({"_astro/ether-scene.js": sub(SCENE, "120 euros", "")},
                                   1, "the second example, chosen with its button, is not readable on screen"),
-    "choice lost when the scene mounts": ({"_astro/ether-scene.js": SCENE.replace(
+    "choice lost when the scene mounts": ({"_astro/ether-scene.js": sub(SCENE, 
         # Mounted later (as the real scene is, when the page is idle), resetting the story.
-        "h.classList.add('live'); }", "h.classList.add('live'); setTimeout(() => { document.querySelector('.story').innerHTML = "
-        "'<li class=card>Step 1</li><li class=card>Step 2</li><li class=card>Step 3</li>'; }, 1500); }")},
+        "h.classList.add('live');", "h.classList.add('live'); setTimeout(() => { document.querySelector('.story').innerHTML = "
+        "'<li class=card>Step 1</li><li class=card>Step 2</li><li class=card>Step 3</li>'; }, 1500);")},
         1, "index.html with reduced motion: the second example, chosen with its button, is not readable on screen"),
     "cards hidden without WebGL": ({"_astro/home.css": HOME_CSS + ".story li:nth-child(n+2) { display: none; }\n"},
                                    1, "index.html without WebGL: 1 of the 3 story cards are visible"),
@@ -108,12 +116,20 @@ CASES = {
         '<a href="#x" style="outline: none; box-shadow: 0 0 0 2px #000">a link</a>')}, 1, "focus changes nothing visible"),
     # The example: a control only a mouse can use (Enter on a div never arrives as a click), a
     # single question, and questions that do not show which one is selected.
-    "hero control mouse-only": ({"index.html": HOME.format(body="<p>home</p>").replace(
+    "hero control mouse-only": ({"index.html": sub(HOME.format(body="<p>home</p>"), 
         "</section>", '<div role="button" tabindex="0" data-pick="2" aria-pressed="false">Pick</div></section>')},
         1, "did not respond to Enter"),
-    "example with one question": ({"index.html": HOME.format(body="<p>home</p>").replace(
+    "example with one question": ({"index.html": sub(HOME.format(body="<p>home</p>"), 
         '<button data-pick="1" aria-pressed="false">Needs approval</button>', '')}, 1, "question button(s), needs at least two"),
-    "hero selection not shown": ({"_astro/ether-scene.js": SCENE.replace(
+    # The hero has no Pause button, so it must come to rest by itself, and then stay still.
+    "scene that never rests": ({"_astro/ether-scene.js": sub(SCENE, "h.dataset.phase = 'rest'; }, 1000)", "0; }, 1000)")},
+                               1, "never came to rest"),
+    "scene that moves at rest": ({"_astro/ether-scene.js": SCENE + (
+        "const cv = document.createElement('canvas'); cv.width = 200; cv.height = 100;"
+        " document.querySelector('.ether').prepend(cv); const g = cv.getContext('2d'); let n = 0;"
+        " (function f() { g.fillStyle = 'hsl(' + (n++ % 360) + ',80%,50%)'; g.fillRect(0, 0, 200, 100);"
+        " requestAnimationFrame(f); })();\n")}, 1, "still moves on its own at rest"),
+    "hero selection not shown": ({"_astro/ether-scene.js": sub(SCENE, 
         "o.setAttribute('aria-pressed', String(o === b))", "0")}, 1, "did not select it alone"),
 }
 # With the site's own headers (site/headers), as the check runs on the real build: a clean site
