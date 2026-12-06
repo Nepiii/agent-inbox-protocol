@@ -16,8 +16,8 @@ use std::{
 };
 
 use common::process::{
-    dev_relay_once, environ_names, listener_pid, net_namespace, relay_pid_under, repo, DevRelay,
-    Running,
+    dev_relay_once, environ_names, listener_pid, net_namespace, relay_pid_under, repo, run_bounded,
+    DevRelay, Running,
 };
 
 fn leaf(name: &str) -> PathBuf {
@@ -195,6 +195,33 @@ fn a_running_relay_cannot_be_reset_and_a_stopped_one_can() {
     assert!(!dir.exists(), "a stopped relay's data was not deleted");
 }
 
+const SYNTHETIC_FAILURE: &str = "a synthetic test failure";
+
+/// The cleanup a dropped relay runs is bounded: a process that does not end in time is
+/// stopped and reaped, and reported as a failure rather than a panic. `sleep` stands in
+/// for a reset that stalls.
+#[test]
+fn a_stalled_cleanup_is_stopped_within_its_bound() {
+    let child = common::spawn_guard::spawn(
+        std::process::Command::new("sleep")
+            .arg("60")
+            .stdin(std::process::Stdio::null()),
+    )
+    .unwrap();
+    let pid = child.id();
+    let started = std::time::Instant::now();
+    let result = run_bounded(child, std::time::Duration::from_secs(1));
+    let took = started.elapsed();
+    let why = result.expect_err("a stalled cleanup was reported as done");
+    assert!(why.contains("did not end within"), "{why}");
+    assert!(took < std::time::Duration::from_secs(10), "took {took:?}");
+    // Reaped: no zombie keeps its pid.
+    assert!(
+        !Path::new(&format!("/proc/{pid}")).exists(),
+        "the stopped cleanup was not reaped"
+    );
+}
+
 /// A test that ends without `stop` (an early return, a failed assertion) leaves no relay
 /// data behind: dropping the relay stops it and deletes its data, and frees its name.
 #[test]
@@ -206,15 +233,22 @@ fn a_relay_dropped_without_stop_leaves_no_data() {
     drop(relay);
     assert!(!dir.exists(), "a dropped relay's data was left behind");
     // A failing test is the same case: the relay is dropped while the test unwinds.
-    let unwound = std::thread::spawn({
-        let n = n.clone();
-        move || {
-            let _relay = DevRelay::start(&n);
-            panic!("a synthetic test failure");
-        }
-    })
-    .join();
-    assert!(unwound.is_err(), "the synthetic failure did not happen");
+    // It is started and has data first; only the deliberate panic is caught.
+    let relay = DevRelay::start(&n);
+    assert!(
+        dir.join("db").is_dir(),
+        "the second relay has no data to delete"
+    );
+    let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        let _relay = relay;
+        std::panic::panic_any(SYNTHETIC_FAILURE);
+    }));
+    let payload = unwound.expect_err("the synthetic failure did not happen");
+    assert_eq!(
+        payload.downcast_ref::<&str>(),
+        Some(&SYNTHETIC_FAILURE),
+        "another panic than the synthetic failure"
+    );
     assert!(!dir.exists(), "a failed test's relay data was left behind");
     assert!(
         !repo().join(".relay/dev").join(format!("{n}.lock")).exists(),

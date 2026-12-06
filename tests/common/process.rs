@@ -281,6 +281,29 @@ pub fn stop(child: &mut Child, grace: Duration) {
     let _ = child.wait();
 }
 
+/// Waits up to `within` for a cleanup process to end, and never panics: for code that
+/// may run while a test unwinds. A process still running after that is stopped with
+/// [`stop`] and reaped. `Ok` only for a successful exit.
+pub fn run_bounded(mut child: Child, within: Duration) -> Result<(), String> {
+    let end = Instant::now() + within;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => return Ok(()),
+            Ok(Some(status)) => return Err(format!("it ended with {status}")),
+            Ok(None) if Instant::now() < end => std::thread::sleep(Duration::from_millis(50)),
+            Ok(None) => {
+                stop(&mut child, Duration::from_secs(1));
+                return Err(format!("it did not end within {within:?}, and was stopped"));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("its state could not be read: {e}"));
+            }
+        }
+    }
+}
+
 /// Waits for a process to end, with a bound: a hang fails the test instead of the job.
 pub fn wait_exit(child: &mut Child, what: &str) -> ExitStatus {
     let start = Instant::now();
@@ -314,9 +337,10 @@ pub fn dev_relay_once(args: &[&str]) -> (ExitStatus, String) {
 }
 
 /// The relay as the quickstart starts it, under a name of the test's own (its data in
-/// `.relay/dev/<name>/`), stopped by its own Ctrl-C handling. Its data is deleted
-/// whether the test calls [`DevRelay::stop`] or not: a test that ends early (a failed
-/// assertion, or no `stop` at all) leaves no relay data behind.
+/// `.relay/dev/<name>/`), stopped by its own Ctrl-C handling. [`DevRelay::stop`]
+/// deletes its data and asserts that it did. A relay dropped without `stop` (a test
+/// that ends early, by a failed assertion or with no `stop` at all) has its data
+/// deleted on a best-effort, bounded basis, with any failure reported on stderr.
 pub struct DevRelay {
     pub script: Running,
     pub url: String,
@@ -386,18 +410,30 @@ impl Drop for DevRelay {
         // Only if it still runs (after `stop` it does not). The script stops its relay
         // on SIGTERM; it is given a minute for that, and is killed after that.
         stop(&mut self.script.child, Duration::from_secs(60));
-        // Without `stop`, its data is still deleted, through the script's own reset,
-        // which deletes only a directory the script made. This may run while a test
-        // panics, where a second panic would abort the whole test binary, so nothing
-        // here panics and a failed reset is not asserted on; the next start of the
-        // name reuses what is left.
+        // Without `stop`, its data is deleted on a best-effort basis, through the
+        // script's own reset, which deletes only a directory the script made. This may
+        // run while a test panics, where a second panic would abort the whole test
+        // binary, so nothing here panics: the reset gets a bounded time, is stopped
+        // and reaped after it, and a failure is reported on stderr, not asserted on.
+        // The next start of the name reuses whatever is left.
         if !self.reset {
-            let _ = super::spawn_guard::output(
+            let reset = super::spawn_guard::spawn(
                 Command::new(repo().join("scripts/dev-relay.sh"))
                     .args(["--name", &self.name, "reset"])
                     .current_dir(repo())
-                    .stdin(Stdio::null()),
-            );
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null()),
+            )
+            .map_err(|e| format!("could not start: {e}"))
+            .and_then(|child| run_bounded(child, Duration::from_secs(30)));
+            if let Err(why) = reset {
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "--- the data of local relay '{}' was not deleted: {why} ---",
+                    self.name
+                );
+            }
         }
         let _ = std::fs::remove_file(
             repo()
