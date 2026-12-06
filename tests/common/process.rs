@@ -314,11 +314,14 @@ pub fn dev_relay_once(args: &[&str]) -> (ExitStatus, String) {
 }
 
 /// The relay as the quickstart starts it, under a name of the test's own (its data in
-/// `.relay/dev/<name>/`), stopped by its own Ctrl-C handling.
+/// `.relay/dev/<name>/`), stopped by its own Ctrl-C handling. Its data is deleted
+/// whether the test calls [`DevRelay::stop`] or not: a test that ends early (a failed
+/// assertion, or no `stop` at all) leaves no relay data behind.
 pub struct DevRelay {
     pub script: Running,
     pub url: String,
     pub name: String,
+    reset: bool,
 }
 
 impl DevRelay {
@@ -356,6 +359,7 @@ impl DevRelay {
             script,
             url,
             name: name.to_owned(),
+            reset: false,
         }
     }
 
@@ -373,6 +377,7 @@ impl DevRelay {
         self.script.wait_for(0, "local relay stopped");
         let (status, text) = dev_relay_once(&["--name", &self.name, "reset"]);
         assert!(status.success(), "reset after stop failed: {text}");
+        self.reset = true;
     }
 }
 
@@ -381,6 +386,19 @@ impl Drop for DevRelay {
         // Only if it still runs (after `stop` it does not). The script stops its relay
         // on SIGTERM; it is given a minute for that, and is killed after that.
         stop(&mut self.script.child, Duration::from_secs(60));
+        // Without `stop`, its data is still deleted, through the script's own reset,
+        // which deletes only a directory the script made. This may run while a test
+        // panics, where a second panic would abort the whole test binary, so nothing
+        // here panics and a failed reset is not asserted on; the next start of the
+        // name reuses what is left.
+        if !self.reset {
+            let _ = super::spawn_guard::output(
+                Command::new(repo().join("scripts/dev-relay.sh"))
+                    .args(["--name", &self.name, "reset"])
+                    .current_dir(repo())
+                    .stdin(Stdio::null()),
+            );
+        }
         let _ = std::fs::remove_file(
             repo()
                 .join(".relay/dev")

@@ -195,6 +195,33 @@ fn a_running_relay_cannot_be_reset_and_a_stopped_one_can() {
     assert!(!dir.exists(), "a stopped relay's data was not deleted");
 }
 
+/// A test that ends without `stop` (an early return, a failed assertion) leaves no relay
+/// data behind: dropping the relay stops it and deletes its data, and frees its name.
+#[test]
+fn a_relay_dropped_without_stop_leaves_no_data() {
+    let n = name("dropped");
+    let dir = leaf(&n);
+    let relay = DevRelay::start(&n);
+    assert!(dir.join("db").is_dir(), "the relay has no data to delete");
+    drop(relay);
+    assert!(!dir.exists(), "a dropped relay's data was left behind");
+    // A failing test is the same case: the relay is dropped while the test unwinds.
+    let unwound = std::thread::spawn({
+        let n = n.clone();
+        move || {
+            let _relay = DevRelay::start(&n);
+            panic!("a synthetic test failure");
+        }
+    })
+    .join();
+    assert!(unwound.is_err(), "the synthetic failure did not happen");
+    assert!(!dir.exists(), "a failed test's relay data was left behind");
+    assert!(
+        !repo().join(".relay/dev").join(format!("{n}.lock")).exists(),
+        "the name's lock file was left behind"
+    );
+}
+
 /// "local relay stopped" means the relay has ended: a reset right after it is never
 /// refused because the relay in the sandbox still holds the name. Before the stop
 /// waited for that, about one stop in three was followed by a refused reset; five
