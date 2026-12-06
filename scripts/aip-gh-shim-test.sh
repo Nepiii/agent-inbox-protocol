@@ -26,8 +26,10 @@ EOF
 chmod 755 "$work/adapter" "$work/bin/comms-inject"
 sed -e "s#^MAP=.*#MAP=$work/seats#" -e "s#^ADAPTER=.*#ADAPTER=$work/adapter#" "$here/aip-gh-shim.sh" > "$work/shim"
 chmod 755 "$work/shim"
-grep -q "^MAP=$work/seats$" "$work/shim" && grep -q "^ADAPTER=$work/adapter$" "$work/shim" \
-  || { echo "aip-gh-shim self-test: could not point the copy at the test files" >&2; exit 2; }
+if ! grep -q "^MAP=$work/seats$" "$work/shim" || ! grep -q "^ADAPTER=$work/adapter$" "$work/shim"; then
+  echo "aip-gh-shim self-test: could not point the copy at the test files" >&2
+  exit 2
+fi
 
 GOOD='# every seat, explicitly
 product-lead@comms agents
