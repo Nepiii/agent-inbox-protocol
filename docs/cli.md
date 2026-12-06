@@ -80,6 +80,12 @@ its request ID, peer, type and project only. A request refused before your rules
 consulted (malformed, outside its validity, or older than the replay barrier) is shown
 with its peer alone: nothing it contains is shown.
 
+When the agent suspends a pairing, one line says so when it happens: the pairing, the
+agent's reason (a failed check of the peer's identity or device, or full replay
+capacity, see Limits) and what to do. A suspended pairing sends and accepts nothing
+more. The line is printed again at each start of `run` for as long as the pairing stays
+suspended. It contains nothing the peer wrote.
+
 ## Driving agent-inbox from an agent or a script
 
 What `--non-interactive` and `--json` cover, and what is read only at `run`'s terminal:
@@ -464,7 +470,8 @@ the pilot path; the acceptance run does so with the release build.
   listed, also after it is revoked. A peer starts a new session about once a week, or
   every 100 messages. A pairing keeps at most 10,000 of these records, and the store
   20,000 in all. When a peer's new session would pass either bound, that pairing is
-  suspended before anything of it is accepted, and `peers` shows it as suspended.
+  suspended before anything of it is accepted; `run` says so on one line, and `peers`
+  shows it as suspended.
   Questions to it are then not sent, and nothing of it is received. To go on: revoke
   it, `retire` it (and, when the store as a whole is full, retire old revoked
   pairings), and pair again.
