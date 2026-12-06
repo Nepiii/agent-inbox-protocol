@@ -1017,6 +1017,12 @@ pub const RUN_COMMANDS: &[RunCommand] = &[
         about: "revoke a pairing, now",
     },
     RunCommand {
+        name: "retire",
+        args: &["<peer>"],
+        machine: false,
+        about: "retire a revoked pairing: forget its replay marks, refuse its room forever",
+    },
+    RunCommand {
         name: "grant",
         args: &[
             "<peer>",
@@ -1199,6 +1205,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
             ["rules"] => Some(Command::Rules),
             ["peers"] => Some(Command::Peers),
             ["revoke", peer] => Some(Command::Revoke((*peer).to_owned())),
+            ["retire", peer] => Some(Command::Retire((*peer).to_owned())),
             ["grants"] => Some(Command::Grants),
             ["ungrant", grant] => Some(Command::EndGrant((*grant).to_owned())),
             ["grant", peer, minutes, asks, templates] => {

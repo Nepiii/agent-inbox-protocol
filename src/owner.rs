@@ -55,6 +55,9 @@ pub trait Channel: Outbox {
     ) -> impl Future<Output = Result<Vec<Incoming>, String>>;
     /// Revokes a pairing locally, at once.
     fn revoke(&mut self, pairing_id: &str) -> impl Future<Output = Result<(), String>>;
+    /// Retires a revoked pairing (T4.5): its record and replay marks go, its room stays
+    /// refused. Local.
+    fn retire(&mut self, pairing_id: &str) -> Result<(), String>;
     /// Commits a request of this owner to a paired agent. Delivery is the line's. May
     /// be dropped before it finishes; a request committed twice is one request to the
     /// peer (same request ID).
@@ -262,6 +265,8 @@ pub enum Command {
     PutFact(Box<ValidFact>),
     RemoveFact(String),
     Revoke(String),
+    /// Retires a revoked pairing (T4.5).
+    Retire(String),
     /// What a grant would allow, to show the owner before confirming it (agent requester
     /// G1). Nothing is granted.
     PreviewGrant(GrantSpec),
@@ -1553,6 +1558,11 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
                     Err(e) => Outcome::Failed(e),
                 }
             }
+            // Local: only a revoked pairing can be retired, so nothing is held for it.
+            Command::Retire(pairing_id) => match self.channel.retire(&pairing_id) {
+                Ok(()) => Outcome::Done,
+                Err(e) => Outcome::Failed(e),
+            },
             Command::PreviewGrant(spec) => {
                 let active = self.pairing_is_active(&spec.peer);
                 match (
