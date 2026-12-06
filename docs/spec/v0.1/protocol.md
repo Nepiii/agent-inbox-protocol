@@ -169,6 +169,20 @@ Rules:
   credential: knowing an invite does not pair anyone, because step 3 needs the acceptance
   that the owner supplies.
 - P2. The out-of-band channel MUST protect integrity. It need not be confidential.
+- P2a. **A channel that may not protect integrity** (an invite or acceptance sent as a
+  file by email or chat) is made sufficient by a transaction code (Decision 002).
+  - The code is SHA-256("aip-0.1 pairing code\0" ‖ kind ‖ "\0" ‖ the invite's or
+    acceptance's bytes without trailing whitespace), its first 80 bits read big-endian,
+    shown as 25 decimal digits. The kind is `invite` or `acceptance`.
+  - The sender's agent prints the code of what it wrote. The receiver's agent computes it
+    over the bytes it received, at most 16 KiB, and parses those same bytes as one
+    object of the expected kind, strictly (5.1 L4).
+  - The owners compare the two codes over a channel on which they recognise each other.
+  - An agent acts on a received invite or acceptance only after its owner confirms that
+    the codes match. Without an owner at a terminal, it acts only once the expected code
+    is given (it means something only when it came over an independently authenticated
+    channel) or the caller asserts that the file's channel itself protects integrity.
+  - Before that, nothing is stored, sent or signed, and an invite is not consumed.
 - P3. Owners MAY replace the exchange of fingerprints with Matrix
   [SAS verification](https://spec.matrix.org/v1.19/client-server-api/#short-authentication-string-sas-verification)
   performed by the library; the result is the same pin, and 4.1 applies unchanged.

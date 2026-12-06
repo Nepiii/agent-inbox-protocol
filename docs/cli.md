@@ -12,9 +12,13 @@ Spec references: [protocol](spec/v0.1/protocol.md), [threat model](spec/v0.1/thr
 ```
 scripts/dev-relay.sh [--port <n>]                           # the local relay (see below)
 agent-inbox --dir <directory> init --relay http://127.0.0.1:<port> --user <name> [--device <ID>]
-agent-inbox --dir <directory> pair invite [--minutes <n>]   # prints an invite
-agent-inbox --dir <directory> pair accept                   # reads an invite on standard input
-agent-inbox --dir <directory> pair confirm                  # reads an acceptance on standard input
+agent-inbox --dir <directory> pair invite [--minutes <n>] [--out <file>]  # an invite and its code
+agent-inbox --dir <directory> pair accept [<file>] [--out <file>]           # after comparing its code
+agent-inbox --dir <directory> pair confirm [<file>]                         # after comparing its code
+agent-inbox --dir <directory> --non-interactive pair accept [<file>] --code <25 digits>   # scripts (below)
+agent-inbox --dir <directory> --non-interactive pair accept [<file>] --trust-channel      # scripts (below)
+agent-inbox --dir <directory> --non-interactive pair confirm [<file>] --code <25 digits>  # scripts (below)
+agent-inbox --dir <directory> --non-interactive pair confirm [<file>] --trust-channel     # scripts (below)
 agent-inbox --dir <directory> run [--agent-endpoint <dir>]  # the live agent
 agent-inbox bridge --socket <dir>/inbox.sock --owner-uid <n>  # for an AI agent (below)
 ```
@@ -40,13 +44,27 @@ agent-inbox bridge --socket <dir>/inbox.sock --owner-uid <n>  # for an AI agent 
   request. On one machine this is plain HTTP over loopback; across two machines, an SSH tunnel protects the connection between the machines, and on each end it is still plain HTTP (the intended two-machine setup, to be tested by #48)
   ([two machines](two-machines.md)). Use a password made for this
   relay account only, and synthetic data.
-- Pairing: the inviter runs `pair invite` and hands the printed line to the other
-  owner out of band; the other owner runs `pair accept` with it and hands back the
-  printed acceptance; the inviter runs `pair confirm` with that. The pairing becomes
-  active when both run `run`. `pair accept` and `pair confirm` first ask for the line
-  to paste ("Paste the invite, then press Enter:"), and only then for the secrets.
-  Both print `Paired as pairing-NNNN`: that pairing ID is the `<peer>` of the commands
-  inside `run` and of the rules.
+- Pairing, by files (Decision 002):
+  - The inviter runs `pair invite --out invite.aip`. It writes the invite and prints its
+    code, 25 digits in five groups. The inviter sends the file by any channel and reads
+    the code to the other person on a call or in person, never in the message that
+    carried the file: whoever could change the file there could change the code too.
+  - The other person runs `pair accept invite.aip` (the full path if the file is
+    elsewhere, for example in Downloads). It shows the code of the file it received and
+    asks whether it is the same as the one read to them (`Same digits? [y/N]`). Only `y`
+    or `yes` goes on. Before that answer nothing is done: no secret is asked for, no
+    pairing is stored and no room is made. It then writes `acceptance.aip` (or `--out`)
+    and prints that file's code, to read back the same way.
+  - The inviter runs `pair confirm acceptance.aip`, compares that code the same way, and
+    is paired. Declining, or a file that does not match, changes nothing, and the invite
+    stays usable for the genuine acceptance.
+  - Both print `pair: ... as pairing-NNNN (code matched)`: that pairing ID is the
+    `<peer>` of the commands inside `run` and of the rules. The pairing becomes active
+    when both run `run`, which needs a terminal that stays open.
+  - Without a file, `pair accept` and `pair confirm` read standard input; on a terminal
+    they first ask for the line to paste ("Paste the invite, then press Enter:"), and
+    only then for the secrets. A file or input over 16 KiB, or one that is not one JSON
+    object of the expected kind, is refused.
 - `init` and `pair` open the store, do their one thing and exit. They cannot run
   while `run` is running on the same directory (the store has one writer).
 - Rules and facts are the owner's own files, `rules.json` and `facts.json`, read
@@ -109,16 +127,31 @@ stop it.
 
 - **`--non-interactive`** never opens the terminal. A secret that is not in the
   environment is refused at once, by its variable's name (exit code 3), instead of being
-  asked for; `pair accept` and `pair confirm` read their line from standard input without
+  asked for; `pair accept` and `pair confirm` read their file or standard input without
   a prompt.
+- **Pairing without a terminal.** With `--non-interactive` or `--json`, nobody is there
+  to compare the code aloud, so `pair accept` and `pair confirm` need exactly one of:
+  - `--code <25 digits>`: the code the sender's agent printed, compared exactly. It means
+    something only when it came from the expected sender over a channel that
+    authenticates them and protects integrity, independently of the channel that brought
+    the file. A code passed along with the file, over the same channel, verifies nothing.
+  - `--trust-channel`: an assertion by whoever runs the command that the channel that
+    brought the file already authenticates the sender and protects integrity (protocol
+    P2). Nothing is compared, and the success line says `(trusted channel, no code
+    compared)`.
+
+  Neither is accepted at a terminal, where the code is always compared aloud. Without
+  one, the command is refused.
 - **`--json`** prints the result as one JSON object on standard output and nothing else
-  there: `init` gives `userId`, `deviceId` and `relay`; `pair invite` gives `invite`;
-  `pair accept` gives `pairing` and `acceptance`; `pair confirm` gives `pairing`. A failure
-  is one JSON object on standard error, `{"error": …, "exit": …}`, and never contains a
-  secret. `invite` and `acceptance` are JSON objects: give each to the other side's
-  `pair accept` or `pair confirm` as one line of compact JSON on standard input (in
-  Python, `json.dumps(result["invite"])`). A line longer than 64 KiB, or one that is not
-  text, is refused without reading further; a real one is under 1 KiB.
+  there: `init` gives `userId`, `deviceId` and `relay`; `pair invite` gives `invite`,
+  `text`, `code` and `file`; `pair accept` gives `pairing`, `acceptance`, `text`, `code`,
+  `file` and `basis`; `pair confirm` gives `pairing` and `basis`. A failure is one JSON
+  object on standard error, `{"error": …, "exit": …}`, and never contains a secret.
+  `text` is exactly what the `code` is taken over: give it as it is to the other side's
+  `pair accept` or `pair confirm` (on standard input, or as a file), not a re-encoding of
+  the `invite` or `acceptance` object, which would have another code. `file` is the
+  path written with `--out` (or `acceptance.aip`), or `null`; `basis` is `code` or
+  `trusted-channel`.
 - **A failed `init`** can leave a partial owner directory behind: start again in a new,
   empty one. A user name the relay already has (from an earlier attempt, for example)
   is refused as `this user name is already taken on this relay: choose another --user`;

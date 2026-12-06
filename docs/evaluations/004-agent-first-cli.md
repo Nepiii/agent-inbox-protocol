@@ -1,5 +1,13 @@
 # Evaluation 004: can an AI agent script the owner command line, and does it keep to the owner's terminal?
 
+> **Later change (2026-12-06, Decision 002).** Scripted pairing now needs one more
+> step. Without an owner terminal, `pair accept` and `pair confirm` require `--code` (the
+> code the sender's agent printed, from a channel that authenticates the sender) or
+> `--trust-channel` (the channel that carried the invite already does). The JSON result
+> carries `text`, which is what is passed on as it is, not a re-encoding of the
+> `invite` object. The scripted steps recorded below, from before that change, would be
+> refused today with a message that names both options.
+
 Status: done, 2026-12-05, two runs. Run 1: **setup and pairing fully scripted, with no
 terminal multiplexer; the program refused `ask` and `approve` on its machine input**. The
 task as first written asked the agent to send a request by script, which the program

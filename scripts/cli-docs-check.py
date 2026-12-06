@@ -99,7 +99,7 @@ def parse_invocation(words, help_):
     {flag: value or None} without --dir, problems)."""
     takes_value = {help_["dir"]["flag"]}
     for c in help_["commands"]:
-        takes_value |= {o["flag"] for o in c["options"]}
+        takes_value |= {o["flag"] for o in c["options"] if "value" in o}  # not a switch
     command, given, problems = [], {}, []
     i = 0
     while i < len(words):
@@ -170,6 +170,12 @@ def check_use(where, first, has_dir, words, flags, parse_problems, help_, comman
     if explicit:
         problems += [f"{where}: {p}" for p in parse_problems]
     command = commands.get(words)
+    # A command that takes an operand (`pair accept [<file>]`) may be followed by one
+    # more word, as the program's parser reads it.
+    if command is None and len(words) > 1:
+        parent = commands.get(words[:-1])
+        if parent is not None and parent.get("operand"):
+            command, words = parent, words[:-1]
     if command is None:
         longest = max((p for p in commands if words[:len(p)] == p), key=len, default=None)
         groups = sorted(" ".join(p) for p in commands if len(p) > len(words) and p[:len(words)] == words)
