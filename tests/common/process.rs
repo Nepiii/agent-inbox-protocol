@@ -385,10 +385,10 @@ impl Drop for DevRelay {
         // Only if it still runs (after `stop` it does not). The script stops its relay
         // on SIGTERM; it is given a minute for that, and is killed after that.
         stop(&mut self.script.child, Duration::from_secs(60));
-        // After `stop` the data is already gone and only the lock file is left; without
-        // `stop` this deletes the data too. This may run while a test panics, where a
-        // second panic would abort the whole test binary, so it starts no process and
-        // nothing in it panics.
+        // After `stop` the data is already gone; without `stop` this deletes it. The lock
+        // file stays either way. This may run while a test panics, where a second panic
+        // would abort the whole test binary, so it starts no process and nothing in it
+        // panics.
         if let Err(why) = delete_relay_data(&self.name) {
             let _ = writeln!(
                 std::io::stderr(),
@@ -399,51 +399,157 @@ impl Drop for DevRelay {
     }
 }
 
-/// Deletes `.relay/dev/<name>/` and its lock file as `dev-relay.sh reset` would, in this
-/// process, starting nothing and never panicking: for a relay dropped while a test may be
-/// unwinding. The script's checks apply. The name's lock is taken, not waited for: while
-/// anything still holds it (a relay that did not stop), nothing is deleted. Only a
-/// directory the script made is deleted: not a link, this user's, with the script's
-/// marker file in it. The lock file is removed last, while it is held, and only when the
-/// data is gone; after any failure both stay, for the script to deal with.
+/// Deletes `.relay/dev/<name>/` as `dev-relay.sh reset` would, in this process, starting
+/// nothing and never panicking: for a relay dropped while a test may be unwinding.
 pub fn delete_relay_data(name: &str) -> Result<(), String> {
-    use std::os::unix::fs::MetadataExt;
-    let root = repo().join(".relay/dev");
-    let leaf = root.join(name);
-    let lock_path = root.join(format!("{name}.lock"));
-    let uid = std::fs::metadata("/proc/self")
-        .map_err(|e| format!("this process's user is unknown: {e}"))?
-        .uid();
-    let checked = std::fs::symlink_metadata(&lock_path)
-        .map_err(|e| format!("its lock file cannot be read: {e}"))?;
-    if !checked.is_file() || checked.uid() != uid {
-        return Err("its lock file is not a file of this user's".into());
+    delete_relay_data_in(&repo(), name)
+}
+
+/// [`delete_relay_data`] for the repository at `repo`, with the script's checks, each on
+/// a directory already opened, so that no later change of a path can redirect it:
+/// - `name` is one path component;
+/// - `.relay` is a directory (not a link) of this user's that group and others cannot
+///   write, and `.relay/dev` is one (not a link) of this user's with mode 700;
+/// - the name's lock file is a regular file (not a link) of this user's, and its lock is
+///   taken, not waited for: while anything still holds the name (a relay that did not
+///   stop), nothing is deleted;
+/// - only a directory the script made is deleted: not a link, this user's, with the
+///   script's marker file in it. Its contents are deleted through the opened directory,
+///   never following a link.
+///
+/// The lock file always stays: removing it could let two holders lock two different
+/// files under the same name (the script keeps it for the same reason).
+pub fn delete_relay_data_in(repo: &Path, name: &str) -> Result<(), String> {
+    use std::os::unix::ffi::OsStrExt;
+    if name.is_empty() || name == "." || name == ".." || name.contains('/') || name.contains('\0') {
+        return Err("the name is not one path component".into());
     }
-    let lock = std::fs::OpenOptions::new()
-        .append(true)
-        .open(&lock_path)
-        .map_err(|e| format!("its lock file cannot be opened: {e}"))?;
-    // The file opened is the one checked, not something put in its place since.
-    match lock.metadata() {
-        Ok(opened) if opened.dev() == checked.dev() && opened.ino() == checked.ino() => {}
-        _ => return Err("its lock file changed while it was opened".into()),
+    let uid = unsafe { libc::geteuid() };
+    let relay = open_dir(None, repo.join(".relay").as_os_str().as_bytes())
+        .map_err(|e| format!(".relay cannot be opened as a directory: {e}"))?;
+    let st = fstat(&relay)?;
+    if st.st_uid != uid || st.st_mode & 0o022 != 0 {
+        return Err(".relay is not this user's, or group or others can write it".into());
     }
-    lock.try_lock()
-        .map_err(|e| format!("its name is still held: {e}"))?;
-    match std::fs::symlink_metadata(&leaf) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(format!("its directory cannot be read: {e}")),
-        Ok(dir) => {
-            let marked = std::fs::symlink_metadata(leaf.join(".dev-relay"))
-                .is_ok_and(|marker| marker.is_file());
-            if !dir.is_dir() || dir.uid() != uid || !marked {
-                return Err("its directory was not made by the script; nothing deleted".into());
-            }
-            std::fs::remove_dir_all(&leaf)
-                .map_err(|e| format!("its directory could not be deleted: {e}"))?;
+    let dev = open_dir(Some(&relay), b"dev")
+        .map_err(|e| format!(".relay/dev cannot be opened as a directory: {e}"))?;
+    let st = fstat(&dev)?;
+    if st.st_uid != uid || st.st_mode & 0o777 != 0o700 {
+        return Err(".relay/dev is not this user's with mode 700".into());
+    }
+    let lock = open_at(
+        Some(&dev),
+        format!("{name}.lock").as_bytes(),
+        libc::O_WRONLY | libc::O_APPEND,
+    )
+    .map_err(|e| format!("its lock file cannot be opened: {e}"))?;
+    let st = fstat(&lock)?;
+    if st.st_mode & libc::S_IFMT != libc::S_IFREG || st.st_uid != uid {
+        return Err("its lock file is not a regular file of this user's".into());
+    }
+    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        return Err(format!(
+            "its name is still held: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    let leaf = match open_dir(Some(&dev), name.as_bytes()) {
+        Ok(leaf) => leaf,
+        Err(e) if e.raw_os_error() == Some(libc::ENOENT) => return Ok(()),
+        Err(e) => return Err(format!("its directory cannot be opened: {e}")),
+    };
+    let st = fstat(&leaf)?;
+    let marked = stat_at(&leaf, b".dev-relay")
+        .is_ok_and(|marker| marker.st_mode & libc::S_IFMT == libc::S_IFREG);
+    if st.st_uid != uid || !marked {
+        return Err("its directory was not made by the script; nothing deleted".into());
+    }
+    remove_contents(&leaf).map_err(|e| format!("its directory could not be emptied: {e}"))?;
+    drop(leaf);
+    unlink_at(&dev, name.as_bytes(), libc::AT_REMOVEDIR)
+        .map_err(|e| format!("its directory could not be removed: {e}"))
+    // `lock` is closed here, which releases the name.
+}
+
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+/// Opens `name` relative to `at` (or as given, without `at`), never through a link in its
+/// last component, close-on-exec.
+fn open_at(at: Option<&OwnedFd>, name: &[u8], flags: libc::c_int) -> std::io::Result<OwnedFd> {
+    let c = std::ffi::CString::new(name).map_err(|_| std::io::ErrorKind::InvalidInput)?;
+    let dirfd = at.map_or(libc::AT_FDCWD, |d| d.as_raw_fd());
+    let fd = unsafe {
+        libc::openat(
+            dirfd,
+            c.as_ptr(),
+            flags | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+fn open_dir(at: Option<&OwnedFd>, name: &[u8]) -> std::io::Result<OwnedFd> {
+    open_at(at, name, libc::O_RDONLY | libc::O_DIRECTORY)
+}
+
+fn fstat(fd: &OwnedFd) -> Result<libc::stat, String> {
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(fd.as_raw_fd(), &mut st) } != 0 {
+        return Err(format!(
+            "cannot be read: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok(st)
+}
+
+/// What `name` in the opened directory is, without following a link.
+fn stat_at(dir: &OwnedFd, name: &[u8]) -> std::io::Result<libc::stat> {
+    let c = std::ffi::CString::new(name).map_err(|_| std::io::ErrorKind::InvalidInput)?;
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe {
+        libc::fstatat(
+            dir.as_raw_fd(),
+            c.as_ptr(),
+            &mut st,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    } != 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(st)
+}
+
+fn unlink_at(dir: &OwnedFd, name: &[u8], flags: libc::c_int) -> std::io::Result<()> {
+    let c = std::ffi::CString::new(name).map_err(|_| std::io::ErrorKind::InvalidInput)?;
+    if unsafe { libc::unlinkat(dir.as_raw_fd(), c.as_ptr(), flags) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Deletes everything in the opened directory: a subdirectory is opened (never through
+/// a link) and emptied first; anything else, links included, is unlinked, not followed.
+/// The entries are listed through the open directory itself (`/proc/self/fd`, Linux).
+fn remove_contents(dir: &OwnedFd) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    for entry in std::fs::read_dir(format!("/proc/self/fd/{}", dir.as_raw_fd()))? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name = name.as_bytes();
+        if stat_at(dir, name)?.st_mode & libc::S_IFMT == libc::S_IFDIR {
+            let child = open_dir(Some(dir), name)?;
+            remove_contents(&child)?;
+            unlink_at(dir, name, libc::AT_REMOVEDIR)?;
+        } else {
+            unlink_at(dir, name, 0)?;
         }
     }
-    std::fs::remove_file(&lock_path).map_err(|e| format!("its lock file stays: {e}"))
+    Ok(())
 }
 
 /// The names in the environment a running process was started with (Linux). Values are

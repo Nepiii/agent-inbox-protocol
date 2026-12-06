@@ -16,8 +16,8 @@ use std::{
 };
 
 use common::process::{
-    delete_relay_data, dev_relay_once, environ_names, listener_pid, net_namespace, relay_pid_under,
-    repo, DevRelay, Running,
+    delete_relay_data_in, dev_relay_once, environ_names, listener_pid, net_namespace,
+    relay_pid_under, repo, DevRelay, Running,
 };
 
 fn leaf(name: &str) -> PathBuf {
@@ -197,48 +197,159 @@ fn a_running_relay_cannot_be_reset_and_a_stopped_one_can() {
 
 const SYNTHETIC_FAILURE: &str = "a synthetic test failure";
 
+/// A synthetic repository with `.relay/dev/<name>/` as the script makes it (mode 700,
+/// marker file, some data) and the name's lock file. Returns the repository.
+fn synthetic_relay_data(case: &str, name: &str) -> PathBuf {
+    let repo_copy = common::scratch(case);
+    private_dir(&repo_copy.join(".relay/dev").join(name));
+    for dir in [".relay", ".relay/dev"] {
+        private_dir(&repo_copy.join(dir));
+    }
+    let dir = repo_copy.join(".relay/dev").join(name);
+    std::fs::write(dir.join(".dev-relay"), b"").unwrap();
+    private_dir(&dir.join("db"));
+    std::fs::write(dir.join("db/data"), b"synthetic").unwrap();
+    std::fs::write(
+        repo_copy.join(".relay/dev").join(format!("{name}.lock")),
+        b"",
+    )
+    .unwrap();
+    repo_copy
+}
+
 /// The cleanup a dropped relay runs deletes nothing while the name is held, and only a
-/// directory the script made: the same checks as the script's reset, in the test's own
-/// process. A synthetic directory and a lock taken here stand in for a relay that did not
-/// stop.
+/// directory the script made; the lock file always stays. In a synthetic repository; a
+/// lock taken here stands in for a relay that did not stop.
 #[test]
 fn a_dropped_relay_cleanup_keeps_what_it_may_not_delete() {
-    let n = name("held");
-    let dir = leaf(&n);
-    let lock_path = repo().join(".relay/dev").join(format!("{n}.lock"));
-    // The managed root, as the script makes it.
-    let root = repo().join(".relay/dev");
-    if !root.exists() {
-        use std::os::unix::fs::DirBuilderExt;
-        std::fs::DirBuilder::new()
-            .mode(0o700)
-            .recursive(true)
-            .create(&root)
-            .unwrap();
-    }
-    private_dir(&dir);
-    std::fs::write(dir.join(".dev-relay"), b"").unwrap();
-    std::fs::write(dir.join("data"), b"synthetic").unwrap();
-    let holder = std::fs::File::create(&lock_path).unwrap();
+    let n = "t-held";
+    let repo_copy = synthetic_relay_data("relay-cleanup-held", n);
+    let dir = repo_copy.join(".relay/dev").join(n);
+    let lock_path = repo_copy.join(".relay/dev").join(format!("{n}.lock"));
+    let holder = std::fs::File::options()
+        .append(true)
+        .open(&lock_path)
+        .unwrap();
     holder.lock().unwrap();
-    // Held: nothing is deleted, and the lock file stays.
-    let why = delete_relay_data(&n).expect_err("deleted while the name was held");
+    // Held: nothing is deleted.
+    let why = delete_relay_data_in(&repo_copy, n).expect_err("deleted while the name was held");
     assert!(why.contains("still held"), "{why}");
-    assert!(dir.join("data").is_file() && lock_path.is_file());
+    assert!(dir.join("db/data").is_file() && lock_path.is_file());
     drop(holder);
-    // Not marked as the script's: nothing is deleted, and the lock file stays.
+    // Not marked as the script's: nothing is deleted.
     std::fs::remove_file(dir.join(".dev-relay")).unwrap();
-    let why = delete_relay_data(&n).expect_err("deleted a directory the script did not make");
+    let why = delete_relay_data_in(&repo_copy, n)
+        .expect_err("deleted a directory the script did not make");
     assert!(why.contains("not made by the script"), "{why}");
-    assert!(dir.join("data").is_file() && lock_path.is_file());
-    // Free and marked: both go.
+    assert!(dir.join("db/data").is_file() && lock_path.is_file());
+    // Not one path component: refused before anything is opened.
+    for bad in ["", ".", "..", "../dev/t-held", "a/b"] {
+        let why = delete_relay_data_in(&repo_copy, bad).expect_err(bad);
+        assert!(why.contains("one path component"), "{bad:?}: {why}");
+    }
+    // A link inside the data is deleted, not followed.
+    let outside = repo_copy.join("outside");
+    std::fs::write(&outside, b"synthetic owner data").unwrap();
+    std::os::unix::fs::symlink(&outside, dir.join("db/link")).unwrap();
+    // Free and marked: the data goes, the lock file stays.
     std::fs::write(dir.join(".dev-relay"), b"").unwrap();
-    delete_relay_data(&n).unwrap();
-    assert!(!dir.exists() && !lock_path.exists());
+    delete_relay_data_in(&repo_copy, n).unwrap();
+    assert!(!dir.exists(), "the data was not deleted");
+    assert!(lock_path.is_file(), "the lock file was removed");
+    assert_eq!(std::fs::read(&outside).unwrap(), b"synthetic owner data");
+    // Nothing left to delete is not a failure.
+    delete_relay_data_in(&repo_copy, n).unwrap();
+}
+
+/// The cleanup checks `.relay` and `.relay/dev` as the script does, and deletes nothing
+/// when one is a link, is not a directory of this user's, or can be written by others,
+/// nor when the data directory itself is a link. What the redirected path leads to (a
+/// marked directory and a lock file, elsewhere) is left exactly as it was.
+#[test]
+fn a_dropped_relay_cleanup_refuses_a_redirected_or_open_root() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    let n = "t-redirected";
+    let set_mode = |path: &Path, mode: u32| {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap()
+    };
+    // (case, what the refusal names, how the synthetic repository is changed)
+    type Case<'a> = (&'a str, &'a str, &'a dyn Fn(&Path, &Path));
+    let cases: [Case; 5] = [
+        (
+            ".relay is a link",
+            ".relay",
+            &|repo_copy: &Path, elsewhere: &Path| {
+                std::fs::remove_dir_all(repo_copy.join(".relay")).unwrap();
+                symlink(elsewhere.join(".relay"), repo_copy.join(".relay")).unwrap();
+            },
+        ),
+        (
+            ".relay/dev is a link",
+            ".relay/dev",
+            &|repo_copy: &Path, elsewhere: &Path| {
+                std::fs::remove_dir_all(repo_copy.join(".relay/dev")).unwrap();
+                symlink(elsewhere.join(".relay/dev"), repo_copy.join(".relay/dev")).unwrap();
+            },
+        ),
+        (
+            "the data directory is a link",
+            "its directory",
+            &|repo_copy: &Path, elsewhere: &Path| {
+                let dir = repo_copy.join(".relay/dev").join(n);
+                std::fs::remove_dir_all(&dir).unwrap();
+                symlink(elsewhere.join(".relay/dev").join(n), &dir).unwrap();
+            },
+        ),
+        (
+            ".relay others can write",
+            ".relay",
+            &|repo_copy: &Path, _: &Path| {
+                set_mode(&repo_copy.join(".relay"), 0o777);
+            },
+        ),
+        (
+            ".relay/dev not 700",
+            ".relay/dev",
+            &|repo_copy: &Path, _: &Path| {
+                set_mode(&repo_copy.join(".relay/dev"), 0o755);
+            },
+        ),
+    ];
+    for (i, (case, named, redirect)) in cases.into_iter().enumerate() {
+        let repo_copy = synthetic_relay_data(&format!("relay-cleanup-root-{i}"), n);
+        let elsewhere = synthetic_relay_data(&format!("relay-cleanup-elsewhere-{i}"), n);
+        redirect(&repo_copy, &elsewhere);
+        let target = elsewhere.join(".relay/dev").join(n);
+        let lock_path = elsewhere.join(".relay/dev").join(format!("{n}.lock"));
+        let before = (
+            contents(&target.join("db")),
+            std::fs::read(&lock_path).unwrap(),
+        );
+        let why = delete_relay_data_in(&repo_copy, n).expect_err(case);
+        assert!(why.contains(named), "{case}: {why}");
+        assert!(
+            target.join(".dev-relay").is_file(),
+            "{case}: the marker went"
+        );
+        assert_eq!(
+            (
+                contents(&target.join("db")),
+                std::fs::read(&lock_path).unwrap()
+            ),
+            before,
+            "{case}: what the path led to was changed"
+        );
+        // The checked tree, where it was not redirected, is unchanged too.
+        let own = repo_copy.join(".relay/dev").join(n);
+        if std::fs::symlink_metadata(&own).is_ok_and(|m| m.is_dir()) {
+            assert!(own.join("db/data").is_file(), "{case}: the own data went");
+        }
+        set_mode(&repo_copy.join(".relay"), 0o700);
+    }
 }
 
 /// A test that ends without `stop` (an early return, a failed assertion) leaves no relay
-/// data behind: dropping the relay stops it and deletes its data, and frees its name.
+/// data behind: dropping the relay stops it and deletes its data. Its lock file stays.
 #[test]
 fn a_relay_dropped_without_stop_leaves_no_data() {
     let n = name("dropped");
@@ -265,10 +376,6 @@ fn a_relay_dropped_without_stop_leaves_no_data() {
         "another panic than the synthetic failure"
     );
     assert!(!dir.exists(), "a failed test's relay data was left behind");
-    assert!(
-        !repo().join(".relay/dev").join(format!("{n}.lock")).exists(),
-        "the name's lock file was left behind"
-    );
 }
 
 /// "local relay stopped" means the relay has ended: a reset right after it is never
