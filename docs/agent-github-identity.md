@@ -26,6 +26,26 @@ the owner's personal account. This page says what that would change and what it 
 - **What an agent gets:** a token for this repository only, with exactly its App's permissions, valid for one hour.
 - **The adapters** (`scripts/github-app-adapters.py`) keep git and gh on this repository and drop any older credential. They prevent mistakes, not misuse.
 
+## The seats' switch to the Apps (planned)
+
+All seats share one operating-system account, and today they reach GitHub through one shim that hands
+them the owner's token. The switch replaces that shim with `scripts/aip-gh-shim.sh` (installed as the
+account's `gh`, which git also uses as its credential helper). It has no owner token and no fallback to
+one, and it stops, with nothing sent to GitHub, whenever anything is not exactly right: no seat
+identity, no readable seat map, a seat that is not listed, or an entry that is not exactly one of
+`agents` or `review`. The seat map (`/etc/aip-github/seats`, root-owned) lists every seat and its App.
+It routes; it does not enforce anything, since every seat can ask the broker for either App.
+
+The switch is staged:
+
+1. The shim and its test with synthetic credentials (`scripts/aip-gh-shim-test.sh`), reviewed and merged.
+2. The pending release-docs change merges by today's path.
+3. The owner creates the seat map and lets the deploy helper accept pull requests opened by the agents' App.
+4. Cutover, for every seat at once: the owner removes the owner token from the account's reach, and the
+   shim is installed. Only the owner can undo it.
+5. Checks: a pull request opened by the agents' App, reviewed with the review App's status, merged and
+   published.
+
 ## What this does not do yet
 
 - **Review independence is not enforced.** All agents run as one operating-system user on one machine, so any of them could ask the broker for the reviewer's token. What the Apps add is a clear record: every push, merge and review status is attributed to an App, not to the owner. Separating the reviewer, with its own OS account and nothing the builders can reach, is a later decision for the owner.
