@@ -59,14 +59,15 @@ the list next to it; the attestation below ties the file to the workflow and the
 ```
 gh attestation verify "agent-inbox-$TAG-linux-x86_64.tar" \
   --repo Nepiii/agent-inbox-protocol \
-  --signer-workflow Nepiii/agent-inbox-protocol/.github/workflows/release.yml \
+  --cert-identity "https://github.com/Nepiii/agent-inbox-protocol/.github/workflows/release.yml@refs/tags/$TAG" \
   --source-ref "refs/tags/$TAG" \
   --deny-self-hosted-runners
 ```
 
-This succeeds only if the file's SHA-256 has a build provenance attestation made by the
-release workflow of this repository, on a GitHub-hosted runner, for that tag. The
-attestation names the commit it was built from. Do not use a program for which this
+This succeeds only if the file's SHA-256 has a build provenance attestation signed by exactly
+this repository's release workflow running for that tag (the signing certificate's identity
+must match the workflow and the tag exactly), built from that tag, on a GitHub-hosted runner.
+The attestation names the commit it was built from. Do not use a program for which this
 command fails.
 
 ## 4. Unpack and run

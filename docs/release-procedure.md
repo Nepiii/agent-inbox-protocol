@@ -159,7 +159,7 @@ and each run records its commit, its runners and its SHA-256 values in its log.
    gh release download v0.1.0 --repo Nepiii/agent-inbox-protocol --dir draft-check
    cd draft-check && sha256sum --check SHA256SUMS
    gh attestation verify agent-inbox-v0.1.0-linux-x86_64.tar --repo Nepiii/agent-inbox-protocol \
-     --signer-workflow Nepiii/agent-inbox-protocol/.github/workflows/release.yml \
+     --cert-identity https://github.com/Nepiii/agent-inbox-protocol/.github/workflows/release.yml@refs/tags/v0.1.0 \
      --source-ref refs/tags/v0.1.0 --source-digest <candidate commit> --deny-self-hosted-runners
    ```
 
