@@ -25,6 +25,8 @@ grep -q 'pull_request_target' .github/workflows/*.yml && { echo "lint: pull_requ
 python3 -I "$here/github-app-test.py" > /dev/null 2>&1 || { python3 -I "$here/github-app-test.py"; fail=1; }
 # The installer's token placement: fresh private files only, nothing followed or replaced.
 "$here/github-app-broker-install-test.sh" || fail=1
+# The seats' gh shim: routed to the App adapter only, failing closed, never to an owner token.
+"$here/aip-gh-shim-test.sh" || fail=1
 
 # Static analysis (actionlint + shellcheck).
 "$here/static-checks.sh" || fail=1
