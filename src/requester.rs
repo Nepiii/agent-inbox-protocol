@@ -1409,6 +1409,47 @@ mod tests {
     use super::*;
     use crate::owner::Settlement;
 
+    /// Mutation (#49): templates are loaded without panic, and a template loaded renders
+    /// within the question limit (5.1) for any input its grammar accepts.
+    #[test]
+    fn mutated_templates_are_loaded_within_the_rules() {
+        use crate::mutate::{each_case, mutate_value};
+        let seed: Value =
+            serde_json::from_str(include_str!("../docs/spec/v0.1/examples/templates.json"))
+                .unwrap();
+        each_case(
+            "requester::Templates::load",
+            0xEA,
+            std::time::Duration::from_secs(1),
+            |rng, _| {
+                let (loaded, _rejected) = Templates::load(&mutate_value(rng, &seed));
+                for t in loaded.all() {
+                    assert!(t.project.len() <= crate::envelope::MAX_PROJECT_BYTES);
+                    let longest = t.text.chars().count() + 64 * t.text.matches('{').count();
+                    assert!(longest <= crate::envelope::MAX_TEXT_CHARS);
+                }
+            },
+        );
+    }
+
+    /// Mutation (#49): a reply task is read without panic (read_answer only ever turns it
+    /// into plain strings).
+    #[test]
+    fn mutated_replies_are_read_without_panic() {
+        use crate::mutate::{each_case, mutate_value};
+        let example: Value =
+            serde_json::from_str(include_str!("../docs/spec/v0.1/examples/reply.json")).unwrap();
+        let seed = example["content"]["body"]["task"].clone();
+        each_case(
+            "requester::read_answer",
+            0xEB,
+            std::time::Duration::from_secs(1),
+            |rng, _| {
+                let _ = read_answer(&mutate_value(rng, &seed));
+            },
+        );
+    }
+
     fn q(waiting: bool) -> Settlement {
         if waiting {
             Settlement::Queued

@@ -198,6 +198,81 @@ pub enum EnvelopeDrop {
     InvalidReply,
 }
 
+/// JSON text parsed strictly (protocol 5.1 L4): as `serde_json` parses it, except that an
+/// object with the same key twice, at any depth, is not JSON here. Every JSON text that
+/// another party controls is read through this, before it becomes a `Value` (in which a
+/// repeated key would silently keep its last value).
+pub fn strict_json(text: &[u8]) -> Option<Value> {
+    use serde::de::DeserializeSeed as _;
+    let mut de = serde_json::Deserializer::from_slice(text);
+    let value = Strict.deserialize(&mut de).ok()?;
+    de.end().ok()?;
+    Some(value)
+}
+
+/// Builds a `Value`, refusing a repeated key in any object.
+#[derive(Clone, Copy)]
+struct Strict;
+
+impl<'de> serde::de::DeserializeSeed<'de> for Strict {
+    type Value = Value;
+
+    fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<Value, D::Error> {
+        d.deserialize_any(self)
+    }
+}
+
+impl<'de> serde::de::Visitor<'de> for Strict {
+    type Value = Value;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("JSON without a repeated key")
+    }
+
+    fn visit_bool<E>(self, v: bool) -> Result<Value, E> {
+        Ok(Value::Bool(v))
+    }
+    fn visit_i64<E>(self, v: i64) -> Result<Value, E> {
+        Ok(Value::from(v))
+    }
+    fn visit_u64<E>(self, v: u64) -> Result<Value, E> {
+        Ok(Value::from(v))
+    }
+    fn visit_f64<E>(self, v: f64) -> Result<Value, E> {
+        Ok(serde_json::Number::from_f64(v).map_or(Value::Null, Value::Number))
+    }
+    fn visit_str<E>(self, v: &str) -> Result<Value, E> {
+        Ok(Value::String(v.to_owned()))
+    }
+    fn visit_string<E>(self, v: String) -> Result<Value, E> {
+        Ok(Value::String(v))
+    }
+    fn visit_unit<E>(self) -> Result<Value, E> {
+        Ok(Value::Null)
+    }
+    fn visit_none<E>(self) -> Result<Value, E> {
+        Ok(Value::Null)
+    }
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Value, A::Error> {
+        let mut items = Vec::new();
+        while let Some(item) = seq.next_element_seed(Strict)? {
+            items.push(item);
+        }
+        Ok(Value::Array(items))
+    }
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
+        let mut object = serde_json::Map::new();
+        while let Some(key) = map.next_key::<String>()? {
+            if object.contains_key(&key) {
+                return Err(serde::de::Error::custom("a repeated key"));
+            }
+            let value = map.next_value_seed(Strict)?;
+            object.insert(key, value);
+        }
+        Ok(Value::Object(object))
+    }
+}
+
 /// R5: 1 to 64 characters from `A-Z a-z 0-9 - _`.
 pub fn usable_id(id: &str) -> bool {
     (1..=64).contains(&id.len())
@@ -277,6 +352,93 @@ pub fn parse(content: &Value) -> Parsed {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Strict JSON is serde_json's reading, except that a repeated key at any depth is not
+    /// JSON (5.1 L4). serde_json itself takes a repeated key (control).
+    #[test]
+    fn strict_json_refuses_a_repeated_key_at_any_depth() {
+        for good in [
+            r#"{"a":1,"b":[{"a":2},{"a":3}]}"#,
+            "[]",
+            "\"x\"",
+            "1.5",
+            "null",
+            "-3",
+        ] {
+            assert_eq!(
+                strict_json(good.as_bytes()),
+                serde_json::from_str::<Value>(good).ok(),
+                "{good}"
+            );
+        }
+        for repeated in [
+            r#"{"a":1,"a":2}"#,
+            r#"{"x":{"b":1,"b":1}}"#,
+            r#"[{"k":1,"k":2}]"#,
+            r#"{"role":"ROLE_AGENT","role":"ROLE_USER"}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<Value>(repeated).is_ok(),
+                "control: {repeated}"
+            );
+            assert_eq!(strict_json(repeated.as_bytes()), None, "{repeated}");
+        }
+        for bad in ["{} x", "", "{", "\u{ff}"] {
+            assert_eq!(strict_json(bad.as_bytes()), None, "{bad:?}");
+        }
+    }
+
+    /// Mutation (#49): strict JSON agrees with serde_json wherever both read the text, and
+    /// never panics; the envelope parser never panics on a mutated request, reply or
+    /// refusal, as a value or as bytes read strictly.
+    #[test]
+    fn mutated_envelopes_are_parsed_without_panic() {
+        use crate::mutate::{each_case, mutate_bytes, mutate_value};
+        let seeds = [example("request"), example("reply"), example("refusal")];
+        each_case(
+            "envelope::parse",
+            0xE1,
+            std::time::Duration::from_secs(1),
+            |rng, n| {
+                let seed = &seeds[n % seeds.len()];
+                let mutant = mutate_value(rng, seed);
+                let _ = parse(&mutant);
+                let text = serde_json::to_vec(seed).unwrap();
+                let bytes = mutate_bytes(rng, &text);
+                let strict = strict_json(&bytes);
+                if let (Some(strict), Ok(loose)) =
+                    (&strict, serde_json::from_slice::<Value>(&bytes))
+                {
+                    assert_eq!(
+                        strict, &loose,
+                        "strict and serde_json read the text differently"
+                    );
+                }
+                if let Some(v) = strict {
+                    let _ = parse(&v);
+                }
+            },
+        );
+    }
+
+    /// Mutation: the wire-time grammar never panics, and whatever it takes is UTC with Z.
+    #[test]
+    fn mutated_wire_times_are_checked_without_panic() {
+        use crate::mutate::{each_case, mutate_bytes};
+        each_case(
+            "utc_time",
+            0xE2,
+            std::time::Duration::from_secs(1),
+            |rng, _| {
+                let bytes = mutate_bytes(rng, b"2030-02-12T10:00:00.123Z");
+                if let Ok(text) = std::str::from_utf8(&bytes) {
+                    if utc_time(text).is_some() {
+                        assert!(text.ends_with('Z') && text.as_bytes()[10] == b'T', "{text}");
+                    }
+                }
+            },
+        );
+    }
 
     fn example(name: &str) -> Value {
         let path = format!(

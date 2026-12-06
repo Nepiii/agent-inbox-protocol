@@ -627,7 +627,8 @@ fn read_line(input: &mut impl BufRead) -> Option<String> {
 
 /// The call on one line, or the call's `id` (if it had a usable one) for an error.
 fn parse_call(line: &str) -> Result<(Value, AgentRequest), Value> {
-    let value: Value = serde_json::from_str(line).map_err(|_| Value::Null)?;
+    // A repeated key makes the call invalid (protocol 5.1 L4).
+    let value = crate::envelope::strict_json(line.as_bytes()).ok_or(Value::Null)?;
     let id = match &value["id"] {
         Value::Number(n) => Value::Number(n.clone()),
         Value::String(s) if s.len() <= 64 => Value::String(s.clone()),
@@ -773,6 +774,42 @@ fn result(reply: AgentReply) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A call with a repeated key is invalid (5.1 L4), wherever the key is repeated.
+    #[test]
+    fn a_call_with_a_repeated_key_is_invalid() {
+        let good = r#"{"id":1,"tool":"inbox_grants","arguments":{}}"#;
+        assert!(parse_call(good).is_ok());
+        for repeated in [
+            r#"{"id":1,"id":2,"tool":"inbox_grants","arguments":{}}"#,
+            r#"{"id":1,"tool":"inbox_ask","tool":"inbox_grants","arguments":{}}"#,
+            r#"{"id":1,"tool":"inbox_answer","arguments":{"handle":"h","handle":"h2"}}"#,
+        ] {
+            assert!(parse_call(repeated).is_err(), "{repeated}");
+        }
+    }
+
+    /// Mutation (#49): parse_call never panics on a mutated call, as a value or as bytes.
+    #[test]
+    fn mutated_calls_are_parsed_without_panic() {
+        use crate::mutate::{each_case, mutate_bytes, mutate_value};
+        let seeds = [
+            json!({ "id": 1, "tool": "inbox_grants", "arguments": {} }),
+            json!({ "id": "c2", "tool": "inbox_ask", "arguments": { "grant": "g-1", "template": "t", "inputs": { "x": "seed" } } }),
+            json!({ "id": 3, "tool": "inbox_answer", "arguments": { "handle": "h-1" } }),
+        ];
+        each_case(
+            "endpoint::parse_call",
+            0xE3,
+            std::time::Duration::from_secs(1),
+            |rng, n| {
+                let seed = &seeds[n % seeds.len()];
+                let _ = parse_call(&mutate_value(rng, seed).to_string());
+                let bytes = mutate_bytes(rng, seed.to_string().as_bytes());
+                let _ = parse_call(&String::from_utf8_lossy(&bytes));
+            },
+        );
+    }
 
     /// `MAX_SOCKET_PATH` bytes fit (107 on Linux, 103 on macOS), one more does not; a
     /// relative directory is measured as its absolute path.
