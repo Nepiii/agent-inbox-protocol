@@ -19,6 +19,7 @@ use common::process::{
     delete_relay_data_in, dev_relay_once, environ_names, listener_pid, net_namespace,
     relay_pid_under, repo, DevRelay, Running,
 };
+use common::spawn_guard::Guarded;
 
 fn leaf(name: &str) -> PathBuf {
     repo().join(".relay/dev").join(name)
@@ -146,7 +147,7 @@ fn a_port_in_use_is_never_announced_as_the_relay() {
     let answered = std::process::Command::new("curl")
         .args(["-fsS", "-o", "/dev/null"])
         .arg(format!("http://127.0.0.1:{port}/_matrix/client/versions"))
-        .status()
+        .guarded_status()
         .unwrap();
     assert!(answered.success(), "the synthetic listener does not answer");
     let seen = contacts.load(Ordering::SeqCst);
@@ -504,7 +505,7 @@ fn synthetic_repo(name: &str) -> (PathBuf, PathBuf) {
     assert!(std::process::Command::new("git")
         .args(["init", "-q"])
         .current_dir(&dir)
-        .status()
+        .guarded_status()
         .unwrap()
         .success());
     std::fs::create_dir_all(dir.join("scripts")).unwrap();
@@ -766,7 +767,7 @@ fn verified_install_starts(name: &str) {
     relay.wait_for(0, "local relay ready: http://127.0.0.1:");
     assert!(std::process::Command::new("kill")
         .args(["-TERM", &relay.child.id().to_string()])
-        .status()
+        .guarded_status()
         .unwrap()
         .success());
     let status = common::process::wait_exit(&mut relay.child, "the relay script");
@@ -894,7 +895,7 @@ fn nothing_in_the_relay_sandbox_reaches_the_network() {
     // Control: outside the sandbox, both are reached.
     let outside = std::process::Command::new("/usr/bin/bash")
         .args(["-c", &probe])
-        .output()
+        .guarded_output()
         .unwrap();
     assert_eq!(
         heard(&tcp, &udp),
@@ -906,7 +907,7 @@ fn nothing_in_the_relay_sandbox_reaches_the_network() {
     let inside = std::process::Command::new(repo().join("scripts/relay-sandbox.sh"))
         .arg(&dir)
         .args(["/usr/bin/bash", "-c", &probe])
-        .output()
+        .guarded_output()
         .unwrap();
     assert!(
         inside.status.success(),
@@ -990,7 +991,7 @@ fn the_relay_sandbox_works_for_a_project_under_tmp() {
         .arg(scripts.join("relay-sandbox.sh"))
         .arg(&dir)
         .args(["/usr/bin/bash", "-c", &probe])
-        .output()
+        .guarded_output()
         .unwrap();
     let said = String::from_utf8_lossy(&inside.stdout).into_owned();
     assert!(
@@ -1068,7 +1069,7 @@ fn the_forwarder_refuses_any_address_but_loopback() {
             .args(["--listen", &listen, "--socket"])
             .arg(&socket)
             .args(["--parent", &std::process::id().to_string()])
-            .output()
+            .guarded_output()
             .unwrap();
         assert_eq!(out.status.code(), Some(2), "{listen} was not refused");
         // Refused before binding anything, as it says, and already ended (output()
@@ -1114,7 +1115,7 @@ fn an_abruptly_ended_launcher_leaves_nothing_running() {
     let fpid = listener_pid(port).expect("the forwarder's listener");
     assert!(std::process::Command::new("kill")
         .args(["-KILL", &script.to_string()])
-        .status()
+        .guarded_status()
         .unwrap()
         .success());
     let mut relay = relay;
@@ -1136,7 +1137,7 @@ fn an_abruptly_ended_launcher_leaves_nothing_running() {
     let fpid = listener_pid(tport).expect("the forwarder's listener");
     assert!(std::process::Command::new("kill")
         .args(["-KILL", &test_relay.launcher_pid.to_string()])
-        .status()
+        .guarded_status()
         .unwrap()
         .success());
     let r = gone_within(rpid, bound).expect("tests/common: the relay outlived its launcher");
@@ -1191,7 +1192,7 @@ fn the_forwarder_starts_only_for_its_named_parent() {
             .args(["--parent", parent, "--port-file"])
             .arg(port_file)
             .stderr(std::process::Stdio::piped())
-            .spawn()
+            .guarded_spawn()
             .unwrap()
     };
     for (n, wrong) in ["1", "0", "not-a-pid"].into_iter().enumerate() {
@@ -1250,7 +1251,7 @@ fn the_forwarder_tears_down_open_connections_when_its_starter_dies() {
             port_file.display(),
             socket.display()
         ))
-        .spawn()
+        .guarded_spawn()
         .unwrap();
     let started = std::time::Instant::now();
     let port = loop {
@@ -1345,7 +1346,7 @@ fn a_failed_test_stops_the_processes_it_still_has() {
     let alive = |pid: &str| {
         std::process::Command::new("kill")
             .args(["-0", pid])
-            .status()
+            .guarded_status()
             .unwrap()
             .success()
     };
@@ -1376,7 +1377,7 @@ fn a_failed_test_stops_a_program_on_a_terminal_that_ignores_sigterm() {
     let alive = |pid: &str| {
         std::process::Command::new("kill")
             .args(["-0", pid])
-            .status()
+            .guarded_status()
             .unwrap()
             .success()
     };
