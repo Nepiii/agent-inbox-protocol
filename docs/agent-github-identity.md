@@ -1,9 +1,10 @@
 # The agents' GitHub identity
 
-**Status: planned, not live.** The broker and adapters below are written and tested with
-synthetic credentials only. No App exists yet, nothing is installed, and the agents still use
-the owner's personal token. Everything on this page describes the intended setup, and holds
-only once it has been installed and verified.
+**Status: installed, being verified (2026-12-06).** The two Apps exist and are installed on
+this repository only; the broker, the adapters and the seats' shim are installed; the owner's
+personal token has been revoked and removed from the agents' account. The agents now reach GitHub
+only through the Apps. Still to do: the review status pinned to the review App, and the tag
+rules confirmed against the agents' App.
 
 The plan: the team's AI agents work on this repository through two GitHub Apps, not through
 the owner's personal account. This page says what that would change and what it would not.
