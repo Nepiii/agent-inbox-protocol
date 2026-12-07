@@ -7,11 +7,13 @@ export const SITE = {
   status: 'Draft 0.1 · local pilot · not released',
 };
 
+// The header: the labels a visitor expects on a project site. Limits, visibility and the rest
+// of the guide stay one click away in the documentation's sidebar (and Limits in the footer).
 export const NAV = [
-  { href: '/docs/', label: 'Docs' },
   { href: '/docs/how-it-works/', label: 'How it works' },
-  { href: '/docs/visibility/', label: 'Who sees what' },
-  { href: '/docs/limits/', label: 'Limits' },
+  { href: '/docs/quickstart/', label: 'Quickstart' },
+  { href: '/docs/', label: 'Docs' },
+  { href: '/docs/spec/0.1/threat-model/', label: 'Security' },
   { href: '/blog/', label: 'Blog' },
 ];
 

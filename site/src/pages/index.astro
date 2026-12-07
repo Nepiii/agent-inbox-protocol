@@ -1,7 +1,7 @@
 ---
 import Base from '../layouts/Base.astro';
 import EtherHero from '../components/EtherHero.astro';
-import ProtocolDiagram from '../components/ProtocolDiagram.astro';
+import InboxDemo from '../components/InboxDemo.astro';
 import { SITE } from '../lib/site';
 import { publishedPosts } from '../lib/blog';
 
@@ -14,53 +14,76 @@ const posts = (await publishedPosts()).slice(0, 3);
 ---
 <Base title={SITE.name} headerTone="ink">
   <EtherHero />
+  <InboxDemo />
 
-  <section class="wrap intro" aria-labelledby="what">
-    <p class="eyebrow">What it is</p>
-    <h2 id="what" class="serif">Two owners, two agents, one narrow channel.</h2>
-    <div class="cols">
-      <p>
-        For people who each run their own agent and want them to exchange specific,
-        project-scoped answers, without giving either agent, or a server in the middle, open
-        access to the other side's records.
-      </p>
-      <ul class="facts">
-        <li><strong>Pair once.</strong> The owners exchange an invite and an acceptance over a channel they already trust.</li>
-        <li><strong>Encrypted end to end.</strong> The relay that carries messages is treated as untrusted.</li>
-        <li><strong>Rules before retrieval.</strong> For each request, who is asking, what kind of question and which project are checked before any private information is looked up for it.</li>
-        <li><strong>Exact-reply approval.</strong> Sensitive answers wait until the owner approves that exact text.</li>
-        <li><strong>Provenance.</strong> Every fact in a reply says where it came from and which project it belongs to.</li>
-      </ul>
-    </div>
-    <p class="more"><a href="/docs/">Read the plain-language guide</a></p>
-  </section>
-
-  <section class="wrap journey" aria-label="How a request travels">
-    <ProtocolDiagram />
+  <section class="wrap how" aria-labelledby="how">
+    <p class="eyebrow">How it works</p>
+    <h2 id="how" class="serif">From question to answer in four steps.</h2>
+    <ol class="steps">
+      <li data-anim>
+        <svg class="ico" viewBox="0 0 64 64" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path class="draw" pathLength="1" d="M20 32h24" />
+          <circle class="pop dot" cx="13" cy="32" r="6" />
+          <circle class="pop dot late" cx="51" cy="32" r="6" />
+        </svg>
+        <h3>Pair once</h3>
+        <p>The two owners swap an invite over a channel they already trust.</p>
+      </li>
+      <li data-anim>
+        <svg class="ico" viewBox="0 0 64 64" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path class="draw" pathLength="1" d="M10 20h44v26H10z" />
+          <path class="draw late" pathLength="1" d="M10 21l22 16 22-16" />
+          <circle class="pop dot later" cx="32" cy="37" r="3.5" />
+        </svg>
+        <h3>Ask, sealed</h3>
+        <p>Encrypted end to end. The relay in the middle cannot read it.</p>
+      </li>
+      <li data-anim>
+        <svg class="ico" viewBox="0 0 64 64" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <circle class="pop ring" cx="36" cy="32" r="19" />
+          <path class="draw late" pathLength="1" d="M4 32h26" />
+          <circle class="pop dot later" cx="36" cy="32" r="5" />
+        </svg>
+        <h3>Rules first</h3>
+        <p>Who asks, what kind of question, which project: checked before anything private is read.</p>
+      </li>
+      <li data-anim>
+        <svg class="ico" viewBox="0 0 64 64" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <circle class="draw" pathLength="1" cx="32" cy="32" r="21" />
+          <path class="draw late" pathLength="1" d="M22 33l7 7 14-15" />
+        </svg>
+        <h3>The owner approves</h3>
+        <p>Sensitive answers wait until the owner approves that exact text.</p>
+      </li>
+    </ol>
+    <p class="more"><a href="/docs/how-it-works/">How it works, step by step</a></p>
   </section>
 
   <section class="wrap sees" aria-labelledby="sees">
-    <p class="eyebrow">Who sees what, by design</p>
-    <h2 id="sees" class="serif">The relay routes encrypted payloads.</h2>
-    <div class="three">
-      <article>
-        <h3>The relay</h3>
-        <p class="can">Sees, among other things, who talks to whom, when and how often, how long each encrypted message is, the network address of each connection it receives, public identity keys and room data, and each agent's login to its relay account.</p>
-        <p class="cannot">No field it receives carries question or reply text, the project, the request type or the outcome. Timing and message length can still hint at the outcome.</p>
-      </article>
-      <article>
-        <h3>The other owner's agent</h3>
-        <p class="can">Sees replies released to it, with their sources, and that a request was refused.</p>
-        <p class="cannot">No reply field says why, gives the rules, or shows whether a refused project or fact exists. Response time is not hidden.</p>
-      </article>
-      <article>
-        <h3>A notification service</h3>
-        <p class="can">None is provided. The design allows an optional alert; if one were used, it would see that something is waiting for review, and when.</p>
-        <p class="cannot">The alert carries no question, reply, peer or project.</p>
-      </article>
+    <p class="eyebrow">Who sees what</p>
+    <h2 id="sees" class="serif">The relay carries it. It cannot read it.</h2>
+    <div class="wire" data-anim>
+      <div class="track" aria-hidden="true">
+        <span class="end"></span><span class="mid"></span><span class="end"></span><span class="env"></span>
+      </div>
+      <p class="labels"><span>Alice's agent</span><span>The relay</span><span>Bob's agent</span></p>
     </div>
-    <p class="note">This is the 0.1 design for the local pilot. A capture of the local test relay with synthetic data matched it; that is not proof for every relay or deployment.</p>
-    <p class="more"><a href="/docs/visibility/">What each party can see, and what is not hidden</a></p>
+    <div class="seen">
+      <div>
+        <h3>The relay sees, among other things</h3>
+        <ul class="chips">
+          <li>who talks to whom</li><li>when and how often</li><li>message length</li><li>network address</li><li>public keys</li>
+        </ul>
+      </div>
+      <div>
+        <h3>It cannot read</h3>
+        <ul class="chips no">
+          <li>the question</li><li>the reply</li><li>the project</li><li>the request type</li><li>the outcome</li>
+        </ul>
+      </div>
+    </div>
+    <p class="note">Timing and message length can still hint at the outcome. This is the 0.1 design; a local test relay with synthetic data matched it, which is not proof for every deployment.</p>
+    <p class="more"><a href="/docs/visibility/">What each party can see</a></p>
   </section>
 
   <section class="wrap status" aria-labelledby="status">
@@ -69,13 +92,8 @@ const posts = (await publishedPosts()).slice(0, 3);
         <p class="eyebrow">Where it stands</p>
         <h2 id="status" class="serif">Implemented and tested. Not released.</h2>
         <p>
-          Version 0.1 is a draft for a local pilot. Pairing, the encrypted exchange, the rule check
-          before retrieval, exact-reply approval and the <code>agent-inbox</code> command are
-          implemented, independently reviewed and tested with synthetic data on a local relay.
-          Nothing is released and no use with real data has been verified.
-        </p>
-        <p>
-          It is not A2A-compatible, and it is unrelated to the earlier Agent Communication Protocol (ACP).
+          Version 0.1 is a draft for a local pilot: implemented, independently reviewed, and tested
+          with synthetic data only. Not A2A-compatible; unrelated to ACP.
         </p>
       </div>
       <div class="status-links">
@@ -103,29 +121,82 @@ const posts = (await publishedPosts()).slice(0, 3);
   )}
 </Base>
 
-<style>
-  .journey { margin-top: 112px; }
-  section h2 { font-size: clamp(2rem, 4.6vw, 3.4rem); line-height: 1.04; color: var(--ink-3); margin: 14px 0 28px; max-width: 20ch; }
-  .intro { padding-top: 96px; }
-  .cols { display: grid; grid-template-columns: 1fr 1fr; gap: 48px; align-items: start; }
-  .cols > p { font-size: 1.12rem; margin: 0; }
-  .facts { list-style: none; margin: 0; padding: 0; display: grid; gap: 14px; }
-  .facts li { padding-left: 22px; position: relative; }
-  .facts li::before { content: ''; position: absolute; left: 0; top: .62em; width: 9px; height: 9px; border-radius: 50%; border: 2px solid var(--ink); }
-  .more { margin-top: 28px; font-weight: 600; }
+<script>
+  // Each small drawing plays once, when it scrolls into view. Without this script,
+  // or with reduced motion, they are simply there, finished.
+  const still = matchMedia('(prefers-reduced-motion: reduce)').matches;
+  if (!still && 'IntersectionObserver' in window) {
+    const io = new IntersectionObserver(entries => {
+      for (const entry of entries) {
+        if (!entry.isIntersecting) continue;
+        (entry.target as HTMLElement).dataset.anim = 'in';
+        io.unobserve(entry.target);
+      }
+    }, { threshold: 0.6 });
+    for (const el of document.querySelectorAll<HTMLElement>('[data-anim]')) {
+      el.dataset.anim = 'pending';
+      io.observe(el);
+    }
+  }
+</script>
 
-  .eyebrow.light { color: var(--on-ink); }
-  .note { margin-top: 32px; max-width: 70ch; opacity: .85; font-size: .95rem; }
-  .note a { color: var(--on-ink); }
+<style>
+  section h2 { font-size: clamp(2rem, 4.6vw, 3.4rem); line-height: 1.04; color: var(--ink-3); margin: 14px 0 36px; max-width: 20ch; }
+  .more { margin-top: 28px; font-weight: 600; }
+  .note { margin-top: 28px; max-width: 70ch; font-size: .95rem; color: var(--muted); }
+
+  .how { padding-top: 96px; }
+  .steps { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(4, 1fr); gap: 32px; }
+  .steps li { border-top: 2px solid var(--ink); padding-top: 20px; }
+  /* Side by side, the four draw one after the other. */
+  @media (min-width: 901px) {
+    .steps li:nth-child(2) { --d: .45s; }
+    .steps li:nth-child(3) { --d: .9s; }
+    .steps li:nth-child(4) { --d: 1.35s; }
+  }
+  .ico { display: block; width: 76px; height: 76px; color: var(--ink); }
+  .ico .dot { fill: currentColor; }
+  .ico .ring { stroke-dasharray: 7 6; }
+  .steps h3 { margin: 14px 0 6px; font-size: 1.15rem; color: var(--ink-3); }
+  .steps p { margin: 0; }
+
+  /* Drawn once, when they come into view. */
+  .draw { stroke-dasharray: 1; stroke-dashoffset: 0; }
+  .pop { transform-box: fill-box; transform-origin: center; }
+  .late { --e: .35s; }
+  .later { --e: .7s; }
+  [data-anim='pending'] .draw { stroke-dashoffset: 1; opacity: 0; }
+  [data-anim='pending'] .pop { opacity: 0; }
+  [data-anim='in'] .draw { animation: draw .7s ease both; animation-delay: calc(var(--d, 0s) + var(--e, 0s)); }
+  [data-anim='in'] .pop { animation: pop .45s ease both; animation-delay: calc(var(--d, 0s) + var(--e, 0s)); }
+  @keyframes draw { from { stroke-dashoffset: 1; opacity: 0; } 8% { opacity: 1; } to { stroke-dashoffset: 0; opacity: 1; } }
+  @keyframes pop { from { opacity: 0; transform: scale(.4); } to { opacity: 1; transform: none; } }
 
   .sees { padding-top: 104px; }
-  .three { display: grid; grid-template-columns: repeat(3, 1fr); gap: 24px; }
-  .three article { border-top: 2px solid var(--ink); padding-top: 18px; }
-  .three h3 { margin: 0 0 10px; font-size: 1.1rem; color: var(--ink-3); }
-  .can, .cannot { margin: 0 0 10px; padding-left: 20px; position: relative; }
-  .can::before, .cannot::before { position: absolute; left: 0; font-weight: 700; }
-  .can::before { content: '+'; color: var(--ink); }
-  .cannot::before { content: '–'; color: var(--muted); }
+  .wire { max-width: 760px; }
+  .track { position: relative; height: 44px; }
+  .track::before { content: ''; position: absolute; left: 0; right: 0; top: 21px; height: 2px; background: var(--ink); }
+  .end { position: absolute; top: 14px; width: 16px; height: 16px; border-radius: 50%; background: var(--ink-3); }
+  .end:first-child { left: 0; }
+  .end:nth-child(3) { right: 0; }
+  .mid { position: absolute; left: calc(50% - 20px); top: 2px; width: 40px; height: 40px; border-radius: 50%; border: 2px dashed var(--muted); background: var(--paper); }
+  .env { position: absolute; top: 12px; left: calc(100% - 60px); width: 28px; height: 20px; border: 2px solid var(--ink); border-radius: 3px; background: var(--paper); }
+  .env::after { content: ''; position: absolute; left: 50%; top: 50%; width: 6px; height: 6px; margin: -3px; border-radius: 50%; background: var(--ink); }
+  [data-anim='pending'] .env { left: 24px; }
+  [data-anim='in'] .env { animation: carry 2.6s ease-in-out .2s both; }
+  @keyframes carry { from { left: 24px; } to { left: calc(100% - 60px); } }
+  .labels { display: grid; grid-template-columns: 1fr 1fr 1fr; margin: 6px 0 0; font-weight: 700; font-size: .95rem; color: var(--ink-3); }
+  .labels span:nth-child(2) { text-align: center; color: var(--muted); }
+  .labels span:nth-child(3) { text-align: right; }
+  .seen { display: grid; grid-template-columns: 1fr 1fr; gap: 32px; margin-top: 36px; max-width: 760px; }
+  .seen h3 { margin: 0 0 12px; font-size: 1.05rem; color: var(--ink-3); }
+  .chips { list-style: none; margin: 0; padding: 0; display: flex; flex-wrap: wrap; gap: 8px; }
+  .chips li { padding: 5px 12px; border: 1px solid var(--ink); border-radius: 999px; font-size: .92rem; color: var(--ink-3); }
+  .chips.no li { border-style: dashed; border-color: var(--muted); color: var(--muted); }
+
+  @media (prefers-reduced-motion: reduce) {
+    .draw, .pop, .env { animation: none !important; }
+  }
 
   .status { padding-top: 104px; }
   .status-box { display: grid; grid-template-columns: 1.6fr 1fr; gap: 40px; align-items: end; background: var(--paper-2); border-radius: 12px; padding: 44px; }
@@ -140,8 +211,10 @@ const posts = (await publishedPosts()).slice(0, 3);
   .posts .t { font: 400 1.35rem/1.2 var(--serif); }
 
   @media (max-width: 900px) {
-    .cols, .status-box { grid-template-columns: 1fr; }
-    .three, .posts ul { grid-template-columns: 1fr; }
+    .status-box { grid-template-columns: 1fr; }
+    .posts ul { grid-template-columns: 1fr; }
+    .steps { grid-template-columns: 1fr 1fr; }
+    .seen { grid-template-columns: 1fr; gap: 24px; }
     .status-box { padding: 28px; }
   }
 </style>
