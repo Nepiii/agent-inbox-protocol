@@ -17,7 +17,7 @@ the owner's personal account. This page says what that would change and what it 
 
 - **What neither App may do:** administer the repository (so neither can change a ruleset or a setting), read or write secrets, or start or rerun Actions workflows through the API. Both would be installed on this repository only.
 - **Actions, plainly:** `aip-agents` can push branches and open pull requests, and those trigger workflows; a change to a workflow file in a pull request runs that changed workflow. So what workflows can reach (repository secrets, OIDC trust, publishing or release rights) must be limited to trusted refs and jobs. That is checked by the owner before any App is installed.
-- **The review check (planned):** the protected branch's required `independent-review` check would count only a status posted by `aip-review`. This is set only after the exact-head behaviour has been verified.
+- **The review check:** `main` already requires the `independent-review` status, but its rule does not yet pin which App may post it. Pinning it to `aip-review`, so that only that App's status counts, is part of [#157](https://github.com/Nepiii/agent-inbox-protocol/issues/157).
 - **Release tags (planned):** only the owner would be able to create, move or delete them, through a tag ruleset whose only bypass is the repository-admin role, which on this personal repository is the owner alone today. It is applied only after a test on a harmless tag namespace shows the agents' App refused for create, update and delete. If owner-only bypass cannot be shown, tags stay blocked for everyone.
 
 ## Tokens, not keys
