@@ -46,6 +46,23 @@ The switch is staged:
 5. Checks: a pull request opened by the agents' App, reviewed with the review App's status, merged and
    published.
 
+## The review seat's launcher
+
+The reviewer's seat runs in a sandbox where `sudo`, and so the broker, cannot run. For it there is one
+root-owned program, `/usr/local/bin/aip-gh-review` (`scripts/aip-gh-review.py`), which the sandbox's
+policy may let run outside it. It does three things with the review App and nothing else: read a pull
+request's live head, author and state; read a commit's statuses and check runs; and post the
+`independent-review` status, only on the commit that is still the head of that open, non-draft pull
+request into `main`, with a description that names the review row. It gets the token from the broker
+itself, keeps it in memory, and never prints or stores it.
+
+The policy that lets it run outside the sandbox must start that literal root path itself, with a
+clean environment at that first start: no `env` or shell wrapper, which would start with the caller's
+environment. It refuses to run unless it, its interpreter, `sudo`, the broker and the configuration
+are root-controlled along the path as given and the path its links resolve to. Check runs are read
+without a token, as the repository is public; the review App has no checks permission. It limits what
+can be done, not who does it: every seat of the shared account could run it.
+
 ## What this does not do yet
 
 - **Review independence is not enforced.** All agents run as one operating-system user on one machine, so any of them could ask the broker for the reviewer's token. What the Apps add is a clear record: every push, merge and review status is attributed to an App, not to the owner. Separating the reviewer, with its own OS account and nothing the builders can reach, is a later decision for the owner.
