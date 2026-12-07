@@ -951,6 +951,312 @@ pub fn status_lines(inbox: &Path, report: &StatusReport) -> Vec<String> {
     lines
 }
 
+// ---- setup (Decision 002, section 2) -----------------------------------------------------------
+
+/// How `setup` talks to the person: the questions and what it says between them.
+pub trait SetupIo {
+    /// Writes `prompt` and returns the line typed, shown as it is typed. The end of input
+    /// is an error, never an empty answer.
+    fn ask(&mut self, prompt: &str) -> std::io::Result<String>;
+    /// The same for a secret: not shown.
+    fn ask_hidden(&mut self, prompt: &str) -> std::io::Result<String>;
+    fn say(&mut self, line: &str);
+}
+
+/// What `setup` checks with the relay before anything is made.
+pub trait SetupChecks {
+    /// [`relay_answers`].
+    fn relay_answers(&mut self, relay: &str) -> impl std::future::Future<Output = bool>;
+    /// Whether the relay still has `name` free; `None` when it does not say.
+    fn name_free(
+        &mut self,
+        relay: &str,
+        name: &str,
+    ) -> impl std::future::Future<Output = Option<bool>>;
+}
+
+/// The relay, asked for real: one unauthenticated request each, with a 5-second limit,
+/// under the transport's loopback, no-redirect, no-proxy policy. No credential is sent.
+pub struct LiveChecks;
+
+impl SetupChecks for LiveChecks {
+    async fn relay_answers(&mut self, relay: &str) -> bool {
+        relay_answers(relay).await
+    }
+
+    async fn name_free(&mut self, relay: &str, name: &str) -> Option<bool> {
+        let probe = HttpTransport::new(relay, "").ok()?;
+        let answer = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            probe.call(
+                Method::Get,
+                &format!("{CS}/register/available?username={name}"),
+                None,
+            ),
+        )
+        .await
+        .ok()?;
+        match answer {
+            Ok(v) => v["available"].as_bool(),
+            Err(TransportError::Status { status: 400, body })
+                if body["errcode"] == "M_USER_IN_USE" =>
+            {
+                Some(false)
+            }
+            Err(_) => None,
+        }
+    }
+}
+
+/// The answers `setup` collected, all checked. The two secrets are given to `init` as
+/// its [`Secrets`], and are not kept anywhere else.
+pub struct SetupAnswers {
+    pub dir: PathBuf,
+    pub relay: String,
+    pub user: String,
+    passphrase: String,
+    password: String,
+}
+
+impl Secrets for SetupAnswers {
+    fn get(&mut self, secret: Secret) -> Result<String, Failure> {
+        Ok(match secret {
+            Secret::StorePassphrase => self.passphrase.clone(),
+            Secret::AccountPassword => self.password.clone(),
+        })
+    }
+}
+
+/// How many times a question is asked before `setup` stops.
+const SETUP_TRIES: usize = 5;
+
+/// A relay user name as `setup` takes it: 1 to 64 of lowercase letters, digits, `.`, `_`
+/// and `-` (a subset of what Matrix allows in a user ID's local part).
+pub fn valid_user_name(name: &str) -> bool {
+    (1..=64).contains(&name.len())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"._-".contains(&b))
+}
+
+/// `setup`'s questions: one at a time, each checked when it is answered, and asked again
+/// with the reason if it does not pass. Nothing is written and nothing is sent but the
+/// two checks with the relay, until every answer is good. An inbox that exists already
+/// is never touched: `setup` stops and says how to use it. The end of input, or too many
+/// tries, stops it with nothing made.
+pub async fn setup_questions(
+    io: &mut impl SetupIo,
+    checks: &mut impl SetupChecks,
+    cwd: &Path,
+    home: Option<&Path>,
+) -> Result<SetupAnswers, Failure> {
+    let stopped = |_: std::io::Error| Failure::refused("setup: stopped; nothing was made");
+    let too_many = || -> Result<SetupAnswers, Failure> {
+        fail(format!(
+            "setup: stopped after {SETUP_TRIES} tries; nothing was made"
+        ))
+    };
+
+    // The folder.
+    let default = home.unwrap_or(cwd).join("agent-inbox");
+    let mut dir = None;
+    for _ in 0..SETUP_TRIES {
+        let typed = io
+            .ask(&format!(
+                "Where should your inbox keep its files? [{}] ",
+                inert(&default.to_string_lossy())
+            ))
+            .map_err(stopped)?;
+        let typed = typed.trim();
+        let path = if typed.is_empty() {
+            default.clone()
+        } else if let (Some(rest), Some(home)) = (typed.strip_prefix("~/"), home) {
+            home.join(rest)
+        } else {
+            absolute(Path::new(typed), cwd)
+        };
+        if path.join("config.json").exists() {
+            let mut text = format!(
+                "setup: an inbox exists at {} already; nothing was changed.",
+                inert(&path.to_string_lossy())
+            );
+            if let Some(word) = shell_word(&path) {
+                text.push_str(&format!(
+                    " To see it, run these two lines:\n  cd {word}\n  agent-inbox --dir . status\nTo start another one, run setup again and give a new folder."
+                ));
+            }
+            return fail(text);
+        }
+        match std::fs::symlink_metadata(&path) {
+            Err(_) => {
+                dir = Some(path);
+                break;
+            }
+            Ok(m) if m.is_dir() => match std::fs::read_dir(&path).map(|mut e| e.next().is_none()) {
+                Ok(true) => {
+                    dir = Some(path);
+                    break;
+                }
+                _ => io.say("That folder is not empty: give a new folder, or an empty one."),
+            },
+            Ok(_) => io.say("That is not a folder: give a folder."),
+        }
+    }
+    let Some(dir) = dir else {
+        return too_many();
+    };
+
+    // The relay.
+    let default = "http://127.0.0.1:8008";
+    let mut relay = None;
+    for _ in 0..SETUP_TRIES {
+        let typed = io
+            .ask(&format!(
+                "Relay address (the one your relay, or your tunnel to it, gives you) [{default}] "
+            ))
+            .map_err(stopped)?;
+        let typed = match typed.trim() {
+            "" => default.to_owned(),
+            t => t.to_owned(),
+        };
+        if let Err(e) = HttpTransport::new(&typed, "") {
+            io.say(&format!(
+                "That is not a relay address this inbox can use ({e}). It looks like {default}."
+            ));
+            continue;
+        }
+        if !checks.relay_answers(&typed).await {
+            io.say(&format!(
+                "No relay answered at {} within 5 seconds: start it (or your tunnel), then try again.",
+                inert(&typed)
+            ));
+            continue;
+        }
+        io.say("  A relay answered.");
+        relay = Some(typed);
+        break;
+    }
+    let Some(relay) = relay else {
+        return too_many();
+    };
+
+    // The name.
+    let mut user = None;
+    for _ in 0..SETUP_TRIES {
+        let typed = io
+            .ask("Your name on the relay (lowercase letters, digits, '.', '_' and '-'): ")
+            .map_err(stopped)?;
+        let typed = typed.trim().to_owned();
+        if !valid_user_name(&typed) {
+            io.say("Use 1 to 64 lowercase letters, digits, '.', '_' or '-'.");
+            continue;
+        }
+        if checks.name_free(&relay, &typed).await == Some(false) {
+            io.say("That name is taken on this relay: choose another.");
+            continue;
+        }
+        user = Some(typed);
+        break;
+    }
+    let Some(user) = user else {
+        return too_many();
+    };
+
+    // The secrets: the passphrase twice, the password once.
+    let mut passphrase = None;
+    for _ in 0..SETUP_TRIES {
+        let first = io
+            .ask_hidden(
+                "Passphrase for your inbox's keys (not shown; you will need it each time you start it): ",
+            )
+            .map_err(stopped)?;
+        if first.is_empty() {
+            io.say("It cannot be empty.");
+            continue;
+        }
+        let again = io.ask_hidden("Again, to check: ").map_err(stopped)?;
+        if again != first {
+            io.say("The two did not match: once more.");
+            continue;
+        }
+        passphrase = Some(first);
+        break;
+    }
+    let Some(passphrase) = passphrase else {
+        return too_many();
+    };
+    let mut password = None;
+    for _ in 0..SETUP_TRIES {
+        let typed = io
+            .ask_hidden(
+                "Password for your relay account (not shown; a new one, for this relay only): ",
+            )
+            .map_err(stopped)?;
+        if typed.is_empty() {
+            io.say("It cannot be empty.");
+            continue;
+        }
+        password = Some(typed);
+        break;
+    }
+    let Some(password) = password else {
+        return too_many();
+    };
+    Ok(SetupAnswers {
+        dir,
+        relay,
+        user,
+        passphrase,
+        password,
+    })
+}
+
+/// What `setup` prints when the inbox is made: the success line, then the next step as
+/// lines to copy, each block with its own `cd`.
+pub fn setup_done_lines(dir: &Path) -> Vec<String> {
+    let mut lines = vec![
+        format!("setup: done, inbox at {}", inert(&dir.to_string_lossy())),
+        "Its rules.json and facts.json start empty: until you add rules, every request is refused."
+            .to_owned(),
+    ];
+    if let Some(word) = shell_word(dir) {
+        lines.extend([
+            "Next: invite someone to pair. Run these two lines:".to_owned(),
+            format!("  cd {word}"),
+            "  agent-inbox --dir . pair invite --out invite.aip".to_owned(),
+        ]);
+    }
+    lines
+}
+
+/// The owner's terminal for `setup`: questions on `/dev/tty`, answers from it.
+pub struct TerminalSetup;
+
+impl SetupIo for TerminalSetup {
+    fn ask(&mut self, prompt: &str) -> std::io::Result<String> {
+        use std::io::BufRead;
+        let tty = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/dev/tty")?;
+        (&tty).write_all(prompt.as_bytes())?;
+        (&tty).flush()?;
+        let mut line = String::new();
+        if std::io::BufReader::new(&tty).read_line(&mut line)? == 0 {
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
+        }
+        Ok(line.trim_end_matches(['\r', '\n']).to_owned())
+    }
+
+    fn ask_hidden(&mut self, prompt: &str) -> std::io::Result<String> {
+        prompt_without_echo(prompt)
+    }
+
+    fn say(&mut self, line: &str) {
+        let _ = writeln!(std::io::stderr(), "{line}");
+    }
+}
+
 // ---- the live process ------------------------------------------------------------------------
 
 /// The alert surface of the terminal: one fixed line, whatever is held.
@@ -2461,8 +2767,11 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
 // ---- the command line ------------------------------------------------------------------------
 
 pub const USAGE: &str = "\
-Usage: agent-inbox --dir <directory> <command>
+Usage: agent-inbox setup
+       agent-inbox --dir <directory> <command>
        agent-inbox bridge --socket <path> --owner-uid <n>
+
+  setup                           sets up an inbox, asking one question at a time
 
   init --relay <http://127.0.0.1:port> --user <name> [--device <ID>]
   pair invite [--minutes <n>] [--out <file>]
@@ -2565,6 +2874,9 @@ pub struct CliCommand {
     /// One word after the command that is not an option, if it takes one, as shown
     /// (`[<file>]`: optional).
     pub operand: Option<&'static str>,
+    /// Whether it takes `--dir` (and needs it): every command but `setup`, which asks
+    /// for the folder, and `bridge`.
+    pub dir: bool,
     /// Whether the command belongs to the agent endpoint: it exists on Linux and macOS
     /// only, and elsewhere it is refused.
     pub endpoint_only: bool,
@@ -2589,6 +2901,7 @@ pub const COMMANDS: &[CliCommand] = &[
     CliCommand {
         path: &["init"],
         operand: None,
+        dir: true,
         endpoint_only: false,
         options: &[
             CliOption { flag: "--relay", value: Some("<http://127.0.0.1:port>"), required: true, endpoint_only: false },
@@ -2603,6 +2916,7 @@ pub const COMMANDS: &[CliCommand] = &[
     CliCommand {
         path: &["pair", "invite"],
         operand: None,
+        dir: true,
         endpoint_only: false,
         options: &[
             CliOption { flag: "--minutes", value: Some("<n>"), required: false, endpoint_only: false },
@@ -2616,6 +2930,7 @@ pub const COMMANDS: &[CliCommand] = &[
     CliCommand {
         path: &["pair", "accept"],
         operand: Some("[<file>]"),
+        dir: true,
         endpoint_only: false,
         options: &[
             CliOption { flag: "--out", value: Some("<file>"), required: false, endpoint_only: false },
@@ -2632,6 +2947,7 @@ pub const COMMANDS: &[CliCommand] = &[
     CliCommand {
         path: &["pair", "confirm"],
         operand: Some("[<file>]"),
+        dir: true,
         endpoint_only: false,
         options: &[
             CliOption { flag: "--code", value: Some("<25 digits>"), required: false, endpoint_only: false },
@@ -2645,8 +2961,20 @@ pub const COMMANDS: &[CliCommand] = &[
         about: "confirms the pairing with the acceptance, after its code is compared",
     },
     CliCommand {
+        path: &["setup"],
+        operand: None,
+        dir: false,
+        endpoint_only: false,
+        options: &[],
+        modes: false,
+        stdin: None,
+        json: &[],
+        about: "sets up an inbox by asking one question at a time, each checked as it is answered",
+    },
+    CliCommand {
         path: &["status"],
         operand: None,
+        dir: true,
         endpoint_only: false,
         options: &[],
         modes: true,
@@ -2657,6 +2985,7 @@ pub const COMMANDS: &[CliCommand] = &[
     CliCommand {
         path: &["run"],
         operand: None,
+        dir: true,
         endpoint_only: false,
         options: &[CliOption { flag: "--agent-endpoint", value: Some("<dir>"), required: false, endpoint_only: true }],
         modes: true,
@@ -2672,6 +3001,7 @@ pub const COMMANDS: &[CliCommand] = &[
 pub const BRIDGE: CliCommand = CliCommand {
     path: &["bridge"],
     operand: None,
+    dir: false,
     endpoint_only: true,
     options: &[
         CliOption {
@@ -2774,7 +3104,7 @@ pub fn help_json() -> Value {
         ],
         "commands": COMMANDS
             .iter()
-            .map(|c| (c, true))
+            .map(|c| (c, c.dir))
             .chain(std::iter::once((&BRIDGE, false)))
             .filter(|(c, _)| here(c.endpoint_only))
             .map(|(c, dir)| command(c, dir))
@@ -2836,6 +3166,7 @@ pub enum Invocation {
         agent_endpoint: Option<PathBuf>,
     },
     Status,
+    Setup,
 }
 
 /// Parses the arguments after the program name. Anything that looks like a secret on
@@ -2904,9 +3235,6 @@ pub fn parse(args: &[String]) -> Result<(PathBuf, Invocation, Mode), Failure> {
             word => words.push(word),
         }
     }
-    let Some(dir) = dir else {
-        return fail("--dir is required");
-    };
     // The command and its options must be in the table. A command that takes an
     // operand may be followed by one more word.
     let Some(spec) = COMMANDS.iter().find(|c| {
@@ -2918,6 +3246,17 @@ pub fn parse(args: &[String]) -> Result<(PathBuf, Invocation, Mode), Failure> {
         return fail("unknown command");
     };
     let operand = words.get(spec.path.len()).map(PathBuf::from);
+    let dir = match (dir, spec.dir) {
+        (Some(dir), true) => dir,
+        (None, true) => return fail("--dir is required"),
+        (Some(_), false) => {
+            return fail(format!(
+                "{} takes no --dir: it asks for the folder",
+                spec.path.join(" ")
+            ))
+        }
+        (None, false) => PathBuf::new(),
+    };
     if options
         .keys()
         .any(|flag| !spec.options.iter().any(|o| o.flag == *flag))
@@ -2992,6 +3331,7 @@ pub fn parse(args: &[String]) -> Result<(PathBuf, Invocation, Mode), Failure> {
             check: check()?,
         },
         ["status"] => Invocation::Status,
+        ["setup"] => Invocation::Setup,
         ["run"] => Invocation::Run {
             agent_endpoint: take("--agent-endpoint").map(PathBuf::from),
         },
@@ -3732,6 +4072,210 @@ mod tests {
             .all(|l| !l.contains('\u{1b}') && !l.contains('\n')));
     }
 
+    /// A person at `setup`: the answers in order, what was asked and what was said.
+    struct Person {
+        answers: std::collections::VecDeque<&'static str>,
+        asked: Vec<String>,
+        said: Vec<String>,
+    }
+
+    impl Person {
+        fn new(answers: &[&'static str]) -> Self {
+            Self {
+                answers: answers.iter().copied().collect(),
+                asked: Vec::new(),
+                said: Vec::new(),
+            }
+        }
+        fn next(&mut self, prompt: &str) -> std::io::Result<String> {
+            self.asked.push(prompt.to_owned());
+            self.answers
+                .pop_front()
+                .map(str::to_owned)
+                .ok_or_else(|| std::io::ErrorKind::UnexpectedEof.into())
+        }
+    }
+
+    impl SetupIo for Person {
+        fn ask(&mut self, prompt: &str) -> std::io::Result<String> {
+            self.next(prompt)
+        }
+        fn ask_hidden(&mut self, prompt: &str) -> std::io::Result<String> {
+            self.next(prompt)
+        }
+        fn say(&mut self, line: &str) {
+            self.said.push(line.to_owned());
+        }
+    }
+
+    /// The relay as `setup` sees it: whether it answers, and the names it has taken.
+    struct Relay {
+        answers: bool,
+        taken: &'static [&'static str],
+    }
+
+    impl SetupChecks for Relay {
+        async fn relay_answers(&mut self, _: &str) -> bool {
+            self.answers
+        }
+        async fn name_free(&mut self, _: &str, name: &str) -> Option<bool> {
+            Some(!self.taken.contains(&name))
+        }
+    }
+
+    fn setup_home(case: &str) -> PathBuf {
+        let home = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("setup-{case}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        home
+    }
+
+    /// Decision 002, section 2: the defaults, and each answer checked as it is given and
+    /// asked again with the reason. The secrets are given to init and not echoed.
+    #[tokio::test]
+    async fn setup_asks_one_question_at_a_time_and_checks_each() {
+        let home = setup_home("asks");
+        let busy = home.join("busy");
+        std::fs::create_dir_all(&busy).unwrap();
+        std::fs::write(busy.join("something"), b"synthetic").unwrap();
+        let mut person = Person::new(&[
+            "~/busy",                  // not empty: asked again
+            "",                        // the default folder
+            "http://example.org:8008", // not loopback: asked again
+            "",                        // the default relay
+            "Alice!",                  // not a name: asked again
+            "taken",                   // taken: asked again
+            "alice",
+            "", // an empty passphrase: asked again
+            "one",
+            "two", // does not match: asked again
+            "synthetic passphrase",
+            "synthetic passphrase",
+            "synthetic password",
+        ]);
+        let mut relay = Relay {
+            answers: true,
+            taken: &["taken"],
+        };
+        let mut answers = setup_questions(&mut person, &mut relay, Path::new("/"), Some(&home))
+            .await
+            .unwrap();
+        assert_eq!(answers.dir, home.join("agent-inbox"));
+        assert_eq!(answers.relay, "http://127.0.0.1:8008");
+        assert_eq!(answers.user, "alice");
+        assert_eq!(
+            answers.get(Secret::StorePassphrase).unwrap(),
+            "synthetic passphrase"
+        );
+        assert_eq!(
+            answers.get(Secret::AccountPassword).unwrap(),
+            "synthetic password"
+        );
+        for reason in [
+            "That folder is not empty",
+            "not a relay address this inbox can use",
+            "A relay answered",
+            "Use 1 to 64 lowercase letters",
+            "That name is taken",
+            "It cannot be empty",
+            "The two did not match",
+        ] {
+            assert!(
+                person.said.iter().any(|l| l.contains(reason)),
+                "{reason}: {:?}",
+                person.said
+            );
+        }
+        assert!(person.asked[0].contains(&home.join("agent-inbox").display().to_string()));
+        // Nothing was made: setup only asks; init makes the inbox.
+        assert!(!home.join("agent-inbox").exists());
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    /// An existing inbox is never touched: setup stops at once and says how to see it.
+    /// A relay that does not answer is asked again; the end of input and too many tries
+    /// stop setup with nothing made.
+    #[tokio::test]
+    async fn setup_stops_cleanly_and_never_touches_an_inbox() {
+        let home = setup_home("stops");
+        let inbox = home.join("my inbox");
+        std::fs::create_dir_all(&inbox).unwrap();
+        std::fs::write(inbox.join("config.json"), b"{}").unwrap();
+        let mut person = Person::new(&["~/my inbox", "never asked"]);
+        let mut relay = Relay {
+            answers: true,
+            taken: &[],
+        };
+        let e = setup_questions(&mut person, &mut relay, Path::new("/"), Some(&home))
+            .await
+            .err()
+            .unwrap();
+        assert!(e.0.contains("an inbox exists at"), "{}", e.0);
+        assert!(
+            e.0.contains(&format!(
+                "  cd '{}'\n  agent-inbox --dir . status",
+                inbox.display()
+            )),
+            "{}",
+            e.0
+        );
+        assert_eq!(person.asked.len(), 1, "asked more after an existing inbox");
+        assert_eq!(std::fs::read(inbox.join("config.json")).unwrap(), b"{}");
+
+        // A relay that never answers: five tries, then stopped.
+        let mut person = Person::new(&["", "", "", "", "", ""]);
+        let mut silent = Relay {
+            answers: false,
+            taken: &[],
+        };
+        let e = setup_questions(&mut person, &mut silent, Path::new("/"), Some(&home))
+            .await
+            .err()
+            .unwrap();
+        assert!(e.0.contains("stopped after 5 tries"), "{}", e.0);
+        assert!(person.said.iter().any(|l| l.contains("No relay answered")));
+
+        // The end of input.
+        let mut person = Person::new(&[""]);
+        let e = setup_questions(&mut person, &mut relay, Path::new("/"), Some(&home))
+            .await
+            .err()
+            .unwrap();
+        assert!(e.0.contains("nothing was made"), "{}", e.0);
+        assert!(!home.join("agent-inbox").exists());
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    /// What setup prints when it is done: the success line, then the next step, each
+    /// command on its own line, with the folder quoted when it needs to be.
+    #[test]
+    fn setup_done_lines_can_be_copied() {
+        assert_eq!(
+            setup_done_lines(Path::new("/home/a/my inbox")),
+            [
+                "setup: done, inbox at /home/a/my inbox",
+                "Its rules.json and facts.json start empty: until you add rules, every request is refused.",
+                "Next: invite someone to pair. Run these two lines:",
+                "  cd '/home/a/my inbox'",
+                "  agent-inbox --dir . pair invite --out invite.aip",
+            ]
+        );
+        // setup asks for its folder: it takes no --dir; every other command needs one.
+        let args = |a: &[&str]| a.iter().map(|w| (*w).to_owned()).collect::<Vec<_>>();
+        assert_eq!(parse(&args(&["setup"])).unwrap().1, Invocation::Setup);
+        let e = parse(&args(&["--dir", "d", "setup"])).unwrap_err();
+        assert!(e.0.contains("takes no --dir"), "{}", e.0);
+        let e = parse(&args(&["status"])).unwrap_err();
+        assert!(e.0.contains("--dir is required"), "{}", e.0);
+        assert!(valid_user_name("alice.b-c_2"));
+        for bad in ["", "Alice", "a b", "a:b", "é", &"a".repeat(65)] {
+            assert!(!valid_user_name(bad), "{bad:?}");
+        }
+    }
+
     /// The command-line tables are exactly what the parser accepts: each command with
     /// its required options parses, also with its optional ones and its modes where it
     /// has them; leaving out a required option, or giving another command's option, is
@@ -3747,7 +4291,11 @@ mod tests {
         let all: Vec<&CliOption> = COMMANDS.iter().flat_map(|c| c.options).collect();
         for c in COMMANDS {
             let base = |with: &[&CliOption], modes: &[&str]| {
-                let mut a: Vec<String> = vec!["--dir".into(), "d".into()];
+                let mut a: Vec<String> = if c.dir {
+                    vec!["--dir".into(), "d".into()]
+                } else {
+                    Vec::new()
+                };
                 a.extend(modes.iter().map(|m| (*m).to_owned()));
                 a.extend(c.path.iter().map(|w| (*w).to_owned()));
                 for o in with {

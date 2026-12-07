@@ -329,6 +329,33 @@ async fn command(args: &[String], secrets: EnvOrTerminal) -> Result<(), Failure>
                 }
             }
         }
+        Invocation::Setup => {
+            let cwd = std::env::current_dir()?;
+            let home = std::env::var_os("HOME").map(PathBuf::from);
+            let mut answers = cli::setup_questions(
+                &mut cli::TerminalSetup,
+                &mut cli::LiveChecks,
+                &cwd,
+                home.as_deref(),
+            )
+            .await?;
+            let dir = answers.dir.clone();
+            let (relay, user) = (answers.relay.clone(), answers.user.clone());
+            eprintln!("  Creating your account and your keys ...");
+            cli::init(&dir, &relay, &user, "AGENTINBOX", &mut answers)
+                .await
+                .map_err(|Failure(why, exit)| {
+                    Failure(
+                        format!(
+                            "{why}. If the relay registered the name before this stopped, that name stays taken: run setup again with a new folder and another name."
+                        ),
+                        exit,
+                    )
+                })?;
+            for line in cli::setup_done_lines(&dir) {
+                println!("{line}");
+            }
+        }
         Invocation::Status => {
             let cwd = std::env::current_dir()?;
             let inbox = if dir.is_absolute() {

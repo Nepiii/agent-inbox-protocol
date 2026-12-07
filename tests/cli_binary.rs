@@ -1480,3 +1480,137 @@ fn status_reports_the_inbox_without_secrets_or_changes() {
     assert_eq!(code, Some(1), "{err}");
     assert!(err.contains("no inbox at"), "{err}");
 }
+
+/// `setup` through the program, on a terminal, against a real relay (Decision 002,
+/// section 2): every question is answered as a person would, the inbox is made, the
+/// last lines say so and give the next step, and `status` then shows the new inbox with
+/// its relay answering. A second setup on the same folder touches nothing.
+#[test]
+fn setup_makes_an_inbox_by_asking() {
+    let root = scratch("cli-setup");
+    let relay = DevRelay::start(&format!("t-{}-setup", std::process::id()));
+    let inbox = root.join("carol inbox");
+    let name = format!("carol{}", std::process::id());
+    let helper = r#"
+import os, pty, select, sys, time
+program, pairs = sys.argv[1], sys.argv[2:]
+steps = [(pairs[i].encode(), pairs[i + 1].encode()) for i in range(0, len(pairs), 2)]
+pid, fd = pty.fork()
+if pid == 0:
+    os.environ["HOME"] = "/nonexistent-synthetic-home"
+    os.execv(program, [program, "setup"])
+seen = b""
+answered = 0
+status = None
+end = time.monotonic() + 120
+while time.monotonic() < end:
+    r, _, _ = select.select([fd], [], [], 0.2)
+    if r:
+        try:
+            chunk = os.read(fd, 4096)
+        except OSError:
+            chunk = b""
+        if chunk:
+            seen += chunk
+    if answered < len(steps) and seen.count(steps[answered][0]) > [s[0] for s in steps[:answered]].count(steps[answered][0]):
+        time.sleep(0.1)
+        os.write(fd, steps[answered][1] + b"\n")
+        answered += 1
+    done, st = os.waitpid(pid, os.WNOHANG)
+    if done:
+        status = st
+        break
+while True:
+    r, _, _ = select.select([fd], [], [], 0.3)
+    if not r:
+        break
+    try:
+        chunk = os.read(fd, 4096)
+    except OSError:
+        break
+    if not chunk:
+        break
+    seen += chunk
+if status is None:
+    os.kill(pid, 9)
+    os.waitpid(pid, 0)
+    code = -1
+else:
+    code = os.waitstatus_to_exitcode(status)
+sys.stdout.write(seen.decode("utf-8", "replace"))
+sys.stdout.write("\nEXIT %d\n" % code)
+"#;
+    let run_setup = |pairs: &[&str]| {
+        let mut args = vec![
+            "-I".to_owned(),
+            "-c".to_owned(),
+            helper.to_owned(),
+            env!("CARGO_BIN_EXE_agent-inbox").to_owned(),
+        ];
+        args.extend(pairs.iter().map(|p| (*p).to_owned()));
+        let out = Command::new("python3")
+            .args(&args)
+            .current_dir(&root)
+            .env_remove("AGENT_INBOX_STORE_PASSPHRASE")
+            .env_remove("AGENT_INBOX_ACCOUNT_PASSWORD")
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let folder = inbox.to_str().unwrap();
+    let screen = run_setup(&[
+        "keep its files?",
+        folder,
+        "Relay address",
+        &relay.url,
+        "name on the relay",
+        &name,
+        "Passphrase for",
+        "synthetic setup passphrase",
+        "Again, to check",
+        "synthetic setup passphrase",
+        "Password for",
+        "synthetic setup password",
+    ]);
+    assert!(screen.contains("EXIT 0"), "{screen}");
+    assert!(screen.contains("A relay answered."), "{screen}");
+    assert!(
+        screen.contains(&format!("setup: done, inbox at {folder}")),
+        "{screen}"
+    );
+    assert!(screen.contains(&format!("  cd '{folder}'")), "{screen}");
+    assert!(
+        screen.contains("  agent-inbox --dir . pair invite --out invite.aip"),
+        "{screen}"
+    );
+    assert!(
+        !screen.contains("synthetic setup pass"),
+        "a secret was shown: {screen}"
+    );
+    assert!(inbox.join("config.json").is_file());
+
+    // status, with no secret: the new inbox, its relay answering, no pairing yet.
+    let out = Command::new(env!("CARGO_BIN_EXE_agent-inbox"))
+        .arg("--dir")
+        .arg(&inbox)
+        .arg("status")
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        text.contains(&format!("(user @{name}:relay.test)")),
+        "{text}"
+    );
+    assert!(text.contains("answers"), "{text}");
+    assert!(text.contains("status: 0 pairings"), "{text}");
+
+    // Again on the same folder: nothing is changed, and it says how to see the inbox.
+    let config = std::fs::read(inbox.join("config.json")).unwrap();
+    let screen = run_setup(&["keep its files?", folder]);
+    assert!(screen.contains("EXIT 1"), "{screen}");
+    assert!(screen.contains("an inbox exists at"), "{screen}");
+    assert_eq!(std::fs::read(inbox.join("config.json")).unwrap(), config);
+    relay.stop();
+}
