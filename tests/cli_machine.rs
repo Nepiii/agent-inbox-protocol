@@ -489,7 +489,7 @@ fn init_and_pairing_as_json_and_the_store_codes() {
         .spawn()
         .unwrap();
     let held_lines = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
-    {
+    let reader = {
         let out = held.stdout.take().unwrap();
         let held_lines = held_lines.clone();
         std::thread::spawn(move || {
@@ -497,8 +497,8 @@ fn init_and_pairing_as_json_and_the_store_codes() {
             {
                 held_lines.lock().unwrap().push(line);
             }
-        });
-    }
+        })
+    };
     let wait_for = |needle: &str, count: usize| {
         let start = std::time::Instant::now();
         loop {
@@ -549,6 +549,18 @@ fn init_and_pairing_as_json_and_the_store_codes() {
     assert!(
         status.success(),
         "run did not stop cleanly on SIGTERM: {status}"
+    );
+    // Its standard output, read to its end: without a terminal, the stop notice is not
+    // printed there (it belongs on an owner terminal only).
+    reader.join().unwrap();
+    assert!(
+        !held_lines
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|l| l.contains("agent-inbox stopped")),
+        "the stop notice reached standard output: {:?}",
+        held_lines.lock().unwrap()
     );
     assert!(
         !held_lines

@@ -1660,7 +1660,6 @@ async fn run_with_extras<R: AsyncBufRead + Unpin, W: Write + Clone + 'static>(
         _ => None,
     };
     owner.start().await;
-    let mut said_stopped = output.clone();
     let mut terminal = Terminal::new(input, output);
     if let Some((machine, machine_out)) = extras.machine {
         terminal = if extras.machine_json {
@@ -1680,8 +1679,6 @@ async fn run_with_extras<R: AsyncBufRead + Unpin, W: Write + Clone + 'static>(
         })
         .await;
     drop(owner);
-    // On the owner's terminal only: the machine output never carries it.
-    let _ = writeln!(said_stopped, "agent-inbox stopped.");
     Ok(())
 }
 
@@ -3025,10 +3022,10 @@ For scripts and agent harnesses:
   bridge --socket <path> --owner-uid <n>
                                   the MCP bridge an agent harness starts (no --dir;
                                   synthetic data only, no isolation)
-  pair, without a file, reads standard input. Without an owner terminal (--json,
-  --non-interactive), give --code <25 digits> (the code the sender gave over a channel
-  that authenticates them) or --trust-channel (the file's own channel does; nothing is
-  compared).
+  pair accept and pair confirm, without a file, read standard input. Without an owner
+  terminal (--json, --non-interactive), give them --code <25 digits> (the code the
+  sender gave over a channel that authenticates them) or --trust-channel (the file's
+  own channel does; nothing is compared).
   A secret manager may put the two secrets into this process's environment as
   AGENT_INBOX_STORE_PASSPHRASE and AGENT_INBOX_ACCOUNT_PASSWORD. They are not accepted
   as arguments and are not read from files.

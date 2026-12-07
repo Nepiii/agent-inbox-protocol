@@ -188,7 +188,7 @@ stop it.
   a prompt.
 - **Pairing without a terminal.** With `--non-interactive` or `--json`, nobody is there
   to compare the code aloud, so `pair accept` and `pair confirm` need exactly one of:
-  - `--code <25 digits>`: the code the sender's agent printed, compared exactly. It means
+  - `--code <25 digits>`: the code the sender's inbox printed, compared exactly. It means
     something only when it came from the expected sender over a channel that
     authenticates them and protects integrity, independently of the channel that brought
     the file. A code passed along with the file, over the same channel, verifies nothing.
