@@ -47,9 +47,14 @@ transparent (a heuristic); every control has a name in the browser's own accessi
 from the top reaches every control, and focusing each must change pixels around it by at least 3:1
 over at least a 2 px perimeter's area, the same pixels compared focused and unfocused (as WCAG 2.4.13
 measures; pixels an animated canvas changes on its own are excluded). On the home page, the hero
-must have a Pause button and at least two examples, each with aria-pressed "true" or "false", and is
-operated with real key presses: Pause with Enter flips Pause; each example, with Enter or Space,
-selects itself alone and shows itself; Pause with Space flips it back; each press arrives as a click.
+draws its mark once and then rests (nothing moves on its own, so it has no Pause button: the check
+requires its rest phase within 10 s and then two identical captures of its canvas a second apart), and the
+example below it must offer at least two questions, each a button with aria-pressed "true" or
+"false", operated with real key presses: each one, with Enter or Space, selects itself alone and
+shows itself; each press arrives as a click. Where the example holds a reply for the owner
+(data-decide buttons), Approve, Decide again and Refuse are pressed from the keyboard: each must
+set the decision, leave the focus on the button that replaces it, and show the drafted reply
+only while pending or approved, never after a refusal.
 A control page with planted faults (and a working focus ring, which must pass) must have each
 fault reported.
 
@@ -109,15 +114,15 @@ PROBE_JS = (b"(function(){var v=[],c={expected:null,copied:null};"
             # The home page: choose the second example as soon as the page is there, before its
             # scene has loaded, as a quick visitor would; the choice must survive the mounting.
             b"document.addEventListener('DOMContentLoaded',function(){"
-            b"var e=document.querySelector('.ether [data-pick=\"1\"]');if(e)e.click()});"
+            b"var e=document.querySelector('[data-pick=\"1\"]');if(e)e.click()});"
             b"setTimeout(function(){document.documentElement.setAttribute('data-aip-probe',JSON.stringify({"
             b"cookie:document.cookie,href:location.href,csp:v,copy:c,"
             b"sw:document.documentElement.scrollWidth,iw:window.innerWidth,"
             b"hero:(function(){var h=document.querySelector('.ether');"
             b"return h?{ready:h.dataset.ready||null,motion:h.dataset.motion||null,step:h.dataset.phase||null,"
-            b"live:h.classList.contains('live'),caps:[].filter.call(h.querySelectorAll('.story .card'),function(p){"
+            b"live:h.classList.contains('live'),caps:[].filter.call(document.querySelectorAll('.story .card'),function(p){"
             b"var r=p.getBoundingClientRect();return r.width>2&&r.height>2}).length,"
-            b"text:[].map.call(h.querySelectorAll('.story .card'),function(p){return p.innerText}).join(' | ')}:null})()"
+            b"text:[].map.call(document.querySelectorAll('.story .card'),function(p){return p.innerText}).join(' | ')}:null})()"
             b"}))},12000)})();")
 # The accessibility audit, evaluated in each page through the DevTools protocol (so the site's
 # Content-Security-Policy does not apply to it and nothing is added to the page): window.__aip
@@ -283,13 +288,14 @@ function showText() {
 window.__aip = {audit, tabbable, focus, hideText, showText, ratio, over};
 return true;
 })()"""
-A11Y_CATEGORIES = ("images", "headings", "contrast", "names", "focus", "keyboard")
+A11Y_CATEGORIES = ("images", "headings", "contrast", "names", "focus", "keyboard", "motion")
 HOME_SCENE = "/_astro/ether-scene"
 PHONE_WIDTH = 390
 REDUCED = ["--force-prefers-reduced-motion"]
 NO_WEBGL = ["--disable-webgl", "--disable-3d-apis"]
 STEPS = 3  # the story cards
-STILL_STEP = "reply"  # the reduced-motion still frame: the answer on its way back
+REST_SECONDS = 10  # the hero scene's intro (3.8 s) must have ended by then
+STILL_STEP = "rest"  # the reduced-motion still frame: the finished mark, at rest
 REPO = Path(__file__).resolve().parent.parent
 PROBE_RE = re.compile(r'data-aip-probe="([^"]*)"')
 TITLE_RE = re.compile(r"<title>(.*?)</title>", re.S)
@@ -609,7 +615,7 @@ def chosen_example_problems(label, got):
     settled: all three steps, the answer included."""
     hero = (got["probe"] or {}).get("hero") or {}
     text = hero.get("text") or ""
-    if "invoice amount" not in text or "120 euros" not in text or "approves" not in text:
+    if "invoice amount" not in text or "120 euros" not in text or "approval" not in text:
         return [f"{label}: the second example, chosen with its button, is not readable on screen ({text[:120]!r})"]
     return []
 
@@ -666,12 +672,12 @@ def check_home_variants(chrome, origin, work, dist):
 
 A11Y_VIEWPORT = {"width": 1280, "height": 900, "deviceScaleFactor": 1, "mobile": False}
 TAB, ENTER, SPACE = ("Tab", "Tab", 9, None), ("Enter", "Enter", 13, "\r"), (" ", "Space", 32, " ")
-HERO_BUTTONS = ("[...document.querySelectorAll('.ether button, .ether [role=button]')]"
+HERO_BUTTONS = ("[...document.querySelectorAll('[data-pick]')]"
                 ".filter(b => !b.hidden && getComputedStyle(b).display !== 'none')"
-                ".map(b => ({k: b.dataset.aipK || null, pause: b.classList.contains('pause'),"
+                ".map(b => ({k: b.dataset.aipK || null,"
                 " pressed: b.getAttribute('aria-pressed'), name: b.textContent.trim(), pick: b.dataset.pick || null}))")
-HERO_STATE = ("({story: (document.querySelector('.ether') || {dataset: {}}).dataset.story || null, pressed: Object.fromEntries("
-              "[...document.querySelectorAll('.ether [data-aip-k]')].map(b => [b.dataset.aipK, b.getAttribute('aria-pressed')]))})")
+HERO_STATE = ("({story: (document.querySelector('[data-story]') || {dataset: {}}).dataset.story || null, pressed: Object.fromEntries("
+              "[...document.querySelectorAll('[data-pick][data-aip-k]')].map(b => [b.dataset.aipK, b.getAttribute('aria-pressed')]))})")
 CLICKS = ("window.__aipClicks = []; document.addEventListener('click', e => { const b = e.target.closest &&"
           " e.target.closest('button, [role=button]'); if (b) window.__aipClicks.push(b.dataset.aipK || null); }, true); true")
 
@@ -915,9 +921,11 @@ def a11y_page(pipe, session, url, label, hero):
     if evaluate(pipe, session, "location.href", label) != url:
         # A page that ends elsewhere is already a finding of the ordinary load (its title).
         return found, {"measured": 0, "unmeasured": 0, "stops": 0}
-    if hero and not wait_for(pipe, session, "(() => { const p = document.querySelector('.ether .pause');"
-                             " return !p || !p.hidden; })()", label, 40):
-        found["keyboard"].append(f"{label}: the hero's Pause button never appeared")
+    if hero and not wait_for(pipe, session, "(() => { const h = document.querySelector('.ether');"
+                             " return !h || h.dataset.ready === 'true' || h.dataset.scene === 'none'; })()", label, 40):
+        found["keyboard"].append(f"{label}: the hero's scene never drew or gave way to the flat mark")
+    if hero:
+        found["motion"] += hero_rests(pipe, session, label)
     time.sleep(1)
     if evaluate(pipe, session, A11Y_LIB, label) is not True:
         raise InstrumentFailure(f"{label}: the accessibility audit did not install")
@@ -970,36 +978,123 @@ def a11y_page(pipe, session, url, label, hero):
             found["keyboard"].append(f"{label}: {name}: not reached with Tab")
     if hero:
         found["keyboard"] += hero_keys(pipe, session, label, len(targets))
+        found["keyboard"] += decide_keys(pipe, session, label, len(targets))
     return found, stats
 
 
-def hero_keys(pipe, session, label, count):
-    """The hero's controls, operated from the keyboard alone. There must be a Pause button and at
-    least two examples, each with an explicit aria-pressed ("true" or "false"). Pause with Enter
-    must flip Pause; each example (the last first, with Enter, then Space) must select itself,
-    deselect the others and show itself (the hero's data-story); Pause with Space must flip it
-    back. Each press must also arrive as a click."""
-    buttons = evaluate(pipe, session, HERO_BUTTONS, label)
-    pauses = [b for b in buttons if b["pause"]]
-    picks = [b for b in buttons if not b["pause"]]
+def hero_rests(pipe, session, label):
+    """The hero has no Pause button because nothing in it moves on its own for long (WCAG 2.2.2):
+    a drawn scene must reach its rest phase within REST_SECONDS, and then its canvas must not change
+    by itself: two captures a second apart, with no pointer or scroll input, are identical."""
+    if evaluate(pipe, session, "(document.querySelector('.ether') || {dataset: {}}).dataset.ready", label) != "true":
+        return []  # no scene drawn (no WebGL): nothing moves
+    if not wait_for(pipe, session, "document.querySelector('.ether').dataset.phase === 'rest'", label, REST_SECONDS):
+        return [f"{label}: the hero's scene never came to rest within {REST_SECONDS} s, and the hero has no Pause button"]
+    box = evaluate(pipe, session, "(() => { const c = document.querySelector('.ether canvas'); if (!c) return null;"
+                   " const r = c.getBoundingClientRect(); return [r.left + scrollX, r.top + scrollY, r.width, r.height]; })()",
+                   label)
+    if not box or box[2] < 1 or box[3] < 1:
+        return []
+    clip = {"x": max(0, int(box[0])), "y": max(0, int(box[1])), "width": max(1, int(min(box[2], 1280))),
+            "height": max(1, int(min(box[3], 900)))}
+    time.sleep(0.5)
+    first = capture(pipe, session, clip)
+    time.sleep(1)
+    second = capture(pipe, session, clip)
+    if first[3] != second[3]:
+        changed = sum(1 for i in range(0, len(first[3]), first[2]) if first[3][i:i + 3] != second[3][i:i + 3])
+        return [f"{label}: the hero's scene still moves on its own at rest ({changed} pixel(s) changed in a second, "
+                f"with no input), and the hero has no Pause button"]
+    return []
+
+
+DECIDE_STATE = ("(() => { const seen = e => { const s = getComputedStyle(e); const r = e.getBoundingClientRect();"
+                " return s.display !== 'none' && s.visibility === 'visible' && r.width > 0 && r.height > 0; };"
+                " const holder = document.querySelector('[data-decision]');"
+                " return {decision: holder ? holder.dataset.decision : null,"
+                " focus: (document.activeElement && document.activeElement.dataset) ? (document.activeElement.dataset.decide || null) : null,"
+                " draft: [...document.querySelectorAll('.reply q, .reply .draft')].some(seen),"
+                " buttons: [...document.querySelectorAll('[data-decide]')].filter(seen).map(b => b.dataset.decide)}; })()")
+
+
+def decide_keys(pipe, session, label, count):
+    """Where the example holds a reply for the owner (buttons with data-decide), the decision is
+    operated from the keyboard alone, with real key presses: Approve with Enter, then Decide again
+    with Enter, then Refuse with Space, then Decide again. After each: the holder's data-decision
+    is the decision; the focus is on the button that replaced the one pressed (never dropped to
+    the page); the drafted reply is visible while pending or approved, and not visible once refused.
+    No data-decide buttons at all: nothing to check."""
+    if not evaluate(pipe, session, "document.querySelectorAll('[data-decide]').length", label):
+        return []
+    # The example whose reply is held: select each question until decision buttons are visible.
+    picks = evaluate(pipe, session, HERO_BUTTONS, label)
+    shown = False
+    for b in picks:
+        for _ in range(2 * count + 6):
+            press(pipe, session, TAB)
+            if evaluate(pipe, session, "window.__aip.focus()", label).get("k") == b["k"]:
+                break
+        press(pipe, session, ENTER)
+        time.sleep(0.3)
+        if evaluate(pipe, session, DECIDE_STATE, label)["buttons"]:
+            shown = True
+            break
+    if not shown:
+        return [f"{label}: the example has decision buttons, but no question shows them"]
+    targets = evaluate(pipe, session, "window.__aip.tabbable()", label)  # the decision buttons are now in the order
     problems = []
-    if len(pauses) != 1:
-        problems.append(f"{label}: the hero has {len(pauses)} Pause button(s), needs one")
+    steps = [("approved", ENTER, "approved", "pending", True), ("pending", ENTER, "pending", "approved", True),
+             ("refused", SPACE, "refused", "pending", False), ("pending", ENTER, "pending", "approved", True)]
+    for decide, key, want, focus_after, draft in steps:
+        target = evaluate(pipe, session, f"(document.querySelector('[data-decide=\"{decide}\"]') || {{dataset: {{}}}}).dataset.aipK || null",
+                          label)
+        if evaluate(pipe, session, "(document.activeElement && document.activeElement.dataset || {}).decide || null", label) != decide:
+            for _ in range(2 * len(targets) + 6):
+                press(pipe, session, TAB)
+                if target and evaluate(pipe, session, "window.__aip.focus()", label).get("k") == target:
+                    break
+            else:
+                problems.append(f"{label}: the example's {decide!r} decision button is not reached with Tab")
+                break
+        press(pipe, session, key)
+        time.sleep(0.3)
+        got = evaluate(pipe, session, DECIDE_STATE, label)
+        name = f"the example's {decide!r} decision, with {key[1]}"
+        if got["decision"] != want:
+            problems.append(f"{label}: {name}: the decision shows {got['decision']!r}, needs {want!r}")
+        if got["focus"] != focus_after:
+            problems.append(f"{label}: {name}: focus is on {got['focus']!r}, needs the {focus_after!r} button that "
+                            f"replaced the one pressed")
+        if got["draft"] != draft:
+            problems.append(f"{label}: {name}: the drafted reply is {'not ' if not got['draft'] else ''}visible, "
+                            f"{'needs to be' if draft else 'must not be after a refusal'}")
+        if problems:
+            break
+    return problems
+
+
+def hero_keys(pipe, session, label, count):
+    """The home page's example, operated from the keyboard alone. There must be at least two
+    questions, each a button with an explicit aria-pressed ("true" or "false"). Each one (the
+    last first, with Enter, then Space) must select itself, deselect the others and show itself
+    (data-story). Each press must also arrive as a click. The hero itself has no control: its
+    mark is drawn once and rests, so there is nothing to pause."""
+    picks = evaluate(pipe, session, HERO_BUTTONS, label)
+    problems = []
     if len(picks) < 2:
-        problems.append(f"{label}: the hero has {len(picks)} example button(s), needs at least two")
-    for b in buttons:
+        problems.append(f"{label}: the example has {len(picks)} question button(s), needs at least two")
+    for b in picks:
         if b["pressed"] not in ("true", "false"):
-            problems.append(f"{label}: the hero's {b['name'] or 'unnamed'} control has aria-pressed {b['pressed']!r}, "
+            problems.append(f"{label}: the example's {b['name'] or 'unnamed'} control has aria-pressed {b['pressed']!r}, "
                             f"needs \"true\" or \"false\"")
         if b["k"] is None:
-            problems.append(f"{label}: the hero's {b['name'] or 'unnamed'} control is not in the keyboard order")
+            problems.append(f"{label}: the example's {b['name'] or 'unnamed'} control is not in the keyboard order")
     if problems:
         return problems
     evaluate(pipe, session, CLICKS, label)
-    pause = pauses[0]
-    plan = [(pause, ENTER)] + [(b, ENTER if i % 2 == 0 else SPACE) for i, b in enumerate(picks[::-1])] + [(pause, SPACE)]
+    plan = [(b, ENTER if i % 2 == 0 else SPACE) for i, b in enumerate(picks[::-1])]
     for button, key in plan:
-        name = f"the hero's {button['name']} control"
+        name = f"the example's {button['name']} control"
         for _ in range(2 * count + 6):
             press(pipe, session, TAB)
             if evaluate(pipe, session, "window.__aip.focus()", label).get("k") == button["k"]:
@@ -1016,16 +1111,11 @@ def hero_keys(pipe, session, label, count):
         if button["k"] not in new:
             problems.append(f"{label}: {name} did not respond to {key[1]} (no click)")
             continue
-        if button["pause"]:
-            want = "false" if before["pressed"][button["k"]] == "true" else "true"
-            if after["pressed"][button["k"]] != want:
-                problems.append(f"{label}: {name}: {key[1]} left aria-pressed {after['pressed'][button['k']]!r}, needs {want!r}")
-        else:
-            others = [b["k"] for b in picks if b["k"] != button["k"]]
-            if after["pressed"][button["k"]] != "true" or any(after["pressed"][k] != "false" for k in others):
-                problems.append(f"{label}: {name}: {key[1]} did not select it alone (aria-pressed {after['pressed']})")
-            if after["story"] != button["pick"]:
-                problems.append(f"{label}: {name}: {key[1]} shows example {after['story']!r}, needs {button['pick']!r}")
+        others = [b["k"] for b in picks if b["k"] != button["k"]]
+        if after["pressed"][button["k"]] != "true" or any(after["pressed"][k] != "false" for k in others):
+            problems.append(f"{label}: {name}: {key[1]} did not select it alone (aria-pressed {after['pressed']})")
+        if after["story"] != button["pick"]:
+            problems.append(f"{label}: {name}: {key[1]} shows example {after['story']!r}, needs {button['pick']!r}")
     return problems
 
 
