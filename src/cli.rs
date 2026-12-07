@@ -396,6 +396,15 @@ impl LoginOnUse {
             .ok_or(TransportError::NotApproved(
                 "the login answer has no access token",
             ))?;
+        // The session must be this agent's own account and device, as configured: a token
+        // for any other is not used.
+        if answer["user_id"].as_str() != Some(self.user_id.as_str())
+            || answer["device_id"].as_str() != Some(self.device_id.as_str())
+        {
+            return Err(TransportError::NotApproved(
+                "the relay logged in another account or device",
+            ));
+        }
         HttpTransport::new(self.relay.clone(), token)
     }
 }
@@ -508,6 +517,17 @@ pub async fn init(
     ) else {
         return fail("the relay's answer to the registration is incomplete");
     };
+    // The account registered must be the one asked for, on this device, before its token
+    // is used or anything about it is saved: the answer must name a user ID whose localpart
+    // is the user asked for, and exactly the device asked for (the Matrix registration
+    // answer carries the device when login is not inhibited). The homeserver part is not
+    // compared: registration is given no homeserver name to compare it with.
+    let asked = ruma::UserId::parse(user_id)
+        .ok()
+        .is_some_and(|id| id.localpart() == user);
+    if !asked || registered["device_id"].as_str() != Some(device_id) {
+        return fail("the relay registered an account or device other than the one asked for");
+    }
     let config = Config {
         relay: relay.to_owned(),
         user_id: user_id.to_owned(),
@@ -1027,6 +1047,12 @@ pub const RUN_COMMANDS: &[RunCommand] = &[
         about: "revoke a pairing, now",
     },
     RunCommand {
+        name: "retire",
+        args: &["<peer>"],
+        machine: false,
+        about: "retire a revoked pairing: forget its replay marks, refuse its room forever",
+    },
+    RunCommand {
         name: "grant",
         args: &[
             "<peer>",
@@ -1241,6 +1267,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
             ["rules"] => Some(Command::Rules),
             ["peers"] => Some(Command::Peers),
             ["revoke", peer] => Some(Command::Revoke((*peer).to_owned())),
+            ["retire", peer] => Some(Command::Retire((*peer).to_owned())),
             ["grants"] => Some(Command::Grants),
             ["ungrant", grant] => Some(Command::EndGrant((*grant).to_owned())),
             ["grant", peer, minutes, asks, templates] => {
@@ -2116,6 +2143,16 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
         }
     }
 
+    /// The reason is the agent's own text (a binding check or a bound); it is shown as
+    /// inert text all the same, as it comes from the state file.
+    fn suspended(&mut self, pairing_id: &str, reason: &str) {
+        self.say(format!(
+            "* Pairing {} is suspended: {}. Nothing is sent to it or accepted from it any more. To use it again: revoke it, retire it, and pair again.",
+            inert(pairing_id),
+            inert(reason)
+        ));
+    }
+
     /// Identifiers only, never question or answer text (agent requester H5, AR8).
     fn agent_event(&mut self, event: AgentEvent) {
         let line = match event {
@@ -2659,6 +2696,23 @@ mod tests {
 
     fn printed(t: &Terminal<&'static [u8], Vec<u8>>) -> String {
         String::from_utf8(t.out.clone()).unwrap()
+    }
+
+    /// #146: a suspension is one line with the pairing, the agent's reason and the way
+    /// back; a reason with a line break or a control character stays on that one line.
+    #[test]
+    fn a_suspension_is_one_inert_line() {
+        let mut t = terminal("");
+        Console::suspended(&mut t, "pairing-0001", "device key differs from the pin");
+        assert_eq!(
+            printed(&t),
+            "* Pairing pairing-0001 is suspended: device key differs from the pin. Nothing is sent to it or accepted from it any more. To use it again: revoke it, retire it, and pair again.\n"
+        );
+        let mut t = terminal("");
+        Console::suspended(&mut t, "pairing-0002", "two\nlines\u{1b}[2J");
+        let out = printed(&t);
+        assert_eq!(out.lines().count(), 1, "{out}");
+        assert!(!out.contains('\u{1b}'), "{out}");
     }
 
     fn summary(id: &str) -> HeldSummary {
@@ -4118,6 +4172,152 @@ approve 1
         }
         assert!(parse(&args("run")).is_err(), "no directory");
         assert!(parse(&args("--dir a run --minutes 5")).is_err());
+    }
+
+    /// A stand-in relay on a loopback port that answers one request with `body` (200),
+    /// after reading its head and body; returns its base address.
+    fn one_answer_relay(body: serde_json::Value) -> String {
+        use std::io::{Read as _, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut seen = Vec::new();
+            let mut byte = [0u8; 1];
+            while !seen.ends_with(b"\r\n\r\n") && stream.read(&mut byte).unwrap_or(0) == 1 {
+                seen.push(byte[0]);
+            }
+            let head = String::from_utf8_lossy(&seen).to_lowercase();
+            let length: usize = head
+                .lines()
+                .find_map(|l| l.strip_prefix("content-length:"))
+                .and_then(|n| n.trim().parse().ok())
+                .unwrap_or(0);
+            let mut rest = vec![0u8; length];
+            let _ = stream.read_exact(&mut rest);
+            let text = body.to_string();
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{text}",
+                text.len()
+            );
+        });
+        format!("http://127.0.0.1:{port}")
+    }
+
+    struct TwoSecrets;
+    impl Secrets for TwoSecrets {
+        fn get(&mut self, _: Secret) -> Result<String, Failure> {
+            Ok("synthetic-secret".into())
+        }
+    }
+
+    /// The account a relay registers must be the one asked for, on exactly the device asked
+    /// for: an answer naming another, or no device, is refused before its token is used or
+    /// any identity, configuration or store is made.
+    #[tokio::test]
+    async fn a_registration_of_another_account_is_refused() {
+        for (answer, what) in [
+            (
+                json!({ "user_id": "@mallory:relay.test", "access_token": "t", "device_id": "DEV" }),
+                "user",
+            ),
+            (
+                json!({ "user_id": "@alice:relay.test", "access_token": "t", "device_id": "OTHER" }),
+                "device",
+            ),
+            (
+                json!({ "user_id": "not a user id", "access_token": "t", "device_id": "DEV" }),
+                "malformed",
+            ),
+            (
+                json!({ "user_id": "@alice:relay.test", "access_token": "t" }),
+                "no device",
+            ),
+            (
+                json!({ "user_id": "@alice:relay.test", "access_token": "t", "device_id": 7 }),
+                "device not a string",
+            ),
+            (
+                json!({ "user_id": "@alice:relay.test", "access_token": "t", "device_id": null }),
+                "device null",
+            ),
+        ] {
+            // The store refuses a linked path, and macOS reaches its temporary directory
+            // through /var -> /private/var, so name the real path.
+            let dir = std::env::temp_dir()
+                .canonicalize()
+                .unwrap()
+                .join(format!("reg-{what}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let relay = one_answer_relay(answer);
+            let refused = init(&dir, &relay, "alice", "DEV", &mut TwoSecrets).await;
+            let Err(Failure(text, _)) = refused else {
+                panic!("{what}: registered")
+            };
+            assert!(
+                text.contains("other than the one asked for"),
+                "{what}: {text}"
+            );
+            // The directory, its lock and its empty crypto directory exist (made when the
+            // directory was claimed, before the relay was asked); no identity, configuration
+            // or store content was made, and the token was not used (the stand-in answers one
+            // request only, so a follow-up could not have succeeded).
+            let crypto = dir.join("crypto");
+            assert!(
+                !crypto.exists() || std::fs::read_dir(&crypto).unwrap().next().is_none(),
+                "{what}: the store has content"
+            );
+            let made: Vec<String> = std::fs::read_dir(&dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            assert!(
+                made.iter()
+                    .all(|name| name == "agent.lock" || name == "crypto"),
+                "{what}: made {made:?}"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// A login answered with another account's or device's session is not used.
+    #[tokio::test]
+    async fn a_login_as_another_account_is_refused() {
+        for (answer, what) in [
+            (
+                json!({ "user_id": "@mallory:relay.test", "device_id": "DEV", "access_token": "t" }),
+                "user",
+            ),
+            (
+                json!({ "user_id": "@alice:relay.test", "device_id": "OTHER", "access_token": "t" }),
+                "device",
+            ),
+            (json!({ "access_token": "t" }), "missing"),
+        ] {
+            let config = Config {
+                relay: one_answer_relay(answer),
+                user_id: "@alice:relay.test".into(),
+                device_id: "DEV".into(),
+            };
+            let (transport, slot) = LoginOnUse::new(&config);
+            *slot.lock().unwrap() = Some("synthetic-secret".into());
+            assert!(
+                matches!(transport.login().await, Err(TransportError::NotApproved(_))),
+                "{what}: logged in"
+            );
+        }
+        // Control: this account and device.
+        let config = Config {
+            relay: one_answer_relay(
+                json!({ "user_id": "@alice:relay.test", "device_id": "DEV", "access_token": "t" }),
+            ),
+            user_id: "@alice:relay.test".into(),
+            device_id: "DEV".into(),
+        };
+        let (transport, slot) = LoginOnUse::new(&config);
+        *slot.lock().unwrap() = Some("synthetic-secret".into());
+        assert!(transport.login().await.is_ok());
     }
 
     /// A file that cannot be parsed is reported by name and position, not by content.
