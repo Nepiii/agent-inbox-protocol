@@ -358,11 +358,7 @@ async fn command(args: &[String], secrets: EnvOrTerminal) -> Result<(), Failure>
         }
         Invocation::Status => {
             let cwd = std::env::current_dir()?;
-            let inbox = if dir.is_absolute() {
-                dir.clone()
-            } else {
-                cwd.join(&dir)
-            };
+            let inbox = cli::absolute(&dir, &cwd);
             let report = cli::status(&dir).await?;
             if mode.json {
                 json(serde_json::json!({

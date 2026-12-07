@@ -1127,14 +1127,17 @@ impl PairBasis {
     }
 }
 
-/// `path`, made absolute from `cwd` when it is relative. Not resolved further: what is
-/// printed is what the person gave, in a form that does not depend on where they are.
+/// `path`, made absolute from `cwd` when it is relative, with its `.` components dropped
+/// (`--dir .` prints as the folder, not `folder/.`). Not resolved further (`..` and links
+/// stay): what is printed is what the person gave, in a form that does not depend on where
+/// they are.
 pub fn absolute(path: &Path, cwd: &Path) -> PathBuf {
-    if path.is_absolute() {
+    let full = if path.is_absolute() {
         path.to_owned()
     } else {
         cwd.join(path)
-    }
+    };
+    full.components().collect()
 }
 
 /// A path as one shell word, quoted when it needs to be; `None` for a path that cannot
@@ -4151,6 +4154,13 @@ mod tests {
         );
         assert_eq!(absolute(Path::new("a.aip"), cwd), cwd.join("a.aip"));
         assert_eq!(absolute(Path::new("/x/a.aip"), cwd), Path::new("/x/a.aip"));
+        assert_eq!(absolute(Path::new("."), cwd), cwd);
+        assert_eq!(
+            absolute(Path::new("./in/./a.aip"), cwd),
+            cwd.join("in/a.aip")
+        );
+        assert_eq!(absolute(Path::new("/x/."), cwd), Path::new("/x"));
+        assert_eq!(absolute(Path::new("../a.aip"), cwd), cwd.join("../a.aip"));
         assert_eq!(
             shell_word(Path::new("/home/a/inbox")).unwrap(),
             "/home/a/inbox"

@@ -1275,6 +1275,25 @@ fn status_reports_the_inbox_without_secrets_or_changes() {
     assert!(!err.to_lowercase().contains("passphrase"), "{err}");
     assert_eq!(files(&bob), before, "status changed a file");
 
+    // `--dir .` from inside the folder prints the folder, not `folder/.`.
+    let mut command = Command::new(env!("CARGO_BIN_EXE_agent-inbox"));
+    command
+        .args(["--dir", ".", "status"])
+        .current_dir(&bob.dir)
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .stdin(Stdio::null());
+    let out = common::spawn_guard::output(&mut command).unwrap();
+    let out = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert_eq!(
+        out.lines().next().unwrap_or_default(),
+        format!(
+            "status: inbox at {} (user @bob:relay.test)",
+            bob.dir.display()
+        ),
+        "{out}"
+    );
+
     // --json: exactly the declared fields.
     let (code, out, err) = status(&bob, &["--json", "status"]);
     assert_eq!(code, Some(0), "{err}");
