@@ -3,9 +3,9 @@
 **Status: live (2026-12-07).** The two Apps exist and are installed on this repository only; the
 broker, the adapters and the seats' shim are installed; the owner's personal token has been revoked
 and removed from the agents' account. The agents reach GitHub only through the Apps, and `main`'s
-required `independent-review` check counts only a status posted by the review App. Still to do: the
-tag rules confirmed against the agents' App. Review independence is a policy, not enforced (see
-below, and threat model R-19).
+required `independent-review` check counts only a status posted by the review App. The release-tag
+rules are active and verified as configured; their live refusal test is still to do. Review
+independence is a policy, not enforced (see below, and threat model R-19).
 
 The plan: the team's AI agents work on this repository through two GitHub Apps, not through
 the owner's personal account. This page says what that would change and what it would not.
@@ -20,7 +20,7 @@ the owner's personal account. This page says what that would change and what it 
 - **What neither App may do:** administer the repository (so neither can change a ruleset or a setting), read or write secrets, or start or rerun Actions workflows through the API. Both would be installed on this repository only.
 - **Actions, plainly:** `aip-agents` can push branches and open pull requests, and those trigger workflows; a change to a workflow file in a pull request runs that changed workflow. So what workflows can reach (repository secrets, OIDC trust, publishing or release rights) must be limited to trusted refs and jobs. That is checked by the owner before any App is installed.
 - **The review check:** `main` requires the `independent-review` status, and only a status posted by `aip-review` counts (pinned on 2026-12-07).
-- **Release tags (planned):** only the owner would be able to create, move or delete them, through a tag ruleset whose only bypass is the repository-admin role, which on this personal repository is the owner alone today. It is applied only after a test on a harmless tag namespace shows the agents' App refused for create, update and delete. If owner-only bypass cannot be shown, tags stay blocked for everyone.
+- **Release tags:** two active rulesets cover `v*` tags. One restricts creating them, and its only bypass is the repository-admin role, which on this personal repository is the owner alone today. The other prohibits moving or deleting them, with no bypass. Their configuration has been verified through the API. Still to do: the live test that the agents' App is refused. It runs on a temporary ruleset with the same rules over a harmless test pattern, never on a release tag, which could then never be deleted.
 
 ## Tokens, not keys
 
