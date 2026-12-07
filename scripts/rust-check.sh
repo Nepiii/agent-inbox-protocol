@@ -23,11 +23,25 @@
 # fresh private root the caller names in AIP_MUSL_TARGET_DIR (mktemp -d; the release
 # workflow makes one per run). Formatting, lints and the doc tests (which check what
 # compiles, whatever the target) stay on the host's own target.
+#
+# RUST_CHECK_PART splits the acceptance run in two, so that CI can run the halves as
+# parallel jobs on the same exact commit: `tests` (formatting, lints, every test, the
+# linked SQLite and the summary; not the release section) and `release` (with
+# EXPECTED_HEAD only: the release build, its test-only scan, and the release binary
+# through the pilot path and the bridge). Both check the commit, the sandbox and the
+# relay as below. Unset, or `all`, runs everything, as before.
 set -euo pipefail
+part="${RUST_CHECK_PART:-all}"
+case "$part" in
+  all|tests) ;;
+  release) [ -n "${EXPECTED_HEAD:-}" ] || { echo "RUST_CHECK_PART=release needs EXPECTED_HEAD (it is the acceptance run's release half)" >&2; exit 1; } ;;
+  *) echo "RUST_CHECK_PART=$part is not a part of this check (all, tests or release)" >&2; exit 1 ;;
+esac
 cd "$(git rev-parse --show-toplevel)"
 # No local build or test run on a nearly full shared disk (skipped in CI).
 scripts/disk-guard.sh
 
+echo "== part: $part"
 echo "== checkout"
 head="$(git rev-parse HEAD)"
 modified="$(git status --porcelain --untracked-files=no | wc -l)"
@@ -98,6 +112,10 @@ echo "== test relay"
 echo "binary sha256: $(sha256sum .relay/tuwunel/tuwunel | cut -d' ' -f1)"
 echo "install record (version, pinned sha256 of the release asset): $(cat .relay/tuwunel/VERSION)"
 
+status=0
+log="$(mktemp)"
+trap 'rm -f "$log" "$log.release"' EXIT
+if [ "$part" != release ]; then
 echo "== format and lints"
 scripts/cargo.sh fmt --check
 # The normal build: no test-only API. Its doc tests include two that must NOT compile
@@ -107,8 +125,6 @@ scripts/cargo.sh clippy --locked -- -D warnings
 scripts/cargo.sh clippy --locked --all-targets --features test-support -- -D warnings
 
 echo "== tests"
-log="$(mktemp)"
-trap 'rm -f "$log" "$log.release"' EXIT
 set +e
 scripts/cargo.sh test --locked --doc 2>&1 | tee "$log"
 doc_status="${PIPESTATUS[0]}"
@@ -120,10 +136,11 @@ set -e
 echo "== linked SQLite"
 scripts/cargo.sh test --locked --features test-support "${target_args[@]}" --test sqlite_version -- --nocapture 2>/dev/null \
   | grep -E '^linked SQLite ' || { echo "the linked SQLite version was not reported" >&2; exit 1; }
+fi
 
 # In the acceptance run: the program as shipped (release build, default features) has
 # none of the test-only entry points; the test build that uses one does (control).
-if [ -n "${EXPECTED_HEAD:-}" ]; then
+if [ -n "${EXPECTED_HEAD:-}" ] && [ "$part" != tests ]; then
   echo "== release build"
   scripts/cargo.sh build --locked --release "${target_args[@]}" --bin agent-inbox
   control="$(scripts/cargo.sh test --locked --features test-support "${target_args[@]}" --test cli --no-run --message-format=json 2>/dev/null \
@@ -158,6 +175,10 @@ for line in sys.stdin:
   scripts/bridge-release-check.sh "$release"
 fi
 
+if [ "$part" = release ]; then
+  echo "== part release: done (its tests and summary are the tests part's)"
+  exit 0
+fi
 echo "== summary"
 python3 -I - "$log" <<'PY'
 import pathlib, re, sys
