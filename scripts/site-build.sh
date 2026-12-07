@@ -13,7 +13,21 @@
 #      then the deploy, deploy helper and post-deploy check tests against local fakes
 #      (never Cloudflare or GitHub).
 # Skips cleanly when the repository has no site/package.json.
+#
+#   scripts/site-build.sh [--controls-elsewhere]
+# Without a flag (the default, and the publish gate), every step runs. --controls-elsewhere
+# leaves out exactly one step: the browser check's negative controls on synthetic sites
+# (scripts/site-browser-check-test.py), which CI runs at the same commit as a job of its
+# own (scripts/site-browser-controls.sh). The checker's own control pages, run before the
+# real pages in scripts/site-browser-check.py, stay here.
 set -euo pipefail
+controls=1
+case "${1:-}" in
+  "") ;;
+  --controls-elsewhere) controls=0 ;;
+  *) echo "usage: scripts/site-build.sh [--controls-elsewhere]" >&2; exit 2 ;;
+esac
+[ "$#" -le 1 ] || { echo "usage: scripts/site-build.sh [--controls-elsewhere]" >&2; exit 2; }
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$(git rev-parse --show-toplevel)"
 "$here/disk-guard.sh"
@@ -34,7 +48,11 @@ env -i PATH="$TOOLS_DIR:/usr/bin:/bin" HOME="$TOOLS_DIR/home" LANG=C.UTF-8 \
 env -i PATH="$TOOLS_DIR:/usr/bin:/bin" HOME="$TOOLS_DIR/home" LANG=C.UTF-8 \
   "$TOOLS_DIR/node" --test scripts/provenance.test.mjs
 cd ..
-scripts/loopback-only.sh python3 -I scripts/site-browser-check-test.py
+if [ "$controls" = 1 ]; then
+  scripts/site-browser-controls.sh
+else
+  echo "site build: left out (--controls-elsewhere): the browser check's negative controls (scripts/site-browser-check-test.py); they run in scripts/site-browser-controls.sh, CI job website-controls"
+fi
 scripts/loopback-only.sh python3 -I scripts/site-browser-check.py site/dist
 scripts/loopback-only.sh python3 -I scripts/site-deploy-test.py
 scripts/loopback-only.sh python3 -I scripts/site-deploy-helper-test.py

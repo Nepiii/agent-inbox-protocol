@@ -102,9 +102,6 @@ jobs:
     if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    permissions:
-      contents: read
-      actions: read # the crate archive cache's metadata, for the log only
     steps:
       - name: Check out
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -134,50 +131,6 @@ jobs:
             bwrap --unshare-all --ro-bind / / true
           fi
 
-      - name: Toolchain (pinned, installed and checked by scripts/dev-toolchain.sh)
-        run: scripts/dev-toolchain.sh
-
-      # The crate archive cache: only the downloaded .crate files of Cargo.lock's
-      # packages (CARGO_HOME/registry/cache), never extracted sources, the index, target/
-      # or the toolchain. One exact key: this job, the runner, the toolchain file and the
-      # lock; no fallback keys. Only a successful push to main writes it; pull requests
-      # to main only read it. Every restored archive is checked against the lock's
-      # SHA-256 before Cargo sees it, and any mismatch discards the whole restore.
-      - name: Crate archive cache key
-        id: key
-        run: |
-          toolchain="$(sha256sum rust-toolchain.toml | cut -d' ' -f1)"
-          lock="$(sha256sum Cargo.lock | cut -d' ' -f1)"
-          [ "${#toolchain}" -eq 64 ] && [ "${#lock}" -eq 64 ] || { echo "crate archives: empty hash" >&2; exit 1; }
-          echo "key=aip-crate-archives-v1-rust-${RUNNER_OS}-${RUNNER_ARCH}-toolchain-${toolchain}-lock-${lock}" >> "$GITHUB_OUTPUT"
-
-      - name: Restore crate archives (exact key; written by pushes to main only)
-        id: restore
-        if: (github.event_name == 'pull_request' && github.base_ref == 'main') || (github.event_name == 'push' && github.ref == 'refs/heads/main')
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: .toolchain/cargo/registry/cache
-          key: ${{ steps.key.outputs.key }}
-
-      - name: Check restored crate archives against Cargo.lock (scripts/crate-archives.py)
-        env:
-          KEY: ${{ steps.key.outputs.key }}
-          HIT: ${{ steps.restore.outputs.cache-hit }}
-          MATCHED: ${{ steps.restore.outputs.cache-matched-key }}
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          echo "crate archives: primary key $KEY"
-          echo "crate archives: matched key ${MATCHED:-none}; exact hit: ${HIT:-false}"
-          if [ "$HIT" != true ]; then
-            rm -rf .toolchain/cargo/registry/cache
-            echo "crate archives: no exact hit: nothing restored is used; Cargo downloads and checks every archive"
-            exit 0
-          fi
-          gh api "repos/$GITHUB_REPOSITORY/actions/caches?key=$KEY" \
-            --jq '.actions_caches[] | select(.key == env.KEY) | "crate archives: cache entry written for \(.ref) at \(.created_at)"' \
-            || echo "crate archives: cache metadata not available"
-          python3 -I scripts/crate-archives.py .toolchain/cargo/registry/cache Cargo.lock --discard
-
       - name: Agent build and tests (pinned toolchain, local test relay on 127.0.0.1)
         run: scripts/rust-check.sh
 
@@ -193,23 +146,6 @@ jobs:
         run: |
           python3 -I scripts/third-party-notices.py --check
           scripts/third-party-notices-test.sh
-
-      - name: Check crate archives before saving them (pushes to main only)
-        id: presave
-        if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.restore.outputs.cache-hit != 'true'
-        run: |
-          if python3 -I scripts/crate-archives.py .toolchain/cargo/registry/cache Cargo.lock; then
-            echo "save=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "crate archives: not saved: the directory holds something other than the locked archives"
-          fi
-
-      - name: Save crate archives (pushes to main only)
-        if: steps.presave.outputs.save == 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: .toolchain/cargo/registry/cache
-          key: ${{ steps.key.outputs.key }}
 
   website:
     name: website (audited offline npm install, build, browser checks)
@@ -228,14 +164,38 @@ jobs:
         with:
           python-version: "3.12.16"
 
+      # Every step of scripts/site-build.sh but one: the browser check's negative controls
+      # on synthetic sites, which the website-controls job runs beside this one.
       - name: Website build (audited offline npm install, pinned Node, no third-party requests)
-        run: scripts/site-build.sh
+        run: scripts/site-build.sh --controls-elsewhere
+
+  # The browser check's negative controls (scripts/site-browser-controls.sh), at the same
+  # commit as the website job and whenever it runs; ci requires both.
+  website-controls:
+    name: website-controls (the browser check's negative controls)
+    needs: changes
+    if: needs.changes.outputs.website == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up pinned Python (interpreter the Python lock is verified for)
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12.16"
+
+      - name: Browser check negative controls (synthetic sites, loopback-only)
+        run: scripts/site-browser-controls.sh
 
   # The required check `ci`: every job above passed, or (pull requests only) was skipped
   # because scripts/ci-changes.py found that this pull request's files cannot affect it.
   ci:
     name: ci
-    needs: [changes, checks, audit, rust, website]
+    needs: [changes, checks, audit, rust, website, website-controls]
     if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -248,6 +208,7 @@ jobs:
           AUDIT: ${{ needs.audit.result }}
           RUST: ${{ needs.rust.result }}
           WEBSITE: ${{ needs.website.result }}
+          CONTROLS: ${{ needs.website-controls.result }}
           NEED_RUST: ${{ needs.changes.outputs.rust }}
           NEED_WEBSITE: ${{ needs.changes.outputs.website }}
         run: |
@@ -269,11 +230,12 @@ jobs:
           must_pass audit "$AUDIT"
           may_skip rust "$RUST" "$NEED_RUST"
           may_skip website "$WEBSITE" "$NEED_WEBSITE"
+          may_skip website-controls "$CONTROLS" "$NEED_WEBSITE"
           exit "$fail"
 
   # The agent tests on the pull request's exact head commit, not on the merge revision
   # that the default checkout of a pull request gives. The log shows the commit, the
-  # runner, the relay and every test result (scripts/rust-check.sh). Never cached.
+  # runner, the relay and every test result (scripts/rust-check.sh).
   # It starts once the dependency audit has finished, in parallel with the other jobs,
   # and builds nothing unless the audit passed: a failed audit fails this check too.
   acceptance:
