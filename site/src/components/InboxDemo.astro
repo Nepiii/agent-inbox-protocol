@@ -173,6 +173,12 @@ const STORIES = [
   @keyframes seal { from { opacity: 0; scale: 1.9; rotate: -25deg; } to { opacity: 1; scale: 1; rotate: 0deg; } }
   @keyframes stamp { from { opacity: 0; scale: 1.8; } to { opacity: 1; scale: 1; } }
   @keyframes arrive { from { opacity: 0; translate: 0 8px; } to { opacity: 1; translate: 0 0; } }
+  /* In one column the seal sits near the screen's edge: started at 1.9 it would reach past it and
+     widen the page for a moment on a phone, so there it starts smaller. */
+  @media (prefers-reduced-motion: no-preference) and (max-width: 899px) {
+    .demo[data-play] .seal { animation-name: seal-narrow; }
+  }
+  @keyframes seal-narrow { from { opacity: 0; scale: 1.4; rotate: -25deg; } to { opacity: 1; scale: 1; rotate: 0deg; } }
 
   @media (max-width: 899px) {
     .demo { padding-block: 28px 0; }
