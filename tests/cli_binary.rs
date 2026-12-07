@@ -1202,186 +1202,6 @@ fn a_headless_run_warns_of_no_isolation_on_standard_error() {
     }
 }
 
-/// Decision 002, section 3, through the program: pairing by files, each checked with the
-/// code its sender printed (`--code`, as a script does). A file changed on the way is
-/// refused and changes nothing: no pin, no room, no state written, no acceptance file,
-/// and the inviter's invite is not consumed, so the genuine acceptance still works.
-#[test]
-fn a_changed_pairing_file_is_refused_and_changes_nothing() {
-    let root = scratch("cli-pair-files");
-    let relay = DevRelay::start(&format!("t-{}-pairfiles", std::process::id()));
-    let (alice, bob) = (Owner::new(&root, "alice"), Owner::new(&root, "bob"));
-    for (owner, name) in [(&alice, "alice"), (&bob, "bob")] {
-        owner.once(&["init", "--relay", &relay.url, "--user", name], "");
-    }
-    let state = |owner: &Owner| std::fs::read(owner.dir.join("state.json")).unwrap();
-    // A command run in `root`, where the files are, that may fail.
-    let attempt = |owner: &Owner, args: &[&str]| {
-        let mut command = owner.command(args);
-        command
-            .current_dir(&root)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let out = common::spawn_guard::output(&mut command).unwrap();
-        (
-            out.status.code(),
-            String::from_utf8_lossy(&out.stdout).into_owned(),
-            String::from_utf8_lossy(&out.stderr).into_owned(),
-        )
-    };
-
-    let (status, out, err) = attempt(&alice, &["pair", "invite", "--out", "invite.aip"]);
-    assert_eq!(status, Some(0), "{err}");
-    let invite_path = root.join("invite.aip");
-    assert!(
-        out.contains(&format!(
-            "pair: invite written to {}",
-            invite_path.display()
-        )),
-        "{out}"
-    );
-    let invite_code = printed_code(&out);
-    let invite = std::fs::read_to_string(&invite_path).unwrap();
-
-    // Changed on the way: the expiry, the invite ID, a key of the pin. Checked against
-    // the code the genuine sender printed: refused, and nothing at all is done.
-    let before = state(&bob);
-    for (case, from, to) in [
-        ("expiry", "\"expiresAt\":\"2", "\"expiresAt\":\"3"),
-        ("invite ID", "\"inviteId\":\"", "\"inviteId\":\"x"),
-        ("pin", "\"deviceKey\":\"", "\"deviceKey\":\"A"),
-    ] {
-        assert!(invite.contains(from), "{case}");
-        let changed = invite.replacen(from, to, 1);
-        std::fs::write(root.join("changed.aip"), &changed).unwrap();
-        let (status, _, err) = attempt(
-            &bob,
-            &[
-                "--non-interactive",
-                "pair",
-                "accept",
-                "changed.aip",
-                "--code",
-                &invite_code,
-            ],
-        );
-        assert_eq!(status, Some(1), "{case}: {err}");
-        assert!(err.contains("does not match"), "{case}: {err}");
-        assert_eq!(state(&bob), before, "{case}: bob's state changed");
-        assert!(!root.join("acceptance.aip").exists(), "{case}");
-    }
-    // A wrong code for the genuine file: the same.
-    let (status, _, err) = attempt(
-        &bob,
-        &[
-            "--non-interactive",
-            "pair",
-            "accept",
-            "invite.aip",
-            "--code",
-            "00000 00000 00000 00000 00001",
-        ],
-    );
-    assert_eq!(status, Some(1), "{err}");
-    assert_eq!(state(&bob), before);
-
-    // An output that cannot be written (its folder is missing): refused after the
-    // comparison and before accepting, so nothing is stored and no room is made.
-    let (status, _, err) = attempt(
-        &bob,
-        &[
-            "--non-interactive",
-            "pair",
-            "accept",
-            "invite.aip",
-            "--code",
-            &invite_code,
-            "--out",
-            "missing/acceptance.aip",
-        ],
-    );
-    assert_eq!(status, Some(1), "{err}");
-    assert!(err.contains("nothing was done"), "{err}");
-    assert_eq!(state(&bob), before, "bob's state changed");
-    assert!(!root.join("missing").exists());
-
-    // The genuine file with its code: accepted; the acceptance is written next to it.
-    let (status, out, err) = attempt(
-        &bob,
-        &[
-            "--non-interactive",
-            "pair",
-            "accept",
-            "invite.aip",
-            "--code",
-            &invite_code,
-        ],
-    );
-    assert_eq!(status, Some(0), "{err}");
-    assert!(out.contains("as pairing-0001 (code matched)"), "{out}");
-    let acceptance_path = root.join("acceptance.aip");
-    assert!(
-        out.contains(&format!(
-            "pair: acceptance written to {}",
-            acceptance_path.display()
-        )),
-        "{out}"
-    );
-    assert!(out.contains("  agent-inbox --dir . run"), "{out}");
-    let acceptance_code = printed_code(&out);
-    let acceptance = std::fs::read_to_string(&acceptance_path).unwrap();
-
-    // The room changed on the way: refused, and Alice's invite is not consumed.
-    let before = state(&alice);
-    let changed = acceptance.replacen("\"roomId\":\"!", "\"roomId\":\"!x", 1);
-    assert_ne!(changed, acceptance);
-    std::fs::write(root.join("changed.aip"), &changed).unwrap();
-    let (status, _, err) = attempt(
-        &alice,
-        &[
-            "--non-interactive",
-            "pair",
-            "confirm",
-            "changed.aip",
-            "--code",
-            &acceptance_code,
-        ],
-    );
-    assert_eq!(status, Some(1), "{err}");
-    assert_eq!(state(&alice), before, "alice's state changed");
-
-    // The genuine acceptance still works.
-    let (status, out, err) = attempt(
-        &alice,
-        &[
-            "--non-interactive",
-            "pair",
-            "confirm",
-            "acceptance.aip",
-            "--code",
-            &acceptance_code,
-        ],
-    );
-    assert_eq!(status, Some(0), "{err}");
-    assert!(out.contains("as pairing-0001 (code matched)"), "{out}");
-
-    // An invite to a place that cannot be written: nothing is issued.
-    let before = state(&alice);
-    let (status, _, err) = attempt(&alice, &["pair", "invite", "--out", "missing/invite.aip"]);
-    assert_eq!(status, Some(1), "{err}");
-    assert!(err.contains("nothing was done"), "{err}");
-    assert_eq!(state(&alice), before);
-
-    // An existing file is not replaced, and nothing is issued for it.
-    let before = state(&alice);
-    let (status, _, err) = attempt(&alice, &["pair", "invite", "--out", "invite.aip"]);
-    assert_eq!(status, Some(1), "{err}");
-    assert!(err.contains("exists already"), "{err}");
-    assert_eq!(state(&alice), before);
-    relay.stop();
-}
-
 /// `status` (Decision 002, section 5): it asks no secret and changes nothing, so it runs
 /// with no secret in the environment; it says where the inbox is, whether its relay
 /// answers and lists the pairings; with --json it gives exactly its declared fields.
@@ -1635,5 +1455,185 @@ sys.stdout.write("\nEXIT %d\n" % code)
     assert!(screen.contains("EXIT 1"), "{screen}");
     assert!(screen.contains("an inbox exists at"), "{screen}");
     assert_eq!(std::fs::read(inbox.join("config.json")).unwrap(), config);
+    relay.stop();
+}
+
+/// Decision 002, section 3, through the program: pairing by files, each checked with the
+/// code its sender printed (`--code`, as a script does). A file changed on the way is
+/// refused and changes nothing: no pin, no room, no state written, no acceptance file,
+/// and the inviter's invite is not consumed, so the genuine acceptance still works.
+#[test]
+fn a_changed_pairing_file_is_refused_and_changes_nothing() {
+    let root = scratch("cli-pair-files");
+    let relay = DevRelay::start(&format!("t-{}-pairfiles", std::process::id()));
+    let (alice, bob) = (Owner::new(&root, "alice"), Owner::new(&root, "bob"));
+    for (owner, name) in [(&alice, "alice"), (&bob, "bob")] {
+        owner.once(&["init", "--relay", &relay.url, "--user", name], "");
+    }
+    let state = |owner: &Owner| std::fs::read(owner.dir.join("state.json")).unwrap();
+    // A command run in `root`, where the files are, that may fail.
+    let attempt = |owner: &Owner, args: &[&str]| {
+        let mut command = owner.command(args);
+        command
+            .current_dir(&root)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let out = common::spawn_guard::output(&mut command).unwrap();
+        (
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+
+    let (status, out, err) = attempt(&alice, &["pair", "invite", "--out", "invite.aip"]);
+    assert_eq!(status, Some(0), "{err}");
+    let invite_path = root.join("invite.aip");
+    assert!(
+        out.contains(&format!(
+            "pair: invite written to {}",
+            invite_path.display()
+        )),
+        "{out}"
+    );
+    let invite_code = printed_code(&out);
+    let invite = std::fs::read_to_string(&invite_path).unwrap();
+
+    // Changed on the way: the expiry, the invite ID, a key of the pin. Checked against
+    // the code the genuine sender printed: refused, and nothing at all is done.
+    let before = state(&bob);
+    for (case, from, to) in [
+        ("expiry", "\"expiresAt\":\"2", "\"expiresAt\":\"3"),
+        ("invite ID", "\"inviteId\":\"", "\"inviteId\":\"x"),
+        ("pin", "\"deviceKey\":\"", "\"deviceKey\":\"A"),
+    ] {
+        assert!(invite.contains(from), "{case}");
+        let changed = invite.replacen(from, to, 1);
+        std::fs::write(root.join("changed.aip"), &changed).unwrap();
+        let (status, _, err) = attempt(
+            &bob,
+            &[
+                "--non-interactive",
+                "pair",
+                "accept",
+                "changed.aip",
+                "--code",
+                &invite_code,
+            ],
+        );
+        assert_eq!(status, Some(1), "{case}: {err}");
+        assert!(err.contains("does not match"), "{case}: {err}");
+        assert_eq!(state(&bob), before, "{case}: bob's state changed");
+        assert!(!root.join("acceptance.aip").exists(), "{case}");
+    }
+    // A wrong code for the genuine file: the same.
+    let (status, _, err) = attempt(
+        &bob,
+        &[
+            "--non-interactive",
+            "pair",
+            "accept",
+            "invite.aip",
+            "--code",
+            "00000 00000 00000 00000 00001",
+        ],
+    );
+    assert_eq!(status, Some(1), "{err}");
+    assert_eq!(state(&bob), before);
+
+    // An output that cannot be written (its folder is missing): refused after the
+    // comparison and before accepting, so nothing is stored and no room is made.
+    let (status, _, err) = attempt(
+        &bob,
+        &[
+            "--non-interactive",
+            "pair",
+            "accept",
+            "invite.aip",
+            "--code",
+            &invite_code,
+            "--out",
+            "missing/acceptance.aip",
+        ],
+    );
+    assert_eq!(status, Some(1), "{err}");
+    assert!(err.contains("nothing was done"), "{err}");
+    assert_eq!(state(&bob), before, "bob's state changed");
+    assert!(!root.join("missing").exists());
+
+    // The genuine file with its code: accepted; the acceptance is written next to it.
+    let (status, out, err) = attempt(
+        &bob,
+        &[
+            "--non-interactive",
+            "pair",
+            "accept",
+            "invite.aip",
+            "--code",
+            &invite_code,
+        ],
+    );
+    assert_eq!(status, Some(0), "{err}");
+    assert!(out.contains("as pairing-0001 (code matched)"), "{out}");
+    let acceptance_path = root.join("acceptance.aip");
+    assert!(
+        out.contains(&format!(
+            "pair: acceptance written to {}",
+            acceptance_path.display()
+        )),
+        "{out}"
+    );
+    assert!(out.contains("  agent-inbox --dir . run"), "{out}");
+    let acceptance_code = printed_code(&out);
+    let acceptance = std::fs::read_to_string(&acceptance_path).unwrap();
+
+    // The room changed on the way: refused, and Alice's invite is not consumed.
+    let before = state(&alice);
+    let changed = acceptance.replacen("\"roomId\":\"!", "\"roomId\":\"!x", 1);
+    assert_ne!(changed, acceptance);
+    std::fs::write(root.join("changed.aip"), &changed).unwrap();
+    let (status, _, err) = attempt(
+        &alice,
+        &[
+            "--non-interactive",
+            "pair",
+            "confirm",
+            "changed.aip",
+            "--code",
+            &acceptance_code,
+        ],
+    );
+    assert_eq!(status, Some(1), "{err}");
+    assert_eq!(state(&alice), before, "alice's state changed");
+
+    // The genuine acceptance still works.
+    let (status, out, err) = attempt(
+        &alice,
+        &[
+            "--non-interactive",
+            "pair",
+            "confirm",
+            "acceptance.aip",
+            "--code",
+            &acceptance_code,
+        ],
+    );
+    assert_eq!(status, Some(0), "{err}");
+    assert!(out.contains("as pairing-0001 (code matched)"), "{out}");
+
+    // An invite to a place that cannot be written: nothing is issued.
+    let before = state(&alice);
+    let (status, _, err) = attempt(&alice, &["pair", "invite", "--out", "missing/invite.aip"]);
+    assert_eq!(status, Some(1), "{err}");
+    assert!(err.contains("nothing was done"), "{err}");
+    assert_eq!(state(&alice), before);
+
+    // An existing file is not replaced, and nothing is issued for it.
+    let before = state(&alice);
+    let (status, _, err) = attempt(&alice, &["pair", "invite", "--out", "invite.aip"]);
+    assert_eq!(status, Some(1), "{err}");
+    assert!(err.contains("exists already"), "{err}");
+    assert_eq!(state(&alice), before);
     relay.stop();
 }

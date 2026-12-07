@@ -79,7 +79,18 @@ Matrix references are to
      and the hand-over, that message is lost and is not admitted again.
   5. A mark is kept for as long as its session key remains usable by the agent. Marks
      are stored with the pairing they belong to; they are never cleared while the
-     pairing exists.
+     pairing exists, also after it is revoked. The owner MAY **retire** a revoked
+     pairing: in one durable write of the state, its record and its marks are deleted
+     and its room ID is added to a permanent record of used rooms. That record is
+     consulted wherever P9 consults the pairings, and nothing in it can become a pairing
+     again: a retired room is never used again, so its old sessions can never be
+     presented to a pairing (B4), and an event in it belongs to no pairing and is not
+     admitted. Only a revoked pairing can be retired, and retiring cannot be undone. If
+     the write fails, the agent halts (item 6). The state then opens either as it was
+     (the pairing revoked, with its marks) or as retired (its room in the record of
+     used rooms), never as a mix: the new state replaces the old in one step, and only
+     a failure after that step (syncing its directory) leaves it applied. In both
+     states the room stays refused.
   6. If the marks of a pairing are missing, unreadable or cannot be written, the agent
      accepts nothing for that pairing and halts it. A new pairing uses a new room (P9),
      so the old sessions are not accepted for it (B4). The store has one writer at a
@@ -89,6 +100,18 @@ Matrix references are to
      it is restarted. A store restored from an older copy
      cannot be detected by the agent; that is a compromise of the owner's machine
      (threat model R-5).
+  7. **The number of marks is bounded**: at most 10,000 for one pairing and 20,000 for
+     the store, across all its pairings (5.1 L3). The bound is checked when an event
+     whose session has no mark yet has passed item 1. If adding its mark would pass
+     either bound, the agent suspends that pairing durably, before anything of the event
+     is admitted, and keeps every mark it has. A suspended pairing admits and sends
+     nothing, also after a restart; the owner recovers by revoking it, retiring it or
+     other revoked pairings (item 5), and pairing again. An event of a session that
+     already has a mark is checked against it (items 2 and 3) as before, also at the
+     bound. If the suspension cannot be written, the agent halts (item 6). The bound
+     governs adding marks: a store that already holds more still opens. At the store's
+     bound, a new session of any pairing suspends that pairing, even if its own marks are
+     few.
 
   T4 is transport admission. R6 in section 6 is separate: it is the request-level
   replay marker and applies to what T4 admitted.
@@ -214,9 +237,9 @@ Rules:
   (T5); the agent gets a new identity and every pairing is made again.
 - P9. **The pairing room is named out of band, and is new.** The inviter joins exactly
   the room named in the acceptance and no room the relay offers. Neither agent uses a
-  room that belongs, or ever belonged, to one of its pairings: the invitee refuses such a
-  room when the relay returns it at creation, and the inviter refuses an acceptance that
-  names one. Old Megolm sessions can therefore never be presented to a pairing whose
+  room that belongs, or ever belonged, to one of its pairings, retired ones included
+  (T4.5): the invitee refuses such a room when the relay returns it at creation, and the
+  inviter refuses an acceptance that names one. Old Megolm sessions can therefore never be presented to a pairing whose
   replay marks are empty (T4).
 - P10. **Before publishing anything about a peer**, the agent checks the whole
   candidate against the pin: identity, exactly one device, its ID and key, and the
@@ -326,13 +349,21 @@ and a reply is dropped and never answered. Characters are Unicode scalar values.
   question is rejected when templates are loaded; a reply is composed from the matching
   facts in order while its parts and text fit; and an owner's edit that would take a held
   answer past 4000 characters in all is refused, leaving it as it was.
-- L3. **Not bounded in 0.1: replay state.** The agent keeps one replay mark (T4) for each
-  Megolm session from which it has admitted a room event for a pairing (transport
-  admission, T4.3), for as long as the pairing exists (T4.5), and nothing limits how many.
-  Revoking a pairing keeps its record, room ID and marks included (P9). The marks take
-  persistent storage, and the state file that holds them is rewritten at each admission.
-  A bound that suspends the pairing instead of growing, with a step that retires a revoked
-  pairing to a record of its room, is planned after the pilot (#134).
+- L3. **Replay state.** The agent keeps one replay mark (T4) for each Megolm session
+  from which it has admitted a room event for a pairing (transport admission, T4.3), for
+  as long as the pairing exists (T4.5). It keeps at most 10,000 marks for one pairing
+  and 20,000 for the store; a new session past either bound suspends the pairing
+  (T4.7), and retiring revoked pairings frees capacity (T4.5). These two bounds are
+  provisional. They count marks only, not the size of the store, the encryption
+  library's own store or the record of used rooms. The marks live in the state file,
+  which is rewritten and synced at every state write (each admission, each sync
+  position and each send), so their cost is paid on every write. Measured on the
+  project's Linux build machine (one run of ten admissions each, through the agent and
+  a local relay): with one mark the state file is 789 bytes and a sync that admits one
+  event takes 51 ms (median); at 10,000 marks, 0.50 MB and 100 ms; at 20,000, 1.0 MB and
+  152 ms, with 8 MB more resident memory after the store is reopened. Moving the marks
+  out of the state file, so that the bounds can rise without that cost, is tracked in
+  #145.
 - L4. **No repeated keys.** JSON in which an object has the same key twice, at any depth,
   is malformed where the agent reads it from another party: a relay response, an invite
   or acceptance, an agent's MCP message, an endpoint call and a line of `run`'s machine

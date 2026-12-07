@@ -408,6 +408,15 @@ impl LoginOnUse {
             .ok_or(TransportError::NotApproved(
                 "the login answer has no access token",
             ))?;
+        // The session must be this agent's own account and device, as configured: a token
+        // for any other is not used.
+        if answer["user_id"].as_str() != Some(self.user_id.as_str())
+            || answer["device_id"].as_str() != Some(self.device_id.as_str())
+        {
+            return Err(TransportError::NotApproved(
+                "the relay logged in another account or device",
+            ));
+        }
         HttpTransport::new(self.relay.clone(), token)
     }
 }
@@ -587,6 +596,17 @@ async fn init_with(
     ) else {
         return fail("the relay's answer to the registration is incomplete");
     };
+    // The account registered must be the one asked for, on this device, before its token
+    // is used or anything about it is saved: the answer must name a user ID whose localpart
+    // is the user asked for, and exactly the device asked for (the Matrix registration
+    // answer carries the device when login is not inhibited). The homeserver part is not
+    // compared: registration is given no homeserver name to compare it with.
+    let asked = ruma::UserId::parse(user_id)
+        .ok()
+        .is_some_and(|id| id.localpart() == user);
+    if !asked || registered["device_id"].as_str() != Some(device_id) {
+        return fail("the relay registered an account or device other than the one asked for");
+    }
     let config = Config {
         relay: relay.to_owned(),
         user_id: user_id.to_owned(),
@@ -665,274 +685,6 @@ pub async fn pair_confirm(
     let confirmed = session.agent.confirm(acceptance).await;
     session.close().await;
     Ok(confirmed?)
-}
-
-// ---- pairing by file (Decision 002, section 3) ------------------------------------------
-
-/// What a pairing was based on, as its success line says it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PairBasis {
-    /// The code was compared (by the person, or given with `--code`) and matched.
-    CodeMatched,
-    /// `--trust-channel`: nothing was compared.
-    TrustedChannel,
-}
-
-impl PairBasis {
-    pub fn said(self) -> &'static str {
-        match self {
-            Self::CodeMatched => "(code matched)",
-            Self::TrustedChannel => "(trusted channel, no code compared)",
-        }
-    }
-
-    pub fn word(self) -> &'static str {
-        match self {
-            Self::CodeMatched => "code",
-            Self::TrustedChannel => "trusted-channel",
-        }
-    }
-}
-
-/// `path`, made absolute from `cwd` when it is relative. Not resolved further: what is
-/// printed is what the person gave, in a form that does not depend on where they are.
-pub fn absolute(path: &Path, cwd: &Path) -> PathBuf {
-    if path.is_absolute() {
-        path.to_owned()
-    } else {
-        cwd.join(path)
-    }
-}
-
-/// A path as one shell word, quoted when it needs to be; `None` for a path that cannot
-/// be printed as a command safely (not text, or with control characters).
-pub fn shell_word(path: &Path) -> Option<String> {
-    let text = path.to_str()?;
-    if text.chars().any(char::is_control) {
-        return None;
-    }
-    let plain = !text.is_empty()
-        && text
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"/._-+:@,".contains(&b));
-    Some(if plain {
-        text.to_owned()
-    } else {
-        format!("'{}'", text.replace('\'', r"'\''"))
-    })
-}
-
-/// Reads the invite or acceptance a command was given: the named file, or standard
-/// input. At most [`crate::pairfile::MAX_PAIRING_FILE`] bytes. A file that is not there
-/// is refused with the folder it was looked for in and the full-path form of the
-/// command; `example` is a path that form can show.
-pub fn read_pairing_file(
-    kind: crate::pairfile::Kind,
-    path: &Path,
-    cwd: &Path,
-    command: &str,
-    example: &Path,
-) -> Result<Vec<u8>, Failure> {
-    let full = absolute(path, cwd);
-    match std::fs::File::open(&full) {
-        Ok(file) => crate::pairfile::read_bounded(file)
-            .map_err(|why| Failure::refused(format!("that is not an {}: {why}", kind.word()))),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            let folder = full.parent().unwrap_or(cwd);
-            let name = full.file_name().map(Path::new).unwrap_or(path);
-            let mut text = format!(
-                "pair: no {} in {}.",
-                inert(&name.to_string_lossy()),
-                inert(&folder.to_string_lossy())
-            );
-            if let Some(example) = shell_word(example) {
-                text.push_str(&format!(
-                    " Give its full path, for example:\n  agent-inbox --dir . {command} {example}"
-                ));
-            }
-            fail(text)
-        }
-        Err(e) => fail(format!("the {} file cannot be read: {e}", kind.word())),
-    }
-}
-
-/// Checks a received invite or acceptance before anything is done with it, and says on
-/// what basis it may be used. Nothing is stored, sent or signed here, whatever the
-/// answer.
-///
-/// - At the owner's terminal (neither `--json` nor `--non-interactive`): the code is
-///   shown and the person answers whether the sender read them the same digits; only
-///   `y` or `yes` goes on. `--code` and `--trust-channel` are refused there.
-/// - Without one: exactly one of `--code` (compared) or `--trust-channel` (nothing is
-///   compared) is required.
-///
-/// `ask` writes its text to the owner's terminal and returns the line typed.
-pub fn check_pairing(
-    kind: crate::pairfile::Kind,
-    bytes: &[u8],
-    check: PairCheck,
-    mode: Mode,
-    ask: &mut dyn FnMut(&str) -> std::io::Result<String>,
-) -> Result<PairBasis, Failure> {
-    let code = crate::pairfile::code(kind, bytes);
-    let terminal = !mode.json && !mode.non_interactive;
-    match (terminal, check) {
-        (true, PairCheck::Ask) => {
-            let question = format!(
-                "The code of this {} file: {code}\n\
-                 Ask the person who sent it to read you the code their agent printed,\n\
-                 on a call or in person, not in the message that carried the file.\n\
-                 Same digits? [y/N] ",
-                kind.word()
-            );
-            let answer = ask(&question).map_err(|_| {
-                Failure::refused(
-                    "no terminal to ask on: with --non-interactive, give --code or --trust-channel",
-                )
-            })?;
-            if matches!(answer.trim(), "y" | "yes") {
-                Ok(PairBasis::CodeMatched)
-            } else {
-                fail(format!(
-                    "pair: the codes were not confirmed, so nothing was done with this {}.",
-                    kind.word()
-                ))
-            }
-        }
-        (true, _) => fail(
-            "--code and --trust-channel are for scripts (with --non-interactive or --json); at a terminal the code is compared aloud",
-        ),
-        (false, PairCheck::Ask) => fail(format!(
-            "without an owner terminal, give --code <25 digits>, the code the sender gave over a channel that authenticates them, or --trust-channel, if the channel that brought this {} already does (P2)",
-            kind.word()
-        )),
-        (false, PairCheck::Code(expected)) if expected == code => Ok(PairBasis::CodeMatched),
-        (false, PairCheck::Code(_)) => fail(format!(
-            "pair: --code does not match this {}, so nothing was done with it.",
-            kind.word()
-        )),
-        (false, PairCheck::TrustChannel) => Ok(PairBasis::TrustedChannel),
-    }
-}
-
-/// Asks on the owner's terminal (`/dev/tty`), with echo: writes `text` and returns the
-/// line typed.
-pub fn ask_on_terminal(text: &str) -> std::io::Result<String> {
-    use std::io::BufRead;
-    let tty = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open("/dev/tty")?;
-    (&tty).write_all(text.as_bytes())?;
-    (&tty).flush()?;
-    let mut line = String::new();
-    std::io::BufReader::new(&tty).read_line(&mut line)?;
-    Ok(line.trim_end_matches(['\r', '\n']).to_owned())
-}
-
-/// Text from a file or another party, shown inert (control characters escaped).
-pub fn inert_text(text: &str) -> String {
-    inert(text)
-}
-
-/// A path, shown inert.
-pub fn inert_path(path: &Path) -> String {
-    inert(&path.to_string_lossy())
-}
-
-/// The block that tells a person how to start `run` for the inbox at `dir` (absolute):
-/// in a second terminal, with its own `cd` line, so that it does not depend on where an
-/// earlier command was typed. Empty when the path cannot be printed as a command.
-pub fn run_next(dir: &Path) -> Vec<String> {
-    match shell_word(dir) {
-        Some(dir) => vec![
-            "Next, open a second terminal, keep it open, and run there:".to_owned(),
-            format!("  cd {dir}"),
-            "  agent-inbox --dir . run".to_owned(),
-        ],
-        None => vec![
-            "Next, start run for this inbox in a second terminal, and keep it open.".to_owned(),
-        ],
-    }
-}
-
-/// A pairing file's place, taken before anything changes state: the file is created
-/// new (never replacing one), empty and readable by its owner only, so that a
-/// destination that cannot be written stops the command before an invite is issued or
-/// a pairing is made. It is never deleted by its pathname afterwards: if a later step
-/// fails, the empty file stays, and the command says so. The folder it is in must be one
-/// the owner controls.
-pub struct ReservedFile {
-    path: PathBuf,
-    file: std::fs::File,
-}
-
-impl ReservedFile {
-    pub fn reserve(path: &Path) -> Result<Self, Failure> {
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let file = options.open(path).map_err(|e| {
-            if e.kind() == std::io::ErrorKind::AlreadyExists {
-                Failure::refused(format!(
-                    "{} exists already; nothing was done. Give another name with --out",
-                    inert(&path.to_string_lossy())
-                ))
-            } else {
-                Failure::refused(format!(
-                    "{} cannot be written ({e}); nothing was done",
-                    inert(&path.to_string_lossy())
-                ))
-            }
-        })?;
-        Ok(Self {
-            path: path.to_owned(),
-            file,
-        })
-    }
-
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
-
-    /// What to tell the owner when the step after the reservation failed: an empty file
-    /// was made there and is not removed. What the path names now is not claimed (it may
-    /// have been moved or replaced meanwhile), so the owner is pointed to a new name.
-    pub fn left_behind(&self) -> String {
-        format!(
-            "an empty file was made at {} before this step and is not removed by this command: try again with a new name for --out (remove only a file there that you recognise as that empty one)",
-            inert(&self.path.to_string_lossy())
-        )
-    }
-
-    /// Writes the file. Then the path must still lead to this same file: if it was
-    /// replaced or moved meanwhile, that is a failure of its own, and the file written is
-    /// not the one the path names.
-    pub fn fill(mut self, bytes: &[u8]) -> Result<(), String> {
-        self.file
-            .write_all(bytes)
-            .and_then(|()| self.file.sync_all())
-            .map_err(|e| format!("it could not be written: {e}"))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            let ours = self.file.metadata().map_err(|e| e.to_string())?;
-            match std::fs::symlink_metadata(&self.path) {
-                Ok(there) if there.dev() == ours.dev() && there.ino() == ours.ino() => {}
-                _ => {
-                    return Err(
-                        "the path no longer leads to the file that was written (it was moved or replaced meanwhile); write to a folder only you control"
-                            .to_owned(),
-                    )
-                }
-            }
-        }
-        Ok(())
-    }
 }
 
 // ---- status ------------------------------------------------------------------------------------
@@ -1348,6 +1100,274 @@ impl SetupIo for TerminalSetup {
     }
 }
 
+// ---- pairing by file (Decision 002, section 3) ------------------------------------------
+
+/// What a pairing was based on, as its success line says it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PairBasis {
+    /// The code was compared (by the person, or given with `--code`) and matched.
+    CodeMatched,
+    /// `--trust-channel`: nothing was compared.
+    TrustedChannel,
+}
+
+impl PairBasis {
+    pub fn said(self) -> &'static str {
+        match self {
+            Self::CodeMatched => "(code matched)",
+            Self::TrustedChannel => "(trusted channel, no code compared)",
+        }
+    }
+
+    pub fn word(self) -> &'static str {
+        match self {
+            Self::CodeMatched => "code",
+            Self::TrustedChannel => "trusted-channel",
+        }
+    }
+}
+
+/// `path`, made absolute from `cwd` when it is relative. Not resolved further: what is
+/// printed is what the person gave, in a form that does not depend on where they are.
+pub fn absolute(path: &Path, cwd: &Path) -> PathBuf {
+    if path.is_absolute() {
+        path.to_owned()
+    } else {
+        cwd.join(path)
+    }
+}
+
+/// A path as one shell word, quoted when it needs to be; `None` for a path that cannot
+/// be printed as a command safely (not text, or with control characters).
+pub fn shell_word(path: &Path) -> Option<String> {
+    let text = path.to_str()?;
+    if text.chars().any(char::is_control) {
+        return None;
+    }
+    let plain = !text.is_empty()
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"/._-+:@,".contains(&b));
+    Some(if plain {
+        text.to_owned()
+    } else {
+        format!("'{}'", text.replace('\'', r"'\''"))
+    })
+}
+
+/// Reads the invite or acceptance a command was given: the named file, or standard
+/// input. At most [`crate::pairfile::MAX_PAIRING_FILE`] bytes. A file that is not there
+/// is refused with the folder it was looked for in and the full-path form of the
+/// command; `example` is a path that form can show.
+pub fn read_pairing_file(
+    kind: crate::pairfile::Kind,
+    path: &Path,
+    cwd: &Path,
+    command: &str,
+    example: &Path,
+) -> Result<Vec<u8>, Failure> {
+    let full = absolute(path, cwd);
+    match std::fs::File::open(&full) {
+        Ok(file) => crate::pairfile::read_bounded(file)
+            .map_err(|why| Failure::refused(format!("that is not an {}: {why}", kind.word()))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let folder = full.parent().unwrap_or(cwd);
+            let name = full.file_name().map(Path::new).unwrap_or(path);
+            let mut text = format!(
+                "pair: no {} in {}.",
+                inert(&name.to_string_lossy()),
+                inert(&folder.to_string_lossy())
+            );
+            if let Some(example) = shell_word(example) {
+                text.push_str(&format!(
+                    " Give its full path, for example:\n  agent-inbox --dir . {command} {example}"
+                ));
+            }
+            fail(text)
+        }
+        Err(e) => fail(format!("the {} file cannot be read: {e}", kind.word())),
+    }
+}
+
+/// Checks a received invite or acceptance before anything is done with it, and says on
+/// what basis it may be used. Nothing is stored, sent or signed here, whatever the
+/// answer.
+///
+/// - At the owner's terminal (neither `--json` nor `--non-interactive`): the code is
+///   shown and the person answers whether the sender read them the same digits; only
+///   `y` or `yes` goes on. `--code` and `--trust-channel` are refused there.
+/// - Without one: exactly one of `--code` (compared) or `--trust-channel` (nothing is
+///   compared) is required.
+///
+/// `ask` writes its text to the owner's terminal and returns the line typed.
+pub fn check_pairing(
+    kind: crate::pairfile::Kind,
+    bytes: &[u8],
+    check: PairCheck,
+    mode: Mode,
+    ask: &mut dyn FnMut(&str) -> std::io::Result<String>,
+) -> Result<PairBasis, Failure> {
+    let code = crate::pairfile::code(kind, bytes);
+    let terminal = !mode.json && !mode.non_interactive;
+    match (terminal, check) {
+        (true, PairCheck::Ask) => {
+            let question = format!(
+                "The code of this {} file: {code}\n\
+                 Ask the person who sent it to read you the code their agent printed,\n\
+                 on a call or in person, not in the message that carried the file.\n\
+                 Same digits? [y/N] ",
+                kind.word()
+            );
+            let answer = ask(&question).map_err(|_| {
+                Failure::refused(
+                    "no terminal to ask on: with --non-interactive, give --code or --trust-channel",
+                )
+            })?;
+            if matches!(answer.trim(), "y" | "yes") {
+                Ok(PairBasis::CodeMatched)
+            } else {
+                fail(format!(
+                    "pair: the codes were not confirmed, so nothing was done with this {}.",
+                    kind.word()
+                ))
+            }
+        }
+        (true, _) => fail(
+            "--code and --trust-channel are for scripts (with --non-interactive or --json); at a terminal the code is compared aloud",
+        ),
+        (false, PairCheck::Ask) => fail(format!(
+            "without an owner terminal, give --code <25 digits>, the code the sender gave over a channel that authenticates them, or --trust-channel, if the channel that brought this {} already does (P2)",
+            kind.word()
+        )),
+        (false, PairCheck::Code(expected)) if expected == code => Ok(PairBasis::CodeMatched),
+        (false, PairCheck::Code(_)) => fail(format!(
+            "pair: --code does not match this {}, so nothing was done with it.",
+            kind.word()
+        )),
+        (false, PairCheck::TrustChannel) => Ok(PairBasis::TrustedChannel),
+    }
+}
+
+/// Asks on the owner's terminal (`/dev/tty`), with echo: writes `text` and returns the
+/// line typed.
+pub fn ask_on_terminal(text: &str) -> std::io::Result<String> {
+    use std::io::BufRead;
+    let tty = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/tty")?;
+    (&tty).write_all(text.as_bytes())?;
+    (&tty).flush()?;
+    let mut line = String::new();
+    std::io::BufReader::new(&tty).read_line(&mut line)?;
+    Ok(line.trim_end_matches(['\r', '\n']).to_owned())
+}
+
+/// Text from a file or another party, shown inert (control characters escaped).
+pub fn inert_text(text: &str) -> String {
+    inert(text)
+}
+
+/// A path, shown inert.
+pub fn inert_path(path: &Path) -> String {
+    inert(&path.to_string_lossy())
+}
+
+/// The block that tells a person how to start `run` for the inbox at `dir` (absolute):
+/// in a second terminal, with its own `cd` line, so that it does not depend on where an
+/// earlier command was typed. Empty when the path cannot be printed as a command.
+pub fn run_next(dir: &Path) -> Vec<String> {
+    match shell_word(dir) {
+        Some(dir) => vec![
+            "Next, open a second terminal, keep it open, and run there:".to_owned(),
+            format!("  cd {dir}"),
+            "  agent-inbox --dir . run".to_owned(),
+        ],
+        None => vec![
+            "Next, start run for this inbox in a second terminal, and keep it open.".to_owned(),
+        ],
+    }
+}
+
+/// A pairing file's place, taken before anything changes state: the file is created
+/// new (never replacing one), empty and readable by its owner only, so that a
+/// destination that cannot be written stops the command before an invite is issued or
+/// a pairing is made. It is never deleted by its pathname afterwards: if a later step
+/// fails, the empty file stays, and the command says so. The folder it is in must be one
+/// the owner controls.
+pub struct ReservedFile {
+    path: PathBuf,
+    file: std::fs::File,
+}
+
+impl ReservedFile {
+    pub fn reserve(path: &Path) -> Result<Self, Failure> {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let file = options.open(path).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::AlreadyExists {
+                Failure::refused(format!(
+                    "{} exists already; nothing was done. Give another name with --out",
+                    inert(&path.to_string_lossy())
+                ))
+            } else {
+                Failure::refused(format!(
+                    "{} cannot be written ({e}); nothing was done",
+                    inert(&path.to_string_lossy())
+                ))
+            }
+        })?;
+        Ok(Self {
+            path: path.to_owned(),
+            file,
+        })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// What to tell the owner when the step after the reservation failed: an empty file
+    /// was made there and is not removed. What the path names now is not claimed (it may
+    /// have been moved or replaced meanwhile), so the owner is pointed to a new name.
+    pub fn left_behind(&self) -> String {
+        format!(
+            "an empty file was made at {} before this step and is not removed by this command: try again with a new name for --out (remove only a file there that you recognise as that empty one)",
+            inert(&self.path.to_string_lossy())
+        )
+    }
+
+    /// Writes the file. Then the path must still lead to this same file: if it was
+    /// replaced or moved meanwhile, that is a failure of its own, and the file written is
+    /// not the one the path names.
+    pub fn fill(mut self, bytes: &[u8]) -> Result<(), String> {
+        self.file
+            .write_all(bytes)
+            .and_then(|()| self.file.sync_all())
+            .map_err(|e| format!("it could not be written: {e}"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let ours = self.file.metadata().map_err(|e| e.to_string())?;
+            match std::fs::symlink_metadata(&self.path) {
+                Ok(there) if there.dev() == ours.dev() && there.ino() == ours.ino() => {}
+                _ => {
+                    return Err(
+                        "the path no longer leads to the file that was written (it was moved or replaced meanwhile); write to a folder only you control"
+                            .to_owned(),
+                    )
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 // ---- the live process ------------------------------------------------------------------------
 
 /// The alert surface of the terminal: one fixed line, whatever is held.
@@ -1706,6 +1726,14 @@ enum Waiting {
     GrantPurpose(GrantSpec),
     /// The preview was shown; `yes` makes exactly this grant.
     GrantConfirm(GrantSpec),
+    /// `approve <n>` or `refuse <n>` asked about one shown revision; `y` or `yes`
+    /// decides exactly this: the reply's stable key, that revision, that operation. The
+    /// listing number is not looked up again.
+    DecisionConfirm {
+        key: ItemKey,
+        revision: u64,
+        approve: bool,
+    },
 }
 
 /// One command of `run`'s loop: its name, its arguments as shown, whether standard input
@@ -1736,15 +1764,17 @@ pub const RUN_COMMANDS: &[RunCommand] = &[
     },
     RunCommand {
         name: "approve",
-        args: &["<n>", "<revision>"],
+        args: &["<n>", "[<revision>]"],
         machine: false,
-        about: "approve exactly the revision you were shown",
+        about:
+            "approve the revision you were shown in full (asks to confirm it without a revision)",
     },
     RunCommand {
         name: "refuse",
-        args: &["<n>", "<revision>"],
+        args: &["<n>", "[<revision>]"],
         machine: false,
-        about: "decline it; the peer gets the uniform refusal",
+        about:
+            "decline it; the peer gets the uniform refusal (asks to confirm it without a revision)",
     },
     RunCommand {
         name: "edit",
@@ -1775,6 +1805,12 @@ pub const RUN_COMMANDS: &[RunCommand] = &[
         args: &["<peer>"],
         machine: false,
         about: "revoke a pairing, now",
+    },
+    RunCommand {
+        name: "retire",
+        args: &["<peer>"],
+        machine: false,
+        about: "retire a revoked pairing: forget its replay marks, refuse its room forever",
     },
     RunCommand {
         name: "grant",
@@ -1940,6 +1976,38 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                 self.say("Nothing was granted.");
                 return None;
             }
+            Some(Waiting::DecisionConfirm {
+                key,
+                revision,
+                approve,
+            }) => {
+                if !matches!(line.trim(), "y" | "yes") {
+                    self.say("Nothing was decided.");
+                    return None;
+                }
+                // Checked again now: the revision must still be the one recorded as shown
+                // in full (an edit, a settlement or a new display forgets it), and an
+                // approval still needs its question to have been shown (A1). The owner's
+                // loop then checks that the reply is still at this revision.
+                match self.shown.get(&(key.clone(), revision)) {
+                    Some(&question_shown) if question_shown || !approve => {}
+                    _ => {
+                        let again = match self.listed.iter().position(|k| *k == key) {
+                            Some(i) => format!("Show it again: show {}", i + 1),
+                            None => "Type held, then show it again from that list.".to_owned(),
+                        };
+                        self.say(format!(
+                            "It changed since it was shown. Nothing was decided. {again}"
+                        ));
+                        return None;
+                    }
+                }
+                return Some(if approve {
+                    Command::Approve { key, revision }
+                } else {
+                    Command::Decline { key, revision }
+                });
+            }
             None => {}
         }
         let words: Vec<&str> = line.split_whitespace().collect();
@@ -1959,6 +2027,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
             ["rules"] => Some(Command::Rules),
             ["peers"] => Some(Command::Peers),
             ["revoke", peer] => Some(Command::Revoke((*peer).to_owned())),
+            ["retire", peer] => Some(Command::Retire((*peer).to_owned())),
             ["grants"] => Some(Command::Grants),
             ["ungrant", grant] => Some(Command::EndGrant((*grant).to_owned())),
             ["grant", peer, minutes, asks, templates] => {
@@ -1986,6 +2055,45 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                     None
                 }
             },
+            [verb @ ("approve" | "refuse"), n] => {
+                let Some(key) = self.listed(n) else {
+                    self.say(unknown_item);
+                    return None;
+                };
+                // The one revision of this reply recorded as shown in full, if any.
+                let recorded: Vec<(u64, bool)> = self
+                    .shown
+                    .iter()
+                    .filter(|((shown, _), _)| *shown == key)
+                    .map(|((_, revision), question_shown)| (*revision, *question_shown))
+                    .collect();
+                let [(revision, question_shown)] = recorded[..] else {
+                    self.say(format!(
+                        "Show it first: show {n}. Only a revision you have seen in full can be decided."
+                    ));
+                    return None;
+                };
+                let approve = *verb == "approve";
+                if approve && !question_shown {
+                    self.say(format!(
+                        "Its question was not kept, so it was not shown and it cannot be approved. It can be refused: refuse {n}"
+                    ));
+                    return None;
+                }
+                let prompt = format!(
+                    "{} reply {n}, revision {revision}, as shown above? [y/N]",
+                    if approve { "Approve" } else { "Refuse" }
+                );
+                // Only a prompt that reached the owner's terminal can be answered.
+                if self.said(prompt) {
+                    self.waiting = Some(Waiting::DecisionConfirm {
+                        key,
+                        revision,
+                        approve,
+                    });
+                }
+                None
+            }
             [verb @ ("approve" | "refuse"), n, revision] => {
                 let (Some(key), Ok(revision)) = (self.listed(n), revision.parse()) else {
                     self.say(unknown_item);
@@ -2248,10 +2356,14 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                         self.said("(no statements: the reply says that there are no facts)");
                 }
                 if fits {
-                    complete &= self.said(format!(
-                        "To send exactly this: approve <n> {}",
-                        review.revision
-                    ));
+                    let hint = match self.listed.iter().position(|k| *k == review.key) {
+                        Some(i) => format!("To send exactly this, type: approve {}", i + 1),
+                        None => format!(
+                            "To send exactly this, type held, then approve its number from that list (revision {}).",
+                            review.revision
+                        ),
+                    };
+                    complete &= self.said(hint);
                 }
                 self.shown.retain(|(key, _), _| *key != review.key);
                 if complete {
@@ -2789,6 +2901,16 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
                 inert(&key.pairing_id)
             )),
         }
+    }
+
+    /// The reason is the agent's own text (a binding check or a bound); it is shown as
+    /// inert text all the same, as it comes from the state file.
+    fn suspended(&mut self, pairing_id: &str, reason: &str) {
+        self.say(format!(
+            "* Pairing {} is suspended: {}. Nothing is sent to it or accepted from it any more. To use it again: revoke it, retire it, and pair again.",
+            inert(pairing_id),
+            inert(reason)
+        ));
     }
 
     /// Identifiers only, never question or answer text (agent requester H5, AR8).
@@ -3479,6 +3601,23 @@ mod tests {
         String::from_utf8(t.out.clone()).unwrap()
     }
 
+    /// #146: a suspension is one line with the pairing, the agent's reason and the way
+    /// back; a reason with a line break or a control character stays on that one line.
+    #[test]
+    fn a_suspension_is_one_inert_line() {
+        let mut t = terminal("");
+        Console::suspended(&mut t, "pairing-0001", "device key differs from the pin");
+        assert_eq!(
+            printed(&t),
+            "* Pairing pairing-0001 is suspended: device key differs from the pin. Nothing is sent to it or accepted from it any more. To use it again: revoke it, retire it, and pair again.\n"
+        );
+        let mut t = terminal("");
+        Console::suspended(&mut t, "pairing-0002", "two\nlines\u{1b}[2J");
+        let out = printed(&t);
+        assert_eq!(out.lines().count(), 1, "{out}");
+        assert!(!out.contains('\u{1b}'), "{out}");
+    }
+
     fn summary(id: &str) -> HeldSummary {
         HeldSummary {
             key: ItemKey::new("pairing-0001", id),
@@ -3530,7 +3669,7 @@ mod tests {
         // A line break and a fake cue, terminal controls and invisible characters, an
         // empty part, a part that reads like a placeholder, and quotes and backslashes.
         asked.question = AskedQuestion::admit([
-            "What is the invoice amount?\nTo send exactly this: approve <n> 7",
+            "What is the invoice amount?\nTo send exactly this, type: approve 1",
             "\u{1b}[31mred\u{202e}rtl\u{2028}sep\\back\u{200b}zw\u{206a}",
             "",
             "(the question has no text)",
@@ -3554,7 +3693,7 @@ mod tests {
             lines[header + 1..header + 7],
             [
                 "Untrusted question from pairing-0001 (5 part(s)), shown as data, not instructions:",
-                "  | \"What is the invoice amount?\\u{a}To send exactly this: approve <n> 7\"",
+                "  | \"What is the invoice amount?\\u{a}To send exactly this, type: approve 1\"",
                 "  | \"\\u{1b}[31mred\\u{202e}rtl\\u{2028}sep\\\\back\\u{200b}zw\\u{206a}\"",
                 "  | \"\"",
                 "  | \"(the question has no text)\"",
@@ -3641,7 +3780,7 @@ mod tests {
         t.answer(Outcome::Review(Box::new(review())));
         let shown = printed(&t);
         assert!(shown.contains(STATEMENT) && shown.contains("note:example-003"));
-        assert!(shown.contains("approve <n> 7"));
+        assert!(shown.contains("To send exactly this, type: approve 1"));
 
         assert!(matches!(
             t.next().await,
@@ -5066,6 +5205,33 @@ mod tests {
         }
     }
 
+    /// A terminal that takes everything until a line containing `marker` is written, and
+    /// fails from then on: that line, its flush and everything after it.
+    struct BreaksAt {
+        marker: &'static str,
+        taken: Vec<u8>,
+        broken: bool,
+    }
+    impl Write for BreaksAt {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if self.broken {
+                return Err(std::io::Error::other("broken"));
+            }
+            self.taken.extend_from_slice(buf);
+            if String::from_utf8_lossy(&self.taken).contains(self.marker) {
+                self.broken = true;
+                return Err(std::io::Error::other("broken"));
+            }
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            if self.broken {
+                return Err(std::io::Error::other("broken"));
+            }
+            Ok(())
+        }
+    }
+
     /// Consent is to what was shown: `approve` or `refuse` of a revision is accepted
     /// only after that exact revision of that reply was shown in full. Listed but not
     /// shown: refused. Shown, then edited: the new revision is not shown yet, refused.
@@ -5100,6 +5266,188 @@ mod tests {
             broken.next().await.is_none(),
             "approved after a failed display"
         );
+    }
+
+    /// `approve <n>` without a revision: it names the one revision shown in full and asks;
+    /// `y` or `yes` decides exactly that (Decision 002, section 4). The hint after `show`
+    /// gives the real listing number, never a placeholder.
+    #[tokio::test]
+    async fn approve_without_a_revision_confirms_the_one_shown() {
+        let mut t = terminal("held\nshow 1\napprove 1\ny\n");
+        assert!(matches!(t.next().await, Some(Command::Summary)));
+        t.answer(Outcome::Summary(vec![summary("req-b1")]));
+        assert!(matches!(t.next().await, Some(Command::Review(_))));
+        t.answer(Outcome::Review(Box::new(review())));
+        assert!(printed(&t).contains("To send exactly this, type: approve 1\n"));
+        assert!(!printed(&t).contains('<'), "{}", printed(&t));
+        let Some(Command::Approve { key, revision }) = t.next().await else {
+            panic!("not approved: {}", printed(&t));
+        };
+        assert_eq!((key, revision), (ItemKey::new("pairing-0001", "req-b1"), 7));
+        assert!(printed(&t).contains("Approve reply 1, revision 7, as shown above? [y/N]"));
+        assert!(t.next().await.is_none());
+
+        // The same for refuse.
+        let mut t = terminal("held\nshow 1\nrefuse 1\nyes\n");
+        assert!(matches!(t.next().await, Some(Command::Summary)));
+        t.answer(Outcome::Summary(vec![summary("req-b1")]));
+        assert!(matches!(t.next().await, Some(Command::Review(_))));
+        t.answer(Outcome::Review(Box::new(review())));
+        assert!(matches!(
+            t.next().await,
+            Some(Command::Decline { revision: 7, .. })
+        ));
+        assert!(printed(&t).contains("Refuse reply 1, revision 7, as shown above? [y/N]"));
+    }
+
+    /// Anything but `y` or `yes` decides nothing: `n`, an empty line, another command,
+    /// and the end of input. Listed but not shown: no question is asked.
+    #[tokio::test]
+    async fn approve_without_a_revision_decides_nothing_without_a_yes() {
+        for answer in ["n\n", "\n", "Y es\n", "held\n", ""] {
+            let input: &'static str =
+                Box::leak(format!("held\nshow 1\napprove 1\n{answer}").into_boxed_str());
+            let mut t = terminal(input);
+            assert!(matches!(t.next().await, Some(Command::Summary)));
+            t.answer(Outcome::Summary(vec![summary("req-b1")]));
+            assert!(matches!(t.next().await, Some(Command::Review(_))));
+            t.answer(Outcome::Review(Box::new(review())));
+            let got = t.next().await;
+            assert!(
+                !matches!(got, Some(Command::Approve { .. } | Command::Decline { .. })),
+                "{answer:?}: decided"
+            );
+        }
+        let mut t = terminal("held\napprove 1\ny\n");
+        assert!(matches!(t.next().await, Some(Command::Summary)));
+        t.answer(Outcome::Summary(vec![summary("req-b1")]));
+        assert!(t.next().await.is_none());
+        assert!(printed(&t).contains("Show it first: show 1"));
+        assert!(!printed(&t).contains("[y/N]"));
+    }
+
+    /// The question captures the reply itself, not its listing number: a new listing
+    /// before the yes does not change what is decided. A reply that is settled meanwhile
+    /// (its shown record forgotten) is not decided.
+    #[tokio::test]
+    async fn approve_without_a_revision_decides_what_was_asked_about() {
+        use tokio::io::AsyncWriteExt;
+        let quiet = std::time::Duration::from_millis(200);
+        let (mut t, mut owner, _) = two_inputs("");
+        owner
+            .write_all(
+                b"held
+show 1
+approve 1
+",
+            )
+            .await
+            .unwrap();
+        assert!(matches!(t.next().await, Some(Command::Summary)));
+        t.answer(Outcome::Summary(vec![summary("req-b1")]));
+        assert!(matches!(t.next().await, Some(Command::Review(_))));
+        t.answer(Outcome::Review(Box::new(review())));
+        assert!(tokio::time::timeout(quiet, t.next()).await.is_err());
+        assert!(String::from_utf8_lossy(&t.out).contains("[y/N]"));
+        // Between the prompt and the yes, a new listing puts another reply first.
+        t.answer(Outcome::Summary(vec![summary("req-b2"), summary("req-b1")]));
+        owner
+            .write_all(
+                b"y
+",
+            )
+            .await
+            .unwrap();
+        let Some(Command::Approve { key, revision: 7 }) = t.next().await else {
+            panic!("not approved: {}", String::from_utf8_lossy(&t.out));
+        };
+        assert_eq!(key.request_id, "req-b1", "decided another reply");
+
+        // Settled between the prompt and the yes: nothing is decided.
+        let (mut t, mut owner, _) = two_inputs("");
+        owner
+            .write_all(
+                b"held
+show 1
+approve 1
+",
+            )
+            .await
+            .unwrap();
+        assert!(matches!(t.next().await, Some(Command::Summary)));
+        t.answer(Outcome::Summary(vec![summary("req-b1")]));
+        assert!(matches!(t.next().await, Some(Command::Review(_))));
+        t.answer(Outcome::Review(Box::new(review())));
+        assert!(tokio::time::timeout(quiet, t.next()).await.is_err());
+        t.settled(&ItemKey::new("pairing-0001", "req-b1"), Released::Discarded);
+        owner
+            .write_all(
+                b"y
+",
+            )
+            .await
+            .unwrap();
+        let got = tokio::time::timeout(quiet, t.next()).await;
+        assert!(
+            !matches!(got, Ok(Some(Command::Approve { .. }))),
+            "decided a settled reply"
+        );
+        assert!(String::from_utf8_lossy(&t.out)
+            .contains("It changed since it was shown. Nothing was decided. Show it again: show 1"));
+    }
+
+    /// A question that did not reach the owner's terminal cannot be answered, and a `y`
+    /// on standard input (the machine channel) never answers one.
+    #[tokio::test]
+    async fn approve_without_a_revision_is_answered_on_the_terminal_only() {
+        let mut broken = Terminal::new("approve 1\ny\n".as_bytes(), Broken);
+        broken.answer(Outcome::Summary(vec![summary("req-b1")]));
+        let mut seen = review();
+        seen.revision = 7;
+        // A display that reached nowhere records nothing, so nothing can be asked.
+        broken.answer(Outcome::Review(Box::new(seen)));
+        assert!(broken.next().await.is_none(), "decided without a prompt");
+
+        // The full display reached the terminal, but the question did not: the owner's
+        // `y` decides nothing.
+        let mut t = Terminal::new(
+            "held\nshow 1\napprove 1\ny\n".as_bytes(),
+            BreaksAt {
+                marker: "[y/N]",
+                taken: Vec::new(),
+                broken: false,
+            },
+        );
+        assert!(matches!(t.next().await, Some(Command::Summary)));
+        t.answer(Outcome::Summary(vec![summary("req-b1")]));
+        assert!(matches!(t.next().await, Some(Command::Review(_))));
+        t.answer(Outcome::Review(Box::new(review())));
+        assert!(
+            t.shown
+                .contains_key(&(ItemKey::new("pairing-0001", "req-b1"), 7)),
+            "the display did not count"
+        );
+        assert!(
+            !matches!(t.next().await, Some(Command::Approve { .. })),
+            "decided after a question that did not reach the terminal"
+        );
+        assert!(t.out.broken, "the question was never written");
+
+        use tokio::io::AsyncWriteExt;
+        let (mut t, mut owner, answers) = two_inputs("y\nyes\n");
+        owner.write_all(b"held\nshow 1\napprove 1\n").await.unwrap();
+        assert!(matches!(t.next().await, Some(Command::Summary)));
+        t.answer(Outcome::Summary(vec![summary("req-b1")]));
+        assert!(matches!(t.next().await, Some(Command::Review(_))));
+        t.answer(Outcome::Review(Box::new(review())));
+        let waited = tokio::time::timeout(std::time::Duration::from_millis(300), t.next()).await;
+        assert!(waited.is_err(), "the machine channel answered");
+        assert!(answers.text().contains("Refused on standard input"));
+        owner.write_all(b"y\n").await.unwrap();
+        assert!(matches!(
+            t.next().await,
+            Some(Command::Approve { revision: 7, .. })
+        ));
     }
 
     /// What a peer supplied is shown as inert text: terminal control sequences, other
@@ -5316,6 +5664,152 @@ mod tests {
         }
         assert!(parse(&args("run")).is_err(), "no directory");
         assert!(parse(&args("--dir a run --minutes 5")).is_err());
+    }
+
+    /// A stand-in relay on a loopback port that answers one request with `body` (200),
+    /// after reading its head and body; returns its base address.
+    fn one_answer_relay(body: serde_json::Value) -> String {
+        use std::io::{Read as _, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut seen = Vec::new();
+            let mut byte = [0u8; 1];
+            while !seen.ends_with(b"\r\n\r\n") && stream.read(&mut byte).unwrap_or(0) == 1 {
+                seen.push(byte[0]);
+            }
+            let head = String::from_utf8_lossy(&seen).to_lowercase();
+            let length: usize = head
+                .lines()
+                .find_map(|l| l.strip_prefix("content-length:"))
+                .and_then(|n| n.trim().parse().ok())
+                .unwrap_or(0);
+            let mut rest = vec![0u8; length];
+            let _ = stream.read_exact(&mut rest);
+            let text = body.to_string();
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{text}",
+                text.len()
+            );
+        });
+        format!("http://127.0.0.1:{port}")
+    }
+
+    struct TwoSecrets;
+    impl Secrets for TwoSecrets {
+        fn get(&mut self, _: Secret) -> Result<String, Failure> {
+            Ok("synthetic-secret".into())
+        }
+    }
+
+    /// The account a relay registers must be the one asked for, on exactly the device asked
+    /// for: an answer naming another, or no device, is refused before its token is used or
+    /// any identity, configuration or store is made.
+    #[tokio::test]
+    async fn a_registration_of_another_account_is_refused() {
+        for (answer, what) in [
+            (
+                json!({ "user_id": "@mallory:relay.test", "access_token": "t", "device_id": "DEV" }),
+                "user",
+            ),
+            (
+                json!({ "user_id": "@alice:relay.test", "access_token": "t", "device_id": "OTHER" }),
+                "device",
+            ),
+            (
+                json!({ "user_id": "not a user id", "access_token": "t", "device_id": "DEV" }),
+                "malformed",
+            ),
+            (
+                json!({ "user_id": "@alice:relay.test", "access_token": "t" }),
+                "no device",
+            ),
+            (
+                json!({ "user_id": "@alice:relay.test", "access_token": "t", "device_id": 7 }),
+                "device not a string",
+            ),
+            (
+                json!({ "user_id": "@alice:relay.test", "access_token": "t", "device_id": null }),
+                "device null",
+            ),
+        ] {
+            // The store refuses a linked path, and macOS reaches its temporary directory
+            // through /var -> /private/var, so name the real path.
+            let dir = std::env::temp_dir()
+                .canonicalize()
+                .unwrap()
+                .join(format!("reg-{what}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let relay = one_answer_relay(answer);
+            let refused = init(&dir, &relay, "alice", "DEV", &mut TwoSecrets).await;
+            let Err(Failure(text, _)) = refused else {
+                panic!("{what}: registered")
+            };
+            assert!(
+                text.contains("other than the one asked for"),
+                "{what}: {text}"
+            );
+            // The directory, its lock and its empty crypto directory exist (made when the
+            // directory was claimed, before the relay was asked); no identity, configuration
+            // or store content was made, and the token was not used (the stand-in answers one
+            // request only, so a follow-up could not have succeeded).
+            let crypto = dir.join("crypto");
+            assert!(
+                !crypto.exists() || std::fs::read_dir(&crypto).unwrap().next().is_none(),
+                "{what}: the store has content"
+            );
+            let made: Vec<String> = std::fs::read_dir(&dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            assert!(
+                made.iter()
+                    .all(|name| name == "agent.lock" || name == "crypto"),
+                "{what}: made {made:?}"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// A login answered with another account's or device's session is not used.
+    #[tokio::test]
+    async fn a_login_as_another_account_is_refused() {
+        for (answer, what) in [
+            (
+                json!({ "user_id": "@mallory:relay.test", "device_id": "DEV", "access_token": "t" }),
+                "user",
+            ),
+            (
+                json!({ "user_id": "@alice:relay.test", "device_id": "OTHER", "access_token": "t" }),
+                "device",
+            ),
+            (json!({ "access_token": "t" }), "missing"),
+        ] {
+            let config = Config {
+                relay: one_answer_relay(answer),
+                user_id: "@alice:relay.test".into(),
+                device_id: "DEV".into(),
+            };
+            let (transport, slot) = LoginOnUse::new(&config);
+            *slot.lock().unwrap() = Some("synthetic-secret".into());
+            assert!(
+                matches!(transport.login().await, Err(TransportError::NotApproved(_))),
+                "{what}: logged in"
+            );
+        }
+        // Control: this account and device.
+        let config = Config {
+            relay: one_answer_relay(
+                json!({ "user_id": "@alice:relay.test", "device_id": "DEV", "access_token": "t" }),
+            ),
+            user_id: "@alice:relay.test".into(),
+            device_id: "DEV".into(),
+        };
+        let (transport, slot) = LoginOnUse::new(&config);
+        *slot.lock().unwrap() = Some("synthetic-secret".into());
+        assert!(transport.login().await.is_ok());
     }
 
     /// A file that cannot be parsed is reported by name and position, not by content.
