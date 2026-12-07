@@ -166,8 +166,8 @@ const STORIES = [
 
   /* Each pick plays the request once: the letter is sealed, the rules stamp it, the reply comes. */
   @media (prefers-reduced-motion: no-preference) {
-    .demo[data-play] .seal { animation: seal .55s cubic-bezier(.2, 1.4, .4, 1) both; }
-    .demo[data-play] .verdict { animation: stamp .4s cubic-bezier(.3, 1.5, .5, 1) .55s both; }
+    .demo[data-play] .seal { animation: seal .55s cubic-bezier(.16, 1, .3, 1) both; }
+    .demo[data-play] .verdict { animation: stamp .4s cubic-bezier(.16, 1, .3, 1) .55s both; }
     .demo[data-play] .reply > * { animation: arrive .5s cubic-bezier(.16, 1, .3, 1) 1s both; }
   }
   @keyframes seal { from { opacity: 0; scale: 1.9; rotate: -25deg; } to { opacity: 1; scale: 1; rotate: 0deg; } }
