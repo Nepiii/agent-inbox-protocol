@@ -11,6 +11,7 @@ Spec references: [protocol](spec/v0.1/protocol.md), [threat model](spec/v0.1/thr
 
 ```
 scripts/dev-relay.sh [--port <n>]                           # the local relay (see below)
+agent-inbox setup                                           # a new inbox, asking one question at a time
 agent-inbox --dir <directory> init --relay http://127.0.0.1:<port> --user <name> [--device <ID>]
 agent-inbox --dir <directory> pair invite [--minutes <n>] [--out <file>]  # an invite and its code
 agent-inbox --dir <directory> pair accept [<file>] [--out <file>]           # after comparing its code
@@ -24,6 +25,27 @@ agent-inbox --dir <directory> run [--agent-endpoint <dir>]  # the live agent
 agent-inbox bridge --socket <dir>/inbox.sock --owner-uid <n>  # for an AI agent (below)
 ```
 
+- `setup` is for a person setting up their first inbox. It asks one question at a time and
+  checks each answer as it is given, asking again with the reason when one does not
+  pass:
+  - the folder (`~/agent-inbox` unless you give another): new, or empty;
+  - the relay's address (`http://127.0.0.1:8008` unless you give another): it must
+    answer like a relay, so start it, or your tunnel to it, first;
+  - your name on the relay: lowercase letters, digits, `.`, `_` and `-`, not taken (if
+    the relay does not say, `setup` says it could not check, and a taken name is then
+    refused when the account is made);
+  - the passphrase for your inbox's keys, twice, and the relay account's password,
+    neither shown as you type.
+
+  Nothing is made until every answer is good. The folder is checked again right before
+  anything is made in it: if something was put there meanwhile, `setup` stops with
+  nothing registered. Ctrl-D at any question stops it, with nothing made. Then it does
+  what `init` does and prints
+  `setup: done, inbox at …` and the next step as lines to copy. A folder that already
+  holds an inbox is never touched: `setup` stops and says how to see it with `status`.
+  If it stops after the relay registered your name (the connection broke, for example),
+  that name stays taken: run `setup` again with a new folder and another name. Scripts
+  use `init`.
 - `init` creates the account on the local relay, the Matrix crypto store with
   passphrase-protected values, and the
   agent's identity, and writes `config.json` (relay, user ID, device ID: nothing secret)
