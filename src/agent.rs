@@ -2939,6 +2939,43 @@ fn crypto_err(e: impl std::fmt::Display) -> AgentError {
     AgentError::Crypto(e.to_string())
 }
 
+/// A pairing as the state file records it, for a read-only listing (`status`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PairingRecord {
+    pub pairing_id: String,
+    pub user_id: String,
+    /// `active`, `awaiting-room`, `suspended` or `revoked`.
+    pub state: &'static str,
+    /// The agent's own reason, for a suspended pairing.
+    pub reason: Option<String>,
+}
+
+/// The pairings of the agent in `dir`, read from its state file only: the store is not
+/// opened, no lock is taken and nothing is written or deleted. The state file is
+/// replaced in one step when it is written, so it is read whole or not at all.
+pub fn read_pairings(dir: &Path) -> Result<Vec<PairingRecord>, AgentError> {
+    let bytes = std::fs::read(dir.join("state.json")).map_err(state_err)?;
+    let state: State = serde_json::from_slice(&bytes).map_err(state_err)?;
+    Ok(state
+        .pairings
+        .values()
+        .map(|p| {
+            let (state, reason) = match &p.state {
+                PairingState::Active => ("active", None),
+                PairingState::AwaitingRoom => ("awaiting-room", None),
+                PairingState::Suspended(why) => ("suspended", Some(why.clone())),
+                PairingState::Revoked => ("revoked", None),
+            };
+            PairingRecord {
+                pairing_id: p.id.clone(),
+                user_id: p.pin.user_id.clone(),
+                state,
+                reason,
+            }
+        })
+        .collect())
+}
+
 fn state_err(e: impl std::fmt::Display) -> AgentError {
     AgentError::State(e.to_string())
 }
