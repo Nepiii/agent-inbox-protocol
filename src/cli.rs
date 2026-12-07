@@ -227,11 +227,18 @@ impl Secrets for EnvOrTerminal {
                 secret.variable()
             )));
         }
-        let typed = prompt_without_echo(secret.prompt()).map_err(|_| {
-            Failure::secret(format!(
-                "no terminal to ask on, and {} is not set",
-                secret.variable()
-            ))
+        let typed = prompt_without_echo(secret.prompt()).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::UnexpectedEof {
+                Failure::secret(format!(
+                    "nothing was typed for the {}",
+                    secret.prompt().trim_end_matches(": ").to_lowercase()
+                ))
+            } else {
+                Failure::secret(format!(
+                    "no terminal to ask on, and {} is not set",
+                    secret.variable()
+                ))
+            }
         })?;
         if typed.is_empty() {
             return Err(Failure::secret(format!(
@@ -285,7 +292,11 @@ fn prompt_without_echo(prompt: &str) -> std::io::Result<String> {
     let mut line = String::new();
     let read = std::io::BufReader::new(&tty).read_line(&mut line);
     (&tty).write_all(b"\n")?;
-    read?;
+    // Nothing read at all is the end of input (Ctrl-D), not an empty secret. The
+    // terminal's settings are put back on return either way.
+    if read? == 0 {
+        return Err(std::io::ErrorKind::UnexpectedEof.into());
+    }
     Ok(line.trim_end_matches(['\r', '\n']).to_owned())
 }
 
@@ -465,10 +476,77 @@ pub async fn init(
     device_id: &str,
     secrets: &mut impl Secrets,
 ) -> Result<Config, Failure> {
+    init_with(dir, relay, user, device_id, secrets, false).await
+}
+
+/// `init` for `setup`, which promised a new or empty folder: that is checked again here,
+/// right before anything is made (the interview may have taken a while), and once more
+/// after the folder is locked, before anything is asked of the relay. A folder that is
+/// not new or empty is refused with nothing made in it and nothing registered.
+pub async fn init_fresh(
+    dir: &Path,
+    relay: &str,
+    user: &str,
+    device_id: &str,
+    secrets: &mut impl Secrets,
+) -> Result<Config, Failure> {
+    init_with(dir, relay, user, device_id, secrets, true).await
+}
+
+/// Whether `dir` is new (absent) or an empty folder. A folder that cannot be checked is
+/// neither.
+fn new_or_empty(dir: &Path) -> bool {
+    match std::fs::symlink_metadata(dir) {
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+        Ok(m) => m.is_dir() && std::fs::read_dir(dir).is_ok_and(|mut e| e.next().is_none()),
+    }
+}
+
+/// Whether `dir` holds only what claiming a new store makes: `agent.lock` and an empty
+/// `crypto/` folder.
+fn only_claimed(dir: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    entries.into_iter().all(|e| {
+        let Ok(e) = e else { return false };
+        match e.file_name().to_str() {
+            Some("agent.lock") => e.file_type().is_ok_and(|t| t.is_file()),
+            Some("crypto") => {
+                e.file_type().is_ok_and(|t| t.is_dir())
+                    && std::fs::read_dir(e.path()).is_ok_and(|mut c| c.next().is_none())
+            }
+            _ => false,
+        }
+    })
+}
+
+async fn init_with(
+    dir: &Path,
+    relay: &str,
+    user: &str,
+    device_id: &str,
+    secrets: &mut impl Secrets,
+    fresh: bool,
+) -> Result<Config, Failure> {
+    let changed = || -> Result<Config, Failure> {
+        fail(format!(
+            "{} is no longer new or empty (something was put there meanwhile); nothing was registered. Run setup again and give a new folder",
+            inert(&dir.to_string_lossy())
+        ))
+    };
+    if fresh && !new_or_empty(dir) {
+        return changed();
+    }
     // Nothing is asked of the relay, and nothing is read or written, before the
     // directory is checked (and made, if new) and locked.
     let claimed = Claimed::new(dir, true)?;
     let dir = claimed.dir().to_owned();
+    // Locked: only what claiming made may be there now, the lock file and an empty
+    // crypto/ folder.
+    if fresh && !only_claimed(&dir) {
+        return changed();
+    }
     if dir.join("config.json").exists() {
         return fail("this directory already holds an agent");
     }
@@ -1088,10 +1166,13 @@ pub async fn setup_questions(
             return fail(text);
         }
         match std::fs::symlink_metadata(&path) {
-            Err(_) => {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 dir = Some(path);
                 break;
             }
+            Err(e) => io.say(&format!(
+                "That folder cannot be checked ({e}): give another."
+            )),
             Ok(m) if m.is_dir() => match std::fs::read_dir(&path).map(|mut e| e.next().is_none()) {
                 Ok(true) => {
                     dir = Some(path);
@@ -1151,9 +1232,18 @@ pub async fn setup_questions(
             io.say("Use 1 to 64 lowercase letters, digits, '.', '_' or '-'.");
             continue;
         }
-        if checks.name_free(&relay, &typed).await == Some(false) {
-            io.say("That name is taken on this relay: choose another.");
-            continue;
+        match checks.name_free(&relay, &typed).await {
+            Some(true) => {}
+            Some(false) => {
+                io.say("That name is taken on this relay: choose another.");
+                continue;
+            }
+            // The relay did not say: an older relay, or no answer in time. Said as such,
+            // not taken for free. A taken name is then refused at registration, with no
+            // account made (the folder and its lock file are, as for any failed init).
+            None => io.say(
+                "  The relay did not say whether that name is free, so it was not checked: if it is taken, setup will stop and say so.",
+            ),
         }
         user = Some(typed);
         break;
@@ -4113,6 +4203,8 @@ mod tests {
     struct Relay {
         answers: bool,
         taken: &'static [&'static str],
+        /// Names the relay does not answer about.
+        unknown: &'static [&'static str],
     }
 
     impl SetupChecks for Relay {
@@ -4120,6 +4212,9 @@ mod tests {
             self.answers
         }
         async fn name_free(&mut self, _: &str, name: &str) -> Option<bool> {
+            if self.unknown.contains(&name) {
+                return None;
+            }
             Some(!self.taken.contains(&name))
         }
     }
@@ -4131,6 +4226,10 @@ mod tests {
             .join(format!("setup-{case}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&home);
         std::fs::create_dir_all(&home).unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
         home
     }
 
@@ -4143,6 +4242,7 @@ mod tests {
         std::fs::create_dir_all(&busy).unwrap();
         std::fs::write(busy.join("something"), b"synthetic").unwrap();
         let mut person = Person::new(&[
+            "/dev/null/inbox",         // cannot be checked: asked again
             "~/busy",                  // not empty: asked again
             "",                        // the default folder
             "http://example.org:8008", // not loopback: asked again
@@ -4160,6 +4260,7 @@ mod tests {
         let mut relay = Relay {
             answers: true,
             taken: &["taken"],
+            unknown: &[],
         };
         let mut answers = setup_questions(&mut person, &mut relay, Path::new("/"), Some(&home))
             .await
@@ -4176,6 +4277,7 @@ mod tests {
             "synthetic password"
         );
         for reason in [
+            "That folder cannot be checked",
             "That folder is not empty",
             "not a relay address this inbox can use",
             "A relay answered",
@@ -4209,6 +4311,7 @@ mod tests {
         let mut relay = Relay {
             answers: true,
             taken: &[],
+            unknown: &[],
         };
         let e = setup_questions(&mut person, &mut relay, Path::new("/"), Some(&home))
             .await
@@ -4231,6 +4334,7 @@ mod tests {
         let mut silent = Relay {
             answers: false,
             taken: &[],
+            unknown: &[],
         };
         let e = setup_questions(&mut person, &mut silent, Path::new("/"), Some(&home))
             .await
@@ -4247,6 +4351,103 @@ mod tests {
             .unwrap();
         assert!(e.0.contains("nothing was made"), "{}", e.0);
         assert!(!home.join("agent-inbox").exists());
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    /// A relay that does not say whether a name is free: setup says the check could not
+    /// be made, and goes on (registration refuses a taken name).
+    #[tokio::test]
+    async fn setup_says_when_a_name_could_not_be_checked() {
+        let home = setup_home("unknown");
+        let mut person = Person::new(&["", "", "carol", "p", "p", "w"]);
+        let mut relay = Relay {
+            answers: true,
+            taken: &[],
+            unknown: &["carol"],
+        };
+        let answers = setup_questions(&mut person, &mut relay, Path::new("/"), Some(&home))
+            .await
+            .unwrap();
+        assert_eq!(answers.user, "carol");
+        assert!(
+            person
+                .said
+                .iter()
+                .any(|l| l.contains("so it was not checked")),
+            "{:?}",
+            person.said
+        );
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    /// The folder setup chose is checked again at initialisation: one that gained a file
+    /// during the questions is refused before anything is made in it or registered.
+    /// Control: plain init does not make that check, and makes its lock file there.
+    #[tokio::test]
+    async fn setup_refuses_a_folder_that_changed_during_the_questions() {
+        let home = setup_home("changed");
+        let dir = home.join("agent-inbox");
+        std::fs::create_dir_all(&dir).unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // Private, as a store directory must be, so that the control below reaches
+            // the lock.
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        std::fs::write(dir.join("meanwhile"), b"synthetic").unwrap();
+        let secrets = || SetupAnswers {
+            dir: dir.clone(),
+            relay: "http://127.0.0.1:9".into(),
+            user: "carol".into(),
+            passphrase: "p".into(),
+            password: "w".into(),
+        };
+        let e = init_fresh(
+            &dir,
+            "http://127.0.0.1:9",
+            "carol",
+            "AGENTINBOX",
+            &mut secrets(),
+        )
+        .await
+        .err()
+        .unwrap();
+        assert!(e.0.contains("no longer new or empty"), "{}", e.0);
+        let names: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, ["meanwhile"], "something was made in the folder");
+        // Control: init alone goes on into the folder (and fails later, at the relay).
+        let e = init(
+            &dir,
+            "http://127.0.0.1:9",
+            "carol",
+            "AGENTINBOX",
+            &mut secrets(),
+        )
+        .await
+        .err()
+        .unwrap();
+        assert!(!e.0.contains("no longer new or empty"), "{}", e.0);
+        assert!(dir.join("agent.lock").exists(), "control: {}", e.0);
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    /// After the folder is locked, only what claiming makes is accepted: the lock file
+    /// and an empty crypto/ folder (as a fresh init leaves them); anything more is not.
+    #[test]
+    fn only_what_claiming_makes_is_accepted() {
+        let home = setup_home("claimed");
+        assert!(only_claimed(&home));
+        std::fs::write(home.join("agent.lock"), b"").unwrap();
+        std::fs::create_dir(home.join("crypto")).unwrap();
+        assert!(only_claimed(&home));
+        std::fs::write(home.join("crypto/store"), b"synthetic").unwrap();
+        assert!(!only_claimed(&home), "a crypto folder with something in it");
+        std::fs::remove_file(home.join("crypto/store")).unwrap();
+        std::fs::write(home.join("meanwhile"), b"synthetic").unwrap();
+        assert!(!only_claimed(&home), "another file");
         std::fs::remove_dir_all(&home).unwrap();
     }
 

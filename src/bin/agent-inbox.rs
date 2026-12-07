@@ -342,7 +342,7 @@ async fn command(args: &[String], secrets: EnvOrTerminal) -> Result<(), Failure>
             let dir = answers.dir.clone();
             let (relay, user) = (answers.relay.clone(), answers.user.clone());
             eprintln!("  Creating your account and your keys ...");
-            cli::init(&dir, &relay, &user, "AGENTINBOX", &mut answers)
+            cli::init_fresh(&dir, &relay, &user, "AGENTINBOX", &mut answers)
                 .await
                 .map_err(|Failure(why, exit)| {
                     Failure(

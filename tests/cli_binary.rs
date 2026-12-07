@@ -1514,7 +1514,8 @@ while time.monotonic() < end:
             seen += chunk
     if answered < len(steps) and seen.count(steps[answered][0]) > [s[0] for s in steps[:answered]].count(steps[answered][0]):
         time.sleep(0.1)
-        os.write(fd, steps[answered][1] + b"\n")
+        # "^D" is the end of input (Ctrl-D), sent on its own.
+        os.write(fd, b"\x04" if steps[answered][1] == b"^D" else steps[answered][1] + b"\n")
         answered += 1
     done, st = os.waitpid(pid, os.WNOHANG)
     if done:
@@ -1605,6 +1606,28 @@ sys.stdout.write("\nEXIT %d\n" % code)
     );
     assert!(text.contains("answers"), "{text}");
     assert!(text.contains("status: 0 pairings"), "{text}");
+
+    // Ctrl-D at a hidden prompt (the passphrase): setup stops, asks nothing again and
+    // makes nothing.
+    let other = root.join("stopped inbox");
+    let screen = run_setup(&[
+        "keep its files?",
+        other.to_str().unwrap(),
+        "Relay address",
+        &relay.url,
+        "name on the relay",
+        &format!("dora{}", std::process::id()),
+        "Passphrase for",
+        "^D",
+    ]);
+    assert!(screen.contains("EXIT 1"), "{screen}");
+    assert!(screen.contains("nothing was made"), "{screen}");
+    assert_eq!(
+        screen.matches("Passphrase for").count(),
+        1,
+        "asked again: {screen}"
+    );
+    assert!(!other.exists(), "a folder was made");
 
     // Again on the same folder: nothing is changed, and it says how to see the inbox.
     let config = std::fs::read(inbox.join("config.json")).unwrap();

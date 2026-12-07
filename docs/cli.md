@@ -31,11 +31,16 @@ agent-inbox bridge --socket <dir>/inbox.sock --owner-uid <n>  # for an AI agent 
   - the folder (`~/agent-inbox` unless you give another): new, or empty;
   - the relay's address (`http://127.0.0.1:8008` unless you give another): it must
     answer like a relay, so start it, or your tunnel to it, first;
-  - your name on the relay: lowercase letters, digits, `.`, `_` and `-`, not taken;
+  - your name on the relay: lowercase letters, digits, `.`, `_` and `-`, not taken (if
+    the relay does not say, `setup` says it could not check, and a taken name is then
+    refused when the account is made);
   - the passphrase for your inbox's keys, twice, and the relay account's password,
     neither shown as you type.
 
-  Nothing is made until every answer is good; then it does what `init` does and prints
+  Nothing is made until every answer is good. The folder is checked again right before
+  anything is made in it: if something was put there meanwhile, `setup` stops with
+  nothing registered. Ctrl-D at any question stops it, with nothing made. Then it does
+  what `init` does and prints
   `setup: done, inbox at …` and the next step as lines to copy. A folder that already
   holds an inbox is never touched: `setup` stops and says how to see it with `status`.
   If it stops after the relay registered your name (the connection broke, for example),
