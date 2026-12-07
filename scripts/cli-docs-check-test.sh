@@ -66,7 +66,7 @@ Q=docs/guide/quickstart.md
 run 0 "documented exactly" "pass"
 # Documented things the program does not have.
 run 1 "has no option --hours" "doc('$C', 'pair invite [--minutes <n>]', 'pair invite [--hours <n>]')"
-run 1 "no command 'pair revoke'" "doc('$C', 'pair confirm   ', 'pair revoke    ')"
+run 1 "no command 'pair revoke'" "doc('$C', 'pair confirm [<file>]  ', 'pair revoke            ')"
 run 1 "'bridge' must be the first word after the program" "doc('$C', 'agent-inbox bridge --socket', 'agent-inbox --dir <d> bridge --socket')"
 run 1 "needs --dir" "doc('$Q', '--dir <dir-a> init', 'init')"
 run 1 "'run' has no option --json" "prog(lambda d: [c.update(modes=False) for c in d['commands'] if c['path'] == ['run']]); doc('$C', 'run [--agent-endpoint <dir>]', 'run [--agent-endpoint <dir>] [--json]')"
@@ -111,7 +111,8 @@ run 1 "AGENT_INBOX_RELAY_TOKEN is not documented" "prog(lambda d: d['environment
 run 1 "--quiet is not documented" "prog(lambda d: d['modes'].append({'flag': '--quiet', 'about': 'x'}))"
 run 1 "the --json warning object with ['level', 'warning'] is not documented" \
   "prog(lambda d: [c['json'].update(warning=['warning', 'level']) for c in d['commands'] if c['path'] == ['run']])"
-run 1 "the program gives ['pairing', 'peer']" "prog(lambda d: d['commands'][3]['json']['ok'].append('peer'))"
+run 1 "the program gives ['basis', 'pairing', 'peer']" "prog(lambda d: d['commands'][3]['json']['ok'].append('peer'))"
+run 1 "'pair invite' takes no argument 'x.aip'" "doc('$C', 'pair invite [--minutes', 'pair invite x.aip [--minutes')"
 # run with --json (the shape of #71 2b): its fields, each listing's fields and the
 # request-error object must all be documented; documented in that form, it passes.
 run 1 "the --json fields of 'run' are not documented" "run_json()"

@@ -94,9 +94,10 @@ impl<E: std::error::Error + 'static> From<E> for Failure {
     }
 }
 
-/// The longest invite or acceptance line `pair accept` and `pair confirm` read, in bytes.
-/// A real one is under 1 KiB.
-pub const MAX_PAIRING_LINE: usize = 64 * 1024;
+/// The longest invite or acceptance line `pair accept` and `pair confirm` read when it is
+/// pasted on a terminal, in bytes: the same bound as a file or piped input
+/// ([`crate::pairfile::MAX_PAIRING_FILE`]). A real one is under 1 KiB.
+pub const MAX_PAIRING_LINE: usize = crate::pairfile::MAX_PAIRING_FILE;
 
 /// One invite or acceptance line, read only up to [`MAX_PAIRING_LINE`] bytes. Over it, or
 /// not text, it is refused by name; the rest of the input is not read.
@@ -606,6 +607,274 @@ pub async fn pair_confirm(
     let confirmed = session.agent.confirm(acceptance).await;
     session.close().await;
     Ok(confirmed?)
+}
+
+// ---- pairing by file (Decision 002, section 3) ------------------------------------------
+
+/// What a pairing was based on, as its success line says it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PairBasis {
+    /// The code was compared (by the person, or given with `--code`) and matched.
+    CodeMatched,
+    /// `--trust-channel`: nothing was compared.
+    TrustedChannel,
+}
+
+impl PairBasis {
+    pub fn said(self) -> &'static str {
+        match self {
+            Self::CodeMatched => "(code matched)",
+            Self::TrustedChannel => "(trusted channel, no code compared)",
+        }
+    }
+
+    pub fn word(self) -> &'static str {
+        match self {
+            Self::CodeMatched => "code",
+            Self::TrustedChannel => "trusted-channel",
+        }
+    }
+}
+
+/// `path`, made absolute from `cwd` when it is relative. Not resolved further: what is
+/// printed is what the person gave, in a form that does not depend on where they are.
+pub fn absolute(path: &Path, cwd: &Path) -> PathBuf {
+    if path.is_absolute() {
+        path.to_owned()
+    } else {
+        cwd.join(path)
+    }
+}
+
+/// A path as one shell word, quoted when it needs to be; `None` for a path that cannot
+/// be printed as a command safely (not text, or with control characters).
+pub fn shell_word(path: &Path) -> Option<String> {
+    let text = path.to_str()?;
+    if text.chars().any(char::is_control) {
+        return None;
+    }
+    let plain = !text.is_empty()
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"/._-+:@,".contains(&b));
+    Some(if plain {
+        text.to_owned()
+    } else {
+        format!("'{}'", text.replace('\'', r"'\''"))
+    })
+}
+
+/// Reads the invite or acceptance a command was given: the named file, or standard
+/// input. At most [`crate::pairfile::MAX_PAIRING_FILE`] bytes. A file that is not there
+/// is refused with the folder it was looked for in and the full-path form of the
+/// command; `example` is a path that form can show.
+pub fn read_pairing_file(
+    kind: crate::pairfile::Kind,
+    path: &Path,
+    cwd: &Path,
+    command: &str,
+    example: &Path,
+) -> Result<Vec<u8>, Failure> {
+    let full = absolute(path, cwd);
+    match std::fs::File::open(&full) {
+        Ok(file) => crate::pairfile::read_bounded(file)
+            .map_err(|why| Failure::refused(format!("that is not an {}: {why}", kind.word()))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let folder = full.parent().unwrap_or(cwd);
+            let name = full.file_name().map(Path::new).unwrap_or(path);
+            let mut text = format!(
+                "pair: no {} in {}.",
+                inert(&name.to_string_lossy()),
+                inert(&folder.to_string_lossy())
+            );
+            if let Some(example) = shell_word(example) {
+                text.push_str(&format!(
+                    " Give its full path, for example:\n  agent-inbox --dir . {command} {example}"
+                ));
+            }
+            fail(text)
+        }
+        Err(e) => fail(format!("the {} file cannot be read: {e}", kind.word())),
+    }
+}
+
+/// Checks a received invite or acceptance before anything is done with it, and says on
+/// what basis it may be used. Nothing is stored, sent or signed here, whatever the
+/// answer.
+///
+/// - At the owner's terminal (neither `--json` nor `--non-interactive`): the code is
+///   shown and the person answers whether the sender read them the same digits; only
+///   `y` or `yes` goes on. `--code` and `--trust-channel` are refused there.
+/// - Without one: exactly one of `--code` (compared) or `--trust-channel` (nothing is
+///   compared) is required.
+///
+/// `ask` writes its text to the owner's terminal and returns the line typed.
+pub fn check_pairing(
+    kind: crate::pairfile::Kind,
+    bytes: &[u8],
+    check: PairCheck,
+    mode: Mode,
+    ask: &mut dyn FnMut(&str) -> std::io::Result<String>,
+) -> Result<PairBasis, Failure> {
+    let code = crate::pairfile::code(kind, bytes);
+    let terminal = !mode.json && !mode.non_interactive;
+    match (terminal, check) {
+        (true, PairCheck::Ask) => {
+            let question = format!(
+                "The code of this {} file: {code}\n\
+                 Ask the person who sent it to read you the code their agent printed,\n\
+                 on a call or in person, not in the message that carried the file.\n\
+                 Same digits? [y/N] ",
+                kind.word()
+            );
+            let answer = ask(&question).map_err(|_| {
+                Failure::refused(
+                    "no terminal to ask on: with --non-interactive, give --code or --trust-channel",
+                )
+            })?;
+            if matches!(answer.trim(), "y" | "yes") {
+                Ok(PairBasis::CodeMatched)
+            } else {
+                fail(format!(
+                    "pair: the codes were not confirmed, so nothing was done with this {}.",
+                    kind.word()
+                ))
+            }
+        }
+        (true, _) => fail(
+            "--code and --trust-channel are for scripts (with --non-interactive or --json); at a terminal the code is compared aloud",
+        ),
+        (false, PairCheck::Ask) => fail(format!(
+            "without an owner terminal, give --code <25 digits>, the code the sender gave over a channel that authenticates them, or --trust-channel, if the channel that brought this {} already does (P2)",
+            kind.word()
+        )),
+        (false, PairCheck::Code(expected)) if expected == code => Ok(PairBasis::CodeMatched),
+        (false, PairCheck::Code(_)) => fail(format!(
+            "pair: --code does not match this {}, so nothing was done with it.",
+            kind.word()
+        )),
+        (false, PairCheck::TrustChannel) => Ok(PairBasis::TrustedChannel),
+    }
+}
+
+/// Asks on the owner's terminal (`/dev/tty`), with echo: writes `text` and returns the
+/// line typed.
+pub fn ask_on_terminal(text: &str) -> std::io::Result<String> {
+    use std::io::BufRead;
+    let tty = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/tty")?;
+    (&tty).write_all(text.as_bytes())?;
+    (&tty).flush()?;
+    let mut line = String::new();
+    std::io::BufReader::new(&tty).read_line(&mut line)?;
+    Ok(line.trim_end_matches(['\r', '\n']).to_owned())
+}
+
+/// Text from a file or another party, shown inert (control characters escaped).
+pub fn inert_text(text: &str) -> String {
+    inert(text)
+}
+
+/// A path, shown inert.
+pub fn inert_path(path: &Path) -> String {
+    inert(&path.to_string_lossy())
+}
+
+/// The block that tells a person how to start `run` for the inbox at `dir` (absolute):
+/// in a second terminal, with its own `cd` line, so that it does not depend on where an
+/// earlier command was typed. Empty when the path cannot be printed as a command.
+pub fn run_next(dir: &Path) -> Vec<String> {
+    match shell_word(dir) {
+        Some(dir) => vec![
+            "Next, open a second terminal, keep it open, and run there:".to_owned(),
+            format!("  cd {dir}"),
+            "  agent-inbox --dir . run".to_owned(),
+        ],
+        None => vec![
+            "Next, start run for this inbox in a second terminal, and keep it open.".to_owned(),
+        ],
+    }
+}
+
+/// A pairing file's place, taken before anything changes state: the file is created
+/// new (never replacing one), empty and readable by its owner only, so that a
+/// destination that cannot be written stops the command before an invite is issued or
+/// a pairing is made. It is never deleted by its pathname afterwards: if a later step
+/// fails, the empty file stays, and the command says so. The folder it is in must be one
+/// the owner controls.
+pub struct ReservedFile {
+    path: PathBuf,
+    file: std::fs::File,
+}
+
+impl ReservedFile {
+    pub fn reserve(path: &Path) -> Result<Self, Failure> {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let file = options.open(path).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::AlreadyExists {
+                Failure::refused(format!(
+                    "{} exists already; nothing was done. Give another name with --out",
+                    inert(&path.to_string_lossy())
+                ))
+            } else {
+                Failure::refused(format!(
+                    "{} cannot be written ({e}); nothing was done",
+                    inert(&path.to_string_lossy())
+                ))
+            }
+        })?;
+        Ok(Self {
+            path: path.to_owned(),
+            file,
+        })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// What to tell the owner when the step after the reservation failed: an empty file
+    /// was made there and is not removed. What the path names now is not claimed (it may
+    /// have been moved or replaced meanwhile), so the owner is pointed to a new name.
+    pub fn left_behind(&self) -> String {
+        format!(
+            "an empty file was made at {} before this step and is not removed by this command: try again with a new name for --out (remove only a file there that you recognise as that empty one)",
+            inert(&self.path.to_string_lossy())
+        )
+    }
+
+    /// Writes the file. Then the path must still lead to this same file: if it was
+    /// replaced or moved meanwhile, that is a failure of its own, and the file written is
+    /// not the one the path names.
+    pub fn fill(mut self, bytes: &[u8]) -> Result<(), String> {
+        self.file
+            .write_all(bytes)
+            .and_then(|()| self.file.sync_all())
+            .map_err(|e| format!("it could not be written: {e}"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let ours = self.file.metadata().map_err(|e| e.to_string())?;
+            match std::fs::symlink_metadata(&self.path) {
+                Ok(there) if there.dev() == ours.dev() && there.ino() == ours.ino() => {}
+                _ => {
+                    return Err(
+                        "the path no longer leads to the file that was written (it was moved or replaced meanwhile); write to a folder only you control"
+                            .to_owned(),
+                    )
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 // ---- the live process ------------------------------------------------------------------------
@@ -2224,9 +2493,19 @@ Usage: agent-inbox --dir <directory> <command>
        agent-inbox bridge --socket <path> --owner-uid <n>
 
   init --relay <http://127.0.0.1:port> --user <name> [--device <ID>]
-  pair invite [--minutes <n>]     prints an invite to give to the other owner
-  pair accept                     reads the invite from standard input
-  pair confirm                    reads the acceptance from standard input
+  pair invite [--minutes <n>] [--out <file>]
+                                  writes an invite (to a file with --out) and prints its
+                                  code, to read to the other person on a call
+  pair accept [<file>] [--out <file>]
+                                  accepts an invite once its code is compared, and
+                                  writes the acceptance (acceptance.aip by default when
+                                  the invite came as a file) and its code
+  pair confirm [<file>]           confirms with the acceptance once its code is compared
+                                  Without a file, both read standard input. Without an
+                                  owner terminal (--json, --non-interactive), give
+                                  --code <25 digits> (the code the sender gave over a
+                                  channel that authenticates them) or --trust-channel
+                                  (the file's own channel does; nothing is compared).
   bridge --socket <path> --owner-uid <n>
                                   the MCP bridge an agent harness starts (no --dir;
                                   synthetic data only, no isolation)
@@ -2309,6 +2588,9 @@ pub struct CliOption {
 #[derive(Debug, Clone, Copy)]
 pub struct CliCommand {
     pub path: &'static [&'static str],
+    /// One word after the command that is not an option, if it takes one, as shown
+    /// (`[<file>]`: optional).
+    pub operand: Option<&'static str>,
     /// Whether the command belongs to the agent endpoint: it exists on Linux and macOS
     /// only, and elsewhere it is refused.
     pub endpoint_only: bool,
@@ -2332,6 +2614,7 @@ pub const DIR: CliOption = CliOption {
 pub const COMMANDS: &[CliCommand] = &[
     CliCommand {
         path: &["init"],
+        operand: None,
         endpoint_only: false,
         options: &[
             CliOption { flag: "--relay", value: Some("<http://127.0.0.1:port>"), required: true, endpoint_only: false },
@@ -2345,37 +2628,51 @@ pub const COMMANDS: &[CliCommand] = &[
     },
     CliCommand {
         path: &["pair", "invite"],
+        operand: None,
         endpoint_only: false,
-        options: &[CliOption { flag: "--minutes", value: Some("<n>"), required: false, endpoint_only: false }],
+        options: &[
+            CliOption { flag: "--minutes", value: Some("<n>"), required: false, endpoint_only: false },
+            CliOption { flag: "--out", value: Some("<file>"), required: false, endpoint_only: false },
+        ],
         modes: true,
         stdin: None,
-        json: &["invite"],
-        about: "prints an invite to give to the other owner",
+        json: &["invite", "text", "code", "file"],
+        about: "writes an invite to give to the other owner (to a file with --out), and its code to read to them",
     },
     CliCommand {
         path: &["pair", "accept"],
+        operand: Some("[<file>]"),
         endpoint_only: false,
-        options: &[],
+        options: &[
+            CliOption { flag: "--out", value: Some("<file>"), required: false, endpoint_only: false },
+            CliOption { flag: "--code", value: Some("<25 digits>"), required: false, endpoint_only: false },
+            CliOption { flag: "--trust-channel", value: None, required: false, endpoint_only: false },
+        ],
         modes: true,
         stdin: Some(
-            "the invite, one line; with --json or --non-interactive, from a pipe or a file, never a terminal",
+            "the invite, when no file is named; with --json or --non-interactive, from a pipe or a file, never a terminal",
         ),
-        json: &["pairing", "acceptance"],
-        about: "accepts an invite; prints the acceptance to give back",
+        json: &["pairing", "acceptance", "text", "code", "file", "basis"],
+        about: "accepts an invite after its code is compared; writes the acceptance to give back, and its code",
     },
     CliCommand {
         path: &["pair", "confirm"],
+        operand: Some("[<file>]"),
         endpoint_only: false,
-        options: &[],
+        options: &[
+            CliOption { flag: "--code", value: Some("<25 digits>"), required: false, endpoint_only: false },
+            CliOption { flag: "--trust-channel", value: None, required: false, endpoint_only: false },
+        ],
         modes: true,
         stdin: Some(
-            "the acceptance, one line; with --json or --non-interactive, from a pipe or a file, never a terminal",
+            "the acceptance, when no file is named; with --json or --non-interactive, from a pipe or a file, never a terminal",
         ),
-        json: &["pairing"],
-        about: "confirms the pairing with the acceptance",
+        json: &["pairing", "basis"],
+        about: "confirms the pairing with the acceptance, after its code is compared",
     },
     CliCommand {
         path: &["run"],
+        operand: None,
         endpoint_only: false,
         options: &[CliOption { flag: "--agent-endpoint", value: Some("<dir>"), required: false, endpoint_only: true }],
         modes: true,
@@ -2390,6 +2687,7 @@ pub const COMMANDS: &[CliCommand] = &[
 /// `bridge`, the MCP bridge an agent harness starts: no `--dir`, no secret.
 pub const BRIDGE: CliCommand = CliCommand {
     path: &["bridge"],
+    operand: None,
     endpoint_only: true,
     options: &[
         CliOption {
@@ -2421,6 +2719,14 @@ pub const EXIT_CODES: &[(u8, &str)] = &[
 ];
 
 /// Whether `flag` takes a value, by the tables.
+/// An option that takes no value (`--trust-channel`).
+fn is_switch(flag: &str) -> bool {
+    COMMANDS
+        .iter()
+        .flat_map(|c| c.options)
+        .any(|o| o.flag == flag && o.value.is_none())
+}
+
 fn takes_value(flag: &str) -> bool {
     flag == DIR.flag
         || COMMANDS
@@ -2445,6 +2751,7 @@ pub fn help_json() -> Value {
     let command = |c: &CliCommand, dir: bool| {
         json!({
             "path": c.path,
+            "operand": c.operand,
             "dir": dir,
             "options": c.options.iter().filter(|o| here(o.endpoint_only)).map(option).collect::<Vec<_>>(),
             "modes": c.modes,
@@ -2506,6 +2813,20 @@ pub fn help_json() -> Value {
     })
 }
 
+/// How a received invite or acceptance is checked before anything is done with it
+/// (Decision 002, 3b and 3c).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PairCheck {
+    /// The person at the owner's terminal compares the code aloud and answers y/N.
+    Ask,
+    /// The expected code, from the expected sender over a channel that authenticates
+    /// them and protects integrity, independently of the file's channel.
+    Code(crate::pairfile::Code),
+    /// The caller asserts that the file's channel itself authenticates the sender and
+    /// protects integrity (P2). Nothing is verified.
+    TrustChannel,
+}
+
 /// The parsed command line.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Invocation {
@@ -2516,9 +2837,17 @@ pub enum Invocation {
     },
     PairInvite {
         minutes: u64,
+        out: Option<PathBuf>,
     },
-    PairAccept,
-    PairConfirm,
+    PairAccept {
+        input: Option<PathBuf>,
+        out: Option<PathBuf>,
+        check: PairCheck,
+    },
+    PairConfirm {
+        input: Option<PathBuf>,
+        check: PairCheck,
+    },
     Run {
         agent_endpoint: Option<PathBuf>,
     },
@@ -2564,6 +2893,9 @@ pub fn parse(args: &[String]) -> Result<(PathBuf, Invocation, Mode), Failure> {
         match arg.as_str() {
             "--json" => mode.json = true,
             "--non-interactive" => mode.non_interactive = true,
+            flag if is_switch(flag) => {
+                options.insert(flag, String::new());
+            }
             flag if takes_value(flag) => {
                 // A value never starts with "--": otherwise a missing value would take
                 // the next option (--json, --non-interactive) as data and lose it.
@@ -2590,10 +2922,17 @@ pub fn parse(args: &[String]) -> Result<(PathBuf, Invocation, Mode), Failure> {
     let Some(dir) = dir else {
         return fail("--dir is required");
     };
-    // The command and its options must be in the table.
-    let Some(spec) = COMMANDS.iter().find(|c| c.path == words.as_slice()) else {
+    // The command and its options must be in the table. A command that takes an
+    // operand may be followed by one more word.
+    let Some(spec) = COMMANDS.iter().find(|c| {
+        c.path == words.as_slice()
+            || (c.operand.is_some()
+                && words.len() == c.path.len() + 1
+                && c.path == &words[..c.path.len()])
+    }) else {
         return fail("unknown command");
     };
+    let operand = words.get(spec.path.len()).map(PathBuf::from);
     if options
         .keys()
         .any(|flag| !spec.options.iter().any(|o| o.flag == *flag))
@@ -2621,7 +2960,21 @@ pub fn parse(args: &[String]) -> Result<(PathBuf, Invocation, Mode), Failure> {
         ));
     }
     let mut take = |name: &str| options.remove(name);
-    let invocation = match words.as_slice() {
+    let mut check = || -> Result<PairCheck, Failure> {
+        match (take("--code"), take("--trust-channel")) {
+            (Some(_), Some(_)) => fail("give --code or --trust-channel, not both"),
+            (Some(code), None) => crate::pairfile::Code::parse(&code)
+                .map(PairCheck::Code)
+                .ok_or_else(|| {
+                    Failure::refused(
+                        "--code is 25 digits, together or in five groups of five separated by single spaces",
+                    )
+                }),
+            (None, Some(_)) => Ok(PairCheck::TrustChannel),
+            (None, None) => Ok(PairCheck::Ask),
+        }
+    };
+    let invocation = match spec.path {
         ["init"] => {
             let (Some(relay), Some(user)) = (take("--relay"), take("--user")) else {
                 return fail("init needs --relay and --user");
@@ -2639,9 +2992,20 @@ pub fn parse(args: &[String]) -> Result<(PathBuf, Invocation, Mode), Failure> {
                     .map_err(|_| Failure::refused("--minutes is a number"))?,
                 None => 10,
             },
+            out: take("--out").map(PathBuf::from),
         },
-        ["pair", "accept"] => Invocation::PairAccept,
-        ["pair", "confirm"] => Invocation::PairConfirm,
+        ["pair", "accept"] => {
+            let check = check()?;
+            Invocation::PairAccept {
+                input: operand,
+                out: take("--out").map(PathBuf::from),
+                check,
+            }
+        }
+        ["pair", "confirm"] => Invocation::PairConfirm {
+            input: operand,
+            check: check()?,
+        },
         ["run"] => Invocation::Run {
             agent_endpoint: take("--agent-endpoint").map(PathBuf::from),
         },
@@ -3144,6 +3508,188 @@ mod tests {
         String::from_utf8(t.out.clone()).unwrap()
     }
 
+    /// Decision 002, 3b and 3c: how a received invite is checked. At the owner's terminal
+    /// the code is shown and only y or yes goes on; the flags are refused there. Without
+    /// one, exactly one flag is needed: --code must match, --trust-channel compares
+    /// nothing and says so.
+    #[test]
+    fn a_received_pairing_file_is_checked_before_use() {
+        use crate::pairfile::{code, Code, Kind};
+        let bytes = include_bytes!("../docs/spec/v0.1/examples/invite.json");
+        let right = code(Kind::Invite, bytes);
+        let wrong = Code::parse("00000 00000 00000 00000 00001").unwrap();
+        assert_ne!(right, wrong);
+        let at_terminal = Mode::default();
+        let scripted = Mode {
+            non_interactive: true,
+            ..Mode::default()
+        };
+        let as_json = Mode {
+            json: true,
+            ..Mode::default()
+        };
+
+        // At the terminal: the code is shown with what to compare, and the answer decides.
+        for (answer, ok) in [
+            ("y", true),
+            ("yes", true),
+            (" y ", true),
+            ("n", false),
+            ("", false),
+            ("Y", false),
+            ("yes please", false),
+        ] {
+            let mut asked = String::new();
+            let got = check_pairing(Kind::Invite, bytes, PairCheck::Ask, at_terminal, &mut |q| {
+                asked = q.to_owned();
+                Ok(answer.to_owned())
+            });
+            assert_eq!(got.is_ok(), ok, "{answer:?}");
+            assert!(asked.contains(&right.to_string()), "{asked}");
+            assert!(asked.contains("not in the message that carried the file"));
+            assert!(asked.trim_end().ends_with("[y/N]"));
+            if !ok {
+                assert!(got.unwrap_err().0.contains("nothing was done"));
+            }
+        }
+        // No terminal to ask on: refused, with what to do.
+        let got = check_pairing(
+            Kind::Invite,
+            bytes,
+            PairCheck::Ask,
+            at_terminal,
+            &mut |_| Err(std::io::Error::other("no tty")),
+        );
+        assert!(got.unwrap_err().0.contains("--non-interactive"));
+        // The flags are not taken at the terminal, and nothing is asked.
+        for check in [PairCheck::Code(right), PairCheck::TrustChannel] {
+            let got = check_pairing(Kind::Invite, bytes, check, at_terminal, &mut |_| {
+                panic!("asked")
+            });
+            assert!(got.unwrap_err().0.contains("for scripts"), "{check:?}");
+        }
+
+        // Without a terminal: never asked; one flag is required.
+        for mode in [scripted, as_json] {
+            let never = &mut |_: &str| -> std::io::Result<String> { panic!("asked") };
+            let got = check_pairing(Kind::Invite, bytes, PairCheck::Ask, mode, never);
+            assert!(got.unwrap_err().0.contains("--code"), "{mode:?}");
+            assert_eq!(
+                check_pairing(Kind::Invite, bytes, PairCheck::Code(right), mode, never).unwrap(),
+                PairBasis::CodeMatched
+            );
+            let got = check_pairing(Kind::Invite, bytes, PairCheck::Code(wrong), mode, never);
+            assert!(got.unwrap_err().0.contains("does not match"));
+            // The kind is part of the code: the invite's code does not pass as an
+            // acceptance's for the same bytes.
+            let got = check_pairing(Kind::Acceptance, bytes, PairCheck::Code(right), mode, never);
+            assert!(got.is_err());
+            let basis =
+                check_pairing(Kind::Invite, bytes, PairCheck::TrustChannel, mode, never).unwrap();
+            assert_eq!(basis, PairBasis::TrustedChannel);
+            assert_eq!(basis.said(), "(trusted channel, no code compared)");
+        }
+    }
+
+    /// A file that is not there is refused with the folder it was looked for in and the
+    /// full-path form of the command; paths in printed commands are quoted when needed,
+    /// and a path that cannot be printed safely gives no command.
+    #[test]
+    fn pairing_paths_are_printed_so_that_they_can_be_copied() {
+        use crate::pairfile::Kind;
+        let cwd = Path::new("/home/synthetic/agent-inbox");
+        let e = read_pairing_file(
+            Kind::Invite,
+            Path::new("invite.aip"),
+            Path::new("/nonexistent-synthetic/agent-inbox"),
+            "pair accept",
+            Path::new("/home/synthetic/Downloads/invite.aip"),
+        )
+        .unwrap_err();
+        assert_eq!(
+            e.0,
+            "pair: no invite.aip in /nonexistent-synthetic/agent-inbox. Give its full path, for example:\n  agent-inbox --dir . pair accept /home/synthetic/Downloads/invite.aip"
+        );
+        assert_eq!(absolute(Path::new("a.aip"), cwd), cwd.join("a.aip"));
+        assert_eq!(absolute(Path::new("/x/a.aip"), cwd), Path::new("/x/a.aip"));
+        assert_eq!(
+            shell_word(Path::new("/home/a/inbox")).unwrap(),
+            "/home/a/inbox"
+        );
+        assert_eq!(
+            shell_word(Path::new("/home/a/my inbox")).unwrap(),
+            "'/home/a/my inbox'"
+        );
+        assert_eq!(
+            shell_word(Path::new("/home/a/it's")).unwrap(),
+            r"'/home/a/it'\''s'"
+        );
+        assert_eq!(shell_word(Path::new("/home/a/\u{1b}[2J")), None);
+        assert_eq!(
+            run_next(Path::new("/home/a/my inbox")),
+            [
+                "Next, open a second terminal, keep it open, and run there:",
+                "  cd '/home/a/my inbox'",
+                "  agent-inbox --dir . run",
+            ]
+        );
+    }
+
+    /// A pairing file is written new, for its owner only; an existing file is never
+    /// replaced.
+    #[cfg(unix)]
+    #[test]
+    fn a_pairing_file_is_written_new_and_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("pairfile-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("invite.aip");
+        let reserved = ReservedFile::reserve(&path).unwrap();
+        // Taken at once, empty and private, before anything else happens.
+        assert_eq!(std::fs::read(&path).unwrap(), b"");
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        reserved.fill(b"synthetic\n").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"synthetic\n");
+        // An existing file is never replaced.
+        let e = ReservedFile::reserve(&path).err().unwrap();
+        assert!(e.0.contains("exists already"), "{}", e.0);
+        assert_eq!(std::fs::read(&path).unwrap(), b"synthetic\n");
+        // Unfilled (the step after it failed): never deleted by its path; it stays, and
+        // the message says so.
+        let other = dir.join("acceptance.aip");
+        let reserved = ReservedFile::reserve(&other).unwrap();
+        assert!(reserved.left_behind().contains("a new name for --out"));
+        drop(reserved);
+        assert_eq!(std::fs::read(&other).unwrap(), b"");
+        // The path moved away, or replaced by another file, between the reservation and
+        // the write: a failure of its own, and the other file is not touched.
+        let moved = dir.join("moved.aip");
+        let reserved = ReservedFile::reserve(&moved).unwrap();
+        std::fs::rename(&moved, dir.join("elsewhere.aip")).unwrap();
+        let why = reserved.fill(b"synthetic\n").unwrap_err();
+        assert!(why.contains("no longer leads"), "{why}");
+        let replaced = dir.join("replaced.aip");
+        let reserved = ReservedFile::reserve(&replaced).unwrap();
+        std::fs::remove_file(&replaced).unwrap();
+        std::fs::write(&replaced, b"someone else's").unwrap();
+        let why = reserved.fill(b"synthetic\n").unwrap_err();
+        assert!(why.contains("no longer leads"), "{why}");
+        assert_eq!(std::fs::read(&replaced).unwrap(), b"someone else's");
+        // A place that cannot be written: refused, nothing made.
+        let e = ReservedFile::reserve(&dir.join("missing/acceptance.aip"))
+            .err()
+            .unwrap();
+        assert!(e.0.contains("nothing was done"), "{}", e.0);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// The command-line tables are exactly what the parser accepts: each command with
     /// its required options parses, also with its optional ones and its modes where it
     /// has them; leaving out a required option, or giving another command's option, is
@@ -3151,12 +3697,10 @@ mod tests {
     /// exactly the table's. `bridge`'s entry is what `parse_bridge` takes.
     #[test]
     fn the_command_line_tables_are_what_the_parser_accepts() {
-        let value = |o: &CliOption| {
-            if o.flag == "--minutes" {
-                "5"
-            } else {
-                "synthetic"
-            }
+        let value = |o: &CliOption| match o.flag {
+            "--minutes" => "5",
+            "--code" => "00000 00000 00000 00000 00000",
+            _ => "synthetic",
         };
         let all: Vec<&CliOption> = COMMANDS.iter().flat_map(|c| c.options).collect();
         for c in COMMANDS {
@@ -3173,9 +3717,23 @@ mod tests {
                 a
             };
             let required: Vec<&CliOption> = c.options.iter().filter(|o| o.required).collect();
-            let every: Vec<&CliOption> = c.options.iter().collect();
+            // --code and --trust-channel exclude each other: each is tried with the rest,
+            // and both together are refused.
+            let every: Vec<&CliOption> = c
+                .options
+                .iter()
+                .filter(|o| o.flag != "--trust-channel")
+                .collect();
             assert!(parse(&base(&required, &[])).is_ok(), "{:?}", c.path);
             assert!(parse(&base(&every, &[])).is_ok(), "{:?}", c.path);
+            if c.options.iter().any(|o| o.flag == "--trust-channel") {
+                let trusting: Vec<&CliOption> =
+                    c.options.iter().filter(|o| o.flag != "--code").collect();
+                assert!(parse(&base(&trusting, &[])).is_ok(), "{:?}", c.path);
+                let both: Vec<&CliOption> = c.options.iter().collect();
+                let e = parse(&base(&both, &[])).unwrap_err();
+                assert!(e.0.contains("not both"), "{:?}: {}", c.path, e.0);
+            }
             for missing in &required {
                 let fewer: Vec<&CliOption> = required
                     .iter()
@@ -4152,7 +4710,10 @@ approve 1
         );
         assert_eq!(
             parse(&args("--dir a pair invite --minutes 5")).unwrap().1,
-            Invocation::PairInvite { minutes: 5 }
+            Invocation::PairInvite {
+                minutes: 5,
+                out: None
+            }
         );
         assert!(matches!(
             parse(&args("--dir a init --relay http://127.0.0.1:1 --user bob")).unwrap().1,
