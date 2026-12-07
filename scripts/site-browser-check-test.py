@@ -3,7 +3,9 @@
 condition and must fail with exit 1; a clean one must pass. Run inside the boundary:
     scripts/loopback-only.sh python3 -I scripts/site-browser-check-test.py
 """
+import concurrent.futures
 import importlib.machinery
+import os
 import importlib.util
 import subprocess
 import sys
@@ -12,25 +14,53 @@ import time
 from pathlib import Path
 
 CHECK = Path(__file__).resolve().parent / "site-browser-check.py"
+def sub(text, old, new):
+    """text with `old` replaced by `new`; `old` must occur exactly once, or a case would silently
+    test the clean site instead of its fault."""
+    if text.count(old) != 1:
+        raise SystemExit(f"site-browser-check-test: a case's target occurs {text.count(old)} time(s): {old[:60]!r}")
+    return text.replace(old, new)
+
+
 HOME = ('<!doctype html><html><head><title>Home</title><meta name="viewport" content="width=device-width, initial-scale=1">'
-        '<link rel="stylesheet" href="/_astro/home.css"></head><body><section class="ether"><ol class="story">'
+        '<link rel="stylesheet" href="/_astro/home.css"></head><body><h1>Home</h1><section class="ether" data-story="0"><ol class="story">'
         + ''.join(f'<li class="card">Step {n}</li>' for n in range(1, 4)) + '</ol>'
-        '<button data-pick="1">Needs approval</button></section>{body}'
+        '<div class="picks"><button data-pick="0" aria-pressed="true">Allowed</button>'
+        '<button data-pick="1" aria-pressed="false">Needs approval</button></div>'
+        '<div class="reply" data-decision="pending"><q class="draft">The invoice is 120 euros.</q>'
+        '<button data-decide="approved">Approve</button><button data-decide="refused">Refuse</button>'
+        '<button data-decide="pending" hidden>Decide again</button></div>'
+        '</section>{body}'
         '<script type="module" src="/_astro/ether-scene.js"></script></body></html>')
-HOME_CSS = ".live .card { opacity: .5; }\n"
+HOME_CSS = ".live .card { opacity: .8; }\nbutton:focus-visible { outline: 3px solid #000; outline-offset: 2px; }\n"
 # A stand-in for the scene: only with WebGL does it mark itself drawn, in the motion mode the
 # browser asks for, and switch the story to the scene.
-# The example button works with or without WebGL, as on the real page.
-SCENE = ("const pick = document.querySelector('[data-pick=\"1\"]'); if (pick) pick.addEventListener('click', () => {"
+# The example buttons work with or without WebGL, as on the real page: each selects itself alone
+# (aria-pressed) and shows its example (data-story).
+HERO_STATE = ("document.querySelectorAll('[data-pick]').forEach(b => b.addEventListener('click', () => {"
+              " document.querySelectorAll('[data-pick]').forEach(o => o.setAttribute('aria-pressed', String(o === b)));"
+              " document.querySelector('.ether').dataset.story = b.dataset.pick; }));"
+              # The held reply: Approve or Refuse, then Decide again; the focus moves to the button
+              # that replaces the one pressed, and a refusal hides the draft.
+              " const rp = document.querySelector('.reply'); if (rp) rp.querySelectorAll('[data-decide]').forEach(b =>"
+              " b.addEventListener('click', () => { const d = b.dataset.decide; rp.dataset.decision = d;"
+              " const ap = rp.querySelector('[data-decide=\"approved\"]'), rf = rp.querySelector('[data-decide=\"refused\"]'),"
+              " ag = rp.querySelector('[data-decide=\"pending\"]'); ap.hidden = rf.hidden = d !== 'pending';"
+              " ag.hidden = d === 'pending'; rp.querySelector('.draft').hidden = d === 'refused';"
+              " (d === 'pending' ? ap : ag).focus(); }));")
+SCENE = (HERO_STATE +"const pick = document.querySelector('[data-pick=\"1\"]'); if (pick) pick.addEventListener('click', () => {"
          " document.querySelector('.story').innerHTML = '<li class=card>What is the invoice amount?</li>"
-         "<li class=card>Bob approves it</li><li class=card>120 euros</li>'; });"
+         "<li class=card>Needs Bob\\'s approval</li><li class=card>120 euros</li>'; });"
          " const h = document.querySelector('.ether'); const r = matchMedia('(prefers-reduced-motion: reduce)').matches;"
          " const gl = document.createElement('canvas').getContext('webgl');"
-         " if (h && gl) { h.dataset.motion = r ? 'reduced' : 'full'; h.dataset.phase = r ? 'reply' : 'rest'; h.dataset.ready = 'true';"
-         " h.classList.add('live'); }\n")
-DOCS = ('<!doctype html><html><head><title>Docs</title></head><body><div data-docs-search><ol class="results"></ol></div>'
+         " if (h && gl) { h.dataset.motion = r ? 'reduced' : 'full'; h.dataset.phase = r ? 'rest' : 'intro'; h.dataset.ready = 'true';"
+         " h.classList.add('live'); setTimeout(() => { h.dataset.phase = 'rest'; }, 1000); }\n")
+DOCS = ('<!doctype html><html><head><title>Docs</title></head><body><h1>Docs</h1><div data-docs-search><ol class="results"></ol></div>'
         '<article class="doc"><pre><code>agent-inbox pair invite</code></pre></article>'
         '<script type="module" src="/_astro/docs.js"></script></body></html>')
+TWO_PAGES = ('<!doctype html><html><head><title>Docs</title><style>{style}</style></head><body><h1>Docs</h1>'
+             '<p><a href="#x">the same link</a></p></body></html>')
+A11Y_PAGE = '<!doctype html><html><head><title>Docs</title></head><body><h1>Docs</h1>{}</body></html>'
 CASES = {
     "clean": ({}, 0, None),
     "outside image": ({"index.html": HOME.format(body='<img src="https://example.com/x.png">')}, 1, "requested https://example.com/x.png"),
@@ -50,18 +80,18 @@ CASES = {
     "deferred code not loaded": ({"index.html": '<!doctype html><html><head><title>Home</title></head><body></body></html>'},
                                  1, "deferred scene code was not loaded"),
     "scene that does not draw": ({"_astro/ether-scene.js": "export {};\n"}, 1, "index.html: the sky scene did not draw"),
-    "reduced motion ignored": ({"_astro/ether-scene.js": SCENE.replace("const r = matchMedia", "const r = false && matchMedia")},
+    "reduced motion ignored": ({"_astro/ether-scene.js": sub(SCENE, "const r = matchMedia", "const r = false && matchMedia")},
                                1, "index.html with reduced motion: the sky scene ran with motion 'full'"),
     "page wider than a phone": ({"index.html": HOME.format(body='<div style="width:600px">wide</div>')},
                                 1, "index.html at 390 px: the page's own width was 608 px, not 390"),
-    "story switched without WebGL": ({"_astro/ether-scene.js": SCENE.replace("if (h && gl)", "if (h)")},
+    "story switched without WebGL": ({"_astro/ether-scene.js": sub(SCENE, "if (h && gl)", "if (h)")},
                                   1, "index.html without WebGL: the story switched to the scene although it could not start"),
-    "second example unreadable": ({"_astro/ether-scene.js": SCENE.replace("120 euros", "")},
+    "second example unreadable": ({"_astro/ether-scene.js": sub(SCENE, "120 euros", "")},
                                   1, "the second example, chosen with its button, is not readable on screen"),
-    "choice lost when the scene mounts": ({"_astro/ether-scene.js": SCENE.replace(
+    "choice lost when the scene mounts": ({"_astro/ether-scene.js": sub(SCENE,
         # Mounted later (as the real scene is, when the page is idle), resetting the story.
-        "h.classList.add('live'); }", "h.classList.add('live'); setTimeout(() => { document.querySelector('.story').innerHTML = "
-        "'<li class=card>Step 1</li><li class=card>Step 2</li><li class=card>Step 3</li>'; }, 1500); }")},
+        "h.classList.add('live');", "h.classList.add('live'); setTimeout(() => { document.querySelector('.story').innerHTML = "
+        "'<li class=card>Step 1</li><li class=card>Step 2</li><li class=card>Step 3</li>'; }, 1500);")},
         1, "index.html with reduced motion: the second example, chosen with its button, is not readable on screen"),
     "cards hidden without WebGL": ({"_astro/home.css": HOME_CSS + ".story li:nth-child(n+2) { display: none; }\n"},
                                    1, "index.html without WebGL: 1 of the 3 story cards are visible"),
@@ -76,6 +106,48 @@ CASES = {
                                 "_astro/docs.js": "for (const pre of document.querySelectorAll('pre')) { const b = document.createElement('button');"
                                                   " b.className = 'copy'; b.onclick = () => navigator.clipboard.writeText('other'); pre.append(b); }\n"},
                                1, "did not copy exactly that code block's text"),
+    # Accessibility: one fault of each kind on an otherwise clean page.
+    "image without alt": ({"docs/index.html": A11Y_PAGE.format(
+        '<img src="data:image/gif;base64,R0lGODlhAQABAAAAACw=" width="10" height="10">')}, 1, "no alt attribute"),
+    "skipped heading level": ({"docs/index.html": A11Y_PAGE.format('<h3>Too deep</h3>')}, 1, "h1 is followed by h3"),
+    "faint text": ({"docs/index.html": A11Y_PAGE.format('<p style="color: #bbb">faint</p>')}, 1, "needs 4.5:1"),
+    "no focus indicator": ({"docs/index.html": A11Y_PAGE.format('<a href="#x" style="outline: none">a link</a>')},
+                           1, "focus changes nothing visible"),
+    "unnamed button": ({"docs/index.html": A11Y_PAGE.format('<button style="width: 20px; height: 20px"></button>')},
+                       1, "no accessible name"),
+    "invisible label": ({"docs/index.html": A11Y_PAGE.format(
+        '<button><span style="visibility: hidden">Invisible label</span></button>')}, 1, "no accessible name"),
+    # The same link markup and size on two pages, its focus ring removed on the second by that page's
+    # own stylesheet: each page's focus must be measured on that page, so the second is flagged.
+    "same control, ring removed on one page": ({
+        "docs/index.html": TWO_PAGES.format(style="a:focus-visible { outline: 3px solid #000; outline-offset: 4px; }"),
+        "docs/other/index.html": TWO_PAGES.format(style="a:focus-visible { outline: none; }")},
+        1, "docs/other/index.html: a \"the same link\": focus changes nothing visible"),
+    "focus ring always there": ({"docs/index.html": A11Y_PAGE.format(
+        '<a href="#x" style="outline: none; box-shadow: 0 0 0 2px #000">a link</a>')}, 1, "focus changes nothing visible"),
+    # The example: a control only a mouse can use (Enter on a div never arrives as a click), a
+    # single question, and questions that do not show which one is selected.
+    "hero control mouse-only": ({"index.html": sub(HOME.format(body="<p>home</p>"),
+        "</section>", '<div role="button" tabindex="0" data-pick="2" aria-pressed="false">Pick</div></section>')},
+        1, "did not respond to Enter"),
+    "example with one question": ({"index.html": sub(HOME.format(body="<p>home</p>"),
+        '<button data-pick="1" aria-pressed="false">Needs approval</button>', '')}, 1, "question button(s), needs at least two"),
+    # The hero has no Pause button, so it must come to rest by itself, and then stay still.
+    "scene that never rests": ({"_astro/ether-scene.js": sub(SCENE, "h.dataset.phase = 'rest'; }, 1000)", "0; }, 1000)")},
+                               1, "never came to rest"),
+    "scene that moves at rest": ({"_astro/ether-scene.js": SCENE + (
+        "const cv = document.createElement('canvas'); cv.width = 200; cv.height = 100;"
+        " document.querySelector('.ether').prepend(cv); const g = cv.getContext('2d'); let n = 0;"
+        " (function f() { g.fillStyle = 'hsl(' + (n++ % 360) + ',80%,50%)'; g.fillRect(0, 0, 200, 100);"
+        " requestAnimationFrame(f); })();\n")}, 1, "still moves on its own at rest"),
+    # The held reply: a refusal that still shows the draft, and focus dropped when the pressed
+    # button disappears.
+    "refusal still shows the draft": ({"_astro/ether-scene.js": sub(SCENE, "rp.querySelector('.draft').hidden = d === 'refused';", "")},
+                                      1, "must not be after a refusal"),
+    "decision drops the focus": ({"_astro/ether-scene.js": sub(SCENE, "(d === 'pending' ? ap : ag).focus();", "")},
+                                 1, "that replaced the one pressed"),
+    "hero selection not shown": ({"_astro/ether-scene.js": sub(SCENE,
+        "o.setAttribute('aria-pressed', String(o === b))", "0")}, 1, "did not select it alone"),
 }
 # With the site's own headers (site/headers), as the check runs on the real build: a clean site
 # passes, and a page breaking the Content-Security-Policy is a finding.
@@ -93,7 +165,7 @@ HEADER_CASES = {
 
 def site(root, overrides):
     files = {"index.html": HOME.format(body="<p>home</p>"), "_astro/ether-scene.js": SCENE, "_astro/home.css": HOME_CSS,
-             "docs/index.html": '<!doctype html><html><head><title>Docs</title></head><body><p>docs</p></body></html>'}
+             "docs/index.html": '<!doctype html><html><head><title>Docs</title></head><body><h1>Docs</h1><p>docs</p></body></html>'}
     files.update(overrides)
     for rel, text in files.items():
         path = root / rel
@@ -179,16 +251,26 @@ def main():
     failures = silent_browser_checks()
     runs = [(name, case, ["--no-site-headers"]) for name, case in CASES.items()]
     runs += [(name, case, []) for name, case in HEADER_CASES.items()]
-    for name, (overrides, code, needle), flags in runs:
+
+    def one(run_spec):
+        name, (overrides, code, needle), flags = run_spec
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             site(root, overrides)
             run = subprocess.run([sys.executable, "-I", str(CHECK), *flags, str(root)], capture_output=True, text=True,
-                                 timeout=600)
+                                 timeout=900)
             ok = run.returncode == code and (needle is None or needle in run.stderr)
-            print(f"{'ok' if ok else 'FAIL'}: {name}: exit {run.returncode}")
-            if not ok:
-                failures.append(f"{name}: expected exit {code} with {needle!r}, got {run.returncode}: {run.stderr[-400:]}")
+            return name, ok, run.returncode, (None if ok else
+                                               f"{name}: expected exit {code} with {needle!r}, got {run.returncode}: "
+                                               f"{run.stderr[-400:]}")
+
+    # Each case is independent (its own directory, server port and browser profiles), so several run
+    # at once; results are reported in the cases' own order.
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, min(4, (os.cpu_count() or 2) - 1))) as pool:
+        for name, ok, code, failure in pool.map(one, runs):
+            print(f"{'ok' if ok else 'FAIL'}: {name}: exit {code}")
+            if failure:
+                failures.append(failure)
     if failures:
         print("site browser check controls FAILED:\n- " + "\n- ".join(failures), file=sys.stderr)
         return 1
