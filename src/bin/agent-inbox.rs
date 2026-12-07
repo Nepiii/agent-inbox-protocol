@@ -174,14 +174,23 @@ async fn command(args: &[String], secrets: EnvOrTerminal) -> Result<(), Failure>
                 .as_deref()
                 .map(cli::ReservedFile::reserve)
                 .transpose()?;
-            let invite = cli::pair_invite(&dir, minutes, &mut secrets).await?;
+            let invite = match cli::pair_invite(&dir, minutes, &mut secrets).await {
+                Ok(invite) => invite,
+                Err(Failure(why, exit)) => {
+                    let left = reserved.as_ref().map(cli::ReservedFile::left_behind);
+                    return Err(Failure(
+                        left.map_or(why.clone(), |left| format!("{why}; {left}")),
+                        exit,
+                    ));
+                }
+            };
             let bytes = pairfile::to_file(&invite);
             let code = pairfile::code(Kind::Invite, &bytes);
             if let Some(reserved) = reserved {
                 let path = cli::inert_path(reserved.path());
-                reserved.fill(&bytes).map_err(|e| {
+                reserved.fill(&bytes).map_err(|why| {
                     Failure::refused(format!(
-                        "an invite was issued, but it could not be written to {path} ({e}). Without its file it cannot be used, and it expires by itself: run pair invite again"
+                        "an invite was issued, but {path} is not it: {why}. Without its file it cannot be used, and it expires by itself: run pair invite again"
                     ))
                 })?;
             }
@@ -227,14 +236,23 @@ async fn command(args: &[String], secrets: EnvOrTerminal) -> Result<(), Failure>
                 .as_deref()
                 .map(cli::ReservedFile::reserve)
                 .transpose()?;
-            let (pairing, acceptance) = cli::pair_accept(&dir, &invite, &mut secrets).await?;
+            let (pairing, acceptance) = match cli::pair_accept(&dir, &invite, &mut secrets).await {
+                Ok(accepted) => accepted,
+                Err(Failure(why, exit)) => {
+                    let left = reserved.as_ref().map(cli::ReservedFile::left_behind);
+                    return Err(Failure(
+                        left.map_or(why.clone(), |left| format!("{why}; {left}")),
+                        exit,
+                    ));
+                }
+            };
             let file = pairfile::to_file(&acceptance);
             let code = pairfile::code(Kind::Acceptance, &file);
             if let Some(reserved) = reserved {
                 let path = cli::inert_path(reserved.path());
-                reserved.fill(&file).map_err(|e| {
+                reserved.fill(&file).map_err(|why| {
                     Failure::refused(format!(
-                        "{pairing} was made, but its acceptance could not be written to {path} ({e}). Without it the inviter cannot confirm: in run, revoke {pairing}, then pair again"
+                        "{pairing} was made, but {path} is not its acceptance: {why}. Without it the inviter cannot confirm: in run, revoke {pairing}, then pair again"
                     ))
                 })?;
             }

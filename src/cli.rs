@@ -94,9 +94,10 @@ impl<E: std::error::Error + 'static> From<E> for Failure {
     }
 }
 
-/// The longest invite or acceptance line `pair accept` and `pair confirm` read, in bytes.
-/// A real one is under 1 KiB.
-pub const MAX_PAIRING_LINE: usize = 64 * 1024;
+/// The longest invite or acceptance line `pair accept` and `pair confirm` read when it is
+/// pasted on a terminal, in bytes: the same bound as a file or piped input
+/// ([`crate::pairfile::MAX_PAIRING_FILE`]). A real one is under 1 KiB.
+pub const MAX_PAIRING_LINE: usize = crate::pairfile::MAX_PAIRING_FILE;
 
 /// One invite or acceptance line, read only up to [`MAX_PAIRING_LINE`] bytes. Over it, or
 /// not text, it is refused by name; the rest of the input is not read.
@@ -780,11 +781,12 @@ pub fn run_next(dir: &Path) -> Vec<String> {
 /// A pairing file's place, taken before anything changes state: the file is created
 /// new (never replacing one), empty and readable by its owner only, so that a
 /// destination that cannot be written stops the command before an invite is issued or
-/// a pairing is made. Dropped unfilled (the step after it failed), the empty file is
-/// removed again, if it is still the one made here.
+/// a pairing is made. It is never deleted by its pathname afterwards: if a later step
+/// fails, the empty file stays, and the command says so. The folder it is in must be one
+/// the owner controls.
 pub struct ReservedFile {
     path: PathBuf,
-    file: Option<std::fs::File>,
+    file: std::fs::File,
 }
 
 impl ReservedFile {
@@ -811,7 +813,7 @@ impl ReservedFile {
         })?;
         Ok(Self {
             path: path.to_owned(),
-            file: Some(file),
+            file,
         })
     }
 
@@ -819,34 +821,38 @@ impl ReservedFile {
         &self.path
     }
 
-    /// Writes the file and keeps it.
-    pub fn fill(mut self, bytes: &[u8]) -> std::io::Result<()> {
-        let mut file = self.file.take().ok_or(std::io::ErrorKind::Other)?;
-        let written = file.write_all(bytes).and_then(|()| file.sync_all());
-        if written.is_err() {
-            // Not kept half-written: put back, so that dropping removes it.
-            self.file = Some(file);
-        }
-        written
+    /// What to tell the owner when the step after the reservation failed: the empty file
+    /// stays where it was made.
+    pub fn left_behind(&self) -> String {
+        format!(
+            "the empty file {} was left in place: remove it before trying again",
+            inert(&self.path.to_string_lossy())
+        )
     }
-}
 
-impl Drop for ReservedFile {
-    fn drop(&mut self) {
-        let Some(file) = self.file.take() else {
-            return;
-        };
+    /// Writes the file. Then the path must still lead to this same file: if it was
+    /// replaced or moved meanwhile, that is a failure of its own, and the file written is
+    /// not the one the path names.
+    pub fn fill(mut self, bytes: &[u8]) -> Result<(), String> {
+        self.file
+            .write_all(bytes)
+            .and_then(|()| self.file.sync_all())
+            .map_err(|e| format!("it could not be written: {e}"))?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
-            let same = match (file.metadata(), std::fs::symlink_metadata(&self.path)) {
-                (Ok(ours), Ok(there)) => ours.dev() == there.dev() && ours.ino() == there.ino(),
-                _ => false,
-            };
-            if same {
-                let _ = std::fs::remove_file(&self.path);
+            let ours = self.file.metadata().map_err(|e| e.to_string())?;
+            match std::fs::symlink_metadata(&self.path) {
+                Ok(there) if there.dev() == ours.dev() && there.ino() == ours.ino() => {}
+                _ => {
+                    return Err(
+                        "the path no longer leads to the file that was written (it was moved or replaced meanwhile); write to a folder only you control"
+                            .to_owned(),
+                    )
+                }
             }
         }
+        Ok(())
     }
 }
 
@@ -3515,10 +3521,27 @@ mod tests {
         let e = ReservedFile::reserve(&path).err().unwrap();
         assert!(e.0.contains("exists already"), "{}", e.0);
         assert_eq!(std::fs::read(&path).unwrap(), b"synthetic\n");
-        // Unfilled (the step after it failed): removed again.
+        // Unfilled (the step after it failed): never deleted by its path; it stays, and
+        // the message says so.
         let other = dir.join("acceptance.aip");
-        drop(ReservedFile::reserve(&other).unwrap());
-        assert!(!other.exists(), "an empty reserved file was left");
+        let reserved = ReservedFile::reserve(&other).unwrap();
+        assert!(reserved.left_behind().contains("was left in place"));
+        drop(reserved);
+        assert_eq!(std::fs::read(&other).unwrap(), b"");
+        // The path moved away, or replaced by another file, between the reservation and
+        // the write: a failure of its own, and the other file is not touched.
+        let moved = dir.join("moved.aip");
+        let reserved = ReservedFile::reserve(&moved).unwrap();
+        std::fs::rename(&moved, dir.join("elsewhere.aip")).unwrap();
+        let why = reserved.fill(b"synthetic\n").unwrap_err();
+        assert!(why.contains("no longer leads"), "{why}");
+        let replaced = dir.join("replaced.aip");
+        let reserved = ReservedFile::reserve(&replaced).unwrap();
+        std::fs::remove_file(&replaced).unwrap();
+        std::fs::write(&replaced, b"someone else's").unwrap();
+        let why = reserved.fill(b"synthetic\n").unwrap_err();
+        assert!(why.contains("no longer leads"), "{why}");
+        assert_eq!(std::fs::read(&replaced).unwrap(), b"someone else's");
         // A place that cannot be written: refused, nothing made.
         let e = ReservedFile::reserve(&dir.join("missing/acceptance.aip"))
             .err()

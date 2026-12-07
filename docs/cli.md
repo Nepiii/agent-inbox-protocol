@@ -55,6 +55,9 @@ agent-inbox bridge --socket <dir>/inbox.sock --owner-uid <n>  # for an AI agent 
     or `yes` goes on. Before that answer nothing is done: no secret is asked for, no
     pairing is stored and no room is made. It then writes `acceptance.aip` (or `--out`)
     and prints that file's code, to read back the same way.
+  - Files are written only as new files, in a folder you control. If a step fails after
+    the file was made, the empty file stays, and the message says so: remove it before
+    trying again.
   - The inviter runs `pair confirm acceptance.aip`, compares that code the same way, and
     is paired. Declining, or a file that does not match, changes nothing, and the invite
     stays usable for the genuine acceptance.
