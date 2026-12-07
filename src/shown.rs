@@ -198,7 +198,7 @@ mod tests {
             "line\nbreak\u{2028}",
             "\u{e0041}tag\u{fe0f}",
             "no\u{a0}break\u{3000}",
-            "To send exactly this: approve <n> 7",
+            "To send exactly this, type: approve 1",
         ];
         let mut forms = std::collections::BTreeSet::new();
         for text in texts {

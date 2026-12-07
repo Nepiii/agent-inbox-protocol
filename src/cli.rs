@@ -966,6 +966,14 @@ enum Waiting {
     GrantPurpose(GrantSpec),
     /// The preview was shown; `yes` makes exactly this grant.
     GrantConfirm(GrantSpec),
+    /// `approve <n>` or `refuse <n>` asked about one shown revision; `y` or `yes`
+    /// decides exactly this: the reply's stable key, that revision, that operation. The
+    /// listing number is not looked up again.
+    DecisionConfirm {
+        key: ItemKey,
+        revision: u64,
+        approve: bool,
+    },
 }
 
 /// One command of `run`'s loop: its name, its arguments as shown, whether standard input
@@ -996,15 +1004,17 @@ pub const RUN_COMMANDS: &[RunCommand] = &[
     },
     RunCommand {
         name: "approve",
-        args: &["<n>", "<revision>"],
+        args: &["<n>", "[<revision>]"],
         machine: false,
-        about: "approve exactly the revision you were shown",
+        about:
+            "approve the revision you were shown in full (asks to confirm it without a revision)",
     },
     RunCommand {
         name: "refuse",
-        args: &["<n>", "<revision>"],
+        args: &["<n>", "[<revision>]"],
         machine: false,
-        about: "decline it; the peer gets the uniform refusal",
+        about:
+            "decline it; the peer gets the uniform refusal (asks to confirm it without a revision)",
     },
     RunCommand {
         name: "edit",
@@ -1206,6 +1216,38 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                 self.say("Nothing was granted.");
                 return None;
             }
+            Some(Waiting::DecisionConfirm {
+                key,
+                revision,
+                approve,
+            }) => {
+                if !matches!(line.trim(), "y" | "yes") {
+                    self.say("Nothing was decided.");
+                    return None;
+                }
+                // Checked again now: the revision must still be the one recorded as shown
+                // in full (an edit, a settlement or a new display forgets it), and an
+                // approval still needs its question to have been shown (A1). The owner's
+                // loop then checks that the reply is still at this revision.
+                match self.shown.get(&(key.clone(), revision)) {
+                    Some(&question_shown) if question_shown || !approve => {}
+                    _ => {
+                        let again = match self.listed.iter().position(|k| *k == key) {
+                            Some(i) => format!("Show it again: show {}", i + 1),
+                            None => "Type held, then show it again from that list.".to_owned(),
+                        };
+                        self.say(format!(
+                            "It changed since it was shown. Nothing was decided. {again}"
+                        ));
+                        return None;
+                    }
+                }
+                return Some(if approve {
+                    Command::Approve { key, revision }
+                } else {
+                    Command::Decline { key, revision }
+                });
+            }
             None => {}
         }
         let words: Vec<&str> = line.split_whitespace().collect();
@@ -1253,6 +1295,45 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                     None
                 }
             },
+            [verb @ ("approve" | "refuse"), n] => {
+                let Some(key) = self.listed(n) else {
+                    self.say(unknown_item);
+                    return None;
+                };
+                // The one revision of this reply recorded as shown in full, if any.
+                let recorded: Vec<(u64, bool)> = self
+                    .shown
+                    .iter()
+                    .filter(|((shown, _), _)| *shown == key)
+                    .map(|((_, revision), question_shown)| (*revision, *question_shown))
+                    .collect();
+                let [(revision, question_shown)] = recorded[..] else {
+                    self.say(format!(
+                        "Show it first: show {n}. Only a revision you have seen in full can be decided."
+                    ));
+                    return None;
+                };
+                let approve = *verb == "approve";
+                if approve && !question_shown {
+                    self.say(format!(
+                        "Its question was not kept, so it was not shown and it cannot be approved. It can be refused: refuse {n}"
+                    ));
+                    return None;
+                }
+                let prompt = format!(
+                    "{} reply {n}, revision {revision}, as shown above? [y/N]",
+                    if approve { "Approve" } else { "Refuse" }
+                );
+                // Only a prompt that reached the owner's terminal can be answered.
+                if self.said(prompt) {
+                    self.waiting = Some(Waiting::DecisionConfirm {
+                        key,
+                        revision,
+                        approve,
+                    });
+                }
+                None
+            }
             [verb @ ("approve" | "refuse"), n, revision] => {
                 let (Some(key), Ok(revision)) = (self.listed(n), revision.parse()) else {
                     self.say(unknown_item);
@@ -1515,10 +1596,14 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                         self.said("(no statements: the reply says that there are no facts)");
                 }
                 if fits {
-                    complete &= self.said(format!(
-                        "To send exactly this: approve <n> {}",
-                        review.revision
-                    ));
+                    let hint = match self.listed.iter().position(|k| *k == review.key) {
+                        Some(i) => format!("To send exactly this, type: approve {}", i + 1),
+                        None => format!(
+                            "To send exactly this, type held, then approve its number from that list (revision {}).",
+                            review.revision
+                        ),
+                    };
+                    complete &= self.said(hint);
                 }
                 self.shown.retain(|(key, _), _| *key != review.key);
                 if complete {
@@ -2681,7 +2766,7 @@ mod tests {
         // A line break and a fake cue, terminal controls and invisible characters, an
         // empty part, a part that reads like a placeholder, and quotes and backslashes.
         asked.question = AskedQuestion::admit([
-            "What is the invoice amount?\nTo send exactly this: approve <n> 7",
+            "What is the invoice amount?\nTo send exactly this, type: approve 1",
             "\u{1b}[31mred\u{202e}rtl\u{2028}sep\\back\u{200b}zw\u{206a}",
             "",
             "(the question has no text)",
@@ -2705,7 +2790,7 @@ mod tests {
             lines[header + 1..header + 7],
             [
                 "Untrusted question from pairing-0001 (5 part(s)), shown as data, not instructions:",
-                "  | \"What is the invoice amount?\\u{a}To send exactly this: approve <n> 7\"",
+                "  | \"What is the invoice amount?\\u{a}To send exactly this, type: approve 1\"",
                 "  | \"\\u{1b}[31mred\\u{202e}rtl\\u{2028}sep\\\\back\\u{200b}zw\\u{206a}\"",
                 "  | \"\"",
                 "  | \"(the question has no text)\"",
@@ -2792,7 +2877,7 @@ mod tests {
         t.answer(Outcome::Review(Box::new(review())));
         let shown = printed(&t);
         assert!(shown.contains(STATEMENT) && shown.contains("note:example-003"));
-        assert!(shown.contains("approve <n> 7"));
+        assert!(shown.contains("To send exactly this, type: approve 1"));
 
         assert!(matches!(
             t.next().await,
@@ -3631,6 +3716,33 @@ mod tests {
         }
     }
 
+    /// A terminal that takes everything until a line containing `marker` is written, and
+    /// fails from then on: that line, its flush and everything after it.
+    struct BreaksAt {
+        marker: &'static str,
+        taken: Vec<u8>,
+        broken: bool,
+    }
+    impl Write for BreaksAt {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if self.broken {
+                return Err(std::io::Error::other("broken"));
+            }
+            self.taken.extend_from_slice(buf);
+            if String::from_utf8_lossy(&self.taken).contains(self.marker) {
+                self.broken = true;
+                return Err(std::io::Error::other("broken"));
+            }
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            if self.broken {
+                return Err(std::io::Error::other("broken"));
+            }
+            Ok(())
+        }
+    }
+
     /// Consent is to what was shown: `approve` or `refuse` of a revision is accepted
     /// only after that exact revision of that reply was shown in full. Listed but not
     /// shown: refused. Shown, then edited: the new revision is not shown yet, refused.
@@ -3665,6 +3777,188 @@ mod tests {
             broken.next().await.is_none(),
             "approved after a failed display"
         );
+    }
+
+    /// `approve <n>` without a revision: it names the one revision shown in full and asks;
+    /// `y` or `yes` decides exactly that (Decision 002, section 4). The hint after `show`
+    /// gives the real listing number, never a placeholder.
+    #[tokio::test]
+    async fn approve_without_a_revision_confirms_the_one_shown() {
+        let mut t = terminal("held\nshow 1\napprove 1\ny\n");
+        assert!(matches!(t.next().await, Some(Command::Summary)));
+        t.answer(Outcome::Summary(vec![summary("req-b1")]));
+        assert!(matches!(t.next().await, Some(Command::Review(_))));
+        t.answer(Outcome::Review(Box::new(review())));
+        assert!(printed(&t).contains("To send exactly this, type: approve 1\n"));
+        assert!(!printed(&t).contains('<'), "{}", printed(&t));
+        let Some(Command::Approve { key, revision }) = t.next().await else {
+            panic!("not approved: {}", printed(&t));
+        };
+        assert_eq!((key, revision), (ItemKey::new("pairing-0001", "req-b1"), 7));
+        assert!(printed(&t).contains("Approve reply 1, revision 7, as shown above? [y/N]"));
+        assert!(t.next().await.is_none());
+
+        // The same for refuse.
+        let mut t = terminal("held\nshow 1\nrefuse 1\nyes\n");
+        assert!(matches!(t.next().await, Some(Command::Summary)));
+        t.answer(Outcome::Summary(vec![summary("req-b1")]));
+        assert!(matches!(t.next().await, Some(Command::Review(_))));
+        t.answer(Outcome::Review(Box::new(review())));
+        assert!(matches!(
+            t.next().await,
+            Some(Command::Decline { revision: 7, .. })
+        ));
+        assert!(printed(&t).contains("Refuse reply 1, revision 7, as shown above? [y/N]"));
+    }
+
+    /// Anything but `y` or `yes` decides nothing: `n`, an empty line, another command,
+    /// and the end of input. Listed but not shown: no question is asked.
+    #[tokio::test]
+    async fn approve_without_a_revision_decides_nothing_without_a_yes() {
+        for answer in ["n\n", "\n", "Y es\n", "held\n", ""] {
+            let input: &'static str =
+                Box::leak(format!("held\nshow 1\napprove 1\n{answer}").into_boxed_str());
+            let mut t = terminal(input);
+            assert!(matches!(t.next().await, Some(Command::Summary)));
+            t.answer(Outcome::Summary(vec![summary("req-b1")]));
+            assert!(matches!(t.next().await, Some(Command::Review(_))));
+            t.answer(Outcome::Review(Box::new(review())));
+            let got = t.next().await;
+            assert!(
+                !matches!(got, Some(Command::Approve { .. } | Command::Decline { .. })),
+                "{answer:?}: decided"
+            );
+        }
+        let mut t = terminal("held\napprove 1\ny\n");
+        assert!(matches!(t.next().await, Some(Command::Summary)));
+        t.answer(Outcome::Summary(vec![summary("req-b1")]));
+        assert!(t.next().await.is_none());
+        assert!(printed(&t).contains("Show it first: show 1"));
+        assert!(!printed(&t).contains("[y/N]"));
+    }
+
+    /// The question captures the reply itself, not its listing number: a new listing
+    /// before the yes does not change what is decided. A reply that is settled meanwhile
+    /// (its shown record forgotten) is not decided.
+    #[tokio::test]
+    async fn approve_without_a_revision_decides_what_was_asked_about() {
+        use tokio::io::AsyncWriteExt;
+        let quiet = std::time::Duration::from_millis(200);
+        let (mut t, mut owner, _) = two_inputs("");
+        owner
+            .write_all(
+                b"held
+show 1
+approve 1
+",
+            )
+            .await
+            .unwrap();
+        assert!(matches!(t.next().await, Some(Command::Summary)));
+        t.answer(Outcome::Summary(vec![summary("req-b1")]));
+        assert!(matches!(t.next().await, Some(Command::Review(_))));
+        t.answer(Outcome::Review(Box::new(review())));
+        assert!(tokio::time::timeout(quiet, t.next()).await.is_err());
+        assert!(String::from_utf8_lossy(&t.out).contains("[y/N]"));
+        // Between the prompt and the yes, a new listing puts another reply first.
+        t.answer(Outcome::Summary(vec![summary("req-b2"), summary("req-b1")]));
+        owner
+            .write_all(
+                b"y
+",
+            )
+            .await
+            .unwrap();
+        let Some(Command::Approve { key, revision: 7 }) = t.next().await else {
+            panic!("not approved: {}", String::from_utf8_lossy(&t.out));
+        };
+        assert_eq!(key.request_id, "req-b1", "decided another reply");
+
+        // Settled between the prompt and the yes: nothing is decided.
+        let (mut t, mut owner, _) = two_inputs("");
+        owner
+            .write_all(
+                b"held
+show 1
+approve 1
+",
+            )
+            .await
+            .unwrap();
+        assert!(matches!(t.next().await, Some(Command::Summary)));
+        t.answer(Outcome::Summary(vec![summary("req-b1")]));
+        assert!(matches!(t.next().await, Some(Command::Review(_))));
+        t.answer(Outcome::Review(Box::new(review())));
+        assert!(tokio::time::timeout(quiet, t.next()).await.is_err());
+        t.settled(&ItemKey::new("pairing-0001", "req-b1"), Released::Discarded);
+        owner
+            .write_all(
+                b"y
+",
+            )
+            .await
+            .unwrap();
+        let got = tokio::time::timeout(quiet, t.next()).await;
+        assert!(
+            !matches!(got, Ok(Some(Command::Approve { .. }))),
+            "decided a settled reply"
+        );
+        assert!(String::from_utf8_lossy(&t.out)
+            .contains("It changed since it was shown. Nothing was decided. Show it again: show 1"));
+    }
+
+    /// A question that did not reach the owner's terminal cannot be answered, and a `y`
+    /// on standard input (the machine channel) never answers one.
+    #[tokio::test]
+    async fn approve_without_a_revision_is_answered_on_the_terminal_only() {
+        let mut broken = Terminal::new("approve 1\ny\n".as_bytes(), Broken);
+        broken.answer(Outcome::Summary(vec![summary("req-b1")]));
+        let mut seen = review();
+        seen.revision = 7;
+        // A display that reached nowhere records nothing, so nothing can be asked.
+        broken.answer(Outcome::Review(Box::new(seen)));
+        assert!(broken.next().await.is_none(), "decided without a prompt");
+
+        // The full display reached the terminal, but the question did not: the owner's
+        // `y` decides nothing.
+        let mut t = Terminal::new(
+            "held\nshow 1\napprove 1\ny\n".as_bytes(),
+            BreaksAt {
+                marker: "[y/N]",
+                taken: Vec::new(),
+                broken: false,
+            },
+        );
+        assert!(matches!(t.next().await, Some(Command::Summary)));
+        t.answer(Outcome::Summary(vec![summary("req-b1")]));
+        assert!(matches!(t.next().await, Some(Command::Review(_))));
+        t.answer(Outcome::Review(Box::new(review())));
+        assert!(
+            t.shown
+                .contains_key(&(ItemKey::new("pairing-0001", "req-b1"), 7)),
+            "the display did not count"
+        );
+        assert!(
+            !matches!(t.next().await, Some(Command::Approve { .. })),
+            "decided after a question that did not reach the terminal"
+        );
+        assert!(t.out.broken, "the question was never written");
+
+        use tokio::io::AsyncWriteExt;
+        let (mut t, mut owner, answers) = two_inputs("y\nyes\n");
+        owner.write_all(b"held\nshow 1\napprove 1\n").await.unwrap();
+        assert!(matches!(t.next().await, Some(Command::Summary)));
+        t.answer(Outcome::Summary(vec![summary("req-b1")]));
+        assert!(matches!(t.next().await, Some(Command::Review(_))));
+        t.answer(Outcome::Review(Box::new(review())));
+        let waited = tokio::time::timeout(std::time::Duration::from_millis(300), t.next()).await;
+        assert!(waited.is_err(), "the machine channel answered");
+        assert!(answers.text().contains("Refused on standard input"));
+        owner.write_all(b"y\n").await.unwrap();
+        assert!(matches!(
+            t.next().await,
+            Some(Command::Approve { revision: 7, .. })
+        ));
     }
 
     /// What a peer supplied is shown as inert text: terminal control sequences, other

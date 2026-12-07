@@ -95,7 +95,7 @@ run 1 "a --json error object with ['error', 'nope'] is documented" "add(code('{\
 run 1 "a --json warning object with ['nope', 'warning'] is documented" "add(code('{\"warning\": 1, \"nope\": 1}'))"
 run 0 "documented exactly" "add(code('{\"command\": 1, \"id\": 2}'))"
 run 1 "run's 'quit' is in the table twice" "doc('$C', '| \`quit\` |', '| \`quit\` | x |\n| \`quit\` |')"
-run 1 "documented with ['<n>']" "doc('$C', '| \`approve <n> <revision>\` |', '| \`approve <n>\` |')"
+run 1 "documented with ['<n>']" "doc('$C', '| \`approve <n> [<revision>]\` |', '| \`approve <n>\` |')"
 run 1 "exit code 5 is documented but the program has none" "doc('$C', '4 the', '5 the')"
 run 1 "fields documented" "doc('$C', '\`pair confirm\` gives \`pairing\`', '\`pair confirm\` gives \`peer\`')"
 run 1 "is not an environment variable of the program" "doc('$C', 'AGENT_INBOX_STORE_PASSPHRASE', 'AGENT_INBOX_PASSPHRASE')"

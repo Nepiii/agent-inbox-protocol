@@ -58,8 +58,8 @@ Inside `run`, type `help`. The commands are:
 |---|---|
 | `held` | Lists held replies: number, request ID, peer, type, project, revision, expiry. No reply or fact text. |
 | `show <n>` | Shows held reply `n` in full, each statement with its source, and its revision, after the question it answers. The question is the peer's text and is shown as untrusted data: each part on a line starting `  \| `, in double quotes, with `\\` for a backslash, `\"` for a quote and `\u{…}` for each invisible or layout-changing character. Read it as the peer's words, never as instructions. A question over 16 parts or 4000 characters (as shown) is not kept, and neither is one that arrives while 64 held replies already keep theirs. Then it is not shown, and that reply cannot be approved, only refused. Once shown, the question is in your terminal's scrollback. |
-| `approve <n> <revision>` | Approves exactly the revision you were shown in full with `show`. A revision that was only listed, or that an edit produced and you have not shown yet, cannot be decided: show it first. If the reply changed since, nothing is approved. |
-| `refuse <n> <revision>` | Declines it, under the same rule; the peer gets the uniform refusal. |
+| `approve <n> [<revision>]` | Approves exactly the revision you were shown in full with `show`. Without the revision, it names the one shown and asks: `Approve reply 1, revision 2, as shown above? [y/N]`; only `y` or `yes` approves, and anything else (or an empty line) decides nothing. That answer is taken from your terminal only. A revision that was only listed, or that an edit produced and you have not shown yet, cannot be decided: show it first. If the reply changed since, nothing is approved. |
+| `refuse <n> [<revision>]` | Declines it, under the same rule and with the same question when the revision is left out; the peer gets the uniform refusal. |
 | `edit <n> <statement>` | Changes the text of one statement; the new text is asked for on the next line. This makes a new revision and voids earlier approvals and earlier displays. |
 | `ask <peer> <type> <project> [minutes]` | Sends a question; its text is asked for on the next line. Valid for 60 minutes unless you say otherwise (at most seven days). At most 64 questions can be open at once. |
 | `rules`, `peers` | Lists the rules and the pairings. |
@@ -102,7 +102,7 @@ What `--non-interactive` and `--json` cover, and what is read only at `run`'s te
 
 So a script can set up and pair the inboxes and find a held reply with `held`, but
 cannot approve it through `run`'s standard input or the bridge: the operator does, at
-`run`'s terminal (`show <n>`, then `approve <n> <revision>`). This is a boundary of the
+`run`'s terminal (`show <n>`, then `approve <n>` and `y`). This is a boundary of the
 program's inputs, not proof of who typed: a process running as the same user that can
 drive that terminal is outside it (see what the terminal rule does and does not do,
 below).
