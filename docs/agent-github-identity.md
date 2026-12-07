@@ -63,6 +63,17 @@ are root-controlled along the path as given and the path its links resolve to. C
 without a token, as the repository is public; the review App has no checks permission. It limits what
 can be done, not who does it: every seat of the shared account could run it.
 
+The reviewer's sandbox cannot be given an exception for that program alone (its tool runs shell
+commands), so the same operations are offered by a service instead: `scripts/aip-gh-review-service.py`,
+run by systemd as the broker's account on the socket `/run/aip-github/review.sock`, which only the
+shared account's processes can open. It imports the installed launcher and takes the same command
+line as a JSON request, so the same three operations and argument rules apply, and it never returns a
+token. Reading a pull request or a commit's checks is open to the socket. Posting the review status
+is not: every seat shares one account, so any builder could post a status credited to the review App.
+Posting is allowed only to the user ID named in the root-owned `/etc/aip-github/review-service.json`,
+which exists only once the reviewer has an operating-system account of its own. Until then, the
+owner posts the review status from his own account after the reviewer's recorded verdict.
+
 ## What this does not do yet
 
 - **Review independence is not enforced.** All agents run as one operating-system user on one machine, so any of them could ask the broker for the reviewer's token. What the Apps add is a clear record: every push, merge and review status is attributed to an App, not to the owner. Separating the reviewer, with its own OS account and nothing the builders can reach, is a later decision for the owner.

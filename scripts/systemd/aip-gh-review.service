@@ -1,0 +1,18 @@
+# The review App's operations for the review seat (scripts/aip-gh-review-service.py).
+# Installed by the owner as /etc/systemd/system/aip-gh-review.service (root 0644).
+[Unit]
+Description=aip-gh-review-service (review App operations; no token out)
+Requires=aip-gh-review.socket
+After=aip-gh-review.socket
+
+[Service]
+User=aip-github
+Group=aip-github
+ExecStart=/usr/local/bin/aip-gh-review-service
+WorkingDirectory=/var/lib/aip-github
+Environment=PATH=/usr/bin:/bin LANG=C.UTF-8
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=full
+ProtectHome=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6

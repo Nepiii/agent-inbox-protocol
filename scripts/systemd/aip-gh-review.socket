@@ -1,0 +1,15 @@
+# The review App's read operations for the review seat (scripts/aip-gh-review-service.py).
+# Installed by the owner as /etc/systemd/system/aip-gh-review.socket (root 0644).
+[Unit]
+Description=aip-gh-review-service socket (review App operations; no token out)
+
+[Socket]
+ListenStream=/run/aip-github/review.sock
+SocketUser=aip-github
+SocketGroup=comms
+SocketMode=0660
+DirectoryMode=0755
+Accept=no
+
+[Install]
+WantedBy=sockets.target
