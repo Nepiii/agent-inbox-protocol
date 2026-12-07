@@ -64,15 +64,14 @@ without a token, as the repository is public; the review App has no checks permi
 can be done, not who does it: every seat of the shared account could run it.
 
 The reviewer's sandbox cannot be given an exception for that program alone (its tool runs shell
-commands), so the same operations are offered by a service instead: `scripts/aip-gh-review-service.py`,
-run by systemd as the broker's account on the socket `/run/aip-github/review.sock`, which only the
-shared account's processes can open. It imports the installed launcher and takes the same command
-line as a JSON request, so the same three operations and argument rules apply, and it never returns a
-token. Reading a pull request or a commit's checks is open to the socket. Posting the review status
-is not: every seat shares one account, so any builder could post a status credited to the review App.
-Posting is allowed only to the user ID named in the root-owned `/etc/aip-github/review-service.json`,
-which exists only once the reviewer has an operating-system account of its own. Until then, the
-owner posts the review status from his own account after the reviewer's recorded verdict.
+commands), so its two reads are offered by a service instead: `scripts/aip-gh-review-service.py`, run
+by systemd as an unprivileged dynamic user on the socket `/run/aip-github/review.sock`, which only the
+shared account's processes can open. It takes the launcher's command line as a JSON request, validated
+by the launcher's own rules, and answers only `pr` and `checks`, without any token: the repository is
+public, and the service never runs the broker. It does not post the review status: every seat shares
+one account, so any builder could post a status credited to the review App. A write path needs a
+distinct reviewer identity, provisioned and reviewed on its own; until then, the owner posts the
+review status from his own account after the reviewer's recorded verdict.
 
 ## What this does not do yet
 

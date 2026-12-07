@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Tests of scripts/aip-gh-review-service.py with synthetic credentials only: the service loop on a
-real Unix socket in a temporary directory, the reviewed launcher (scripts/aip-gh-review.py) for its
-operations, a local stub of GitHub recording every request, and a fake broker. The seams (config,
-broker, opener, reviewer UID, deadline, client bound) are arguments of serve(), not reachable from a
-request. Run: python3 -I scripts/aip-gh-review-service-test.py
+"""Tests of scripts/aip-gh-review-service.py: the service loop on a real Unix socket in a temporary
+directory, the reviewed launcher (scripts/aip-gh-review.py) for its two reads, and a local stub of
+GitHub recording every request and its Authorization header. There is no broker and no token: the
+reads must succeed without either, and posting is never supported. The seams (config, opener,
+deadline, client bound) are arguments of serve(), not reachable from a request.
+Run: python3 -I scripts/aip-gh-review-service-test.py
 """
 import contextlib
 import http.server
@@ -36,11 +37,8 @@ launcher = load("aip_gh_review", "aip-gh-review.py")
 
 REPO = 1475856590
 SHA = "a" * 40
-TOKEN = "ghs_SYNTHETIC" + "y" * 40  # synthetic
 ROW = "qitem-20261207065900-abcdef01"
 TMP = Path(tempfile.mkdtemp())
-BROKER_LOG = TMP / "broker.log"
-BROKER = ["/bin/sh", "-c", f"echo ran >> {BROKER_LOG}; printf '%s\\n' {TOKEN}"]
 
 
 class GitHub(http.server.BaseHTTPRequestHandler):
@@ -58,7 +56,7 @@ class GitHub(http.server.BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def do_GET(self):
-        GitHub.seen.append(("GET", self.path))
+        GitHub.seen.append(("GET", self.path, self.headers.get("Authorization")))
         base = f"/repositories/{REPO}"
         if self.path == f"{base}/pulls/147":
             return self.reply(200, {"number": 147, "state": "open", "draft": False, "head": {"sha": SHA},
@@ -72,7 +70,7 @@ class GitHub(http.server.BaseHTTPRequestHandler):
 
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-        GitHub.seen.append(("POST", self.path))
+        GitHub.seen.append(("POST", self.path, self.headers.get("Authorization")))
         return self.reply(201, {"state": body["state"], "context": body["context"],
                                 "creator": {"login": "agent-inbox-review[bot]", "id": launcher.REVIEW_BOT_ID}})
 
@@ -83,17 +81,16 @@ API = f"http://127.0.0.1:{github.server_address[1]}"
 
 
 class Service:
-    """The service loop on a fresh socket, with the given reviewer UID (None: post disabled)."""
+    """The service loop on a fresh socket."""
 
-    def __init__(self, reviewer=None, max_clients=2, deadline=1.0):
+    def __init__(self, max_clients=2, deadline=1.0):
         self.path = str(TMP / f"s{time.monotonic_ns()}.sock")
         self.listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self.listener.bind(self.path)
         self.listener.listen(8)
         self.stop = threading.Event()
         self.err = io.StringIO()
-        seams = {"config": (API, REPO), "broker": BROKER, "open_url": launcher.opener(),
-                 "reviewer_uid": lambda: reviewer, "max_clients": max_clients, "deadline": deadline}
+        seams = {"config": (API, REPO), "open_url": launcher.opener(), "max_clients": max_clients, "deadline": deadline}
         self.thread = threading.Thread(target=service.serve, args=(self.listener, launcher, seams, self.stop), daemon=True)
 
     def __enter__(self):
@@ -133,49 +130,41 @@ def req(*argv):
 class Reads(unittest.TestCase):
     def setUp(self):
         GitHub.seen.clear()
-        BROKER_LOG.unlink(missing_ok=True)
 
-    def test_pr_and_checks(self):
+    def test_pr_and_checks_without_a_token(self):
         with Service() as s:
             pr = s.ask(req("pr", "147"))
             checks = s.ask(req("checks", SHA))
         self.assertEqual(pr["head_sha"], SHA)
         self.assertEqual(checks["sha"], SHA)
-        self.assertNotIn(TOKEN, json.dumps(pr) + json.dumps(checks) + s.err.getvalue())
+        self.assertTrue(GitHub.seen)
+        self.assertTrue(all(auth is None for _, _, auth in GitHub.seen), "a request carried an Authorization header")
         audit = [json.loads(l.split(": ", 1)[1]) for l in s.err.getvalue().splitlines() if l.startswith("aip-gh-review-service:")]
         self.assertEqual([a["op"] for a in audit], ["pr", "checks"])
         self.assertTrue(all(a["uid"] == os.getuid() and a["outcome"] == "done" for a in audit))
 
+    def test_no_broker_in_the_service(self):
+        source = (HERE / "aip-gh-review-service.py").read_text()
+        for word in ("mint(", "aip-gh-token", "/usr/bin/sudo"):
+            self.assertNotIn(word, source)
+
 
 class Writes(unittest.TestCase):
-    def setUp(self):
+    def test_post_is_never_supported(self):
+        """End to end: a well-formed post, from the caller's own UID (as any seat would be), is
+        refused, and nothing is written to GitHub."""
         GitHub.seen.clear()
-
-    def test_a_builder_cannot_post(self):
-        """End to end: with no reviewer account configured, or with another one, the post is refused
-        and nothing is written to GitHub."""
-        for reviewer, words in ((None, "not enabled"), (os.getuid() + 1, "only to the reviewer's account")):
-            with self.subTest(reviewer=reviewer):
-                GitHub.seen.clear()
-                with Service(reviewer=reviewer) as s:
-                    got = s.ask(req("post", "147", SHA, "success", ROW))
-                self.assertIn(words, got.get("refused", ""))
-                self.assertNotIn("POST", [m for m, _ in GitHub.seen])
-
-    def test_the_reviewer_account_can_post(self):
-        """With the caller's UID configured as the reviewer's (standing in for a distinct account)."""
-        with Service(reviewer=os.getuid()) as s:
+        with Service() as s:
             got = s.ask(req("post", "147", SHA, "success", ROW))
-        self.assertEqual(got["creator_id"], launcher.REVIEW_BOT_ID)
-        self.assertEqual([m for m, _ in GitHub.seen], ["GET", "POST"])
+        self.assertIn("not supported", got.get("refused", ""))
+        self.assertEqual(GitHub.seen, [])
 
 
 class Framing(unittest.TestCase):
     def setUp(self):
         GitHub.seen.clear()
-        BROKER_LOG.unlink(missing_ok=True)
 
-    def test_bad_requests_reach_neither_broker_nor_github(self):
+    def test_bad_requests_reach_no_github(self):
         bad = {"not JSON": b"pr 147\n", "an extra key": b'{"argv": ["pr", "147"], "x": 1}\n',
                "argv not a list": b'{"argv": "pr 147"}\n', "a number in argv": b'{"argv": ["pr", 147]}\n',
                "an unknown operation": req("merge", "147"), "a bad SHA": req("checks", "abc"),
@@ -192,7 +181,6 @@ class Framing(unittest.TestCase):
                     got = s.ask(raw)
                 self.assertIn("refused", got)
                 self.assertEqual(GitHub.seen, [])
-                self.assertFalse(BROKER_LOG.exists())
 
     def test_a_partial_request_is_cut_at_the_deadline(self):
         with Service(deadline=1.0) as s:
@@ -241,15 +229,6 @@ class Files(unittest.TestCase):
                 service.root_file("/usr/local/bin/aip-gh-review", self.fs({**self.TREE, **change}))
         with self.assertRaises(service.Refused):
             service.root_file("/usr/local/bin/../bin/aip-gh-review", self.fs(self.TREE))
-
-    def test_reviewer_config(self):
-        self.assertIsNone(service.reviewer_uid(str(TMP / "absent.json")))
-        for text in ('{"reviewer_uid": 0}', '{"reviewer_uid": "1100"}', '{"reviewer_uid": 1100, "x": 1}', "nope"):
-            path = TMP / "cfg.json"
-            path.write_text(text)
-            with self.subTest(text), self.assertRaises(service.Refused):
-                service.reviewer_uid(str(path), lstat=lambda p, t=TMP: Files.St(0, 0o100644 if str(p) == str(path)
-                                                                                 else 0o040755))
 
     def test_main_refuses_without_its_socket(self):
         code = service.main()

@@ -1,26 +1,26 @@
 #!/usr/bin/python3 -IS
-"""The review App's operations as a local service, for a reviewer whose sandbox cannot run sudo.
+"""Read-only GitHub lookups for the review seat, whose sandbox cannot run sudo.
 
-Installed as /usr/local/bin/aip-gh-review-service (root, 0755) and run by systemd as the broker's
-account, aip-github, on the socket /run/aip-github/review.sock (owner aip-github, group comms,
-0660: only the comms account's processes, and root, can connect). See docs/agent-github-identity.md.
+Installed as /usr/local/bin/aip-gh-review-service (root, 0755) and run by systemd as a dynamic,
+unprivileged user on the socket /run/aip-github/review.sock (group comms, 0660: only the comms
+account's processes, and root, can connect). See docs/agent-github-identity.md.
 
-One request per connection: one line of JSON, at most 4 KiB, {"argv": [...]}, read within 10
-seconds; one line of JSON back. The argv is the command line of aip-gh-review (the reviewed
-launcher, imported from /usr/local/bin/aip-gh-review after its root-ownership is checked) and is
-validated by that launcher's own parse(), so the same three operations and argument rules apply:
-    ["pr", "<number>"]   ["checks", "<sha>"]   ["post", "<number>", "<sha>", "<state>", "<row>"]
-The reply is the launcher's JSON object, or {"refused": "<reason>"}. A token is never returned.
+One request per connection: one line of JSON, at most 4 KiB, {"argv": [...]}, which must be
+received in full within 10 seconds (a limit on receiving the request, not on the lookup); one line
+of JSON back. The argv is the command line of aip-gh-review (the reviewed launcher, imported from
+/usr/local/bin/aip-gh-review after its root-ownership is checked) and is validated by that
+launcher's own parse(); this service answers only its two reads:
+    ["pr", "<number>"]   ["checks", "<sha>"]
+The reply is the launcher's JSON object, or {"refused": "<reason>"}.
 
-Writes: post is refused unless the caller's UID (SO_PEERCRED) equals the reviewer UID named in the
-root-owned /etc/aip-github/review-service.json ({"reviewer_uid": <n>}). Without that file, post is
-always refused: every comms seat shares one UID, so a post open to the socket would let any builder
-submit a status attributed to the review App. Reads (pr, checks) are open to the socket.
+No token at all: the repository is public, so the reads are made without one, and the broker is
+never run. Posting the review status is not supported: every comms seat shares one UID, so a post
+open to the socket would let any builder submit a status attributed to the review App. A write path
+needs a distinct reviewer identity, provisioned and reviewed on its own.
 
-Bounded: at most MAX_CLIENTS connections at once (more are refused at once), a 10-second deadline for
-a whole request, 4 KiB per request. Every request leaves one audit line on stderr (the journal): the
-caller's PID and UID, the operation and its validated arguments, and the outcome. No token, no
-GitHub body.
+Bounded: at most MAX_CLIENTS connections at once (more are refused at once), 4 KiB per request.
+Every request leaves one audit line on stderr (the journal): the caller's PID and UID, the
+operation and its validated arguments, and the outcome. No GitHub body.
 """
 import importlib.machinery
 import importlib.util
@@ -34,8 +34,6 @@ import threading
 import time
 
 LAUNCHER = "/usr/local/bin/aip-gh-review"
-SERVICE_CONFIG = "/etc/aip-github/review-service.json"
-BROKER_DIRECT = ["/usr/local/bin/aip-gh-token", "review"]  # run as aip-github: no sudo
 MAX_REQUEST = 4096
 DEADLINE = 10.0
 MAX_CLIENTS = 4
@@ -75,27 +73,9 @@ def load_launcher(path=LAUNCHER, lstat=os.lstat):
     return module
 
 
-def reviewer_uid(path=SERVICE_CONFIG, lstat=os.lstat):
-    """The reviewer's UID, or None when the file is absent (post refused for everyone)."""
-    try:
-        lstat(path)
-    except FileNotFoundError:
-        return None
-    root_file(path, lstat)
-    with open(path, "rb") as f:
-        data = f.read(4096)
-    try:
-        config = json.loads(data)
-    except ValueError:
-        raise Refused("the service configuration is not JSON") from None
-    uid = config.get("reviewer_uid") if isinstance(config, dict) else None
-    if not isinstance(config, dict) or set(config) != {"reviewer_uid"} or type(uid) is not int or uid <= 0:
-        raise Refused("the service configuration must be exactly {\"reviewer_uid\": <a positive integer>}")
-    return uid
-
-
 def read_request(conn, deadline=DEADLINE):
-    """One line of at most MAX_REQUEST bytes, received within `deadline` seconds in total."""
+    """One line of at most MAX_REQUEST bytes, received in full within `deadline` seconds (a limit
+    on receiving the request only)."""
     end = time.monotonic() + deadline
     data = b""
     while b"\n" not in data:
@@ -142,22 +122,16 @@ def handle(conn, launcher, seams):
         except launcher.Usage:
             raise Refused("not one of: pr <number>, checks <sha>, post <number> <sha> <state> <review-row>") from None
         audit.update(op=op, args=args)
-        if op == "post":
-            allowed = seams["reviewer_uid"]() if "reviewer_uid" in seams else reviewer_uid()
-            if allowed is None:
-                raise Refused("post is not enabled on this service: it needs a reviewer account of its own")
-            if uid != allowed:
-                raise Refused("post is allowed only to the reviewer's account")
+        if op not in ("pr", "checks"):
+            raise Refused("this service only reads (pr, checks); posting a status is not supported")
         api, repo = seams["config"] if "config" in seams else launcher.read_config()
         base = f"{api}/repositories/{repo}"
-        token = launcher.mint(seams.get("broker", BROKER_DIRECT))
         open_url = seams.get("open_url") or launcher.opener()
+        # No token: the repository is public, and the broker is never run.
         if op == "pr":
-            out = launcher.op_pr(base, args[0], token, open_url)
-        elif op == "checks":
-            out = launcher.op_checks(base, args[0], token, open_url)
+            out = launcher.op_pr(base, args[0], None, open_url)
         else:
-            out = launcher.op_post(base, repo, args[0], args[1], args[2], args[3], token, open_url)
+            out = launcher.op_checks(base, args[0], None, open_url)
         audit["outcome"] = "done"
     except (Refused, getattr(launcher, "Refused", Refused)) as exc:
         out = {"refused": str(exc)}
