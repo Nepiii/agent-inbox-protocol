@@ -1,9 +1,22 @@
 ---
+// The foot of every page: a symbolon the size of a moon, rejoining over the clouds above an
+// ancient city, and one small figure with a torch looking up at it. The painting sinks into the
+// night, where the links sit on solid colour.
 import Logo from './Logo.astro';
 import { SITE } from '../lib/site';
 const year = new Date().getUTCFullYear();
 ---
 <footer class="site-footer">
+  <div class="vista" aria-hidden="true">
+    <img
+      src="/images/symbolon-sky-2200.webp"
+      srcset="/images/symbolon-sky-1200.webp 1200w, /images/symbolon-sky-2200.webp 2200w"
+      sizes="100vw" width="2200" height="1228" alt="" loading="lazy" decoding="async"
+    />
+  </div>
+  <div class="wrap">
+    <p class="wordmark serif">{SITE.name}</p>
+  </div>
   <div class="wrap grid">
     <div>
       <a class="brand" href="/"><Logo size={22} /> {SITE.name}</a>
@@ -27,12 +40,22 @@ const year = new Date().getUTCFullYear();
 </footer>
 
 <style>
-  .site-footer { background: var(--ink-3); color: var(--on-ink); padding: 56px 0 28px; margin-top: 96px; }
+  .site-footer { background-color: var(--night); color: var(--on-ink); padding: 0 0 28px; margin-top: 96px; overflow: hidden; }
+  .vista { position: relative; height: clamp(360px, 56vw, 900px); }
+  .vista img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; object-position: 50% 30%; }
+  .vista::after {
+    content: ''; position: absolute; inset: 0;
+    background: linear-gradient(180deg, rgb(5 13 51 / 0) 62%, var(--night) 100%);
+  }
+  .wordmark {
+    margin: -0.15em 0 48px; font-size: clamp(2.6rem, 9.4vw, 8.4rem); line-height: .95; letter-spacing: -0.04em;
+    color: var(--gold-2); text-wrap: balance;
+  }
   .grid { display: grid; grid-template-columns: 2fr 1fr 1fr; gap: 32px; }
   .brand { display: inline-flex; gap: 10px; align-items: center; color: inherit; text-decoration: none; font-weight: 600; }
-  .status { opacity: .75; font-size: 14px; margin: 12px 0 0; }
+  .status { color: rgb(246 239 224 / .78); font-size: 14px; margin: 12px 0 0; }
   ul { list-style: none; margin: 0; padding: 0; display: grid; gap: 10px; }
   a { color: var(--on-ink); }
-  .fine { border-top: 1px solid rgba(246, 239, 224, .18); margin-top: 40px; padding-top: 20px; font-size: 13px; opacity: .7; }
+  .fine { border-top: 1px solid rgba(246, 239, 224, .18); margin-top: 40px; padding-top: 20px; font-size: 13px; color: rgb(246 239 224 / .72); }
   @media (max-width: 720px) { .grid { grid-template-columns: 1fr; } }
 </style>

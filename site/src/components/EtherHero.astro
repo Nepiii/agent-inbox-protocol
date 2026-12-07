@@ -1,14 +1,24 @@
 ---
-// The home page's hero: the promise in one line over the ink sky, which dissolves grain by
-// grain into a paper ground (lib/ether-scene.ts). On the paper lies a symbolon, the Greek
-// token broken in two whose halves prove a pairing (Symbolon.astro). Its halves wait apart
-// while the scene loads and join once during the scene's intro; then everything rests, so
-// there is nothing to pause. Without JavaScript or WebGL, or with reduced motion, the token
-// is simply shown whole.
+// The home page's hero: the promise in one line over a night agora. Two envoys meet in the
+// square and fit together the two halves of a symbolon, the token the Greeks broke in two so
+// that two parties could later prove who they were: the pairing of two agents, in one picture.
+// The painting (public/images/agora-*.webp) comes up out of the dark once, during the scene's
+// intro; a light film grain lies over it (lib/ether-scene.ts). Then everything rests, so there
+// is nothing to pause. Without JavaScript or WebGL, or with reduced motion, the painting is
+// simply shown.
 // The story of one request is told below the hero, by InboxDemo.astro.
-import Symbolon from './Symbolon.astro';
 ---
 <section class="ether" aria-labelledby="hero-title">
+  <div class="stage" aria-hidden="true">
+    <img
+      class="painting"
+      src="/images/agora-2200.webp"
+      srcset="/images/agora-1200.webp 1200w, /images/agora-2200.webp 2200w"
+      sizes="100vw" width="2200" height="1228" alt="" fetchpriority="high" decoding="async"
+    />
+    <span class="scrim"></span>
+    <canvas></canvas>
+  </div>
   <div class="copy wrap">
     <p class="pill">Open protocol · draft 0.1 · local pilot</p>
     <h1 id="hero-title" class="serif">Your agent asks.<br /> Their rules answer.</h1>
@@ -21,11 +31,6 @@ import Symbolon from './Symbolon.astro';
       <a class="btn btn-paper" href="/docs/how-it-works/">See how it works</a>
       <a class="btn btn-glass" href="/docs/quickstart/">Try it locally</a>
     </div>
-  </div>
-  <div class="stage" aria-hidden="true">
-    <span class="ground"></span>
-    <canvas></canvas>
-    <span class="token"><Symbolon /></span>
   </div>
 </section>
 
@@ -40,7 +45,7 @@ import Symbolon from './Symbolon.astro';
     else fallback();
   }).catch(fallback);
   if (host && canvas && 'IntersectionObserver' in window && 'ResizeObserver' in window) {
-    host.dataset.scene = 'pending'; // the flat mark steps aside for the picture
+    host.dataset.scene = 'pending'; // the painting waits in the dark for the intro
     if ('requestIdleCallback' in window) requestIdleCallback(() => void start(), { timeout: 1200 });
     else setTimeout(() => void start(), 300);
   }
@@ -49,62 +54,55 @@ import Symbolon from './Symbolon.astro';
 <style>
   .ether {
     position: relative; isolation: isolate; overflow: hidden;
-    min-height: min(calc(100svh - 68px), 900px); /* the first screen, below the header */
-    display: grid; grid-template-rows: auto minmax(300px, 1fr);
+    min-height: min(calc(100svh - 68px), 920px); /* the first screen, below the header */
+    display: grid; align-items: start;
     color: var(--on-ink);
-    background: linear-gradient(180deg, var(--sky-top) 0%, #0a1d66 26%, #1739b8 58%, #3f5ccb 100%);
+    background-color: var(--night);
   }
-  /* The ground: paper, rising to a curved horizon; it runs on into the page below. */
-  .stage { position: relative; margin-top: 34px; }
-  .ground, canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
-  .ground { background: linear-gradient(180deg, rgb(239 228 204 / 0) 0%, var(--paper) 44%); }
+  .stage { position: absolute; inset: 0; z-index: -1; }
+  .painting, .scrim, canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
+  .painting { object-fit: cover; object-position: 58% 60%; }
+  /* The night the text stands on: the sky top left, deepened, and the foot of the picture
+     sinking into the page's night. */
+  .scrim {
+    background:
+      linear-gradient(90deg, rgb(5 13 51 / .9) 0%, rgb(5 13 51 / .62) 34%, rgb(5 13 51 / 0) 62%),
+      linear-gradient(180deg, rgb(5 13 51 / 0) 68%, var(--night) 100%);
+  }
   canvas { opacity: 0; transition: opacity .6s ease; }
   .ether[data-ready='true'] canvas { opacity: 1; }
-  .token {
-    position: absolute; left: 50%; bottom: 3%; translate: -50% 0;
-    width: min(500px, 92vw); aspect-ratio: 400 / 290;
-  }
-  /* The halves wait apart until the scene starts, then meet during its intro. */
-  .ether[data-scene='pending']:not(.live) .token :global(.half-l) { transform: translate(-58px, 10px) rotate(-8deg); }
-  .ether[data-scene='pending']:not(.live) .token :global(.half-r) { transform: translate(58px, -6px) rotate(7deg); }
-  .ether[data-scene='pending']:not(.live) .token :global(.thread),
-  .ether[data-phase='intro'] .token :global(.thread) { stroke-dasharray: 1; }
-  .ether[data-scene='pending']:not(.live) .token :global(.thread) { stroke-dashoffset: 1; }
-  .ether[data-phase='intro'] .token :global(.half-l) { animation: join-l 2.4s cubic-bezier(.5, 0, .2, 1) .2s both; }
-  .ether[data-phase='intro'] .token :global(.half-r) { animation: join-r 2.4s cubic-bezier(.5, 0, .2, 1) .2s both; }
-  .ether[data-phase='intro'] .token :global(.thread) { animation: thread .6s ease-out 2.6s both; }
-  @keyframes join-l { from { transform: translate(-58px, 10px) rotate(-8deg); } to { transform: none; } }
-  @keyframes join-r { from { transform: translate(58px, -6px) rotate(7deg); } to { transform: none; } }
-  @keyframes thread { from { stroke-dashoffset: 1; } to { stroke-dashoffset: 0; } }
+  /* The painting waits in the dark until the scene starts, then comes up during its intro. */
+  .ether[data-scene='pending']:not(.live) .painting { opacity: .2; scale: 1.06; }
+  .ether[data-phase='intro'] .painting { animation: reveal 3.4s cubic-bezier(.3, 0, .2, 1) both; }
+  @keyframes reveal { from { opacity: .2; scale: 1.06; } to { opacity: 1; scale: 1; } }
 
-  .copy { text-align: center; padding-top: clamp(28px, 5vh, 64px); }
+  .copy { padding-block: clamp(40px, 9vh, 112px) 48px; }
   .pill {
     display: inline-block; margin: 0 0 22px; padding: 7px 14px; border-radius: 999px;
-    border: 1px solid rgba(246, 239, 224, .35); background: rgba(246, 239, 224, .06);
-    color: rgba(246, 239, 224, .85); font-size: 13px; letter-spacing: .03em;
-    backdrop-filter: blur(6px);
+    border: 1px solid rgb(242 200 121 / .45); background: rgb(5 13 51 / .5);
+    color: var(--gold-2); font-size: 13px; letter-spacing: .03em;
   }
   h1 {
-    margin: 0 auto 22px; font-size: clamp(2.7rem, 7vw, 5.6rem); line-height: .98; letter-spacing: -0.035em;
-    color: #fbf6ea; text-shadow: 0 0 60px rgba(160, 185, 255, .45);
+    max-width: 11ch; margin: 0 0 24px; font-size: clamp(2.8rem, 7vw, 6rem); line-height: .98; letter-spacing: -0.035em;
+    color: #fbf6ea; text-shadow: 0 2px 40px rgb(5 13 51 / .8);
   }
-  .lede { max-width: 50ch; margin: 0 auto 28px; font-size: clamp(1.02rem, 1.4vw, 1.16rem); line-height: 1.6; color: rgba(246, 239, 224, .88); text-wrap: balance; }
-  .lede em { color: #fff; }
-  .ctas { display: flex; gap: 12px; justify-content: center; flex-wrap: wrap; }
-  .btn-glass {
-    color: var(--on-ink); border-color: rgba(246, 239, 224, .4); background: rgba(246, 239, 224, .08);
-    backdrop-filter: blur(8px);
-  }
-  .btn-glass:hover { color: #fff; background: rgba(246, 239, 224, .16); }
-  /* Over the sky, which runs from near black to near white, one colour cannot always show: a
-     white ring with a dark halo, so one of the two always stands out. */
-  .ether :focus-visible { outline-color: #fff; box-shadow: 0 0 0 6px #050d33; }
+  .lede { max-width: 38ch; margin: 0 0 30px; font-size: clamp(1.02rem, 1.4vw, 1.16rem); line-height: 1.6; color: rgba(246, 239, 224, .9); }
+  .lede em { color: var(--gold-2); }
+  .ctas { display: flex; gap: 12px; flex-wrap: wrap; }
+  .btn-glass { color: var(--on-ink); border-color: rgb(242 200 121 / .55); background: rgb(5 13 51 / .55); }
+  .btn-glass:hover { color: #fff; background: rgb(5 13 51 / .8); }
+  .ether :focus-visible { outline-color: #fff; box-shadow: 0 0 0 6px var(--night); }
 
-  @media (max-width: 899px) {
-    .ether { grid-template-rows: auto minmax(300px, 40vh); }
+  /* A phone is too narrow for text beside the picture: the text sits on the night above it,
+     and the picture shows the envoys below. */
+  @media (max-width: 760px) {
+    .ether { min-height: 0; padding-bottom: 76vw; }
+    .painting { top: auto; height: 96vw; object-position: 47% 72%; }
+    .scrim { background: linear-gradient(180deg, var(--night) 0%, var(--night) calc(100% - 96vw), rgb(5 13 51 / 0) calc(100% - 70vw), rgb(5 13 51 / 0) 90%, var(--night) 100%); }
+    .copy { padding-bottom: 36px; }
   }
   @media (prefers-reduced-motion: reduce) {
     canvas { transition: none !important; }
-    .token :global(.half), .token :global(.thread) { transform: none !important; animation: none !important; stroke-dashoffset: 0 !important; }
+    .painting { animation: none !important; opacity: 1 !important; scale: none !important; }
   }
 </style>
