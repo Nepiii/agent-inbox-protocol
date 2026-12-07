@@ -22,7 +22,6 @@ const STORIES = [
 ];
 ---
 <section class="demo wrap" data-story="0" data-decision="pending" aria-labelledby="demo-title">
-  <p class="eyebrow">Try it</p>
   <h2 id="demo-title" class="serif">One question, two outcomes.</h2>
   <div class="controls" hidden>
     <p id="demo-hint" class="hint">Choose what Alice's agent asks Bob's:</p>
@@ -34,6 +33,11 @@ const STORIES = [
   </div>
   <ol class="story" aria-label="One request, in three steps">
     <li class="card ask">
+      <svg class="seal" viewBox="0 0 64 64" aria-hidden="true">
+        <path class="wax" d="M32 3c5 0 7 3 11 4s8 0 10 4 0 7 2 11 6 6 5 10-5 6-5 10 3 8 0 11-8 1-11 4-5 7-10 7-7-3-11-4-8 1-11-3 0-7-2-11-6-5-6-10 5-6 6-10-2-8 1-11 7-1 10-3 5-6 10-6z" />
+        <circle class="rim" cx="32" cy="33" r="17" />
+        <path class="mark" d="M24 41l8-17 8 17M27 35h10" />
+      </svg>
       <span class="who">Alice's agent asks</span>
       {STORIES.map((s, i) => <q data-s={i}>{s.ask}</q>)}
       <span class="meta">sealed end to end</span>
@@ -85,6 +89,9 @@ const STORIES = [
       demo.dataset.decision = 'pending';
       picks.forEach((o, k) => o.setAttribute('aria-pressed', String(k === i)));
       if (status) status.textContent = '';
+      delete demo.dataset.play;
+      void demo.offsetWidth; // restart the animations
+      demo.dataset.play = '';
     }));
     demo.querySelectorAll<HTMLButtonElement>('[data-decide]').forEach(b => b.addEventListener('click', () => {
       const d = b.dataset.decide ?? 'pending';
@@ -98,9 +105,9 @@ const STORIES = [
 
 <style>
   .demo { padding-block: 40px 8px; }
-  h2 { font-size: clamp(1.9rem, 4vw, 2.8rem); line-height: 1.08; color: var(--ink-3); margin: 12px 0 22px; }
+  h2 { font-size: clamp(1.9rem, 4vw, 2.8rem); line-height: 1.08; color: var(--ink-3); margin: 0 0 22px; }
   .hint { margin: 0 0 10px; color: var(--muted); font-size: .95rem; }
-  .picks { display: flex; flex-wrap: wrap; gap: 10px; margin-bottom: 22px; }
+  .picks { display: flex; flex-wrap: wrap; gap: 10px; margin-bottom: 30px; }
   .picks button {
     font: 400 1.05rem/1.25 var(--serif); text-align: left; cursor: pointer;
     color: var(--ink-3); background: transparent; border: 1px solid var(--line);
@@ -109,24 +116,40 @@ const STORIES = [
   .picks button:hover { background: rgba(23, 57, 184, .07); }
   .picks button[aria-pressed='true'] { background: var(--ink-3); color: var(--on-ink); border-color: var(--ink-3); }
 
-  .story { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; }
+  /* Three letters on the desk, each a sheet of paper lying a little askew. */
+  .story { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 22px; }
   .card {
-    display: flex; flex-direction: column; gap: 8px; align-items: flex-start;
-    padding: 18px 20px 20px; border-radius: 14px; min-height: 178px;
-    background: #f7efdc; border: 1px solid var(--line);
+    position: relative; display: flex; flex-direction: column; gap: 8px; align-items: flex-start;
+    padding: 22px 24px 22px; min-height: 190px; border-radius: 2px;
+    background: #f8f1e1;
+    box-shadow: 0 1px 1px rgb(10 29 102 / .06), 0 10px 22px -12px rgb(10 29 102 / .32);
   }
-  .who { font: 600 .72rem/1.3 var(--sans); letter-spacing: .08em; text-transform: uppercase; color: var(--ink); }
-  .ask .who::before { content: '1 · '; }
-  .check .who::before { content: '2 · '; }
-  .reply .who::before { content: '3 · '; }
+  .ask { rotate: -.6deg; padding-right: 76px; }
+  .check { rotate: .4deg; }
+  .reply { rotate: -.25deg; }
+  .who { font: italic 400 1rem/1.3 var(--serif); color: var(--ink); }
+  .ask .who::before { content: '1. '; }
+  .check .who::before { content: '2. '; }
+  .reply .who::before { content: '3. '; }
   .card q { font: 400 1.22rem/1.3 var(--serif); color: var(--ink-3); quotes: '“' '”'; }
   .rule, .note { font-size: .98rem; line-height: 1.45; color: var(--text); }
+  .meta { font: italic .92rem/1.3 var(--serif); color: var(--muted); margin-top: auto; padding-top: 6px; }
+
+  /* The wax seal on Alice's letter. */
+  .seal { position: absolute; top: 14px; right: 14px; width: 52px; height: 52px; }
+  .seal .wax { fill: var(--ink); }
+  .seal .rim { fill: none; stroke: rgb(246 239 224 / .45); stroke-width: 2; }
+  .seal .mark { fill: none; stroke: rgb(246 239 224 / .7); stroke-width: 2.4; stroke-linecap: round; stroke-linejoin: round; }
+
+  /* Bob's rules answer with a rubber stamp in ink. */
   .verdict {
-    display: inline-block; margin-left: 4px; padding: 2px 10px; border-radius: 999px; font: 600 .78rem/1.5 var(--sans);
-    background: #d5efe0; color: #0b4a2e; border: 1px solid #8cc7a6;
+    display: table; margin: 10px 0 0 2px; padding: 4px 10px; rotate: -3deg;
+    font: 700 .8rem/1.4 var(--sans); letter-spacing: .1em; text-transform: uppercase;
+    color: var(--ink); border: 2px solid currentColor; border-radius: 3px;
+    outline: 1px solid currentColor; outline-offset: 2px;
   }
-  .verdict.held { background: #f6dfb4; color: #5e3a00; border-color: #d9aa55; }
-  .meta { font: .76rem/1.3 var(--mono); color: var(--muted); margin-top: auto; }
+  .verdict.held { color: #7a4300; }
+
   .actions:not([hidden]) { display: flex; flex-wrap: wrap; gap: 8px; }
   .actions .btn { padding: 10px 18px; cursor: pointer; font-family: var(--sans); }
   .status { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; margin: 0; }
@@ -138,12 +161,22 @@ const STORIES = [
   .demo[data-story='1'][data-decision='approved'] [data-s='1']:is(:not([data-d]), [data-d~='approved']),
   .demo[data-story='1'][data-decision='refused'] [data-s='1']:is(:not([data-d]), [data-d~='refused']) { display: revert !important; }
   .demo[data-story='1'] .actions[hidden] { display: none !important; }
-  .demo[data-decision='approved'][data-story='1'] .reply { border-color: #8cc7a6; background: #eef5e4; }
-  .demo[data-decision='refused'][data-story='1'] .reply { border-style: dashed; }
+  .demo[data-decision='approved'][data-story='1'] .reply { box-shadow: 0 0 0 2px var(--ink), 0 10px 22px -12px rgb(10 29 102 / .32); }
+  .demo[data-decision='refused'][data-story='1'] .reply { background: transparent; box-shadow: none; outline: 1.5px dashed var(--muted); outline-offset: -1px; }
+
+  /* Each pick plays the request once: the letter is sealed, the rules stamp it, the reply comes. */
+  @media (prefers-reduced-motion: no-preference) {
+    .demo[data-play] .seal { animation: seal .55s cubic-bezier(.2, 1.4, .4, 1) both; }
+    .demo[data-play] .verdict { animation: stamp .4s cubic-bezier(.3, 1.5, .5, 1) .55s both; }
+    .demo[data-play] .reply > * { animation: arrive .5s cubic-bezier(.16, 1, .3, 1) 1s both; }
+  }
+  @keyframes seal { from { opacity: 0; scale: 1.9; rotate: -25deg; } to { opacity: 1; scale: 1; rotate: 0deg; } }
+  @keyframes stamp { from { opacity: 0; scale: 1.8; } to { opacity: 1; scale: 1; } }
+  @keyframes arrive { from { opacity: 0; translate: 0 8px; } to { opacity: 1; translate: 0 0; } }
 
   @media (max-width: 899px) {
     .demo { padding-block: 28px 0; }
-    .story { grid-template-columns: 1fr; gap: 10px; }
-    .card { min-height: 0; }
+    .story { grid-template-columns: 1fr; gap: 14px; }
+    .card { min-height: 0; rotate: none !important; }
   }
 </style>
