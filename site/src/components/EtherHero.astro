@@ -1,132 +1,45 @@
 ---
-// The home page's hero: the promise in one line, then the same promise as a scene. The
-// sky (CSS) is the page even without WebGL; the scene (lib/ether-scene.ts) draws two
-// agents as vortices on the horizon and one exchange between them.
-//
-// The cards are the content: three steps of one request, in order. Two examples, chosen
-// with the buttons above them (they appear with JavaScript): one the rules allow, one held
-// for Bob to approve the exact reply. The order is in the words, so the cards read the same
-// whatever the animation does. Animated, each card lights up in its turn and the answer
-// stays hidden until it is sent; paused, with reduced motion or without the scene, all
-// three steps of the chosen example are shown. Without JavaScript: the first example.
-// The examples are the quickstart's (docs/guide/quickstart.md and agent-quickstart.md);
-// each claim restates docs/guide/how-it-works.md.
-const STORIES = [
-  {
-    pick: 'Allowed',
-    ask: 'When is the seed order due?',
-    rule: 'A fact question about the garden project, from Alice.',
-    verdict: 'Allowed: only the facts for it are read',
-    replyWho: "Bob's agent answers",
-    answer: 'Seed order is due on 2030-03-01.',
-    meta: 'source: note:example-001',
-  },
-  {
-    pick: "Needs Bob's approval",
-    ask: 'What is the invoice amount for the seed order?',
-    rule: 'A billing question. The reply is drafted, then held for Bob.',
-    verdict: 'Bob reads the exact reply and approves it',
-    replyWho: "Once Bob approves, his agent answers",
-    answer: 'Invoice 7 for the seed order is 120 euros, payable on delivery.',
-    meta: "Alice's agent gets the answer, not the approval",
-  },
-];
+// The home page's hero: the promise in one line over the ink sky, and below it a paper
+// ground stippled like a print (lib/ether-scene.ts): ripples from one agent, stopped by the
+// other's ring of rules except at its one opening. The ripples spread once on load, then the
+// picture rests and only follows the pointer and the scroll, so there is nothing to pause.
+// Without JavaScript or WebGL the flat mark stands on the ground instead.
+// The story of one request is told below the hero, by InboxDemo.astro.
+import Logo from './Logo.astro';
 ---
-<section class="ether" data-story="0" data-phase="done" aria-labelledby="hero-title">
-  <canvas aria-hidden="true"></canvas>
+<section class="ether" aria-labelledby="hero-title">
   <div class="copy wrap">
     <p class="pill">Open protocol · draft 0.1 · local pilot</p>
-    <h1 id="hero-title" class="serif">Agents talk.<br /> Owners decide.</h1>
+    <h1 id="hero-title" class="serif">Your agent asks.<br /> Their rules answer.</h1>
     <p class="lede">
-      Agent Inbox lets your AI agent ask someone else's agent for an answer. Requests and
-      replies are end-to-end encrypted, the other owner's rules decide what may be read{' '}
-      <em>before</em> any private fact is looked up for the request, and a reply that needs
-      their approval goes back only once they approve it, word for word.
+      Your AI agent can ask someone else's agent a question. Messages are end-to-end
+      encrypted, and their owner's rules decide what may be answered <em>before</em>{' '}
+      anything private is looked up.
     </p>
     <div class="ctas">
       <a class="btn btn-paper" href="/docs/how-it-works/">See how it works</a>
       <a class="btn btn-glass" href="/docs/quickstart/">Try it locally</a>
     </div>
   </div>
-  <div class="stage" aria-hidden="true"></div>
-  <div class="story-wrap">
-    <div class="controls" hidden>
-      <div class="picks" role="group" aria-label="Example">
-        {STORIES.map((s, i) => (
-          <button type="button" data-pick={i} aria-pressed={i === 0 ? 'true' : 'false'}>{s.pick}</button>
-        ))}
-      </div>
-      <button type="button" class="pause" aria-pressed="false" hidden>Pause</button>
-    </div>
-    <ol class="story" aria-label="One request, in three steps">
-      <li class="card ask">
-        <span class="who">Alice's agent asks Bob's</span>
-        {STORIES.map((s, i) => <q data-s={i}>{s.ask}</q>)}
-        <span class="meta">sealed end to end</span>
-      </li>
-      <li class="card check">
-        <span class="who">Bob's rules decide first</span>
-        {STORIES.map((s, i) => (
-          <span class="rule" data-s={i}>{s.rule} <strong class:list={['verdict', { held: i === 1 }]}>{s.verdict}</strong></span>
-        ))}
-        <span class="meta">nothing private is read before this</span>
-      </li>
-      <li class="card reply">
-        {STORIES.map((s, i) => <span class="who" data-s={i}>{s.replyWho}</span>)}
-        {STORIES.map((s, i) => <q data-s={i}>{s.answer}</q>)}
-        {STORIES.map((s, i) => <span class="meta" data-s={i}>{s.meta}</span>)}
-      </li>
-    </ol>
+  <div class="stage" aria-hidden="true">
+    <span class="ground"></span>
+    <canvas></canvas>
+    <span class="mark"><Logo size={150} /></span>
   </div>
 </section>
 
 <script>
-  // The example buttons work with JavaScript alone; three.js loads once the page is idle,
-  // so it never delays the text or the navigation.
+  // three.js loads once the page is idle, so it never delays the text or the navigation.
   const host = document.querySelector<HTMLElement>('.ether');
   const canvas = host?.querySelector<HTMLCanvasElement>('canvas');
-  const controls = host?.querySelector<HTMLElement>('.controls');
-  const picks = [...(host?.querySelectorAll<HTMLButtonElement>('[data-pick]') ?? [])];
-  const pause = host?.querySelector<HTMLButtonElement>('.pause');
-  let scene: { setStory(i: number): void; setPaused(p: boolean): void } | null = null;
-  // The visitor's explicit choice, kept apart from the example the scene reports, so that a
-  // choice made before the scene has loaded survives its mounting.
-  let chosen: number | null = null;
-
-  const mark = () => {
-    const i = Number(host?.dataset.story) || 0;
-    picks.forEach((b, k) => b.setAttribute('aria-pressed', String(k === i)));
-  };
-  if (host && controls) {
-    host.dataset.mode = 'static';
-    controls.hidden = false;
-    picks.forEach((b, i) => b.addEventListener('click', () => {
-      chosen = i;
-      host.dataset.story = String(i);
-      scene?.setStory(i);
-    }));
-    // While it plays, the scene alternates the examples: keep the buttons in step.
-    new MutationObserver(mark).observe(host, { attributes: true, attributeFilter: ['data-story'] });
-  }
-
+  const fallback = () => { if (host) host.dataset.scene = 'none'; };
   const start = () => import('../lib/ether-scene').then(({ mountEtherScene }) => {
     if (!host || !canvas) return;
-    scene = mountEtherScene(host, canvas, chosen);
-    if (!scene) return;
-    host.classList.add('live');
-    if (host.dataset.motion === 'full' && pause) {
-      host.dataset.mode = 'playing';
-      pause.hidden = false;
-      pause.addEventListener('click', () => {
-        const paused = pause.getAttribute('aria-pressed') !== 'true';
-        pause.setAttribute('aria-pressed', String(paused));
-        pause.textContent = paused ? 'Play' : 'Pause';
-        host.dataset.mode = paused ? 'paused' : 'playing';
-        scene?.setPaused(paused);
-      });
-    }
-  }).catch(() => { /* the sky and the static story stay */ });
+    if (mountEtherScene(host, canvas)) host.classList.add('live');
+    else fallback();
+  }).catch(fallback);
   if (host && canvas && 'IntersectionObserver' in window && 'ResizeObserver' in window) {
+    host.dataset.scene = 'pending'; // the flat mark steps aside for the picture
     if ('requestIdleCallback' in window) requestIdleCallback(() => void start(), { timeout: 1200 });
     else setTimeout(() => void start(), 300);
   }
@@ -135,15 +48,19 @@ const STORIES = [
 <style>
   .ether {
     position: relative; isolation: isolate; overflow: hidden;
-    min-height: min(calc(100svh - 68px), 860px); /* the first screen, below the header */
-    display: grid; grid-template-rows: auto minmax(170px, 1fr) auto; padding-bottom: 44px;
+    min-height: min(calc(100svh - 68px), 900px); /* the first screen, below the header */
+    display: grid; grid-template-rows: auto minmax(300px, 1fr);
     color: var(--on-ink);
-    background:
-      radial-gradient(70% 45% at 50% 78%, rgba(186, 204, 255, .42), transparent 70%),
-      linear-gradient(180deg, var(--sky-top) 0%, #0a1d66 30%, #1739b8 62%, #6c84dc 86%, var(--paper) 100%);
+    background: linear-gradient(180deg, var(--sky-top) 0%, #0a1d66 26%, #1739b8 58%, #3f5ccb 100%);
   }
-  canvas { position: absolute; inset: 0; width: 100%; height: 100%; z-index: -1; opacity: 0; transition: opacity 1.4s ease; }
+  /* The ground: paper, rising to a curved horizon; it runs on into the page below. */
+  .stage { position: relative; margin-top: 34px; }
+  .ground, canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
+  .ground { background: linear-gradient(180deg, rgb(239 228 204 / 0) 0%, var(--paper) 44%); }
+  canvas { opacity: 0; transition: opacity .6s ease; }
   .ether[data-ready='true'] canvas { opacity: 1; }
+  .mark { position: absolute; inset: 0; display: grid; place-items: center; color: var(--ink); }
+  .ether[data-scene='pending'] .mark, .ether.live .mark { display: none; }
 
   .copy { text-align: center; padding-top: clamp(28px, 5vh, 64px); }
   .pill {
@@ -153,10 +70,10 @@ const STORIES = [
     backdrop-filter: blur(6px);
   }
   h1 {
-    margin: 0 auto 22px; font-size: clamp(3rem, 8vw, 6.4rem); line-height: .95; letter-spacing: -0.035em;
+    margin: 0 auto 22px; font-size: clamp(2.7rem, 7vw, 5.6rem); line-height: .98; letter-spacing: -0.035em;
     color: #fbf6ea; text-shadow: 0 0 60px rgba(160, 185, 255, .45);
   }
-  .lede { max-width: 60ch; margin: 0 auto 28px; font-size: clamp(1.02rem, 1.4vw, 1.16rem); line-height: 1.6; color: rgba(246, 239, 224, .88); }
+  .lede { max-width: 50ch; margin: 0 auto 28px; font-size: clamp(1.02rem, 1.4vw, 1.16rem); line-height: 1.6; color: rgba(246, 239, 224, .88); text-wrap: balance; }
   .lede em { color: #fff; }
   .ctas { display: flex; gap: 12px; justify-content: center; flex-wrap: wrap; }
   .btn-glass {
@@ -164,67 +81,14 @@ const STORIES = [
     backdrop-filter: blur(8px);
   }
   .btn-glass:hover { color: #fff; background: rgba(246, 239, 224, .16); }
-
-  .story-wrap { width: min(100% - 32px, var(--max)); margin: 0 auto; display: grid; gap: 12px; }
-  .controls:not([hidden]) { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; }
-  .picks { display: inline-flex; padding: 3px; border-radius: 999px; background: rgba(5, 13, 51, .35); border: 1px solid rgba(246, 239, 224, .2); }
-  .controls button {
-    font: 600 .82rem/1 var(--sans); color: rgba(246, 239, 224, .82); background: transparent;
-    border: 0; border-radius: 999px; padding: 8px 14px; cursor: pointer;
-  }
-  .picks button[aria-pressed='true'] { background: rgba(246, 239, 224, .92); color: var(--ink-3); }
-  .controls .pause { border: 1px solid rgba(246, 239, 224, .3); }
-  .controls button:focus-visible { outline: 2px solid #fff; outline-offset: 2px; }
-
-  /* The story: three glass cards in a row (a column on phones). */
-  .story {
-    list-style: none; margin: 0; padding: 0;
-    display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px;
-  }
-  .card {
-    display: grid; gap: 6px; align-content: start;
-    padding: 14px 16px 15px; border-radius: 14px; text-align: left;
-    background: rgba(12, 26, 92, .38); border: 1px solid rgba(246, 239, 224, .22);
-    box-shadow: 0 10px 40px rgba(5, 13, 51, .25), inset 0 1px 0 rgba(255, 255, 255, .08);
-    backdrop-filter: blur(14px) saturate(1.2);
-  }
-  .who { font: 600 .72rem/1.2 var(--sans); letter-spacing: .08em; text-transform: uppercase; color: rgba(246, 239, 224, .7); }
-  .ask .who::before { content: '1 · '; }
-  .check .who::before { content: '2 · '; }
-  .reply .who::before { content: '3 · '; }
-  .card q { font: 400 1.12rem/1.3 var(--serif); color: #fffaf0; quotes: '“' '”'; }
-  .rule { font-size: .95rem; line-height: 1.4; color: rgba(246, 239, 224, .92); }
-  .verdict {
-    display: inline-block; margin-left: 4px; padding: 2px 9px; border-radius: 999px; font: 600 .78rem/1.5 var(--sans);
-    background: rgba(160, 255, 210, .16); color: #c9ffe6; border: 1px solid rgba(160, 255, 210, .35);
-  }
-  .verdict.held { background: rgba(255, 215, 161, .16); color: #ffe2b8; border-color: rgba(255, 215, 161, .4); }
-  .meta { font: .74rem/1.3 var(--mono); color: rgba(246, 239, 224, .6); }
-
-  /* One example at a time: the first without JavaScript, the chosen one with it. */
-  [data-s='1'] { display: none; }
-  .ether[data-story='1'] [data-s='0'] { display: none; }
-  .ether[data-story='1'] q[data-s='1'], .ether[data-story='1'] .meta[data-s='1'], .ether[data-story='1'] .who[data-s='1'] { display: block; }
-  .ether[data-story='1'] .rule[data-s='1'] { display: inline; }
-
-  /* Playing: each card lights up in its turn; the answer is not shown before it is sent. */
-  .ether[data-mode='playing'] .card { opacity: .5; transition: opacity .6s ease, box-shadow .6s ease; }
-  .ether[data-mode='playing']:is([data-phase='ask'], [data-phase='check'], [data-phase='held'], [data-phase='reply'], [data-phase='done']) .ask,
-  .ether[data-mode='playing']:is([data-phase='check'], [data-phase='held'], [data-phase='reply'], [data-phase='done']) .check { opacity: 1; }
-  .ether[data-mode='playing'] .reply { opacity: 0; visibility: hidden; }
-  .ether[data-mode='playing']:is([data-phase='reply'], [data-phase='done']) .reply { opacity: 1; visibility: visible; }
-  .ether[data-mode='playing'][data-phase='held'] .check { box-shadow: 0 0 0 1px rgba(255, 215, 161, .55), 0 0 50px rgba(255, 215, 161, .28); }
+  /* Over the sky, which runs from near black to near white, one colour cannot always show: a
+     white ring with a dark halo, so one of the two always stands out. */
+  .ether :focus-visible { outline-color: #fff; box-shadow: 0 0 0 6px #050d33; }
 
   @media (max-width: 899px) {
-    .ether { padding-bottom: 36px; grid-template-rows: auto minmax(200px, 30vh) auto; }
-    /* A phone's section is tall and narrow: the scene draws in the stage band only, a
-       landscape frame where both vortices fit. The sky behind stays the CSS gradient. */
-    canvas { position: relative; inset: auto; grid-row: 2; grid-column: 1; z-index: 0; }
-    .stage { grid-row: 2; grid-column: 1; }
-    .story { grid-template-columns: 1fr; gap: 10px; }
-    .story-wrap { max-width: 520px; }
+    .ether { grid-template-rows: auto minmax(280px, 38vh); }
   }
   @media (prefers-reduced-motion: reduce) {
-    canvas, .card { transition: none !important; }
+    canvas { transition: none !important; }
   }
 </style>
