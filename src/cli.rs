@@ -821,11 +821,12 @@ impl ReservedFile {
         &self.path
     }
 
-    /// What to tell the owner when the step after the reservation failed: the empty file
-    /// stays where it was made.
+    /// What to tell the owner when the step after the reservation failed: an empty file
+    /// was made there and is not removed. What the path names now is not claimed (it may
+    /// have been moved or replaced meanwhile), so the owner is pointed to a new name.
     pub fn left_behind(&self) -> String {
         format!(
-            "the empty file {} was left in place: remove it before trying again",
+            "an empty file was made at {} before this step and is not removed by this command: try again with a new name for --out (remove only a file there that you recognise as that empty one)",
             inert(&self.path.to_string_lossy())
         )
     }
@@ -3525,7 +3526,7 @@ mod tests {
         // the message says so.
         let other = dir.join("acceptance.aip");
         let reserved = ReservedFile::reserve(&other).unwrap();
-        assert!(reserved.left_behind().contains("was left in place"));
+        assert!(reserved.left_behind().contains("a new name for --out"));
         drop(reserved);
         assert_eq!(std::fs::read(&other).unwrap(), b"");
         // The path moved away, or replaced by another file, between the reservation and
