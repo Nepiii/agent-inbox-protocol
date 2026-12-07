@@ -185,10 +185,10 @@ while time.monotonic() < end:
         if not chunk:
             break
         seen += chunk
-        # A whole prompt ("Store passphrase: ", "Paste the invite, then press Enter:"),
+        # A whole prompt ("Passphrase for your inbox's keys: ", "Paste the invite, then press Enter:"),
         # not a message that only names the passphrase variable, and not the first part
         # of a prompt that arrived in two reads.
-        if b"passphrase:" in seen.lower() or b"then press enter:" in seen.lower():
+        if b"keys:" in seen.lower() or b"then press enter:" in seen.lower():
             break
     done, st = os.waitpid(pid, os.WNOHANG)
     if done:
@@ -252,7 +252,7 @@ fn non_interactive_never_asks_on_a_terminal() {
     // Control: without the flag, the same terminal is asked.
     let (screen, _) = init(&[]);
     assert!(
-        screen.contains("Store passphrase:"),
+        screen.contains("Passphrase for your inbox's keys:"),
         "the control saw no prompt: {screen}"
     );
 }

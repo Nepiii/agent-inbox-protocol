@@ -134,7 +134,7 @@ impl Secret {
     }
     fn prompt(self) -> &'static str {
         match self {
-            Self::StorePassphrase => "Store passphrase: ",
+            Self::StorePassphrase => "Passphrase for your inbox's keys: ",
             Self::AccountPassword => "Relay account password: ",
         }
     }
@@ -1064,9 +1064,14 @@ pub fn setup_done_lines(dir: &Path) -> Vec<String> {
     if let Some(word) = shell_word(dir) {
         lines.extend([
             // 30 minutes: time to send the file and get the other person on a call.
-            "Next: invite someone to pair. Run these two lines:".to_owned(),
+            "Next: invite someone to pair, or accept an invite you received.".to_owned(),
+            "To invite, run these two lines:".to_owned(),
             format!("  cd {word}"),
             "  agent-inbox --dir . pair invite --minutes 30 --out invite.aip".to_owned(),
+            "To accept, run these two lines, with the place of the invite file you received:"
+                .to_owned(),
+            format!("  cd {word}"),
+            "  agent-inbox --dir . pair accept ~/Downloads/invite.aip".to_owned(),
         ]);
     }
     lines
@@ -1222,7 +1227,7 @@ pub fn check_pairing(
         (true, PairCheck::Ask) => {
             let question = format!(
                 "The code of this {} file: {code}\n\
-                 Ask the person who sent it to read you the code their agent printed,\n\
+                 Ask the person who sent it to read you the code their inbox printed,\n\
                  on a call or in person, not in the message that carried the file.\n\
                  Same digits? [y/N] ",
                 kind.word()
@@ -1655,6 +1660,7 @@ async fn run_with_extras<R: AsyncBufRead + Unpin, W: Write + Clone + 'static>(
         _ => None,
     };
     owner.start().await;
+    let mut said_stopped = output.clone();
     let mut terminal = Terminal::new(input, output);
     if let Some((machine, machine_out)) = extras.machine {
         terminal = if extras.machine_json {
@@ -1674,6 +1680,8 @@ async fn run_with_extras<R: AsyncBufRead + Unpin, W: Write + Clone + 'static>(
         })
         .await;
     drop(owner);
+    // On the owner's terminal only: the machine output never carries it.
+    let _ = writeln!(said_stopped, "agent-inbox stopped.");
     Ok(())
 }
 
@@ -2991,11 +2999,8 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
 pub const USAGE: &str = "\
 Usage: agent-inbox setup
        agent-inbox --dir <directory> <command>
-       agent-inbox bridge --socket <path> --owner-uid <n>
 
   setup                           sets up an inbox, asking one question at a time
-
-  init --relay <http://127.0.0.1:port> --user <name> [--device <ID>]
   pair invite [--minutes <n>] [--out <file>]
                                   writes an invite (to a file with --out) and prints its
                                   code, to read to the other person on a call
@@ -3004,40 +3009,42 @@ Usage: agent-inbox setup
                                   writes the acceptance (acceptance.aip by default when
                                   the invite came as a file) and its code
   pair confirm [<file>]           confirms with the acceptance once its code is compared
-                                  Without a file, both read standard input. Without an
-                                  owner terminal (--json, --non-interactive), give
-                                  --code <25 digits> (the code the sender gave over a
-                                  channel that authenticates them) or --trust-channel
-                                  (the file's own channel does; nothing is compared).
   status                          the inbox, whether its relay answers, and its
                                   pairings; asks no secret and changes nothing
-  bridge --socket <path> --owner-uid <n>
-                                  the MCP bridge an agent harness starts (no --dir;
-                                  synthetic data only, no isolation)
   run [--agent-endpoint <dir>]    the live agent; type 'help' in it. With
                                   --agent-endpoint, an AI agent on this machine may
                                   ask through grants you give (no isolation: it runs
                                   as you); see docs/spec/v0.1/agent-requester.md
 
-The store passphrase and the relay account password are asked for on the terminal.
-A secret manager may instead put them into this process's environment as
-AGENT_INBOX_STORE_PASSPHRASE and AGENT_INBOX_ACCOUNT_PASSWORD. They are not accepted
-as arguments and are not read from files.
+The passphrase for your inbox's keys and the relay account password are asked for on
+the terminal.
 
-For scripts (init, pair and run; run's decisions stay on its terminal):
+For scripts and agent harnesses:
+  init --relay <http://127.0.0.1:port> --user <name> [--device <ID>]
+                                  makes an inbox without questions
+  bridge --socket <path> --owner-uid <n>
+                                  the MCP bridge an agent harness starts (no --dir;
+                                  synthetic data only, no isolation)
+  pair, without a file, reads standard input. Without an owner terminal (--json,
+  --non-interactive), give --code <25 digits> (the code the sender gave over a channel
+  that authenticates them) or --trust-channel (the file's own channel does; nothing is
+  compared).
+  A secret manager may put the two secrets into this process's environment as
+  AGENT_INBOX_STORE_PASSPHRASE and AGENT_INBOX_ACCOUNT_PASSWORD. They are not accepted
+  as arguments and are not read from files.
   --json              the result as one JSON object on standard output; a failure as
-                      one JSON object on standard error. This is the owner's own
+                      one JSON object on standard error (init, pair and run; run's
+                      decisions stay on its terminal). This is the owner's own
                       automation: it names the account and the pairing; it is not for an
                       agent requester.
   --non-interactive   never opens the terminal: a secret that is not in the environment
                       is refused at once, by name.
   run --json          standard input (a pipe): JSON listing requests, one per line;
                       standard output: their JSON answers only (docs/cli.md).
-Exit codes: 0 done, 1 refused (usage, input, rule), 2 relay unreachable, 3 secret
-missing or wrong, 4 store in use by another process.
-
   --help --json       the command line, run's commands, the exit codes and the secret
-                      variables as one JSON object.";
+                      variables as one JSON object.
+Exit codes: 0 done, 1 refused (usage, input, rule), 2 relay unreachable, 3 secret
+missing or wrong, 4 store in use by another process.";
 
 /// `agent-inbox bridge --socket <path> --owner-uid <n>`: the agent harness's MCP
 /// bridge (agent requester section 4). It takes nothing else: no `--dir`, no secret.
@@ -4630,9 +4637,13 @@ mod tests {
             [
                 "setup: done, inbox at /home/a/my inbox",
                 "Its rules.json and facts.json start empty: until you add rules, every request is refused.",
-                "Next: invite someone to pair. Run these two lines:",
+                "Next: invite someone to pair, or accept an invite you received.",
+                "To invite, run these two lines:",
                 "  cd '/home/a/my inbox'",
                 "  agent-inbox --dir . pair invite --minutes 30 --out invite.aip",
+                "To accept, run these two lines, with the place of the invite file you received:",
+                "  cd '/home/a/my inbox'",
+                "  agent-inbox --dir . pair accept ~/Downloads/invite.aip",
             ]
         );
         // setup asks for its folder: it takes no --dir; every other command needs one.
