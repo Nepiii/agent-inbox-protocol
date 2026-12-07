@@ -72,3 +72,4 @@ pub use transport::{HttpTransport, Transport, TransportError};
 pub(crate) fn endpoint_isolation() -> &'static str {
     "none"
 }
+// Timing probe for PR #163 (closed unmerged).
