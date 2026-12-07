@@ -1,10 +1,11 @@
 # The agents' GitHub identity
 
-**Status: installed, being verified (2026-12-06).** The two Apps exist and are installed on
-this repository only; the broker, the adapters and the seats' shim are installed; the owner's
-personal token has been revoked and removed from the agents' account. The agents now reach GitHub
-only through the Apps. Still to do: the review status pinned to the review App, and the tag
-rules confirmed against the agents' App.
+**Status: live (2026-12-07).** The two Apps exist and are installed on this repository only; the
+broker, the adapters and the seats' shim are installed; the owner's personal token has been revoked
+and removed from the agents' account. The agents reach GitHub only through the Apps, and `main`'s
+required `independent-review` check counts only a status posted by the review App. The release-tag
+rules are active and verified as configured; their live refusal test is still to do. Review
+independence is a policy, not enforced (see below, and threat model R-19).
 
 The plan: the team's AI agents work on this repository through two GitHub Apps, not through
 the owner's personal account. This page says what that would change and what it would not.
@@ -18,8 +19,8 @@ the owner's personal account. This page says what that would change and what it 
 
 - **What neither App may do:** administer the repository (so neither can change a ruleset or a setting), read or write secrets, or start or rerun Actions workflows through the API. Both would be installed on this repository only.
 - **Actions, plainly:** `aip-agents` can push branches and open pull requests, and those trigger workflows; a change to a workflow file in a pull request runs that changed workflow. So what workflows can reach (repository secrets, OIDC trust, publishing or release rights) must be limited to trusted refs and jobs. That is checked by the owner before any App is installed.
-- **The review check (planned):** the protected branch's required `independent-review` check would count only a status posted by `aip-review`. This is set only after the exact-head behaviour has been verified.
-- **Release tags (planned):** only the owner would be able to create, move or delete them, through a tag ruleset whose only bypass is the repository-admin role, which on this personal repository is the owner alone today. It is applied only after a test on a harmless tag namespace shows the agents' App refused for create, update and delete. If owner-only bypass cannot be shown, tags stay blocked for everyone.
+- **The review check:** `main` requires the `independent-review` status, and only a status posted by `aip-review` counts (pinned on 2026-12-07).
+- **Release tags:** two active rulesets cover `v*` tags. One restricts creating them, and its only bypass is the repository-admin role, which on this personal repository is the owner alone today. The other prohibits moving or deleting them, with no bypass. Their configuration has been verified through the API. Still to do: the live test that the agents' App is refused. It runs on a temporary ruleset with the same rules over a harmless test pattern, never on a release tag, which could then never be deleted.
 
 ## Tokens, not keys
 
@@ -27,10 +28,10 @@ the owner's personal account. This page says what that would change and what it 
 - **What an agent gets:** a token for this repository only, with exactly its App's permissions, valid for one hour.
 - **The adapters** (`scripts/github-app-adapters.py`) keep git and gh on this repository and drop any older credential. They prevent mistakes, not misuse.
 
-## The seats' switch to the Apps (planned)
+## The seats' switch to the Apps (done on 2026-12-06)
 
-All seats share one operating-system account, and today they reach GitHub through one shim that hands
-them the owner's token. The switch replaces that shim with `scripts/aip-gh-shim.sh` (installed as the
+All seats share one operating-system account. Before the switch they reached GitHub through one shim
+that handed them the owner's token. The switch replaced that shim with `scripts/aip-gh-shim.sh` (installed as the
 account's `gh`, which git also uses as its credential helper). It has no owner token and no fallback to
 one, and it stops, with nothing sent to GitHub, whenever anything is not exactly right: no seat
 identity, no readable seat map, a seat that is not listed, or an entry that is not exactly one of
@@ -66,7 +67,7 @@ can be done, not who does it: every seat of the shared account could run it.
 
 ## What this does not do yet
 
-- **Review independence is not enforced.** All agents run as one operating-system user on one machine, so any of them could ask the broker for the reviewer's token. What the Apps add is a clear record: every push, merge and review status is attributed to an App, not to the owner. Separating the reviewer, with its own OS account and nothing the builders can reach, is a later decision for the owner.
+- **Review independence is not enforced.** All agents run as one operating-system user on one machine, so any of them could ask the broker for the reviewer's token. What the Apps add is a clear record: every push, merge and review status is attributed to an App, not to the owner. Separating the reviewer, with its own OS account and nothing the builders can reach, is planned after 0.1 ([#157](https://github.com/Nepiii/agent-inbox-protocol/issues/157); threat model R-19).
 - **One App for the lead and the builders.** GitHub cannot tell them apart; who merges is the team's policy.
 
 The synthetic tests are `scripts/github-app-test.py`: a throwaway key, a stub of GitHub's token endpoint, and real `git` runs. The installer's `--token agents|review` (the token read from a terminal without echo or shell trace, then published only as a new private file with an exclusive link) is tested by `scripts/github-app-broker-install-test.sh`, as an ordinary user in a throwaway directory: the placement cases (a parent directory others could write or a linked one included), something appearing at the target just before publishing, and the terminal path on a pseudo-terminal. The root-only parts (the ownership checks on the installer and the programs, and the real `/var/lib/aip-github`) are not tested there.
