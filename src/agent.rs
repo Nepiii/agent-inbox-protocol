@@ -86,6 +86,8 @@ pub enum AgentError {
     BindingFailed(BindFailure),
     #[error("pairing is not active")]
     PairingNotActive,
+    #[error("only a revoked pairing can be retired")]
+    PairingNotRevoked,
     #[error("the relay requires the account password to publish this agent's identity")]
     SetupAuthRequired,
     #[error("the agent stopped after a failed write of its state; reopen it")]
@@ -136,6 +138,9 @@ pub enum DropReason {
     UnverifiedSender,
     /// T4: message index not strictly higher than the pairing's mark for that session.
     Replayed,
+    /// T4.7: the event opens a new session, and the replay state is at its bound; the
+    /// pairing was suspended before anything was admitted.
+    ReplayStateFull,
     RoomMismatch,
     WrongEventType,
     PairingNotActive,
@@ -144,6 +149,19 @@ pub enum DropReason {
 
 /// How many of the most recent discarded events [`Agent::dropped`] keeps.
 pub const MAX_DROPS_KEPT: usize = 64;
+
+/// T4.7: the most replay marks (Megolm sessions) one pairing may hold. A new session past
+/// it suspends the pairing.
+pub const MAX_MARKS_PER_PAIRING: usize = 10_000;
+/// T4.7: the most replay marks the store may hold across all its pairings. A new session
+/// past it suspends the pairing it came for.
+pub const MAX_MARKS_IN_STORE: usize = 20_000;
+/// The reason a pairing suspended at [`MAX_MARKS_PER_PAIRING`] carries.
+pub const PAIRING_REPLAY_STATE_FULL: &str =
+    "this pairing's replay state is at its bound; revoke it, retire it and pair again";
+/// The reason a pairing suspended at [`MAX_MARKS_IN_STORE`] carries.
+pub const STORE_REPLAY_STATE_FULL: &str =
+    "the store's replay state is at its bound; revoke and retire an old pairing, then pair again";
 
 /// The longest sync position (`next_batch`) the agent takes from the relay, in bytes. The
 /// position is opaque, sent back on the next sync and saved with the state; relays use
@@ -187,6 +205,11 @@ struct State {
     /// for a store that never had an identity.
     #[serde(default)]
     identity: Option<OwnIdentity>,
+    /// P9, T4.5: the rooms of pairings that were retired. Their records and replay marks
+    /// are gone; the room stays refused for any new pairing, forever. Absent in a store
+    /// from before retiring existed, where it is empty.
+    #[serde(default)]
+    used_rooms: std::collections::BTreeSet<String>,
 }
 
 /// The name under which undelivered ciphertext is kept in the encrypted store.
@@ -1160,14 +1183,16 @@ impl<T: Transport> Agent<T> {
         Ok(())
     }
 
-    /// True if `room_id` belongs, or ever belonged, to a pairing of this agent. Such a
-    /// room is never used for a new pairing: its old Megolm sessions must not meet an
-    /// empty replay history (T4).
+    /// True if `room_id` belongs, or ever belonged, to a pairing of this agent, including
+    /// one that was retired. Such a room is never used for a new pairing: its old Megolm
+    /// sessions must not meet an empty replay history (T4).
     fn room_was_used(&self, room_id: &str) -> bool {
-        self.state
-            .pairings
-            .values()
-            .any(|p| p.room_id.as_deref() == Some(room_id))
+        self.state.used_rooms.contains(room_id)
+            || self
+                .state
+                .pairings
+                .values()
+                .any(|p| p.room_id.as_deref() == Some(room_id))
     }
 
     /// This agent's own pin, to be given to a peer out of band.
@@ -1347,6 +1372,32 @@ impl<T: Transport> Agent<T> {
                 .map_err(crypto_err)?;
         }
         Ok(())
+    }
+
+    /// T4.5: retires a revoked pairing. Its record and its replay marks are deleted and
+    /// its room is kept in the record of used rooms, in one write of the state: the room
+    /// stays refused for any new pairing (P9), and the capacity its marks took is free
+    /// again (T4.7). The pairing ID is not reused. Only a revoked pairing can be retired;
+    /// nothing else changes. If the write fails, the agent halts as for any failed write.
+    /// Reopened, the state is the old one (still revoked, with its marks) when the write
+    /// failed before replacing the file, and may be the new one (retired) when it failed
+    /// after, syncing the directory; never a mix, and in both the room stays refused.
+    pub fn retire(&mut self, pairing_id: &str) -> Result<(), AgentError> {
+        if self.halted.load(Ordering::Relaxed) {
+            return Err(AgentError::Halted);
+        }
+        match self.state.pairings.get(pairing_id) {
+            None => return Err(AgentError::PairingNotActive),
+            Some(p) if p.state != PairingState::Revoked => {
+                return Err(AgentError::PairingNotRevoked)
+            }
+            Some(_) => {}
+        }
+        let retired = self.state.pairings.remove(pairing_id);
+        if let Some(room) = retired.and_then(|p| p.room_id) {
+            self.state.used_rooms.insert(room);
+        }
+        self.save()
     }
 
     fn add_pairing(
@@ -2283,22 +2334,47 @@ impl<T: Transport> Agent<T> {
         let Some((session_id, index)) = index else {
             return self.drop_event(DropReason::Undecryptable);
         };
-        let Some(pairing) = self.state.pairings.get_mut(pairing_id) else {
+        let Some(pairing) = self.state.pairings.get(pairing_id) else {
             return Ok(None);
         };
-        if pairing
-            .replay_marks
-            .get(&session_id)
-            .is_some_and(|mark| index <= *mark)
-        {
-            return self.drop_event(DropReason::Replayed);
+        match pairing.replay_marks.get(&session_id) {
+            Some(mark) if index <= *mark => return self.drop_event(DropReason::Replayed),
+            Some(_) => {}
+            // T4.7: a session not seen before takes a new mark, within the bounds. At a
+            // bound the pairing is suspended, durably, before anything of this event is
+            // admitted; the marks it has stay. A session already known still advances.
+            None => {
+                let full = if pairing.replay_marks.len() >= MAX_MARKS_PER_PAIRING {
+                    Some(PAIRING_REPLAY_STATE_FULL)
+                } else if self.marks_in_store() >= MAX_MARKS_IN_STORE {
+                    Some(STORE_REPLAY_STATE_FULL)
+                } else {
+                    None
+                };
+                if let Some(why) = full {
+                    self.suspend(pairing_id, why)?;
+                    return self.drop_event(DropReason::ReplayStateFull);
+                }
+            }
         }
         // Advance durably first, hand the envelope on second (at most once). If the mark
         // cannot be written, the error stops this sync and nothing is handed on.
+        let Some(pairing) = self.state.pairings.get_mut(pairing_id) else {
+            return Ok(None);
+        };
         pairing.replay_marks.insert(session_id, index);
         self.save()?;
 
         Ok(Some(envelope::parse(&plain["content"])))
+    }
+
+    /// How many replay marks the store holds, across all its pairings (T4.7).
+    fn marks_in_store(&self) -> usize {
+        self.state
+            .pairings
+            .values()
+            .map(|p| p.replay_marks.len())
+            .sum()
     }
 
     fn drop_event(&mut self, why: DropReason) -> Result<Option<Parsed>, AgentError> {
@@ -2563,6 +2639,10 @@ impl<T: Transport> crate::owner::Channel for Agent<T> {
         Agent::revoke(self, pairing_id)
             .await
             .map_err(|e| e.to_string())
+    }
+
+    fn retire(&mut self, pairing_id: &str) -> Result<(), String> {
+        Agent::retire(self, pairing_id).map_err(|e| e.to_string())
     }
 
     async fn request(

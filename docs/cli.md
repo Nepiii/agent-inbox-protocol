@@ -64,6 +64,7 @@ Inside `run`, type `help`. The commands are:
 | `ask <peer> <type> <project> [minutes]` | Sends a question; its text is asked for on the next line. Valid for 60 minutes unless you say otherwise (at most seven days). At most 64 questions can be open at once. |
 | `rules`, `peers` | Lists the rules and the pairings. |
 | `revoke <peer>` | Revokes a pairing at once, on your side: from then on nothing more is handed over for it or accepted from it. It cannot take back a reply already handed over to encryption before it. The other owner's agent is not told and still lists the pairing as active. |
+| `retire <peer>` | Retires a revoked pairing: it leaves the list together with the replay record it kept, and its room is remembered so that it is never used again. This frees replay capacity (see Limits). It cannot be undone, and only a revoked pairing can be retired. |
 | `grant <peer> <minutes> <asks> <template>[,<template>...]` | Lets your AI agent ask that peer with these templates (see "An AI agent asking through the inbox"). The purpose is asked for next, then everything the grant allows is shown, and only `yes` makes it. At most 24 hours and 50 asks. |
 | `grants`, `ungrant <grant>` | Lists your agent's grants; ends one at once. Ending a grant says exactly how many of its questions are already encrypted and may still be delivered, until when, and that revoking the pairing stops them. |
 | `quit` | Stops. Held replies are destroyed (see Limits). |
@@ -458,6 +459,15 @@ the pilot path; the acceptance run does so with the release build.
   every message it takes in; while that question goes unanswered, nothing new is
   received (until the connection's time limit). Held replies, undelivered messages and
   owed refusals still expire on time meanwhile.
+- **Replay capacity is bounded.** To refuse a replayed message, the agent keeps one small
+  record for each encryption session a peer has used, for as long as the pairing is
+  listed, also after it is revoked. A peer starts a new session about once a week, or
+  every 100 messages. A pairing keeps at most 10,000 of these records, and the store
+  20,000 in all. When a peer's new session would pass either bound, that pairing is
+  suspended before anything of it is accepted, and `peers` shows it as suspended.
+  Questions to it are then not sent, and nothing of it is received. To go on: revoke
+  it, `retire` it (and, when the store as a whole is full, retire old revoked
+  pairings), and pair again.
 - **Store directory checks are made on Linux and macOS**: the store
   directory must be private to its owner, contain only the owner's own files without
   links, and sit where nobody else could replace it. Copying a store in from elsewhere

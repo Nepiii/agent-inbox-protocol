@@ -266,6 +266,9 @@ impl Channel for Recorder {
         wire.version.send_modify(|v| *v += 1);
         Ok(())
     }
+    fn retire(&mut self, _: &str) -> Result<(), String> {
+        Err("only a revoked pairing can be retired".into())
+    }
     async fn request(
         &mut self,
         pairing: &str,
