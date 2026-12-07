@@ -19,6 +19,20 @@ export default defineConfig({
     build: { assetsInlineLimit: 0 },
   },
   trailingSlash: 'always',
+  // Code blocks: Astro's default theme, with its comment grey (#6A737D, 3.05:1 on the site's code
+  // background) made lighter (#9AA5B1, 6.3:1) for WCAG AA; scripts/site-browser-check.py checks it.
+  markdown: {
+    shikiConfig: {
+      theme: 'github-dark',
+      transformers: [{
+        name: 'aip-comment-contrast',
+        span(node) {
+          const style = node.properties?.style;
+          if (typeof style === 'string') node.properties.style = style.replace(/#6A737D/gi, '#9AA5B1');
+        },
+      }],
+    },
+  },
   // No runtime or build-time image processing: images are committed as files.
   image: { service: passthroughImageService() },
   integrations: [
