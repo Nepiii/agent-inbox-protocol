@@ -1,15 +1,16 @@
 ---
-// The home page's hero: the promise in one line over the ink sky, and below it a paper
-// ground stippled like a print (lib/ether-scene.ts): ripples from one agent, stopped by the
-// other's ring of rules except at its one opening. The ripples spread once on load, then the
-// picture rests and only follows the pointer and the scroll, so there is nothing to pause.
-// Without JavaScript or WebGL the flat mark stands on the ground instead.
+// The home page's hero: the promise in one line, over a painted sky where two colossal statues
+// reach out of the clouds toward each other until their fingertips almost meet: two agents, two
+// owners, one exchange. The painting (public/images/reach-*.webp) floats in the paper: its sky
+// fades into the page above, its clouds into the page below.
+// With WebGL, lib/ether-scene.ts draws it instead: the paint develops out of the paper from the
+// point where the hands meet, a spark lights in the gap, then everything rests. Scrolling down
+// dissolves the painting back into the paper. Without JavaScript or WebGL, or with reduced
+// motion, the painting is simply shown.
 // The story of one request is told below the hero, by InboxDemo.astro.
-import Logo from './Logo.astro';
 ---
 <section class="ether" aria-labelledby="hero-title">
   <div class="copy wrap">
-    <p class="pill">Open protocol · draft 0.1 · local pilot</p>
     <h1 id="hero-title" class="serif">Your agent asks.<br /> Their rules answer.</h1>
     <p class="lede">
       Your AI agent can ask someone else's agent a question. Messages are end-to-end
@@ -17,14 +18,20 @@ import Logo from './Logo.astro';
       anything private is looked up.
     </p>
     <div class="ctas">
-      <a class="btn btn-paper" href="/docs/how-it-works/">See how it works</a>
-      <a class="btn btn-glass" href="/docs/quickstart/">Try it locally</a>
+      <a class="btn btn-ink" href="/docs/how-it-works/">See how it works</a>
+      <a class="btn btn-line" href="/docs/quickstart/">Try it locally</a>
     </div>
+    <p class="status">Open protocol · draft 0.1 · local pilot</p>
   </div>
   <div class="stage" aria-hidden="true">
-    <span class="ground"></span>
+    <img
+      class="painting"
+      src="/images/reach-2400.webp"
+      srcset="/images/reach-800.webp 800w, /images/reach-1400.webp 1400w, /images/reach-2400.webp 2400w"
+      sizes="100vw" width="2400" height="1340" alt="" fetchpriority="high" decoding="async"
+    />
+    <span class="mist"></span>
     <canvas></canvas>
-    <span class="mark"><Logo size={150} /></span>
   </div>
 </section>
 
@@ -32,14 +39,15 @@ import Logo from './Logo.astro';
   // three.js loads once the page is idle, so it never delays the text or the navigation.
   const host = document.querySelector<HTMLElement>('.ether');
   const canvas = host?.querySelector<HTMLCanvasElement>('canvas');
+  const img = host?.querySelector<HTMLImageElement>('.painting');
   const fallback = () => { if (host) host.dataset.scene = 'none'; };
-  const start = () => import('../lib/ether-scene').then(({ mountEtherScene }) => {
-    if (!host || !canvas) return;
-    if (mountEtherScene(host, canvas)) host.classList.add('live');
+  const start = () => import('../lib/ether-scene').then(async ({ mountEtherScene }) => {
+    if (!host || !canvas || !img) return;
+    if (await mountEtherScene(host, canvas, img)) host.classList.add('live');
     else fallback();
   }).catch(fallback);
   if (host && canvas && 'IntersectionObserver' in window && 'ResizeObserver' in window) {
-    host.dataset.scene = 'pending'; // the flat mark steps aside for the picture
+    host.dataset.scene = 'pending'; // the painting waits in the paper for the scene
     if ('requestIdleCallback' in window) requestIdleCallback(() => void start(), { timeout: 1200 });
     else setTimeout(() => void start(), 300);
   }
@@ -48,47 +56,41 @@ import Logo from './Logo.astro';
 <style>
   .ether {
     position: relative; isolation: isolate; overflow: hidden;
-    min-height: min(calc(100svh - 68px), 900px); /* the first screen, below the header */
-    display: grid; grid-template-rows: auto minmax(300px, 1fr);
-    color: var(--on-ink);
-    background: linear-gradient(180deg, var(--sky-top) 0%, #0a1d66 26%, #1739b8 58%, #3f5ccb 100%);
+    display: grid; justify-items: center;
+    color: var(--ink-3); background-color: var(--paper);
   }
-  /* The ground: paper, rising to a curved horizon; it runs on into the page below. */
-  .stage { position: relative; margin-top: 34px; }
-  .ground, canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
-  .ground { background: linear-gradient(180deg, rgb(239 228 204 / 0) 0%, var(--paper) 44%); }
-  canvas { opacity: 0; transition: opacity .6s ease; }
-  .ether[data-ready='true'] canvas { opacity: 1; }
-  .mark { position: absolute; inset: 0; display: grid; place-items: center; color: var(--ink); }
-  .ether[data-scene='pending'] .mark, .ether.live .mark { display: none; }
-
-  .copy { text-align: center; padding-top: clamp(28px, 5vh, 64px); }
-  .pill {
-    display: inline-block; margin: 0 0 22px; padding: 7px 14px; border-radius: 999px;
-    border: 1px solid rgba(246, 239, 224, .35); background: rgba(246, 239, 224, .06);
-    color: rgba(246, 239, 224, .85); font-size: 13px; letter-spacing: .03em;
-    backdrop-filter: blur(6px);
-  }
+  .copy { position: relative; z-index: 1; text-align: center; padding-top: clamp(36px, 7vh, 88px); }
   h1 {
-    margin: 0 auto 22px; font-size: clamp(2.7rem, 7vw, 5.6rem); line-height: .98; letter-spacing: -0.035em;
-    color: #fbf6ea; text-shadow: 0 0 60px rgba(160, 185, 255, .45);
+    margin: 0 auto 22px; font-size: clamp(2.7rem, 7vw, 6rem); line-height: .98; letter-spacing: -0.035em;
+    color: var(--ink-3); text-wrap: balance;
   }
-  .lede { max-width: 50ch; margin: 0 auto 28px; font-size: clamp(1.02rem, 1.4vw, 1.16rem); line-height: 1.6; color: rgba(246, 239, 224, .88); text-wrap: balance; }
-  .lede em { color: #fff; }
+  .lede { max-width: 48ch; margin: 0 auto 28px; font-size: clamp(1.02rem, 1.4vw, 1.16rem); line-height: 1.6; color: var(--text); text-wrap: pretty; }
+  .lede em { color: var(--ink); }
   .ctas { display: flex; gap: 12px; justify-content: center; flex-wrap: wrap; }
-  .btn-glass {
-    color: var(--on-ink); border-color: rgba(246, 239, 224, .4); background: rgba(246, 239, 224, .08);
-    backdrop-filter: blur(8px);
-  }
-  .btn-glass:hover { color: #fff; background: rgba(246, 239, 224, .16); }
-  /* Over the sky, which runs from near black to near white, one colour cannot always show: a
-     white ring with a dark halo, so one of the two always stands out. */
-  .ether :focus-visible { outline-color: #fff; box-shadow: 0 0 0 6px #050d33; }
+  .btn-line { background: var(--paper); }
+  .status { margin: 18px 0 0; font-size: 13px; letter-spacing: .03em; color: var(--muted); }
 
-  @media (max-width: 899px) {
-    .ether { grid-template-rows: auto minmax(280px, 38vh); }
+  /* The painting: a band under the text whose sky rises behind the buttons and fades into the
+     paper, and whose clouds sink into the paper below. */
+  .stage {
+    position: relative; width: 100%;
+    height: min(56.25vw, 86svh); min-height: 300px;
+    margin-top: calc(-1 * min(6vw, 84px));
   }
-  @media (prefers-reduced-motion: reduce) {
-    canvas { transition: none !important; }
+  .painting, .mist, canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
+  .painting { object-fit: cover; object-position: 50% 100%; }
+  .mist {
+    background: linear-gradient(180deg, var(--paper) 0%, rgb(239 228 204 / .72) 12%, rgb(239 228 204 / 0) 30%,
+      rgb(239 228 204 / 0) 76%, var(--paper) 100%);
+  }
+  canvas { opacity: 0; }
+  /* While the scene starts, the paper waits; once it runs, the canvas is the painting. */
+  .ether[data-scene='pending'] .painting, .ether[data-scene='pending'] .mist,
+  .ether.live .painting, .ether.live .mist { opacity: 0; }
+  .ether.live canvas { opacity: 1; }
+
+  @media (max-width: 760px) {
+    .stage { height: 78vw; margin-top: -4vw; }
+    .painting { object-position: 63% 100%; }
   }
 </style>

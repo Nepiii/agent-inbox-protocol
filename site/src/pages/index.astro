@@ -12,12 +12,11 @@ const posts = (await publishedPosts()).slice(0, 3);
 // what a party can or cannot see describe the 0.1 design for the local pilot.
 
 ---
-<Base title={SITE.name} headerTone="ink">
+<Base title={SITE.name} headerTone="paper">
   <EtherHero />
   <InboxDemo />
 
   <section class="wrap how" aria-labelledby="how">
-    <p class="eyebrow">How it works</p>
     <h2 id="how" class="serif">From question to answer in four steps.</h2>
     <ol class="steps">
       <li data-anim>
@@ -60,11 +59,10 @@ const posts = (await publishedPosts()).slice(0, 3);
   </section>
 
   <section class="wrap sees" aria-labelledby="sees">
-    <p class="eyebrow">Who sees what</p>
     <h2 id="sees" class="serif">The relay carries it. It cannot read it.</h2>
     <div class="wire" data-anim>
-      <div class="track" aria-hidden="true">
-        <span class="end"></span><span class="mid"></span><span class="end"></span><span class="env"></span>
+      <div class="frame">
+        <img class="paint" src="/images/relay-1400.webp" srcset="/images/relay-800.webp 800w, /images/relay-1400.webp 1400w, /images/relay-2400.webp 2400w" sizes="(max-width: 1240px) 100vw, 1180px" width="2400" height="1085" alt="" loading="lazy" decoding="async" />
       </div>
       <p class="labels"><span>Alice's agent</span><span>The relay</span><span>Bob's agent</span></p>
     </div>
@@ -87,9 +85,8 @@ const posts = (await publishedPosts()).slice(0, 3);
   </section>
 
   <section class="wrap status" aria-labelledby="status">
-    <div class="status-box">
+    <div class="status-text">
       <div>
-        <p class="eyebrow">Where it stands</p>
         <h2 id="status" class="serif">Implemented and tested. Not released.</h2>
         <p>
           Version 0.1 is a draft for a local pilot: implemented, independently reviewed, and tested
@@ -105,7 +102,6 @@ const posts = (await publishedPosts()).slice(0, 3);
 
   {posts.length > 0 && (
     <section class="wrap posts" aria-labelledby="journal">
-      <p class="eyebrow">From the blog</p>
       <h2 id="journal" class="serif">Notes from building it</h2>
       <ul>
         {posts.map(post => (
@@ -122,8 +118,8 @@ const posts = (await publishedPosts()).slice(0, 3);
 </Base>
 
 <script>
-  // Each small drawing plays once, when it scrolls into view. Without this script,
-  // or with reduced motion, they are simply there, finished.
+  // Each painting develops out of the paper once, when it scrolls into view. Without this
+  // script, or with reduced motion, they are simply there, finished.
   const still = matchMedia('(prefers-reduced-motion: reduce)').matches;
   if (!still && 'IntersectionObserver' in window) {
     const io = new IntersectionObserver(entries => {
@@ -132,7 +128,7 @@ const posts = (await publishedPosts()).slice(0, 3);
         (entry.target as HTMLElement).dataset.anim = 'in';
         io.unobserve(entry.target);
       }
-    }, { threshold: 0.6 });
+    }, { threshold: 0.35 });
     for (const el of document.querySelectorAll<HTMLElement>('[data-anim]')) {
       el.dataset.anim = 'pending';
       io.observe(el);
@@ -141,9 +137,33 @@ const posts = (await publishedPosts()).slice(0, 3);
 </script>
 
 <style>
-  section h2 { font-size: clamp(2rem, 4.6vw, 3.4rem); line-height: 1.04; color: var(--ink-3); margin: 14px 0 36px; max-width: 20ch; }
+  section h2 { font-size: clamp(2rem, 4.6vw, 3.4rem); line-height: 1.04; color: var(--ink-3); margin: 0 0 36px; max-width: 20ch; text-wrap: balance; }
   .more { margin-top: 28px; font-weight: 600; }
   .note { margin-top: 28px; max-width: 70ch; font-size: .95rem; color: var(--muted); }
+
+  /* The paintings sit in the paper, their edges already faded into it. When one scrolls into
+     view, the paint spreads out from a point through a ragged brush-shaped mask, as wet paint
+     spreads on paper, and comes into focus as it dries. At rest the mask covers everything. */
+  .paint {
+    display: block; width: 100%; height: auto;
+    -webkit-mask: url('/images/brush-mask.webp') 50% 50% / 400% 400% no-repeat;
+    mask: url('/images/brush-mask.webp') 50% 50% / 400% 400% no-repeat;
+  }
+  [data-anim='pending'] .paint { -webkit-mask-size: 1% 1%; mask-size: 1% 1%; -webkit-mask-position: var(--at, 50% 50%); mask-position: var(--at, 50% 50%); }
+  [data-anim='in'] .paint { animation: develop var(--t, 1.9s) cubic-bezier(.16, 1, .3, 1) var(--d, 0s) both; }
+  @keyframes develop {
+    from {
+      -webkit-mask-size: 1% 1%; mask-size: 1% 1%;
+      -webkit-mask-position: var(--at, 50% 50%); mask-position: var(--at, 50% 50%);
+      filter: blur(10px) saturate(.4);
+    }
+    55% { filter: blur(0) saturate(1); }
+    to {
+      -webkit-mask-size: 400% 400%; mask-size: 400% 400%;
+      -webkit-mask-position: 50% 50%; mask-position: 50% 50%;
+      filter: none;
+    }
+  }
 
   .how { padding-top: 96px; }
   .steps { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(4, 1fr); gap: 32px; }
@@ -172,37 +192,40 @@ const posts = (await publishedPosts()).slice(0, 3);
   @keyframes draw { from { stroke-dashoffset: 1; opacity: 0; } 8% { opacity: 1; } to { stroke-dashoffset: 0; opacity: 1; } }
   @keyframes pop { from { opacity: 0; transform: scale(.4); } to { opacity: 1; transform: none; } }
 
+  /* Who sees what: the relay is a blindfolded messenger carrying a sealed casket between two
+     towers. The paint spreads from the messenger, and as the page scrolls the sky drifts. */
   .sees { padding-top: 104px; }
-  .wire { max-width: 760px; }
-  .track { position: relative; height: 44px; }
-  .track::before { content: ''; position: absolute; left: 0; right: 0; top: 21px; height: 2px; background: var(--ink); }
-  .end { position: absolute; top: 14px; width: 16px; height: 16px; border-radius: 50%; background: var(--ink-3); }
-  .end:first-child { left: 0; }
-  .end:nth-child(3) { right: 0; }
-  .mid { position: absolute; left: calc(50% - 20px); top: 2px; width: 40px; height: 40px; border-radius: 50%; border: 2px dashed var(--muted); background: var(--paper); }
-  .env { position: absolute; top: 12px; left: calc(100% - 60px); width: 28px; height: 20px; border: 2px solid var(--ink); border-radius: 3px; background: var(--paper); }
-  .env::after { content: ''; position: absolute; left: 50%; top: 50%; width: 6px; height: 6px; margin: -3px; border-radius: 50%; background: var(--ink); }
-  [data-anim='pending'] .env { left: 24px; }
-  [data-anim='in'] .env { animation: carry 2.6s ease-in-out .2s both; }
-  @keyframes carry { from { left: 24px; } to { left: calc(100% - 60px); } }
-  .labels { display: grid; grid-template-columns: 1fr 1fr 1fr; margin: 6px 0 0; font-weight: 700; font-size: .95rem; color: var(--ink-3); }
-  .labels span:nth-child(2) { text-align: center; color: var(--muted); }
-  .labels span:nth-child(3) { text-align: right; }
-  .seen { display: grid; grid-template-columns: 1fr 1fr; gap: 32px; margin-top: 36px; max-width: 760px; }
+  .frame { overflow-x: clip; margin: 0 -16px; }
+  .wire .paint { --at: 36% 40%; --t: 2.4s; }
+  .labels { position: relative; height: 1.6em; margin: -3.5% 0 0; font-weight: 700; font-size: .95rem; color: var(--ink-3); }
+  .labels span { position: absolute; top: 0; translate: -50% 0; white-space: nowrap; }
+  .labels span:nth-child(1) { left: 15%; }
+  .labels span:nth-child(2) { left: 36%; }
+  .labels span:nth-child(3) { left: 85.5%; }
+  @supports (animation-timeline: view()) {
+    @media (prefers-reduced-motion: no-preference) {
+      .wire .paint { animation: drift linear both; animation-timeline: view(); }
+      .wire[data-anim='in'] .paint {
+        animation: develop var(--t) cubic-bezier(.16, 1, .3, 1) both, drift linear both;
+        animation-timeline: auto, view();
+      }
+    }
+  }
+  @keyframes drift { from { translate: -2.5% 0; } to { translate: 2.5% 0; } }
+  .seen { display: grid; grid-template-columns: 1fr 1fr; gap: 32px; margin-top: 40px; max-width: 760px; }
   .seen h3 { margin: 0 0 12px; font-size: 1.05rem; color: var(--ink-3); }
   .chips { list-style: none; margin: 0; padding: 0; display: flex; flex-wrap: wrap; gap: 8px; }
   .chips li { padding: 5px 12px; border: 1px solid var(--ink); border-radius: 999px; font-size: .92rem; color: var(--ink-3); }
   .chips.no li { border-style: dashed; border-color: var(--muted); color: var(--muted); }
 
-  @media (prefers-reduced-motion: reduce) {
-    .draw, .pop, .env { animation: none !important; }
-  }
-
   .status { padding-top: 104px; }
-  .status-box { display: grid; grid-template-columns: 1.6fr 1fr; gap: 40px; align-items: end; background: var(--paper-2); border-radius: 12px; padding: 44px; }
-  .status-box h2 { margin-bottom: 18px; }
-  .status-box p { max-width: 62ch; }
-  .status-links { display: grid; gap: 12px; justify-items: start; }
+  .status-text h2 { margin-bottom: 18px; }
+  .status-text p { max-width: 54ch; }
+  .status-links { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 28px; }
+
+  @media (prefers-reduced-motion: reduce) {
+    .paint, .draw, .pop { animation: none !important; }
+  }
 
   .posts { padding-top: 104px; }
   .posts ul { list-style: none; padding: 0; margin: 0; display: grid; grid-template-columns: repeat(3, 1fr); gap: 24px; }
@@ -211,10 +234,14 @@ const posts = (await publishedPosts()).slice(0, 3);
   .posts .t { font: 400 1.35rem/1.2 var(--serif); }
 
   @media (max-width: 900px) {
-    .status-box { grid-template-columns: 1fr; }
     .posts ul { grid-template-columns: 1fr; }
-    .steps { grid-template-columns: 1fr 1fr; }
+    .steps { grid-template-columns: 1fr 1fr; gap: 28px 20px; }
     .seen { grid-template-columns: 1fr; gap: 24px; }
-    .status-box { padding: 28px; }
+  }
+  @media (max-width: 600px) {
+    .labels { display: grid; grid-template-columns: 1fr 1fr 1fr; height: auto; margin-top: 4px; font-size: .9rem; }
+    .labels span { position: static; translate: none; white-space: normal; }
+    .labels span:nth-child(2) { text-align: center; }
+    .labels span:nth-child(3) { text-align: right; }
   }
 </style>
