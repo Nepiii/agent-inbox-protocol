@@ -1,11 +1,12 @@
 ---
-// The home page's hero: the promise in one line over the ink sky, and below it a paper
-// ground stippled like a print (lib/ether-scene.ts): ripples from one agent, stopped by the
-// other's ring of rules except at its one opening. The ripples spread once on load, then the
-// picture rests and only follows the pointer and the scroll, so there is nothing to pause.
-// Without JavaScript or WebGL the flat mark stands on the ground instead.
+// The home page's hero: the promise in one line over the ink sky, which dissolves grain by
+// grain into a paper ground (lib/ether-scene.ts). On the paper lies a symbolon, the Greek
+// token broken in two whose halves prove a pairing (Symbolon.astro). Its halves wait apart
+// while the scene loads and join once during the scene's intro; then everything rests, so
+// there is nothing to pause. Without JavaScript or WebGL, or with reduced motion, the token
+// is simply shown whole.
 // The story of one request is told below the hero, by InboxDemo.astro.
-import Logo from './Logo.astro';
+import Symbolon from './Symbolon.astro';
 ---
 <section class="ether" aria-labelledby="hero-title">
   <div class="copy wrap">
@@ -24,7 +25,7 @@ import Logo from './Logo.astro';
   <div class="stage" aria-hidden="true">
     <span class="ground"></span>
     <canvas></canvas>
-    <span class="mark"><Logo size={150} /></span>
+    <span class="token"><Symbolon /></span>
   </div>
 </section>
 
@@ -59,8 +60,22 @@ import Logo from './Logo.astro';
   .ground { background: linear-gradient(180deg, rgb(239 228 204 / 0) 0%, var(--paper) 44%); }
   canvas { opacity: 0; transition: opacity .6s ease; }
   .ether[data-ready='true'] canvas { opacity: 1; }
-  .mark { position: absolute; inset: 0; display: grid; place-items: center; color: var(--ink); }
-  .ether[data-scene='pending'] .mark, .ether.live .mark { display: none; }
+  .token {
+    position: absolute; left: 50%; bottom: 3%; translate: -50% 0;
+    width: min(500px, 92vw); aspect-ratio: 400 / 290;
+  }
+  /* The halves wait apart until the scene starts, then meet during its intro. */
+  .ether[data-scene='pending']:not(.live) .token :global(.half-l) { transform: translate(-58px, 10px) rotate(-8deg); }
+  .ether[data-scene='pending']:not(.live) .token :global(.half-r) { transform: translate(58px, -6px) rotate(7deg); }
+  .ether[data-scene='pending']:not(.live) .token :global(.thread),
+  .ether[data-phase='intro'] .token :global(.thread) { stroke-dasharray: 1; }
+  .ether[data-scene='pending']:not(.live) .token :global(.thread) { stroke-dashoffset: 1; }
+  .ether[data-phase='intro'] .token :global(.half-l) { animation: join-l 2.4s cubic-bezier(.5, 0, .2, 1) .2s both; }
+  .ether[data-phase='intro'] .token :global(.half-r) { animation: join-r 2.4s cubic-bezier(.5, 0, .2, 1) .2s both; }
+  .ether[data-phase='intro'] .token :global(.thread) { animation: thread .6s ease-out 2.6s both; }
+  @keyframes join-l { from { transform: translate(-58px, 10px) rotate(-8deg); } to { transform: none; } }
+  @keyframes join-r { from { transform: translate(58px, -6px) rotate(7deg); } to { transform: none; } }
+  @keyframes thread { from { stroke-dashoffset: 1; } to { stroke-dashoffset: 0; } }
 
   .copy { text-align: center; padding-top: clamp(28px, 5vh, 64px); }
   .pill {
@@ -86,9 +101,10 @@ import Logo from './Logo.astro';
   .ether :focus-visible { outline-color: #fff; box-shadow: 0 0 0 6px #050d33; }
 
   @media (max-width: 899px) {
-    .ether { grid-template-rows: auto minmax(280px, 38vh); }
+    .ether { grid-template-rows: auto minmax(300px, 40vh); }
   }
   @media (prefers-reduced-motion: reduce) {
     canvas { transition: none !important; }
+    .token :global(.half), .token :global(.thread) { transform: none !important; animation: none !important; stroke-dashoffset: 0 !important; }
   }
 </style>
