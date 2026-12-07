@@ -19,6 +19,7 @@ agent-inbox --dir <directory> --non-interactive pair accept [<file>] --code <25 
 agent-inbox --dir <directory> --non-interactive pair accept [<file>] --trust-channel      # scripts (below)
 agent-inbox --dir <directory> --non-interactive pair confirm [<file>] --code <25 digits>  # scripts (below)
 agent-inbox --dir <directory> --non-interactive pair confirm [<file>] --trust-channel     # scripts (below)
+agent-inbox --dir <directory> status                       # the inbox, its relay, its pairings
 agent-inbox --dir <directory> run [--agent-endpoint <dir>]  # the live agent
 agent-inbox bridge --socket <dir>/inbox.sock --owner-uid <n>  # for an AI agent (below)
 ```
@@ -70,6 +71,23 @@ agent-inbox bridge --socket <dir>/inbox.sock --owner-uid <n>  # for an AI agent 
     they first ask for the line to paste ("Paste the invite, then press Enter:"), and
     only then for the secrets. A file or input over 16 KiB, or one that is not one JSON
     object of the expected kind, is refused.
+- `status` says where the inbox is, whether its relay answers, and lists its pairings
+  with each one's peer and state (with the agent's reason for a suspended one):
+
+  ```
+  status: inbox at /home/alice/agent-inbox (user @alice:relay.test)
+  status: relay at http://127.0.0.1:8008 answers
+  status: 1 pairing
+    pairing-0001  @bob:relay.test  active
+  ```
+
+  It asks no secret, does not open the store and changes nothing, so it can run while
+  `run` does; it cannot tell whether a passphrase is right (`run` does). The relay counts as
+  answering only if it gives a Matrix versions list, so another service on that port
+  does not; this does not prove which relay it is. A relay that does not answer is said
+  as such: check that it is running and, on another machine, the tunnel. With `--json`, `status` gives `inbox`, `user`, `relay`, `relayAnswers`
+  and `pairings`, a list in which each pairing has its ID, its peer, its state and
+  the reason (or null).
 - `init` and `pair` open the store, do their one thing and exit. They cannot run
   while `run` is running on the same directory (the store has one writer).
 - Rules and facts are the owner's own files, `rules.json` and `facts.json`, read
