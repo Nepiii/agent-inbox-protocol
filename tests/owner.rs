@@ -92,6 +92,8 @@ async fn while_stalled(stalled: impl Fn() -> bool) {
 #[derive(Default)]
 struct Wire {
     out: Vec<Out>,
+    /// Suspended pairings the owner has not been told of yet, with their reasons.
+    suspensions: Vec<(String, String)>,
     revoked: bool,
     /// Commits fail before anything is read.
     down: bool,
@@ -323,6 +325,9 @@ impl Channel for Recorder {
     fn arrived(&mut self) -> Vec<agent_inbox::owner::Arrival> {
         std::mem::take(&mut self.wire.borrow_mut().arrivals)
     }
+    fn suspended(&mut self) -> Vec<(String, String)> {
+        std::mem::take(&mut self.wire.borrow_mut().suspensions)
+    }
     fn peers(&self) -> Vec<agent_inbox::owner::Peer> {
         let state = if self.wire.borrow().revoked {
             "revoked"
@@ -468,6 +473,9 @@ impl Console for Script {
     }
     fn agent_event(&mut self, event: AgentEvent) {
         self.events.push((self.clock.now(), event));
+    }
+    fn suspended(&mut self, pairing_id: &str, reason: &str) {
+        self.order.push(format!("suspended:{pairing_id}:{reason}"));
     }
     fn arrived(&mut self, arrival: agent_inbox::owner::Arrival) {
         self.order.push(format!("arrived:{}", arrival.in_reply_to));
@@ -3306,4 +3314,32 @@ async fn a_grant_end_waits_for_an_unconfirmed_write_to_report_it() {
             assert_eq!((reports[0].queued, reports[0].uncertain), (0, 1));
         }
     }
+}
+
+/// #146: a pairing that is suspended when the loop starts is told to the owner at its
+/// first turn, before any command is answered, and once only while the loop runs.
+#[tokio::test(start_paused = true)]
+async fn a_suspended_pairing_is_told_to_the_owner_at_the_start_once() {
+    let mut b = bench("suspension-told");
+    b.wire
+        .borrow_mut()
+        .suspensions
+        .push((PEER.into(), "a synthetic reason".into()));
+    b.run(vec![
+        ("2030-02-12T10:01:00Z", Command::Peers),
+        ("2030-02-12T10:02:00Z", Command::Stop),
+    ])
+    .await;
+    let told: Vec<&String> = b
+        .order
+        .iter()
+        .filter(|o| o.starts_with("suspended:"))
+        .collect();
+    assert_eq!(told, [&format!("suspended:{PEER}:a synthetic reason")]);
+    assert_eq!(
+        b.order.first().map(String::as_str),
+        Some(format!("suspended:{PEER}:a synthetic reason").as_str()),
+        "told after a command was answered: {:?}",
+        b.order
+    );
 }

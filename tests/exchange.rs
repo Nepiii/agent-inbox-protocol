@@ -2001,6 +2001,13 @@ async fn rejected_current_key_answer_halts_pairing() {
             "{variant}: {why:?}"
         );
         assert!(is_suspended(bob.agent.pairing_state(&pb)), "{variant}");
+        // The owner is told once, with the agent's own reason (#146).
+        assert_eq!(
+            agent_inbox::owner::Channel::suspended(&mut bob.agent),
+            [(pb.clone(), why.to_string())],
+            "{variant}"
+        );
+        assert!(agent_inbox::owner::Channel::suspended(&mut bob.agent).is_empty());
         let calls = bob.tap.calls();
         assert_eq!(
             calls.iter().filter(|c| c.path.contains("/send/")).count(),
@@ -2025,10 +2032,16 @@ async fn rejected_current_key_answer_halts_pairing() {
             dir,
         } = bob;
         drop(agent);
-        let agent = open(&account, &tap, &dir).await;
+        let mut agent = open(&account, &tap, &dir).await;
         assert!(
             is_suspended(agent.pairing_state(&pb)),
             "{variant}: halt was not kept"
+        );
+        // At each start, the owner is told again while it stays suspended.
+        assert_eq!(
+            agent_inbox::owner::Channel::suspended(&mut agent),
+            [(pb.clone(), why.to_string())],
+            "{variant}"
         );
     }
 }
@@ -3983,6 +3996,12 @@ async fn a_new_session_past_a_pairings_bound_suspends_it_first() {
     );
     let suspended = PairingState::Suspended(PAIRING_REPLAY_STATE_FULL.into());
     assert_eq!(bob.agent.pairing_state(&pb), Some(&suspended));
+    // The owner is told once, with the agent's reason (#146).
+    assert_eq!(
+        agent_inbox::owner::Channel::suspended(&mut bob.agent),
+        [(pb.clone(), PAIRING_REPLAY_STATE_FULL.to_owned())]
+    );
+    assert!(agent_inbox::owner::Channel::suspended(&mut bob.agent).is_empty());
     assert!(
         bob.agent.line().gone(&pb),
         "the pairing's line is still open"

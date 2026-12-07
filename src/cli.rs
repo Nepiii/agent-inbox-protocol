@@ -2058,6 +2058,16 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
         }
     }
 
+    /// The reason is the agent's own text (a binding check or a bound); it is shown as
+    /// inert text all the same, as it comes from the state file.
+    fn suspended(&mut self, pairing_id: &str, reason: &str) {
+        self.say(format!(
+            "* Pairing {} is suspended: {}. Nothing is sent to it or accepted from it any more. To use it again: revoke it, retire it, and pair again.",
+            inert(pairing_id),
+            inert(reason)
+        ));
+    }
+
     /// Identifiers only, never question or answer text (agent requester H5, AR8).
     fn agent_event(&mut self, event: AgentEvent) {
         let line = match event {
@@ -2601,6 +2611,23 @@ mod tests {
 
     fn printed(t: &Terminal<&'static [u8], Vec<u8>>) -> String {
         String::from_utf8(t.out.clone()).unwrap()
+    }
+
+    /// #146: a suspension is one line with the pairing, the agent's reason and the way
+    /// back; a reason with a line break or a control character stays on that one line.
+    #[test]
+    fn a_suspension_is_one_inert_line() {
+        let mut t = terminal("");
+        Console::suspended(&mut t, "pairing-0001", "device key differs from the pin");
+        assert_eq!(
+            printed(&t),
+            "* Pairing pairing-0001 is suspended: device key differs from the pin. Nothing is sent to it or accepted from it any more. To use it again: revoke it, retire it, and pair again.\n"
+        );
+        let mut t = terminal("");
+        Console::suspended(&mut t, "pairing-0002", "two\nlines\u{1b}[2J");
+        let out = printed(&t);
+        assert_eq!(out.lines().count(), 1, "{out}");
+        assert!(!out.contains('\u{1b}'), "{out}");
     }
 
     fn summary(id: &str) -> HeldSummary {

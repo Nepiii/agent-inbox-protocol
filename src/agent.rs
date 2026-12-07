@@ -157,11 +157,10 @@ pub const MAX_MARKS_PER_PAIRING: usize = 10_000;
 /// past it suspends the pairing it came for.
 pub const MAX_MARKS_IN_STORE: usize = 20_000;
 /// The reason a pairing suspended at [`MAX_MARKS_PER_PAIRING`] carries.
-pub const PAIRING_REPLAY_STATE_FULL: &str =
-    "this pairing's replay state is at its bound; revoke it, retire it and pair again";
+pub const PAIRING_REPLAY_STATE_FULL: &str = "this pairing's replay state is at its bound";
 /// The reason a pairing suspended at [`MAX_MARKS_IN_STORE`] carries.
 pub const STORE_REPLAY_STATE_FULL: &str =
-    "the store's replay state is at its bound; revoke and retire an old pairing, then pair again";
+    "the store's replay state is at its bound (retiring old revoked pairings frees it)";
 
 /// The longest sync position (`next_batch`) the agent takes from the relay, in bytes. The
 /// position is opaque, sent back on the next sync and saved with the state; relays use
@@ -571,6 +570,10 @@ pub struct Agent<T: Transport> {
     /// Authenticated replies and acknowledgements that arrived while an owner's loop
     /// was taking in requests ([`crate::owner::Channel`]).
     arrived: Vec<Received>,
+    /// Suspended pairings the owner has not been told of yet, with the agent's reason:
+    /// every pairing that is suspended when the store is opened, then each one that the
+    /// agent suspends ([`crate::owner::Channel::suspended`]).
+    suspensions: Vec<(String, String)>,
     /// Requests owed an `unsupported` answer, staged for the owner (see [`Staged`]).
     staged: Arc<Mutex<Staged>>,
     /// How long one [`crate::owner::Channel::wait`] asks the relay to wait for news.
@@ -678,6 +681,14 @@ impl<T: Transport> Agent<T> {
             lock.try_clone().map_err(state_err)?,
         );
         let since = Arc::new(Mutex::new(state.since.clone()));
+        let suspensions = state
+            .pairings
+            .values()
+            .filter_map(|p| match &p.state {
+                PairingState::Suspended(why) => Some((p.id.clone(), why.clone())),
+                _ => None,
+            })
+            .collect();
         let mut agent = Self {
             transport: Arc::new(transport),
             since,
@@ -690,6 +701,7 @@ impl<T: Transport> Agent<T> {
             halted: Arc::new(AtomicBool::new(false)),
             outgoing,
             arrived: Vec::new(),
+            suspensions,
             staged: Arc::default(),
             wait_ms: Arc::new(AtomicU32::new(30_000)),
             refused_outgoing: AtomicUsize::new(0),
@@ -1436,6 +1448,8 @@ impl<T: Transport> Agent<T> {
         if let Some(p) = self.state.pairings.get_mut(pairing_id) {
             if matches!(p.state, PairingState::Active | PairingState::AwaitingRoom) {
                 p.state = PairingState::Suspended(reason.to_owned());
+                self.suspensions
+                    .push((pairing_id.to_owned(), reason.to_owned()));
             }
         }
         // At this moment, before anything else is done or asked of the relay: no
@@ -2739,6 +2753,10 @@ impl<T: Transport> crate::owner::Channel for Agent<T> {
             // Stored without a take cannot happen: the content comes only from the take.
             Ok(_) => TakeResult::Failed("stored without a take".into()),
         }
+    }
+
+    fn suspended(&mut self) -> Vec<(String, String)> {
+        std::mem::take(&mut self.suspensions)
     }
 
     fn arrived(&mut self) -> Vec<crate::owner::Arrival> {
