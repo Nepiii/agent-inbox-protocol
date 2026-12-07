@@ -567,3 +567,4 @@ class PostDeployCheckTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+# Timing probe for PR #163 (closed unmerged).
