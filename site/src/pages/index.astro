@@ -98,9 +98,6 @@ const posts = (await publishedPosts()).slice(0, 3);
         <a class="btn btn-line" href={SITE.repo} rel="noopener">Follow on GitHub</a>
       </div>
     </div>
-    <div class="dock" data-anim>
-      <img class="paint" src="/images/drydock-1400.webp" srcset="/images/drydock-800.webp 800w, /images/drydock-1400.webp 1400w" sizes="(max-width: 900px) 100vw, 46vw" width="1400" height="1068" alt="" loading="lazy" decoding="async" />
-    </div>
   </section>
 
   {posts.length > 0 && (
@@ -221,13 +218,10 @@ const posts = (await publishedPosts()).slice(0, 3);
   .chips li { padding: 5px 12px; border: 1px solid var(--ink); border-radius: 999px; font-size: .92rem; color: var(--ink-3); }
   .chips.no li { border-style: dashed; border-color: var(--muted); color: var(--muted); }
 
-  /* Where it stands: the ship is built and rigged, still in its dry dock. Its paint rises from
-     the mist at the bottom. */
-  .status { padding-top: 104px; display: grid; grid-template-columns: 1fr 1.1fr; gap: 24px; align-items: center; }
+  .status { padding-top: 104px; }
   .status-text h2 { margin-bottom: 18px; }
   .status-text p { max-width: 54ch; }
   .status-links { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 28px; }
-  .dock .paint { --at: 50% 92%; --t: 2.2s; }
 
   @media (prefers-reduced-motion: reduce) {
     .paint, .draw, .pop { animation: none !important; }
@@ -240,7 +234,6 @@ const posts = (await publishedPosts()).slice(0, 3);
   .posts .t { font: 400 1.35rem/1.2 var(--serif); }
 
   @media (max-width: 900px) {
-    .status { grid-template-columns: 1fr; }
     .posts ul { grid-template-columns: 1fr; }
     .steps { grid-template-columns: 1fr 1fr; gap: 28px 20px; }
     .seen { grid-template-columns: 1fr; gap: 24px; }
