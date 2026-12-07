@@ -1654,5 +1654,35 @@ fn a_changed_pairing_file_is_refused_and_changes_nothing() {
     assert_eq!(status, Some(1), "{err}");
     assert!(err.contains("exists already"), "{err}");
     assert_eq!(state(&alice), before);
+
+    // A malformed output path fails as typed: nothing is issued and no file is made
+    // under the name it would have had without its trailing `/` or `/.`.
+    for out in ["fresh.aip/.", "fresh.aip/"] {
+        let before = state(&alice);
+        let (status, _, err) = attempt(&alice, &["pair", "invite", "--out", out]);
+        assert_eq!(status, Some(1), "{out}: {err}");
+        assert_eq!(state(&alice), before, "{out}");
+        assert!(
+            !alice.dir.join("fresh.aip").exists(),
+            "{out} made fresh.aip"
+        );
+    }
+
+    // A malformed input path fails as typed too: `acceptance.aip/` is not read as the
+    // acceptance next to it.
+    let before = state(&alice);
+    let (status, _, err) = attempt(
+        &alice,
+        &[
+            "--non-interactive",
+            "pair",
+            "confirm",
+            "acceptance.aip/",
+            "--code",
+            &acceptance_code,
+        ],
+    );
+    assert_eq!(status, Some(1), "{err}");
+    assert_eq!(state(&alice), before);
     relay.stop();
 }

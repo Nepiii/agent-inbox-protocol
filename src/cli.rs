@@ -1127,17 +1127,23 @@ impl PairBasis {
     }
 }
 
-/// `path`, made absolute from `cwd` when it is relative, with its `.` components dropped
-/// (`--dir .` prints as the folder, not `folder/.`). Not resolved further (`..` and links
-/// stay): what is printed is what the person gave, in a form that does not depend on where
-/// they are.
+/// `path`, made absolute from `cwd` when it is relative. Not resolved further: what is
+/// printed is what the person gave, in a form that does not depend on where they are.
+/// Files are opened and created by this path, so it keeps every component as typed (a
+/// trailing `/` or `/.` still fails as a file).
 pub fn absolute(path: &Path, cwd: &Path) -> PathBuf {
-    let full = if path.is_absolute() {
+    if path.is_absolute() {
         path.to_owned()
     } else {
         cwd.join(path)
-    };
-    full.components().collect()
+    }
+}
+
+/// A folder as printed for the person: [`absolute`] with its `.` components dropped, so
+/// `--dir .` prints as the folder, not `folder/.` (`..` and links stay). For display
+/// only; never open or create a file by it.
+pub fn printed_folder(dir: &Path, cwd: &Path) -> PathBuf {
+    absolute(dir, cwd).components().collect()
 }
 
 /// A path as one shell word, quoted when it needs to be; `None` for a path that cannot
@@ -4154,13 +4160,28 @@ mod tests {
         );
         assert_eq!(absolute(Path::new("a.aip"), cwd), cwd.join("a.aip"));
         assert_eq!(absolute(Path::new("/x/a.aip"), cwd), Path::new("/x/a.aip"));
-        assert_eq!(absolute(Path::new("."), cwd), cwd);
+        // Files are opened by the path as typed: a malformed file path stays malformed.
         assert_eq!(
-            absolute(Path::new("./in/./a.aip"), cwd),
-            cwd.join("in/a.aip")
+            absolute(Path::new("invite.aip/."), cwd).as_os_str(),
+            "/home/synthetic/agent-inbox/invite.aip/."
         );
-        assert_eq!(absolute(Path::new("/x/."), cwd), Path::new("/x"));
-        assert_eq!(absolute(Path::new("../a.aip"), cwd), cwd.join("../a.aip"));
+        assert_eq!(
+            absolute(Path::new("acceptance.aip/"), cwd).as_os_str(),
+            "/home/synthetic/agent-inbox/acceptance.aip/"
+        );
+        // Only the printed folder drops `.` components.
+        assert_eq!(
+            printed_folder(Path::new("."), cwd).as_os_str(),
+            "/home/synthetic/agent-inbox"
+        );
+        assert_eq!(
+            printed_folder(Path::new("/x/./in/."), cwd).as_os_str(),
+            "/x/in"
+        );
+        assert_eq!(
+            printed_folder(Path::new("../b"), cwd).as_os_str(),
+            "/home/synthetic/agent-inbox/../b"
+        );
         assert_eq!(
             shell_word(Path::new("/home/a/inbox")).unwrap(),
             "/home/a/inbox"

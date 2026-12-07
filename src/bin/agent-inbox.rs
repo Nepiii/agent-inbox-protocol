@@ -286,7 +286,7 @@ async fn command(args: &[String], secrets: EnvOrTerminal) -> Result<(), Failure>
                     }
                 }
                 lines.push(format!("  {code}"));
-                lines.extend(cli::run_next(&cli::absolute(&dir, &cwd)));
+                lines.extend(cli::run_next(&cli::printed_folder(&dir, &cwd)));
                 let to_stdout = target.is_some();
                 for line in lines {
                     if to_stdout {
@@ -324,7 +324,7 @@ async fn command(args: &[String], secrets: EnvOrTerminal) -> Result<(), Failure>
                     cli::inert_text(&acceptance.invitee.user_id),
                     basis.said()
                 );
-                for line in cli::run_next(&cli::absolute(&dir, &cwd)) {
+                for line in cli::run_next(&cli::printed_folder(&dir, &cwd)) {
                     println!("{line}");
                 }
             }
@@ -358,7 +358,7 @@ async fn command(args: &[String], secrets: EnvOrTerminal) -> Result<(), Failure>
         }
         Invocation::Status => {
             let cwd = std::env::current_dir()?;
-            let inbox = cli::absolute(&dir, &cwd);
+            let inbox = cli::printed_folder(&dir, &cwd);
             let report = cli::status(&dir).await?;
             if mode.json {
                 json(serde_json::json!({
