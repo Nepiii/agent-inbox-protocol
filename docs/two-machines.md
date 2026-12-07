@@ -270,8 +270,19 @@ end:
 ~/aip-pilot/bin/agent-inbox --dir ~/aip-pilot/owner init --relay http://127.0.0.1:8008 --user <synthetic name>
 ```
 
-Pairing works as described in [the command](cli.md). The invite and the acceptance go
-between the owners out of band, then both run `run`.
+Pairing works as described in [the command](cli.md), by files and codes:
+
+- Owner A runs `pair invite --out invite.aip` and sends the file to owner B by any
+  channel (email, chat, AirDrop).
+- Then they call each other, or meet, and A reads B the code it printed. B runs
+  `pair accept` with the file's full path (for example in Downloads), compares the code
+  it shows, and answers `y` only if every digit matches.
+- B sends back `acceptance.aip` and reads its code to A on the same call. A runs
+  `pair confirm` with that file and compares the same way.
+- Then both run `run`, each in a terminal that stays open.
+
+Never read a code in the same chat or email that carried the file: whoever could change
+the file there could change the code too.
 
 - The account password and the store's passphrase are asked on the terminal, with echo
   off. Type them only at that prompt, in a real terminal that is not recorded.

@@ -16,9 +16,10 @@ use std::{
 };
 
 use common::process::{
-    dev_relay_once, environ_names, listener_pid, net_namespace, relay_pid_under, repo, DevRelay,
-    Running,
+    delete_relay_data_in, dev_relay_once, environ_names, listener_pid, net_namespace,
+    relay_pid_under, repo, DevRelay, Running,
 };
+use common::spawn_guard::Guarded;
 
 fn leaf(name: &str) -> PathBuf {
     repo().join(".relay/dev").join(name)
@@ -146,7 +147,7 @@ fn a_port_in_use_is_never_announced_as_the_relay() {
     let answered = std::process::Command::new("curl")
         .args(["-fsS", "-o", "/dev/null"])
         .arg(format!("http://127.0.0.1:{port}/_matrix/client/versions"))
-        .status()
+        .guarded_status()
         .unwrap();
     assert!(answered.success(), "the synthetic listener does not answer");
     let seen = contacts.load(Ordering::SeqCst);
@@ -193,6 +194,226 @@ fn a_running_relay_cannot_be_reset_and_a_stopped_one_can() {
     // Stopped cleanly (exit 0, "local relay stopped"), then reset.
     relay.stop();
     assert!(!dir.exists(), "a stopped relay's data was not deleted");
+}
+
+const SYNTHETIC_FAILURE: &str = "a synthetic test failure";
+
+/// A synthetic repository with `.relay/dev/<name>/` as the script makes it (mode 700,
+/// marker file, some data) and the name's lock file. Returns the repository.
+fn synthetic_relay_data(case: &str, name: &str) -> PathBuf {
+    let repo_copy = common::scratch(case);
+    private_dir(&repo_copy.join(".relay/dev").join(name));
+    for dir in [".relay", ".relay/dev"] {
+        private_dir(&repo_copy.join(dir));
+    }
+    let dir = repo_copy.join(".relay/dev").join(name);
+    std::fs::write(dir.join(".dev-relay"), b"").unwrap();
+    private_dir(&dir.join("db"));
+    std::fs::write(dir.join("db/data"), b"synthetic").unwrap();
+    std::fs::write(
+        repo_copy.join(".relay/dev").join(format!("{name}.lock")),
+        b"",
+    )
+    .unwrap();
+    repo_copy
+}
+
+/// The cleanup a dropped relay runs deletes nothing while the name is held, and only a
+/// directory the script made; the lock file always stays. In a synthetic repository; a
+/// lock taken here stands in for a relay that did not stop.
+#[test]
+fn a_dropped_relay_cleanup_keeps_what_it_may_not_delete() {
+    use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
+    let n = "t-held";
+    let repo_copy = synthetic_relay_data("relay-cleanup-held", n);
+    let dir = repo_copy.join(".relay/dev").join(n);
+    let lock_path = repo_copy.join(".relay/dev").join(format!("{n}.lock"));
+    // Opened and locked under the spawn guard, as every lock a test takes is.
+    let holder = common::spawn_guard::quietly(|| {
+        let holder = std::fs::File::options()
+            .append(true)
+            .open(&lock_path)
+            .unwrap();
+        holder.lock().unwrap();
+        holder
+    });
+    // Held: nothing is deleted.
+    let why = delete_relay_data_in(&repo_copy, n).expect_err("deleted while the name was held");
+    assert!(why.contains("still held"), "{why}");
+    assert!(dir.join("db/data").is_file() && lock_path.is_file());
+    drop(holder);
+    // Not marked as the script's: nothing is deleted.
+    std::fs::remove_file(dir.join(".dev-relay")).unwrap();
+    let why = delete_relay_data_in(&repo_copy, n)
+        .expect_err("deleted a directory the script did not make");
+    assert!(why.contains("not made by the script"), "{why}");
+    assert!(dir.join("db/data").is_file() && lock_path.is_file());
+    // A FIFO in place of the lock file (with no reader) is refused within a deadline,
+    // not waited on, and is left as it is.
+    let fifo_name = "t-fifo";
+    let fifo_dir = repo_copy.join(".relay/dev").join(fifo_name);
+    private_dir(&fifo_dir);
+    std::fs::write(fifo_dir.join(".dev-relay"), b"").unwrap();
+    let fifo = repo_copy
+        .join(".relay/dev")
+        .join(format!("{fifo_name}.lock"));
+    let c = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let in_thread = repo_copy.clone();
+    std::thread::spawn(move || {
+        let _ = tx.send(delete_relay_data_in(&in_thread, fifo_name));
+    });
+    let answer = rx.recv_timeout(std::time::Duration::from_secs(5));
+    if answer.is_err() {
+        // Release the blocked open, so that the test fails instead of hanging.
+        let _ = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&fifo);
+        panic!("the cleanup blocked on a FIFO in place of the lock file");
+    }
+    let why = answer.unwrap().expect_err("a FIFO lock was taken");
+    assert!(why.contains("not a regular file"), "{why}");
+    assert!(fifo_dir.join(".dev-relay").is_file());
+    assert!(std::fs::symlink_metadata(&fifo)
+        .unwrap()
+        .file_type()
+        .is_fifo());
+    // Not one path component: refused before anything is opened.
+    for bad in ["", ".", "..", "../dev/t-held", "a/b"] {
+        let why = delete_relay_data_in(&repo_copy, bad).expect_err(bad);
+        assert!(why.contains("one path component"), "{bad:?}: {why}");
+    }
+    // A link inside the data is deleted, not followed.
+    let outside = repo_copy.join("outside");
+    std::fs::write(&outside, b"synthetic owner data").unwrap();
+    std::os::unix::fs::symlink(&outside, dir.join("db/link")).unwrap();
+    // Free and marked: the data goes, the lock file stays.
+    std::fs::write(dir.join(".dev-relay"), b"").unwrap();
+    delete_relay_data_in(&repo_copy, n).unwrap();
+    assert!(!dir.exists(), "the data was not deleted");
+    assert!(lock_path.is_file(), "the lock file was removed");
+    assert_eq!(std::fs::read(&outside).unwrap(), b"synthetic owner data");
+    // Nothing left to delete is not a failure.
+    delete_relay_data_in(&repo_copy, n).unwrap();
+}
+
+/// The cleanup checks `.relay` and `.relay/dev` as the script does, and deletes nothing
+/// when one is a link, is not a directory of this user's, or can be written by others,
+/// nor when the data directory itself is a link. What the redirected path leads to (a
+/// marked directory and a lock file, elsewhere) is left exactly as it was.
+#[test]
+fn a_dropped_relay_cleanup_refuses_a_redirected_or_open_root() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    let n = "t-redirected";
+    let set_mode = |path: &Path, mode: u32| {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap()
+    };
+    // (case, what the refusal names, how the synthetic repository is changed)
+    type Case<'a> = (&'a str, &'a str, &'a dyn Fn(&Path, &Path));
+    let cases: [Case; 5] = [
+        (
+            ".relay is a link",
+            ".relay",
+            &|repo_copy: &Path, elsewhere: &Path| {
+                std::fs::remove_dir_all(repo_copy.join(".relay")).unwrap();
+                symlink(elsewhere.join(".relay"), repo_copy.join(".relay")).unwrap();
+            },
+        ),
+        (
+            ".relay/dev is a link",
+            ".relay/dev",
+            &|repo_copy: &Path, elsewhere: &Path| {
+                std::fs::remove_dir_all(repo_copy.join(".relay/dev")).unwrap();
+                symlink(elsewhere.join(".relay/dev"), repo_copy.join(".relay/dev")).unwrap();
+            },
+        ),
+        (
+            "the data directory is a link",
+            "its directory",
+            &|repo_copy: &Path, elsewhere: &Path| {
+                let dir = repo_copy.join(".relay/dev").join(n);
+                std::fs::remove_dir_all(&dir).unwrap();
+                symlink(elsewhere.join(".relay/dev").join(n), &dir).unwrap();
+            },
+        ),
+        (
+            ".relay others can write",
+            ".relay",
+            &|repo_copy: &Path, _: &Path| {
+                set_mode(&repo_copy.join(".relay"), 0o777);
+            },
+        ),
+        (
+            ".relay/dev not 700",
+            ".relay/dev",
+            &|repo_copy: &Path, _: &Path| {
+                set_mode(&repo_copy.join(".relay/dev"), 0o755);
+            },
+        ),
+    ];
+    for (i, (case, named, redirect)) in cases.into_iter().enumerate() {
+        let repo_copy = synthetic_relay_data(&format!("relay-cleanup-root-{i}"), n);
+        let elsewhere = synthetic_relay_data(&format!("relay-cleanup-elsewhere-{i}"), n);
+        redirect(&repo_copy, &elsewhere);
+        let target = elsewhere.join(".relay/dev").join(n);
+        let lock_path = elsewhere.join(".relay/dev").join(format!("{n}.lock"));
+        let before = (
+            contents(&target.join("db")),
+            std::fs::read(&lock_path).unwrap(),
+        );
+        let why = delete_relay_data_in(&repo_copy, n).expect_err(case);
+        assert!(why.contains(named), "{case}: {why}");
+        assert!(
+            target.join(".dev-relay").is_file(),
+            "{case}: the marker went"
+        );
+        assert_eq!(
+            (
+                contents(&target.join("db")),
+                std::fs::read(&lock_path).unwrap()
+            ),
+            before,
+            "{case}: what the path led to was changed"
+        );
+        // The checked tree, where it was not redirected, is unchanged too.
+        let own = repo_copy.join(".relay/dev").join(n);
+        if std::fs::symlink_metadata(&own).is_ok_and(|m| m.is_dir()) {
+            assert!(own.join("db/data").is_file(), "{case}: the own data went");
+        }
+        set_mode(&repo_copy.join(".relay"), 0o700);
+    }
+}
+
+/// A test that ends without `stop` (an early return, a failed assertion) leaves no relay
+/// data behind: dropping the relay stops it and deletes its data. Its lock file stays.
+#[test]
+fn a_relay_dropped_without_stop_leaves_no_data() {
+    let n = name("dropped");
+    let dir = leaf(&n);
+    let relay = DevRelay::start(&n);
+    assert!(dir.join("db").is_dir(), "the relay has no data to delete");
+    drop(relay);
+    assert!(!dir.exists(), "a dropped relay's data was left behind");
+    // A failing test is the same case: the relay is dropped while the test unwinds.
+    // It is started and has data first; only the deliberate panic is caught.
+    let relay = DevRelay::start(&n);
+    assert!(
+        dir.join("db").is_dir(),
+        "the second relay has no data to delete"
+    );
+    let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        let _relay = relay;
+        std::panic::panic_any(SYNTHETIC_FAILURE);
+    }));
+    let payload = unwound.expect_err("the synthetic failure did not happen");
+    assert_eq!(
+        payload.downcast_ref::<&str>(),
+        Some(&SYNTHETIC_FAILURE),
+        "another panic than the synthetic failure"
+    );
+    assert!(!dir.exists(), "a failed test's relay data was left behind");
 }
 
 /// "local relay stopped" means the relay has ended: a reset right after it is never
@@ -284,7 +505,7 @@ fn synthetic_repo(name: &str) -> (PathBuf, PathBuf) {
     assert!(std::process::Command::new("git")
         .args(["init", "-q"])
         .current_dir(&dir)
-        .status()
+        .guarded_status()
         .unwrap()
         .success());
     std::fs::create_dir_all(dir.join("scripts")).unwrap();
@@ -546,7 +767,7 @@ fn verified_install_starts(name: &str) {
     relay.wait_for(0, "local relay ready: http://127.0.0.1:");
     assert!(std::process::Command::new("kill")
         .args(["-TERM", &relay.child.id().to_string()])
-        .status()
+        .guarded_status()
         .unwrap()
         .success());
     let status = common::process::wait_exit(&mut relay.child, "the relay script");
@@ -674,7 +895,7 @@ fn nothing_in_the_relay_sandbox_reaches_the_network() {
     // Control: outside the sandbox, both are reached.
     let outside = std::process::Command::new("/usr/bin/bash")
         .args(["-c", &probe])
-        .output()
+        .guarded_output()
         .unwrap();
     assert_eq!(
         heard(&tcp, &udp),
@@ -686,7 +907,7 @@ fn nothing_in_the_relay_sandbox_reaches_the_network() {
     let inside = std::process::Command::new(repo().join("scripts/relay-sandbox.sh"))
         .arg(&dir)
         .args(["/usr/bin/bash", "-c", &probe])
-        .output()
+        .guarded_output()
         .unwrap();
     assert!(
         inside.status.success(),
@@ -770,7 +991,7 @@ fn the_relay_sandbox_works_for_a_project_under_tmp() {
         .arg(scripts.join("relay-sandbox.sh"))
         .arg(&dir)
         .args(["/usr/bin/bash", "-c", &probe])
-        .output()
+        .guarded_output()
         .unwrap();
     let said = String::from_utf8_lossy(&inside.stdout).into_owned();
     assert!(
@@ -848,7 +1069,7 @@ fn the_forwarder_refuses_any_address_but_loopback() {
             .args(["--listen", &listen, "--socket"])
             .arg(&socket)
             .args(["--parent", &std::process::id().to_string()])
-            .output()
+            .guarded_output()
             .unwrap();
         assert_eq!(out.status.code(), Some(2), "{listen} was not refused");
         // Refused before binding anything, as it says, and already ended (output()
@@ -894,7 +1115,7 @@ fn an_abruptly_ended_launcher_leaves_nothing_running() {
     let fpid = listener_pid(port).expect("the forwarder's listener");
     assert!(std::process::Command::new("kill")
         .args(["-KILL", &script.to_string()])
-        .status()
+        .guarded_status()
         .unwrap()
         .success());
     let mut relay = relay;
@@ -916,7 +1137,7 @@ fn an_abruptly_ended_launcher_leaves_nothing_running() {
     let fpid = listener_pid(tport).expect("the forwarder's listener");
     assert!(std::process::Command::new("kill")
         .args(["-KILL", &test_relay.launcher_pid.to_string()])
-        .status()
+        .guarded_status()
         .unwrap()
         .success());
     let r = gone_within(rpid, bound).expect("tests/common: the relay outlived its launcher");
@@ -971,7 +1192,7 @@ fn the_forwarder_starts_only_for_its_named_parent() {
             .args(["--parent", parent, "--port-file"])
             .arg(port_file)
             .stderr(std::process::Stdio::piped())
-            .spawn()
+            .guarded_spawn()
             .unwrap()
     };
     for (n, wrong) in ["1", "0", "not-a-pid"].into_iter().enumerate() {
@@ -1030,7 +1251,7 @@ fn the_forwarder_tears_down_open_connections_when_its_starter_dies() {
             port_file.display(),
             socket.display()
         ))
-        .spawn()
+        .guarded_spawn()
         .unwrap();
     let started = std::time::Instant::now();
     let port = loop {
@@ -1125,7 +1346,7 @@ fn a_failed_test_stops_the_processes_it_still_has() {
     let alive = |pid: &str| {
         std::process::Command::new("kill")
             .args(["-0", pid])
-            .status()
+            .guarded_status()
             .unwrap()
             .success()
     };
@@ -1156,7 +1377,7 @@ fn a_failed_test_stops_a_program_on_a_terminal_that_ignores_sigterm() {
     let alive = |pid: &str| {
         std::process::Command::new("kill")
             .args(["-0", pid])
-            .status()
+            .guarded_status()
             .unwrap()
             .success()
     };
