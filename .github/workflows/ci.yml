@@ -233,13 +233,14 @@ jobs:
           may_skip website-controls "$CONTROLS" "$NEED_WEBSITE"
           exit "$fail"
 
-  # The agent tests on the pull request's exact head commit, not on the merge revision
-  # that the default checkout of a pull request gives. The log shows the commit, the
-  # runner, the relay and every test result (scripts/rust-check.sh).
-  # It starts once the dependency audit has finished, in parallel with the other jobs,
-  # and builds nothing unless the audit passed: a failed audit fails this check too.
-  acceptance:
-    name: acceptance (agent tests on the exact pull request head)
+  # Acceptance: the agent tests on the pull request's exact head commit, not on the merge
+  # revision that the default checkout of a pull request gives, in two halves that run in
+  # parallel on that same commit (scripts/rust-check.sh, RUST_CHECK_PART). Each log shows
+  # the commit, the runner, the relay and every result. Each half starts once the
+  # dependency audit has finished and builds nothing unless it passed: a failed audit
+  # fails both, and so the required check below.
+  acceptance-tests:
+    name: acceptance-tests (formatting, lints and every test on the exact head)
     needs: audit
     if: ${{ !cancelled() && github.event_name == 'pull_request' }}
     runs-on: ubuntu-latest
@@ -278,10 +279,81 @@ jobs:
             bwrap --unshare-all --ro-bind / / true
           fi
 
-      - name: Agent build and tests on that commit
+      - name: Formatting, lints and every test on that commit
         env:
           EXPECTED_HEAD: ${{ github.event.pull_request.head.sha }}
+          RUST_CHECK_PART: tests
         run: scripts/rust-check.sh
+
+  acceptance-release:
+    name: acceptance-release (release build, its scan, the pilot path and the bridge on the exact head)
+    needs: audit
+    if: ${{ !cancelled() && github.event_name == 'pull_request' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: The dependency audit passed (nothing is built before it has)
+        env:
+          AUDIT: ${{ needs.audit.result }}
+        run: |
+          if [ "$AUDIT" != success ]; then
+            echo "dependency audit: $AUDIT: nothing is built for this pull request" >&2
+            exit 1
+          fi
+
+      - name: Check out the pull request head itself
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+
+      # The test relay runs in a bubblewrap sandbox with no network (#47): its egress is
+      # enforced, not only configured. Only the bubblewrap package is installed, from this
+      # runner's own Ubuntu archive; no repository or PPA is added. Its version and origin
+      # are printed below.
+      - name: Relay sandbox (bubblewrap from the runner's Ubuntu archive only)
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y --no-install-recommends bubblewrap
+          apt-cache policy bubblewrap
+          bwrap --version
+          if ! bwrap --unshare-all --ro-bind / / true; then
+            # This runner only, which is discarded after the job: Ubuntu's AppArmor setting
+            # blocks the unprivileged user namespace that bubblewrap needs to sandbox the
+            # relay. Nothing else on the runner is changed.
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+            bwrap --unshare-all --ro-bind / / true
+          fi
+
+      - name: The release build and its checks on that commit
+        env:
+          EXPECTED_HEAD: ${{ github.event.pull_request.head.sha }}
+          RUST_CHECK_PART: release
+        run: scripts/rust-check.sh
+
+  # The required check `acceptance`: both halves passed on the pull request's exact head.
+  acceptance:
+    name: acceptance (agent tests on the exact pull request head)
+    needs: [audit, acceptance-tests, acceptance-release]
+    if: ${{ !cancelled() && github.event_name == 'pull_request' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: The audit and both halves passed on the exact head
+        env:
+          AUDIT: ${{ needs.audit.result }}
+          TESTS: ${{ needs.acceptance-tests.result }}
+          RELEASE: ${{ needs.acceptance-release.result }}
+        run: |
+          fail=0
+          must_pass() {
+            echo "$1: $2"
+            [ "$2" = success ] || fail=1
+          }
+          must_pass audit "$AUDIT"
+          must_pass acceptance-tests "$TESTS"
+          must_pass acceptance-release "$RELEASE"
+          exit "$fail"
 
   # #49: the owner and agent loop for five minutes with the release program
   # (scripts/soak.sh): memory, descriptors and sockets must not grow, and every answer must
