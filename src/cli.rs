@@ -613,23 +613,35 @@ pub async fn status(dir: &Path) -> Result<StatusReport, Failure> {
     let config: Config = read_json(&dir.join("config.json"))?;
     let pairings = crate::agent::read_pairings(dir)
         .map_err(|e| Failure::refused(format!("the inbox's state cannot be read: {e}")))?;
-    let relay_answers = match HttpTransport::new(&config.relay, "") {
-        Ok(probe) => matches!(
-            tokio::time::timeout(
-                std::time::Duration::from_secs(5),
-                probe.call(Method::Get, "/_matrix/client/versions", None),
-            )
-            .await,
-            Ok(Ok(_))
-        ),
-        Err(_) => false,
-    };
+    let relay_answers = relay_answers(&config.relay).await;
     Ok(StatusReport {
         user_id: config.user_id,
         relay: config.relay,
         relay_answers,
         pairings,
     })
+}
+
+/// True if `relay` answers `GET /_matrix/client/versions` within 5 seconds with what a
+/// Matrix relay gives: an object whose `versions` is a non-empty list of strings. Any
+/// other answer, even valid JSON from another service on that port, is not counted. It
+/// is unauthenticated, under the transport's loopback, no-redirect, no-proxy policy, and
+/// says nothing about which relay it is.
+pub async fn relay_answers(relay: &str) -> bool {
+    let Ok(probe) = HttpTransport::new(relay, "") else {
+        return false;
+    };
+    match tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        probe.call(Method::Get, "/_matrix/client/versions", None),
+    )
+    .await
+    {
+        Ok(Ok(answer)) => answer["versions"]
+            .as_array()
+            .is_some_and(|v| !v.is_empty() && v.iter().all(Value::is_string)),
+        _ => false,
+    }
 }
 
 /// `status`'s lines for a person: each one fixed text apart from its values, which are
@@ -3098,6 +3110,46 @@ mod tests {
 
     fn printed_of(t: &Terminal<Owner, Vec<u8>>) -> String {
         String::from_utf8(t.out.clone()).unwrap()
+    }
+
+    /// Only a Matrix versions answer counts as the relay answering: another service's
+    /// JSON on the same port does not (an inert local server answers once per case).
+    #[tokio::test]
+    async fn only_a_versions_answer_counts_as_the_relay() {
+        let serve = |body: &'static str| {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            std::thread::spawn(move || {
+                use std::io::{Read as _, Write as _};
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut head = Vec::new();
+                let mut byte = [0u8; 1];
+                while !head.ends_with(b"\r\n\r\n") {
+                    if stream.read(&mut byte).unwrap_or(0) == 0 {
+                        return;
+                    }
+                    head.push(byte[0]);
+                }
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            });
+            format!("http://127.0.0.1:{port}")
+        };
+        for (body, counts) in [
+            (r#"{"versions":["v1.11","v1.12"]}"#, true),
+            (r#"{"ok":true}"#, false),
+            (r#"{"versions":[]}"#, false),
+            (r#"{"versions":[1]}"#, false),
+            (r#"{"versions":"v1.11"}"#, false),
+            (r#"["v1.11"]"#, false),
+        ] {
+            assert_eq!(relay_answers(&serve(body)).await, counts, "{body}");
+        }
+        // Not a loopback address: not even asked.
+        assert!(!relay_answers("http://example.org:8008").await);
     }
 
     /// `status`'s lines are fixed text apart from their values, and a value from the

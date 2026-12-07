@@ -59,9 +59,10 @@ agent-inbox bridge --socket <dir>/inbox.sock --owner-uid <n>  # for an AI agent 
   ```
 
   It asks no secret, does not open the store and changes nothing, so it can run while
-  `run` does; it cannot tell whether a passphrase is right (`run` does). A relay that
-  does not answer is said as such: check that it is running and, on another machine,
-  the tunnel. With `--json`, `status` gives `inbox`, `user`, `relay`, `relayAnswers`
+  `run` does; it cannot tell whether a passphrase is right (`run` does). The relay counts as
+  answering only if it gives a Matrix versions list, so another service on that port
+  does not; this does not prove which relay it is. A relay that does not answer is said
+  as such: check that it is running and, on another machine, the tunnel. With `--json`, `status` gives `inbox`, `user`, `relay`, `relayAnswers`
   and `pairings`, a list in which each pairing has its ID, its peer, its state and
   the reason (or null).
 - `init` and `pair` open the store, do their one thing and exit. They cannot run
