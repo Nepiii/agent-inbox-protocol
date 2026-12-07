@@ -2001,6 +2001,13 @@ async fn rejected_current_key_answer_halts_pairing() {
             "{variant}: {why:?}"
         );
         assert!(is_suspended(bob.agent.pairing_state(&pb)), "{variant}");
+        // The owner is told once, with the agent's own reason (#146).
+        assert_eq!(
+            agent_inbox::owner::Channel::suspended(&mut bob.agent),
+            [(pb.clone(), why.to_string())],
+            "{variant}"
+        );
+        assert!(agent_inbox::owner::Channel::suspended(&mut bob.agent).is_empty());
         let calls = bob.tap.calls();
         assert_eq!(
             calls.iter().filter(|c| c.path.contains("/send/")).count(),
@@ -2025,10 +2032,16 @@ async fn rejected_current_key_answer_halts_pairing() {
             dir,
         } = bob;
         drop(agent);
-        let agent = open(&account, &tap, &dir).await;
+        let mut agent = open(&account, &tap, &dir).await;
         assert!(
             is_suspended(agent.pairing_state(&pb)),
             "{variant}: halt was not kept"
+        );
+        // At each start, the owner is told again while it stays suspended.
+        assert_eq!(
+            agent_inbox::owner::Channel::suspended(&mut agent),
+            [(pb.clone(), why.to_string())],
+            "{variant}"
         );
     }
 }
@@ -3865,4 +3878,389 @@ async fn a_request_while_the_room_is_joined_is_not_now_and_goes_once_joined() {
         Err(Unsent::Never(_)) => {}
         other => panic!("expected never on a revoked pairing, got {other:?}"),
     }
+}
+
+// ---- bounded replay state and retiring (T4.5, T4.7) ----------------------------------
+
+/// Closes the party's agent, changes its stored state with `change`, and opens it again.
+async fn with_state(party: Party, change: impl FnOnce(&mut Value)) -> Party {
+    let Party {
+        account,
+        tap,
+        agent,
+        dir,
+    } = party;
+    drop(agent);
+    let path = dir.join("state.json");
+    let mut state: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    change(&mut state);
+    std::fs::write(&path, serde_json::to_vec(&state).unwrap()).unwrap();
+    let agent = open(&account, &tap, &dir).await;
+    Party {
+        account,
+        tap,
+        agent,
+        dir,
+    }
+}
+
+/// The stored state of a party, as written.
+fn stored(party: &Party) -> Value {
+    serde_json::from_slice(&std::fs::read(party.dir.join("state.json")).unwrap()).unwrap()
+}
+
+/// Adds synthetic replay marks to a stored pairing until it holds `total`.
+fn fill_marks(state: &mut Value, pairing: &str, total: usize) {
+    let marks = state["pairings"][pairing]["replay_marks"]
+        .as_object_mut()
+        .unwrap();
+    let mut i = 0;
+    while marks.len() < total {
+        marks.insert(format!("synthetic-session-{pairing}-{i}"), json!(0));
+        i += 1;
+    }
+}
+
+/// Makes the sender's next message open a new Megolm session, as after an interrupted
+/// key share (the agent discards the session it cannot vouch for).
+async fn next_message_in_a_new_session(party: Party, pairing: &str) -> Party {
+    let pairing = pairing.to_owned();
+    with_state(party, move |state| {
+        state["pairings"][&pairing]["key_share_open"] = json!(true);
+    })
+    .await
+}
+
+fn marks_of(party: &Party, pairing: &str) -> usize {
+    stored(party)["pairings"][pairing]["replay_marks"]
+        .as_object()
+        .unwrap()
+        .len()
+}
+
+/// A pairing at its bound of replay marks still admits a later message of a session it
+/// knows. A message that opens a new session suspends the pairing, durably, before any
+/// of it is admitted: no mark is added, nothing is handed on, what was queued for the
+/// pairing is gone, and the suspension holds after a restart.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_session_past_a_pairings_bound_suspends_it_first() {
+    use agent_inbox::agent::{MAX_MARKS_PER_PAIRING, PAIRING_REPLAY_STATE_FULL};
+    use agent_inbox::owner::Line;
+    let mut alice = party("pairbound", "alice").await;
+    let bob = party("pairbound", "bob").await;
+    let mut bob = bob;
+    let (pa, pb) = pair(&mut alice, &mut bob).await;
+    assert_eq!(
+        deliver(&mut alice, &pa, &mut bob, &Envelope::request(request()))
+            .await
+            .len(),
+        1
+    );
+    let pb2 = pb.clone();
+    let mut bob = with_state(bob, move |state| {
+        fill_marks(state, &pb2, MAX_MARKS_PER_PAIRING)
+    })
+    .await;
+    // The session already known: still admitted at the bound.
+    assert_eq!(
+        deliver(
+            &mut alice,
+            &pa,
+            &mut bob,
+            &Envelope::request(request_with_id("known"))
+        )
+        .await
+        .len(),
+        1
+    );
+    assert_eq!(marks_of(&bob, &pb), MAX_MARKS_PER_PAIRING);
+
+    // A new session: refused, and the pairing suspended.
+    let mut alice = next_message_in_a_new_session(alice, &pa).await;
+    let dropped_before = bob.agent.dropped_total();
+    assert!(
+        deliver(
+            &mut alice,
+            &pa,
+            &mut bob,
+            &Envelope::request(request_with_id("new"))
+        )
+        .await
+        .is_empty(),
+        "admitted a message of a new session past the bound"
+    );
+    assert_eq!(bob.agent.dropped_total(), dropped_before + 1);
+    assert_eq!(
+        bob.agent.dropped().last(),
+        Some(&DropReason::ReplayStateFull)
+    );
+    let suspended = PairingState::Suspended(PAIRING_REPLAY_STATE_FULL.into());
+    assert_eq!(bob.agent.pairing_state(&pb), Some(&suspended));
+    // The owner is told once, with the agent's reason (#146).
+    assert_eq!(
+        agent_inbox::owner::Channel::suspended(&mut bob.agent),
+        [(pb.clone(), PAIRING_REPLAY_STATE_FULL.to_owned())]
+    );
+    assert!(agent_inbox::owner::Channel::suspended(&mut bob.agent).is_empty());
+    assert!(
+        bob.agent.line().gone(&pb),
+        "the pairing's line is still open"
+    );
+    assert_eq!(
+        marks_of(&bob, &pb),
+        MAX_MARKS_PER_PAIRING,
+        "a mark was added"
+    );
+    assert_eq!(stored(&bob)["pairings"][&pb]["state"], json!("suspended"));
+    assert!(matches!(
+        bob.agent
+            .send_unguarded(&pb, &Envelope::reply(reply()))
+            .await,
+        Err(AgentError::PairingNotActive)
+    ));
+
+    // After a restart: still suspended, and nothing of the pairing is admitted.
+    let mut bob = with_state(bob, |_| {}).await;
+    assert_eq!(bob.agent.pairing_state(&pb), Some(&suspended));
+    assert!(deliver(
+        &mut alice,
+        &pa,
+        &mut bob,
+        &Envelope::request(request_with_id("again"))
+    )
+    .await
+    .is_empty());
+    assert_eq!(marks_of(&bob, &pb), MAX_MARKS_PER_PAIRING);
+}
+
+/// If the suspension at the bound cannot be written, the agent halts as for any failed
+/// write: nothing is handed on. Here the write fails before the state file is replaced,
+/// so reopened, the pairing is as it was on disk, and the same new session suspends it
+/// then.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_write_of_the_suspension_halts_the_agent() {
+    use agent_inbox::agent::MAX_MARKS_PER_PAIRING;
+    let mut alice = party("boundwrite", "alice").await;
+    let mut bob = party("boundwrite", "bob").await;
+    let (pa, pb) = pair(&mut alice, &mut bob).await;
+    let pb2 = pb.clone();
+    let mut bob = with_state(bob, move |state| {
+        fill_marks(state, &pb2, MAX_MARKS_PER_PAIRING)
+    })
+    .await;
+    let obstacle = bob.dir.join("state.json.tmp");
+    std::fs::create_dir(&obstacle).unwrap();
+    alice
+        .agent
+        .send_unguarded(&pa, &Envelope::request(request()))
+        .await
+        .unwrap();
+    assert!(
+        matches!(bob.agent.sync_once(500).await, Err(AgentError::State(_))),
+        "the suspension was not written, yet the sync went on"
+    );
+    assert!(matches!(
+        bob.agent.sync_once(0).await,
+        Err(AgentError::Halted)
+    ));
+    std::fs::remove_dir(&obstacle).unwrap();
+    let mut bob = with_state(bob, |_| {}).await;
+    assert_eq!(bob.agent.pairing_state(&pb), Some(&PairingState::Active));
+    assert_eq!(marks_of(&bob, &pb), MAX_MARKS_PER_PAIRING);
+    assert!(bob.agent.sync_once(500).await.unwrap().is_empty());
+    assert!(matches!(
+        bob.agent.pairing_state(&pb),
+        Some(PairingState::Suspended(_))
+    ));
+    assert_eq!(marks_of(&bob, &pb), MAX_MARKS_PER_PAIRING);
+}
+
+/// At the store's bound, a new session suspends the pairing it came for. The owner
+/// recovers by retiring revoked pairings: their marks go and their rooms stay refused,
+/// in one write. Pairing again then works in a new room, while the retired rooms are
+/// refused on both paths (as invitee and as inviter), also after a restart, and the old
+/// room's ciphertext is not admitted in the new one.
+#[tokio::test(flavor = "multi_thread")]
+async fn at_the_stores_bound_retiring_old_pairings_recovers() {
+    use agent_inbox::agent::{MAX_MARKS_IN_STORE, STORE_REPLAY_STATE_FULL};
+    let mut alice = party("storebound", "alice").await;
+    let mut bob = party("storebound", "bob").await;
+    let (pa, pb) = pair(&mut alice, &mut bob).await;
+    let first_room = bob.agent.pairing_room(&pb).unwrap().to_owned();
+    assert_eq!(
+        deliver(&mut alice, &pa, &mut bob, &Envelope::request(request()))
+            .await
+            .len(),
+        1
+    );
+    let old_event = seen_events(&bob.tap.calls(), &first_room)
+        .into_iter()
+        .rfind(|e| e["type"] == "m.room.encrypted")
+        .unwrap();
+
+    // An old, revoked pairing holds the rest of the store's capacity.
+    let old = "pairing-0900";
+    let old_room = "!synthetic-retired-room:relay.test";
+    let pb2 = pb.clone();
+    let mut bob = with_state(bob, move |state| {
+        let mut record = state["pairings"][&pb2].clone();
+        record["id"] = json!(old);
+        record["room_id"] = json!(old_room);
+        record["state"] = json!("revoked");
+        record["replay_marks"] = json!({});
+        record["shared_session"] = Value::Null;
+        state["pairings"][old] = record;
+        fill_marks(state, old, MAX_MARKS_IN_STORE - 1);
+    })
+    .await;
+
+    let mut alice = next_message_in_a_new_session(alice, &pa).await;
+    assert!(deliver(
+        &mut alice,
+        &pa,
+        &mut bob,
+        &Envelope::request(request_with_id("full"))
+    )
+    .await
+    .is_empty());
+    assert_eq!(
+        bob.agent.dropped().last(),
+        Some(&DropReason::ReplayStateFull)
+    );
+    assert_eq!(
+        bob.agent.pairing_state(&pb),
+        Some(&PairingState::Suspended(STORE_REPLAY_STATE_FULL.into()))
+    );
+
+    // Only a revoked pairing can be retired.
+    assert!(matches!(
+        bob.agent.retire(&pb),
+        Err(AgentError::PairingNotRevoked)
+    ));
+    assert!(matches!(
+        bob.agent.retire("pairing-0404"),
+        Err(AgentError::PairingNotActive)
+    ));
+    // Retire the old pairing, and this one after revoking it: one write each.
+    bob.agent.retire(old).unwrap();
+    bob.agent.revoke(&pb).await.unwrap();
+    bob.agent.retire(&pb).unwrap();
+    let state = stored(&bob);
+    assert!(state["pairings"].get(old).is_none() && state["pairings"].get(&pb).is_none());
+    let used: Vec<&str> = state["used_rooms"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r.as_str().unwrap())
+        .collect();
+    assert!(used.contains(&old_room) && used.contains(&first_room.as_str()));
+    assert!(matches!(
+        bob.agent.retire(&pb),
+        Err(AgentError::PairingNotActive)
+    ));
+    alice.agent.revoke(&pa).await.unwrap();
+
+    // After a restart, both retired rooms are refused on both paths.
+    let mut bob = with_state(bob, |_| {}).await;
+    for retired in [first_room.clone(), old_room.to_owned()] {
+        // Bob as invitee: the relay answers createRoom with the retired room.
+        let invite = alice
+            .agent
+            .create_invite(Duration::from_secs(600))
+            .await
+            .unwrap();
+        let reused = retired.clone();
+        bob.tap.rewrite(move |path, response| {
+            if path.contains("/createRoom") {
+                response["room_id"] = json!(reused);
+            }
+        });
+        assert!(
+            matches!(
+                bob.agent.accept_invite(&invite).await,
+                Err(AgentError::InvalidPairingInput(_))
+            ),
+            "accepted into retired room {retired}"
+        );
+        bob.tap.clear_rewrite();
+    }
+    // Bob as inviter: an acceptance that names a retired room.
+    let invite = bob
+        .agent
+        .create_invite(Duration::from_secs(600))
+        .await
+        .unwrap();
+    let (pa2, acceptance) = alice.agent.accept_invite(&invite).await.unwrap();
+    for retired in [first_room.clone(), old_room.to_owned()] {
+        let mut forged = acceptance.clone();
+        forged.room_id = retired.clone();
+        assert!(
+            matches!(
+                bob.agent.confirm(&forged).await,
+                Err(AgentError::InvalidPairingInput(_))
+            ),
+            "confirmed into retired room {retired}"
+        );
+    }
+
+    // The genuine acceptance works, in a new room, with capacity again.
+    let pb3 = bob.agent.confirm(&acceptance).await.unwrap();
+    for _ in 0..10 {
+        bob.agent.sync_once(300).await.unwrap();
+        if bob.agent.pairing_state(&pb3) == Some(&PairingState::Active) {
+            break;
+        }
+    }
+    assert_eq!(bob.agent.pairing_state(&pb3), Some(&PairingState::Active));
+    alice.agent.sync_once(0).await.unwrap();
+    assert_eq!(
+        deliver(
+            &mut alice,
+            &pa2,
+            &mut bob,
+            &Envelope::request(request_with_id("after"))
+        )
+        .await
+        .len(),
+        1
+    );
+
+    // The first room's ciphertext, replayed into the new room: not admitted.
+    let new_room = acceptance.room_id.clone();
+    bob.tap.rewrite(move |path, response| {
+        if path.contains("/sync") {
+            inject(response, &new_room, old_event.clone());
+        }
+    });
+    let dropped_before = bob.agent.dropped_total();
+    assert!(bob.agent.sync_once(0).await.unwrap().is_empty());
+    assert_eq!(bob.agent.dropped_total(), dropped_before + 1);
+    assert_eq!(bob.agent.pairing_state(&pb3), Some(&PairingState::Active));
+}
+
+/// If the retiring write fails before the state file is replaced (its temporary file
+/// cannot be made), the agent halts; reopened, the pairing is still revoked, with its
+/// marks, and its room is not yet in the record of used rooms. (A failure after the
+/// replacement, syncing the directory, may leave the retirement applied; T4.5.)
+#[tokio::test(flavor = "multi_thread")]
+async fn a_retire_failing_before_its_write_leaves_the_revoked_pairing() {
+    let mut alice = party("retirewrite", "alice").await;
+    let mut bob = party("retirewrite", "bob").await;
+    let (pa, pb) = pair(&mut alice, &mut bob).await;
+    assert_eq!(
+        deliver(&mut alice, &pa, &mut bob, &Envelope::request(request()))
+            .await
+            .len(),
+        1
+    );
+    bob.agent.revoke(&pb).await.unwrap();
+    let before = stored(&bob);
+    let obstacle = bob.dir.join("state.json.tmp");
+    std::fs::create_dir(&obstacle).unwrap();
+    assert!(matches!(bob.agent.retire(&pb), Err(AgentError::State(_))));
+    assert!(matches!(bob.agent.retire(&pb), Err(AgentError::Halted)));
+    std::fs::remove_dir(&obstacle).unwrap();
+    let bob = with_state(bob, |_| {}).await;
+    assert_eq!(bob.agent.pairing_state(&pb), Some(&PairingState::Revoked));
+    assert_eq!(stored(&bob), before);
 }
