@@ -1,10 +1,11 @@
 # The agents' GitHub identity
 
-**Status: installed, being verified (2026-12-06).** The two Apps exist and are installed on
-this repository only; the broker, the adapters and the seats' shim are installed; the owner's
-personal token has been revoked and removed from the agents' account. The agents now reach GitHub
-only through the Apps. Still to do: the review status pinned to the review App, and the tag
-rules confirmed against the agents' App.
+**Status: live (2026-12-07).** The two Apps exist and are installed on this repository only; the
+broker, the adapters and the seats' shim are installed; the owner's personal token has been revoked
+and removed from the agents' account. The agents reach GitHub only through the Apps, and `main`'s
+required `independent-review` check counts only a status posted by the review App. Still to do: the
+tag rules confirmed against the agents' App. Review independence is a policy, not enforced (see
+below, and threat model R-19).
 
 The plan: the team's AI agents work on this repository through two GitHub Apps, not through
 the owner's personal account. This page says what that would change and what it would not.
@@ -18,7 +19,7 @@ the owner's personal account. This page says what that would change and what it 
 
 - **What neither App may do:** administer the repository (so neither can change a ruleset or a setting), read or write secrets, or start or rerun Actions workflows through the API. Both would be installed on this repository only.
 - **Actions, plainly:** `aip-agents` can push branches and open pull requests, and those trigger workflows; a change to a workflow file in a pull request runs that changed workflow. So what workflows can reach (repository secrets, OIDC trust, publishing or release rights) must be limited to trusted refs and jobs. That is checked by the owner before any App is installed.
-- **The review check:** `main` already requires the `independent-review` status, but its rule does not yet pin which App may post it. Pinning it to `aip-review`, so that only that App's status counts, is part of [#157](https://github.com/Nepiii/agent-inbox-protocol/issues/157).
+- **The review check:** `main` requires the `independent-review` status, and only a status posted by `aip-review` counts (pinned on 2026-12-07).
 - **Release tags (planned):** only the owner would be able to create, move or delete them, through a tag ruleset whose only bypass is the repository-admin role, which on this personal repository is the owner alone today. It is applied only after a test on a harmless tag namespace shows the agents' App refused for create, update and delete. If owner-only bypass cannot be shown, tags stay blocked for everyone.
 
 ## Tokens, not keys
@@ -27,10 +28,10 @@ the owner's personal account. This page says what that would change and what it 
 - **What an agent gets:** a token for this repository only, with exactly its App's permissions, valid for one hour.
 - **The adapters** (`scripts/github-app-adapters.py`) keep git and gh on this repository and drop any older credential. They prevent mistakes, not misuse.
 
-## The seats' switch to the Apps (planned)
+## The seats' switch to the Apps (done on 2026-12-06)
 
-All seats share one operating-system account, and today they reach GitHub through one shim that hands
-them the owner's token. The switch replaces that shim with `scripts/aip-gh-shim.sh` (installed as the
+All seats share one operating-system account. Before the switch they reached GitHub through one shim
+that handed them the owner's token. The switch replaced that shim with `scripts/aip-gh-shim.sh` (installed as the
 account's `gh`, which git also uses as its credential helper). It has no owner token and no fallback to
 one, and it stops, with nothing sent to GitHub, whenever anything is not exactly right: no seat
 identity, no readable seat map, a seat that is not listed, or an entry that is not exactly one of
