@@ -1221,9 +1221,10 @@ pub fn setup_done_lines(dir: &Path) -> Vec<String> {
     ];
     if let Some(word) = shell_word(dir) {
         lines.extend([
+            // 30 minutes: time to send the file and get the other person on a call.
             "Next: invite someone to pair. Run these two lines:".to_owned(),
             format!("  cd {word}"),
-            "  agent-inbox --dir . pair invite --out invite.aip".to_owned(),
+            "  agent-inbox --dir . pair invite --minutes 30 --out invite.aip".to_owned(),
         ]);
     }
     lines
@@ -4260,7 +4261,7 @@ mod tests {
                 "Its rules.json and facts.json start empty: until you add rules, every request is refused.",
                 "Next: invite someone to pair. Run these two lines:",
                 "  cd '/home/a/my inbox'",
-                "  agent-inbox --dir . pair invite --out invite.aip",
+                "  agent-inbox --dir . pair invite --minutes 30 --out invite.aip",
             ]
         );
         // setup asks for its folder: it takes no --dir; every other command needs one.

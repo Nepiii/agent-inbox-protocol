@@ -1580,7 +1580,7 @@ sys.stdout.write("\nEXIT %d\n" % code)
     );
     assert!(screen.contains(&format!("  cd '{folder}'")), "{screen}");
     assert!(
-        screen.contains("  agent-inbox --dir . pair invite --out invite.aip"),
+        screen.contains("  agent-inbox --dir . pair invite --minutes 30 --out invite.aip"),
         "{screen}"
     );
     assert!(
