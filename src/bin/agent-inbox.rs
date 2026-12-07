@@ -167,6 +167,34 @@ async fn command(args: &[String], secrets: EnvOrTerminal) -> Result<(), Failure>
                 println!("Paired as {pairing}. The pairing becomes active when 'run' is started.");
             }
         }
+        Invocation::Status => {
+            let cwd = std::env::current_dir()?;
+            let inbox = if dir.is_absolute() {
+                dir.clone()
+            } else {
+                cwd.join(&dir)
+            };
+            let report = cli::status(&dir).await?;
+            if mode.json {
+                json(serde_json::json!({
+                    "inbox": inbox,
+                    "user": report.user_id,
+                    "relay": report.relay,
+                    "relayAnswers": report.relay_answers,
+                    "pairings": report.pairings.iter().map(|p| serde_json::json!({
+                        "pairing": p.pairing_id,
+                        "peer": p.user_id,
+                        "state": p.state,
+                        "reason": p.reason,
+                    })).collect::<Vec<_>>(),
+                }));
+            } else {
+                let shown = cli::status_lines(&inbox, &report);
+                for line in shown {
+                    println!("{line}");
+                }
+            }
+        }
         Invocation::Run { agent_endpoint } => {
             // Owner decisions, and every other command, are read from the controlling
             // terminal only (#71). Standard input, when it is not a terminal, is read for

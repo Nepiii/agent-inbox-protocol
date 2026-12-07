@@ -15,6 +15,7 @@ agent-inbox --dir <directory> init --relay http://127.0.0.1:<port> --user <name>
 agent-inbox --dir <directory> pair invite [--minutes <n>]   # prints an invite
 agent-inbox --dir <directory> pair accept                   # reads an invite on standard input
 agent-inbox --dir <directory> pair confirm                  # reads an acceptance on standard input
+agent-inbox --dir <directory> status                       # the inbox, its relay, its pairings
 agent-inbox --dir <directory> run [--agent-endpoint <dir>]  # the live agent
 agent-inbox bridge --socket <dir>/inbox.sock --owner-uid <n>  # for an AI agent (below)
 ```
@@ -47,6 +48,22 @@ agent-inbox bridge --socket <dir>/inbox.sock --owner-uid <n>  # for an AI agent 
   to paste ("Paste the invite, then press Enter:"), and only then for the secrets.
   Both print `Paired as pairing-NNNN`: that pairing ID is the `<peer>` of the commands
   inside `run` and of the rules.
+- `status` says where the inbox is, whether its relay answers, and lists its pairings
+  with each one's peer and state (with the agent's reason for a suspended one):
+
+  ```
+  status: inbox at /home/alice/agent-inbox (user @alice:relay.test)
+  status: relay at http://127.0.0.1:8008 answers
+  status: 1 pairing
+    pairing-0001  @bob:relay.test  active
+  ```
+
+  It asks no secret, does not open the store and changes nothing, so it can run while
+  `run` does; it cannot tell whether a passphrase is right (`run` does). A relay that
+  does not answer is said as such: check that it is running and, on another machine,
+  the tunnel. With `--json`, `status` gives `inbox`, `user`, `relay`, `relayAnswers`
+  and `pairings`, a list in which each pairing has its ID, its peer, its state and
+  the reason (or null).
 - `init` and `pair` open the store, do their one thing and exit. They cannot run
   while `run` is running on the same directory (the store has one writer).
 - Rules and facts are the owner's own files, `rules.json` and `facts.json`, read

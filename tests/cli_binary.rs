@@ -1210,3 +1210,104 @@ fn a_headless_run_warns_of_no_isolation_on_standard_error() {
         drop(keep);
     }
 }
+
+/// `status` (Decision 002, section 5): it asks no secret and changes nothing, so it runs
+/// with no secret in the environment; it says where the inbox is, whether its relay
+/// answers and lists the pairings; with --json it gives exactly its declared fields.
+/// With the relay stopped it says that it does not answer; for a folder that is not an
+/// inbox it says so and how to make one.
+#[test]
+fn status_reports_the_inbox_without_secrets_or_changes() {
+    let root = scratch("cli-status");
+    let relay = DevRelay::start(&format!("t-{}-status", std::process::id()));
+    let (alice, bob) = (Owner::new(&root, "alice"), Owner::new(&root, "bob"));
+    for (owner, name) in [(&alice, "alice"), (&bob, "bob")] {
+        owner.once(&["init", "--relay", &relay.url, "--user", name], "");
+    }
+    let (invite, _) = alice.once(&["pair", "invite"], "");
+    let (acceptance, _) = bob.once(&["pair", "accept"], &invite);
+    alice.once(&["pair", "confirm"], &acceptance);
+
+    // No secret: the environment holds none.
+    let status = |owner: &Owner, args: &[&str]| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_agent-inbox"));
+        command
+            .arg("--dir")
+            .arg(&owner.dir)
+            .args(args)
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .stdin(Stdio::null());
+        let out = common::spawn_guard::output(&mut command).unwrap();
+        (
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    let files = |owner: &Owner| {
+        let mut all: Vec<(String, Vec<u8>)> = std::fs::read_dir(&owner.dir)
+            .unwrap()
+            .filter_map(|e| {
+                let e = e.unwrap();
+                e.file_type().unwrap().is_file().then(|| {
+                    (
+                        e.file_name().to_string_lossy().into_owned(),
+                        std::fs::read(e.path()).unwrap(),
+                    )
+                })
+            })
+            .collect();
+        all.sort();
+        all
+    };
+    let before = files(&bob);
+    let (code, out, err) = status(&bob, &["status"]);
+    assert_eq!(code, Some(0), "{err}");
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(
+        lines[0],
+        format!(
+            "status: inbox at {} (user @bob:relay.test)",
+            bob.dir.display()
+        ),
+        "{out}"
+    );
+    assert_eq!(
+        lines[1],
+        format!("status: relay at {} answers", relay.url),
+        "{out}"
+    );
+    assert_eq!(lines[2], "status: 1 pairing", "{out}");
+    assert_eq!(
+        lines[3], "  pairing-0001  @alice:relay.test  active",
+        "{out}"
+    );
+    assert!(!err.to_lowercase().contains("passphrase"), "{err}");
+    assert_eq!(files(&bob), before, "status changed a file");
+
+    // --json: exactly the declared fields.
+    let (code, out, err) = status(&bob, &["--json", "status"]);
+    assert_eq!(code, Some(0), "{err}");
+    let v: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
+    let mut keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    assert_eq!(keys, ["inbox", "pairings", "relay", "relayAnswers", "user"]);
+    assert_eq!(v["relayAnswers"], true);
+    assert_eq!(v["pairings"][0]["peer"], "@alice:relay.test");
+    assert_eq!(v["pairings"][0]["state"], "active");
+
+    // The relay stopped: it does not answer, and status still exits 0.
+    relay.stop();
+    let (code, out, err) = status(&bob, &["status"]);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(out.contains("does not answer"), "{out}");
+    assert_eq!(files(&bob), before, "status changed a file");
+
+    // A folder that is not an inbox.
+    let stranger = Owner::new(&root, "nobody");
+    std::fs::create_dir_all(&stranger.dir).unwrap();
+    let (code, _, err) = status(&stranger, &["status"]);
+    assert_eq!(code, Some(1), "{err}");
+    assert!(err.contains("no inbox at"), "{err}");
+}

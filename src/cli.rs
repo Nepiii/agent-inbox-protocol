@@ -588,6 +588,88 @@ pub async fn pair_confirm(
     Ok(confirmed?)
 }
 
+// ---- status ------------------------------------------------------------------------------------
+
+/// What `status` reports. Nothing in it is secret.
+pub struct StatusReport {
+    pub user_id: String,
+    pub relay: String,
+    pub relay_answers: bool,
+    pub pairings: Vec<crate::agent::PairingRecord>,
+}
+
+/// `status`: reads the inbox's configuration and state files and asks the relay one
+/// unauthenticated question (`GET /_matrix/client/versions`, at most 5 seconds, under
+/// the same loopback-only, no-redirect, no-proxy policy as every relay call). It asks no
+/// secret, does not open the store, takes no lock and changes nothing, so it can run
+/// while `run` does.
+pub async fn status(dir: &Path) -> Result<StatusReport, Failure> {
+    if !dir.join("config.json").is_file() {
+        return fail(format!(
+            "no inbox at {}: create one with init",
+            inert(&dir.to_string_lossy())
+        ));
+    }
+    let config: Config = read_json(&dir.join("config.json"))?;
+    let pairings = crate::agent::read_pairings(dir)
+        .map_err(|e| Failure::refused(format!("the inbox's state cannot be read: {e}")))?;
+    let relay_answers = match HttpTransport::new(&config.relay, "") {
+        Ok(probe) => matches!(
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                probe.call(Method::Get, "/_matrix/client/versions", None),
+            )
+            .await,
+            Ok(Ok(_))
+        ),
+        Err(_) => false,
+    };
+    Ok(StatusReport {
+        user_id: config.user_id,
+        relay: config.relay,
+        relay_answers,
+        pairings,
+    })
+}
+
+/// `status`'s lines for a person: each one fixed text apart from its values, which are
+/// shown inert (a reason or a user ID from the state file cannot act on the terminal).
+pub fn status_lines(inbox: &Path, report: &StatusReport) -> Vec<String> {
+    let mut lines = vec![
+        format!(
+            "status: inbox at {} (user {})",
+            inert(&inbox.to_string_lossy()),
+            inert(&report.user_id)
+        ),
+        if report.relay_answers {
+            format!("status: relay at {} answers", inert(&report.relay))
+        } else {
+            format!(
+                "status: relay at {} does not answer: check that it is running (and, on another machine, your tunnel)",
+                inert(&report.relay)
+            )
+        },
+        format!(
+            "status: {} pairing{}",
+            report.pairings.len(),
+            if report.pairings.len() == 1 { "" } else { "s" }
+        ),
+    ];
+    for p in &report.pairings {
+        let mut line = format!(
+            "  {}  {}  {}",
+            inert(&p.pairing_id),
+            inert(&p.user_id),
+            p.state
+        );
+        if let Some(why) = &p.reason {
+            line.push_str(&format!(": {}", inert(why)));
+        }
+        lines.push(line);
+    }
+    lines
+}
+
 // ---- the live process ------------------------------------------------------------------------
 
 /// The alert surface of the terminal: one fixed line, whatever is held.
@@ -2105,6 +2187,8 @@ Usage: agent-inbox --dir <directory> <command>
   pair invite [--minutes <n>]     prints an invite to give to the other owner
   pair accept                     reads the invite from standard input
   pair confirm                    reads the acceptance from standard input
+  status                          the inbox, whether its relay answers, and its
+                                  pairings; asks no secret and changes nothing
   bridge --socket <path> --owner-uid <n>
                                   the MCP bridge an agent harness starts (no --dir;
                                   synthetic data only, no isolation)
@@ -2251,6 +2335,15 @@ pub const COMMANDS: &[CliCommand] = &[
         ),
         json: &["pairing"],
         about: "confirms the pairing with the acceptance",
+    },
+    CliCommand {
+        path: &["status"],
+        endpoint_only: false,
+        options: &[],
+        modes: true,
+        stdin: None,
+        json: &["inbox", "user", "relay", "relayAnswers", "pairings"],
+        about: "shows the inbox, whether its relay answers, and its pairings; asks no secret and changes nothing",
     },
     CliCommand {
         path: &["run"],
@@ -2400,6 +2493,7 @@ pub enum Invocation {
     Run {
         agent_endpoint: Option<PathBuf>,
     },
+    Status,
 }
 
 /// Parses the arguments after the program name. Anything that looks like a secret on
@@ -2520,6 +2614,7 @@ pub fn parse(args: &[String]) -> Result<(PathBuf, Invocation, Mode), Failure> {
         },
         ["pair", "accept"] => Invocation::PairAccept,
         ["pair", "confirm"] => Invocation::PairConfirm,
+        ["status"] => Invocation::Status,
         ["run"] => Invocation::Run {
             agent_endpoint: take("--agent-endpoint").map(PathBuf::from),
         },
@@ -3003,6 +3098,39 @@ mod tests {
 
     fn printed_of(t: &Terminal<Owner, Vec<u8>>) -> String {
         String::from_utf8(t.out.clone()).unwrap()
+    }
+
+    /// `status`'s lines are fixed text apart from their values, and a value from the
+    /// state file (a user ID, a reason) cannot act on the terminal.
+    #[test]
+    fn status_lines_are_fixed_and_inert() {
+        let report = StatusReport {
+            user_id: "@alice:relay.test".into(),
+            relay: "http://127.0.0.1:8008".into(),
+            relay_answers: false,
+            pairings: vec![crate::agent::PairingRecord {
+                pairing_id: "pairing-0002".into(),
+                user_id: "@bob\u{1b}[2J:relay.test".into(),
+                state: "suspended",
+                reason: Some("line\nbreak".into()),
+            }],
+        };
+        let lines = status_lines(Path::new("/home/a/inbox"), &report);
+        assert_eq!(
+            lines[0],
+            "status: inbox at /home/a/inbox (user @alice:relay.test)"
+        );
+        assert!(lines[1].starts_with("status: relay at http://127.0.0.1:8008 does not answer"));
+        assert_eq!(lines[2], "status: 1 pairing");
+        assert!(lines[3].starts_with("  pairing-0002  @bob"));
+        assert!(
+            lines[3].ends_with("suspended: line\\u{a}break"),
+            "{}",
+            lines[3]
+        );
+        assert!(lines
+            .iter()
+            .all(|l| !l.contains('\u{1b}') && !l.contains('\n')));
     }
 
     /// The command-line tables are exactly what the parser accepts: each command with
