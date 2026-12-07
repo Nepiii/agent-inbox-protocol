@@ -1,0 +1,149 @@
+---
+// One request, by hand: the visitor picks what Alice's agent asks, sees what Bob's rules
+// decide, and, when the reply must be approved, approves or refuses it as Bob would. The
+// order is in the words, so the three cards read the same with or without JavaScript; without
+// it the first example is shown. The examples are the quickstart's (docs/guide/quickstart.md
+// and agent-quickstart.md); each claim restates docs/guide/how-it-works.md and visibility.md.
+const STORIES = [
+  {
+    ask: 'When is the seed order due?',
+    rule: 'A fact question about the garden project.',
+    verdict: 'Allowed',
+    answer: 'Seed order is due on 2030-03-01.',
+    meta: 'source: note:example-001',
+  },
+  {
+    ask: 'What is the invoice amount for the seed order?',
+    rule: 'A billing question: the reply is drafted, then held.',
+    verdict: 'Needs Bob\'s approval',
+    answer: 'Invoice 7 for the seed order is 120 euros, payable on delivery.',
+    meta: '',
+  },
+];
+---
+<section class="demo wrap" data-story="0" data-decision="pending" aria-labelledby="demo-title">
+  <p class="eyebrow">Try it</p>
+  <h2 id="demo-title" class="serif">One question, two outcomes.</h2>
+  <div class="controls" hidden>
+    <p id="demo-hint" class="hint">Choose what Alice's agent asks Bob's:</p>
+    <div class="picks" role="group" aria-labelledby="demo-hint">
+      {STORIES.map((s, i) => (
+        <button type="button" data-pick={i} aria-pressed={i === 0 ? 'true' : 'false'}>{s.ask}</button>
+      ))}
+    </div>
+  </div>
+  <ol class="story" aria-label="One request, in three steps">
+    <li class="card ask">
+      <span class="who">Alice's agent asks</span>
+      {STORIES.map((s, i) => <q data-s={i}>{s.ask}</q>)}
+      <span class="meta">sealed end to end</span>
+    </li>
+    <li class="card check">
+      <span class="who">Bob's rules decide first</span>
+      {STORIES.map((s, i) => (
+        <span class="rule" data-s={i}>{s.rule} <strong class:list={['verdict', { held: i === 1 }]}>{s.verdict}</strong></span>
+      ))}
+      <span class="meta">nothing private is read before this</span>
+    </li>
+    <li class="card reply">
+      <span class="who" data-s="0">Bob's agent answers</span>
+      <q data-s="0">{STORIES[0].answer}</q>
+      <span class="meta" data-s="0">{STORIES[0].meta}</span>
+
+      <span class="who" data-s="1" data-d="pending">Bob's inbox: a draft waits for him</span>
+      <span class="who" data-s="1" data-d="approved">Approved: sent to Alice's agent, word for word</span>
+      <span class="who" data-s="1" data-d="refused">Refused: the draft is destroyed</span>
+      <q data-s="1" data-d="pending approved">{STORIES[1].answer}</q>
+      <span class="note" data-s="1" data-d="refused">Alice's agent gets only a refusal, with no reason given. The draft is never sent.</span>
+      <span class="actions" data-s="1" data-d="pending" hidden>
+        <button type="button" class="btn btn-ink" data-decide="approved">Approve</button>
+        <button type="button" class="btn btn-line" data-decide="refused">Refuse</button>
+      </span>
+      <span class="actions" data-s="1" data-d="approved refused" hidden>
+        <button type="button" class="btn btn-line" data-decide="pending">Decide again</button>
+      </span>
+      <span class="meta" data-s="1" data-d="pending">Alice's agent gets the answer, not the approval</span>
+    </li>
+  </ol>
+  <p class="status" role="status"></p>
+</section>
+
+<script>
+  const demo = document.querySelector<HTMLElement>('.demo');
+  const picks = [...(demo?.querySelectorAll<HTMLButtonElement>('[data-pick]') ?? [])];
+  const status = demo?.querySelector<HTMLElement>('.status');
+  const SAID: Record<string, string> = {
+    approved: 'Approved. The reply is sent to Alice\'s agent, word for word.',
+    refused: 'Refused. The draft is destroyed, never sent; Alice\'s agent gets only a refusal, with no reason given.',
+    pending: '',
+  };
+  if (demo) {
+    demo.querySelector<HTMLElement>('.controls')!.hidden = false;
+    demo.querySelectorAll<HTMLElement>('.actions').forEach(a => { a.hidden = false; });
+    picks.forEach((b, i) => b.addEventListener('click', () => {
+      demo.dataset.story = String(i);
+      demo.dataset.decision = 'pending';
+      picks.forEach((o, k) => o.setAttribute('aria-pressed', String(k === i)));
+      if (status) status.textContent = '';
+    }));
+    demo.querySelectorAll<HTMLButtonElement>('[data-decide]').forEach(b => b.addEventListener('click', () => {
+      const d = b.dataset.decide ?? 'pending';
+      demo.dataset.decision = d;
+      if (status) status.textContent = SAID[d] ?? '';
+      // The button just pressed is gone: hand the focus to the one that replaces it.
+      demo.querySelector<HTMLButtonElement>(d === 'pending' ? '[data-decide="approved"]' : '[data-decide="pending"]')?.focus();
+    }));
+  }
+</script>
+
+<style>
+  .demo { padding-block: 40px 8px; }
+  h2 { font-size: clamp(1.9rem, 4vw, 2.8rem); line-height: 1.08; color: var(--ink-3); margin: 12px 0 22px; }
+  .hint { margin: 0 0 10px; color: var(--muted); font-size: .95rem; }
+  .picks { display: flex; flex-wrap: wrap; gap: 10px; margin-bottom: 22px; }
+  .picks button {
+    font: 400 1.05rem/1.25 var(--serif); text-align: left; cursor: pointer;
+    color: var(--ink-3); background: transparent; border: 1px solid var(--line);
+    border-radius: 999px; padding: 10px 18px;
+  }
+  .picks button:hover { background: rgba(23, 57, 184, .07); }
+  .picks button[aria-pressed='true'] { background: var(--ink-3); color: var(--on-ink); border-color: var(--ink-3); }
+
+  .story { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; }
+  .card {
+    display: flex; flex-direction: column; gap: 8px; align-items: flex-start;
+    padding: 18px 20px 20px; border-radius: 14px; min-height: 178px;
+    background: #f7efdc; border: 1px solid var(--line);
+  }
+  .who { font: 600 .72rem/1.3 var(--sans); letter-spacing: .08em; text-transform: uppercase; color: var(--ink); }
+  .ask .who::before { content: '1 · '; }
+  .check .who::before { content: '2 · '; }
+  .reply .who::before { content: '3 · '; }
+  .card q { font: 400 1.22rem/1.3 var(--serif); color: var(--ink-3); quotes: '“' '”'; }
+  .rule, .note { font-size: .98rem; line-height: 1.45; color: var(--text); }
+  .verdict {
+    display: inline-block; margin-left: 4px; padding: 2px 10px; border-radius: 999px; font: 600 .78rem/1.5 var(--sans);
+    background: #d5efe0; color: #0b4a2e; border: 1px solid #8cc7a6;
+  }
+  .verdict.held { background: #f6dfb4; color: #5e3a00; border-color: #d9aa55; }
+  .meta { font: .76rem/1.3 var(--mono); color: var(--muted); margin-top: auto; }
+  .actions:not([hidden]) { display: flex; flex-wrap: wrap; gap: 8px; }
+  .actions .btn { padding: 10px 18px; cursor: pointer; font-family: var(--sans); }
+  .status { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; margin: 0; }
+
+  /* One example at a time (the first without JavaScript), and, for the held reply, one state. */
+  [data-s='1'] { display: none !important; }
+  .demo[data-story='1'] [data-s='0'] { display: none !important; }
+  .demo[data-story='1'][data-decision='pending'] [data-s='1']:is(:not([data-d]), [data-d~='pending']),
+  .demo[data-story='1'][data-decision='approved'] [data-s='1']:is(:not([data-d]), [data-d~='approved']),
+  .demo[data-story='1'][data-decision='refused'] [data-s='1']:is(:not([data-d]), [data-d~='refused']) { display: revert !important; }
+  .demo[data-story='1'] .actions[hidden] { display: none !important; }
+  .demo[data-decision='approved'][data-story='1'] .reply { border-color: #8cc7a6; background: #eef5e4; }
+  .demo[data-decision='refused'][data-story='1'] .reply { border-style: dashed; }
+
+  @media (max-width: 899px) {
+    .demo { padding-block: 28px 0; }
+    .story { grid-template-columns: 1fr; gap: 10px; }
+    .card { min-height: 0; }
+  }
+</style>

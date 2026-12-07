@@ -111,6 +111,26 @@ pub fn status(command: &mut Command) -> std::io::Result<ExitStatus> {
     command.status()
 }
 
+/// [`spawn`], [`output`] and [`status`] as methods, so that a test's own `Command` chain
+/// starts its child under the guard: `.guarded_status()` in place of `.status()`.
+pub trait Guarded {
+    fn guarded_spawn(&mut self) -> std::io::Result<Child>;
+    fn guarded_output(&mut self) -> std::io::Result<Output>;
+    fn guarded_status(&mut self) -> std::io::Result<ExitStatus>;
+}
+
+impl Guarded for Command {
+    fn guarded_spawn(&mut self) -> std::io::Result<Child> {
+        spawn(self)
+    }
+    fn guarded_output(&mut self) -> std::io::Result<Output> {
+        output(self)
+    }
+    fn guarded_status(&mut self) -> std::io::Result<ExitStatus> {
+        status(self)
+    }
+}
+
 /// The regular files and directories this process has open, as (device, inode): what a
 /// lock is held on (an agent's store and a marker store lock a file; an endpoint locks its
 /// directory).

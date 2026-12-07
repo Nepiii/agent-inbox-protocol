@@ -55,6 +55,9 @@ pub trait Channel: Outbox {
     ) -> impl Future<Output = Result<Vec<Incoming>, String>>;
     /// Revokes a pairing locally, at once.
     fn revoke(&mut self, pairing_id: &str) -> impl Future<Output = Result<(), String>>;
+    /// Retires a revoked pairing (T4.5): its record and replay marks go, its room stays
+    /// refused. Local.
+    fn retire(&mut self, pairing_id: &str) -> Result<(), String>;
     /// Commits a request of this owner to a paired agent. Delivery is the line's. May
     /// be dropped before it finishes; a request committed twice is one request to the
     /// peer (same request ID).
@@ -76,6 +79,13 @@ pub trait Channel: Outbox {
     ) -> impl Future<Output = TakeResult>;
     /// Replies and acknowledgements that were taken in since this was last called.
     fn arrived(&mut self) -> Vec<Arrival>;
+    /// Pairings that are suspended and that the owner has not been told of yet, each
+    /// with the reason the agent gave: at the first call, every suspended pairing; then
+    /// each newly suspended one, once. The reason is the agent's own text, never the
+    /// peer's.
+    fn suspended(&mut self) -> Vec<(String, String)> {
+        Vec::new()
+    }
     /// The pairings of this channel and the state of each, for a listing.
     fn peers(&self) -> Vec<Peer>;
 }
@@ -262,6 +272,8 @@ pub enum Command {
     PutFact(Box<ValidFact>),
     RemoveFact(String),
     Revoke(String),
+    /// Retires a revoked pairing (T4.5).
+    Retire(String),
     /// What a grant would allow, to show the owner before confirming it (agent requester
     /// G1). Nothing is granted.
     PreviewGrant(GrantSpec),
@@ -531,6 +543,9 @@ pub trait Console {
     fn refused(&mut self, _key: &ItemKey, _scope: Option<(&str, &str)>) {}
     /// Something the owner is told about the agent's use of its grants.
     fn agent_event(&mut self, _event: AgentEvent) {}
+    /// A pairing is suspended: nothing is sent to it or accepted from it any more.
+    /// `reason` is the agent's own text.
+    fn suspended(&mut self, _pairing_id: &str, _reason: &str) {}
 }
 
 /// The most refusals kept for [`Console::refused`] between two turns of the loop.
@@ -1166,6 +1181,10 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
             for (key, released) in self.desk.take_finished() {
                 console.settled(&key, released);
             }
+            // Suspended pairings: at the first turn every one, then each new one, once.
+            for (pairing_id, reason) in self.channel.suspended() {
+                console.suspended(&pairing_id, &reason);
+            }
             self.tell_asks(console);
             for (key, scope) in std::mem::take(&mut self.refused) {
                 console.refused(&key, scope.as_ref().map(|(t, p)| (t.as_str(), p.as_str())));
@@ -1410,6 +1429,11 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
                             }
                         }
                     };
+                    // A pairing suspended by this news is told first: what follows
+                    // for it will not be sent.
+                    for (pairing_id, reason) in self.channel.suspended() {
+                        console.suspended(&pairing_id, &reason);
+                    }
                     // What became of the owner's own questions is told before any
                     // answer to them: "Asked as" before the reply.
                     self.tell_asks(console);
@@ -1553,6 +1577,11 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
                     Err(e) => Outcome::Failed(e),
                 }
             }
+            // Local: only a revoked pairing can be retired, so nothing is held for it.
+            Command::Retire(pairing_id) => match self.channel.retire(&pairing_id) {
+                Ok(()) => Outcome::Done,
+                Err(e) => Outcome::Failed(e),
+            },
             Command::PreviewGrant(spec) => {
                 let active = self.pairing_is_active(&spec.peer);
                 match (
