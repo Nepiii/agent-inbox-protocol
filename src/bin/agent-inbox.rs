@@ -416,7 +416,11 @@ async fn command(args: &[String], secrets: EnvOrTerminal) -> Result<(), Failure>
                 // prompt, review and notice, and only a complete write there counts as
                 // shown. Standard output then carries the machine input's answers only.
                 Some((input, output)) => {
-                    cli::run_program(&dir, &mut secrets, input, output, endpoint, extras).await?
+                    let mut said = output.clone();
+                    cli::run_program(&dir, &mut secrets, input, output, endpoint, extras).await?;
+                    // On the owner's terminal only, once run has stopped: never on
+                    // standard output, with or without a terminal.
+                    let _ = std::io::Write::write_all(&mut said, b"agent-inbox stopped.\n");
                 }
                 // Without one, with --json: standard output carries JSON only, so run's
                 // own notices are not printed anywhere (nothing can be shown for a decision

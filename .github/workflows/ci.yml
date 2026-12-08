@@ -11,11 +11,45 @@ on:
 permissions:
   contents: read
 
+# The checks run as parallel jobs. The job named `ci` passes only when every one of them
+# passed, or was skipped because a pull request's files cannot affect it
+# (scripts/ci-changes.py). The required checks keep their names: `ci`, and `acceptance`.
 jobs:
-  ci:
-    name: ci
+  # Which jobs a pull request needs. Pushes to main, the daily run and manual runs need
+  # all of them.
+  changes:
+    name: changes (which jobs this pull request needs)
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 5
+    outputs:
+      rust: ${{ steps.decide.outputs.rust }}
+      website: ${{ steps.decide.outputs.website }}
+    steps:
+      - name: Check out (full history, for the pull request's changed files)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Decide (scripts/ci-changes.py)
+        id: decide
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          if [ "$EVENT" = pull_request ]; then
+            # Both paths of a move count (no rename detection; NUL-delimited).
+            python3 -I scripts/ci-changes.py --git "$BASE" "$HEAD_SHA" >> "$GITHUB_OUTPUT"
+          else
+            echo "ci changes: $EVENT: every job runs"
+            printf 'rust=true\nwebsite=true\n' >> "$GITHUB_OUTPUT"
+          fi
+
+  checks:
+    name: checks (repository checks, secret scan, dependency review)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Check out (full history for the secret scan)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -35,8 +69,49 @@ jobs:
         if: ${{ !cancelled() }} # also when an earlier check failed; the job still fails
         run: scripts/secret-scan.sh --full-directory
 
+      - name: Dependency review (new or changed dependencies)
+        if: github.event_name == 'pull_request'
+        uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec # v5.0.1
+        with:
+          fail-on-severity: high
+          comment-summary-in-pr: never
+
+  # Nothing is built (rust, website, either acceptance half) until this passed.
+  audit:
+    name: audit (Rust, Python and npm locks; fails closed)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up pinned Python (interpreter the Python lock is verified for)
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12.16"
+
       - name: Dependency audit (Rust and Python locks, advisories, sources, licences; fails closed)
         run: scripts/dependency-audit.sh
+
+  rust:
+    name: rust (agent build and tests, documented command line, notices)
+    needs: [changes, audit]
+    # Built only after the dependency audit passed; skipped when it failed, which fails ci.
+    if: needs.changes.outputs.rust == 'true' && needs.audit.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up pinned Python (interpreter the Python lock is verified for)
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12.16"
 
       # The test relay runs in a bubblewrap sandbox with no network (#47): its egress is
       # enforced, not only configured. Only the bubblewrap package is installed, from this
@@ -72,28 +147,117 @@ jobs:
           python3 -I scripts/third-party-notices.py --check
           scripts/third-party-notices-test.sh
 
-      - name: Website build (audited offline npm install, pinned Node, no third-party requests)
-        run: scripts/site-build.sh
-
-      - name: Dependency review (new or changed dependencies)
-        if: github.event_name == 'pull_request'
-        uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec # v5.0.1
-        with:
-          fail-on-severity: high
-          comment-summary-in-pr: never
-
-  # The agent tests on the pull request's exact head commit, not on the merge revision
-  # that the default checkout of a pull request gives. The log shows the commit, the
-  # runner, the relay and every test result (scripts/rust-check.sh).
-  # It runs only after the ci job passed, so nothing is built here while the dependency
-  # audit is pending or failing.
-  acceptance:
-    name: acceptance (agent tests on the exact pull request head)
-    needs: ci
-    if: github.event_name == 'pull_request'
+  website:
+    name: website (audited offline npm install, build, browser checks)
+    needs: [changes, audit]
+    # Built only after the dependency audit passed; skipped when it failed, which fails ci.
+    if: needs.changes.outputs.website == 'true' && needs.audit.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up pinned Python (interpreter the Python lock is verified for)
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12.16"
+
+      # Every step of scripts/site-build.sh but one: the browser check's negative controls
+      # on synthetic sites, which the website-controls job runs beside this one.
+      - name: Website build (audited offline npm install, pinned Node, no third-party requests)
+        run: scripts/site-build.sh --controls-elsewhere
+
+  # The browser check's negative controls (scripts/site-browser-controls.sh), at the same
+  # commit as the website job and whenever it is needed; ci requires both. It installs and
+  # builds no audited dependency (the pinned Python, the runner's Chrome, synthetic pages),
+  # so it does not wait for the audit.
+  website-controls:
+    name: website-controls (the browser check's negative controls)
+    needs: changes
+    if: needs.changes.outputs.website == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up pinned Python (interpreter the Python lock is verified for)
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12.16"
+
+      - name: Browser check negative controls (synthetic sites, loopback-only)
+        run: scripts/site-browser-controls.sh
+
+  # The required check `ci`: every job above passed, or (pull requests only) was skipped
+  # because scripts/ci-changes.py found that this pull request's files cannot affect it.
+  ci:
+    name: ci
+    needs: [changes, checks, audit, rust, website, website-controls]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Every job passed, or was skipped as not needed by this pull request
+        env:
+          EVENT: ${{ github.event_name }}
+          CHANGES: ${{ needs.changes.result }}
+          CHECKS: ${{ needs.checks.result }}
+          AUDIT: ${{ needs.audit.result }}
+          RUST: ${{ needs.rust.result }}
+          WEBSITE: ${{ needs.website.result }}
+          CONTROLS: ${{ needs.website-controls.result }}
+          NEED_RUST: ${{ needs.changes.outputs.rust }}
+          NEED_WEBSITE: ${{ needs.changes.outputs.website }}
+        run: |
+          fail=0
+          must_pass() {
+            if [ "$2" = success ]; then echo "$1: success"; else echo "$1: $2"; fail=1; fi
+          }
+          may_skip() {
+            if [ "$2" = success ]; then
+              echo "$1: success"
+            elif [ "$2" = skipped ] && [ "$EVENT" = pull_request ] && [ "$3" = false ]; then
+              echo "$1: skipped (this pull request's files cannot affect it)"
+            else
+              echo "$1: $2"; fail=1
+            fi
+          }
+          must_pass changes "$CHANGES"
+          must_pass checks "$CHECKS"
+          must_pass audit "$AUDIT"
+          may_skip rust "$RUST" "$NEED_RUST"
+          may_skip website "$WEBSITE" "$NEED_WEBSITE"
+          may_skip website-controls "$CONTROLS" "$NEED_WEBSITE"
+          exit "$fail"
+
+  # Acceptance: the agent tests on the pull request's exact head commit, not on the merge
+  # revision that the default checkout of a pull request gives, in two halves that run in
+  # parallel on that same commit (scripts/rust-check.sh, RUST_CHECK_PART). Each log shows
+  # the commit, the runner, the relay and every result. Each half starts once the
+  # dependency audit has finished and builds nothing unless it passed: a failed audit
+  # fails both, and so the required check below.
+  acceptance-tests:
+    name: acceptance-tests (formatting, lints and every test on the exact head)
+    needs: audit
+    if: ${{ !cancelled() && github.event_name == 'pull_request' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: The dependency audit passed (nothing is built before it has)
+        env:
+          AUDIT: ${{ needs.audit.result }}
+        run: |
+          if [ "$AUDIT" != success ]; then
+            echo "dependency audit: $AUDIT: nothing is built for this pull request" >&2
+            exit 1
+          fi
+
       - name: Check out the pull request head itself
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -118,10 +282,81 @@ jobs:
             bwrap --unshare-all --ro-bind / / true
           fi
 
-      - name: Agent build and tests on that commit
+      - name: Formatting, lints and every test on that commit
         env:
           EXPECTED_HEAD: ${{ github.event.pull_request.head.sha }}
+          RUST_CHECK_PART: tests
         run: scripts/rust-check.sh
+
+  acceptance-release:
+    name: acceptance-release (release build, its scan, the pilot path and the bridge on the exact head)
+    needs: audit
+    if: ${{ !cancelled() && github.event_name == 'pull_request' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: The dependency audit passed (nothing is built before it has)
+        env:
+          AUDIT: ${{ needs.audit.result }}
+        run: |
+          if [ "$AUDIT" != success ]; then
+            echo "dependency audit: $AUDIT: nothing is built for this pull request" >&2
+            exit 1
+          fi
+
+      - name: Check out the pull request head itself
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+
+      # The test relay runs in a bubblewrap sandbox with no network (#47): its egress is
+      # enforced, not only configured. Only the bubblewrap package is installed, from this
+      # runner's own Ubuntu archive; no repository or PPA is added. Its version and origin
+      # are printed below.
+      - name: Relay sandbox (bubblewrap from the runner's Ubuntu archive only)
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y --no-install-recommends bubblewrap
+          apt-cache policy bubblewrap
+          bwrap --version
+          if ! bwrap --unshare-all --ro-bind / / true; then
+            # This runner only, which is discarded after the job: Ubuntu's AppArmor setting
+            # blocks the unprivileged user namespace that bubblewrap needs to sandbox the
+            # relay. Nothing else on the runner is changed.
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+            bwrap --unshare-all --ro-bind / / true
+          fi
+
+      - name: The release build and its checks on that commit
+        env:
+          EXPECTED_HEAD: ${{ github.event.pull_request.head.sha }}
+          RUST_CHECK_PART: release
+        run: scripts/rust-check.sh
+
+  # The required check `acceptance`: both halves passed on the pull request's exact head.
+  acceptance:
+    name: acceptance (agent tests on the exact pull request head)
+    needs: [audit, acceptance-tests, acceptance-release]
+    if: ${{ !cancelled() && github.event_name == 'pull_request' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: The audit and both halves passed on the exact head
+        env:
+          AUDIT: ${{ needs.audit.result }}
+          TESTS: ${{ needs.acceptance-tests.result }}
+          RELEASE: ${{ needs.acceptance-release.result }}
+        run: |
+          fail=0
+          must_pass() {
+            echo "$1: $2"
+            [ "$2" = success ] || fail=1
+          }
+          must_pass audit "$AUDIT"
+          must_pass acceptance-tests "$TESTS"
+          must_pass acceptance-release "$RELEASE"
+          exit "$fail"
 
   # #49: the owner and agent loop for five minutes with the release program
   # (scripts/soak.sh): memory, descriptors and sockets must not grow, and every answer must

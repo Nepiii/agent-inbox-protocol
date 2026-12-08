@@ -29,6 +29,8 @@ python3 -I "$here/github-app-test.py" > /dev/null 2>&1 || { python3 -I "$here/gi
 "$here/aip-gh-shim-test.sh" || fail=1
 # The review seat's narrow launcher: three operations, the post bound to a PR's live head.
 python3 -I "$here/aip-gh-review-test.py" > /dev/null 2>&1 || { python3 -I "$here/aip-gh-review-test.py"; fail=1; }
+# Its reads as a socket service: the tests check the reads, and that every post is refused, for every caller.
+python3 -I "$here/aip-gh-review-service-test.py" > /dev/null 2>&1 || { python3 -I "$here/aip-gh-review-service-test.py"; fail=1; }
 # The person's tunnel to the pilot relay: a verified host key, one loopback forward, no own SSH config.
 python3 -I "$here/relay-tunnel-test.py" > /dev/null 2>&1 || { python3 -I "$here/relay-tunnel-test.py"; fail=1; }
 
@@ -59,6 +61,9 @@ python3 -I "$here/dependency_audit_test.py" || fail=1
 
 # The relay forwarder's port file: a fresh private file, never an existing one reused.
 python3 -I "$here/relay-forward-test.py" || fail=1
+
+# CI: which jobs a pull request's files need.
+python3 -I "$here/ci-changes-test.py" > /dev/null || { python3 -I "$here/ci-changes-test.py"; fail=1; }
 
 [ "$fail" -eq 0 ] && echo "ci-check: all repository checks passed"
 exit "$fail"
