@@ -212,9 +212,7 @@ fn soak_the_owner_and_agent_loop() {
     for (owner, name) in [(&alice, "alice"), (&bob, "bob")] {
         owner.once(&["init", "--relay", &relay.url, "--user", name], "");
     }
-    let (invite, _) = alice.once(&["pair", "invite"], "");
-    let (acceptance, _) = bob.once(&["pair", "accept"], &invite);
-    alice.once(&["pair", "confirm"], &acceptance);
+    pair_by_code(&alice, &bob);
     bob_records(&bob.dir, "pairing-0001");
     // One template valid for a minute: each of Bob's request markers lives about six
     // minutes (validity and SKEW), so at one ask in two seconds fewer than 256 are live.

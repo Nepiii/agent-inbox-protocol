@@ -31,6 +31,8 @@ python3 -I "$here/github-app-test.py" > /dev/null 2>&1 || { python3 -I "$here/gi
 python3 -I "$here/aip-gh-review-test.py" > /dev/null 2>&1 || { python3 -I "$here/aip-gh-review-test.py"; fail=1; }
 # Its operations as a socket service: reads open to the socket, post only for a reviewer account.
 python3 -I "$here/aip-gh-review-service-test.py" > /dev/null 2>&1 || { python3 -I "$here/aip-gh-review-service-test.py"; fail=1; }
+# The person's tunnel to the pilot relay: a verified host key, one loopback forward, no own SSH config.
+python3 -I "$here/relay-tunnel-test.py" > /dev/null 2>&1 || { python3 -I "$here/relay-tunnel-test.py"; fail=1; }
 
 # Static analysis (actionlint + shellcheck).
 "$here/static-checks.sh" || fail=1

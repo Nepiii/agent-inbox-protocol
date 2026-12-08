@@ -3,7 +3,10 @@
 
 use std::process::ExitCode;
 
+use std::path::PathBuf;
+
 use agent_inbox::cli::{self, EnvOrTerminal, Failure, Invocation};
+use agent_inbox::pairfile::{self, Kind};
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -83,14 +86,31 @@ fn bridge(_args: &[String]) -> ExitCode {
     ExitCode::FAILURE
 }
 
-/// One line from standard input, for an invite or an acceptance. Neither is a secret.
-/// It is read before any secret is asked for, so on a terminal it is asked for by name:
-/// without that, an owner waiting for the passphrase prompt would type the passphrase
-/// here, with echo on.
-fn line_from_stdin(what: &str, mode: cli::Mode) -> Result<String, Failure> {
+/// The invite or acceptance a pairing command was given: the named file, or standard
+/// input. Neither is a secret. It is read before any secret is asked for, so on a
+/// terminal it is asked for by name: without that, an owner waiting for the passphrase
+/// prompt would type the passphrase here, with echo on.
+fn pairing_input(
+    kind: Kind,
+    file: Option<&std::path::Path>,
+    cwd: &std::path::Path,
+    command: &str,
+    mode: cli::Mode,
+) -> Result<Vec<u8>, Failure> {
     use std::io::IsTerminal;
+    let what = kind.word();
+    if let Some(file) = file {
+        let name = file
+            .file_name()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| file.to_owned());
+        let example = std::env::var_os("HOME")
+            .map(|home| PathBuf::from(home).join("Downloads").join(&name))
+            .unwrap_or_else(|| cwd.join(&name));
+        return cli::read_pairing_file(kind, file, cwd, command, &example);
+    }
     if std::io::stdin().is_terminal() {
-        // A script's line comes from a pipe or a file. On a terminal, the cue above is
+        // A script's input comes from a pipe or a file. On a terminal, the cue below is
         // what keeps a person from typing a secret here; with --json or
         // --non-interactive there is no cue, so a terminal is refused before anything is
         // read from it.
@@ -100,8 +120,16 @@ fn line_from_stdin(what: &str, mode: cli::Mode) -> Result<String, Failure> {
             )));
         }
         eprintln!("Paste the {what}, then press Enter:");
+        let line = cli::read_pairing_line(&mut std::io::stdin().lock(), what)?;
+        if line.len() > pairfile::MAX_PAIRING_FILE {
+            return Err(Failure::refused(format!(
+                "that is not an {what}: it is too long"
+            )));
+        }
+        return Ok(line.into_bytes());
     }
-    cli::read_pairing_line(&mut std::io::stdin().lock(), what)
+    pairfile::read_bounded(std::io::stdin().lock())
+        .map_err(|why| Failure::refused(format!("that is not an {what}: {why}")))
 }
 
 async fn command(args: &[String], secrets: EnvOrTerminal) -> Result<(), Failure> {
@@ -136,35 +164,220 @@ async fn command(args: &[String], secrets: EnvOrTerminal) -> Result<(), Failure>
                 );
             }
         }
-        Invocation::PairInvite { minutes } => {
-            let invite = cli::pair_invite(&dir, minutes, &mut secrets).await?;
-            if mode.json {
-                json(serde_json::json!({ "invite": invite }));
-            } else {
-                println!("{}", serde_json::to_string(&invite)?);
+        Invocation::PairInvite { minutes, out } => {
+            let cwd = std::env::current_dir()?;
+            // The file's place is taken before anything is asked or opened: a
+            // destination that cannot be written stops the command before an invite is
+            // issued. If issuing fails, the empty file is removed again.
+            let target = out.as_ref().map(|out| cli::absolute(out, &cwd));
+            let reserved = target
+                .as_deref()
+                .map(cli::ReservedFile::reserve)
+                .transpose()?;
+            let invite = match cli::pair_invite(&dir, minutes, &mut secrets).await {
+                Ok(invite) => invite,
+                Err(Failure(why, exit)) => {
+                    let left = reserved.as_ref().map(cli::ReservedFile::left_behind);
+                    return Err(Failure(
+                        left.map_or(why.clone(), |left| format!("{why}; {left}")),
+                        exit,
+                    ));
+                }
+            };
+            let bytes = pairfile::to_file(&invite);
+            let code = pairfile::code(Kind::Invite, &bytes);
+            if let Some(reserved) = reserved {
+                let path = cli::inert_path(reserved.path());
+                reserved.fill(&bytes).map_err(|why| {
+                    Failure::refused(format!(
+                        "an invite was issued, but {path} is not it: {why}. Without its file it cannot be used, and it expires by itself: run pair invite again"
+                    ))
+                })?;
             }
-        }
-        Invocation::PairAccept => {
-            let invite = serde_json::from_str(&line_from_stdin("invite", mode)?)
-                .map_err(|_| Failure::refused("that is not an invite"))?;
-            let (pairing, acceptance) = cli::pair_accept(&dir, &invite, &mut secrets).await?;
             if mode.json {
-                json(
-                    serde_json::json!({ "pairing": pairing.to_string(), "acceptance": acceptance }),
+                // `text` is exactly what the code is taken over: pass it on as it is.
+                let result = serde_json::json!({
+                    "invite": invite,
+                    "text": String::from_utf8_lossy(pairfile::significant(&bytes)),
+                    "code": code.to_string(),
+                    "file": target,
+                });
+                json(result);
+            } else if let Some(target) = &target {
+                println!(
+                    "pair: invite written to {} (valid for {minutes} minutes)",
+                    cli::inert_path(target)
                 );
+                println!(
+                    "Send that file to the other person. Then call them and read them this code:"
+                );
+                println!("  {code}");
             } else {
-                eprintln!("Paired as {pairing}. Give this acceptance to the inviter:");
-                println!("{}", serde_json::to_string(&acceptance)?);
+                println!("{}", String::from_utf8_lossy(pairfile::significant(&bytes)));
+                eprintln!("The code of this invite, to read to the other person on a call: {code}");
             }
         }
-        Invocation::PairConfirm => {
-            let acceptance = serde_json::from_str(&line_from_stdin("acceptance", mode)?)
-                .map_err(|_| Failure::refused("that is not an acceptance"))?;
+        Invocation::PairAccept { input, out, check } => {
+            let cwd = std::env::current_dir()?;
+            let bytes = pairing_input(Kind::Invite, input.as_deref(), &cwd, "pair accept", mode)?;
+            let invite = pairfile::parse_invite(&bytes)
+                .ok_or_else(|| Failure::refused("that is not an invite"))?;
+            let basis =
+                cli::check_pairing(Kind::Invite, &bytes, check, mode, &mut cli::ask_on_terminal)?;
+            // A file given in, a file out: by default acceptance.aip next to where the
+            // command is run. Its place is taken now, after the comparison and before
+            // anything changes state: a destination that cannot be written stops the
+            // command before a pin is stored or a room is made. If accepting fails, the
+            // empty file is removed again.
+            let target = out
+                .or_else(|| input.as_ref().map(|_| PathBuf::from("acceptance.aip")))
+                .map(|out| cli::absolute(&out, &cwd));
+            let reserved = target
+                .as_deref()
+                .map(cli::ReservedFile::reserve)
+                .transpose()?;
+            let (pairing, acceptance) = match cli::pair_accept(&dir, &invite, &mut secrets).await {
+                Ok(accepted) => accepted,
+                Err(Failure(why, exit)) => {
+                    let left = reserved.as_ref().map(cli::ReservedFile::left_behind);
+                    return Err(Failure(
+                        left.map_or(why.clone(), |left| format!("{why}; {left}")),
+                        exit,
+                    ));
+                }
+            };
+            let file = pairfile::to_file(&acceptance);
+            let code = pairfile::code(Kind::Acceptance, &file);
+            if let Some(reserved) = reserved {
+                let path = cli::inert_path(reserved.path());
+                reserved.fill(&file).map_err(|why| {
+                    Failure::refused(format!(
+                        "{pairing} was made, but {path} is not its acceptance: {why}. Without it the inviter cannot confirm: in run, revoke {pairing}, then pair again"
+                    ))
+                })?;
+            }
+            if mode.json {
+                let result = serde_json::json!({
+                    "pairing": pairing.to_string(),
+                    "acceptance": acceptance,
+                    "text": String::from_utf8_lossy(pairfile::significant(&file)),
+                    "code": code.to_string(),
+                    "basis": basis.word(),
+                    "file": target,
+                });
+                json(result);
+            } else {
+                let mut lines = vec![format!(
+                    "pair: accepted the invite of {} as {pairing} {}",
+                    cli::inert_text(&invite.inviter.user_id),
+                    basis.said()
+                )];
+                match &target {
+                    Some(target) => {
+                        lines.push(format!(
+                            "pair: acceptance written to {}",
+                            cli::inert_path(target)
+                        ));
+                        lines.push("Send that file to the person who sent the invite. Then read them this code:".into());
+                    }
+                    None => {
+                        println!("{}", String::from_utf8_lossy(pairfile::significant(&file)));
+                        lines.push("Give the acceptance above to the person who sent the invite. Then read them this code:".into());
+                    }
+                }
+                lines.push(format!("  {code}"));
+                lines.extend(cli::run_next(&cli::printed_folder(&dir, &cwd)));
+                let to_stdout = target.is_some();
+                for line in lines {
+                    if to_stdout {
+                        println!("{line}");
+                    } else {
+                        eprintln!("{line}");
+                    }
+                }
+            }
+        }
+        Invocation::PairConfirm { input, check } => {
+            let cwd = std::env::current_dir()?;
+            let bytes = pairing_input(
+                Kind::Acceptance,
+                input.as_deref(),
+                &cwd,
+                "pair confirm",
+                mode,
+            )?;
+            let acceptance = pairfile::parse_acceptance(&bytes)
+                .ok_or_else(|| Failure::refused("that is not an acceptance"))?;
+            let basis = cli::check_pairing(
+                Kind::Acceptance,
+                &bytes,
+                check,
+                mode,
+                &mut cli::ask_on_terminal,
+            )?;
             let pairing = cli::pair_confirm(&dir, &acceptance, &mut secrets).await?;
             if mode.json {
-                json(serde_json::json!({ "pairing": pairing.to_string() }));
+                json(serde_json::json!({ "pairing": pairing.to_string(), "basis": basis.word() }));
             } else {
-                println!("Paired as {pairing}. The pairing becomes active when 'run' is started.");
+                println!(
+                    "pair: paired with {} as {pairing} {}",
+                    cli::inert_text(&acceptance.invitee.user_id),
+                    basis.said()
+                );
+                for line in cli::run_next(&cli::printed_folder(&dir, &cwd)) {
+                    println!("{line}");
+                }
+            }
+        }
+        Invocation::Setup => {
+            let cwd = std::env::current_dir()?;
+            let home = std::env::var_os("HOME").map(PathBuf::from);
+            let mut answers = cli::setup_questions(
+                &mut cli::TerminalSetup,
+                &mut cli::LiveChecks,
+                &cwd,
+                home.as_deref(),
+            )
+            .await?;
+            let dir = answers.dir.clone();
+            let (relay, user) = (answers.relay.clone(), answers.user.clone());
+            eprintln!("  Creating your account and your keys ...");
+            cli::init_fresh(&dir, &relay, &user, "AGENTINBOX", &mut answers)
+                .await
+                .map_err(|Failure(why, exit)| {
+                    Failure(
+                        format!(
+                            "{why}. If the relay registered the name before this stopped, that name stays taken: run setup again with a new folder and another name."
+                        ),
+                        exit,
+                    )
+                })?;
+            for line in cli::setup_done_lines(&dir) {
+                println!("{line}");
+            }
+        }
+        Invocation::Status => {
+            let cwd = std::env::current_dir()?;
+            let inbox = cli::printed_folder(&dir, &cwd);
+            let report = cli::status(&dir).await?;
+            if mode.json {
+                json(serde_json::json!({
+                    "inbox": inbox,
+                    "user": report.user_id,
+                    "relay": report.relay,
+                    "relayAnswers": report.relay_answers,
+                    "pairings": report.pairings.iter().map(|p| serde_json::json!({
+                        "pairing": p.pairing_id,
+                        "peer": p.user_id,
+                        "state": p.state,
+                        "reason": p.reason,
+                    })).collect::<Vec<_>>(),
+                }));
+            } else {
+                let shown = cli::status_lines(&inbox, &report);
+                for line in shown {
+                    println!("{line}");
+                }
             }
         }
         Invocation::Run { agent_endpoint } => {
