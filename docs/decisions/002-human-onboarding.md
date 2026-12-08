@@ -404,8 +404,17 @@ measures the result.
     states; public pins only, no secret), takes no lock, and asks the relay for
     `/versions`. So it cannot report whether the store opens; a wrong passphrase shows
     when `run` starts.
-  - **#155, `setup`.** As in section 2. Its next step suggests
+  - **#155, `setup`.** As in section 2, with one more request to the relay, which
+    section 2 did not list. For each name that passes the syntax check, setup asks the
+    relay whether it is free (`register/available`) before anything is registered: one
+    unauthenticated request with a 5-second limit, under the same loopback, no-redirect,
+    no-proxy policy, with no credential. So every name tried reaches the relay, including
+    names that are never registered. When the relay gives no clear answer (an older
+    relay, or no answer in time), setup tells the person the name was not checked and
+    leaves it to registration, which refuses a taken name. Its next step suggests
     `pair invite --minutes 30` (time to send the file and make the call); the default
     expiry stays 60 minutes.
-- Evaluation 006 (build-web) followed the guide against #155 with no retries; its wording
-  notes are a separate follow-up.
+- Evaluation 006 (build-web) followed the guide's steps 3 to 5 against #155 with no
+  retries, in a synthetic run with two inboxes on one machine. That run did not exercise
+  the build, a real tunnel or a call between two people. Its wording notes are a separate
+  follow-up.
