@@ -1211,6 +1211,12 @@ pub fn connect(
             unsafe_.why
         );
         let home = std::env::var_os("HOME").and_then(|h| std::fs::canonicalize(h).ok());
+        // The home directory and every directory above it, as the program's path is
+        // checked: a line to copy is given only below a home that only the caller (or root)
+        // may write in.
+        let home_trust = home
+            .as_deref()
+            .map(|home| connect::check_directory(home, me));
         // The part that failed, as it is now: the caller's own, and not a link.
         let at_is_mine = std::fs::symlink_metadata(&unsafe_.at).is_ok_and(|m| {
             !m.file_type().is_symlink() && std::os::unix::fs::MetadataExt::uid(&m) == me
@@ -1232,6 +1238,7 @@ pub fn connect(
             &program,
             &unsafe_,
             home.as_deref(),
+            home_trust.as_ref(),
             at_is_mine,
             destination,
             again,
@@ -1255,12 +1262,14 @@ pub fn connect(
 /// - to install a private copy in `~/.local/bin`, as one line that stops at the first step
 ///   that fails: the folders are made only where they are missing, private from the start
 ///   (umask 077, so umask 002 cannot widen them), and existing ones are never changed. It
-///   is advised only when `destination` (`~/.local`, `~/.local/bin`, the copy) shows each
-///   as missing or private; otherwise the advice names the place that is not, and gives
-///   nothing to copy;
-/// - when the refused program already is that copy, to take group and other write off the
-///   part that failed, only if it is the caller's own, not a link, inside `home`, and
-///   failed by its mode;
+///   is given only when the home directory and every directory above it pass the program
+///   path's checks (`home_trust`), and `destination` (`~/.local`, `~/.local/bin`, the copy)
+///   shows each as missing or private. Otherwise the advice says what is not, in words,
+///   with nothing to copy;
+/// - when the refused program already is that copy, the chmod of the part that failed, to
+///   copy, and then, in words, to run connect again: only if that part is the caller's own,
+///   not a link, inside a trusted home, and failed by its mode (every directory above it
+///   passed, as the walk stops at the first that fails);
 /// - nothing when neither applies (an access-control entry, another owner, a path that
 ///   cannot be printed): the refusal says what failed.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -1268,12 +1277,20 @@ fn private_copy_advice(
     program: &Path,
     refused: &crate::connect::Unsafe,
     home: Option<&Path>,
+    home_trust: Option<&Result<(), crate::connect::Unsafe>>,
     at_is_mine: bool,
     destination: Option<[crate::connect::Spot; 3]>,
     again: &str,
 ) -> Option<String> {
     use crate::connect::Spot;
     let home = home?;
+    if let Err(why) = home_trust? {
+        return Some(format!(
+            "Your home directory is not one that only you can write in ({}: {}), so no line is given to run. Install the program in a folder that only you can write in, then run connect from that copy.",
+            inert(&why.at.to_string_lossy()),
+            why.why
+        ));
+    }
     let copy = home.join(".local/bin/agent-inbox");
     if program != copy {
         let word = shell_word(program)?;
@@ -1304,7 +1321,7 @@ fn private_copy_advice(
     }
     let at = shell_word(&refused.at)?;
     Some(format!(
-        "This is already your private copy: take group and other write off that part, then connect again:\n  chmod go-w {at} && ~/.local/bin/agent-inbox --dir . connect {again}"
+        "This is already your private copy: take group and other write off that part:\n  chmod go-w {at}\nThen run connect again: ~/.local/bin/agent-inbox --dir . connect {again}"
     ))
 }
 
@@ -3781,6 +3798,8 @@ mod tests {
     fn connect_advice_never_loops() {
         use crate::connect::{Spot, Unsafe};
         let home = Path::new("/home/alice");
+        let trusted: Result<(), Unsafe> = Ok(());
+        let t = Some(&trusted);
         let refused = |at: &str, why| Unsafe {
             at: PathBuf::from(at),
             why,
@@ -3792,7 +3811,7 @@ mod tests {
         );
         let fresh = Some([Spot::Missing; 3]);
         let advice =
-            private_copy_advice(checkout, &shared, Some(home), true, fresh, "claude").unwrap();
+            private_copy_advice(checkout, &shared, Some(home), t, true, fresh, "claude").unwrap();
         assert_eq!(
             advice,
             "Install a private copy and connect with it, with this one line (it stops at the first step that fails):\n  (umask 077 && mkdir -p ~/.local/bin) && install -m 755 /home/alice/aip-pilot/target/release/agent-inbox ~/.local/bin/agent-inbox && ~/.local/bin/agent-inbox --dir . connect claude"
@@ -3801,10 +3820,42 @@ mod tests {
         // changes no existing permission.
         let existing = Some([Spot::Private, Spot::Private, Spot::Private]);
         assert_eq!(
-            private_copy_advice(checkout, &shared, Some(home), true, existing, "claude").unwrap(),
+            private_copy_advice(checkout, &shared, Some(home), t, true, existing, "claude")
+                .unwrap(),
             advice
         );
         assert!(!advice.contains("chmod"));
+        // A home (or a directory above it) that others may write in: an otherwise private
+        // destination gets words only, nothing to copy.
+        let open_home: Result<(), Unsafe> =
+            Err(refused("/home", "its group or others may write in it"));
+        for case in [
+            &shared,
+            &refused(
+                "/home/alice/.local/bin",
+                "its group or others may write in it",
+            ),
+        ] {
+            for program in [checkout, Path::new("/home/alice/.local/bin/agent-inbox")] {
+                let advice = private_copy_advice(
+                    program,
+                    case,
+                    Some(home),
+                    Some(&open_home),
+                    true,
+                    existing,
+                    "claude",
+                )
+                .unwrap();
+                assert!(advice.starts_with("Your home directory is not one that only you can write in (/home: its group or others may write in it), so no line is given to run."), "{advice}");
+                assert!(
+                    !advice.contains("\n")
+                        && !advice.contains("install -m")
+                        && !advice.contains("chmod"),
+                    "{advice}"
+                );
+            }
+        }
         // A destination that is not private, or not what it seems: nothing to copy.
         for (spots, named) in [
             (
@@ -3832,9 +3883,16 @@ mod tests {
                 "~/.local/bin: it is not yours",
             ),
         ] {
-            let advice =
-                private_copy_advice(checkout, &shared, Some(home), true, Some(spots), "claude")
-                    .unwrap();
+            let advice = private_copy_advice(
+                checkout,
+                &shared,
+                Some(home),
+                t,
+                true,
+                Some(spots),
+                "claude",
+            )
+            .unwrap();
             assert!(advice.contains(named), "{advice}");
             assert!(
                 !advice.contains("install -m")
@@ -3844,10 +3902,10 @@ mod tests {
             );
         }
         assert_eq!(
-            private_copy_advice(checkout, &shared, None, true, None, "claude"),
+            private_copy_advice(checkout, &shared, None, None, true, None, "claude"),
             None
         );
-        // Already the copy: the chmod of the part that failed, joined to the next connect.
+        // Already the copy: the chmod of the part that failed to copy, then connect in words.
         let copy = Path::new("/home/alice/.local/bin/agent-inbox");
         let advice = private_copy_advice(
             copy,
@@ -3856,6 +3914,7 @@ mod tests {
                 "its group or others may write in it",
             ),
             Some(home),
+            t,
             true,
             fresh,
             "codex --user-wide",
@@ -3863,9 +3922,9 @@ mod tests {
         .unwrap();
         assert_eq!(
             advice,
-            "This is already your private copy: take group and other write off that part, then connect again:\n  chmod go-w /home/alice/.local/bin && ~/.local/bin/agent-inbox --dir . connect codex --user-wide"
+            "This is already your private copy: take group and other write off that part:\n  chmod go-w /home/alice/.local/bin\nThen run connect again: ~/.local/bin/agent-inbox --dir . connect codex --user-wide"
         );
-        assert!(!advice.contains("install"));
+        assert!(!advice.contains("install") && !advice.contains("&&"));
         // Nothing the caller's chmod should touch: an access-control entry, a part that is
         // another's or a link (at_is_mine false), a directory outside the home.
         for (at, why, mine) in [
@@ -3882,7 +3941,15 @@ mod tests {
             ("/home", "its group or others may write in it", true),
         ] {
             assert_eq!(
-                private_copy_advice(copy, &refused(at, why), Some(home), mine, fresh, "claude"),
+                private_copy_advice(
+                    copy,
+                    &refused(at, why),
+                    Some(home),
+                    t,
+                    mine,
+                    fresh,
+                    "claude"
+                ),
                 None,
                 "{at} {why}"
             );
