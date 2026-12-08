@@ -204,6 +204,76 @@ the pairing, not whether the other person's inbox is running: to know that, ask 
 request until you add rules: what to write, and how to ask and answer, is in the
 [quickstart](quickstart.md#5-bobs-rules-and-facts) and the [command reference](../cli.md).
 
+## 6. Connect your AI agent
+
+This step is optional. Your AI agent (Claude Code, or Codex) can then ask the other person's
+inbox through yours, but only with question templates you wrote, and only within a grant you
+give it. Know this first:
+
+- **Use made-up data only.** The agent runs as you and can read everything you can. What it
+  asks, and the answers it gets, pass through Claude Code or Codex, which may send them to
+  its model provider.
+- **Registering decides where the agent's connection is loaded, not who may use it.** Any
+  program running as you that reaches your inbox's socket can use the grants you give.
+
+**Your templates.** They are the questions your agent may ask, in your words; it only fills
+in their blanks. To start, copy the two examples (`delivery-date` and `invoice-status`):
+
+```
+cp ~/aip-pilot/docs/spec/v0.1/examples/templates.json ~/agent-inbox/
+```
+
+**Start your inbox with its agent endpoint.** In your inbox's terminal, type `quit`, then:
+
+```
+cd ~/agent-inbox
+agent-inbox --dir . run --agent
+```
+
+It says `no isolation: the agent runs as you and can read everything you can`, and names
+its agent endpoint with `2 template(s)`. Keep this terminal open.
+
+**Connect Claude Code.** In the terminal of steps 3 and 4:
+
+```
+cd ~/agent-inbox
+agent-inbox --dir . connect claude
+```
+
+It worked when the first line is `connect: your inbox's agent endpoint answers.` It then says
+what connecting gives and how to undo it, and prints one line that starts with
+`claude mcp add`. In the same terminal, `cd` to the folder of a project where you use Claude
+Code, then copy that line from this terminal and run it. It is long, because it names the
+program and the socket in full: never pass it through chat or email, which can break it.
+
+**Give your agent a grant.** In your inbox's terminal, for example 60 minutes and at most 3
+questions with the `delivery-date` template:
+
+```
+grant pairing-0001 60 3 delivery-date
+```
+
+It asks what the grant is for, shows everything it allows, and makes it only if you answer
+`yes`.
+
+**Ask.** Start Claude Code in that project folder. Ask it to list its inbox grants, then to
+ask the other person's inbox through one. Your inbox's terminal shows one line for the
+question and one for the answer. Until the other person adds a rule for that kind of
+question, the answer is a refusal: that is expected, and it shows the path works.
+
+**With Codex instead:** run `agent-inbox --dir . connect codex --user-wide`. Codex then
+loads the connection in every Codex session of yours, and its add command **replaces** a
+server of the same name. So run the `codex mcp get agent-inbox` line it prints first, and
+decide on anything it shows before you run the add.
+
+**To undo it:** in that project folder, `claude mcp remove agent-inbox -s local` (for Codex,
+`codex mcp remove agent-inbox`). To end what your agent may ask: `ungrant` in your inbox's
+terminal, or `quit` it.
+
+What has been shown so far: the Claude Code line and its check were run with the real
+Claude Code command, and Codex only up to its lookup. An agent asking through a real model,
+end to end, has not been shown yet.
+
 ## Trying it alone first
 
 To practise without a second person, make two inboxes on your own computer and pair them.
@@ -235,11 +305,13 @@ else's file.
 | `status: relay at … does not answer` | The tunnel ended, or the relay is down. If the tunnel's terminal says it ended, start it again (step 2); if it is still up, ask the operator. |
 | `awaiting-room` in `status` | Your inbox has not been started since pairing: start it (step 5). |
 | `agent-inbox: command not found` | Run the `export PATH=…` line (step 1) in this terminal. |
+| `connect: your inbox's agent endpoint did not answer` | Your inbox is not running with `--agent`: start it (step 6); the lines printed are instructions only. |
+| `connect: a harness should not keep this program's path` | Others can write to the program's folder: run the two lines it prints (a private copy in `~/.local/bin`). |
 
 ## When you are finished
 
 Stop your inbox (type `quit` in its terminal; it prints `agent-inbox stopped.`) and the
-tunnel (Ctrl-C in its terminal). This page installed nothing outside the folders you made,
+tunnel (Ctrl-C in its terminal). If you connected your agent, undo that as step 6 says. This page installed nothing outside the folders you made,
 and never changed your SSH configuration or keys. To remove what you made, delete those folders yourself, only
 the ones you made in this run: the project folder (`~/aip-pilot`), your inbox (the folder
 `setup` printed), and the practice inbox, if you made one. Deleting a file is not secure
