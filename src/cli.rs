@@ -1211,15 +1211,31 @@ pub fn connect(
             unsafe_.why
         );
         let home = std::env::var_os("HOME").and_then(|h| std::fs::canonicalize(h).ok());
-        let at_is_mine = std::fs::symlink_metadata(&unsafe_.at)
-            .is_ok_and(|m| std::os::unix::fs::MetadataExt::uid(&m) == me);
+        // The part that failed, as it is now: the caller's own, and not a link.
+        let at_is_mine = std::fs::symlink_metadata(&unsafe_.at).is_ok_and(|m| {
+            !m.file_type().is_symlink() && std::os::unix::fs::MetadataExt::uid(&m) == me
+        });
+        // Where the advised copy would go, read (never changed) before anything is advised.
+        let destination = home.as_deref().map(|home| {
+            let local = home.join(".local");
+            [
+                connect::dir_spot(&local, me),
+                connect::dir_spot(&local.join("bin"), me),
+                connect::file_spot(&local.join("bin/agent-inbox"), me),
+            ]
+        });
         let again = match harness {
             Harness::Claude => "claude",
             Harness::Codex => "codex --user-wide",
         };
-        if let Some(advice) =
-            private_copy_advice(&program, &unsafe_, home.as_deref(), at_is_mine, again)
-        {
+        if let Some(advice) = private_copy_advice(
+            &program,
+            &unsafe_,
+            home.as_deref(),
+            at_is_mine,
+            destination,
+            again,
+        ) {
             text.push('\n');
             text.push_str(&advice);
         }
@@ -1235,38 +1251,60 @@ pub fn connect(
     Ok((lines, answered))
 }
 
-/// What `connect` advises when the program's path is refused (evaluation 007): to install a
-/// private copy in `~/.local/bin`, made private first (under umask 002 a new folder is
-/// group-writable); or, when the refused program already is that copy, to take group and
-/// other write off the part that failed, if it is the caller's own and inside `home`. No
-/// advice when neither applies (another owner, an access-control entry, a path that cannot
-/// be printed): the refusal says what failed.
+/// What `connect` advises when the program's path is refused (evaluation 007):
+/// - to install a private copy in `~/.local/bin`, as one line that stops at the first step
+///   that fails: the folders are made only where they are missing, private from the start
+///   (umask 077, so umask 002 cannot widen them), and existing ones are never changed. It
+///   is advised only when `destination` (`~/.local`, `~/.local/bin`, the copy) shows each
+///   as missing or private; otherwise the advice names the place that is not, and gives
+///   nothing to copy;
+/// - when the refused program already is that copy, to take group and other write off the
+///   part that failed, only if it is the caller's own, not a link, inside `home`, and
+///   failed by its mode;
+/// - nothing when neither applies (an access-control entry, another owner, a path that
+///   cannot be printed): the refusal says what failed.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn private_copy_advice(
     program: &Path,
     refused: &crate::connect::Unsafe,
     home: Option<&Path>,
     at_is_mine: bool,
+    destination: Option<[crate::connect::Spot; 3]>,
     again: &str,
 ) -> Option<String> {
-    let copy = home.map(|h| h.join(".local/bin/agent-inbox"));
-    if copy.as_deref() != Some(program) {
+    use crate::connect::Spot;
+    let home = home?;
+    let copy = home.join(".local/bin/agent-inbox");
+    if program != copy {
         let word = shell_word(program)?;
+        let names = ["~/.local", "~/.local/bin", "~/.local/bin/agent-inbox"];
+        if let Some((name, why)) =
+            names
+                .iter()
+                .zip(destination?)
+                .find_map(|(name, spot)| match spot {
+                    Spot::Unsafe(why) => Some((name, why)),
+                    _ => None,
+                })
+        {
+            return Some(format!(
+                "~/.local/bin cannot hold a private copy as it is: {name}: {why}. Install the program in a folder of yours that only you can write (not a link), then run connect from that copy."
+            ));
+        }
         return Some(format!(
-            "Install it at a private place of yours first, then connect with that copy:\n  mkdir -p ~/.local/bin && chmod go-w ~/.local ~/.local/bin\n  install -m 755 {word} ~/.local/bin/agent-inbox\n  ~/.local/bin/agent-inbox --dir . connect {again}"
+            "Install a private copy and connect with it, with this one line (it stops at the first step that fails):\n  (umask 077 && mkdir -p ~/.local/bin) && install -m 755 {word} ~/.local/bin/agent-inbox && ~/.local/bin/agent-inbox --dir . connect {again}"
         ));
     }
     let by_mode = matches!(
         refused.why,
         "its group or others may write in it" | "its group or others may write it"
     );
-    let home = home?;
     if !(by_mode && at_is_mine && refused.at.starts_with(home)) {
         return None;
     }
     let at = shell_word(&refused.at)?;
     Some(format!(
-        "This is already your private copy: take group and other write off that part, then connect again:\n  chmod go-w {at}\n  ~/.local/bin/agent-inbox --dir . connect {again}"
+        "This is already your private copy: take group and other write off that part, then connect again:\n  chmod go-w {at} && ~/.local/bin/agent-inbox --dir . connect {again}"
     ))
 }
 
@@ -3741,28 +3779,75 @@ mod tests {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn connect_advice_never_loops() {
-        use crate::connect::Unsafe;
+        use crate::connect::{Spot, Unsafe};
         let home = Path::new("/home/alice");
         let refused = |at: &str, why| Unsafe {
             at: PathBuf::from(at),
             why,
         };
         let checkout = Path::new("/home/alice/aip-pilot/target/release/agent-inbox");
-        let advice = private_copy_advice(
-            checkout,
-            &refused(
-                "/home/alice/aip-pilot",
-                "its group or others may write in it",
-            ),
-            Some(home),
-            true,
-            "claude",
-        )
-        .unwrap();
+        let shared = refused(
+            "/home/alice/aip-pilot",
+            "its group or others may write in it",
+        );
+        let fresh = Some([Spot::Missing; 3]);
+        let advice =
+            private_copy_advice(checkout, &shared, Some(home), true, fresh, "claude").unwrap();
         assert_eq!(
             advice,
-            "Install it at a private place of yours first, then connect with that copy:\n  mkdir -p ~/.local/bin && chmod go-w ~/.local ~/.local/bin\n  install -m 755 /home/alice/aip-pilot/target/release/agent-inbox ~/.local/bin/agent-inbox\n  ~/.local/bin/agent-inbox --dir . connect claude"
+            "Install a private copy and connect with it, with this one line (it stops at the first step that fails):\n  (umask 077 && mkdir -p ~/.local/bin) && install -m 755 /home/alice/aip-pilot/target/release/agent-inbox ~/.local/bin/agent-inbox && ~/.local/bin/agent-inbox --dir . connect claude"
         );
+        // Existing private folders and an existing copy of the caller's: the same line, which
+        // changes no existing permission.
+        let existing = Some([Spot::Private, Spot::Private, Spot::Private]);
+        assert_eq!(
+            private_copy_advice(checkout, &shared, Some(home), true, existing, "claude").unwrap(),
+            advice
+        );
+        assert!(!advice.contains("chmod"));
+        // A destination that is not private, or not what it seems: nothing to copy.
+        for (spots, named) in [
+            (
+                [Spot::Unsafe("it is a link"), Spot::Missing, Spot::Missing],
+                "~/.local: it is a link",
+            ),
+            (
+                [
+                    Spot::Private,
+                    Spot::Unsafe("its group or others may write in it"),
+                    Spot::Missing,
+                ],
+                "~/.local/bin: its group or others may write in it",
+            ),
+            (
+                [Spot::Private, Spot::Private, Spot::Unsafe("it is a link")],
+                "~/.local/bin/agent-inbox: it is a link",
+            ),
+            (
+                [
+                    Spot::Private,
+                    Spot::Unsafe("it is not yours"),
+                    Spot::Missing,
+                ],
+                "~/.local/bin: it is not yours",
+            ),
+        ] {
+            let advice =
+                private_copy_advice(checkout, &shared, Some(home), true, Some(spots), "claude")
+                    .unwrap();
+            assert!(advice.contains(named), "{advice}");
+            assert!(
+                !advice.contains("install -m")
+                    && !advice.contains("chmod")
+                    && !advice.contains("\n  "),
+                "{advice}"
+            );
+        }
+        assert_eq!(
+            private_copy_advice(checkout, &shared, None, true, None, "claude"),
+            None
+        );
+        // Already the copy: the chmod of the part that failed, joined to the next connect.
         let copy = Path::new("/home/alice/.local/bin/agent-inbox");
         let advice = private_copy_advice(
             copy,
@@ -3772,16 +3857,17 @@ mod tests {
             ),
             Some(home),
             true,
+            fresh,
             "codex --user-wide",
         )
         .unwrap();
         assert_eq!(
             advice,
-            "This is already your private copy: take group and other write off that part, then connect again:\n  chmod go-w /home/alice/.local/bin\n  ~/.local/bin/agent-inbox --dir . connect codex --user-wide"
+            "This is already your private copy: take group and other write off that part, then connect again:\n  chmod go-w /home/alice/.local/bin && ~/.local/bin/agent-inbox --dir . connect codex --user-wide"
         );
         assert!(!advice.contains("install"));
-        // Nothing chmod by the caller fixes: an access-control entry, another owner's
-        // directory, or a directory outside the home.
+        // Nothing the caller's chmod should touch: an access-control entry, a part that is
+        // another's or a link (at_is_mine false), a directory outside the home.
         for (at, why, mine) in [
             (
                 "/home/alice/.local/bin",
@@ -3796,11 +3882,62 @@ mod tests {
             ("/home", "its group or others may write in it", true),
         ] {
             assert_eq!(
-                private_copy_advice(copy, &refused(at, why), Some(home), mine, "claude"),
+                private_copy_advice(copy, &refused(at, why), Some(home), mine, fresh, "claude"),
                 None,
                 "{at} {why}"
             );
         }
+    }
+
+    /// The places the advice reads: missing, private, or why not, without following a link
+    /// and without changing anything.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn the_copy_destination_is_read_not_changed() {
+        use crate::connect::{dir_spot, file_spot, Spot};
+        use std::os::unix::fs::PermissionsExt;
+        // SAFETY: getuid cannot fail and has no preconditions.
+        let me = unsafe { libc::getuid() };
+        let root = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("cs{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir(&root).unwrap();
+        let mode =
+            |p: &Path, m| std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap();
+        mode(&root, 0o700);
+        assert_eq!(dir_spot(&root.join("none"), me), Spot::Missing);
+        assert_eq!(dir_spot(&root, me), Spot::Private);
+        let open = root.join("open");
+        std::fs::create_dir(&open).unwrap();
+        mode(&open, 0o775);
+        assert_eq!(
+            dir_spot(&open, me),
+            Spot::Unsafe("its group or others may write in it")
+        );
+        assert_eq!(
+            std::fs::metadata(&open).unwrap().permissions().mode() & 0o777,
+            0o775
+        );
+        let link = root.join("link");
+        std::os::unix::fs::symlink("/", &link).unwrap();
+        assert_eq!(dir_spot(&link, me), Spot::Unsafe("it is a link"));
+        assert_eq!(file_spot(&link, me), Spot::Unsafe("it is a link"));
+        assert_eq!(
+            dir_spot(&root, me.wrapping_add(1)),
+            Spot::Unsafe("it is not yours")
+        );
+        let file = root.join("agent-inbox");
+        assert_eq!(file_spot(&file, me), Spot::Missing);
+        std::fs::write(&file, b"synthetic").unwrap();
+        assert_eq!(file_spot(&file, me), Spot::Private);
+        assert_eq!(dir_spot(&file, me), Spot::Unsafe("it is not a directory"));
+        assert_eq!(
+            file_spot(&root, me),
+            Spot::Unsafe("it is not a regular file")
+        );
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     /// A machine-channel request with a repeated key is malformed (5.1 L4; the typed

@@ -288,6 +288,76 @@ fn others_may_write(fd: &std::os::fd::OwnedFd, _me: u32) -> bool {
     crate::storedir::only_denies(fd).is_err()
 }
 
+/// The state of one place on the way to `~/.local/bin/agent-inbox`, as connect's advice
+/// may use it: absent (to be made private), private as it is, or not to be used.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Spot {
+    Missing,
+    Private,
+    Unsafe(&'static str),
+}
+
+/// A directory, as the advice may use it: absent, or a real directory (not a link) of
+/// `me`'s that nobody else may write in (mode bits and access-control entries). Its
+/// permissions are only read, never changed.
+pub fn dir_spot(path: &Path, me: u32) -> Spot {
+    use std::os::fd::{FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Spot::Missing,
+        Err(_) => return Spot::Unsafe("it cannot be read"),
+    };
+    if meta.file_type().is_symlink() {
+        return Spot::Unsafe("it is a link");
+    }
+    if !meta.is_dir() {
+        return Spot::Unsafe("it is not a directory");
+    }
+    if meta.uid() != me {
+        return Spot::Unsafe("it is not yours");
+    }
+    if meta.mode() & 0o022 != 0 {
+        return Spot::Unsafe("its group or others may write in it");
+    }
+    let Ok(name) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+        return Spot::Unsafe("it cannot be read");
+    };
+    // SAFETY: `name` is NUL-terminated; the descriptor returned is owned below.
+    let raw = unsafe {
+        libc::open(
+            name.as_ptr(),
+            libc::O_RDONLY
+                | libc::O_DIRECTORY
+                | libc::O_NOFOLLOW
+                | libc::O_NONBLOCK
+                | libc::O_CLOEXEC,
+        )
+    };
+    if raw < 0 {
+        return Spot::Unsafe("it cannot be read");
+    }
+    // SAFETY: `raw` was just opened here and is owned by nothing else.
+    let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+    if others_may_write(&fd, me) {
+        return Spot::Unsafe("an access-control entry lets someone else write in it");
+    }
+    Spot::Private
+}
+
+/// The copy's own place: absent, or a regular file of `me`'s (not a link), which the
+/// install then replaces.
+pub fn file_spot(path: &Path, me: u32) -> Spot {
+    match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Spot::Missing,
+        Err(_) => Spot::Unsafe("it cannot be read"),
+        Ok(meta) if meta.file_type().is_symlink() => Spot::Unsafe("it is a link"),
+        Ok(meta) if !meta.is_file() => Spot::Unsafe("it is not a regular file"),
+        Ok(meta) if meta.uid() != me => Spot::Unsafe("it is not yours"),
+        Ok(_) => Spot::Private,
+    }
+}
+
 /// What [`probe`] found.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Probe {
