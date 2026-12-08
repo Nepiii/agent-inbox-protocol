@@ -125,25 +125,16 @@ Step 4 needs a template, which today means hand-written JSON: see the open quest
   `~/aip-pilot`, theirs); `connect` refuses a temporary directory. **Question:** anything
   more, for example refusing a path writable by group or others?
 
-## 5. Open questions for the Product Lead
+## 5. Decided by the Product Lead (2026-12-08)
 
-1. **Templates and rules without hand-edited JSON.** The goal needs a template on the
-   asking side and, for an answer, a rule and a fact on the peer's side. Today all three
-   are hand-written JSON, which the guide already sends people to the quickstart for. Two
-   options:
-   - **(a)** In this row: a guided `agent-inbox template add`, one question at a time as
-     `setup` asks, checked like `templates.json` is today. Rules and facts stay hand-written,
-     and the evaluation copies the example files.
-   - **(b)** This row stays the connection only (3a to 3c), and the evaluation copies the
-     example templates, rules and facts, as the agent quickstart does. Guided templates and
-     rules become their own row.
-   I propose (b): it keeps this row to the wall the row names, and authoring templates and
-   rules is a design of its own (their words are the owner's consent).
-2. **Codex sign-in.** An end-to-end check with Codex making a real call needs Codex signed in
-   on this VM, which is a credential. I can verify everything except the model's call
-   without it (the configuration it writes, the bridge it starts). Should the evaluation
-   cover Claude Code end to end and Codex to `codex mcp get`, or will you arrange a Codex
-   sign-in?
+1. **This row is the connection only** (3a to 3c). The evaluation copies the example
+   templates, rules and facts, as the agent quickstart does. Writing templates and rules
+   without hand-edited JSON is the following wall, and the next row.
+2. **Codex is verified up to `codex mcp get`:** the configuration that `codex mcp add`
+   writes, and the bridge it names. A real model call through Codex is not verified here:
+   Codex is not signed in on this VM, and no seat's sign-in is borrowed. It is checked in
+   the pilot after the release. Claude Code is verified end to end. The PR and the
+   evaluation say plainly which is which.
 
 ## 6. Order of work, after the v0.1.0 tag
 
