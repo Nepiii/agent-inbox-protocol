@@ -355,9 +355,15 @@ pub fn probe(socket: &Path, me: u32, budget: Duration) -> Probe {
         match stream.read(&mut chunk) {
             Ok(0) => return DidNotAnswer("the endpoint closed the connection without an answer"),
             Ok(n) => {
+                // Only the bytes just read are searched for the newline: the answer is
+                // scanned once in all, however it arrives (in small pieces on macOS).
+                let before = answer.len();
                 answer.extend_from_slice(&chunk[..n]);
                 // The bound holds for the line itself, whether or not its newline has come.
-                let end = answer.iter().position(|b| *b == b'\n');
+                let end = chunk[..n]
+                    .iter()
+                    .position(|b| *b == b'\n')
+                    .map(|at| before + at);
                 if end.unwrap_or(answer.len()) > crate::bridge::MAX_REPLY {
                     return DidNotAnswer("its answer was too long");
                 }
@@ -747,7 +753,9 @@ mod tests {
             check(Path::new("bin/agent-inbox")).unwrap_err().why,
             "it is not an absolute path"
         );
-        // The whole chain, up to /: the system's temporary directory is shared.
+        // The whole chain, up to /: on Linux the system's temporary directory is shared
+        // (/tmp), so it fails there. (On macOS it is the user's own, private directory.)
+        #[cfg(target_os = "linux")]
         assert!(check_program(&program, me()).is_err());
         std::fs::remove_dir_all(&root).unwrap();
     }
