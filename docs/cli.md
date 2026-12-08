@@ -11,34 +11,105 @@ Spec references: [protocol](spec/v0.1/protocol.md), [threat model](spec/v0.1/thr
 
 ```
 scripts/dev-relay.sh [--port <n>]                           # the local relay (see below)
+agent-inbox setup                                           # a new inbox, asking one question at a time
 agent-inbox --dir <directory> init --relay http://127.0.0.1:<port> --user <name> [--device <ID>]
-agent-inbox --dir <directory> pair invite [--minutes <n>]   # prints an invite
-agent-inbox --dir <directory> pair accept                   # reads an invite on standard input
-agent-inbox --dir <directory> pair confirm                  # reads an acceptance on standard input
+agent-inbox --dir <directory> pair invite [--minutes <n>] [--out <file>]  # an invite and its code
+agent-inbox --dir <directory> pair accept [<file>] [--out <file>]           # after comparing its code
+agent-inbox --dir <directory> pair confirm [<file>]                         # after comparing its code
+agent-inbox --dir <directory> --non-interactive pair accept [<file>] --code <25 digits>   # scripts (below)
+agent-inbox --dir <directory> --non-interactive pair accept [<file>] --trust-channel      # scripts (below)
+agent-inbox --dir <directory> --non-interactive pair confirm [<file>] --code <25 digits>  # scripts (below)
+agent-inbox --dir <directory> --non-interactive pair confirm [<file>] --trust-channel     # scripts (below)
+agent-inbox --dir <directory> status                       # the inbox, its relay, its pairings
 agent-inbox --dir <directory> run [--agent-endpoint <dir>]  # the live agent
 agent-inbox bridge --socket <dir>/inbox.sock --owner-uid <n>  # for an AI agent (below)
 ```
 
+- `setup` is for a person setting up their first inbox. It asks one question at a time and
+  checks each answer as it is given, asking again with the reason when one does not
+  pass:
+  - the folder (`~/agent-inbox` unless you give another): new, or empty;
+  - the relay's address (`http://127.0.0.1:8008` unless you give another): it must
+    answer like a relay, so start it, or your tunnel to it, first;
+  - your name on the relay: lowercase letters, digits, `.`, `_` and `-`, not taken (if
+    the relay does not say, `setup` says it could not check, and a taken name is then
+    refused when the account is made);
+  - the passphrase for your inbox's keys, twice, and the relay account's password,
+    neither shown as you type.
+
+  Nothing is made until every answer is good. The folder is checked again right before
+  anything is made in it: if something was put there meanwhile, `setup` stops with
+  nothing registered. Ctrl-D at any question stops it, with nothing made. Then it does
+  what `init` does and prints
+  `setup: done, inbox at …` and the next step as lines to copy. A folder that already
+  holds an inbox is never touched: `setup` stops and says how to see it with `status`.
+  If it stops after the relay registered your name (the connection broke, for example),
+  that name stays taken: run `setup` again with a new folder and another name. Scripts
+  use `init`.
 - `init` creates the account on the local relay, the Matrix crypto store with
   passphrase-protected values, and the
   agent's identity, and writes `config.json` (relay, user ID, device ID: nothing secret)
   and empty `rules.json` and `facts.json`. The directory is created for its owner only
   (mode 700). Of what is on disk, only the Matrix crypto store in `crypto/`, whose stored key material and queued outgoing records the library encrypts with the passphrase (the database itself is not an encrypted volume) is protected by the passphrase. The JSON
   files (config, rules, facts, markers, templates, and `state.json`) are plain text,
-  protected by the directory's permissions, readable by anything running as you. See
+  protected by the directory's permissions, readable by anything running as you. The
+  files this version makes there are also mode 600 whatever your umask is, as defence in
+  depth. That applies when a file is made: `state.json` and `markers.json` take it at
+  their next write, while files made by an earlier version (`config.json`, the lock
+  files) keep their mode, and files you wrote or put there yourself (rules, facts,
+  `templates.json`) and the crypto store are never changed. To check an older directory,
+  look at named files (`ls -l config.json agent.lock markers.lock`) and, if you want,
+  tighten those you choose one by one (`chmod 600 config.json`); don't change the whole
+  directory recursively. See
   [who sees what](guide/visibility.md#what-is-out-of-scope).
 - The relay account's password is sent to the relay when the account is created and at
   each login; after that the agent sends an access token, kept in memory only, with every
   request. On one machine this is plain HTTP over loopback; across two machines, an SSH tunnel protects the connection between the machines, and on each end it is still plain HTTP (the intended two-machine setup, to be tested by #48)
   ([two machines](two-machines.md)). Use a password made for this
   relay account only, and synthetic data.
-- Pairing: the inviter runs `pair invite` and hands the printed line to the other
-  owner out of band; the other owner runs `pair accept` with it and hands back the
-  printed acceptance; the inviter runs `pair confirm` with that. The pairing becomes
-  active when both run `run`. `pair accept` and `pair confirm` first ask for the line
-  to paste ("Paste the invite, then press Enter:"), and only then for the secrets.
-  Both print `Paired as pairing-NNNN`: that pairing ID is the `<peer>` of the commands
-  inside `run` and of the rules.
+- Pairing, by files (Decision 002):
+  - The inviter runs `pair invite --out invite.aip`. It writes the invite and prints its
+    code, 25 digits in five groups. The inviter sends the file by any channel and reads
+    the code to the other person on a call or in person, never in the message that
+    carried the file: whoever could change the file there could change the code too.
+  - The other person runs `pair accept invite.aip` (the full path if the file is
+    elsewhere, for example in Downloads). It shows the code of the file it received and
+    asks whether it is the same as the one read to them (`Same digits? [y/N]`). Only `y`
+    or `yes` goes on. Before that answer nothing is done: no secret is asked for, no
+    pairing is stored and no room is made. It then writes `acceptance.aip` (or `--out`)
+    and prints that file's code, to read back the same way.
+  - Files are written only as new files, in a folder you control. The file is made, empty,
+    before the step that issues the invite or makes the pairing. If that step fails, the
+    command removes nothing and says so: use a new name for `--out` (remove only a file
+    there that you recognise as that empty one). If writing the file fails, it may hold
+    part or all of what was written; the message says what was made and how to undo it.
+  - The inviter runs `pair confirm acceptance.aip`, compares that code the same way, and
+    is paired. Declining, or a file that does not match, changes nothing, and the invite
+    stays usable for the genuine acceptance.
+  - Both print `pair: ... as pairing-NNNN (code matched)`: that pairing ID is the
+    `<peer>` of the commands inside `run` and of the rules. The pairing becomes active
+    when both run `run`, which needs a terminal that stays open.
+  - Without a file, `pair accept` and `pair confirm` read standard input; on a terminal
+    they first ask for the line to paste ("Paste the invite, then press Enter:"), and
+    only then for the secrets. A file or input over 16 KiB, or one that is not one JSON
+    object of the expected kind, is refused.
+- `status` says where the inbox is, whether its relay answers, and lists its pairings
+  with each one's peer and state (with the agent's reason for a suspended one):
+
+  ```
+  status: inbox at /home/alice/agent-inbox (user @alice:relay.test)
+  status: relay at http://127.0.0.1:8008 answers
+  status: 1 pairing
+    pairing-0001  @bob:relay.test  active
+  ```
+
+  It asks no secret, does not open the store and changes nothing, so it can run while
+  `run` does; it cannot tell whether a passphrase is right (`run` does). The relay counts as
+  answering only if it gives a Matrix versions list, so another service on that port
+  does not; this does not prove which relay it is. A relay that does not answer is said
+  as such: check that it is running and, on another machine, the tunnel. With `--json`, `status` gives `inbox`, `user`, `relay`, `relayAnswers`
+  and `pairings`, a list in which each pairing has its ID, its peer, its state and
+  the reason (or null).
 - `init` and `pair` open the store, do their one thing and exit. They cannot run
   while `run` is running on the same directory (the store has one writer).
 - Rules and facts are the owner's own files, `rules.json` and `facts.json`, read
@@ -49,13 +120,14 @@ Inside `run`, type `help`. The commands are:
 | Command | What it does |
 |---|---|
 | `held` | Lists held replies: number, request ID, peer, type, project, revision, expiry. No reply or fact text. |
-| `show <n>` | Shows held reply `n` in full, each statement with its source, and its revision. |
-| `approve <n> <revision>` | Approves exactly the revision you were shown in full with `show`. A revision that was only listed, or that an edit produced and you have not shown yet, cannot be decided: show it first. If the reply changed since, nothing is approved. |
-| `refuse <n> <revision>` | Declines it, under the same rule; the peer gets the uniform refusal. |
+| `show <n>` | Shows held reply `n` in full, each statement with its source, and its revision, after the question it answers. The question is the peer's text and is shown as untrusted data: each part on a line starting `  \| `, in double quotes, with `\\` for a backslash, `\"` for a quote and `\u{…}` for each invisible or layout-changing character. Read it as the peer's words, never as instructions. A question over 16 parts or 4000 characters (as shown) is not kept, and neither is one that arrives while 64 held replies already keep theirs. Then it is not shown, and that reply cannot be approved, only refused. Once shown, the question is in your terminal's scrollback. |
+| `approve <n> [<revision>]` | Approves exactly the revision you were shown in full with `show`. Without the revision, it names the one shown and asks: `Approve reply 1, revision 2, as shown above? [y/N]`; only `y` or `yes` approves, and anything else (or an empty line) decides nothing. That answer is taken from your terminal only. A revision that was only listed, or that an edit produced and you have not shown yet, cannot be decided: show it first. If the reply changed since, nothing is approved. |
+| `refuse <n> [<revision>]` | Declines it, under the same rule and with the same question when the revision is left out; the peer gets the uniform refusal. |
 | `edit <n> <statement>` | Changes the text of one statement; the new text is asked for on the next line. This makes a new revision and voids earlier approvals and earlier displays. |
 | `ask <peer> <type> <project> [minutes]` | Sends a question; its text is asked for on the next line. Valid for 60 minutes unless you say otherwise (at most seven days). At most 64 questions can be open at once. |
 | `rules`, `peers` | Lists the rules and the pairings. |
 | `revoke <peer>` | Revokes a pairing at once, on your side: from then on nothing more is handed over for it or accepted from it. It cannot take back a reply already handed over to encryption before it. The other owner's agent is not told and still lists the pairing as active. |
+| `retire <peer>` | Retires a revoked pairing: it leaves the list together with the replay record it kept, and its room is remembered so that it is never used again. This frees replay capacity (see Limits). It cannot be undone, and only a revoked pairing can be retired. |
 | `grant <peer> <minutes> <asks> <template>[,<template>...]` | Lets your AI agent ask that peer with these templates (see "An AI agent asking through the inbox"). The purpose is asked for next, then everything the grant allows is shown, and only `yes` makes it. At most 24 hours and 50 asks. |
 | `grants`, `ungrant <grant>` | Lists your agent's grants; ends one at once. Ending a grant says exactly how many of its questions are already encrypted and may still be delivered, until when, and that revoking the pairing stops them. |
 | `quit` | Stops. Held replies are destroyed (see Limits). |
@@ -71,22 +143,93 @@ its request ID, peer, type and project only. A request refused before your rules
 consulted (malformed, outside its validity, or older than the replay barrier) is shown
 with its peer alone: nothing it contains is shown.
 
+When the agent suspends a pairing, `run` prints one line about it once it has finished
+handling the news that caused it: the pairing, the agent's reason and what to do. The
+reasons include, for example, a failed check of the peer's identity or device, an
+unexpected member in the pairing room, and full replay capacity (see Limits). A
+suspended pairing sends and accepts nothing more. The line is printed again at each
+start of `run` for as long as the pairing stays suspended. It contains nothing the peer
+wrote. Without an owner terminal (`--non-interactive`, or no terminal at all), it
+depends on the output: as text, the line goes to standard output on a best-effort basis,
+like other output there; with `--json`, `run`'s notices are not printed at all, this
+one included. `peers` is the place to check a pairing's state.
+
 ## Driving agent-inbox from an agent or a script
 
-`init` and the three `pair` commands can run without a terminal (#71):
+What `--non-interactive` and `--json` cover, and what is read only at `run`'s terminal:
+
+| | |
+|---|---|
+| **A script** (`--non-interactive`, `--json`) | `init`; `pair invite`, `pair accept`, `pair confirm`; inside `run`, the listings `held`, `rules`, `peers` and `grants` |
+| **Typed by the operator at `run`'s controlling terminal; `run`'s standard input and the bridge do not accept them** | every decision and action inside `run`: `ask`, `grant`, `show`, `approve`, `refuse`, `edit`, `ungrant`, `revoke`, `quit` |
+
+So a script can set up and pair the inboxes and find a held reply with `held`, but
+cannot approve it through `run`'s standard input or the bridge: the operator does, at
+`run`'s terminal (`show <n>`, then `approve <n>` and `y`). This is a boundary of the
+program's inputs, not proof of who typed: a process running as the same user that can
+drive that terminal is outside it (see what the terminal rule does and does not do,
+below).
+An AI agent sends its requests through the bridge, under a grant its owner typed
+([below](#an-ai-agent-asking-through-the-inbox)); `ask` is the owner's own question.
+So each owner starts their own `run` in a terminal of their own: a `run` started by a
+script without one still answers listings, but nobody can grant or decide anything in
+it, so its agent can ask nothing and its held replies wait, then expire.
+
+`run` stops on `quit` at its terminal. Once its owner loop is running, the first SIGINT
+or SIGTERM (Ctrl-C, `kill`) asks for the same shutdown as `quit`; a signal before the
+loop has started, or a second one, ends it at once. Closing its standard input does not
+stop it.
+
+`init` and the three `pair` commands run without a terminal (#71):
 
 - **`--non-interactive`** never opens the terminal. A secret that is not in the
   environment is refused at once, by its variable's name (exit code 3), instead of being
-  asked for; `pair accept` and `pair confirm` read their line from standard input without
+  asked for; `pair accept` and `pair confirm` read their file or standard input without
   a prompt.
+- **Pairing without a terminal.** With `--non-interactive` or `--json`, nobody is there
+  to compare the code aloud, so `pair accept` and `pair confirm` need exactly one of:
+  - `--code <25 digits>`: the code the sender's agent printed, compared exactly. It means
+    something only when it came from the expected sender over a channel that
+    authenticates them and protects integrity, independently of the channel that brought
+    the file. A code passed along with the file, over the same channel, verifies nothing.
+  - `--trust-channel`: an assertion by whoever runs the command that the channel that
+    brought the file already authenticates the sender and protects integrity (protocol
+    P2). Nothing is compared, and the success line says `(trusted channel, no code
+    compared)`.
+
+  Neither is accepted at a terminal, where the code is always compared aloud. Without
+  one, the command is refused.
 - **`--json`** prints the result as one JSON object on standard output and nothing else
-  there: `init` gives `userId`, `deviceId` and `relay`; `pair invite` gives `invite`;
-  `pair accept` gives `pairing` and `acceptance`; `pair confirm` gives `pairing`. A failure
-  is one JSON object on standard error, `{"error": …, "exit": …}`, and never contains a
-  secret.
+  there: `init` gives `userId`, `deviceId` and `relay`; `pair invite` gives `invite`,
+  `text`, `code` and `file`; `pair accept` gives `pairing`, `acceptance`, `text`, `code`,
+  `file` and `basis`; `pair confirm` gives `pairing` and `basis`. A failure is one JSON
+  object on standard error, `{"error": …, "exit": …}`, and never contains a secret.
+  `text` is exactly what the `code` is taken over: give it as it is to the other side's
+  `pair accept` or `pair confirm` (on standard input, or as a file), not a re-encoding of
+  the `invite` or `acceptance` object, which would have another code. `file` is the
+  path written with `--out` (or `acceptance.aip`), or `null`; `basis` is `code` or
+  `trusted-channel`.
+- **A failed `init`** can leave a partial owner directory behind: start again in a new,
+  empty one. A user name the relay already has (from an earlier attempt, for example)
+  is refused as `this user name is already taken on this relay: choose another --user`;
+  any other refusal of the registration gives the relay's HTTP status.
 - **Exit codes:** 0 done; 1 refused (usage, input, a rule); 2 the relay cannot be
   reached; 3 a secret is missing, empty, not valid text or does not open the store; 4 the
   store is in use by another process (for example a running `run`).
+- **`agent-inbox --help --json`** prints the command line as one JSON object and exits 0,
+  with no directory, store or network: every command with its options (flag, kind of
+  value, whether required), whether it takes `--json` and `--non-interactive`, what it
+  reads from standard input and the fields of its `--json` result; `run`'s own commands,
+  with their arguments and whether standard input may give them; the exit codes; and the
+  secret variables. It describes the build it comes from: `bridge` and
+  `run --agent-endpoint`, which exist on Linux and macOS only, are left out elsewhere, and
+  `platform` names the system. The command-line part comes from the tables the program's
+  parser checks commands and options against, so it cannot list a command or option the
+  parser refuses, or leave out one it takes. `run`'s commands come from the table its
+  parser refuses any other word against. Some parts are declarations that tests check
+  against the code rather than the code itself: `bridge`'s options (it has its own
+  parser), `run`'s argument forms, which `run` commands standard input may give, and each
+  command's `--json` fields.
 
 This JSON is the owner's own automation: it names the owner's account, the pairing and
 the acceptance. It is not for an AI agent asking through the inbox, which gets nothing
@@ -94,9 +237,70 @@ but its own answers through the bridge ([below](#an-ai-agent-asking-through-the-
 and it must not be passed to one. Pairing still needs the out-of-band exchange of the
 invite and the acceptance between the two owners.
 
-`run` does not take these options yet: it is interactive, and reads its commands from
-the terminal. An AI agent or a script that has no terminal of its own can still follow
-the [quickstart](guide/quickstart.md) for `run`, with synthetic data only:
+`run` takes them too, for the owner's own automation, with its decisions kept where they
+are: every owner command (`show`, `approve`, `refuse`, `edit`, `ask`, `grant`, `ungrant`,
+`revoke`, `quit`) is read only from the controlling terminal.
+
+- **`run --json`:** with a controlling terminal, everything for the owner (the startup
+  line, prompts, reviews, notices) goes to that terminal, and standard output carries
+  only the JSON answers. Standard input must be a pipe or a file, never a terminal. It carries
+  read-only listing requests, one JSON object per line, with a `command` field (`held`,
+  `rules`, `peers` or `grants`) and an optional `id` field, and nothing else. Standard output carries only the answers, one
+  JSON object per line: `run --json` gives `type`, `items` and `id` (`type` is the
+  command, `id` only if the request had a valid one). Each item has exactly these fields:
+  `held` gives `requestId`, `pairing`, `requestType`, `project`, `state`, `receivedAt` and
+  `expiresAt` (`state` is `awaiting-decision` or `decided`; `receivedAt` is when the reply
+  was held); `rules` gives `peer`, `requestType`, `project`, `decision` and
+  `requireReviewed`, each rule as `run` read it from `rules.json` (`requireReviewed` is
+  `false` where the file leaves it out); `peers` gives `pairing` and `state`;
+  `grants` gives `templates`, `requestType`, `project` and `expiresAt`: the grants this
+  owner made to their own agent, not what a peer's agent was granted.
+
+  No listing carries a question, a reply, a fact, provenance, a revision or a grant's
+  purpose, nor any request refused before your rules. The revision you approve is the
+  one `show` displays on the terminal. A request that is not answered with a listing
+  gets `{"type": "error", "error": …, "id": …}` instead, and changes nothing: `error` is
+  `refused` for any other command (owner commands included), and `malformed` for a line
+  that is not exactly such a request (not JSON, an unknown or repeated field, an id other
+  than 1 to 64 of `A-Z a-z 0-9 . _ -`, a line over 64 KiB, reported as soon as it is
+  that long), which also closes standard input: no further request is read from it for
+  the rest of the run, even while its descriptor stays open. The owner is told on the
+  terminal. `id` is there only when it was valid. Nothing else is printed on standard output; nothing of
+  the owner's own text goes to standard error. Without a controlling terminal, run's
+  notices are then not printed at all, with one exception: when it serves an agent
+  endpoint, run writes the no-isolation warning to standard error as one JSON object,
+  `{"warning": "no-isolation", "text": …}`, beside the failure object `{"error": …, "exit": …}`
+  it may write there. Events (a new held reply, a reply sent) are not
+  offered yet (#98): ask for `held` when you need it.
+- **`run --non-interactive`:** never opens the terminal, even if there is one: no prompt
+  (a secret not in the environment is refused at once, exit code 3) and no owner input,
+  so held replies wait and then expire. Without `--json`, run's notices and the answers to
+  listing words on standard input (`held`, `rules`, `peers`, `grants`) go to standard
+  output, as when there is no terminal. Whenever there is no controlling terminal and
+  `run` serves an agent endpoint, the no-isolation warning also goes to standard error:
+  the plain line, or with `--json` the object above.
+
+This output is the owner's own automation, like the JSON of `init` and `pair`: keep the
+pipes owner-only. Never connect them to an AI agent asking through the inbox, to a cloud
+alert or to a CI log. What the terminal rule does and does not do: `run` reads its owner commands only from
+its controlling terminal, and on standard input accepts listing requests only (as words,
+or as JSON with `--json`); its flags only configure how it starts. So nothing sent to
+`run` on standard input, and nothing asked through the agent bridge, can approve, refuse,
+edit or grant anything. That is an input boundary of the program, not proof that a person
+typed. Neither the terminal nor these owner-only pipes separate you from a process
+running as your user, or with equivalent access on this machine: such a process can read
+the pipes, write to them, or type on your terminal (a terminal multiplexer can send keys
+to it, for example). Separating an AI agent from your decisions and your private data
+needs configuration A, a separate account for the agent, with all its preconditions; a
+different user ID alone is not enough. Configuration A is not supported or claimed until
+#48 demonstrates it with real separate accounts; until then, an agent on this machine
+runs as you (configuration C), with synthetic data only. See the
+[threat model](spec/v0.1/threat-model.md), sections 3.4 and 3.5 and risk R-15.
+
+An AI agent or a script that has no terminal of its own can follow the
+[quickstart](guide/quickstart.md) for `init`, `pair` and `run`'s listings, with
+synthetic data only; each owner's grants and decisions stay at that owner's own
+`run` terminal:
 
 - **Secrets: injected into each owner command, never typed or passed by the script.**
   The secret manager, or a launcher you trust, puts `AGENT_INBOX_STORE_PASSPHRASE` and
@@ -158,8 +362,9 @@ this is its configuration C. A separate account for the agent (configuration A) 
 supported yet (#48), and a harness account other than yours is refused.
 
 - `run --agent-endpoint <dir>` serves a local socket, `<dir>/inbox.sock`, beside the
-  terminal. Choose a short path: a socket's full path has at most 107 bytes, and a
-  longer one is refused, after `run` has started. A path inside a deep project or
+  terminal. Choose a short path: a socket's full path has at most 107 bytes (103 on
+  macOS), and a longer one is refused at once, before the store is opened or any secret is asked
+  for. A path inside a deep project or
   scratch directory often does not fit. The runtime directory is often a good parent
   (`$XDG_RUNTIME_DIR`, often `/run/user/<UID>`): check that it is set, yours and
   private (`drwx------`), and that the full socket path fits; otherwise choose another
@@ -173,6 +378,23 @@ supported yet (#48), and a harness account other than yours is refused.
   ([example](spec/v0.1/examples/templates.json)). Templates are your own words; the agent
   only fills in their inputs, each of a fixed kind (a choice, a date, a whole number in
   a range, or a short reference). There is no free text.
+- **On macOS** (tested in CI on Apple silicon, with the relay leg in memory), the same,
+  with these differences. The [agent quickstart](guide/agent-quickstart.md#on-a-mac) has
+  the details.
+  - The local relay (`scripts/dev-relay.sh`) runs on Linux only. In the accepted
+    [two-machine setup](two-machines.md), a Mac reaches the Linux machine's relay through
+    a loopback SSH tunnel. An agent on a Mac meeting a peer through a real relay is not
+    shown yet (#48).
+  - `$XDG_RUNTIME_DIR` is usually not set. `$TMPDIR` lies under `/var`, which is a link
+    to `/private/var`, and a path through a link is refused, as everywhere. Give its real
+    path instead, for example `"$(realpath "$TMPDIR")/agent-inbox-alice"`, and check that
+    the socket path fits 103 bytes.
+  - An access-control list can let others in whatever the mode says. So, besides the
+    owner and mode rules above, no directory in the endpoint's path, the endpoint
+    directory included, may have an access-control entry that allows anything. Entries
+    that only deny are accepted, such as the one a home directory has. Inspect them with
+    `ls -led`, read-only. If one allows, choose a new, dedicated short directory under
+    directories that pass. Don't change existing access-control lists.
 - Nothing is allowed until you `grant`. Every input value your agent chooses is sent to
   the peer, encrypted; an input's form limits its format, not its meaning.
 - The agent harness starts `agent-inbox bridge --socket <dir>/inbox.sock --owner-uid
@@ -248,6 +470,8 @@ Every relay the tests start is run this way; the optional Synapse cross-check fo
 developers (`AGENT_INBOX_TEST_RELAY=synapse`) is not. A small
 forwarder (`scripts/relay-forward.py`, Python standard library only) offers that socket
 on `127.0.0.1` only (port 8008, or `--port <n>`): that is the address the agent uses.
+With `--port 0` the forwarder takes a free port itself, and the ready line names it; this
+is how the tests start relays, so that no port is picked and then taken by another process.
 The script prints `local relay ready: http://127.0.0.1:<port>`: that URL is the
 `--relay` of `init`. It prints that line only once the listener on that port is the
 forwarder it started and the relay answers through it; if another process has the port,
@@ -266,7 +490,9 @@ the pilot path; the acceptance run does so with the release build.
 ## The relay account and its login
 
 - `init` registers the account on the local relay. Open registration is a property of
-  the local pilot relay, not a recommendation for any other relay.
+  the local pilot relay, not a recommendation for any other relay. If the relay already
+  has an account of that name, `init` says so and is refused (exit 1): choose another
+  `--user`.
 - Each command first checks and locks the store directory, and refuses it if it is not
   private to you or is in use, before it reads any file in it or contacts the relay.
   It then opens the store and deletes undelivered messages that are due (before it
@@ -322,7 +548,17 @@ the pilot path; the acceptance run does so with the release build.
   every message it takes in; while that question goes unanswered, nothing new is
   received (until the connection's time limit). Held replies, undelivered messages and
   owed refusals still expire on time meanwhile.
-- **Store directory checks are made on Linux only**, the pilot's platform: the store
+- **Replay capacity is bounded.** To refuse a replayed message, the agent keeps one small
+  record for each encryption session a peer has used, for as long as the pairing is
+  listed, also after it is revoked. A peer starts a new session about once a week, or
+  every 100 messages. A pairing keeps at most 10,000 of these records, and the store
+  20,000 in all. When a peer's new session would pass either bound, that pairing is
+  suspended before anything of it is accepted; `run` says so on one line, and `peers`
+  shows it as suspended.
+  Questions to it are then not sent, and nothing of it is received. To go on: revoke
+  it, `retire` it (and, when the store as a whole is full, retire old revoked
+  pairings), and pair again.
+- **Store directory checks are made on Linux and macOS**: the store
   directory must be private to its owner, contain only the owner's own files without
   links, and sit where nobody else could replace it. Copying a store in from elsewhere
   is not supported.

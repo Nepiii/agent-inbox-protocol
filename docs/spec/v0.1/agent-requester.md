@@ -80,7 +80,8 @@ owner's store directory, the owner's other files and the owner's terminal.
   refuses to serve the endpoint if any of this does not hold, and removes the socket
   when it exits.
 - AR3. **Both identities are checked, by the kernel's account of each side.**
-  - The owner process reads each connecting peer's UID from the kernel (`SO_PEERCRED`)
+  - The owner process reads each connecting peer's UID from the kernel (`SO_PEERCRED`
+    on Linux, `getpeereid` on macOS)
     and accepts only the configured harness UID: in A that UID and no other, not even
     the owner's own; in C the owner's own. A rejected connection gets no tool and no
     information.
@@ -114,7 +115,7 @@ does not change while it runs.
 |---|---|
 | `id` | Template ID: 1 to 64 characters from `A-Z a-z 0-9 - _`. |
 | `type` | A registered request type (protocol section 6). |
-| `project` | The project the question is about. |
+| `project` | The project the question is about: 1 to 128 bytes (protocol 5.1). |
 | `text` | The question as the peer will read it, with placeholders `{name}`. |
 | `inputs` | One entry per placeholder, each with a `kind` from the table below. |
 | `validMinutes` | The request's validity, 1 to 10080 (seven days, R3), cut short to the grant's end (G3). |
@@ -137,6 +138,9 @@ does not change while it runs.
   carry a value the owner considers sensitive (an invoice number, an amount). A template
   and a grant **do not guarantee** that nothing sensitive is disclosed; they bound what
   can be said, to whom, how often and until when.
+- T4. **Limits.** A rendered question must stay within protocol 5.1 (4000 characters).
+  A template whose `text`, with every placeholder counted as 64 characters (the longest
+  any input kind allows), could be longer is rejected at load, as in T2.
 
 ### 5.2 Grants (in the owner process only)
 
@@ -239,7 +243,11 @@ number of times, for a bounded time. **No grant means no ask (default deny).**
 
 The agent API is exactly these three tools. Each result carries
 `"isolation": "isolated" | "none"` (configuration A or C) and, on success, only the
-fields listed.
+fields listed. Their input and result schemas are published as data in
+[schemas/agent-tools.json](schemas/agent-tools.json), in the form of an MCP `tools/list`
+result. That file is the bridge's own `tools/list`, each tool's `outputSchema` included,
+and the results the bridge gives conform to it (a test checks every one); the examples in
+[examples/agent-tools.json](examples/agent-tools.json) conform to it.
 
 | Tool | Input | Result |
 |---|---|---|
@@ -247,10 +255,16 @@ fields listed.
 | `inbox_ask` | `grant`, `template`, `inputs` (an object: input name to value) | `handle`, `expiresAt` (the request's). |
 | `inbox_answer` | `handle` | `status`: `pending`, `answered`, `no-facts`, `refused`, `expired` or `uncertain`. With `answered`: `statements` (each `text` and `provenance` with `source`, `project`, `recordedAt`) and `untrusted: true`. |
 
-Errors are codes without payload: `inbox-unavailable`, `not-permitted` (no such grant
-for this caller, ended, expired, no ask left, pairing not active, template not in the
-grant), `invalid-input`, `too-many-open` (the owner's existing limit of open
-questions), and `unknown-handle`. `invalid-input` names the input only when the name is
+Errors are codes without payload: `inbox-unavailable`, `invalid-call` (the call's
+arguments do not fit the tool: a missing, extra or wrongly typed argument; nothing of
+them is repeated), `not-permitted` (no such grant for this caller, ended, expired, no ask
+left, pairing not active, template not in the grant), `invalid-input`, `too-many-open`
+(the owner's existing limit of open questions), `unknown-handle`, and `result-too-large`
+(any tool: the result would be longer than 1 MiB, the most the bridge reads; it is not
+sent, nothing of it is left out silently, and the session stays open; for `inbox_grants`
+this means the grants and their templates are too many or too long: ask the owner to end
+some grants or shorten their templates). Only an
+`invalid-input` result, from `inbox_ask`, may carry `input`. `invalid-input` names the input only when the name is
 one the template declares, and never repeats a value; a missing, extra or unknown input
 name gives `invalid-input` with no name, so nothing the caller made up is echoed.
 
@@ -261,7 +275,11 @@ name gives `invalid-input` with no name, so nothing the caller made up is echoed
   own grants; any search or export; approval or refusal of anything.
 - AR8. **No payloads in diagnostics.** Template inputs, question text and answer text
   never appear in an error, a log line, a line on the owner's terminal or the bridge's
-  output other than the tool result itself.
+  output other than the tool result itself. This is about the asking side's
+  diagnostics. On the answering side, an incoming question is shown to that owner
+  only on an explicit `show` of a held reply, as untrusted data (protocol A1). That
+  is the owner reviewing a reply, not a diagnostic. Nothing else on either side
+  carries the question.
 
 ## 7. Handles and answers
 
@@ -300,6 +318,11 @@ name gives `invalid-input` with no name, so nothing the caller made up is echoed
   fields. Control and bidirectional formatting characters are escaped as on the owner's
   terminal. `untrusted: true` marks it. A label does not make text safe to act on
   (threat model 3.4).
+- H4a. **Limits.** An answer reaches the agent only within protocol 5.1: at most 16
+  statements, at most 4000 characters of statement text in all, each with one
+  provenance entry (a `source` of at most 128 characters, a `project` of at most 128
+  bytes, and a wire time). A reply that is not within them is dropped when it arrives
+  and is never an answer.
 - H5. **What the owner sees.** The owner's terminal shows one line per accepted ask (grant,
   peer, type, project, request ID) and one when its answer is handed to the agent, with
   no question or answer text. The owner can still revoke the pairing or end the grant at
@@ -332,7 +355,7 @@ deliberate call.
 | Answer shape | The answer result has only the fields of section 6: text and provenance as strings, `untrusted: true`. A peer reply containing control characters, bidirectional formatting and JSON-looking text arrives as escaped plain text. |
 | Endpoint identity | In configuration C: the owner's account is accepted, every result says `"isolation": "none"` and the start line says `no isolation`. The bridge sends no call and accepts no result when the process it reached does not have the expected owner UID (shown with a stand-in endpoint and a configured UID that differs, and the credential decisions of both sides tested on their own); the owner process refuses to serve an endpoint whose directory or a parent is writable by others, is a link, or is not the owner's. A broken connection ends the session; the reconnection is verified again. Distinct accounts are not claimed here (configuration A is #48). |
 | One lock holder; fail closed | With the owner process stopped, every tool returns `inbox-unavailable` and no process opens the store (shown by the store lock and by a spy on store opening). The bridge cannot start `run`. |
-| No payloads in diagnostics | Over a full run, the owner's terminal output, the bridge's standard error and every error result contain none of the synthetic inputs, question text or answer text, and none of a marker placed in an extra, unknown input name and value and in an extra field of a peer reply (markers searched for, with a deliberate positive control). `invalid-input` names only inputs the template declares. |
+| No payloads in diagnostics | Over a full run, the owner's terminal output, the bridge's standard error and every error result contain none of the synthetic inputs, question text or answer text, and none of a marker placed in an extra, unknown input name and value and in an extra field of a peer reply (markers searched for, with a deliberate positive control). `invalid-input` names only inputs the template declares. On the answering side, a needs-approval reply to such a question shows the question only in the lines of `show`, as untrusted data (protocol A1). The question appears there (positive control) and in no other line, listing, alert or error. |
 | End to end | An MCP client starts the bridge, lists its grant, asks a paired peer through a granted template and receives the reply, over the local relay. |
 
 Configuration A is not tested in M2.2. It is required before the interface is used with

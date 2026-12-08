@@ -17,7 +17,7 @@ not part of this page: it goes to the project lead first.
 | --- | --- | --- |
 | Relay | The pinned relay in its sandbox, plus the forwarder on `127.0.0.1:<port>` | None |
 | Owner | Owner A: `agent-inbox run` | Owner B: `agent-inbox run` |
-| Agent | The agent requester (configuration C) with its bridge | None: the agent endpoint and the MCP bridge are Linux-only (#68) |
+| Agent | The agent requester (configuration C) with its bridge | None in this pilot |
 | Tunnel | Nothing new: the SSH server already there | One `ssh` process in the foreground |
 
 Machine B can be a Mac on Apple silicon (the program comes from CI, below) or a Linux
@@ -62,8 +62,9 @@ CI builds and tests the program on GitHub's Apple silicon runner, with macOS 14 
 advertised deployment target (the oldest macOS it is built for). Its tests run on that
 runner's own macOS version, which the job's log names, not on macOS 14. For each commit
 pushed to `main`, CI starts the build, and only if the build and its checks succeed does
-it upload the program, as an artifact of that commit's run: a tar holding only
-`agent-inbox`, kept 14 days, named `agent-inbox-macos-arm64-<commit>`. The SHA-256 of the
+it upload the program, as an artifact of that commit's run: a tar holding exactly two
+files, the program `agent-inbox` and its licence notices `THIRD-PARTY-NOTICES`, kept 14
+days, named `agent-inbox-macos-arm64-<commit>`. The SHA-256 of the
 program is printed in that run's log. The run is the commit's `macos` workflow run; for
 commits before that workflow existed, the program was built by the commit's `ci` run.
 A pull request's build is never uploaded. If the artifact has expired, a re-run of that
@@ -103,8 +104,9 @@ for the pilot (`<commit>` below):
      -n agent-inbox-macos-arm64-<commit> -D ~/aip-pilot/download
    ```
 
-3. **Look inside the tar before you unpack it.** It must hold exactly one line, a
-   regular executable file named `agent-inbox`. Then unpack only that:
+3. **Look inside the tar before you unpack it.** It must hold exactly two lines: a
+   regular file named `THIRD-PARTY-NOTICES` (the licence notices) and a regular
+   executable file named `agent-inbox`. Then unpack only the program:
 
    ```
    tar -tvf ~/aip-pilot/download/agent-inbox-macos-arm64.tar
@@ -268,8 +270,19 @@ end:
 ~/aip-pilot/bin/agent-inbox --dir ~/aip-pilot/owner init --relay http://127.0.0.1:8008 --user <synthetic name>
 ```
 
-Pairing works as described in [the command](cli.md). The invite and the acceptance go
-between the owners out of band, then both run `run`.
+Pairing works as described in [the command](cli.md), by files and codes:
+
+- Owner A runs `pair invite --out invite.aip` and sends the file to owner B by any
+  channel (email, chat, AirDrop).
+- Then they call each other, or meet, and A reads B the code it printed. B runs
+  `pair accept` with the file's full path (for example in Downloads), compares the code
+  it shows, and answers `y` only if every digit matches.
+- B sends back `acceptance.aip` and reads its code to A on the same call. A runs
+  `pair confirm` with that file and compares the same way.
+- Then both run `run`, each in a terminal that stays open.
+
+Never read a code in the same chat or email that carried the file: whoever could change
+the file there could change the code too.
 
 - The account password and the store's passphrase are asked on the terminal, with echo
   off. Type them only at that prompt, in a real terminal that is not recorded.

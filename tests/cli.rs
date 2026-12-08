@@ -82,6 +82,27 @@ impl Screen {
             self.text()
         );
     }
+    /// The request ID of the `n`-th question asked (counting from 0), waiting at most
+    /// `seconds` for its complete `Asked as` line. That line is printed once the question
+    /// is committed, which can be after the `Done.` that acknowledges it.
+    async fn asked(&self, n: usize, seconds: u64) -> String {
+        for _ in 0..seconds * 10 {
+            let text = self.text();
+            let complete = text
+                .split_inclusive('\n')
+                .filter(|l| l.ends_with('\n') && l.starts_with("Asked as "))
+                .nth(n);
+            if let Some(line) = complete {
+                return line
+                    .trim_end()
+                    .trim_start_matches("Asked as ")
+                    .trim_end_matches('.')
+                    .to_owned();
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("question {n} was not asked:\n{}", self.text());
+    }
 }
 
 const BILLING: &str = "Invoice 7 for the seed order is 120 euros.";
@@ -112,18 +133,6 @@ fn bob_records(dir: &Path, pairing: &str) {
         }
     ]);
     std::fs::write(dir.join("facts.json"), serde_json::to_vec(&facts).unwrap()).unwrap();
-}
-
-/// The request ID that the program printed for the n-th question asked.
-fn asked(screen: &str, n: usize) -> String {
-    let line = screen
-        .lines()
-        .filter(|l| l.starts_with("Asked as "))
-        .nth(n)
-        .unwrap_or_else(|| panic!("question {n} was not asked:\n{screen}"));
-    line.trim_start_matches("Asked as ")
-        .trim_end_matches('.')
-        .to_owned()
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -188,7 +197,7 @@ async fn two_owners_pair_ask_and_approve_through_the_program() {
             "ask {pa} fact.lookup example-garden-app 30\nWhat deadline did we agree for the seed order?\n"
         );
         keys_a.write_all(lines.as_bytes()).await.unwrap();
-        let first = asked(&screen_a.wait_for("Asked as ", 10).await, 0);
+        let first = screen_a.asked(0, 30).await;
         let shown = screen_a
             .wait_for(&format!("* Reply to {first} from {pa}: answer"), 30)
             .await;
@@ -199,8 +208,7 @@ async fn two_owners_pair_ask_and_approve_through_the_program() {
             "ask {pa} billing.question example-garden-app 30\nWhat is the invoice amount for the seed order?\n"
         );
         keys_a.write_all(lines.as_bytes()).await.unwrap();
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        let second = asked(&screen_a.text(), 1);
+        let second = screen_a.asked(1, 30).await;
         let alert = screen_b
             .wait_for("A reply is waiting for your review", 30)
             .await;
@@ -274,8 +282,7 @@ async fn two_owners_pair_ask_and_approve_through_the_program() {
             "ask {pa} activity.query example-garden-app 30\nWhat did the owner work on for the seed order?\n"
         );
         keys_a.write_all(lines.as_bytes()).await.unwrap();
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        let third = asked(&screen_a.text(), 2);
+        let third = screen_a.asked(2, 30).await;
         let needle = format!("* Reply to {third} from {pa}: ");
         for _ in 0..300 {
             if screen_a.text().contains(&needle) {
@@ -708,4 +715,73 @@ async fn due_ciphertext_is_deleted_with_the_passphrase_alone() {
         "due ciphertext kept without the relay password"
     );
     assert!(!contacted(&listener), "the relay was contacted");
+}
+
+/// A user name the relay already has is refused in words at `init`: what happened and
+/// the safe step (another `--user`), as a refusal (exit 1), with no advice to reset any
+/// relay. The failed `init` may leave its directory, lock and an empty `crypto/` (made
+/// by the directory check before the relay is contacted), but no `config.json` and no
+/// key material. Any other refusal of the registration keeps its plain report (here a
+/// user name the relay does not accept), and a fresh name is registered (control).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_taken_user_name_is_refused_in_words() {
+    let relay = &relay().base;
+    let root = scratch("cli-taken");
+    let owner = Fixed::new("taken");
+    let name = format!("cli-taken-{}", std::process::id());
+    cli::init(
+        &root.join("first"),
+        relay,
+        &name,
+        "TAKENDEVICE",
+        &mut &owner,
+    )
+    .await
+    .unwrap();
+
+    let second = root.join("second");
+    let refused = cli::init(&second, relay, &name, "TAKENDEVICE2", &mut &owner)
+        .await
+        .expect_err("a taken name was registered again");
+    let Failure(why, exit) = refused;
+    assert!(why.contains("already taken on this relay"), "{why}");
+    assert!(why.ends_with("choose another --user"), "{why}");
+    assert!(!why.contains("reset"), "a reset is suggested: {why}");
+    assert_eq!(exit, cli::Exit::Refused);
+    assert!(!why.contains(&owner.password), "{why}");
+    assert!(
+        !second.join("config.json").exists(),
+        "an owner file was written"
+    );
+    // The directory check before any contact may make the directory, its lock and an
+    // empty `crypto/`; no key material was made.
+    assert_eq!(
+        std::fs::read_dir(second.join("crypto")).map_or(0, |d| d.count()),
+        0,
+        "a store was made"
+    );
+
+    // Another refusal of the registration: not reported as a taken name.
+    let other = cli::init(
+        &root.join("bad-name"),
+        relay,
+        "Not A Valid Name!",
+        "BADDEVICE",
+        &mut &owner,
+    )
+    .await
+    .expect_err("an invalid user name was registered");
+    assert!(!other.0.contains("already taken"), "{}", other.0);
+    assert_eq!(other.1, cli::Exit::Refused);
+
+    // Control: a fresh name is registered.
+    cli::init(
+        &root.join("fresh"),
+        relay,
+        &format!("{name}-fresh"),
+        "FRESHDEVICE",
+        &mut &owner,
+    )
+    .await
+    .unwrap();
 }

@@ -25,6 +25,8 @@ export const DOC_GROUPS: DocGroup[] = [
     pages: [
       { file: 'docs/guide/README.md', id: '', label: 'Overview',
         description: 'What the Agent Inbox Protocol 0.1 draft is designed to do, who it is for, and how it relates to A2A and ACP.' },
+      { file: 'docs/guide/start.md', id: 'start', label: 'Your inbox, step by step',
+        description: 'For a person: get the program, reach the pilot relay, set up your inbox and pair it with someone else\'s, with the line that shows each step worked. Synthetic data only.' },
       { file: 'docs/guide/quickstart.md', id: 'quickstart', label: 'Quickstart',
         description: 'Two owners and a local relay, step by step: build, pair, write rules and facts, ask, approve and refuse. Local pilot with synthetic data only.' },
       { file: 'docs/guide/agent-quickstart.md', id: 'agent-quickstart', label: 'Quickstart for an AI agent',
@@ -68,7 +70,7 @@ export const DOC_GROUPS: DocGroup[] = [
     label: 'Specification',
     pages: [
       { file: 'docs/spec/v0.1/protocol.md', id: 'spec/0.1', label: `Protocol ${SPEC_VERSION} (draft)`,
-        description: 'The normative Agent Inbox Protocol 0.1 draft: trust model and data contract.' },
+        description: 'The normative Agent Inbox Protocol 0.1 draft: trust model, data contract, and the wire limits and UTC time format a receiver checks after decrypting and decoding a message, before it handles the question or consults any rule or fact (section 5.1).' },
     ],
   },
   {

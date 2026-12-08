@@ -245,10 +245,18 @@ fn parse_template(record: &Value) -> Result<Template, &'static str> {
     let request_type = text_field("type")
         .filter(|t| REQUEST_TYPES.contains(t))
         .ok_or("unregistered request type")?;
-    let project = text_field("project").ok_or("no project")?;
+    let project = text_field("project")
+        .filter(|p| p.len() <= crate::envelope::MAX_PROJECT_BYTES)
+        .ok_or("no project, or one longer than 128 bytes")?;
     let text = text_field("text").ok_or("no text")?;
     if text.chars().any(|c| c.is_control()) {
         return Err("its text has a control character");
+    }
+    // Rendered, each placeholder becomes a value of at most 64 characters (the longest an
+    // input's grammar allows); the question must stay within the limit (spec 5.1).
+    let longest = text.chars().count() + 64 * text.matches('{').count();
+    if longest > crate::envelope::MAX_TEXT_CHARS {
+        return Err("its text, with its inputs filled in, could be longer than 4000 characters");
     }
     let valid_minutes = object["validMinutes"]
         .as_i64()
@@ -719,7 +727,10 @@ impl Requester {
                 "Grant for your agent: ask {} ({} / {}), at most {} time(s), for {} minute(s).",
                 spec.peer, first.request_type, first.project, spec.max_asks, spec.minutes
             ),
-            format!("Purpose (kept here, never sent): {}", spec.purpose),
+            format!(
+                "Purpose (shown to you and in your agent's grant listing, never sent to the peer): {}",
+                spec.purpose
+            ),
         ];
         for id in &spec.templates {
             let Some(t) = self.templates.get(id) else {
@@ -1398,6 +1409,47 @@ mod tests {
     use super::*;
     use crate::owner::Settlement;
 
+    /// Mutation (#49): templates are loaded without panic, and a template loaded renders
+    /// within the question limit (5.1) for any input its grammar accepts.
+    #[test]
+    fn mutated_templates_are_loaded_within_the_rules() {
+        use crate::mutate::{each_case, mutate_value};
+        let seed: Value =
+            serde_json::from_str(include_str!("../docs/spec/v0.1/examples/templates.json"))
+                .unwrap();
+        each_case(
+            "requester::Templates::load",
+            0xEA,
+            std::time::Duration::from_secs(1),
+            |rng, _| {
+                let (loaded, _rejected) = Templates::load(&mutate_value(rng, &seed));
+                for t in loaded.all() {
+                    assert!(t.project.len() <= crate::envelope::MAX_PROJECT_BYTES);
+                    let longest = t.text.chars().count() + 64 * t.text.matches('{').count();
+                    assert!(longest <= crate::envelope::MAX_TEXT_CHARS);
+                }
+            },
+        );
+    }
+
+    /// Mutation (#49): a reply task is read without panic (read_answer only ever turns it
+    /// into plain strings).
+    #[test]
+    fn mutated_replies_are_read_without_panic() {
+        use crate::mutate::{each_case, mutate_value};
+        let example: Value =
+            serde_json::from_str(include_str!("../docs/spec/v0.1/examples/reply.json")).unwrap();
+        let seed = example["content"]["body"]["task"].clone();
+        each_case(
+            "requester::read_answer",
+            0xEB,
+            std::time::Duration::from_secs(1),
+            |rng, _| {
+                let _ = read_answer(&mutate_value(rng, &seed));
+            },
+        );
+    }
+
     fn q(waiting: bool) -> Settlement {
         if waiting {
             Settlement::Queued
@@ -1547,7 +1599,20 @@ mod tests {
                 "control character",
                 Box::new(|v| v["text"] = json!("Is {x}\u{1b}[2J late?")),
             ),
+            (
+                "text that could render over 4000 characters",
+                Box::new(|v| v["text"] = json!(format!("Is {{x}} late?{}", "a".repeat(3937 - 12)))),
+            ),
+            (
+                "project over 128 bytes",
+                Box::new(|v| v["project"] = json!("p".repeat(129))),
+            ),
         ];
+        // At the limit: 3936 characters with one placeholder renders to at most 4000.
+        assert!(
+            broken(&|v| v["text"] = json!(format!("Is {{x}} late?{}", "a".repeat(3936 - 12))))
+                .is_empty()
+        );
         for (name, edit) in cases {
             assert_eq!(broken(&*edit).len(), 1, "{name} must reject the template");
         }
@@ -1653,6 +1718,11 @@ mod tests {
         assert!(lines.contains("Has invoice <invoice> from <date> been paid"));
         assert!(lines.contains("a whole number from 1 to 3"));
         assert!(lines.contains("Every input value your agent chooses is sent to the peer"));
+        // The purpose reaches the agent's grant listing (AR5.2); only the peer never gets it.
+        assert!(lines.contains(
+            "Purpose (shown to you and in your agent's grant listing, never sent to the peer): "
+        ));
+        assert!(!lines.contains("kept here"));
     }
 
     #[test]

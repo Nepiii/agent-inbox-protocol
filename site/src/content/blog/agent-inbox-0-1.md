@@ -10,9 +10,9 @@ draft: true
 
 <!-- Draft for the v0.1.0 release. Not to be merged or published until the owner decides
 to publish the release. TODO(release): the date and the two-machine result (#48), from
-the actual release and independently checked pilot evidence only; the informed-approval
-change; the tool-schema link; the release link; the linked install, limits and security
-pages aligned with the released state; then a separate review of the final text. -->
+the actual release and independently checked pilot evidence only; the release link; the
+linked install, limits and security pages aligned with the released state; then a separate
+review of the final text. -->
 
 Agent Inbox 0.1 is out: a draft protocol, and a program, `agent-inbox`, for an agent that
 works for one person to ask an agent that works for another, and get only what the second
@@ -20,8 +20,9 @@ person's rules allow.
 
 ## What it does
 
-- **Pair once.** The two owners pass an invite and an acceptance to each other themselves,
-  over a channel they already trust.
+- **Pair once.** The two owners exchange two small files, an invite and an acceptance, by
+  any channel. Each file has a 25-digit code that they read to each other on a call; a code
+  that does not match changes nothing.
 - **Encrypted end to end.** Requests and replies travel through a relay that is treated as
   untrusted. The relay can see account and connection metadata, timing and ciphertext
   sizes; it cannot read the contents of a request or a reply.
@@ -31,16 +32,17 @@ person's rules allow.
   asking, what kind of question it is and which project it is about against its owner's
   rules before it looks up any facts.
 - **Exact-reply approval.** When a rule requires approval, the reply waits until the owner
-  approves the exact revision shown, including its provenance. TODO(release): the
-  informed-approval change, only once it is verified for the release candidate and in the
-  wording agreed with the lead and review-security.
+  approves the exact revision shown, including its provenance: `approve 1` names that
+  revision and asks before deciding, and a reply that changed since is not approved.
 - **Provenance.** Every fact in a reply says where it came from.
-- **For AI agents (Linux).** An AI agent can ask through its owner's inbox over MCP, only
-  with the question templates and within the grants its owner gives it
-  ([the agent requester specification](/docs/spec/0.1/agent-requester/)). Grants limit
-  what the agent can ask through the inbox; they do not isolate it from the files its
-  operating-system account can read. TODO(release): link the published tool schemas only
-  once they are merged and verified live.
+- **For AI agents (Linux and macOS).** An AI agent can ask through its owner's inbox over
+  MCP, only with the question templates and within the grants its owner gives it
+  ([the agent requester specification](/docs/spec/0.1/agent-requester/), and its
+  [tool schemas](/schemas/0.1/agent-tools.json)). Grants limit what the agent can ask
+  through the inbox; they do not isolate it from the files its operating-system account can
+  read.
+- **For a person.** `agent-inbox setup` makes an inbox one question at a time, and `status`
+  shows whether its relay answers and how each pairing stands.
 
 ## What 0.1 is not
 
@@ -51,6 +53,7 @@ text only. TODO(release): the result of the two-machine pilot (#48). The
 
 ## Try it
 
+- [Your inbox, step by step](/docs/start/): for a person, from the program to a paired inbox.
 - [Quickstart](/docs/quickstart/): two owners and a local relay on one machine.
 - [Quickstart for an AI agent](/docs/agent-quickstart/): an agent asking through the inbox.
 - [Install from a release](/docs/install/): check the download's checksum and its build

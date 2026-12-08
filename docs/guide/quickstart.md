@@ -14,8 +14,9 @@ questions below are the ones that test uses. The full reference is
 
 You need three terminals in the project folder: one for the relay, one for alice and one
 for bob. `<dir-a>` and `<dir-b>` are each owner's own new directory, given as an absolute
-path (a path containing `..` is refused). An AI agent following these steps without a
-terminal of its own: see
+path (a path containing `..` is refused). An AI agent or a script can do the setup and
+pairing without a terminal and list held replies; `ask`, `grant` and every decision are
+typed at `run`'s terminal, and `run`'s standard input does not accept them. See
 [driving agent-inbox from an agent or a script](../cli.md#driving-agent-inbox-from-an-agent-or-a-script).
 
 ## Secrets
@@ -48,6 +49,9 @@ scripts/dev-relay.sh
 
 On first use it installs the pinned relay (Tuwunel), downloaded from its GitHub
 releases (`github.com/matrix-construct/tuwunel`) and checked against its pinned SHA-256.
+It needs bubblewrap (the relay runs in its sandbox, with no route out), python3 and `ss`
+(iproute2); each missing one stops it with a message naming it
+([docs/cli.md, the local relay](../cli.md#the-local-relay)).
 It prints a warning that open registration is enabled, which is expected for this local
 relay, then `local relay ready: http://127.0.0.1:8008 ...`. Ctrl-C stops it.
 `scripts/dev-relay.sh reset`, while it is stopped, deletes its accounts and data. If port
@@ -74,14 +78,22 @@ Each prints `Created the agent of @alice:relay.test.` (or bob). The directory ho
 
 ## 4. Pair
 
-1. alice: `target/release/agent-inbox --dir <dir-a> pair invite`. It prints one line of
-   JSON, the invite. She gives it to bob over a channel they already trust.
-2. bob: `target/release/agent-inbox --dir <dir-b> pair accept`. It prints
-   `Paste the invite, then press Enter:`; after the invite (and his secrets) it prints
-   `Paired as pairing-0001.` and one line of JSON, the acceptance, which he gives back.
-3. alice: `target/release/agent-inbox --dir <dir-a> pair confirm`. It prints
-   `Paste the acceptance, then press Enter:`; after the acceptance (and her secrets) it
-   prints `Paired as pairing-0001.`
+Run these three in the same folder, so that each finds the file the one before wrote.
+
+1. alice: `target/release/agent-inbox --dir <dir-a> pair invite --out invite.aip`. It
+   writes the invite to `invite.aip` and prints its code: 25 digits in five groups. With
+   two people, she sends the file and reads the code to bob on a call.
+2. bob: `target/release/agent-inbox --dir <dir-b> pair accept invite.aip`. It shows the
+   code of the file it received and asks `Same digits? [y/N]`: compare it with alice's
+   code, and only if every digit matches, type `y`. After his secrets it prints
+   `pair: accepted the invite of @alice:relay.test as pairing-0001 (code matched)`,
+   writes `acceptance.aip` and prints that file's code.
+3. alice: `target/release/agent-inbox --dir <dir-a> pair confirm acceptance.aip`. She
+   compares that code the same way and types `y`; after her secrets it prints
+   `pair: paired with @bob:relay.test as pairing-0001 (code matched)`.
+
+A "no", or a file changed on the way, changes nothing: no pairing is made and the invite
+stays usable.
 
 `pairing-0001` is the pairing ID: rules and commands refer to it. Each side numbers its
 own pairings, counting up, so the two sides' IDs can differ (for example after pairing
@@ -140,9 +152,9 @@ Each `ask` prints `Your question (one line):`; type the question shown.
 
 | Who | Types | Sees |
 |---|---|---|
-| alice | `ask pairing-0001 fact.lookup example-garden-app`, then `When is the seed order due?` | `Asked as req-…` and `Done.`, then the answer `1. Seed order is due on 2030-03-01.` with its source `note:example-001` |
+| alice | `ask pairing-0001 fact.lookup example-garden-app`, then `When is the seed order due?` | `Done.`, then `Asked as req-…` once the question is committed, then the answer `1. Seed order is due on 2030-03-01.` with its source `note:example-001` |
 | bob | | `* Reply to request req-… from pairing-0001: sent.` (automatic rule) |
-| alice | `ask pairing-0001 billing.question example-garden-app`, then `What is the invoice amount for the seed order?` | `Asked as req-…` and `Done.`; no answer yet |
+| alice | `ask pairing-0001 billing.question example-garden-app`, then `What is the invoice amount for the seed order?` | `Done.`, then `Asked as req-…` once the question is committed; no answer yet |
 | bob | | `* A reply is waiting for your review. Type: held` |
 | bob | `held` | `1. request req-… from pairing-0001: billing.question / example-garden-app, revision N, …` (no text) |
 | bob | `show 1` | the reply in full: `Invoice 7 for the seed order is 120 euros.` with its source |
@@ -152,7 +164,7 @@ Each `ask` prints `Your question (one line):`; type the question shown.
 | alice | | the answer, with exactly the edited text |
 | alice | `ask pairing-0001 activity.query example-garden-app 30`, then `What did the owner work on for the seed order?` | `refused`: the uniform refusal |
 | bob | | `* Reply to request req-… from pairing-0001: activity.query / example-garden-app, refused (the peer gets the uniform refusal).` |
-| alice | `ask pairing-0001 billing.question example-garden-app`, then `Is invoice 7 paid?` | `Asked as req-…` and `Done.`; no answer yet |
+| alice | `ask pairing-0001 billing.question example-garden-app`, then `Is invoice 7 paid?` | `Done.`, then `Asked as req-…` once the question is committed; no answer yet |
 | bob | | `* A reply is waiting for your review. Type: held` |
 | bob | `held`, `show 1`, then `refuse 1 <revision>` with the revision just shown | `refused (the peer gets the uniform refusal).` |
 | alice | | `refused` |

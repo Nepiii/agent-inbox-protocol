@@ -275,10 +275,14 @@ class GateTest(unittest.TestCase):
 
     def test_vendored_copyleft_file_check(self):
         script = str(da.SCRIPTS / "no-vendored-copyleft.sh")
+        # Every release tree carries the pinned MPL-2.0 licence text, which the check
+        # requires and exempts (its own self-test is scripts/no-vendored-copyleft-test.sh).
+        licence = (da.SCRIPTS / "notices" / "MPL-2.0.txt").read_text()
+        repo = lambda files: self.repo({"scripts/notices/MPL-2.0.txt": licence, **files})
         run = lambda root: subprocess.run([script], cwd=root, capture_output=True, text=True)
         # Only paths and a count are printed: content on a matching line never is.
         canary = "aip-canary-" + "7f3d9c"
-        res = run(self.repo({"vendor/a.rs": "// " + canary + " http://mozilla.org/" + "MPL/2.0/ " + canary + "\n",
+        res = run(repo({"vendor/a.rs": "// " + canary + " http://mozilla.org/" + "MPL/2.0/ " + canary + "\n",
                              "vendor/b.rs": "// SPDX-License-" + "Identifier: MPL-2.0 " + canary + "\n"}))
         self.assertEqual(res.returncode, 1)
         self.assertNotIn(canary, res.stdout)
@@ -287,7 +291,7 @@ class GateTest(unittest.TestCase):
         self.assertIn("vendor/a.rs", res.stderr)
         self.assertIn("vendor/b.rs", res.stderr)
         self.assertIn("2 tracked file(s)", res.stderr)
-        self.assertEqual(run(self.repo({"src/lib.rs": "// ordinary file\n"})).returncode, 0)
+        self.assertEqual(run(repo({"src/lib.rs": "// ordinary file\n"})).returncode, 0)
         headers = ("// This Source Code Form is subject to the terms of the Mozilla Public\n"
                    "// License, v. 2.0. If a copy of the MPL was not distributed with this\n"
                    "// file, You can obtain one at http://mozilla.org/" + "MPL/2.0/.\n",
@@ -295,10 +299,10 @@ class GateTest(unittest.TestCase):
                    "Mozilla Public " + "License Version 2.0\n")
         for name, text in zip(("vendor/x/src/lib.rs", "src/copied.rs", "third_party/LICENSE"), headers):
             with self.subTest(name=name):
-                res = run(self.repo({"src/lib.rs": "", name: text}))
+                res = run(repo({"src/lib.rs": "", name: text}))
                 self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
                 self.assertIn(name, res.stderr)
-        self.assertEqual(run(self.repo({"docs/note.md": "The policy mentions MPL-2.0 by name.\n"})).returncode, 0)
+        self.assertEqual(run(repo({"docs/note.md": "The policy mentions MPL-2.0 by name.\n"})).returncode, 0)
 
     def test_python_wheel_under_crates_only_licence_is_refused(self):
         import io

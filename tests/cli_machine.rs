@@ -94,16 +94,22 @@ fn failures_have_their_exit_code_and_a_json_error() {
         .as_str()
         .unwrap()
         .contains("unknown command"));
-    // 1: run does not take --json or --non-interactive yet.
-    for flag in ["--json", "--non-interactive"] {
-        let r = run(&[flag, "--dir", &d, "run"], &[], "");
-        assert_eq!(r.code, 1, "{}", r.stderr);
-        assert!(
-            r.stderr.contains("not available for run yet"),
-            "{}",
-            r.stderr
-        );
-    }
+    // run takes --json and --non-interactive; on a directory with no agent it stops at
+    // the store (exit 1), and with --json the failure is one JSON object on stderr.
+    let r = run(&["--json", "--dir", &d, "run"], &[], "");
+    assert_eq!(r.code, 1, "{}", r.stderr);
+    assert!(json_error(&r)["error"]
+        .as_str()
+        .unwrap()
+        .contains("no agent in this directory"));
+    assert!(r.stdout.is_empty(), "{}", r.stdout);
+    let r = run(&["--non-interactive", "--dir", &d, "run"], &[], "");
+    assert_eq!(r.code, 1, "{}", r.stderr);
+    assert!(
+        r.stderr.contains("no agent in this directory"),
+        "{}",
+        r.stderr
+    );
     // 3: a secret that is not set, with --non-interactive: refused at once, by name.
     let r = run(
         &[
@@ -179,9 +185,10 @@ while time.monotonic() < end:
         if not chunk:
             break
         seen += chunk
-        # A prompt ("Store passphrase: ", "Paste the invite, then press Enter:"), not
-        # a message that only names the passphrase variable.
-        if b"passphrase:" in seen.lower() or b"paste the" in seen.lower():
+        # A whole prompt ("Store passphrase: ", "Paste the invite, then press Enter:"),
+        # not a message that only names the passphrase variable, and not the first part
+        # of a prompt that arrived in two reads.
+        if b"passphrase:" in seen.lower() or b"then press enter:" in seen.lower():
             break
     done, st = os.waitpid(pid, os.WNOHANG)
     if done:
@@ -360,9 +367,20 @@ fn init_and_pairing_as_json_and_the_store_codes() {
     );
     assert_eq!(invite.code, 0, "{}", invite.stderr);
     let invite_json: Value = serde_json::from_str(invite.stdout.trim()).unwrap();
-    let invite_line = invite_json["invite"].to_string();
+    // What the code is taken over is passed on as it is, with the code the sender printed.
+    let invite_line = invite_json["text"].as_str().unwrap().to_owned();
+    let invite_code = invite_json["code"].as_str().unwrap().to_owned();
     let accept = run(
-        &["--json", "--non-interactive", "--dir", &b, "pair", "accept"],
+        &[
+            "--json",
+            "--non-interactive",
+            "--dir",
+            &b,
+            "pair",
+            "accept",
+            "--code",
+            &invite_code,
+        ],
         &env_of(&sb),
         &format!("{invite_line}\n"),
     );
@@ -383,9 +401,11 @@ fn init_and_pairing_as_json_and_the_store_codes() {
             &a,
             "pair",
             "confirm",
+            "--code",
+            accepted["code"].as_str().unwrap(),
         ],
         &env_of(&sa),
-        &format!("{}\n", accepted["acceptance"]),
+        &format!("{}\n", accepted["text"].as_str().unwrap()),
     );
     assert_eq!(confirm.code, 0, "{}", confirm.stderr);
     let confirmed: Value = serde_json::from_str(confirm.stdout.trim()).unwrap();
@@ -396,6 +416,45 @@ fn init_and_pairing_as_json_and_the_store_codes() {
             .starts_with("pairing-"),
         "{confirmed}"
     );
+    // Each result has exactly the fields that --help --json declares for its command.
+    let help = run(&["--help", "--json"], &[], "");
+    assert_eq!(help.code, 0, "{}", help.stderr);
+    let help: Value = serde_json::from_str(help.stdout.trim()).unwrap();
+    // On Linux, the real program lists bridge and run's --agent-endpoint (macOS leaves
+    // them out: scripts/macos-check.sh checks that on the macOS build).
+    assert_eq!(help["platform"], "linux");
+    assert!(help["commands"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|c| c["path"] == serde_json::json!(["bridge"])));
+    assert!(help.to_string().contains("--agent-endpoint"));
+    let declared = |path: &[&str]| -> Vec<String> {
+        let c = help["commands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["path"] == serde_json::json!(path))
+            .unwrap_or_else(|| panic!("{path:?} is not in --help --json"));
+        let mut fields: Vec<String> = c["json"]["ok"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| f.as_str().unwrap().to_owned())
+            .collect();
+        fields.sort();
+        fields
+    };
+    let keys = |v: &Value| {
+        let mut k: Vec<String> = v.as_object().unwrap().keys().cloned().collect();
+        k.sort();
+        k
+    };
+    let first_init: Value = serde_json::from_str(outputs[0].stdout.trim()).unwrap();
+    assert_eq!(keys(&first_init), declared(&["init"]));
+    assert_eq!(keys(&invite_json), declared(&["pair", "invite"]));
+    assert_eq!(keys(&accepted), declared(&["pair", "accept"]));
+    assert_eq!(keys(&confirmed), declared(&["pair", "confirm"]));
     outputs.extend([invite, accept, confirm]);
 
     // 3: a passphrase that does not open the store.
@@ -603,4 +662,221 @@ fn a_headless_run_with_unread_output_still_stops_at_once() {
     }
     assert!(!socket.exists(), "the endpoint's socket was left behind");
     drop(stdin);
+}
+
+/// An agent endpoint whose socket path is too long for a socket address is refused at
+/// once (exit 1), before the store is opened or any secret is asked for or used, and
+/// nothing is created for it. (Secrets in the environment are still taken, and cleared
+/// from it, at start as always.) The refusal is one plain line that does not repeat the
+/// path, though this one holds a line break. It does not depend on the store: a store
+/// directory that does not exist gives the same refusal. Control: the same run with a
+/// short endpoint path goes on to the store, whose passphrase is not set here (exit 3),
+/// and with a missing store, to the store's own refusal.
+#[test]
+fn an_endpoint_path_too_long_is_refused_before_the_store_or_a_secret_prompt() {
+    let relay = &relay().base;
+    let id = std::process::id();
+    let d = dir("machine-long-ep");
+    let s = secrets("long-ep");
+    let r = run(
+        &[
+            "--json",
+            "--non-interactive",
+            "--dir",
+            &d,
+            "init",
+            "--relay",
+            relay,
+            "--user",
+            &format!("machine-long-ep-{id}"),
+        ],
+        &env_of(&s),
+        "",
+    );
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    let root = scratch("long-ep-dir");
+    let missing = scratch("long-ep-nostore").join("no-store-here");
+    let run_on = |store: &str, endpoint: &Path| {
+        let out = Command::new("setsid")
+            .args([
+                BIN,
+                "--dir",
+                store,
+                "run",
+                "--agent-endpoint",
+                endpoint.to_str().unwrap(),
+            ])
+            .env_remove("AGENT_INBOX_STORE_PASSPHRASE")
+            .env_remove("AGENT_INBOX_ACCOUNT_PASSWORD")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        (
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+
+    let long = root.join(format!("synthetic\nforged line {}", "e".repeat(100)));
+    for store in [d.as_str(), missing.to_str().unwrap()] {
+        let (code, stderr) = run_on(store, &long);
+        assert_eq!(code, Some(1), "{stderr}");
+        assert!(
+            stderr.contains("the agent endpoint was not started: its socket path would be"),
+            "{stderr}"
+        );
+        assert!(stderr.contains("at most 107 fit"), "{stderr}");
+        assert_eq!(stderr.lines().count(), 1, "{stderr}");
+        assert!(
+            !stderr.contains("forged"),
+            "the path was repeated: {stderr}"
+        );
+        assert!(
+            !stderr.contains("is not set"),
+            "a secret was asked for: {stderr}"
+        );
+        assert!(!long.exists(), "the endpoint directory was created");
+    }
+    assert!(!missing.exists(), "the missing store was created");
+
+    let short = root.join("ep");
+    let (code, stderr) = run_on(&d, &short);
+    assert_eq!(code, Some(3), "control: {stderr}");
+    assert!(stderr.contains("is not set"), "control: {stderr}");
+    let (code, stderr) = run_on(missing.to_str().unwrap(), &short);
+    assert_ne!(code, Some(0), "control: {stderr}");
+    assert!(
+        !stderr.contains("socket path would be"),
+        "control: {stderr}"
+    );
+}
+
+/// Runs the program on a pseudo-terminal, answers `answer` when it asks `[y/N]`, and
+/// returns the screen and the exit code (-1 if it had to be stopped: it was still
+/// waiting, at a secret prompt). The secret variables are not passed on.
+fn answering_on_terminal(args: &[&str], cwd: &Path, answer: &str) -> (String, i32) {
+    let helper = r#"
+import os, pty, select, sys, time
+answer = sys.argv[1].encode()
+args = sys.argv[2:]
+pid, fd = pty.fork()
+if pid == 0:
+    for k in ("AGENT_INBOX_STORE_PASSPHRASE", "AGENT_INBOX_ACCOUNT_PASSWORD"):
+        os.environ.pop(k, None)
+    os.execv(args[0], args)
+seen = b""
+answered = False
+status = None
+end = time.monotonic() + 15
+while time.monotonic() < end:
+    r, _, _ = select.select([fd], [], [], 0.2)
+    if r:
+        try:
+            chunk = os.read(fd, 4096)
+        except OSError:
+            break
+        if not chunk:
+            break
+        seen += chunk
+        if not answered and b"[y/N]" in seen:
+            os.write(fd, answer + b"\n")
+            answered = True
+        if b"passphrase:" in seen.lower():
+            break
+    done, st = os.waitpid(pid, os.WNOHANG)
+    if done:
+        status = st
+        break
+# The read side can end (EIO) before the exit is seen: give the exit a moment.
+grace = time.monotonic() + 3
+while status is None and time.monotonic() < grace and b"passphrase:" not in seen.lower():
+    done, st = os.waitpid(pid, os.WNOHANG)
+    if done:
+        status = st
+    else:
+        time.sleep(0.05)
+# What the child wrote just before it ended may still be in the terminal: read it.
+while True:
+    r, _, _ = select.select([fd], [], [], 0.2)
+    if not r:
+        break
+    try:
+        chunk = os.read(fd, 4096)
+    except OSError:
+        break
+    if not chunk:
+        break
+    seen += chunk
+if status is None:
+    try:
+        os.kill(pid, 9)
+    except ProcessLookupError:
+        pass
+    os.waitpid(pid, 0)
+    code = -1
+else:
+    code = os.waitstatus_to_exitcode(status)
+sys.stdout.write(seen.decode("utf-8", "replace"))
+sys.stdout.write("\nEXIT %d\n" % code)
+"#;
+    let program = env!("CARGO_BIN_EXE_agent-inbox");
+    let mut all = vec!["-I", "-c", helper, answer, program];
+    all.extend_from_slice(args);
+    let out = Command::new("python3")
+        .args(&all)
+        .current_dir(cwd)
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    let code = text
+        .rsplit("EXIT ")
+        .next()
+        .and_then(|c| c.trim().parse().ok())
+        .unwrap();
+    (text, code)
+}
+
+/// Decision 002, 3b, at a real terminal: `pair accept <file>` shows the file's code and
+/// asks on the terminal before anything else. A "no" is refused before any secret is
+/// asked (nothing is opened); a "yes" goes on to the secrets. The flags are refused at
+/// a terminal, also before anything is asked.
+#[test]
+fn pairing_at_a_terminal_compares_the_code_before_anything_else() {
+    let cwd = scratch("machine-pair-ask-files");
+    let invite = cwd.join("invite.aip");
+    let example = include_bytes!("../docs/spec/v0.1/examples/invite.json");
+    std::fs::write(&invite, example).unwrap();
+    let code = agent_inbox::pairfile::code(agent_inbox::pairfile::Kind::Invite, example);
+    let d = dir("machine-pair-ask-inbox");
+    let accept = ["--dir", &d, "pair", "accept", "invite.aip"];
+
+    let (screen, exit) = answering_on_terminal(&accept, &cwd, "n");
+    assert_eq!(exit, 1, "{screen}");
+    assert!(screen.contains(&code.to_string()), "{screen}");
+    assert!(screen.contains("Same digits? [y/N]"), "{screen}");
+    assert!(screen.contains("nothing was done"), "{screen}");
+    assert!(!screen.to_lowercase().contains("passphrase:"), "{screen}");
+    assert!(!Path::new(&d).exists(), "the inbox directory was touched");
+
+    // Control: "y" goes on, to opening the inbox (here there is none, so it stops
+    // there, still before any secret is asked).
+    let (screen, exit) = answering_on_terminal(&accept, &cwd, "y");
+    assert_eq!(exit, 1, "{screen}");
+    assert!(!screen.contains("nothing was done"), "{screen}");
+    assert!(screen.contains("no agent in this directory"), "{screen}");
+
+    // The flags are for scripts: refused at a terminal, and nothing is asked.
+    let flagged = [
+        "--dir",
+        &d,
+        "pair",
+        "accept",
+        "invite.aip",
+        "--code",
+        "00000 00000 00000 00000 00000",
+    ];
+    let (screen, exit) = answering_on_terminal(&flagged, &cwd, "y");
+    assert_eq!(exit, 1, "{screen}");
+    assert!(screen.contains("for scripts"), "{screen}");
+    assert!(!screen.contains("[y/N]"), "{screen}");
 }

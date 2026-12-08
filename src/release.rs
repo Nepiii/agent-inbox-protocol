@@ -230,6 +230,10 @@ pub enum ReleaseError {
     AlreadyHeld,
     #[error("the transport could not take the reply now: {0}")]
     Unavailable(String),
+    #[error(
+        "with this text the reply would be longer than 4000 characters in all; nothing was changed"
+    )]
+    TooLong,
 }
 
 /// A2: SHA-256 over the reply `task` in RFC 8785 canonical form, as lower-case hex.
@@ -291,6 +295,9 @@ pub struct Review {
     pub revision: u64,
     pub request_type: String,
     pub project: String,
+    /// The question the reply answers, as admitted from the peer: untrusted data, shown
+    /// to the owner with the reply (A1), and nowhere else. Its `Debug` withholds it.
+    pub question: crate::inbox::AskedQuestion,
     pub statements: Vec<String>,
     pub provenance: Vec<Value>,
     /// The exact `task` that would be sent.
@@ -305,6 +312,8 @@ pub struct HeldSummary {
     pub project: String,
     pub revision: u64,
     pub expires_at: OffsetDateTime,
+    /// When the desk took the reply (the loop's time at [`Desk::place`]).
+    pub received_at: OffsetDateTime,
     /// The owner has decided on the current revision and the hand-over is pending.
     pub decided: bool,
 }
@@ -335,6 +344,9 @@ pub struct World<'a, R: Rules, F: FactScopes> {
 
 struct Held {
     item: ReleaseItem,
+    /// When the desk took it: the loop's time at [`Desk::place`]. Recorded then, never
+    /// derived later.
+    placed_at: OffsetDateTime,
     revision: u64,
     /// The snapshot as canonical JSON text. These bytes are what the digest covers and
     /// what is handed to the transport. Made when the revision is made.
@@ -669,8 +681,24 @@ impl Desk {
             return Err(ReleaseError::AlreadyHeld);
         }
         let frozen = freeze(&item.snapshot)?;
+        // At most MAX_QUESTIONS_KEPT held replies keep their question (A1); each question
+        // is bounded in parts and text, so this bounds what is kept. Past it, this reply
+        // keeps none of its question, and so cannot be approved. Only the held entries
+        // are counted, not their text.
+        let mut item = item;
+        if item.question.is_kept() {
+            let kept = self
+                .held
+                .values()
+                .filter(|h| h.item.question.is_kept())
+                .count();
+            if kept >= crate::inbox::MAX_QUESTIONS_KEPT {
+                item.question = crate::inbox::AskedQuestion::NotKept;
+            }
+        }
         let revision = self.next_revision();
         let held = Held {
+            placed_at: world.time,
             item,
             revision,
             frozen,
@@ -895,6 +923,7 @@ impl Desk {
                 project: held.item.project.clone(),
                 revision: held.revision,
                 expires_at: held.item.expires_at,
+                received_at: held.placed_at,
                 decided: self.records.contains_key(key),
             })
             .collect()
@@ -940,6 +969,7 @@ impl Desk {
             revision: held.revision,
             request_type: held.item.request_type.clone(),
             project: held.item.project.clone(),
+            question: held.item.question.clone(),
             statements: texts
                 .iter()
                 .filter_map(|p| p["text"].as_str().map(str::to_owned))
@@ -1019,6 +1049,23 @@ impl Desk {
     ) -> Result<u64, ReleaseError> {
         let revision = self.next_revision();
         let held = self.held.get_mut(key).ok_or(ReleaseError::NotHeld)?;
+        let parts = &held.item.snapshot["artifacts"][0]["parts"];
+        if parts.get(index).is_none() {
+            return Err(ReleaseError::NotHeld);
+        }
+        // The answer stays within protocol 5.1 with the new text, counted before anything
+        // is changed: a refused edit leaves the revision, the text and any decision as
+        // they were.
+        let limit = crate::envelope::MAX_TEXT_CHARS;
+        let mut chars = crate::envelope::chars_up_to(text, limit);
+        for (n, other) in parts.as_array().into_iter().flatten().enumerate() {
+            if n != index {
+                chars += crate::envelope::chars_up_to(other["text"].as_str().unwrap_or(""), limit);
+            }
+        }
+        if chars > limit {
+            return Err(ReleaseError::TooLong);
+        }
         let Some(part) = held.item.snapshot["artifacts"][0]["parts"].get_mut(index) else {
             return Err(ReleaseError::NotHeld);
         };
@@ -1214,6 +1261,7 @@ mod tests {
             "metadata": { REPLY_EXT: { "inReplyTo": "req-1", "outcome": "answer" } },
         });
         Held {
+            placed_at: OffsetDateTime::UNIX_EPOCH,
             revision: 1,
             frozen: String::new(),
             item: ReleaseItem {
@@ -1229,6 +1277,7 @@ mod tests {
                 outcome: Outcome::Answer,
                 snapshot,
                 decision: Decision::Auto,
+                question: crate::inbox::AskedQuestion::admit(["When is the seed order due?"]),
             },
         }
     }
@@ -1249,6 +1298,123 @@ mod tests {
             facts: &OneFact,
         };
         matches!(verdict(held, None, &world), Verdict::Refuse)
+    }
+
+    struct NoAlerts;
+    impl AlertSurface for NoAlerts {
+        fn notify(&mut self, _: &[u8]) {}
+    }
+
+    /// At most MAX_QUESTIONS_KEPT held replies keep their question, whatever its size:
+    /// an empty question, sixteen empty parts or a one-character one counts as much as a
+    /// full one. Past it, a newly held reply keeps none of its question (and so cannot be
+    /// approved). Expiry and revocation give the place back.
+    #[test]
+    fn at_most_so_many_held_replies_keep_their_question() {
+        use crate::inbox::{
+            AskedQuestion, MAX_QUESTIONS_KEPT, MAX_QUESTION_PARTS, MAX_QUESTION_SHOWN,
+        };
+        let world = World {
+            time: OffsetDateTime::UNIX_EPOCH,
+            rules: &OneRule(Decision::NeedsApproval),
+            facts: &OneFact,
+        };
+        let full = "q".repeat(MAX_QUESTION_SHOWN);
+        let empties = vec![""; MAX_QUESTION_PARTS];
+        let mut tiny = vec![""; MAX_QUESTION_PARTS - 1];
+        tiny.push("x");
+        let shapes = [
+            AskedQuestion::admit([full.as_str()]),
+            AskedQuestion::admit(empties),
+            AskedQuestion::admit(tiny),
+            AskedQuestion::admit([""]),
+            AskedQuestion::admit(Vec::<&str>::new()),
+        ];
+        assert!(shapes.iter().all(AskedQuestion::is_kept));
+        let item = |n: usize, pairing: &str, days: i64, question: AskedQuestion| {
+            let mut item = unfrozen().item;
+            item.pairing_id = pairing.into();
+            item.request_id = format!("req-{n}");
+            item.expires_at = OffsetDateTime::UNIX_EPOCH + time::Duration::days(days);
+            item.question = question;
+            item
+        };
+        let kept = |desk: &Desk, n: usize, pairing: &str| {
+            desk.review(&ItemKey::new(pairing, &format!("req-{n}")))
+                .unwrap()
+                .question
+        };
+        let mut desk = Desk::default();
+        // The first item expires early, the second's pairing is revoked; the rest stay.
+        for n in 0..MAX_QUESTIONS_KEPT {
+            let (pairing, days) = match n {
+                0 => ("pairing-0001", 1),
+                1 => ("pairing-0002", 30_000),
+                _ => ("pairing-0001", 30_000),
+            };
+            let question = shapes[n % shapes.len()].clone();
+            desk.place(
+                item(n, pairing, days, question.clone()),
+                &world,
+                &mut NoAlerts,
+            )
+            .unwrap();
+            assert_eq!(kept(&desk, n, pairing), question, "item {n}");
+        }
+        // Full: the next one keeps nothing, whatever its shape, the smallest included.
+        let mut n = MAX_QUESTIONS_KEPT;
+        for question in &shapes {
+            desk.place(
+                item(n, "pairing-0001", 30_000, question.clone()),
+                &world,
+                &mut NoAlerts,
+            )
+            .unwrap();
+            assert_eq!(
+                kept(&desk, n, "pairing-0001"),
+                AskedQuestion::NotKept,
+                "{question:?}"
+            );
+            n += 1;
+        }
+        // A reply whose question was already not kept takes no place.
+        desk.place(
+            item(n, "pairing-0001", 30_000, AskedQuestion::TooLong),
+            &world,
+            &mut NoAlerts,
+        )
+        .unwrap();
+        assert_eq!(kept(&desk, n, "pairing-0001"), AskedQuestion::TooLong);
+        n += 1;
+
+        // Expiry gives its place back: one more is kept, then none again.
+        desk.expire(OffsetDateTime::UNIX_EPOCH + time::Duration::days(2));
+        let empty = shapes[1].clone();
+        desk.place(
+            item(n, "pairing-0001", 30_000, empty.clone()),
+            &world,
+            &mut NoAlerts,
+        )
+        .unwrap();
+        assert_eq!(kept(&desk, n, "pairing-0001"), empty);
+        n += 1;
+        desk.place(
+            item(n, "pairing-0001", 30_000, empty.clone()),
+            &world,
+            &mut NoAlerts,
+        )
+        .unwrap();
+        assert_eq!(kept(&desk, n, "pairing-0001"), AskedQuestion::NotKept);
+        n += 1;
+        // Revocation gives its place back.
+        desk.discard(|pairing| pairing == "pairing-0002");
+        desk.place(
+            item(n, "pairing-0001", 30_000, shapes[0].clone()),
+            &world,
+            &mut NoAlerts,
+        )
+        .unwrap();
+        assert_eq!(kept(&desk, n, "pairing-0001"), shapes[0]);
     }
 
     #[test]

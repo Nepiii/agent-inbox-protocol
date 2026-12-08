@@ -79,6 +79,18 @@ for (const file of files.filter(f => f.endsWith('.css') || f.endsWith('.js'))) {
 
 // Drafts: allowed only in dev; a production build must not contain any.
 if (drafts.size) for (const f of drafts) fail(f, 'draft post in a production build');
+
+// Release-time placeholders (TODO(release), docs/release-procedure.md) never reach any built
+// file or the repository's front page: text prepared for a release that does not exist yet
+// stays in its unmerged pull request until every placeholder is filled.
+const placeholder = Buffer.from('TODO(release)');
+for (const f of walk(dist)) {
+  // Every built file, as bytes: pages, styles, scripts, images, data.
+  if (fs.readFileSync(f).includes(placeholder)) fail(f, 'contains a TODO(release) placeholder');
+}
+if (fs.readFileSync(path.resolve('..', 'README.md')).includes(placeholder)) {
+  errors.push('README.md: contains a TODO(release) placeholder');
+}
 for (const name of ['sitemap-0.xml', 'rss.xml', 'llms.txt', 'robots.txt']) {
   if (!fs.existsSync(path.join(dist, name))) errors.push(`missing ${name}`);
 }
@@ -93,12 +105,13 @@ for (const page of ['/', '/docs/', '/docs/how-it-works/', '/docs/limits/', '/blo
 // shipped file accounted for. A byte-for-byte comparison with those packages' files and a
 // marker scan stay as backstops only.
 import crypto from 'node:crypto';
-import { checkFileSet, checkModules, hashTree, readProvenance } from './provenance.mjs';
+import { checkFileSet, checkModules, hashTree, publishedHashes, readProvenance } from './provenance.mjs';
 const policy = JSON.parse(fs.readFileSync(path.resolve('../scripts/dependency-policy.json'), 'utf8'));
 const buildOnly = Object.values(policy.npm_build_only_packages ?? {}).flat();
 const provenance = readProvenance(path.resolve('.'));
 for (const problem of checkModules(provenance, buildOnly)) errors.push(`provenance: ${problem}`);
-for (const problem of checkFileSet(hashTree(dist), provenance, hashTree(path.resolve('public')))) errors.push(`file set: ${problem}`);
+for (const problem of checkFileSet(hashTree(dist), provenance, hashTree(path.resolve('public')),
+                                   publishedHashes(path.resolve('.'), path.resolve('..')))) errors.push(`file set: ${problem}`);
 const sha = file => crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
 const copyleftHashes = new Set();
 for (const name of buildOnly) {
@@ -133,4 +146,4 @@ if (errors.length) {
   console.error(`check-build FAILED (${errors.length}):\n- ${errors.join('\n- ')}`);
   process.exit(1);
 }
-console.log(`check-build: ${html.length} page(s) ok; static third-party scan clean; internal links resolve; no drafts; provenance: ${clientModules} client module(s), no build-only copyleft or sharp module in any output, all ${files.length} dist file name(s) accounted for; dist matches dist-manifest.json byte for byte (sha256 ${manifestDigest})`);
+console.log(`check-build: ${html.length} page(s) ok; static third-party scan clean; internal links resolve; no drafts or release placeholders; provenance: ${clientModules} client module(s), no build-only copyleft or sharp module in any output, all ${files.length} dist file name(s) accounted for; dist matches dist-manifest.json byte for byte (sha256 ${manifestDigest})`);
