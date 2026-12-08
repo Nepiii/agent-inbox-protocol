@@ -9,48 +9,62 @@ publishing the release itself. The owner decides after the two-machine pilot (#4
 after review-security's verification of the candidate. No seat pushes a version tag or
 publishes a release.
 
-**Status: the release path is not enabled yet.** The workflow has no tag trigger, so every
-run is a dry run. It is enabled only together with the owner gate described in
-[Before release is enabled](#before-release-is-enabled).
+**Status: the release path is enabled**, behind the owner gate described in
+[Before release is enabled](#before-release-is-enabled). A version tag pushed by the owner
+starts a release run; every other run is a dry run.
 
 ## Before release is enabled
 
 Three parts, all required:
 
-1. **Version tags cannot be made or moved except for the approved candidate.** A
-   repository ruleset on `refs/tags/v*`:
-   - update and deletion of a version tag are blocked for everyone, always;
-   - creation is blocked as well, and any exception allows only the exact tag being
-     released, briefly, and is never usable by the token the seats use.
+1. **Only the owner can create a version tag, and nobody can move or delete one.** Two
+   repository rulesets on `refs/tags/v*`, both active:
+   - `release tags: create` (ruleset 28869220) blocks creating a version tag. Its only
+     bypass is the repository's admin role, which on this personal repository is the owner
+     alone.
+   - `release tags: never move or delete` (ruleset 28869242) blocks updating and deleting a
+     version tag, for everyone, with no bypass.
 
-   The seats currently act through the owner's own GitHub account, so neither a rule that
-   only the owner may create tags, nor lifting the block for one tag, excludes them on its
-   own. A creation exception is acceptable only with either a genuinely separate
-   authorized actor and credential that the seats cannot use (for example, if the agents
-   get their own GitHub identity), or, for a temporary exact-tag exception, separately
-   verified exclusion of the seats' credential for the whole window. Update and deletion
-   stay blocked throughout. Which of these applies is still to be decided. Rulesets need
-   the Administration permission, which the seats' token does not have: the owner sets
-   them.
+   The seats do not act as the owner: since the switch to the GitHub Apps
+   ([the agents' GitHub identity](agent-github-identity.md)) they reach GitHub only through
+   the agents' App (and the review App), and an App installation is not the admin role. The
+   API reports `current_user_can_bypass: never` on both rulesets for the agents' App.
+   Rulesets need the Administration permission, which neither App has: only the owner can
+   change them.
+
+   **The live refusal test**, made once before the first tag and recorded on the release
+   row, uses a temporary ruleset, never a real version tag (a version tag could then never
+   be moved or deleted). The owner adds a ruleset with the same rules and bypass on
+   `refs/tags/ruleset-test-*` (one rule set for create, one for update and delete). Then:
+   - the agents' App, used by a seat, tries to create `ruleset-test-1`: **refused** by the
+     rule;
+   - the owner creates `ruleset-test-1` on any commit with his own account: **allowed**;
+   - the agents' App tries to move it to another commit and to delete it: **both refused**;
+   - the owner removes the temporary rulesets, then the test tag.
+
+   Each result is recorded with the command and GitHub's answer. If the agents' App can do
+   any of the three, or the owner cannot create the test tag, stop: the release waits until
+   the rulesets are fixed and the test passes.
 2. **The tagged commit must be a proven candidate.** For a tag run, `plan` confirms
    through the Actions API (with `actions: read`, in `plan` only) that this workflow ran
    on exactly that commit as a dry run, on a push to `main`, and succeeded; if it cannot
    confirm that, for any reason, it fails and nothing is built or released. This check is
    in the workflow already; it has no effect until part 3.
-3. **Then the tag trigger is added back**, in a reviewed change that review-security
-   verifies against the ruleset as configured: who exactly can create a version tag, that
-   the seats' credential cannot, and that the authorized tag can only be bound to an
-   approved candidate commit.
+3. **The tag trigger** (`push: tags: ['v*']` in the workflow), added in a reviewed change
+   that review-security verified against the rulesets as configured: who exactly can
+   create a version tag, that the seats' credentials cannot, and that a tag releases only a
+   commit with a green dry run from a push to `main` (part 2). That change is itself a
+   change to the workflow, so its merge commit has its own dry run and can be the
+   candidate.
 
-Until all three are in place, the steps below up to step 4 can be followed, and the rest
-cannot.
+The live refusal test (part 1) must pass before the first tag is pushed.
 
 ## What the workflow does
 
 | Run | Trigger | Builds and checks | Uploads, attests, releases |
 |---|---|---|---|
 | Dry run | A pull request or a push to `main` that changes the workflow, the release build scripts or the release notes; or a manual run (workflow_dispatch) | Yes | No: the log says each was skipped |
-| Release (not enabled yet) | A pushed tag `vX.Y.Z` or `vX.Y.Z-suffix` | Yes | A **draft** release only |
+| Release | A pushed tag `vX.Y.Z` or `vX.Y.Z-suffix`, by the owner (part 1) | Yes | A **draft** release only |
 
 In both, from the same exact commit:
 
@@ -140,9 +154,9 @@ and each run records its commit, its runners and its SHA-256 values in its log.
 
 ## The tag and the draft
 
-5. **The actor authorized under the gate (part 1 of "Before release is enabled") makes
-   the annotated tag and pushes it.** No seat does, whatever its instructions: approval
-   does not give the seats' shared credential the right to create a version tag.
+5. **The owner makes the annotated tag and pushes it, with his own account**: the admin
+   role, the only bypass of the creation rule (part 1 of "Before release is enabled"). No
+   seat does, whatever its instructions; the seats' Apps cannot create a version tag.
 
    ```
    git tag -a v0.1.0 <candidate commit> -m "agent-inbox v0.1.0"

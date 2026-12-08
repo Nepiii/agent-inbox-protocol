@@ -2,29 +2,28 @@ name: release
 
 # Builds a release of agent-inbox from one exact commit (docs/release-procedure.md).
 #
-# - THE RELEASE PATH IS NOT ENABLED YET. This workflow has no tag trigger, so every run is
-#   a dry run and the release job below never runs. It is enabled in a separate change,
-#   together with the owner gate (docs/release-procedure.md, "Before release is enabled"):
-#   a repository rule blocking the creation of version tags for everyone, lifted only by
-#   the owner to tag an approved candidate, and a check in plan that the tagged commit has
-#   a green dry run. Once enabled, a pushed version tag will produce the four programs,
-#   SHA256SUMS, build provenance attestations and a DRAFT release, visible only to the
-#   repository's writers until it is published by hand.
-# - Every run now is a dry run: the same builds and checks, with nothing uploaded,
+# - A pushed version tag (v*) releases: the four programs, SHA256SUMS, build provenance
+#   attestations and a DRAFT release, visible only to the repository's writers until it is
+#   published by hand. It does so only behind the owner gate (docs/release-procedure.md,
+#   "Before release is enabled"): repository rulesets let only the owner's admin role
+#   create a version tag and nobody move or delete one, and plan refuses a tag whose commit
+#   has no green dry run of this workflow from a push to main.
+# - Every other run is a dry run: the same builds and checks, with nothing uploaded,
 #   attested or released (the log shows each of those steps skipped). It runs on a pull
 #   request that changes this file, the release build scripts or the release notes; on a
-#   push to main that changes them, so that merging the finished release notes runs the
-#   release candidate's dry run on that exact main commit, with nobody starting it; and,
-#   optionally, by hand (workflow_dispatch).
+#   push to main that changes them, so that merging such a change runs the release
+#   candidate's dry run on that exact main commit, with nobody starting it; and, optionally,
+#   by hand (workflow_dispatch).
 #
 # Only the release job can write: contents (the draft release), id-token and attestations
 # (the provenance attestation). Every other job reads only. Actions are pinned by commit.
 
 on:
   push:
-    # main: a dry run when the release files change, the release notes included. (No tag
-    # trigger until the release path is enabled: see the header.)
+    # main: a dry run when the release files change, the release notes included.
+    # A version tag: the release (GitHub does not apply the paths filter to tag pushes).
     branches: [main]
+    tags: ['v*']
     paths:
       - .github/workflows/release.yml
       - scripts/linux-release-check.sh
