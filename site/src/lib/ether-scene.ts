@@ -1,286 +1,203 @@
-// The home page's sky. Two luminous vortices on the horizon are two people's agents; Bob's
-// has a ring of light at its heart: his rules. Dust drifts through the whole sky. A comet
-// carries Alice's question across, the ring flares while the rules decide, and a warm comet
-// carries the answer back. The host's data-phase follows the timeline (ask, check, held,
-// reply, done) and data-story the example shown, so the cards in the page can tell the same
-// story in words. Reduced motion: one still frame. Offscreen or in a hidden tab: paused.
+// The home page's painting, drawn with WebGL. It is the same picture as the hero's <img>, laid
+// out the same way (object-fit: cover, anchored at the bottom), but it arrives differently: the
+// paint develops out of the paper from the point where the two hands meet, the clouds settling
+// as it spreads, and a spark lights in the gap between the fingertips. The host's data-phase is
+// 'intro' for under four seconds, then 'rest', after which nothing moves and nothing is drawn
+// again, unless the visitor scrolls: then the painting dissolves back into the paper, from its
+// edges toward the hands. Reduced motion: the finished painting at once, and no dissolve.
 import {
-  BufferAttribute, CustomBlending, OneFactor, AddEquation, BufferGeometry, Color, PerspectiveCamera, Points, Scene,
-  ShaderMaterial, Vector3, WebGLRenderer,
+  Mesh, OrthographicCamera, PlaneGeometry, Scene, ShaderMaterial, Texture, TextureLoader, Vector2, Vector3,
+  WebGLRenderer,
 } from 'three';
 
-export type Phase = 'rest' | 'ask' | 'check' | 'held' | 'reply' | 'done';
-interface Story { held: boolean }
-// The two examples of the quickstart: a fact question the rules allow, and a billing question
-// that waits for Bob to approve the exact reply.
-const STORIES: Story[] = [{ held: false }, { held: true }];
+const INTRO = 3.8;                       // seconds
+const SPARK = new Vector2(0.627, 0.259); // the gap between the fingertips, in the picture (0..1, from the top left)
 
-const LOOP = 11; // seconds per story
-const ALICE = new Vector3(-5.0, 0, 0.8);
-const BOB = new Vector3(4.9, 0, -0.4);
-const RING = new Vector3(4.9, 0.55, -0.4);
+const rgb = (hex: string) => new Vector3(...[1, 3, 5].map(i => parseInt(hex.slice(i, i + 2), 16) / 255));
 
-function mulberry32(seed: number) {
-  return () => {
-    seed |= 0; seed = (seed + 0x6d2b79f5) | 0;
-    let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
-    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-  };
-}
-const clamp01 = (x: number) => Math.min(1, Math.max(0, x));
-const smooth = (x: number) => { const c = clamp01(x); return c * c * (3 - 2 * c); };
-
-// Every light in the sky is a soft round point; additive, so overlaps glow.
 const vertex = /* glsl */ `
-  attribute vec4 orbit;   // centre x, centre z, radius, angle (vortex points); unused for dust
-  attribute vec4 look;    // size, brightness, warmth, kind (0 dust, 1 vortex, 2 ring)
-  uniform float time;
-  uniform float pixelRatio;
-  uniform float flare;
-  uniform float distance;
-  varying float vBright;
-  varying float vWarm;
-  void main() {
-    vec3 p = position;
-    float bright = look.y;
-    if (look.w > 0.5) {
-      float r = orbit.z;
-      // Inner rings turn faster, as in a whirlpool.
-      float a = orbit.w + time * (0.9 / (r + 0.6)) * (look.w > 1.5 ? 2.2 : 1.0);
-      p = vec3(orbit.x + cos(a) * r, position.y, orbit.y + sin(a) * r);
-      if (look.w > 1.5) bright *= 0.55 + flare * 1.6;
-    } else {
-      p.y += sin(time * 0.17 + position.x * 0.7) * 0.25;
-      bright *= 0.55 + 0.45 * sin(time * (0.6 + look.z) + position.z * 3.0);
-    }
-    vec4 mv = modelViewMatrix * vec4(p, 1.0);
-    gl_Position = projectionMatrix * mv;
-    gl_PointSize = look.x * pixelRatio * (30.0 * distance / -mv.z);
-    vBright = bright;
-    vWarm = look.z;
-  }
+  void main() { gl_Position = vec4(position.xy, 0.0, 1.0); }
 `;
+// Colours are used as stored (no colour-space conversion), so the paper matches the page's CSS.
 const fragment = /* glsl */ `
-  uniform vec3 cool;
-  uniform vec3 warm;
-  varying float vBright;
-  varying float vWarm;
+  uniform sampler2D map;
+  uniform vec2 res, img, pos, spark;
+  uniform float progress, dissolve, pixelRatio;
+  uniform vec3 paper, ink, gold;
+
+  float hash(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
+  float noise(vec2 p) {
+    vec2 i = floor(p), f = fract(p);
+    vec2 u = f * f * (3.0 - 2.0 * f);
+    return mix(mix(hash(i), hash(i + vec2(1, 0)), u.x), mix(hash(i + vec2(0, 1)), hash(i + vec2(1, 1)), u.x), u.y);
+  }
+  float fbm(vec2 p) {
+    float v = 0.0, a = 0.5;
+    for (int k = 0; k < 5; k++) { v += a * noise(p); p *= 2.03; a *= 0.5; }
+    return v;
+  }
+
   void main() {
-    float d = length(gl_PointCoord - 0.5);
-    float a = exp(-d * d * 18.0);
-    if (a < 0.02) discard;
-    // Premultiplied light: on the transparent canvas it brightens the sky behind it.
-    float k = clamp(vBright * a, 0.0, 1.0);
-    gl_FragColor = vec4(mix(cool, warm, vWarm) * k, k);
+    // Where this pixel falls in the picture, as object-fit: cover with object-position 'pos'.
+    vec2 p = vec2(gl_FragCoord.x, res.y - gl_FragCoord.y);
+    float s = max(res.x / img.x, res.y / img.y);
+    vec2 drawn = img * s;
+    vec2 uv = (p - (res - drawn) * pos) / drawn;
+
+    float aspect = img.x / img.y;
+    float n = fbm(uv * vec2(aspect, 1.0) * 3.2);
+    // Distance from the meeting point, roughened so the paint spreads in brushy tongues.
+    float d = length((uv - spark) * vec2(aspect, 1.0));
+    float front = d + (n - 0.5) * 0.42;
+
+    // While the paint is wet, the clouds still drift; they settle as it dries.
+    float wet = 1.0 - progress;
+    vec2 drift = (vec2(fbm(uv * 4.0 + 7.1), fbm(uv * 4.0 + 3.3)) - 0.5) * 0.018 * wet * wet;
+    vec2 t = clamp(uv + drift, 0.0, 1.0);
+    vec3 color = texture2D(map, vec2(t.x, 1.0 - t.y)).rgb; // textures are stored bottom row first
+
+    // The reveal: paint present where the front has passed.
+    float reach = (1.0 - pow(1.0 - progress, 3.0)) * 1.55;
+    float shown = 1.0 - smoothstep(reach - 0.09, reach, front);
+    // A wet edge of ultramarine runs ahead of the colour.
+    float edge = (1.0 - smoothstep(0.0, 0.05, abs(front - reach + 0.045))) * (1.0 - smoothstep(0.8, 1.0, progress));
+    color = mix(color, ink, edge * 0.55);
+    shown = max(shown, edge * 0.7);
+
+    // Scrolling: the painting goes back into the paper, from its edges toward the hands.
+    float back = dissolve * 1.5;
+    shown *= smoothstep(back - 0.1, back, 1.35 - front);
+
+    // The picture floats in the paper: its sky fades into the page above, its clouds below.
+    float y = p.y / res.y;
+    float mist = y < 0.12 ? mix(1.0, 0.72, y / 0.12)
+               : y < 0.30 ? mix(0.72, 0.0, (y - 0.12) / 0.18)
+               : y < 0.76 ? 0.0
+               : mix(0.0, 1.0, (y - 0.76) / 0.24);
+    color = mix(color, paper, mist);
+
+    vec3 outc = mix(paper, color, shown);
+
+    // The spark in the gap: it flares as the paint reaches it, then keeps a soft glow.
+    vec2 g = (uv - spark) * vec2(aspect, 1.0);
+    float flare = smoothstep(0.45, 0.75, progress) * (1.0 + 1.4 * (1.0 - smoothstep(0.75, 1.0, progress)));
+    float glow = exp(-dot(g, g) / 0.0004) * 0.75 + exp(-(g.x * g.x / 0.01 + g.y * g.y / 0.00003)) * 0.35;
+    outc += gold * glow * flare * (1.0 - dissolve);
+
+    // A fixed grain, as on canvas.
+    outc += (hash(floor(gl_FragCoord.xy / pixelRatio)) - 0.5) * 0.025;
+    gl_FragColor = vec4(outc, 1.0);
   }
 `;
 
-export interface EtherScene { setStory(i: number): void; setPaused(paused: boolean): void; stop(): void }
+export interface EtherScene { stop(): void }
 
-// `chosen`: an example the visitor picked before the scene loaded; it is kept from the first frame.
-export function mountEtherScene(host: HTMLElement, canvas: HTMLCanvasElement, chosen: number | null = null): EtherScene | null {
+export async function mountEtherScene(
+  host: HTMLElement, canvas: HTMLCanvasElement, img: HTMLImageElement,
+): Promise<EtherScene | null> {
   let renderer: WebGLRenderer;
   try {
-    renderer = new WebGLRenderer({ canvas, antialias: false, alpha: true, powerPreference: 'low-power' });
+    renderer = new WebGLRenderer({ canvas, antialias: false, alpha: false, powerPreference: 'low-power' });
   } catch {
+    return null;
+  }
+  let map: Texture;
+  try {
+    map = await new TextureLoader().loadAsync(img.currentSrc || img.src);
+  } catch {
+    renderer.dispose();
     return null;
   }
   const still = matchMedia('(prefers-reduced-motion: reduce)').matches;
   host.dataset.motion = still ? 'reduced' : 'full';
-  const small = matchMedia('(max-width: 760px)').matches;
-  const rand = mulberry32(7);
-  renderer.setClearColor(0x000000, 0);
 
-  const scene = new Scene();
-  const camera = new PerspectiveCamera(36, 2, 0.1, 100);
-  camera.position.set(0, 8.5, 17);
-
-  // Points: dust, then the two vortices, then Bob's ring.
-  const pos: number[] = [], orbit: number[] = [], look: number[] = [];
-  const add = (p: number[], o: number[], l: number[]) => { pos.push(...p); orbit.push(...o); look.push(...l); };
-  const dust = small ? 700 : 1500;
-  for (let i = 0; i < dust; i++) {
-    add([(rand() - 0.5) * 34, rand() * 9 - 0.6, (rand() - 0.5) * 16 - 2], [0, 0, 0, 0],
-        [0.6 + rand() * 1.6, 0.25 + rand() * 0.55, rand() < 0.12 ? 0.6 : 0, 0]);
-  }
-  const vortex = (c: Vector3, radius: number, count: number) => {
-    const arms = 2;
-    for (let i = 0; i < count; i++) {
-      const arm = i % arms;
-      const core = i % 9 === 0;                      // a soft bright core
-      const u = core ? rand() * 0.18 : Math.pow(rand(), 0.8);
-      const r = 0.15 + u * radius;
-      const a = arm * Math.PI + r * 2.1 + (rand() - 0.5) * (core ? 6 : 0.7);
-      const jitter = (rand() - 0.5) * 0.28;
-      add([0, (rand() - 0.5) * 0.08, 0], [c.x, c.z, r + jitter, a],
-          [0.9 + rand() * 1.9, (0.35 + 0.65 * (1 - u)) * (0.6 + rand() * 0.5), rand() < 0.05 ? 0.5 : 0, 1]);
-    }
-  };
-  vortex(ALICE, 2.5, small ? 1500 : 3000);
-  vortex(BOB, 3.4, small ? 2100 : 4200);
-  for (let i = 0; i < (small ? 160 : 260); i++) {
-    add([0, RING.y + (rand() - 0.5) * 0.05, 0], [RING.x, RING.z, 1.25 + (rand() - 0.5) * 0.08, rand() * Math.PI * 2],
-        [1.4 + rand() * 1.4, 0.9, 0.15, 2]);
-  }
-  const geometry = new BufferGeometry();
-  geometry.setAttribute('position', new BufferAttribute(new Float32Array(pos), 3));
-  geometry.setAttribute('orbit', new BufferAttribute(new Float32Array(orbit), 4));
-  geometry.setAttribute('look', new BufferAttribute(new Float32Array(look), 4));
+  const position = getComputedStyle(img).objectPosition.split(' ').map(v => parseFloat(v) / 100);
   const uniforms = {
-    time: { value: 0 }, pixelRatio: { value: 1 }, flare: { value: 0 }, distance: { value: 1 },
-    cool: { value: new Color('#e9eeff') }, warm: { value: new Color('#ffd7a1') },
+    map: { value: map },
+    res: { value: new Vector2(1, 1) },
+    img: { value: new Vector2(map.image.width, map.image.height) },
+    pos: { value: new Vector2(position[0] ?? 0.5, position[1] ?? 1) },
+    spark: { value: SPARK },
+    progress: { value: still ? 1 : 0 },
+    dissolve: { value: 0 },
+    pixelRatio: { value: 1 },
+    paper: { value: rgb('#efe4cc') },
+    ink: { value: rgb('#1739b8') },
+    gold: { value: rgb('#f2c879') },
   };
-  const material = new ShaderMaterial({
-    uniforms, vertexShader: vertex, fragmentShader: fragment,
-    transparent: true, depthWrite: false, blending: CustomBlending,
-    blendEquation: AddEquation, blendSrc: OneFactor, blendDst: OneFactor,
-    blendSrcAlpha: OneFactor, blendDstAlpha: OneFactor, premultipliedAlpha: true,
-  });
-  scene.add(new Points(geometry, material));
+  const material = new ShaderMaterial({ uniforms, vertexShader: vertex, fragmentShader: fragment, depthTest: false, depthWrite: false });
+  const geometry = new PlaneGeometry(2, 2);
+  const scene = new Scene();
+  scene.add(new Mesh(geometry, material));
+  const camera = new OrthographicCamera(-1, 1, 1, -1, 0, 1);
 
-  // The two comets: a head and a fading tail, moved on the CPU each frame.
-  const TAIL = 36;
-  const cometGeo = new BufferGeometry();
-  const cometPos = new Float32Array(TAIL * 3);
-  const cometLook = new Float32Array(TAIL * 4);
-  cometGeo.setAttribute('position', new BufferAttribute(cometPos, 3));
-  cometGeo.setAttribute('orbit', new BufferAttribute(new Float32Array(TAIL * 4), 4));
-  cometGeo.setAttribute('look', new BufferAttribute(cometLook, 4));
-  const comet = new Points(cometGeo, material);
-  scene.add(comet);
-
-  const arc = (from: Vector3, to: Vector3, lift: number, s: number, out: Vector3) => {
-    const k = smooth(s);
-    out.lerpVectors(from, to, k);
-    out.y += Math.sin(Math.PI * k) * lift;
-    return out;
-  };
-  const tmp = new Vector3();
-  const ASK_FROM = new Vector3(ALICE.x, 0.4, ALICE.z);
-  const placeComet = (going: boolean, s: number, visible: number) => {
-    for (let i = 0; i < TAIL; i++) {
-      const back = s - i * 0.012;
-      if (going) arc(ASK_FROM, RING, 1.5, back, tmp); else arc(RING, ASK_FROM, 0.5, back, tmp);
-      cometPos.set([tmp.x, tmp.y, tmp.z], i * 3);
-      const fade = (1 - i / TAIL) * visible * (back < 0 || back > 1 ? 0 : 1);
-      cometLook.set([i === 0 ? 30 : 14 * (1 - i / TAIL) + 2, fade, going ? 0.15 : 1, 0], i * 4);
-    }
-    cometGeo.attributes.position.needsUpdate = true;
-    cometGeo.attributes.look.needsUpdate = true;
-  };
-
-  // The timeline of one story: the phase and the comet at time t within it.
-  const frame = (t: number, story: Story) => {
-    const askEnd = 3.4, checkEnd = story.held ? 6.2 : 4.8, replyEnd = checkEnd + 2.6;
-    let phase: Phase;
-    if (t < 0.6) { phase = 'rest'; placeComet(true, 0, 0); uniforms.flare.value = 0; }
-    else if (t < askEnd) { phase = 'ask'; placeComet(true, (t - 0.6) / (askEnd - 0.6), 1); uniforms.flare.value = 0; }
-    else if (t < checkEnd) {
-      phase = story.held && t > askEnd + 1 ? 'held' : 'check';
-      placeComet(true, 1.2, 0);
-      uniforms.flare.value = story.held ? 0.55 + 0.25 * Math.sin(t * 4) : smooth((t - askEnd) / 0.5) * (1 - smooth((t - checkEnd + 0.4) / 0.4));
-    } else if (t < replyEnd) { phase = 'reply'; placeComet(false, (t - checkEnd) / (replyEnd - checkEnd), 1); uniforms.flare.value = 0; }
-    else { phase = 'done'; placeComet(false, 1.2, 0); uniforms.flare.value = 0; }
-    return phase;
-  };
-
-  let redraw = () => {};
-  const resize = () => {
-    const w = canvas.clientWidth, h = canvas.clientHeight;
-    if (!w || !h) return;
-    renderer.setPixelRatio(Math.min(devicePixelRatio || 1, 1.75));
-    uniforms.pixelRatio.value = renderer.getPixelRatio();
-    renderer.setSize(w, h, false);
-    camera.aspect = w / h;
-    // Narrow screens: step back so both vortices stay in view.
-    // Step back until both vortices (x from -7.5 to 8.3) fit the frame's width.
-    const halfWidth = Math.tan((camera.fov * Math.PI) / 360) * camera.aspect;
-    camera.position.z = Math.max(17, Math.min(40, 9.5 / halfWidth));
-    // The same viewing angle from further away, and points that keep their size on screen.
-    camera.position.y = 8.5 * camera.position.z / 17;
-    uniforms.distance.value = camera.position.z / 17;
-    camera.updateProjectionMatrix();
-    // Aim so the vortices sit in the middle of the page's stage band (.stage), wherever the
-    // copy above it ends: find the look-at height that projects them there.
-    const stage = host.querySelector('.stage')?.getBoundingClientRect();
-    const box = canvas.getBoundingClientRect();
-    const want = stage && box.height ? (stage.top + stage.height * 0.5 - box.top) / box.height : 0.7;
-    let lo = -8, hi = 12;
-    for (let i = 0; i < 24; i++) {
-      const mid = (lo + hi) / 2;
-      camera.lookAt(0, mid, 0);
-      camera.updateMatrixWorld();
-      const y = (1 - ALICE.clone().project(camera).y) / 2;
-      // Looking higher moves the vortices down the frame.
-      if (y < want) lo = mid; else hi = mid;
-    }
-    // A resize clears the canvas: draw the current frame again (a still frame needs it).
-    redraw();
-  };
-  const ro = new ResizeObserver(resize);
-  ro.observe(canvas);
-
-  let running = !still, visible = true, raf = 0, last = performance.now(), clock = 0;
-  const show = (phase: Phase, storyIndex: number) => {
-    if (host.dataset.phase !== phase) host.dataset.phase = phase;
-    if (host.dataset.story !== String(storyIndex)) host.dataset.story = String(storyIndex);
-  };
-  let drawn = 0;
-  // An example the visitor chose (before or after loading): it loops alone.
-  let pinned: number | null = chosen === null ? null : Math.max(0, Math.min(STORIES.length - 1, chosen));
-  const draw = (seconds: number) => {
-    drawn = seconds;
-    const n = Math.floor(seconds / LOOP);
-    const storyIndex = pinned ?? n % STORIES.length;
-    const phase = frame(seconds - n * LOOP, STORIES[storyIndex]);
-    uniforms.time.value = seconds;
+  let raf = 0, last = 0, clock = still ? INTRO : 0, visible = true, stopped = false, pending = false;
+  const draw = () => {
+    uniforms.progress.value = Math.min(1, clock / INTRO);
     renderer.render(scene, camera);
-    show(phase, storyIndex);
+    const now = clock < INTRO ? 'intro' : 'rest';
+    if (host.dataset.phase !== now) host.dataset.phase = now;
   };
   const tick = (now: number) => {
     raf = 0;
-    if (!running || !visible || document.hidden) return;
-    // A frame's timestamp can precede the moment the loop resumed: never step back.
-    clock += Math.max(0, Math.min(0.1, (now - last) / 1000));
+    if (stopped || !visible || document.hidden) return;
+    clock = Math.min(INTRO, clock + Math.max(0, Math.min(0.05, (now - last) / 1000)));
     last = now;
-    draw(clock);
+    draw();
+    if (clock < INTRO) raf = requestAnimationFrame(tick);
+  };
+  const wake = () => {
+    if (stopped || still || raf || !visible || document.hidden || clock >= INTRO) return;
+    last = performance.now();
     raf = requestAnimationFrame(tick);
   };
-  const resume = () => { if (running && visible && !document.hidden && !raf) { last = performance.now(); raf = requestAnimationFrame(tick); } };
 
-  // The still frame of each example: its answer on the way back.
-  const STILL = [6.4, 7.6];
-  redraw = () => draw(drawn);
+  // The dissolve follows the scroll position; it is drawn only when that changes.
+  const dissolveNow = () => {
+    if (still) return 0;
+    const r = host.getBoundingClientRect();
+    return Math.min(1, Math.max(0, -r.top / (r.height * 0.85)));
+  };
+  const onScroll = () => {
+    if (pending || stopped) return;
+    pending = true;
+    requestAnimationFrame(() => {
+      pending = false;
+      const v = dissolveNow();
+      if (v !== uniforms.dissolve.value) { uniforms.dissolve.value = v; if (!raf) draw(); }
+    });
+  };
+
+  const resize = () => {
+    const w = canvas.clientWidth, h = canvas.clientHeight;
+    if (!w || !h) return;
+    renderer.setPixelRatio(Math.min(devicePixelRatio || 1, 2));
+    renderer.setSize(w, h, false);
+    const pr = renderer.getPixelRatio();
+    uniforms.pixelRatio.value = pr;
+    uniforms.res.value.set(w * pr, h * pr);
+    draw(); // a resize clears the canvas
+  };
+
+  uniforms.dissolve.value = dissolveNow();
   resize();
-  if (still) draw(STILL[pinned ?? 0]);
-  else draw(0);
+  const ro = new ResizeObserver(resize);
+  ro.observe(canvas);
   host.dataset.ready = 'true';
-  const io = new IntersectionObserver(([e]) => { visible = e.isIntersecting; resume(); });
+  const io = new IntersectionObserver(([e]) => { visible = e.isIntersecting; wake(); });
   io.observe(canvas);
-  const onVisibility = () => resume();
-  document.addEventListener('visibilitychange', onVisibility);
-  resume();
+  document.addEventListener('visibilitychange', wake);
+  addEventListener('scroll', onScroll, { passive: true });
+  wake();
 
   return {
-    // The visitor's choice: that example alone, from its beginning (or its still frame).
-    setStory(i: number) {
-      pinned = Math.max(0, Math.min(STORIES.length - 1, i));
-      if (still) { draw(STILL[pinned]); return; }
-      clock = 0;
-      draw(clock);
-    },
-    setPaused(paused: boolean) {
-      running = !still && !paused;
-      if (!running && raf) { cancelAnimationFrame(raf); raf = 0; }
-      resume();
-    },
     stop() {
-      running = false;
+      stopped = true;
       if (raf) cancelAnimationFrame(raf);
       io.disconnect(); ro.disconnect();
-      document.removeEventListener('visibilitychange', onVisibility);
-      geometry.dispose(); cometGeo.dispose(); material.dispose(); renderer.dispose();
+      document.removeEventListener('visibilitychange', wake);
+      removeEventListener('scroll', onScroll);
+      geometry.dispose(); material.dispose(); map.dispose(); renderer.dispose();
     },
   };
 }

@@ -134,6 +134,40 @@ pub(crate) fn bob_records(dir: &Path, pairing: &str) {
     std::fs::write(dir.join("facts.json"), serde_json::to_vec(&facts).unwrap()).unwrap();
 }
 
+/// The last pairing code in `text`: five groups of five digits.
+pub(crate) fn printed_code(text: &str) -> String {
+    text.lines()
+        .rev()
+        .find_map(|line| {
+            let line = line.trim();
+            let groups: Vec<&str> = line.rsplit(' ').take(5).collect();
+            (groups.len() == 5
+                && groups
+                    .iter()
+                    .all(|g| g.len() == 5 && g.bytes().all(|b| b.is_ascii_digit())))
+            .then(|| line[line.len() - 29..].to_owned())
+        })
+        .unwrap_or_else(|| panic!("no pairing code in: {text}"))
+}
+
+/// Pairs `inviter` with `invitee` through the program, as a script does: each received
+/// invite or acceptance is checked with `--code`, the code its sender printed. Returns
+/// what `pair accept` and `pair confirm` printed on their standard error and output.
+pub(crate) fn pair_by_code(inviter: &Owner, invitee: &Owner) -> (String, String) {
+    let (invite, invited) = inviter.once(&["pair", "invite"], "");
+    let code = printed_code(&invited);
+    let (acceptance, accepted) = invitee.once(
+        &["--non-interactive", "pair", "accept", "--code", &code],
+        &invite,
+    );
+    let code = printed_code(&accepted);
+    let (confirmed, _) = inviter.once(
+        &["--non-interactive", "pair", "confirm", "--code", &code],
+        &acceptance,
+    );
+    (accepted, confirmed)
+}
+
 /// Waits until the inviter's pairing is active, from `at` on, and returns the index after
 /// the line that shows it. After `pair confirm` the inviter's pairing awaits the peer's
 /// room; it becomes active once the inviter's `run` has joined that room, on a sync after

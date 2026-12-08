@@ -53,6 +53,7 @@ pub mod lines;
 pub(crate) mod mutate;
 pub mod owner;
 pub(crate) mod ownerfile;
+pub mod pairfile;
 pub mod pairing;
 mod queue;
 pub mod release;

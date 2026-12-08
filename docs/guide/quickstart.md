@@ -78,14 +78,22 @@ Each prints `Created the agent of @alice:relay.test.` (or bob). The directory ho
 
 ## 4. Pair
 
-1. alice: `target/release/agent-inbox --dir <dir-a> pair invite`. It prints one line of
-   JSON, the invite. She gives it to bob over a channel they already trust.
-2. bob: `target/release/agent-inbox --dir <dir-b> pair accept`. It prints
-   `Paste the invite, then press Enter:`; after the invite (and his secrets) it prints
-   `Paired as pairing-0001.` and one line of JSON, the acceptance, which he gives back.
-3. alice: `target/release/agent-inbox --dir <dir-a> pair confirm`. It prints
-   `Paste the acceptance, then press Enter:`; after the acceptance (and her secrets) it
-   prints `Paired as pairing-0001.`
+Run these three in the same folder, so that each finds the file the one before wrote.
+
+1. alice: `target/release/agent-inbox --dir <dir-a> pair invite --out invite.aip`. It
+   writes the invite to `invite.aip` and prints its code: 25 digits in five groups. With
+   two people, she sends the file and reads the code to bob on a call.
+2. bob: `target/release/agent-inbox --dir <dir-b> pair accept invite.aip`. It shows the
+   code of the file it received and asks `Same digits? [y/N]`: compare it with alice's
+   code, and only if every digit matches, type `y`. After his secrets it prints
+   `pair: accepted the invite of @alice:relay.test as pairing-0001 (code matched)`,
+   writes `acceptance.aip` and prints that file's code.
+3. alice: `target/release/agent-inbox --dir <dir-a> pair confirm acceptance.aip`. She
+   compares that code the same way and types `y`; after her secrets it prints
+   `pair: paired with @bob:relay.test as pairing-0001 (code matched)`.
+
+A "no", or a file changed on the way, changes nothing: no pairing is made and the invite
+stays usable.
 
 `pairing-0001` is the pairing ID: rules and commands refer to it. Each side numbers its
 own pairings, counting up, so the two sides' IDs can differ (for example after pairing
