@@ -2,9 +2,15 @@
 """Which CI jobs a pull request's changed files need (CI speed). Pull requests only:
 pushes to main, the daily run and manual runs always run everything.
 
-    git diff --name-only <base>...<head> | python3 -I scripts/ci-changes.py
+    python3 -I scripts/ci-changes.py --git <base> <head>    (what CI runs)
+    python3 -I scripts/ci-changes.py < paths                (one path per line)
 
-Prints `rust=true|false` and `website=true|false`, one per line (for $GITHUB_OUTPUT).
+With --git, the changed paths are `git diff --no-renames --name-only -z <base>...<head>`:
+without rename detection, a moved file counts at both its old and its new path, so
+moving a file out of one category is never seen only as an addition to another.
+Prints `rust=true|false` and `website=true|false`, one per line (for $GITHUB_OUTPUT),
+and the changed paths and the decision on standard error.
+
 A job is skipped only when EVERY changed file is in a list of files it cannot read; any
 other file, an empty list, or a file this script does not know, runs both. The lists are
 of files that cannot matter, never of files that do, so a new file runs everything until
@@ -23,6 +29,7 @@ it is added here on purpose.
 The repository checks, the secret scan, the dependency audit and acceptance always run.
 """
 import re
+import subprocess
 import sys
 
 CLI_DOCS = {"docs/cli.md", "docs/guide/quickstart.md", "docs/guide/agent-quickstart.md"}
@@ -59,8 +66,28 @@ def decide(paths):
     }
 
 
-def main():
-    paths = sys.stdin.read().splitlines()
+def changed_paths(base, head):
+    """Both sides of every change between base and head: no rename detection."""
+    out = subprocess.run(
+        ["git", "diff", "--no-renames", "--name-only", "-z", f"{base}...{head}"],
+        capture_output=True, check=True,
+    ).stdout
+    return [p.decode("utf-8", "surrogateescape") for p in out.split(b"\0") if p]
+
+
+def main(argv):
+    if argv[:1] == ["--git"]:
+        if len(argv) != 3 or not all(argv[1:]):
+            print("usage: ci-changes.py --git <base> <head>", file=sys.stderr)
+            return 2
+        paths = changed_paths(argv[1], argv[2])
+    elif not argv:
+        paths = sys.stdin.read().splitlines()
+    else:
+        print("usage: ci-changes.py [--git <base> <head>]", file=sys.stderr)
+        return 2
+    for p in paths:
+        print(f"changed: {p!r}", file=sys.stderr)
     result = decide(paths)
     for job in ("rust", "website"):
         print(f"{job}={'true' if result[job] else 'false'}")
@@ -71,4 +98,4 @@ def main():
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(main(sys.argv[1:]))

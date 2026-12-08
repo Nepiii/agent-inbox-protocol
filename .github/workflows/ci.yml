@@ -39,9 +39,8 @@ jobs:
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           if [ "$EVENT" = pull_request ]; then
-            git diff --name-only "$BASE...$HEAD_SHA" > "$RUNNER_TEMP/changed"
-            cat "$RUNNER_TEMP/changed"
-            python3 -I scripts/ci-changes.py < "$RUNNER_TEMP/changed" >> "$GITHUB_OUTPUT"
+            # Both paths of a move count (no rename detection; NUL-delimited).
+            python3 -I scripts/ci-changes.py --git "$BASE" "$HEAD_SHA" >> "$GITHUB_OUTPUT"
           else
             echo "ci changes: $EVENT: every job runs"
             printf 'rust=true\nwebsite=true\n' >> "$GITHUB_OUTPUT"
@@ -77,7 +76,7 @@ jobs:
           fail-on-severity: high
           comment-summary-in-pr: never
 
-  # Nothing is built for a pull request's exact head (acceptance) until this passed.
+  # Nothing is built (rust, website, either acceptance half) until this passed.
   audit:
     name: audit (Rust, Python and npm locks; fails closed)
     runs-on: ubuntu-latest
@@ -98,8 +97,9 @@ jobs:
 
   rust:
     name: rust (agent build and tests, documented command line, notices)
-    needs: changes
-    if: needs.changes.outputs.rust == 'true'
+    needs: [changes, audit]
+    # Built only after the dependency audit passed; skipped when it failed, which fails ci.
+    if: needs.changes.outputs.rust == 'true' && needs.audit.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -149,8 +149,9 @@ jobs:
 
   website:
     name: website (audited offline npm install, build, browser checks)
-    needs: changes
-    if: needs.changes.outputs.website == 'true'
+    needs: [changes, audit]
+    # Built only after the dependency audit passed; skipped when it failed, which fails ci.
+    if: needs.changes.outputs.website == 'true' && needs.audit.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -170,7 +171,9 @@ jobs:
         run: scripts/site-build.sh --controls-elsewhere
 
   # The browser check's negative controls (scripts/site-browser-controls.sh), at the same
-  # commit as the website job and whenever it runs; ci requires both.
+  # commit as the website job and whenever it is needed; ci requires both. It installs and
+  # builds no audited dependency (the pinned Python, the runner's Chrome, synthetic pages),
+  # so it does not wait for the audit.
   website-controls:
     name: website-controls (the browser check's negative controls)
     needs: changes
