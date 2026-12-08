@@ -17,7 +17,7 @@ right.
 | Test relay on Tuwunel 2.1.0 | **Merged** (#54, PR #56), independently reviewed at `2306451` |
 | Test relay sandboxed, with no route out; two-machine setup documented | **Merged** (#47, common part, PR #59), independently reviewed at `755575b` |
 | End-to-end pilot acceptance (issue #7) | **Independently verified** at `0efd9f7`, through the program, with synthetic data on the local test relay |
-| Two-machine pilot (#48) | TODO(release): the result, only from its independently checked evidence |
+| Two-machine pilot (#48) | TODO(release): the result as the pilot's operator reported it on #48, stated as an attributed report that has not been independently checked (as the release notes do); an independently checked two-owner pilot follows the release |
 | Release | **TODO(release): the tag**, for the local pilot ([install](../install.md)) |
 
 What has been verified, all with synthetic accounts and content on a local relay bound to

@@ -181,4 +181,4 @@ An AI agent can ask in alice's place through the MCP bridge, within grants she m
 
 Only the local pilot: one machine, the loopback relay, synthetic data, and the program
 run as above. Nothing here has been verified with real data or another relay; for several
-machines, TODO(release): what #48's checked evidence shows. See the [limits page](limits.md).
+machines, TODO(release): the #48 result as an attributed operator report, not independently checked. See the [limits page](limits.md).
