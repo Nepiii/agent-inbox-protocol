@@ -64,13 +64,27 @@ pub struct Unsafe {
 /// checked through its own descriptor. So the file checked is the one below the
 /// directories checked: none of them is looked up again by name.
 pub fn check_program(path: &Path, me: u32) -> Result<(), Unsafe> {
-    check_program_below(path, me, None)
+    check_path_below(path, me, None, true)
+}
+
+/// [`check_program`]'s walk for a directory: `path` and every directory above it, from
+/// `/` down, owned by `me` or root and writable by nobody else. connect's advice gives a
+/// line to copy into `~/.local/bin` only when the home directory passes this, since a
+/// private folder in a home that others may write is not private.
+pub fn check_directory(path: &Path, me: u32) -> Result<(), Unsafe> {
+    check_path_below(path, me, None, false)
+}
+
+/// [`check_program`] for tests: the directories checked from `top` down only.
+#[cfg(test)]
+fn check_program_below(path: &Path, me: u32, top: Option<&Path>) -> Result<(), Unsafe> {
+    check_path_below(path, me, top, true)
 }
 
 /// [`check_program`], with the directories checked from `top` down only (tests build their
 /// chains inside a private directory); `None` checks every directory from `/`. The walk
 /// itself always starts at `/`.
-fn check_program_below(path: &Path, me: u32, top: Option<&Path>) -> Result<(), Unsafe> {
+fn check_path_below(path: &Path, me: u32, top: Option<&Path>, file: bool) -> Result<(), Unsafe> {
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::os::unix::ffi::OsStrExt;
     let fail = |at: &Path, why| Unsafe {
@@ -173,6 +187,16 @@ fn check_program_below(path: &Path, me: u32, top: Option<&Path>) -> Result<(), U
     let mut parent = open(None, std::ffi::OsStr::new("/"), true, root)?;
     check_dir(&parent, root)?;
     let mut at = PathBuf::from("/");
+    if !file {
+        // A directory: every component is one, each checked as the ones above it.
+        for name in &names {
+            at.push(name);
+            let fd = open(Some(&parent), name, true, &at)?;
+            check_dir(&fd, &at)?;
+            parent = fd;
+        }
+        return Ok(());
+    }
     let Some((last, dirs)) = names.split_last() else {
         return Err(fail(path, "it is not a regular file"));
     };
@@ -837,6 +861,24 @@ mod tests {
             check(Path::new("bin/agent-inbox")).unwrap_err().why,
             "it is not an absolute path"
         );
+        // A directory chain: the private scratch passes from its top; one that others may
+        // write in is named.
+        assert_eq!(check_path_below(&bin, me(), Some(&root), false), Ok(()));
+        set(&bin, 0o775);
+        assert_eq!(
+            check_path_below(&bin.join(".."), me(), Some(&root), false)
+                .unwrap_err()
+                .why,
+            "it is not a resolved path"
+        );
+        assert_eq!(
+            check_path_below(&bin, me(), Some(&root), false).unwrap_err(),
+            Unsafe {
+                at: bin.clone(),
+                why: "its group or others may write in it"
+            }
+        );
+        set(&bin, 0o755);
         // The whole chain, up to /: on Linux the system's temporary directory is shared
         // (/tmp), so it fails there. (On macOS it is the user's own, private directory.)
         #[cfg(target_os = "linux")]
