@@ -1,8 +1,11 @@
 # Decision 002: onboarding a person, the CLI half
 
-Status: **proposed**. Design before code, for review by review-security (pairing trust)
-and the Product Lead. build-web owns the docs half and evaluation 006. Synthetic data
-only.
+Status: **accepted and built.** It was reviewed by review-security (pairing trust) and
+the Product Lead before any code, then built in #152 (PR A), #153 (PR B), #154 and #155
+(PR C, split). Sections 1 to 7 are the design as agreed; section 8 lists where the built
+program differs. The transcripts are illustrations: the exact printed text is in
+`docs/cli.md` and the guide, which the tests keep in step with the program. build-web
+owns the docs half and evaluation 006. Synthetic data only.
 
 ## 1. The problem
 
@@ -387,3 +390,22 @@ For the setup PR:
 
 Each PR updates `docs/cli.md`; build-web's guide follows them, and evaluation 006
 measures the result.
+
+## 8. As built
+
+- **PR A (#152):** `approve <n>` and `refuse <n>`, as in section 4.
+- **PR B (#153):** pair files and the 25-digit transaction code, with `--code` and
+  `--trust-channel`, as in 3a to 3c, with golden vectors. One success line differs from
+  section 5. Accepting names the pairing, as confirming does:
+  `pair: accepted the invite of <user ID> as pairing-NNNN (code matched)`.
+- **PR C** was split into two:
+  - **#154, `status`.** It differs from section 5: it asks no secret and does not open the
+    store. It reads the inbox's `config.json` and `state.json` (the pairings and their
+    states; public pins only, no secret), takes no lock, and asks the relay for
+    `/versions`. So it cannot report whether the store opens; a wrong passphrase shows
+    when `run` starts.
+  - **#155, `setup`.** As in section 2. Its next step suggests
+    `pair invite --minutes 30` (time to send the file and make the call); the default
+    expiry stays 60 minutes.
+- Evaluation 006 (build-web) followed the guide against #155 with no retries; its wording
+  notes are a separate follow-up.
