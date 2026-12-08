@@ -4801,6 +4801,10 @@ mod tests {
                 };
                 a.extend(modes.iter().map(|m| (*m).to_owned()));
                 a.extend(c.path.iter().map(|w| (*w).to_owned()));
+                // A required operand (not shown in brackets): connect's harness.
+                if c.operand.is_some_and(|op| !op.starts_with('[')) {
+                    a.push("claude".into());
+                }
                 for o in with {
                     a.push(o.flag.into());
                     if o.value.is_some() {
@@ -4810,12 +4814,12 @@ mod tests {
                 a
             };
             let required: Vec<&CliOption> = c.options.iter().filter(|o| o.required).collect();
-            // --code and --trust-channel exclude each other: each is tried with the rest,
-            // and both together are refused.
+            // --code and --trust-channel exclude each other, as do --agent and
+            // --agent-endpoint: each is tried with the rest, and both together are refused.
             let every: Vec<&CliOption> = c
                 .options
                 .iter()
-                .filter(|o| o.flag != "--trust-channel")
+                .filter(|o| o.flag != "--trust-channel" && o.flag != "--agent")
                 .collect();
             assert!(parse(&base(&required, &[])).is_ok(), "{:?}", c.path);
             assert!(parse(&base(&every, &[])).is_ok(), "{:?}", c.path);
@@ -4823,6 +4827,17 @@ mod tests {
                 let trusting: Vec<&CliOption> =
                     c.options.iter().filter(|o| o.flag != "--code").collect();
                 assert!(parse(&base(&trusting, &[])).is_ok(), "{:?}", c.path);
+                let both: Vec<&CliOption> = c.options.iter().collect();
+                let e = parse(&base(&both, &[])).unwrap_err();
+                assert!(e.0.contains("not both"), "{:?}: {}", c.path, e.0);
+            }
+            if c.options.iter().any(|o| o.flag == "--agent") {
+                let in_inbox: Vec<&CliOption> = c
+                    .options
+                    .iter()
+                    .filter(|o| o.flag != "--agent-endpoint")
+                    .collect();
+                assert!(parse(&base(&in_inbox, &[])).is_ok(), "{:?}", c.path);
                 let both: Vec<&CliOption> = c.options.iter().collect();
                 let e = parse(&base(&both, &[])).unwrap_err();
                 assert!(e.0.contains("not both"), "{:?}: {}", c.path, e.0);
