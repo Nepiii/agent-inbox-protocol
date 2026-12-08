@@ -60,5 +60,8 @@ python3 -I "$here/dependency_audit_test.py" || fail=1
 # The relay forwarder's port file: a fresh private file, never an existing one reused.
 python3 -I "$here/relay-forward-test.py" || fail=1
 
+# CI: which jobs a pull request's files need.
+python3 -I "$here/ci-changes-test.py" > /dev/null || { python3 -I "$here/ci-changes-test.py"; fail=1; }
+
 [ "$fail" -eq 0 ] && echo "ci-check: all repository checks passed"
 exit "$fail"
