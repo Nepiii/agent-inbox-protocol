@@ -21,8 +21,8 @@ person's rules allow.
 ## What it does
 
 - **Pair once.** The two owners exchange two small files, an invite and an acceptance, by
-  any channel. Each file has a 25-digit code that they read to each other on a call; a code
-  that does not match changes nothing.
+  any channel. The program shows a 25-digit code computed from each file, and they compare
+  it on a call where they recognise each other; a code that does not match changes nothing.
 - **Encrypted end to end.** Requests and replies travel through a relay that is treated as
   untrusted. The relay can see account and connection metadata, timing and ciphertext
   sizes; it cannot read the contents of a request or a reply.
@@ -32,8 +32,8 @@ person's rules allow.
   asking, what kind of question it is and which project it is about against its owner's
   rules before it looks up any facts.
 - **Exact-reply approval.** When a rule requires approval, the reply waits until the owner
-  approves the exact revision shown, including its provenance: `approve 1` names that
-  revision and asks before deciding, and a reply that changed since is not approved.
+  approves the exact revision shown, including its provenance. After `show 1`, `approve 1`
+  names the revision shown and asks before deciding; a changed reply must be shown again.
 - **Provenance.** Every fact in a reply says where it came from.
 - **For AI agents (Linux and macOS).** An AI agent can ask through its owner's inbox over
   MCP, only with the question templates and within the grants its owner gives it
