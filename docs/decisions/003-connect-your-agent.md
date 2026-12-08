@@ -114,8 +114,8 @@ what the harness runs, including any process running as the person. So `connect`
 - requires every directory from `/` to it, and every link on the way, to be owned by root
   or the caller, with no write permission for group or others (sticky directories
   included: `/tmp` and other shared roots are refused), and no access-control entry that
-  allows anyone else (as `run --agent-endpoint` already checks on macOS, and the Linux
-  equivalent where ACLs are present);
+  allows anyone else. On macOS this is the check `run --agent-endpoint` already makes; on
+  Linux, POSIX ACLs are checked too where the file system has them (new code);
 - refuses a path whose text cannot be printed as one safe shell word: not text, a control
   character, or a newline. It refuses without printing a substitute line to copy.
 
