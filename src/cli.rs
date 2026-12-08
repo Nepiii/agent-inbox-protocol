@@ -1180,7 +1180,7 @@ pub fn connect(
     }
     if !dir.join("config.json").is_file() {
         return fail(format!(
-            "no inbox at {}: create one with setup",
+            "no inbox in this folder ({}): cd to your inbox's folder, or create one with setup",
             inert(&dir.to_string_lossy())
         ));
     }
@@ -1210,14 +1210,18 @@ pub fn connect(
             inert(&unsafe_.at.to_string_lossy()),
             unsafe_.why
         );
-        if let Some(word) = shell_word(&program) {
-            text.push_str(&format!(
-                "\nInstall it at a private place of yours first, then connect with that copy, for example:\n  mkdir -p ~/.local/bin && install -m 755 {word} ~/.local/bin/agent-inbox\n  ~/.local/bin/agent-inbox --dir . connect {}",
-                match harness {
-                    Harness::Claude => "claude",
-                    Harness::Codex => "codex --user-wide",
-                }
-            ));
+        let home = std::env::var_os("HOME").and_then(|h| std::fs::canonicalize(h).ok());
+        let at_is_mine = std::fs::symlink_metadata(&unsafe_.at)
+            .is_ok_and(|m| std::os::unix::fs::MetadataExt::uid(&m) == me);
+        let again = match harness {
+            Harness::Claude => "claude",
+            Harness::Codex => "codex --user-wide",
+        };
+        if let Some(advice) =
+            private_copy_advice(&program, &unsafe_, home.as_deref(), at_is_mine, again)
+        {
+            text.push('\n');
+            text.push_str(&advice);
         }
         return fail(text);
     }
@@ -1229,6 +1233,41 @@ pub fn connect(
     let lines = connect::lines(harness, user_wide, &program_word, &socket_word, me, &found)
         .ok_or_else(|| Failure::refused("connect codex needs --user-wide"))?;
     Ok((lines, answered))
+}
+
+/// What `connect` advises when the program's path is refused (evaluation 007): to install a
+/// private copy in `~/.local/bin`, made private first (under umask 002 a new folder is
+/// group-writable); or, when the refused program already is that copy, to take group and
+/// other write off the part that failed, if it is the caller's own and inside `home`. No
+/// advice when neither applies (another owner, an access-control entry, a path that cannot
+/// be printed): the refusal says what failed.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn private_copy_advice(
+    program: &Path,
+    refused: &crate::connect::Unsafe,
+    home: Option<&Path>,
+    at_is_mine: bool,
+    again: &str,
+) -> Option<String> {
+    let copy = home.map(|h| h.join(".local/bin/agent-inbox"));
+    if copy.as_deref() != Some(program) {
+        let word = shell_word(program)?;
+        return Some(format!(
+            "Install it at a private place of yours first, then connect with that copy:\n  mkdir -p ~/.local/bin && chmod go-w ~/.local ~/.local/bin\n  install -m 755 {word} ~/.local/bin/agent-inbox\n  ~/.local/bin/agent-inbox --dir . connect {again}"
+        ));
+    }
+    let by_mode = matches!(
+        refused.why,
+        "its group or others may write in it" | "its group or others may write it"
+    );
+    let home = home?;
+    if !(by_mode && at_is_mine && refused.at.starts_with(home)) {
+        return None;
+    }
+    let at = shell_word(&refused.at)?;
+    Some(format!(
+        "This is already your private copy: take group and other write off that part, then connect again:\n  chmod go-w {at}\n  ~/.local/bin/agent-inbox --dir . connect {again}"
+    ))
 }
 
 /// A path as one shell word, quoted when it needs to be; `None` for a path that cannot
@@ -3695,6 +3734,74 @@ pub fn parse(args: &[String]) -> Result<(PathBuf, Invocation, Mode), Failure> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// connect's advice for a refused program path (evaluation 007): install a private copy,
+    /// made private first; once it is that copy, take group/other write off the part that
+    /// failed; never an install of the copy onto itself; nothing for what chmod cannot fix.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn connect_advice_never_loops() {
+        use crate::connect::Unsafe;
+        let home = Path::new("/home/alice");
+        let refused = |at: &str, why| Unsafe {
+            at: PathBuf::from(at),
+            why,
+        };
+        let checkout = Path::new("/home/alice/aip-pilot/target/release/agent-inbox");
+        let advice = private_copy_advice(
+            checkout,
+            &refused(
+                "/home/alice/aip-pilot",
+                "its group or others may write in it",
+            ),
+            Some(home),
+            true,
+            "claude",
+        )
+        .unwrap();
+        assert_eq!(
+            advice,
+            "Install it at a private place of yours first, then connect with that copy:\n  mkdir -p ~/.local/bin && chmod go-w ~/.local ~/.local/bin\n  install -m 755 /home/alice/aip-pilot/target/release/agent-inbox ~/.local/bin/agent-inbox\n  ~/.local/bin/agent-inbox --dir . connect claude"
+        );
+        let copy = Path::new("/home/alice/.local/bin/agent-inbox");
+        let advice = private_copy_advice(
+            copy,
+            &refused(
+                "/home/alice/.local/bin",
+                "its group or others may write in it",
+            ),
+            Some(home),
+            true,
+            "codex --user-wide",
+        )
+        .unwrap();
+        assert_eq!(
+            advice,
+            "This is already your private copy: take group and other write off that part, then connect again:\n  chmod go-w /home/alice/.local/bin\n  ~/.local/bin/agent-inbox --dir . connect codex --user-wide"
+        );
+        assert!(!advice.contains("install"));
+        // Nothing chmod by the caller fixes: an access-control entry, another owner's
+        // directory, or a directory outside the home.
+        for (at, why, mine) in [
+            (
+                "/home/alice/.local/bin",
+                "an access-control entry lets someone else write in it",
+                true,
+            ),
+            (
+                "/home/alice/.local/bin",
+                "its group or others may write in it",
+                false,
+            ),
+            ("/home", "its group or others may write in it", true),
+        ] {
+            assert_eq!(
+                private_copy_advice(copy, &refused(at, why), Some(home), mine, "claude"),
+                None,
+                "{at} {why}"
+            );
+        }
+    }
 
     /// A machine-channel request with a repeated key is malformed (5.1 L4; the typed
     /// request refuses a repeated field).
