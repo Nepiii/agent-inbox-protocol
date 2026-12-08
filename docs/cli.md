@@ -436,14 +436,17 @@ directory and writing the harness's configuration by hand:
     must be a regular file its owner can run, owned by you or root, that nobody else may
     write (mode bits and access-control entries), in directories owned by you or root
     that nobody else may write in (so `/tmp` and other shared directories are refused).
+    It is checked from `/` down, each directory opened through the one above it and never
+    through a link, so the file checked is the one in the directories checked.
     Otherwise `connect` prints nothing to run, says which part failed, and shows how to
     install a private copy. This is a check at that moment: whoever can replace the file
     later changes what the harness runs.
   - **the endpoint**: one grants listing through `<inbox>/agent/inbox.sock`, as the bridge
-    asks it, with the process behind the socket checked to run as you, 5 seconds in all,
+    asks it, with the process behind the socket checked to run as you, 5 seconds in all
+    (connecting included),
     and the answer checked to be a grants listing (an empty one counts). The listing
     changes nothing and is not printed. The first line says
-    `connect: your inbox's agent endpoint answers (run --agent is serving it).`, or
+    `connect: your inbox's agent endpoint answers.` (it shows that a process running as you answered a grants listing on that socket, not which program it is), or
     `connect: your inbox's agent endpoint did not answer: <reason>.`. In the second case
     the lines that follow are marked as instructions, not a verified connection, and it
     exits 1.

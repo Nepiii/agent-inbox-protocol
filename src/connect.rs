@@ -58,13 +58,21 @@ pub struct Unsafe {
 /// Checks the program at `path`, which must be absolute and fully resolved, for a
 /// harness to keep and run as the user `me`. It is a check at this moment: whoever can
 /// replace the file later changes what the harness runs.
+///
+/// The path is walked from `/` down, each step opened through the descriptor of the
+/// directory above it and never through a link (`openat`, `O_NOFOLLOW`), and each step is
+/// checked through its own descriptor. So the file checked is the one below the
+/// directories checked: none of them is looked up again by name.
 pub fn check_program(path: &Path, me: u32) -> Result<(), Unsafe> {
     check_program_below(path, me, None)
 }
 
-/// [`check_program`], with the directories checked up to `top` only (tests build their
-/// chains inside a private directory); `None` checks every directory up to `/`.
+/// [`check_program`], with the directories checked from `top` down only (tests build their
+/// chains inside a private directory); `None` checks every directory from `/`. The walk
+/// itself always starts at `/`.
 fn check_program_below(path: &Path, me: u32, top: Option<&Path>) -> Result<(), Unsafe> {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
     let fail = |at: &Path, why| Unsafe {
         at: at.to_owned(),
         why,
@@ -79,67 +87,134 @@ fn check_program_below(path: &Path, me: u32, top: Option<&Path>) -> Result<(), U
         }
         Some(_) => {}
     }
-    let file = std::fs::symlink_metadata(path).map_err(|_| fail(path, "it cannot be read"))?;
-    if !file.file_type().is_file() {
-        return Err(fail(path, "it is not a regular file"));
-    }
-    if file.uid() != me && file.uid() != 0 {
-        return Err(fail(path, "it belongs to another user"));
-    }
-    if file.mode() & 0o100 == 0 {
-        return Err(fail(path, "its owner cannot run it"));
-    }
-    if file.mode() & 0o022 != 0 {
-        return Err(fail(path, "its group or others may write it"));
-    }
-    if others_may_write(path, false, me) {
-        return Err(fail(
-            path,
-            "an access-control entry lets someone else write it",
-        ));
-    }
-    for dir in path.ancestors().skip(1) {
-        if top.is_some_and(|top| !dir.starts_with(top)) {
-            break;
+    let names: Vec<&std::ffi::OsStr> = path
+        .components()
+        .filter_map(|c| match c {
+            std::path::Component::Normal(name) => Some(Ok(name)),
+            std::path::Component::RootDir => None,
+            _ => Some(Err(())),
+        })
+        .collect::<Result<_, _>>()
+        .map_err(|_| fail(path, "it is not a resolved path"))?;
+    let open = |parent: Option<&OwnedFd>, name: &std::ffi::OsStr, dir: bool, at: &Path| {
+        let c = std::ffi::CString::new(name.as_bytes())
+            .map_err(|_| fail(at, "its path holds a NUL"))?;
+        let flags = libc::O_RDONLY
+            | libc::O_NOFOLLOW
+            | libc::O_CLOEXEC
+            | if dir { libc::O_DIRECTORY } else { 0 };
+        // SAFETY: `c` is NUL-terminated, and `parent`'s descriptor is open while borrowed.
+        let raw = unsafe {
+            match parent {
+                Some(parent) => libc::openat(parent.as_raw_fd(), c.as_ptr(), flags),
+                None => libc::open(c.as_ptr(), flags),
+            }
+        };
+        if raw < 0 {
+            let error = std::io::Error::last_os_error().raw_os_error();
+            // Which it is, by the entry itself, not followed (a link opened with
+            // O_DIRECTORY | O_NOFOLLOW fails with ENOTDIR on Linux, ELOOP elsewhere).
+            // SAFETY: a zeroed stat is a valid value; `c` is NUL-terminated and `parent`
+            // is open while borrowed.
+            let mut st: libc::stat = unsafe { std::mem::zeroed() };
+            let linked = unsafe {
+                libc::fstatat(
+                    parent.map_or(libc::AT_FDCWD, |p| p.as_raw_fd()),
+                    c.as_ptr(),
+                    &mut st,
+                    libc::AT_SYMLINK_NOFOLLOW,
+                ) == 0
+                    && st.st_mode & libc::S_IFMT == libc::S_IFLNK
+            };
+            return Err(match error {
+                _ if linked => fail(at, "it is a link"),
+                Some(libc::ELOOP) => fail(at, "it is a link"),
+                Some(libc::ENOTDIR) => fail(at, "it is not a directory"),
+                _ => fail(at, "it cannot be opened"),
+            });
         }
-        let meta = std::fs::symlink_metadata(dir).map_err(|_| fail(dir, "it cannot be read"))?;
-        if meta.file_type().is_symlink() {
-            return Err(fail(dir, "it is a link"));
+        // SAFETY: `raw` was just opened here and is owned by nothing else.
+        Ok(unsafe { OwnedFd::from_raw_fd(raw) })
+    };
+    let meta = |fd: &OwnedFd, at: &Path| {
+        fd.try_clone()
+            .map(std::fs::File::from)
+            .and_then(|f| f.metadata())
+            .map_err(|_| fail(at, "it cannot be read"))
+    };
+    let checked = |at: &Path| top.is_none_or(|top| at.starts_with(top));
+    let check_dir = |fd: &OwnedFd, at: &Path| -> Result<(), Unsafe> {
+        if !checked(at) {
+            return Ok(());
         }
-        if !meta.is_dir() {
-            return Err(fail(dir, "it is not a directory"));
+        let m = meta(fd, at)?;
+        if !m.is_dir() {
+            return Err(fail(at, "it is not a directory"));
         }
-        if meta.uid() != me && meta.uid() != 0 {
-            return Err(fail(dir, "it belongs to another user"));
+        if m.uid() != me && m.uid() != 0 {
+            return Err(fail(at, "it belongs to another user"));
         }
         // Sticky shared directories (/tmp) are refused too: anyone may add to them.
-        if meta.mode() & 0o022 != 0 {
-            return Err(fail(dir, "its group or others may write in it"));
+        if m.mode() & 0o022 != 0 {
+            return Err(fail(at, "its group or others may write in it"));
         }
-        if others_may_write(dir, true, me) {
+        if others_may_write(fd, me) {
             return Err(fail(
-                dir,
+                at,
                 "an access-control entry lets someone else write in it",
             ));
         }
+        Ok(())
+    };
+    let root = Path::new("/");
+    let mut parent = open(None, std::ffi::OsStr::new("/"), true, root)?;
+    check_dir(&parent, root)?;
+    let mut at = PathBuf::from("/");
+    let Some((last, dirs)) = names.split_last() else {
+        return Err(fail(path, "it is not a regular file"));
+    };
+    for name in dirs {
+        at.push(name);
+        let fd = open(Some(&parent), name, true, &at)?;
+        check_dir(&fd, &at)?;
+        parent = fd;
+    }
+    at.push(last);
+    let file = open(Some(&parent), last, false, &at)?;
+    let m = meta(&file, &at)?;
+    if !m.file_type().is_file() {
+        return Err(fail(&at, "it is not a regular file"));
+    }
+    if m.uid() != me && m.uid() != 0 {
+        return Err(fail(&at, "it belongs to another user"));
+    }
+    if m.mode() & 0o100 == 0 {
+        return Err(fail(&at, "its owner cannot run it"));
+    }
+    if m.mode() & 0o022 != 0 {
+        return Err(fail(&at, "its group or others may write it"));
+    }
+    if others_may_write(&file, me) {
+        return Err(fail(
+            &at,
+            "an access-control entry lets someone else write it",
+        ));
     }
     Ok(())
 }
 
-/// Linux: whether the POSIX access-control list of `path` (not following a link) has a
-/// named user other than `me` or root, or a named group, with write permission. A list
-/// that cannot be read is taken as letting others write (refused, not assumed safe).
+/// Linux: whether the POSIX access-control list of the open file `fd` has a named user
+/// other than `me` or root, or a named group, with write permission. A list that cannot be
+/// read is taken as letting others write (refused, not assumed safe).
 #[cfg(target_os = "linux")]
-fn others_may_write(path: &Path, _dir: bool, me: u32) -> bool {
-    use std::os::unix::ffi::OsStrExt;
-    let Ok(name) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
-        return true;
-    };
+fn others_may_write(fd: &std::os::fd::OwnedFd, me: u32) -> bool {
+    use std::os::fd::AsRawFd;
     let mut buf = vec![0u8; 64 * 1024];
-    // SAFETY: both names are NUL-terminated, and `buf` is valid for writes of its length.
+    // SAFETY: the name is NUL-terminated, `buf` is valid for writes of its length, and the
+    // descriptor is open while borrowed.
     let read = unsafe {
-        libc::lgetxattr(
-            name.as_ptr(),
+        libc::fgetxattr(
+            fd.as_raw_fd(),
             c"system.posix_acl_access".as_ptr(),
             buf.as_mut_ptr().cast(),
             buf.len(),
@@ -178,28 +253,12 @@ fn posix_acl_lets_others_write(data: &[u8], me: u32) -> bool {
     })
 }
 
-/// macOS: whether the extended access-control list of `path` (opened without following
-/// a link) has any entry other than a deny, as the store and endpoint directories are
-/// checked. A list that cannot be read is taken as letting others write.
+/// macOS: whether the extended access-control list of the open file `fd` has any entry
+/// other than a deny, as the store and endpoint directories are checked. A list that
+/// cannot be read is taken as letting others write.
 #[cfg(target_os = "macos")]
-fn others_may_write(path: &Path, dir: bool, _me: u32) -> bool {
-    use std::os::fd::{FromRawFd, OwnedFd};
-    use std::os::unix::ffi::OsStrExt;
-    let Ok(name) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
-        return true;
-    };
-    let flags = libc::O_RDONLY
-        | libc::O_NOFOLLOW
-        | libc::O_CLOEXEC
-        | if dir { libc::O_DIRECTORY } else { 0 };
-    // SAFETY: `name` is NUL-terminated; the descriptor returned is owned below.
-    let raw = unsafe { libc::open(name.as_ptr(), flags) };
-    if raw < 0 {
-        return true;
-    }
-    // SAFETY: `raw` was just opened here and is owned by nothing else.
-    let fd = unsafe { OwnedFd::from_raw_fd(raw) };
-    crate::storedir::only_denies(&fd).is_err()
+fn others_may_write(fd: &std::os::fd::OwnedFd, _me: u32) -> bool {
+    crate::storedir::only_denies(fd).is_err()
 }
 
 /// What [`probe`] found.
@@ -217,7 +276,6 @@ pub enum Probe {
 /// answer to this request, in the grants-list shape (an empty list counts). The listing
 /// changes nothing, and its content is discarded.
 pub fn probe(socket: &Path, me: u32, budget: Duration) -> Probe {
-    use std::os::unix::net::UnixStream;
     use Probe::DidNotAnswer;
     let deadline = Instant::now() + budget;
     let left = || {
@@ -225,26 +283,38 @@ pub fn probe(socket: &Path, me: u32, budget: Duration) -> Probe {
             .checked_duration_since(Instant::now())
             .filter(|d| !d.is_zero())
     };
-    let mut stream = match UnixStream::connect(socket) {
+    let mut stream = match connect_within(socket, deadline) {
         Ok(stream) => stream,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return DidNotAnswer("there is no endpoint socket: run --agent is not running")
-        }
-        Err(_) => return DidNotAnswer("nothing accepted a connection on the endpoint socket"),
+        Err(why) => return DidNotAnswer(why),
     };
     match crate::endpoint::peer_uid(&stream) {
         Ok(uid) if uid == me => {}
         _ => return DidNotAnswer("the process behind the endpoint does not run as you"),
     }
-    let Some(time) = left() else {
-        return DidNotAnswer("it did not answer in time");
-    };
-    if stream.set_write_timeout(Some(time)).is_err()
-        || stream
-            .write_all(b"{\"id\":1,\"tool\":\"inbox_grants\",\"arguments\":{}}\n")
-            .is_err()
-    {
-        return DidNotAnswer("the request could not be written in time");
+    // Every write, as every read, waits only for what is left of the one budget.
+    let request = b"{\"id\":1,\"tool\":\"inbox_grants\",\"arguments\":{}}\n";
+    let mut sent = 0;
+    while sent < request.len() {
+        let Some(time) = left() else {
+            return DidNotAnswer("the request could not be written in time");
+        };
+        if stream.set_write_timeout(Some(time)).is_err() {
+            return DidNotAnswer("the request could not be written in time");
+        }
+        match stream.write(&request[sent..]) {
+            Ok(0) => return DidNotAnswer("the endpoint closed the connection"),
+            Ok(n) => sent += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                return DidNotAnswer("the request could not be written in time")
+            }
+            Err(_) => return DidNotAnswer("the connection failed"),
+        }
     }
     let mut answer = Vec::new();
     let mut chunk = [0u8; 8192];
@@ -259,12 +329,14 @@ pub fn probe(socket: &Path, me: u32, budget: Duration) -> Probe {
             Ok(0) => return DidNotAnswer("the endpoint closed the connection without an answer"),
             Ok(n) => {
                 answer.extend_from_slice(&chunk[..n]);
-                if let Some(end) = answer.iter().position(|b| *b == b'\n') {
+                // The bound holds for the line itself, whether or not its newline has come.
+                let end = answer.iter().position(|b| *b == b'\n');
+                if end.unwrap_or(answer.len()) > crate::bridge::MAX_REPLY {
+                    return DidNotAnswer("its answer was too long");
+                }
+                if let Some(end) = end {
                     answer.truncate(end);
                     break;
-                }
-                if answer.len() > crate::bridge::MAX_REPLY {
-                    return DidNotAnswer("its answer was too long");
                 }
             }
             Err(e)
@@ -293,6 +365,121 @@ pub fn probe(socket: &Path, me: u32, budget: Duration) -> Probe {
         return DidNotAnswer("its answer was not a grants listing");
     }
     Probe::Answers
+}
+
+/// Connects to the Unix socket at `socket` before `deadline`: a non-blocking connect,
+/// waited for with `poll` when it is in progress, and retried while the listener's queue is
+/// full (Linux answers `EAGAIN` then), always within what is left of the deadline. The
+/// stream returned is blocking again, for reads and writes with their own timeouts.
+fn connect_within(
+    socket: &Path,
+    deadline: Instant,
+) -> Result<std::os::unix::net::UnixStream, &'static str> {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+    const LATE: &str = "nothing accepted the connection in time";
+    let left = || {
+        deadline
+            .checked_duration_since(Instant::now())
+            .filter(|d| !d.is_zero())
+    };
+    let bytes = socket.as_os_str().as_bytes();
+    // SAFETY: a zeroed sockaddr_un is a valid value of it.
+    let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    if bytes.is_empty() || bytes.contains(&0) || bytes.len() >= addr.sun_path.len() {
+        return Err("the endpoint's socket path cannot be used");
+    }
+    addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    for (to, from) in addr.sun_path.iter_mut().zip(bytes) {
+        *to = *from as libc::c_char;
+    }
+    let len = std::mem::offset_of!(libc::sockaddr_un, sun_path) + bytes.len() + 1;
+    #[cfg(target_os = "macos")]
+    {
+        addr.sun_len = len as u8;
+    }
+    // SAFETY: a plain system call; the descriptor is owned below.
+    let raw = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
+    if raw < 0 {
+        return Err("the connection failed");
+    }
+    // SAFETY: `raw` was just made here and is owned by nothing else.
+    let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+    let set_flags = |nonblocking: bool| {
+        // SAFETY: fcntl on a descriptor that is open while borrowed.
+        unsafe {
+            let flags = libc::fcntl(fd.as_raw_fd(), libc::F_GETFL);
+            let flags = if nonblocking {
+                flags | libc::O_NONBLOCK
+            } else {
+                flags & !libc::O_NONBLOCK
+            };
+            flags >= 0
+                && libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, flags) == 0
+                && libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) == 0
+        }
+    };
+    if !set_flags(true) {
+        return Err("the connection failed");
+    }
+    loop {
+        // SAFETY: `addr` is a valid sockaddr_un, and `len` bytes of it are given.
+        let done = unsafe {
+            libc::connect(
+                fd.as_raw_fd(),
+                (&addr as *const libc::sockaddr_un).cast(),
+                len as libc::socklen_t,
+            )
+        };
+        if done == 0 {
+            break;
+        }
+        match std::io::Error::last_os_error().raw_os_error() {
+            Some(libc::EISCONN) => break,
+            Some(libc::EINPROGRESS) => {
+                let Some(time) = left() else { return Err(LATE) };
+                let mut poll = libc::pollfd {
+                    fd: fd.as_raw_fd(),
+                    events: libc::POLLOUT,
+                    revents: 0,
+                };
+                let ms = time.as_millis().clamp(1, i32::MAX as u128) as libc::c_int;
+                // SAFETY: one pollfd, valid for the call.
+                if unsafe { libc::poll(&mut poll, 1, ms) } <= 0 {
+                    return Err(LATE);
+                }
+                let mut error: libc::c_int = 0;
+                let mut size = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+                // SAFETY: `error` and `size` are valid for writes of their sizes.
+                let read = unsafe {
+                    libc::getsockopt(
+                        fd.as_raw_fd(),
+                        libc::SOL_SOCKET,
+                        libc::SO_ERROR,
+                        (&mut error as *mut libc::c_int).cast(),
+                        &mut size,
+                    )
+                };
+                if read != 0 || error != 0 {
+                    return Err("nothing accepted a connection on the endpoint socket");
+                }
+                break;
+            }
+            // The listener's queue is full (Linux), or a signal came: again, while time is left.
+            Some(libc::EAGAIN) | Some(libc::EINTR) => {
+                let Some(time) = left() else { return Err(LATE) };
+                std::thread::sleep(time.min(Duration::from_millis(20)));
+            }
+            Some(libc::ENOENT) => {
+                return Err("there is no endpoint socket: run --agent is not running")
+            }
+            _ => return Err("nothing accepted a connection on the endpoint socket"),
+        }
+    }
+    if !set_flags(false) {
+        return Err("the connection failed");
+    }
+    Ok(std::os::unix::net::UnixStream::from(fd))
 }
 
 /// The shape of a successful `inbox_grants` result (docs/spec/v0.1/schemas/agent-tools.json):
@@ -340,9 +527,7 @@ pub fn lines(
     let name = harness.name();
     let mut out = Vec::new();
     match probe {
-        Probe::Answers => out.push(
-            "connect: your inbox's agent endpoint answers (run --agent is serving it).".to_owned(),
-        ),
+        Probe::Answers => out.push("connect: your inbox's agent endpoint answers.".to_owned()),
         Probe::DidNotAnswer(why) => {
             out.push(format!(
                 "connect: your inbox's agent endpoint did not answer: {why}."
@@ -508,7 +693,7 @@ mod tests {
         // A link is not followed: connect resolves the path first, so a link here is refused.
         let link = bin.join("link");
         std::os::unix::fs::symlink(&program, &link).unwrap();
-        assert_eq!(check(&link).unwrap_err().why, "it is not a regular file");
+        assert_eq!(check(&link).unwrap_err().why, "it is a link");
         let through = root.join("through");
         std::os::unix::fs::symlink(&bin, &through).unwrap();
         assert_eq!(
@@ -623,6 +808,22 @@ mod tests {
                 "{\"id\":1,\"tool\":\"inbox_grants\",\"arguments\":{}}\n"
             );
         }
+        // The size bound holds for the framed line: exactly at the bound it is read; one
+        // byte over, it is refused before it is parsed, newline or not.
+        let at_bound = |extra: usize| {
+            let head = r#"{"id":1,"result":{"isolation":"none","grants":[]"#;
+            let pad = crate::bridge::MAX_REPLY - head.len() - 2 + extra;
+            format!("{head}{}}}}}\n", " ".repeat(pad))
+        };
+        for (extra, expected) in [
+            (0, Probe::Answers),
+            (1, Probe::DidNotAnswer("its answer was too long")),
+        ] {
+            let _ = std::fs::remove_file(&socket);
+            let served = endpoint(&socket, Some(at_bound(extra)));
+            assert_eq!(probe(&socket, me(), PROBE_BUDGET), expected, "{extra} over");
+            served.join().unwrap();
+        }
         // Another UID behind the socket: refused before anything is written.
         let _ = std::fs::remove_file(&socket);
         let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
@@ -636,6 +837,61 @@ mod tests {
             probe(&socket, me(), PROBE_BUDGET),
             Probe::DidNotAnswer("there is no endpoint socket: run --agent is not running")
         );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Linux: connecting is bounded by the same budget. A listener whose queue is full
+    /// (backlog 0, then filled) never accepts: the probe gives up within its budget instead
+    /// of waiting on the connect.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn connecting_is_bounded_too() {
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        let root = scratch("full");
+        let socket = root.join("inbox.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        // SAFETY: listen on a descriptor owned by `listener`.
+        assert_eq!(unsafe { libc::listen(listener.as_raw_fd(), 0) }, 0);
+        // Fill its queue with connections nobody accepts.
+        let mut held = Vec::new();
+        for _ in 0..64 {
+            // SAFETY: a plain system call; the descriptor is owned right away.
+            let raw =
+                unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_NONBLOCK, 0) };
+            let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+            let path = std::ffi::CString::new(socket.as_os_str().as_encoded_bytes()).unwrap();
+            let mut sa: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+            sa.sun_family = libc::AF_UNIX as libc::sa_family_t;
+            for (to, from) in sa.sun_path.iter_mut().zip(path.as_bytes()) {
+                *to = *from as libc::c_char;
+            }
+            let len = std::mem::offset_of!(libc::sockaddr_un, sun_path) + path.as_bytes().len() + 1;
+            // SAFETY: `sa` is a valid sockaddr_un of `len` bytes.
+            let done = unsafe {
+                libc::connect(
+                    fd.as_raw_fd(),
+                    (&sa as *const libc::sockaddr_un).cast(),
+                    len as libc::socklen_t,
+                )
+            };
+            if done != 0 {
+                break;
+            }
+            held.push(fd);
+        }
+        let start = Instant::now();
+        let found = probe(&socket, me(), Duration::from_millis(300));
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            start.elapsed()
+        );
+        assert_eq!(
+            found,
+            Probe::DidNotAnswer("nothing accepted the connection in time")
+        );
+        drop(held);
+        drop(listener);
         std::fs::remove_dir_all(&root).unwrap();
     }
 
@@ -713,10 +969,7 @@ mod tests {
             &Probe::Answers,
         )
         .unwrap();
-        assert_eq!(
-            claude[0],
-            "connect: your inbox's agent endpoint answers (run --agent is serving it)."
-        );
+        assert_eq!(claude[0], "connect: your inbox's agent endpoint answers.");
         assert!(claude.contains(&"  claude mcp add --scope local agent-inbox -- /p/agent-inbox bridge --socket /i/agent/inbox.sock --owner-uid 1000".to_owned()));
         let unverified = lines(
             Harness::Claude,
@@ -731,9 +984,7 @@ mod tests {
             unverified[0],
             "connect: your inbox's agent endpoint did not answer: it did not answer in time."
         );
-        assert!(unverified
-            .iter()
-            .all(|l| !l.contains("answers (run --agent")));
+        assert!(unverified.iter().all(|l| !l.contains("endpoint answers")));
         assert!(unverified[2].contains("no connection was verified"));
     }
 }
