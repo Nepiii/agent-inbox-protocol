@@ -1151,6 +1151,86 @@ pub fn printed_folder(dir: &Path, cwd: &Path) -> PathBuf {
     absolute(dir, cwd).components().collect()
 }
 
+/// The directory inside the inbox folder that `run --agent` serves its agent endpoint in
+/// (Decision 003).
+pub const AGENT_DIR: &str = "agent";
+
+/// `connect claude|codex` (Decision 003): the lines to print, and whether the endpoint
+/// answered. It checks the inbox, the program's own path (refused, with nothing to copy,
+/// when a harness should not keep it) and the endpoint in `<inbox>/agent`; it writes no
+/// harness configuration and runs no harness.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub fn connect(
+    dir: &Path,
+    harness: &str,
+    user_wide: bool,
+    program: &Path,
+    me: u32,
+) -> Result<(Vec<String>, bool), Failure> {
+    use crate::connect::{self, Harness, Probe};
+    let harness = Harness::parse(harness)
+        .ok_or_else(|| Failure::refused("connect needs the harness: claude or codex"))?;
+    if harness == Harness::Codex && !user_wide {
+        return fail(
+            "connect codex: the tested codex mcp add registers the bridge for every Codex \
+             session of yours (user-wide), and replaces a server of the same name. Nothing \
+             was printed to run. If you want it user-wide, run: \
+             agent-inbox --dir . connect codex --user-wide",
+        );
+    }
+    if !dir.join("config.json").is_file() {
+        return fail(format!(
+            "no inbox at {}: create one with setup",
+            inert(&dir.to_string_lossy())
+        ));
+    }
+    let inbox = std::fs::canonicalize(dir).map_err(|e| {
+        Failure::refused(format!(
+            "the inbox folder cannot be resolved ({})",
+            e.kind()
+        ))
+    })?;
+    let socket = crate::endpoint::socket_path(&inbox.join(AGENT_DIR)).map_err(|why| {
+        Failure::refused(format!(
+            "the agent endpoint in this inbox folder does not fit a socket address: {why}"
+        ))
+    })?;
+    let socket_word = shell_word(&socket).ok_or_else(|| {
+        Failure::refused("the inbox folder's path cannot be printed as a command safely")
+    })?;
+    let program = std::fs::canonicalize(program).map_err(|e| {
+        Failure::refused(format!(
+            "the program's own path cannot be resolved ({})",
+            e.kind()
+        ))
+    })?;
+    if let Err(unsafe_) = connect::check_program(&program, me) {
+        let mut text = format!(
+            "connect: a harness should not keep this program's path: {}: {}. Nothing was printed to run.",
+            inert(&unsafe_.at.to_string_lossy()),
+            unsafe_.why
+        );
+        if let Some(word) = shell_word(&program) {
+            text.push_str(&format!(
+                "\nInstall it at a private place of yours first, then connect with that copy, for example:\n  mkdir -p ~/.local/bin && install -m 755 {word} ~/.local/bin/agent-inbox\n  ~/.local/bin/agent-inbox --dir . connect {}",
+                match harness {
+                    Harness::Claude => "claude",
+                    Harness::Codex => "codex --user-wide",
+                }
+            ));
+        }
+        return fail(text);
+    }
+    let program_word = shell_word(&program).ok_or_else(|| {
+        Failure::refused("the program's path cannot be printed as a command safely")
+    })?;
+    let found = connect::probe(&socket, me, connect::PROBE_BUDGET);
+    let answered = found == Probe::Answers;
+    let lines = connect::lines(harness, user_wide, &program_word, &socket_word, me, &found)
+        .ok_or_else(|| Failure::refused("connect codex needs --user-wide"))?;
+    Ok((lines, answered))
+}
+
 /// A path as one shell word, quoted when it needs to be; `None` for a path that cannot
 /// be printed as a command safely (not text, or with control characters).
 pub fn shell_word(path: &Path) -> Option<String> {
@@ -3012,6 +3092,10 @@ Usage: agent-inbox setup
                                   --agent-endpoint, an AI agent on this machine may
                                   ask through grants you give (no isolation: it runs
                                   as you); see docs/spec/v0.1/agent-requester.md
+  run --agent                     the same, with the endpoint in the inbox folder
+  connect claude                  checks run --agent's endpoint and the program's path,
+  connect codex --user-wide       then prints the harness's own command to add the
+                                  bridge (Codex: user-wide); writes no configuration
 
 The passphrase for your inbox's keys and the relay account password are asked for on
 the terminal.
@@ -3213,13 +3297,27 @@ pub const COMMANDS: &[CliCommand] = &[
         operand: None,
         dir: true,
         endpoint_only: false,
-        options: &[CliOption { flag: "--agent-endpoint", value: Some("<dir>"), required: false, endpoint_only: true }],
+        options: &[
+            CliOption { flag: "--agent", value: None, required: false, endpoint_only: true },
+            CliOption { flag: "--agent-endpoint", value: Some("<dir>"), required: false, endpoint_only: true },
+        ],
         modes: true,
         stdin: Some(
             "listing requests only, when it is not a terminal: held, rules, peers, grants (and help) as words, or with --json one JSON object per line, {\"command\": ..., \"id\": ...}",
         ),
         json: &["type", "items", "id"],
         about: "the live agent; its commands are typed on the controlling terminal. With --json, standard output carries one JSON object per line: each listing asked for, or an error",
+    },
+    CliCommand {
+        path: &["connect"],
+        operand: Some("<claude|codex>"),
+        dir: true,
+        endpoint_only: true,
+        options: &[CliOption { flag: "--user-wide", value: None, required: false, endpoint_only: true }],
+        modes: false,
+        stdin: None,
+        json: &[],
+        about: "checks that the inbox's agent endpoint (run --agent) answers, checks the program's path, and prints the harness's own command to add the bridge; writes no harness configuration",
     },
 ];
 
@@ -3390,6 +3488,13 @@ pub enum Invocation {
     },
     Run {
         agent_endpoint: Option<PathBuf>,
+        /// `--agent`: the endpoint in the inbox folder's `agent` directory.
+        agent: bool,
+    },
+    /// `connect claude|codex [--user-wide]` (Decision 003).
+    Connect {
+        harness: String,
+        user_wide: bool,
     },
     Status,
     Setup,
@@ -3558,9 +3663,27 @@ pub fn parse(args: &[String]) -> Result<(PathBuf, Invocation, Mode), Failure> {
         },
         ["status"] => Invocation::Status,
         ["setup"] => Invocation::Setup,
-        ["run"] => Invocation::Run {
-            agent_endpoint: take("--agent-endpoint").map(PathBuf::from),
-        },
+        ["run"] => {
+            let agent = take("--agent").is_some();
+            let agent_endpoint = take("--agent-endpoint").map(PathBuf::from);
+            if agent && agent_endpoint.is_some() {
+                return fail("give --agent or --agent-endpoint, not both");
+            }
+            Invocation::Run {
+                agent_endpoint,
+                agent,
+            }
+        }
+        ["connect"] => {
+            let harness = match operand.as_deref().and_then(Path::to_str) {
+                Some(word @ ("claude" | "codex")) => word.to_owned(),
+                _ => return fail("connect needs the harness: claude or codex"),
+            };
+            Invocation::Connect {
+                harness,
+                user_wide: take("--user-wide").is_some(),
+            }
+        }
         _ => return fail("unknown command"),
     };
     if !options.is_empty() {
@@ -5674,10 +5797,45 @@ approve 1
             (
                 PathBuf::from("a"),
                 Invocation::Run {
-                    agent_endpoint: None
+                    agent_endpoint: None,
+                    agent: false,
                 }
             )
         );
+        // run --agent, and connect (Decision 003).
+        assert_eq!(
+            parse(&args("--dir a run --agent")).unwrap().1,
+            Invocation::Run {
+                agent_endpoint: None,
+                agent: true
+            }
+        );
+        let e = parse(&args("--dir a run --agent --agent-endpoint e")).unwrap_err();
+        assert_eq!(e.0, "give --agent or --agent-endpoint, not both");
+        assert_eq!(
+            parse(&args("--dir a connect claude")).unwrap().1,
+            Invocation::Connect {
+                harness: "claude".into(),
+                user_wide: false
+            }
+        );
+        assert_eq!(
+            parse(&args("--dir a connect codex --user-wide")).unwrap().1,
+            Invocation::Connect {
+                harness: "codex".into(),
+                user_wide: true
+            }
+        );
+        for bad in [
+            "--dir a connect",
+            "--dir a connect gemini",
+            "connect claude",
+            "--dir a connect claude extra",
+        ] {
+            assert!(parse(&args(bad)).is_err(), "{bad}");
+        }
+        assert!(parse(&args("--dir a run --user-wide")).is_err());
+        assert!(parse(&args("--dir a --json connect claude")).is_err());
         assert_eq!(
             parse(&args("--dir a pair invite --minutes 5")).unwrap().1,
             Invocation::PairInvite {

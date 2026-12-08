@@ -22,6 +22,9 @@ agent-inbox --dir <directory> --non-interactive pair confirm [<file>] --code <25
 agent-inbox --dir <directory> --non-interactive pair confirm [<file>] --trust-channel     # scripts (below)
 agent-inbox --dir <directory> status                       # the inbox, its relay, its pairings
 agent-inbox --dir <directory> run [--agent-endpoint <dir>]  # the live agent
+agent-inbox --dir <directory> run --agent                   # with the agent endpoint in the inbox folder (below)
+agent-inbox --dir <directory> connect claude                # the line that connects Claude Code (below)
+agent-inbox --dir <directory> connect codex --user-wide     # the lines that connect Codex, user-wide (below)
 agent-inbox bridge --socket <dir>/inbox.sock --owner-uid <n>  # for an AI agent (below)
 ```
 
@@ -415,6 +418,48 @@ supported yet (#48), and a harness account other than yours is refused.
   empty. After an abrupt end (the process killed), the socket can remain; the next
   `run` on that directory replaces a stale one. A question already encrypted is delivered until its
   deadline, which is never later than its grant's end, unless you revoke the pairing.
+
+### Connecting Claude Code or Codex
+
+(Decision 003, in `docs/decisions/`.) Two commands replace choosing a
+directory and writing the harness's configuration by hand:
+
+- `run --agent` serves the endpoint in the inbox folder itself, at
+  `<inbox>/agent/inbox.sock` by the folder's resolved path, with every check of
+  `--agent-endpoint`. If that path does not fit a socket address, it is refused before the
+  store is opened: use `--agent-endpoint` with a short directory then. Give one or the
+  other, not both.
+- `connect claude` and `connect codex --user-wide` (Linux and macOS) write no harness
+  configuration and run no harness. They print the harness's own command, for the person
+  to run. First they check two things:
+  - **the program's own path**, which the harness will keep and run. Fully resolved, it
+    must be a regular file its owner can run, owned by you or root, that nobody else may
+    write (mode bits and access-control entries), in directories owned by you or root
+    that nobody else may write in (so `/tmp` and other shared directories are refused).
+    Otherwise `connect` prints nothing to run, says which part failed, and shows how to
+    install a private copy. This is a check at that moment: whoever can replace the file
+    later changes what the harness runs.
+  - **the endpoint**: one grants listing through `<inbox>/agent/inbox.sock`, as the bridge
+    asks it, with the process behind the socket checked to run as you, 5 seconds in all,
+    and the answer checked to be a grants listing (an empty one counts). The listing
+    changes nothing and is not printed. The first line says
+    `connect: your inbox's agent endpoint answers (run --agent is serving it).`, or
+    `connect: your inbox's agent endpoint did not answer: <reason>.`. In the second case
+    the lines that follow are marked as instructions, not a verified connection, and it
+    exits 1.
+- Before the line to run, it says what registering gives: the harness decides where the
+  bridge is loaded, not who may use your grants (any program running as you that reaches
+  the socket can, and can see each grant's peer, project, purpose and templates). It also
+  says that what your agent asks, and the answers it gets, pass through the harness, which
+  may send them to its model provider, and how to undo it.
+- Claude Code: `claude mcp add --scope local agent-inbox -- <program> bridge --socket
+  <socket> --owner-uid <UID>`, run in the project folder. Claude refuses a name it already
+  has.
+- Codex: only with `--user-wide`, because `codex mcp add` (0.167) writes the user
+  configuration, which every Codex session of yours loads, and replaces a server of the
+  same name. `connect` prints the lookup (`codex mcp get agent-inbox`) and the add as two
+  separate commands, the add with that warning. Without `--user-wide` it prints nothing to
+  run, and exits 1.
 
 ## Secrets
 
