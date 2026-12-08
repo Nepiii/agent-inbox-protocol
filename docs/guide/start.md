@@ -122,8 +122,8 @@ It asks one thing at a time:
   Neither is shown as you type. Make both new, for this pilot only, and keep them where you
   keep passwords: you need them each time you start your inbox.
 
-It worked when it prints `setup: done, inbox at` and your folder. It then shows the next two
-lines to run.
+It worked when it prints `setup: done, inbox at` and your folder. It then shows what comes
+next: two lines to invite someone, and two lines to accept an invite you received.
 
 ## 4. Pairing with the other person
 
@@ -132,11 +132,11 @@ themselves. The code shows that the file the other person received is the one yo
 send a code in the same message as its file: whoever could change the file there could change
 the code too.
 
-Each `pair` command asks for your passphrase (it calls it the store passphrase) and your
+Each `pair` command asks for the passphrase for your inbox's keys and your relay account
 password, like `setup`. The commands below use `~/agent-inbox`, the folder `setup` suggests;
 if you chose another, use the `cd` line `setup` printed.
 
-**One of you invites.** Run the two lines `setup` printed:
+**One of you invites.** Run the two lines `setup` printed to invite:
 
 ```
 cd ~/agent-inbox
@@ -147,7 +147,8 @@ It prints `pair: invite written to`, the file's place, and a code of 25 digits i
 Send `invite.aip` to the other person (email, chat or AirDrop). Then call them and read them the
 code.
 
-**The other one accepts.** Save the file in Downloads, then:
+**The other one accepts.** Save the file in Downloads, then run the two lines `setup` printed
+to accept:
 
 ```
 cd ~/agent-inbox
@@ -207,9 +208,8 @@ request until you add rules: what to write, and how to ask and answer, is in the
 
 To practise without a second person, make two inboxes on your own computer and pair them.
 Run `setup` twice: press Enter for the folder the first time, and give `~/agent-inbox-2` the
-second time, with another name. The second `setup` also suggests inviting: skip that, since
-this one accepts. Invite from the first, and accept with the second, with the file where it
-is:
+second time, with another name. Invite from the first. Accept with the second, as its
+`setup` showed, but with the file where it is:
 
 ```
 cd ~/agent-inbox-2
@@ -238,9 +238,9 @@ else's file.
 
 ## When you are finished
 
-Stop your inbox (type `quit` in its terminal; it returns to the prompt) and the tunnel (Ctrl-C
-in its terminal). This page installed nothing outside the folders you made, and never changed
-your SSH configuration or keys. To remove what you made, delete those folders yourself, only
+Stop your inbox (type `quit` in its terminal; it prints `agent-inbox stopped.`) and the
+tunnel (Ctrl-C in its terminal). This page installed nothing outside the folders you made,
+and never changed your SSH configuration or keys. To remove what you made, delete those folders yourself, only
 the ones you made in this run: the project folder (`~/aip-pilot`), your inbox (the folder
 `setup` printed), and the practice inbox, if you made one. Deleting a file is not secure
 erasure.

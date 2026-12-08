@@ -67,9 +67,9 @@ if mode == "pair-accept":
     os.write(fd, b"not an invite\n")
     result["refused"] = read_until(b"that is not an invite")
 elif mode == "empty-passphrase":
-    result["prompt1"] = read_until(b"Store passphrase: ")
+    result["prompt1"] = read_until(b"Passphrase for your inbox's keys: ")
     os.write(fd, b"\n")
-    result["refused"] = read_until(b"nothing was typed for the store passphrase")
+    result["refused"] = read_until(b"nothing was typed for the passphrase for your inbox's keys")
     read_until(b"\x00", 1)
     result["prompt2"] = b"Relay account password: " in seen
     result["echo_after"] = echo_on()
@@ -79,7 +79,7 @@ elif mode == "invalid-passphrase":
     result["named"] = b"AGENT_INBOX_STORE_PASSPHRASE" in seen
     result["value_shown"] = b"\xff\xfe" in seen or b"not-text" in seen
 else:
-    result["prompt1"] = read_until(b"Store passphrase: ")
+    result["prompt1"] = read_until(b"Passphrase for your inbox's keys: ")
     result["echo_at_prompt1"] = echo_on()
     os.write(fd, passphrase + b"\n")
     if mode == "both-prompted":

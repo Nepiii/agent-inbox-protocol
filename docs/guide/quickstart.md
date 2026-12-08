@@ -23,7 +23,7 @@ typed at `run`'s terminal, and `run`'s standard input does not accept them. See
 
 Unless they were given through the environment by a secret manager
 ([docs/cli.md, Secrets](../cli.md#secrets)), each command that needs them asks for two
-secrets, in this order: `Store passphrase:` and then `Relay account password:`. Echo is
+secrets, in this order: `Passphrase for your inbox's keys:` and then `Relay account password:`. Echo is
 switched off at those two prompts (not at the prompts that ask you to paste an invite or
 an acceptance), and nothing secret is printed. If the program is killed while it waits at
 a secret prompt, see [docs/cli.md, Secrets](../cli.md#secrets) for restoring the
