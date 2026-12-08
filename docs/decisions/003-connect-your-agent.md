@@ -92,30 +92,43 @@ harness's own command, which writes the harness's own file.
 a second `connect` never replaces an entry. The output says to run `claude mcp get
 agent-inbox` first if in doubt, and how to remove one.
 
-**Codex: only with an explicit opt-in, `connect codex --user-wide`.** The tested
-`codex mcp add` writes the user configuration, which every Codex session of the person
-loads, and silently replaces an entry of the same name. So:
+**Codex: only with an explicit opt-in, `connect codex --user-wide`, and two separate
+steps.** The tested `codex mcp add` writes the user configuration, which every Codex
+session of the person loads, and silently replaces an entry of the same name. Neither CLI
+offers an atomic add-if-absent, and a combined line would add whenever the lookup fails for
+any reason. So:
 - Without `--user-wide`, `connect codex` prints why and stops; it prints no line.
-- With it, the line refuses to replace anything. It is one line that adds only if no entry
-  of that name exists, and otherwise says what to do:
-
-  ```
-  if codex mcp get agent-inbox >/dev/null 2>&1; then echo "codex already has an agent-inbox server: check it with codex mcp get agent-inbox, remove it with codex mcp remove agent-inbox, then run this line again"; else codex mcp add agent-inbox -- /home/alice/.local/bin/agent-inbox bridge --socket /home/alice/agent-inbox/agent/inbox.sock --owner-uid 1000; fi
-  ```
+- With it, `connect` prints two steps, never joined:
+  1. `codex mcp get agent-inbox`: look first. If it shows an entry, that entry is not ours to
+     decide on: keep it, or remove it yourself (`codex mcp remove agent-inbox`).
+  2. Only then, as a separate command: `codex mcp add agent-inbox -- <program> bridge
+     --socket <socket> --owner-uid <UID>`, printed with the warning that this **replaces** an
+     entry named `agent-inbox` if one exists.
+- `connect` makes no promise that the add replaces nothing.
+- Registering user-wide is not a grant boundary either: it changes which Codex sessions load
+  the bridge, not who may use the grants (section 4).
 - `connect` writes no project `.codex/config.toml`.
-- The same three points as for Claude are printed first, with "every Codex session of
-  yours" in place of "only in the project".
+- The same points as for Claude are printed first, with "every Codex session of yours" in
+  place of "only in the project".
 
 **The program's path: checked before any line is printed, and nothing printed on doubt.**
 The harness configuration keeps this path, and whoever can replace that file later changes
 what the harness runs, including any process running as the person. So `connect`:
 - resolves `current_exe` to an absolute path, and requires a regular, executable file owned
   by the caller or root;
-- requires every directory from `/` to it, and every link on the way, to be owned by root
-  or the caller, with no write permission for group or others (sticky directories
-  included: `/tmp` and other shared roots are refused), and no access-control entry that
-  allows anyone else. On macOS this is the check `run --agent-endpoint` already makes; on
-  Linux, POSIX ACLs are checked too where the file system has them (new code);
+- requires **the file itself** to have no write permission for group or others, and no
+  access-control entry that lets anyone else write it: safe directories and the right owner
+  do not stop an in-place write to a group-writable file;
+- requires every directory from `/` to it to be owned by root or the caller, with no write
+  permission for group or others (sticky directories included: `/tmp` and other shared
+  roots are refused), and no access-control entry that allows anyone else;
+- for every symbolic link on the way, checks where it points (the target must pass the same
+  checks), who owns it, and who may replace it, which is decided by its parent directory
+  (that directory must pass the checks above). A link's own mode bits are not taken as
+  protection of anything;
+- reads access-control entries for the file, the directories and the links' parents: on
+  macOS as `run --agent-endpoint` already does; on Linux, POSIX ACLs where the file system
+  has them (new code);
 - refuses a path whose text cannot be printed as one safe shell word: not text, a control
   character, or a newline. It refuses without printing a substitute line to copy.
 
@@ -148,10 +161,14 @@ verified. It never shows the success line then.
 **Tests (synthetic):**
 - the success, an empty grants list, a wrong UID, the time running out, a malformed answer,
   an error answer and end of input, against a fake endpoint;
-- path checks: a temporary directory, a directory writable by group or others, a link
-  through a writable directory, a file of another owner, a path with a control character;
+- path checks: a temporary directory, a directory writable by group or others, an
+  executable writable by group or others, an executable with an access-control entry that
+  lets another user write it (where the platform and file system support ACLs), a link in a
+  directory writable by others, a link to a file that fails, a file of another owner, a path
+  with a control character;
 - the printed lines, their quoting, and that nothing is printed after a refusal;
-- `connect codex` without `--user-wide` prints no line.
+- `connect codex` without `--user-wide` prints no line; with it, the lookup and the add are
+  two separate lines, and the add carries the replacement warning.
 
 ### 3c. Five commands, from the end of the guide
 
@@ -211,9 +228,13 @@ rules and facts (section 5).
    provider, and how to remove the entry and end grants. Codex's tested `add` is user-wide,
    so it needs an explicit `--user-wide`; `connect` writes no project configuration. The
    Codex claim in section 2 is narrowed to what the tested command wrote. Now 3b and 4.
-2. **The program's path is validated, failing closed,** with nothing printed on doubt, and
-   no silent replacement of an existing entry (Claude's `add` refuses; the Codex line checks
-   first). Now 3b.
+   Second round: Codex's lookup and add are two separate steps, with no promise that the
+   add replaces nothing (there is no atomic add-if-absent, and a failed lookup is not proof
+   of absence).
+2. **The program's path is validated, failing closed,** with nothing printed on doubt.
+   Claude's `add` refuses an existing name. Second round: the executable file itself must
+   have no write for group or others and no allowing ACL, and links are judged by where they
+   point and by who can replace them through their parent, not by their mode bits. Now 3b.
 3. **GO on one bounded grants lookup** with no side effect, the endpoint's own restrictions
    and peer-credential checks, a positive check of the answer's ID and shape, and only a
    fixed line printed. An unverified endpoint is reported as such. Now 3b.
