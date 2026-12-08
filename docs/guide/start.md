@@ -217,11 +217,25 @@ give it. Know this first:
   program running as you that reaches your inbox's socket can use the grants you give.
 
 **Your templates.** They are the questions your agent may ask, in your words; it only fills
-in their blanks. To start, copy the two examples (`delivery-date` and `invoice-status`):
+in their blanks. They live in your inbox folder, as `templates.json`. The commands in this
+step use `~/agent-inbox`; if `setup` made your inbox elsewhere, use its folder instead.
+First look whether you have templates already:
 
 ```
-cp ~/aip-pilot/docs/spec/v0.1/examples/templates.json ~/agent-inbox/
+cd ~/agent-inbox
+ls templates.json
 ```
+
+If it says there is no such file, copy the two examples (`delivery-date` and
+`invoice-status`):
+
+```
+cd ~/agent-inbox
+cp ~/aip-pilot/docs/spec/v0.1/examples/templates.json .
+```
+
+If it lists the file, keep it: it is yours. Then, below, grant one of your own templates
+instead of `delivery-date`.
 
 **Start your inbox with its agent endpoint.** In your inbox's terminal, type `quit`, then:
 
@@ -231,7 +245,7 @@ agent-inbox --dir . run --agent
 ```
 
 It says `no isolation: the agent runs as you and can read everything you can`, and names
-its agent endpoint with `2 template(s)`. Keep this terminal open.
+its agent endpoint with the number of templates it read. Keep this terminal open.
 
 **Connect Claude Code.** In the terminal of steps 3 and 4:
 
@@ -240,7 +254,9 @@ cd ~/agent-inbox
 agent-inbox --dir . connect claude
 ```
 
-It worked when the first line is `connect: your inbox's agent endpoint answers.` It then says
+It worked when the first line is `connect: your inbox's agent endpoint answers.` That shows
+your inbox answered on its socket; it does not show that Claude Code is connected yet, or
+that a model can use it. It then says
 what connecting gives and how to undo it, and prints one line that starts with
 `claude mcp add`. In the same terminal, `cd` to the folder of a project where you use Claude
 Code, then copy that line from this terminal and run it. It is long, because it names the
@@ -263,12 +279,21 @@ question, the answer is a refusal: that is expected, and it shows the path works
 
 **With Codex instead:** run `agent-inbox --dir . connect codex --user-wide`. Codex then
 loads the connection in every Codex session of yours, and its add command **replaces** a
-server of the same name. So run the `codex mcp get agent-inbox` line it prints first, and
-decide on anything it shows before you run the add.
+server of the same name. It prints the lookup and the add as two separate commands. Run the
+lookup, `codex mcp get agent-inbox`, first, and decide on anything it shows before you run
+the add. A lookup that fails does not prove there is no such server: the add can still
+replace one.
 
-**To undo it:** in that project folder, `claude mcp remove agent-inbox -s local` (for Codex,
-`codex mcp remove agent-inbox`). To end what your agent may ask: `ungrant` in your inbox's
-terminal, or `quit` it.
+**To undo it**, there are two separate things:
+
+- **The connection in Claude Code or Codex.** In that project folder,
+  `claude mcp remove agent-inbox -s local` (for Codex, `codex mcp remove agent-inbox`).
+  This removes the setting; it does not end a grant.
+- **What your agent may ask.** In your inbox's terminal, `grants` lists your grants, and
+  `ungrant` followed by a grant from that list ends it at once. `quit` ends them all.
+  Questions your agent already sent may still be delivered: `ungrant` says how many and
+  until when, and revoking the pairing stops them
+  ([command reference](../cli.md)).
 
 What has been shown so far: the Claude Code line and its check were run with the real
 Claude Code command, and Codex only up to its lookup. An agent asking through a real model,
@@ -305,8 +330,8 @@ else's file.
 | `status: relay at … does not answer` | The tunnel ended, or the relay is down. If the tunnel's terminal says it ended, start it again (step 2); if it is still up, ask the operator. |
 | `awaiting-room` in `status` | Your inbox has not been started since pairing: start it (step 5). |
 | `agent-inbox: command not found` | Run the `export PATH=…` line (step 1) in this terminal. |
-| `connect: your inbox's agent endpoint did not answer` | Your inbox is not running with `--agent`: start it (step 6); the lines printed are instructions only. |
-| `connect: a harness should not keep this program's path` | Others can write to the program's folder: run the two lines it prints (a private copy in `~/.local/bin`). |
+| `connect: your inbox's agent endpoint did not answer` | Read the reason it prints after it. Most often your inbox is not running with `--agent`: start it (step 6). The lines it prints are instructions only. |
+| `connect: a harness should not keep this program's path` | Read the reason it prints. If it shows how to install a private copy, run those lines; otherwise ask the operator. |
 
 ## When you are finished
 
