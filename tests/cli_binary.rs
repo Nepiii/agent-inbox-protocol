@@ -176,6 +176,10 @@ fn the_owner_terminal_and_standard_input_are_kept_apart() {
     let status = wait_exit(&mut a.child, "alice's run");
     assert!(status.success(), "alice's run ended with {status}");
     assert!(start.elapsed() < std::time::Duration::from_secs(10));
+    // It says so on the terminal, and only there.
+    let text = a.text();
+    assert!(text.contains("T| agent-inbox stopped."), "{text}");
+    assert!(!text.contains("O| agent-inbox stopped."), "{text}");
     relay.stop();
 }
 
