@@ -185,10 +185,10 @@ while time.monotonic() < end:
         if not chunk:
             break
         seen += chunk
-        # A whole prompt ("Store passphrase: ", "Paste the invite, then press Enter:"),
+        # A whole prompt ("Passphrase for your inbox's keys: ", "Paste the invite, then press Enter:"),
         # not a message that only names the passphrase variable, and not the first part
         # of a prompt that arrived in two reads.
-        if b"passphrase:" in seen.lower() or b"then press enter:" in seen.lower():
+        if b"keys:" in seen.lower() or b"then press enter:" in seen.lower():
             break
     done, st = os.waitpid(pid, os.WNOHANG)
     if done:
@@ -252,7 +252,7 @@ fn non_interactive_never_asks_on_a_terminal() {
     // Control: without the flag, the same terminal is asked.
     let (screen, _) = init(&[]);
     assert!(
-        screen.contains("Store passphrase:"),
+        screen.contains("Passphrase for your inbox's keys:"),
         "the control saw no prompt: {screen}"
     );
 }
@@ -489,7 +489,7 @@ fn init_and_pairing_as_json_and_the_store_codes() {
         .spawn()
         .unwrap();
     let held_lines = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
-    {
+    let reader = {
         let out = held.stdout.take().unwrap();
         let held_lines = held_lines.clone();
         std::thread::spawn(move || {
@@ -497,8 +497,8 @@ fn init_and_pairing_as_json_and_the_store_codes() {
             {
                 held_lines.lock().unwrap().push(line);
             }
-        });
-    }
+        })
+    };
     let wait_for = |needle: &str, count: usize| {
         let start = std::time::Instant::now();
         loop {
@@ -549,6 +549,18 @@ fn init_and_pairing_as_json_and_the_store_codes() {
     assert!(
         status.success(),
         "run did not stop cleanly on SIGTERM: {status}"
+    );
+    // Its standard output, read to its end: without a terminal, the stop notice is not
+    // printed there (it belongs on an owner terminal only).
+    reader.join().unwrap();
+    assert!(
+        !held_lines
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|l| l.contains("agent-inbox stopped")),
+        "the stop notice reached standard output: {:?}",
+        held_lines.lock().unwrap()
     );
     assert!(
         !held_lines
