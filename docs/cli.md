@@ -130,7 +130,7 @@ Inside `run`, type `help`. The commands are:
 | `retire <peer>` | Retires a revoked pairing: it leaves the list together with the replay record it kept, and its room is remembered so that it is never used again. This frees replay capacity (see Limits). It cannot be undone, and only a revoked pairing can be retired. |
 | `grant <peer> <minutes> <asks> <template>[,<template>...]` | Lets your AI agent ask that peer with these templates (see "An AI agent asking through the inbox"). The purpose is asked for next, then everything the grant allows is shown, and only `yes` makes it. At most 24 hours and 50 asks. |
 | `grants`, `ungrant <grant>` | Lists your agent's grants; ends one at once. Ending a grant says exactly how many of its questions are already encrypted and may still be delivered, until when, and that revoking the pairing stops them. |
-| `quit` | Stops. Held replies are destroyed (see Limits). |
+| `quit` | Stops, and says so on the terminal ("agent-inbox stopped."). Held replies are destroyed (see Limits). |
 
 The `<n>` of `show`, `approve`, `refuse` and `edit` is the number in the latest `held`
 listing: after a new alert, type `held` again before using it.
@@ -188,7 +188,7 @@ stop it.
   a prompt.
 - **Pairing without a terminal.** With `--non-interactive` or `--json`, nobody is there
   to compare the code aloud, so `pair accept` and `pair confirm` need exactly one of:
-  - `--code <25 digits>`: the code the sender's agent printed, compared exactly. It means
+  - `--code <25 digits>`: the code the sender's inbox printed, compared exactly. It means
     something only when it came from the expected sender over a channel that
     authenticates them and protects integrity, independently of the channel that brought
     the file. A code passed along with the file, over the same channel, verifies nothing.
@@ -418,13 +418,14 @@ supported yet (#48), and a harness account other than yours is refused.
 
 ## Secrets
 
-Two secrets belong to each owner: the **store passphrase**, which encrypts the
+Two secrets belong to each owner: the **store passphrase** (asked as the passphrase for
+your inbox's keys), which encrypts the
 agent's keys and its queue of undelivered messages, and the **relay account
 password**. Each command asks for both on the terminal, without showing what you type:
 echo is switched off before each question appears, and the terminal's settings are
 put back afterwards (tested on a pseudo-terminal). If the program is killed while it
 waits for your input, echo can stay off; `stty sane` restores it. An empty answer is
-refused ("nothing was typed for the store passphrase"), and a passphrase that does not
+refused ("nothing was typed for the passphrase for your inbox's keys"), and a passphrase that does not
 open the store is reported as such, without repeating it.
 
 - They are never accepted as command-line arguments (an option that is not listed

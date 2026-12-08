@@ -65,6 +65,19 @@ are root-controlled along the path as given and the path its links resolve to. C
 without a token, as the repository is public; the review App has no checks permission. It limits what
 can be done, not who does it: every seat of the shared account could run it.
 
+The reviewer's sandbox cannot be given an exception for that program alone (its tool runs shell
+commands), so its two reads are to be offered by a service instead, once the owner has installed it on
+the host: `scripts/aip-gh-review-service.py`, run
+by systemd as an unprivileged dynamic user on the socket `/run/aip-github/review.sock`, which only the
+shared account's processes can open. It takes the launcher's command line as a JSON request, validated
+by the launcher's own rules, and answers only `pr` and `checks`, without any token: the repository is
+public, and the service never runs the broker. It does not post the review status: every seat shares
+one account, so any builder could post a status credited to the review App. A write path needs a
+distinct reviewer identity, provisioned and reviewed on its own. Until then, the review status still
+comes only from the review App, which ruleset 28306710 requires for `independent-review` (integration
+6084818): as an interim relay, the Product Lead posts it through that App, and only for an approval the
+reviewer has recorded for the pull request's exact head.
+
 ## What this does not do yet
 
 - **Review independence is not enforced.** All agents run as one operating-system user on one machine, so any of them could ask the broker for the reviewer's token. What the Apps add is a clear record: every push, merge and review status is attributed to an App, not to the owner. Separating the reviewer, with its own OS account and nothing the builders can reach, is planned after 0.1 ([#157](https://github.com/Nepiii/agent-inbox-protocol/issues/157); threat model R-19).
