@@ -1,0 +1,18 @@
+# Read-only GitHub lookups for the review seat (scripts/aip-gh-review-service.py).
+# Installed by the owner as /etc/systemd/system/aip-gh-review.service (root 0644).
+# No token and no broker: a dynamic, unprivileged user, which cannot read the broker's state.
+[Unit]
+Description=aip-gh-review-service (read-only review lookups; no token)
+Requires=aip-gh-review.socket
+After=aip-gh-review.socket
+
+[Service]
+DynamicUser=yes
+ExecStart=/usr/local/bin/aip-gh-review-service
+Environment=PATH=/usr/bin:/bin LANG=C.UTF-8
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+InaccessiblePaths=/var/lib/aip-github
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
