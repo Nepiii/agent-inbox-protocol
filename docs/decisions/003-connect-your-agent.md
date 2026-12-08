@@ -34,7 +34,9 @@ configuration files.
 - Grants are typed only at `run`'s controlling terminal. Nothing from the bridge or the
   harness can grant, approve or refuse.
 - No isolation is claimed: the agent runs as the owner and can read what they can.
-- No new dependency handles keys, identity or transport. Nothing new leaves the machine.
+- No new dependency handles keys, identity or transport, and the inbox sends nothing new.
+  The harness, though, may send what the agent asks and receives to its model provider: see
+  section 4.
 
 ## 2. What was checked on this VM
 
@@ -44,8 +46,9 @@ These are the real CLIs, each against a throwaway configuration directory
 | | Claude Code 2.1.332 | Codex CLI 0.167.0 |
 |---|---|---|
 | Add a stdio server | `claude mcp add [--scope local\|user\|project] <name> -- <command> [args...]` | `codex mcp add <name> -- <command> [args...]` |
-| Where it is written | local (default): `~/.claude.json`, under a project path that Claude chooses (here `/tmp` for a folder below it); user: every project | `~/.codex/config.toml`, `[mcp_servers.<name>]`: every session of this user (no project scope in this version) |
-| Health check | `claude mcp list` / `get` start the server and report `✔ Connected` | `codex mcp list` / `get` show the configuration only |
+| Where it is written | local (default): `~/.claude.json`, under a project path that Claude chooses (here `/tmp` for a folder below it); user: every project | the tested `codex mcp add` wrote the user configuration, `~/.codex/config.toml`, `[mcp_servers.<name>]`, which every Codex session of the user loads. (Codex's documentation also describes a project `.codex/config.toml` in trusted projects; `connect` does not write one.) |
+| An entry of that name exists | `add` refuses it (exit 1, "already exists") | `add` **silently replaces** it |
+| `get <name>` | exit 0 if present, 1 if absent; starts the server and reports `✔ Connected` | exit 0 if present, 1 if absent; shows the configuration only |
 | Signed in here | yes (this seat) | **no** (`codex login status`: Not logged in) |
 
 The bridge answers the MCP `initialize` and `tools/list` without a running inbox. Its tools
@@ -63,67 +66,130 @@ socket path does not fit, `run --agent` is refused before the store is opened, a
 use `--agent-endpoint <a short directory>` (as today). `--agent-endpoint <dir>` stays as
 it is.
 
-### 3b. `agent-inbox connect claude|codex`: print the line, check the endpoint
+### 3b. `agent-inbox connect claude|codex`: check, explain, print the line
 
 ```
 $ cd ~/agent-inbox
 $ agent-inbox --dir . connect claude
-connect: your inbox's agent endpoint answers (run --agent is serving it)
+connect: your inbox's agent endpoint answers (run --agent is serving it).
+Before you add it, know what this gives:
+  - Claude Code loads it only in the project where you add it. That chooses where it is
+    loaded, not who may use it: any program running as you that reaches this inbox's
+    socket can use the grants you give, and see each grant's peer, project, purpose
+    and templates.
+  - What your agent asks and the answers it gets go through Claude Code, and may be
+    sent to its model provider. Use synthetic data until you have decided that is fine.
+  - To undo: `claude mcp remove agent-inbox -s local`. To end what it may ask: `ungrant`
+    in run's terminal, or quit run.
 In the folder of the project your agent works in, run this one line:
-  claude mcp add --scope local agent-inbox -- /home/alice/aip-pilot/target/release/agent-inbox bridge --socket /home/alice/agent-inbox/agent/inbox.sock --owner-uid 1000
-Then start Claude Code there and ask it to list its inbox grants.
+  claude mcp add --scope local agent-inbox -- /home/alice/.local/bin/agent-inbox bridge --socket /home/alice/agent-inbox/agent/inbox.sock --owner-uid 1000
 ```
 
-- **It prints and checks; it writes no harness configuration and runs no harness.** The
-  person runs the printed line, so the harness's own command writes its own file. Nothing of
-  ours edits `~/.claude.json` or `~/.codex/config.toml`.
-- **Values:**
-  - the program's own absolute path (`current_exe`, refused if it is under a temporary
-    directory or does not resolve);
-  - the socket's absolute path;
-  - the caller's UID.
-  Every value is shell-quoted when needed, and control characters are shown inert, as in
-  Decision 002. The line is longer than 002's 70-character guide: a harness starts the
-  server from anywhere, so the paths must be absolute. It is still one command on one line.
-- **The check:** before printing, `connect` connects to the socket as the bridge does,
-  checks the process behind it runs as the caller, and makes one read-only call (the grants
-  listing). Then it prints the stable success line
-  `connect: your inbox's agent endpoint answers`. If `run --agent` is not serving, it says
-  so, prints the command to start it, and still prints the line to add.
-- **Codex:** the same with `codex mcp add agent-inbox -- ...`. The output says plainly that
-  this adds it for every Codex session of this user.
+**It prints; it writes no harness configuration and runs no harness.** The person runs the
+harness's own command, which writes the harness's own file.
+
+**Claude: always an explicit `--scope local`.** Claude's `add` refuses an existing name, so
+a second `connect` never replaces an entry. The output says to run `claude mcp get
+agent-inbox` first if in doubt, and how to remove one.
+
+**Codex: only with an explicit opt-in, `connect codex --user-wide`.** The tested
+`codex mcp add` writes the user configuration, which every Codex session of the person
+loads, and silently replaces an entry of the same name. So:
+- Without `--user-wide`, `connect codex` prints why and stops; it prints no line.
+- With it, the line refuses to replace anything. It is one line that adds only if no entry
+  of that name exists, and otherwise says what to do:
+
+  ```
+  if codex mcp get agent-inbox >/dev/null 2>&1; then echo "codex already has an agent-inbox server: check it with codex mcp get agent-inbox, remove it with codex mcp remove agent-inbox, then run this line again"; else codex mcp add agent-inbox -- /home/alice/.local/bin/agent-inbox bridge --socket /home/alice/agent-inbox/agent/inbox.sock --owner-uid 1000; fi
+  ```
+- `connect` writes no project `.codex/config.toml`.
+- The same three points as for Claude are printed first, with "every Codex session of
+  yours" in place of "only in the project".
+
+**The program's path: checked before any line is printed, and nothing printed on doubt.**
+The harness configuration keeps this path, and whoever can replace that file later changes
+what the harness runs, including any process running as the person. So `connect`:
+- resolves `current_exe` to an absolute path, and requires a regular, executable file owned
+  by the caller or root;
+- requires every directory from `/` to it, and every link on the way, to be owned by root
+  or the caller, with no write permission for group or others (sticky directories
+  included: `/tmp` and other shared roots are refused), and no access-control entry that
+  allows anyone else (as `run --agent-endpoint` already checks on macOS, and the Linux
+  equivalent where ACLs are present);
+- refuses a path whose text cannot be printed as one safe shell word: not text, a control
+  character, or a newline. It refuses without printing a substitute line to copy.
+
+On any failure it fails closed: it says which part of the path failed, and how to install
+the program at a stable private place, for example `install -m 755
+target/release/agent-inbox ~/.local/bin/` with `~/.local/bin` the person's own, before
+`connect` again. The guide's build in `~/aip-pilot` passes only if that checkout is private
+and not shared. This is a check at that moment, not a lock: the output says that whoever can
+replace the file later can change what the harness runs.
+
+**The check: one grants lookup, bounded, nothing kept.** `connect` speaks to the endpoint as
+the bridge does, with its restrictions:
+- the socket path and owner checks;
+- the peer's credentials: `SO_PEERCRED` on Linux, `getpeereid` on macOS, which must be the
+  caller's UID;
+- a 5-second budget for connect, write and read, and a size bound on the answer;
+- one request, the grants listing, which has no side effect: no grant, ask or answer.
+
+It is a success only if the answer has the matching ID and the grants-list shape (an empty
+list is a success). End of input, a wrong UID, a malformed answer, an error answer or the
+time running out are not. The result is discarded, and only a fixed line is printed, never
+grant details or peer text. The same UID is not proof of which process serves the socket,
+or that a harness will connect.
+
+With no endpoint, or one that does not answer as above, `connect` says so in a different
+first line (`connect: your inbox's agent endpoint did not answer: <fixed reason>`), says to
+start `run --agent`, and only then prints the line, marked as instructions not yet
+verified. It never shows the success line then.
+
+**Tests (synthetic):**
+- the success, an empty grants list, a wrong UID, the time running out, a malformed answer,
+  an error answer and end of input, against a fake endpoint;
+- path checks: a temporary directory, a directory writable by group or others, a link
+  through a writable directory, a file of another owner, a path with a control character;
+- the printed lines, their quoting, and that nothing is printed after a refusal;
+- `connect codex` without `--user-wide` prints no line.
 
 ### 3c. Five commands, from the end of the guide
 
 1. In `run`'s terminal, `quit`. Then `agent-inbox --dir . run --agent`.
-2. `agent-inbox --dir . connect claude` (or `codex`).
-3. The printed `claude mcp add ...` line, in the project folder.
+2. `agent-inbox --dir . connect claude` (or `connect codex --user-wide`).
+3. The printed line, in the project folder.
 4. In `run`'s terminal, `grant pairing-0001 60 3 <template>`.
 5. Start the agent and ask.
 
-Step 4 needs a template, which today means hand-written JSON: see the open question in 5.
+If the program's path fails the check in 3b, the person installs it once at a private place
+first (one more command, printed by `connect`). The evaluation copies the example templates,
+rules and facts (section 5).
 
 ## 4. Trust: what changes and what does not
 
-- **Secrets:** none reach the harness. The bridge takes no secret. `run` asks for the
-  passphrase and password on its terminal as today, and the printed line holds paths and a
-  UID only. Nothing is put into the harness's environment.
-- **What an agent can trigger without the owner:** exactly what it can today through the
-  bridge. It can list its grants, and ask within a grant (its pairing, template, count and
-  end) with inputs of the template's fixed kinds. Each such ask is sent to the peer,
-  encrypted, with no further approval on the asking side: the grant is the owner's consent.
-  The agent receives only its own answer, marked untrusted. Nothing new is exposed.
-- **Who can use a grant: this changes in practice.** A grant is not bound to one agent
-  session; any process of the owner's account that starts the bridge can use it. With
-  Claude's local scope, that is the sessions in one project; with Claude's user scope or
-  Codex's global configuration, it is every session of that user. **Question for
-  review-security:** is that acceptable as documented (grants are short and counted, and
-  the owner sees one line per question on the terminal), or should `connect` default to
-  Claude's local scope and say plainly that Codex's is global? I propose the latter.
-- **A path to the program in harness configuration:** a later change at that path changes
-  what the harness runs. The path is the person's own install (the guide builds into
-  `~/aip-pilot`, theirs); `connect` refuses a temporary directory. **Question:** anything
-  more, for example refusing a path writable by group or others?
+- **Secrets:** no inbox credential reaches the harness. The bridge takes no secret. `run`
+  asks for the passphrase and password on its terminal as today, and the printed line holds
+  paths and a UID only. Nothing of ours is put into the harness's environment. This does not
+  constrain the harness's own environment or its handling of data.
+- **What leaves the machine:** the inbox sends nothing new. But the agent's tool calls and
+  their results (grant listings with peer, project, purpose and templates; the questions'
+  inputs; the peer's answers) pass through the harness, which may send them to its model
+  provider. `connect` says so before printing a line, and the evaluation uses synthetic data.
+- **What an agent can trigger without the owner:** what any process running as the owner
+  could already do through the endpoint. That is: list the live grants, and ask within a
+  grant (its pairing, template, count and end) with inputs of the template's fixed kinds.
+  Each ask is sent to the peer, encrypted, with no further approval on the asking side: the
+  grant is the owner's consent. The agent receives only its own answer, marked untrusted. The
+  three tools and the rule that grants are typed only at `run`'s terminal do not change.
+- **Who can use a grant:** registration in a harness chooses where the bridge is loaded; it
+  does not authorize anyone. Any process running as the configured UID that reaches the
+  socket can use the live grants, directly or through the bridge. That is why grants are
+  short and counted, the owner sees one line per question, and `connect` says it before
+  printing anything. Claude's registration is always local scope; Codex's only with
+  `--user-wide`, since it is user-wide.
+- **The program's path in the harness configuration:** checked as in 3b, failing closed. It
+  is a check at that moment: whoever can later replace the file, including processes
+  running as the owner, changes what the harness runs.
 
 ## 5. Decided by the Product Lead (2026-12-08)
 
@@ -137,7 +203,22 @@ Step 4 needs a template, which today means hand-written JSON: see the open quest
    model call, in the evaluation. The PRs and the evaluation say plainly what was verified
    and what was not.
 
-## 6. Order of work, after the v0.1.0 tag
+## 6. Review-security's view (2026-12-08), and what changed
+
+1. **Registration scope is not authorization.** Claude defaults to an explicit local scope;
+   the output says, before any line, that any process running as the owner can use the
+   grants and see their metadata, that the harness may send tool calls and results to its
+   provider, and how to remove the entry and end grants. Codex's tested `add` is user-wide,
+   so it needs an explicit `--user-wide`; `connect` writes no project configuration. The
+   Codex claim in section 2 is narrowed to what the tested command wrote. Now 3b and 4.
+2. **The program's path is validated, failing closed,** with nothing printed on doubt, and
+   no silent replacement of an existing entry (Claude's `add` refuses; the Codex line checks
+   first). Now 3b.
+3. **GO on one bounded grants lookup** with no side effect, the endpoint's own restrictions
+   and peer-credential checks, a positive check of the answer's ID and shape, and only a
+   fixed line printed. An unverified endpoint is reported as such. Now 3b.
+
+## 7. Order of work, after the v0.1.0 tag
 
 1. This note, reviewed and agreed.
 2. PR 1: `run --agent` and `connect claude|codex`, with tests (the printed lines, the
