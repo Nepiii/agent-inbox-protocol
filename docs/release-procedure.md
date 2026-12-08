@@ -33,9 +33,10 @@ Three parts, all required:
    change them.
 
    **The live refusal test**, made once before the first tag and recorded on the release
-   row, uses a temporary ruleset, never a real version tag (a version tag could then never
-   be moved or deleted). The owner adds a ruleset with the same rules and bypass on
-   `refs/tags/ruleset-test-*` (one rule set for create, one for update and delete). Then:
+   row, uses two temporary rulesets, never a real version tag (a version tag could then
+   never be moved or deleted). The owner adds two rulesets on `refs/tags/ruleset-test-*`
+   matching the two above, with the same rules and bypass (one for create, one for update
+   and delete). Then:
    - the agents' App, used by a seat, tries to create `ruleset-test-1`: **refused** by the
      rule;
    - the owner creates `ruleset-test-1` on any commit with his own account: **allowed**;
@@ -52,8 +53,7 @@ Three parts, all required:
 2. **The tagged commit must be a proven candidate.** For a tag run, `plan` confirms
    through the Actions API (with `actions: read`, in `plan` only) that this workflow ran
    on exactly that commit as a dry run, on a push to `main`, and succeeded; if it cannot
-   confirm that, for any reason, it fails and nothing is built or released. This check is
-   in the workflow already; it has no effect until part 3.
+   confirm that, for any reason, it fails and nothing is built or released.
 3. **The tag trigger** (`push: tags: ['v*']` in the workflow), added in a reviewed change
    that review-security verified against the rulesets as configured: who exactly can
    create a version tag, that the seats' credentials cannot, and that a tag releases only a
