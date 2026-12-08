@@ -343,7 +343,7 @@ else's file.
 | `awaiting-room` in `status` | Your inbox has not been started since pairing: start it (step 5). |
 | `agent-inbox: command not found` | Run the `export PATH=…` line (step 1) in this terminal. |
 | `connect: your inbox's agent endpoint did not answer` | Read the reason it prints after it. Most often your inbox is not running with `--agent`: start it (step 6). The lines it prints are instructions only. |
-| `connect: a harness should not keep this program's path` | Others may write to a folder the program is in. Run the lines it prints: they make a private copy in `~/.local/bin`, and from then on you use `~/.local/bin/agent-inbox` for `connect`. If it says `This is already your private copy`, run the `chmod go-w` line it prints, then connect again. |
+| `connect: a harness should not keep this program's path` | Others may write to a folder the program is in. It prints one line that makes a private copy in `~/.local/bin` and connects with it: run that line. From then on, use `~/.local/bin/agent-inbox` for `connect`. If it says `This is already your private copy`, run the one line it prints. If it says `~/.local/bin cannot hold a private copy as it is`, ask the operator. |
 | `no inbox in this folder` | You are not in your inbox's folder: `cd ~/agent-inbox` (or the folder `setup` made), then run it again. |
 
 ## When you are finished
