@@ -305,11 +305,6 @@ pub enum Probe {
 pub fn probe(socket: &Path, me: u32, budget: Duration) -> Probe {
     use Probe::DidNotAnswer;
     let deadline = Instant::now() + budget;
-    let left = || {
-        deadline
-            .checked_duration_since(Instant::now())
-            .filter(|d| !d.is_zero())
-    };
     let mut stream = match connect_within(socket, deadline) {
         Ok(stream) => stream,
         Err(why) => return DidNotAnswer(why),
@@ -318,38 +313,31 @@ pub fn probe(socket: &Path, me: u32, budget: Duration) -> Probe {
         Ok(uid) if uid == me => {}
         _ => return DidNotAnswer("the process behind the endpoint does not run as you"),
     }
-    // Every write, as every read, waits only for what is left of the one budget.
+    // The socket stays non-blocking: every write and every read first waits with poll()
+    // for what is left of the one budget. No socket option is set per step (macOS refuses
+    // setsockopt with EINVAL once the peer has closed, which a peer that answers and closes
+    // would otherwise turn into a false "not in time").
     let request = b"{\"id\":1,\"tool\":\"inbox_grants\",\"arguments\":{}}\n";
     let mut sent = 0;
     while sent < request.len() {
-        let Some(time) = left() else {
-            return DidNotAnswer("the request could not be written in time");
-        };
-        if stream.set_write_timeout(Some(time)).is_err() {
+        if !ready(&stream, libc::POLLOUT, deadline) {
             return DidNotAnswer("the request could not be written in time");
         }
         match stream.write(&request[sent..]) {
             Ok(0) => return DidNotAnswer("the endpoint closed the connection"),
             Ok(n) => sent += n,
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
             Err(e)
                 if matches!(
                     e.kind(),
-                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                ) =>
-            {
-                return DidNotAnswer("the request could not be written in time")
-            }
+                    std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
+                ) => {}
             Err(_) => return DidNotAnswer("the connection failed"),
         }
     }
     let mut answer = Vec::new();
     let mut chunk = [0u8; 8192];
     loop {
-        let Some(time) = left() else {
-            return DidNotAnswer("it did not answer in time");
-        };
-        if stream.set_read_timeout(Some(time)).is_err() {
+        if !ready(&stream, libc::POLLIN, deadline) {
             return DidNotAnswer("it did not answer in time");
         }
         match stream.read(&mut chunk) {
@@ -375,12 +363,8 @@ pub fn probe(socket: &Path, me: u32, budget: Duration) -> Probe {
             Err(e)
                 if matches!(
                     e.kind(),
-                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                ) =>
-            {
-                return DidNotAnswer("it did not answer in time")
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                    std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
+                ) => {}
             Err(_) => return DidNotAnswer("the connection failed"),
         }
     }
@@ -403,7 +387,7 @@ pub fn probe(socket: &Path, me: u32, budget: Duration) -> Probe {
 /// Connects to the Unix socket at `socket` before `deadline`: a non-blocking connect,
 /// waited for with `poll` when it is in progress, and retried while the listener's queue is
 /// full (Linux answers `EAGAIN` then), always within what is left of the deadline. The
-/// stream returned is blocking again, for reads and writes with their own timeouts.
+/// stream returned is non-blocking.
 fn connect_within(
     socket: &Path,
     deadline: Instant,
@@ -509,10 +493,40 @@ fn connect_within(
             _ => return Err("nothing accepted a connection on the endpoint socket"),
         }
     }
-    if !set_flags(false) {
-        return Err("the connection failed");
-    }
+    // The stream stays non-blocking: [`probe`] waits with [`ready`] before every step.
     Ok(std::os::unix::net::UnixStream::from(fd))
+}
+
+/// Whether `stream` is ready for `events` (`POLLIN` or `POLLOUT`) before `deadline`. A
+/// peer that has closed counts as ready: the read or write that follows says so. A signal
+/// waits again, within what is left.
+fn ready(
+    stream: &std::os::unix::net::UnixStream,
+    events: libc::c_short,
+    deadline: Instant,
+) -> bool {
+    use std::os::fd::AsRawFd;
+    loop {
+        let Some(time) = deadline
+            .checked_duration_since(Instant::now())
+            .filter(|d| !d.is_zero())
+        else {
+            return false;
+        };
+        let mut poll = libc::pollfd {
+            fd: stream.as_raw_fd(),
+            events,
+            revents: 0,
+        };
+        let ms = time.as_millis().clamp(1, i32::MAX as u128) as libc::c_int;
+        // SAFETY: one pollfd, valid for the call.
+        match unsafe { libc::poll(&mut poll, 1, ms) } {
+            n if n > 0 => return true,
+            0 => return false,
+            _ if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted => {}
+            _ => return false,
+        }
+    }
 }
 
 /// The shape of a successful `inbox_grants` result (docs/spec/v0.1/schemas/agent-tools.json):
