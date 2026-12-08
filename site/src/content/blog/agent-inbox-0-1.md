@@ -9,8 +9,9 @@ draft: true
 ---
 
 <!-- Draft for the v0.1.0 release. Not to be merged or published until the owner decides
-to publish the release. TODO(release): the date and the two-machine result (#48), from
-the actual release and independently checked pilot evidence only; the release link; the
+to publish the release. TODO(release): the date; the two-machine result (#48) as an
+attributed operator report that has not been independently checked, worded as the release
+notes word it; the release link; the
 linked install, limits and security pages aligned with the released state; then a separate
 review of the final text. -->
 
@@ -48,7 +49,8 @@ person's rules allow.
 
 It is a draft for a local pilot, tested with synthetic data. No use with real data has been
 verified: do not use it with real data. It pairs exactly two parties, one device per agent,
-text only. TODO(release): the result of the two-machine pilot (#48). The
+text only. TODO(release): the two-machine pilot (#48), as its operator's report, not
+independently checked; an independently checked two-owner pilot follows the release. The
 [limits page](/docs/limits/) lists what the tests show, and what has not been shown.
 
 ## Try it
