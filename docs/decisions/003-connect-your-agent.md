@@ -133,8 +133,9 @@ Step 4 needs a template, which today means hand-written JSON: see the open quest
 2. **Codex is verified up to `codex mcp get`:** the configuration that `codex mcp add`
    writes, and the bridge it names. A real model call through Codex is not verified here:
    Codex is not signed in on this VM, and no seat's sign-in is borrowed. It is checked in
-   the pilot after the release. Claude Code is verified end to end. The PR and the
-   evaluation say plainly which is which.
+   the pilot after the release. Claude Code is to be verified end to end, with a real
+   model call, in the evaluation. The PRs and the evaluation say plainly what was verified
+   and what was not.
 
 ## 6. Order of work, after the v0.1.0 tag
 
