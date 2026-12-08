@@ -99,9 +99,12 @@ fn check_program_below(path: &Path, me: u32, top: Option<&Path>) -> Result<(), U
     let open = |parent: Option<&OwnedFd>, name: &std::ffi::OsStr, dir: bool, at: &Path| {
         let c = std::ffi::CString::new(name.as_bytes())
             .map_err(|_| fail(at, "its path holds a NUL"))?;
+        // Non-blocking: a special file put there (a named pipe with no writer) cannot hold
+        // the check. What was opened is checked through its descriptor below.
         let flags = libc::O_RDONLY
             | libc::O_NOFOLLOW
             | libc::O_CLOEXEC
+            | libc::O_NONBLOCK
             | if dir { libc::O_DIRECTORY } else { 0 };
         // SAFETY: `c` is NUL-terminated, and `parent`'s descriptor is open while borrowed.
         let raw = unsafe {
@@ -180,6 +183,30 @@ fn check_program_below(path: &Path, me: u32, top: Option<&Path>) -> Result<(), U
         parent = fd;
     }
     at.push(last);
+    // A known special file (a pipe, a device, a socket) is refused before it is opened.
+    {
+        let c = std::ffi::CString::new(last.as_bytes())
+            .map_err(|_| fail(&at, "its path holds a NUL"))?;
+        // SAFETY: a zeroed stat is a valid value; `c` is NUL-terminated and `parent` is
+        // open while borrowed.
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        let found = unsafe {
+            libc::fstatat(
+                parent.as_raw_fd(),
+                c.as_ptr(),
+                &mut st,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        if found != 0 {
+            return Err(fail(&at, "it cannot be read"));
+        }
+        match st.st_mode & libc::S_IFMT {
+            libc::S_IFREG => {}
+            libc::S_IFLNK => return Err(fail(&at, "it is a link")),
+            _ => return Err(fail(&at, "it is not a regular file")),
+        }
+    }
     let file = open(Some(&parent), last, false, &at)?;
     let m = meta(&file, &at)?;
     if !m.file_type().is_file() {
@@ -701,6 +728,14 @@ mod tests {
             "it is a link"
         );
         assert_eq!(check(&bin).unwrap_err().why, "it is not a regular file");
+        // A named pipe with no writer is refused at once, never opened and waited on.
+        let fifo = bin.join("fifo");
+        let name = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: `name` is NUL-terminated.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o755) }, 0);
+        let start = std::time::Instant::now();
+        assert_eq!(check(&fifo).unwrap_err().why, "it is not a regular file");
+        assert!(start.elapsed() < Duration::from_secs(2));
         let odd = bin.join("odd\nname");
         std::fs::write(&odd, b"synthetic").unwrap();
         set(&odd, 0o755);
