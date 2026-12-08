@@ -40,11 +40,15 @@ Three parts, all required:
      rule;
    - the owner creates `ruleset-test-1` on any commit with his own account: **allowed**;
    - the agents' App tries to move it to another commit and to delete it: **both refused**;
-   - the owner removes the temporary rulesets, then the test tag.
+   - the owner removes the temporary rulesets, then the test tag;
+   - the owner reads both version-tag rulesets on their settings page (an admin view: the
+     Apps cannot read bypass lists): `release tags: create` lists only the repository admin
+     role as a bypass, always; `release tags: never move or delete` lists no bypass at all.
 
-   Each result is recorded with the command and GitHub's answer. If the agents' App can do
-   any of the three, or the owner cannot create the test tag, stop: the release waits until
-   the rulesets are fixed and the test passes.
+   Each result is recorded with the command and GitHub's answer, and the bypass lists as
+   read. If the agents' App can do any of the three, the owner cannot create the test tag,
+   or either bypass list differs, stop: the release waits until the rulesets are fixed and
+   the test passes.
 2. **The tagged commit must be a proven candidate.** For a tag run, `plan` confirms
    through the Actions API (with `actions: read`, in `plan` only) that this workflow ran
    on exactly that commit as a dry run, on a push to `main`, and succeeded; if it cannot
