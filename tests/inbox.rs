@@ -232,7 +232,11 @@ struct Bench {
 
 impl Bench {
     fn new(name: &str, rules: Vec<Rule>) -> Self {
-        let (facts, rejected) = load_facts(&records());
+        Self::with_records(name, rules, &records())
+    }
+
+    fn with_records(name: &str, rules: Vec<Rule>, records: &Value) -> Self {
+        let (facts, rejected) = load_facts(records);
         assert!(rejected.is_empty(), "{rejected:?}");
         let log: Log = Rc::default();
         let read: ReadLog = Arc::new(Mutex::new(Vec::new()));
@@ -646,6 +650,10 @@ fn malformed_facts_are_rejected_whole_at_load() {
         variant(&|f| f["project"] = json!("")),
         variant(&|f| f["unexpected"] = json!(true)),
         variant(&|f| f["id"] = json!("fact-0001")),
+        // What a reply may carry (spec 5.1).
+        variant(&|f| f["statement"] = json!("s".repeat(4001))),
+        variant(&|f| f["provenance"]["source"] = json!("s".repeat(129))),
+        variant(&|f| f["project"] = json!("p".repeat(129))),
         fact(
             "fact-ok",
             PROJECT,
@@ -662,11 +670,16 @@ fn malformed_facts_are_rejected_whole_at_load() {
         ["fact-0001", "fact-ok"],
         "valid facts must survive, malformed ones must not"
     );
-    assert_eq!(rejected.len(), 11);
+    assert_eq!(rejected.len(), 14);
     assert_eq!(
         rejected.iter().map(|r| r.index).collect::<Vec<_>>(),
-        (1..=11).collect::<Vec<_>>()
+        (1..=14).collect::<Vec<_>>()
     );
+    // At the limits, a fact loads.
+    let mut edge = example("fact");
+    edge["statement"] = json!("é".repeat(4000));
+    edge["provenance"]["source"] = json!("é".repeat(128));
+    assert_eq!(load_facts(&json!([edge])).1.len(), 0);
 
     // A rejected fact answers nothing.
     let source = MemoryFacts::new(facts);
@@ -685,6 +698,55 @@ fn malformed_facts_are_rejected_whole_at_load() {
         );
     }
     assert!(load_facts(&json!({ "not": "a list" })).0.is_empty());
+}
+
+/// A reply stays within the limits (spec 5.1 L2): of the matching facts, in order, as
+/// many as fit in 16 parts and 4000 characters of text. Each part keeps its provenance.
+#[test]
+fn a_composed_reply_stays_within_the_limits() {
+    let many: Vec<Value> = (0..17)
+        .map(|n| {
+            fact(
+                &format!("fact-many-{n:02}"),
+                PROJECT,
+                &["fact.lookup"],
+                &format!("Seed order note {n}."),
+                &["seed order"],
+                true,
+            )
+        })
+        .collect();
+    let mut bench = Bench::with_records("limits-parts", rules(), &json!(many));
+    let item = released(bench.handle(&request("req-many", "fact.lookup", PROJECT, SEED_QUESTION)));
+    let sent = texts(&item);
+    assert_eq!(sent.len(), 16);
+    assert_eq!(sent[15], "Seed order note 15.");
+    let provenance =
+        &item.snapshot()["artifacts"][0]["metadata"]["urn:agent-inbox:v0:reply"]["provenance"];
+    assert_eq!(provenance.as_array().unwrap().len(), 16);
+
+    let long: Vec<Value> = (0..3)
+        .map(|n| {
+            let statement = format!("Seed order {n}: {}", "x".repeat(1500));
+            fact(
+                &format!("fact-long-{n}"),
+                PROJECT,
+                &["fact.lookup"],
+                &statement,
+                &["seed order"],
+                true,
+            )
+        })
+        .collect();
+    let mut bench = Bench::with_records("limits-chars", rules(), &json!(long));
+    let item = released(bench.handle(&request("req-long", "fact.lookup", PROJECT, SEED_QUESTION)));
+    let sent = texts(&item);
+    assert_eq!(
+        sent.len(),
+        2,
+        "the third statement would pass 4000 characters"
+    );
+    assert!(sent.iter().map(|t| t.chars().count()).sum::<usize>() <= 4000);
 }
 
 fn rand_suffix() -> u32 {
@@ -768,6 +830,47 @@ fn invalid_requests_are_refused_before_any_lookup() {
             "unusable id",
             Box::new(|m| m["messageId"] = json!("has spaces")),
         ),
+        // Spec 5.1 and section 6: role, limits and wire times.
+        (
+            "no role",
+            Box::new(|m| {
+                m.as_object_mut().unwrap().remove("role");
+            }),
+        ),
+        (
+            "another role",
+            Box::new(|m| m["role"] = json!("ROLE_AGENT")),
+        ),
+        (
+            "17 parts",
+            Box::new(|m| m["parts"] = json!(vec![json!({ "text": "seed order" }); 17])),
+        ),
+        (
+            "4001 characters",
+            Box::new(|m| {
+                let pad = "x".repeat(4001 - SEED_QUESTION.chars().count());
+                m["parts"] = json!([{ "text": format!("{SEED_QUESTION}{pad}") }]);
+            }),
+        ),
+        (
+            "4001 characters across parts",
+            Box::new(|m| {
+                let pad = "x".repeat(4001 - SEED_QUESTION.chars().count());
+                m["parts"] = json!([{ "text": SEED_QUESTION }, { "text": pad }]);
+            }),
+        ),
+        (
+            "project over 128 bytes",
+            Box::new(|m| m["metadata"][EXT]["project"] = json!("p".repeat(129))),
+        ),
+        (
+            "createdAt with an offset, same instant",
+            Box::new(|m| m["metadata"][EXT]["createdAt"] = json!("2030-02-12T11:00:00+01:00")),
+        ),
+        (
+            "expiresAt with a lowercase z",
+            Box::new(|m| m["metadata"][EXT]["expiresAt"] = json!("2030-02-13T10:00:00z")),
+        ),
     ];
     let mut bench = Bench::new("invalid", rules());
     for (name, edit) in &edits {
@@ -783,6 +886,18 @@ fn invalid_requests_are_refused_before_any_lookup() {
 
     // None of them was recorded: the valid request with that ID is processed normally.
     assert!(matches!(bench.handle(&base()), Handled::Release(_)));
+
+    // Exactly at the limits: 16 parts and 4000 characters in all (multibyte characters
+    // count once each).
+    let mut full = request("req-limits", "fact.lookup", PROJECT, SEED_QUESTION);
+    let mut parts = vec![json!({ "text": SEED_QUESTION })];
+    let left = 4000 - SEED_QUESTION.chars().count();
+    for n in 0..15 {
+        let chars = left / 15 + usize::from(n < left % 15);
+        parts.push(json!({ "text": "é".repeat(chars) }));
+    }
+    full["parts"] = json!(parts);
+    assert!(matches!(bench.handle(&full), Handled::Release(_)));
 
     // Edge of the skew allowance: created exactly SKEW ahead is still valid.
     let mut edge = request("req-edge", "fact.lookup", PROJECT, SEED_QUESTION);

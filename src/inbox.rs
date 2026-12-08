@@ -15,7 +15,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use time::{format_description::well_known::Rfc3339, Duration, OffsetDateTime, UtcOffset};
 
-use crate::envelope::{usable_id, REPLY_EXT, REQUEST_EXT};
+use crate::envelope::{
+    chars_up_to, usable_id, utc_time, MAX_PARTS, MAX_PROJECT_BYTES, MAX_SOURCE_CHARS,
+    MAX_TEXT_CHARS, REPLY_EXT, REQUEST_EXT,
+};
 
 /// Request types of contract version 0.1 (spec section 6). An unknown type is refused.
 pub const REQUEST_TYPES: [&str; 3] = ["fact.lookup", "billing.question", "activity.query"];
@@ -60,6 +63,16 @@ impl Fact {
         }
         if self.provenance.source.is_empty() {
             return Err("provenance source must not be empty");
+        }
+        // What a reply may carry (5.1), so that a fact used in one fits.
+        if chars_up_to(&self.statement, MAX_TEXT_CHARS) > MAX_TEXT_CHARS {
+            return Err("statement is longer than 4000 characters");
+        }
+        if chars_up_to(&self.provenance.source, MAX_SOURCE_CHARS) > MAX_SOURCE_CHARS {
+            return Err("provenance source is longer than 128 characters");
+        }
+        if self.project.len() > MAX_PROJECT_BYTES {
+            return Err("project is longer than 128 bytes");
         }
         if self.answers.is_empty() {
             return Err("answers must list at least one request type");
@@ -481,11 +494,7 @@ pub struct MarkerStore {
 
 impl MarkerStore {
     fn lock(path: &Path) -> Result<std::fs::File, MarkerError> {
-        let lock = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(path.with_extension("lock"))
+        let lock = crate::ownerfile::lock(&path.with_extension("lock"))
             .map_err(|e| MarkerError::Unavailable(e.to_string()))?;
         lock.try_lock().map_err(|_| MarkerError::InUse)?;
         Ok(lock)
@@ -590,7 +599,8 @@ impl MarkerStore {
         use std::io::Write;
         let err = |e: std::io::Error| MarkerError::Write(e.to_string());
         let tmp = self.path.with_extension("tmp");
-        let mut file = std::fs::File::create(&tmp).map_err(err)?;
+        // A new owner-only file each time, never a leftover reused.
+        let mut file = crate::ownerfile::staging(&tmp).map_err(err)?;
         let bytes =
             serde_json::to_vec(&self.data).map_err(|e| MarkerError::Write(e.to_string()))?;
         file.write_all(&bytes).map_err(err)?;
@@ -865,11 +875,22 @@ impl<F: FactSource, R: Rules> Responder<'_, F, R> {
         }
 
         // Step 5: compose from matching in-scope facts only. The text of the question
-        // selects among them; it cannot widen the scope (R4, F2).
-        let used: Vec<&ValidFact> = in_scope
+        // selects among them; it cannot widen the scope (R4, F2). A reply stays within
+        // the limits (5.1): the matching facts are taken in order while the parts and
+        // their text fit.
+        let mut used: Vec<&ValidFact> = Vec::new();
+        let mut chars = 0;
+        for fact in in_scope
             .iter()
             .filter(|f| matches_question(f, &request.question))
-            .collect();
+        {
+            let n = fact.statement.chars().count();
+            if used.len() == MAX_PARTS || chars + n > MAX_TEXT_CHARS {
+                break;
+            }
+            chars += n;
+            used.push(fact);
+        }
         let outcome = if used.is_empty() {
             Outcome::NoFacts
         } else {
@@ -978,13 +999,18 @@ struct Request {
 }
 
 impl Request {
-    /// Every required field must be present and well formed, and the type registered
-    /// (R1). Anything else is refused before the claim.
+    /// Every required field must be present and well formed, the role exactly
+    /// `ROLE_USER`, the type registered (R1), the times wire times and the question within
+    /// the limits (5.1). Anything else is refused before the claim; the question is
+    /// measured before any of it is copied.
     fn parse(message: &Value) -> Option<Self> {
         let id = message
             .get("messageId")?
             .as_str()
             .filter(|id| usable_id(id))?;
+        if message.get("role")?.as_str()? != "ROLE_USER" {
+            return None;
+        }
         let ext = message.get("metadata")?.get(REQUEST_EXT)?.as_object()?;
         let known = ["type", "project", "createdAt", "expiresAt"];
         if ext.len() != known.len() || !known.iter().all(|k| ext.contains_key(*k)) {
@@ -993,10 +1019,20 @@ impl Request {
         let request_type = ext["type"].as_str().filter(|t| REQUEST_TYPES.contains(t))?;
         let project = ext["project"]
             .as_str()
-            .filter(|p| !p.is_empty() && p.len() <= 128)?;
-        let created_at = OffsetDateTime::parse(ext["createdAt"].as_str()?, &Rfc3339).ok()?;
-        let expires_at = OffsetDateTime::parse(ext["expiresAt"].as_str()?, &Rfc3339).ok()?;
+            .filter(|p| !p.is_empty() && p.len() <= MAX_PROJECT_BYTES)?;
+        let created_at = utc_time(ext["createdAt"].as_str()?)?;
+        let expires_at = utc_time(ext["expiresAt"].as_str()?)?;
         let parts = message.get("parts")?.as_array()?;
+        if parts.len() > MAX_PARTS {
+            return None;
+        }
+        let mut chars = 0;
+        for part in parts {
+            chars += chars_up_to(part.get("text")?.as_str()?, MAX_TEXT_CHARS);
+            if chars > MAX_TEXT_CHARS {
+                return None;
+            }
+        }
         let mut question = String::new();
         let mut texts = Vec::with_capacity(parts.len());
         for part in parts {
@@ -1055,6 +1091,125 @@ fn matches_question(fact: &Fact, question: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// Mutation (#49, invariant (c)): a mutated request that is not a request (rejected by
+    /// Request::parse) reaches no rule and no fact, records no marker, and gets the uniform
+    /// refusal.
+    #[test]
+    fn a_mutated_request_that_is_not_one_reaches_no_rule_and_no_fact() {
+        use crate::mutate::{each_case, mutate_value};
+        use std::cell::Cell;
+        struct CountedRules(Cell<usize>);
+        impl Rules for CountedRules {
+            fn lookup(&self, _: &str, _: &str, _: &str) -> Option<Rule> {
+                self.0.set(self.0.get() + 1);
+                None
+            }
+        }
+        struct CountedFacts(Cell<usize>);
+        impl FactSource for CountedFacts {
+            fn facts(&self, _: &str, _: &str) -> Result<Vec<ValidFact>, SourceError> {
+                self.0.set(self.0.get() + 1);
+                Ok(Vec::new())
+            }
+        }
+        let dir = std::env::temp_dir().join(format!("inbox-mut-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut markers = MarkerStore::create(&dir.join("markers.json")).unwrap();
+        let example: Value =
+            serde_json::from_str(include_str!("../docs/spec/v0.1/examples/request.json")).unwrap();
+        let seed = example["content"]["body"]["message"].clone();
+        let now = OffsetDateTime::parse("2030-02-12T10:01:00Z", &Rfc3339).unwrap();
+        let mut checked = 0;
+        each_case(
+            "inbox::Responder (invalid requests)",
+            0xED,
+            std::time::Duration::from_secs(1),
+            |rng, _| {
+                let mutant = mutate_value(rng, &seed);
+                if Request::parse(&mutant).is_some() {
+                    return;
+                }
+                checked += 1;
+                let (rules, facts) = (CountedRules(Cell::new(0)), CountedFacts(Cell::new(0)));
+                let live =
+                    |m: &MarkerStore| m.data.markers.values().map(BTreeMap::len).sum::<usize>();
+                let before = live(&markers);
+                let mut responder = Responder {
+                    facts: &facts,
+                    rules: &rules,
+                    markers: &mut markers,
+                };
+                let handled = responder
+                    .handle("pairing-0001", &mutant, now, "task-mut")
+                    .unwrap();
+                assert!(matches!(handled, Handled::Refuse), "{handled:?}");
+                assert_eq!(
+                    (rules.0.get(), facts.0.get()),
+                    (0, 0),
+                    "a rule or fact was consulted"
+                );
+                assert_eq!(live(&markers), before, "a marker was recorded");
+            },
+        );
+        assert!(checked > 0, "no mutant was an invalid request");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Mutation (#49): Request::parse never panics, and a request it accepts is within the
+    /// wire rules: role, wire times, project, parts and characters (5.1).
+    #[test]
+    fn mutated_requests_are_parsed_within_the_rules() {
+        use crate::envelope::{chars_up_to, utc_time};
+        use crate::mutate::{each_case, mutate_value};
+        let example: Value =
+            serde_json::from_str(include_str!("../docs/spec/v0.1/examples/request.json")).unwrap();
+        let seed = example["content"]["body"]["message"].clone();
+        each_case(
+            "inbox::Request::parse",
+            0xE8,
+            std::time::Duration::from_secs(1),
+            |rng, _| {
+                let mutant = mutate_value(rng, &seed);
+                if let Some(request) = Request::parse(&mutant) {
+                    assert_eq!(mutant["role"], "ROLE_USER");
+                    let ext = &mutant["metadata"][REQUEST_EXT];
+                    assert!(utc_time(ext["createdAt"].as_str().unwrap()).is_some());
+                    assert!(utc_time(ext["expiresAt"].as_str().unwrap()).is_some());
+                    assert!(request.project.len() <= MAX_PROJECT_BYTES);
+                    let parts = mutant["parts"].as_array().unwrap();
+                    assert!(parts.len() <= MAX_PARTS);
+                    let chars: usize = parts
+                        .iter()
+                        .map(|p| chars_up_to(p["text"].as_str().unwrap(), MAX_TEXT_CHARS))
+                        .sum();
+                    assert!(chars <= MAX_TEXT_CHARS);
+                }
+            },
+        );
+    }
+
+    /// Mutation (#49): facts are loaded without panic, and every fact loaded is within
+    /// what a reply may carry.
+    #[test]
+    fn mutated_facts_are_loaded_within_the_rules() {
+        use crate::mutate::{each_case, mutate_value};
+        let seed: Value =
+            serde_json::from_str(include_str!("../docs/spec/v0.1/examples/fact.json")).unwrap();
+        each_case(
+            "inbox::load_facts",
+            0xE9,
+            std::time::Duration::from_secs(1),
+            |rng, _| {
+                let (facts, _rejected) = load_facts(&Value::Array(vec![mutate_value(rng, &seed)]));
+                for fact in &facts {
+                    assert!(fact.statement.chars().count() <= MAX_TEXT_CHARS);
+                    assert!(fact.provenance.source.chars().count() <= MAX_SOURCE_CHARS);
+                    assert!(fact.project.len() <= MAX_PROJECT_BYTES);
+                }
+            },
+        );
+    }
 
     /// The parts of an admitted question are kept exactly, with their boundaries, for the
     /// owner's review (A1); matching still uses them joined. Their `Debug` withholds them.
@@ -1080,11 +1235,17 @@ mod tests {
         assert_eq!(debug, "AskedQuestion(3 part(s), withheld)");
         assert!(!debug.contains("synthetic"));
 
-        // Over the bounds, nothing of the question is kept; matching is unchanged.
-        message["parts"] = Value::Array(vec![serde_json::json!({ "text": "x" }); 17]);
+        // Over the kept bounds, nothing of the question is kept; matching is unchanged.
+        // Within the wire limits (4000 characters) a question can still be over them, as
+        // `show` writes it: each line break is written as two characters.
+        let breaks = "\n".repeat(MAX_TEXT_CHARS);
+        message["parts"] = serde_json::json!([{ "text": breaks }]);
         let request = Request::parse(&message).expect("a valid request");
         assert_eq!(request.asked, AskedQuestion::TooLong);
-        assert_eq!(request.question, "x ".repeat(17));
+        assert_eq!(request.question, format!("{breaks} "));
+        // Over the wire limits, the request is not a request at all.
+        message["parts"] = Value::Array(vec![serde_json::json!({ "text": "x" }); 17]);
+        assert!(Request::parse(&message).is_none());
         assert_eq!(
             format!("{:?}", request.asked),
             "AskedQuestion(too long, not kept)"

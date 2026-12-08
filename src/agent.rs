@@ -86,6 +86,8 @@ pub enum AgentError {
     BindingFailed(BindFailure),
     #[error("pairing is not active")]
     PairingNotActive,
+    #[error("only a revoked pairing can be retired")]
+    PairingNotRevoked,
     #[error("the relay requires the account password to publish this agent's identity")]
     SetupAuthRequired,
     #[error("the agent stopped after a failed write of its state; reopen it")]
@@ -136,10 +138,51 @@ pub enum DropReason {
     UnverifiedSender,
     /// T4: message index not strictly higher than the pairing's mark for that session.
     Replayed,
+    /// T4.7: the event opens a new session, and the replay state is at its bound; the
+    /// pairing was suspended before anything was admitted.
+    ReplayStateFull,
     RoomMismatch,
     WrongEventType,
     PairingNotActive,
     Envelope(EnvelopeDrop),
+}
+
+/// How many of the most recent discarded events [`Agent::dropped`] keeps.
+pub const MAX_DROPS_KEPT: usize = 64;
+
+/// T4.7: the most replay marks (Megolm sessions) one pairing may hold. A new session past
+/// it suspends the pairing.
+pub const MAX_MARKS_PER_PAIRING: usize = 10_000;
+/// T4.7: the most replay marks the store may hold across all its pairings. A new session
+/// past it suspends the pairing it came for.
+pub const MAX_MARKS_IN_STORE: usize = 20_000;
+/// The reason a pairing suspended at [`MAX_MARKS_PER_PAIRING`] carries.
+pub const PAIRING_REPLAY_STATE_FULL: &str = "this pairing's replay state is at its bound";
+/// The reason a pairing suspended at [`MAX_MARKS_IN_STORE`] carries.
+pub const STORE_REPLAY_STATE_FULL: &str =
+    "the store's replay state is at its bound (retiring old revoked pairings frees it)";
+
+/// The longest sync position (`next_batch`) the agent takes from the relay, in bytes. The
+/// position is opaque, sent back on the next sync and saved with the state; relays use
+/// short ones (tens of bytes).
+pub const MAX_SYNC_TOKEN: usize = 1024;
+
+/// Why events were discarded: the most recent [`MAX_DROPS_KEPT`] reasons and a count of
+/// all of them. A reason carries no content, so this holds nothing of what was received.
+#[derive(Default)]
+struct DropLog {
+    recent: std::collections::VecDeque<DropReason>,
+    total: u64,
+}
+
+impl DropLog {
+    fn push(&mut self, why: DropReason) {
+        if self.recent.len() == MAX_DROPS_KEPT {
+            self.recent.pop_front();
+        }
+        self.recent.push_back(why);
+        self.total = self.total.saturating_add(1);
+    }
 }
 
 /// An authenticated envelope from an active pairing.
@@ -161,6 +204,11 @@ struct State {
     /// for a store that never had an identity.
     #[serde(default)]
     identity: Option<OwnIdentity>,
+    /// P9, T4.5: the rooms of pairings that were retired. Their records and replay marks
+    /// are gone; the room stays refused for any new pairing, forever. Absent in a store
+    /// from before retiring existed, where it is empty.
+    #[serde(default)]
+    used_rooms: std::collections::BTreeSet<String>,
 }
 
 /// The name under which undelivered ciphertext is kept in the encrypted store.
@@ -461,12 +509,7 @@ impl Claimed {
             crate::storedir::prepare(dir).map_err(AgentError::State)?;
         // One writer per store: a second agent on the same directory could admit a
         // message the first already admitted (T4), so it is refused outright.
-        let lock = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(dir.join("agent.lock"))
-            .map_err(state_err)?;
+        let lock = crate::ownerfile::lock(&dir.join("agent.lock")).map_err(state_err)?;
         lock.try_lock().map_err(|e| match e {
             // Another process holds the lock: the store is busy (one writer per store).
             std::fs::TryLockError::WouldBlock => AgentError::StoreBusy,
@@ -515,7 +558,7 @@ pub struct Agent<T: Transport> {
     user_id: OwnedUserId,
     dir: PathBuf,
     state: State,
-    dropped: Vec<DropReason>,
+    dropped: DropLog,
     /// Held for the agent's lifetime: one writer per store.
     _lock: std::fs::File,
     /// Set when the state could not be written. Nothing is admitted or sent afterwards.
@@ -527,6 +570,10 @@ pub struct Agent<T: Transport> {
     /// Authenticated replies and acknowledgements that arrived while an owner's loop
     /// was taking in requests ([`crate::owner::Channel`]).
     arrived: Vec<Received>,
+    /// Suspended pairings the owner has not been told of yet, with the agent's reason:
+    /// every pairing that is suspended when the store is opened, then each one that the
+    /// agent suspends ([`crate::owner::Channel::suspended`]).
+    suspensions: Vec<(String, String)>,
     /// Requests owed an `unsupported` answer, staged for the owner (see [`Staged`]).
     staged: Arc<Mutex<Staged>>,
     /// How long one [`crate::owner::Channel::wait`] asks the relay to wait for news.
@@ -634,6 +681,14 @@ impl<T: Transport> Agent<T> {
             lock.try_clone().map_err(state_err)?,
         );
         let since = Arc::new(Mutex::new(state.since.clone()));
+        let suspensions = state
+            .pairings
+            .values()
+            .filter_map(|p| match &p.state {
+                PairingState::Suspended(why) => Some((p.id.clone(), why.clone())),
+                _ => None,
+            })
+            .collect();
         let mut agent = Self {
             transport: Arc::new(transport),
             since,
@@ -641,11 +696,12 @@ impl<T: Transport> Agent<T> {
             user_id,
             dir: dir.to_owned(),
             state,
-            dropped: Vec::new(),
+            dropped: DropLog::default(),
             _lock: lock,
             halted: Arc::new(AtomicBool::new(false)),
             outgoing,
             arrived: Vec::new(),
+            suspensions,
             staged: Arc::default(),
             wait_ms: Arc::new(AtomicU32::new(30_000)),
             refused_outgoing: AtomicUsize::new(0),
@@ -1139,14 +1195,16 @@ impl<T: Transport> Agent<T> {
         Ok(())
     }
 
-    /// True if `room_id` belongs, or ever belonged, to a pairing of this agent. Such a
-    /// room is never used for a new pairing: its old Megolm sessions must not meet an
-    /// empty replay history (T4).
+    /// True if `room_id` belongs, or ever belonged, to a pairing of this agent, including
+    /// one that was retired. Such a room is never used for a new pairing: its old Megolm
+    /// sessions must not meet an empty replay history (T4).
     fn room_was_used(&self, room_id: &str) -> bool {
-        self.state
-            .pairings
-            .values()
-            .any(|p| p.room_id.as_deref() == Some(room_id))
+        self.state.used_rooms.contains(room_id)
+            || self
+                .state
+                .pairings
+                .values()
+                .any(|p| p.room_id.as_deref() == Some(room_id))
     }
 
     /// This agent's own pin, to be given to a peer out of band.
@@ -1183,9 +1241,15 @@ impl<T: Transport> Agent<T> {
             .and_then(|p| p.room_id.as_deref())
     }
 
-    /// Events discarded so far, oldest first.
-    pub fn dropped(&self) -> &[DropReason] {
-        &self.dropped
+    /// Why the most recent discarded events (at most [`MAX_DROPS_KEPT`]) were
+    /// discarded, oldest first.
+    pub fn dropped(&self) -> Vec<DropReason> {
+        self.dropped.recent.iter().copied().collect()
+    }
+
+    /// How many events were discarded since the agent was opened.
+    pub fn dropped_total(&self) -> u64 {
+        self.dropped.total
     }
 
     // ---- pairing (section 4) ----------------------------------------------------
@@ -1322,6 +1386,32 @@ impl<T: Transport> Agent<T> {
         Ok(())
     }
 
+    /// T4.5: retires a revoked pairing. Its record and its replay marks are deleted and
+    /// its room is kept in the record of used rooms, in one write of the state: the room
+    /// stays refused for any new pairing (P9), and the capacity its marks took is free
+    /// again (T4.7). The pairing ID is not reused. Only a revoked pairing can be retired;
+    /// nothing else changes. If the write fails, the agent halts as for any failed write.
+    /// Reopened, the state is the old one (still revoked, with its marks) when the write
+    /// failed before replacing the file, and may be the new one (retired) when it failed
+    /// after, syncing the directory; never a mix, and in both the room stays refused.
+    pub fn retire(&mut self, pairing_id: &str) -> Result<(), AgentError> {
+        if self.halted.load(Ordering::Relaxed) {
+            return Err(AgentError::Halted);
+        }
+        match self.state.pairings.get(pairing_id) {
+            None => return Err(AgentError::PairingNotActive),
+            Some(p) if p.state != PairingState::Revoked => {
+                return Err(AgentError::PairingNotRevoked)
+            }
+            Some(_) => {}
+        }
+        let retired = self.state.pairings.remove(pairing_id);
+        if let Some(room) = retired.and_then(|p| p.room_id) {
+            self.state.used_rooms.insert(room);
+        }
+        self.save()
+    }
+
     fn add_pairing(
         &mut self,
         pin: Pin,
@@ -1358,6 +1448,8 @@ impl<T: Transport> Agent<T> {
         if let Some(p) = self.state.pairings.get_mut(pairing_id) {
             if matches!(p.state, PairingState::Active | PairingState::AwaitingRoom) {
                 p.state = PairingState::Suspended(reason.to_owned());
+                self.suspensions
+                    .push((pairing_id.to_owned(), reason.to_owned()));
             }
         }
         // At this moment, before anything else is done or asked of the relay: no
@@ -1954,9 +2046,14 @@ impl<T: Transport> Agent<T> {
         self.line().sync(timeout_ms).await
     }
 
-    /// Takes in one `/sync` response obtained by [`Agent::sync_wait`].
+    /// Takes in one `/sync` response obtained by [`Agent::sync_wait`]. A response whose
+    /// structure or sync position is not acceptable ([`check_sync`]) is refused as a whole
+    /// before anything of it reaches the encryption library or the state: no new position
+    /// is saved, and the next sync asks again from the same one (what the relay returns
+    /// then is up to the relay).
     pub async fn sync_apply(&mut self, v: Value) -> Result<Vec<Received>, AgentError> {
         self.ensure_running()?;
+        check_sync(&v)?;
         let next_batch = v
             .get("next_batch")
             .and_then(Value::as_str)
@@ -2251,22 +2348,47 @@ impl<T: Transport> Agent<T> {
         let Some((session_id, index)) = index else {
             return self.drop_event(DropReason::Undecryptable);
         };
-        let Some(pairing) = self.state.pairings.get_mut(pairing_id) else {
+        let Some(pairing) = self.state.pairings.get(pairing_id) else {
             return Ok(None);
         };
-        if pairing
-            .replay_marks
-            .get(&session_id)
-            .is_some_and(|mark| index <= *mark)
-        {
-            return self.drop_event(DropReason::Replayed);
+        match pairing.replay_marks.get(&session_id) {
+            Some(mark) if index <= *mark => return self.drop_event(DropReason::Replayed),
+            Some(_) => {}
+            // T4.7: a session not seen before takes a new mark, within the bounds. At a
+            // bound the pairing is suspended, durably, before anything of this event is
+            // admitted; the marks it has stay. A session already known still advances.
+            None => {
+                let full = if pairing.replay_marks.len() >= MAX_MARKS_PER_PAIRING {
+                    Some(PAIRING_REPLAY_STATE_FULL)
+                } else if self.marks_in_store() >= MAX_MARKS_IN_STORE {
+                    Some(STORE_REPLAY_STATE_FULL)
+                } else {
+                    None
+                };
+                if let Some(why) = full {
+                    self.suspend(pairing_id, why)?;
+                    return self.drop_event(DropReason::ReplayStateFull);
+                }
+            }
         }
         // Advance durably first, hand the envelope on second (at most once). If the mark
         // cannot be written, the error stops this sync and nothing is handed on.
+        let Some(pairing) = self.state.pairings.get_mut(pairing_id) else {
+            return Ok(None);
+        };
         pairing.replay_marks.insert(session_id, index);
         self.save()?;
 
         Ok(Some(envelope::parse(&plain["content"])))
+    }
+
+    /// How many replay marks the store holds, across all its pairings (T4.7).
+    fn marks_in_store(&self) -> usize {
+        self.state
+            .pairings
+            .values()
+            .map(|p| p.replay_marks.len())
+            .sum()
     }
 
     fn drop_event(&mut self, why: DropReason) -> Result<Option<Parsed>, AgentError> {
@@ -2288,7 +2410,8 @@ impl<T: Transport> Agent<T> {
     fn write_state(&self) -> Result<(), AgentError> {
         use std::io::Write;
         let tmp = self.dir.join("state.json.tmp");
-        let mut file = std::fs::File::create(&tmp).map_err(state_err)?;
+        // A new owner-only file each time, never a leftover reused.
+        let mut file = crate::ownerfile::staging(&tmp).map_err(state_err)?;
         file.write_all(&serde_json::to_vec_pretty(&self.state).map_err(state_err)?)
             .map_err(state_err)?;
         file.sync_all().map_err(state_err)?;
@@ -2532,6 +2655,10 @@ impl<T: Transport> crate::owner::Channel for Agent<T> {
             .map_err(|e| e.to_string())
     }
 
+    fn retire(&mut self, pairing_id: &str) -> Result<(), String> {
+        Agent::retire(self, pairing_id).map_err(|e| e.to_string())
+    }
+
     async fn request(
         &mut self,
         pairing_id: &str,
@@ -2546,7 +2673,9 @@ impl<T: Transport> crate::owner::Channel for Agent<T> {
         let deadline = crate::inbox::expiry_of(message);
         let sent = match self.commit(pairing_id, || Some(content), deadline).await {
             Ok(Queued::Stored(_)) => Ok(()),
-            Ok(Queued::Uncertain(why)) => Err(AgentError::State(why)),
+            // Past the queue, with an outcome that is not known: not "not now", which
+            // would mean nothing was queued.
+            Ok(Queued::Uncertain(why)) => return Err(Unsent::Uncertain(why)),
             Err(NotQueued::Agent(e)) => Err(e),
             Err(NotQueued::Expired | NotQueued::Declined) => {
                 Err(AgentError::Protocol("the request has expired"))
@@ -2555,10 +2684,15 @@ impl<T: Transport> crate::owner::Channel for Agent<T> {
         match sent {
             Ok(()) => Ok(()),
             Err(AgentError::Protocol(why)) => Err(Unsent::Never(why.into())),
-            Err(e) if self.pairing_state(pairing_id) != Some(&PairingState::Active) => {
-                Err(Unsent::Never(e.to_string()))
-            }
-            Err(e) => Err(Unsent::NotNow(e.to_string())),
+            // A pairing still waiting for its room (after `pair confirm`, until `run` has
+            // joined it) becomes active on a later sync: not now, and tried again until
+            // the request's deadline. Any other inactive pairing never will.
+            Err(e) => match self.pairing_state(pairing_id) {
+                Some(PairingState::Active | PairingState::AwaitingRoom) => {
+                    Err(Unsent::NotNow(e.to_string()))
+                }
+                _ => Err(Unsent::Never(e.to_string())),
+            },
         }
     }
 
@@ -2619,6 +2753,10 @@ impl<T: Transport> crate::owner::Channel for Agent<T> {
             // Stored without a take cannot happen: the content comes only from the take.
             Ok(_) => TakeResult::Failed("stored without a take".into()),
         }
+    }
+
+    fn suspended(&mut self) -> Vec<(String, String)> {
+        std::mem::take(&mut self.suspensions)
     }
 
     fn arrived(&mut self) -> Vec<crate::owner::Arrival> {
@@ -2713,6 +2851,63 @@ fn typed<R: IncomingResponse>(body: &Value) -> Result<R, AgentError> {
     R::try_from_http_response(response).map_err(|_| AgentError::Protocol("typed response"))
 }
 
+/// The structure of the parts of a `/sync` response the agent reads, checked before any
+/// of it is used: an object with a sync position of 1 to [`MAX_SYNC_TOKEN`] bytes; where
+/// present (and not null), a `to_device` object; and `rooms` and `rooms.join` objects
+/// whose rooms are objects, whose `state` and `timeline` are objects, and whose `events`
+/// are arrays of objects. The sections the encryption library reads (to-device events,
+/// device lists, key counts) are converted to their types before the library is called,
+/// which checks them further. This is a check of structure only: what each event says is
+/// checked where the event is used.
+fn check_sync(v: &Value) -> Result<(), AgentError> {
+    fn present<'a>(v: &'a Value, key: &str) -> Option<&'a Value> {
+        v.get(key).filter(|x| !x.is_null())
+    }
+    let bad = || AgentError::Protocol("sync");
+    if !v.is_object() {
+        return Err(bad());
+    }
+    let position = v
+        .get("next_batch")
+        .and_then(Value::as_str)
+        .ok_or_else(bad)?;
+    if !(1..=MAX_SYNC_TOKEN).contains(&position.len()) {
+        return Err(bad());
+    }
+    if present(v, "to_device").is_some_and(|t| !t.is_object()) {
+        return Err(bad());
+    }
+    let Some(rooms) = present(v, "rooms") else {
+        return Ok(());
+    };
+    if !rooms.is_object() {
+        return Err(bad());
+    }
+    let Some(join) = present(rooms, "join") else {
+        return Ok(());
+    };
+    for room in join.as_object().ok_or_else(bad)?.values() {
+        if !room.is_object() {
+            return Err(bad());
+        }
+        for part in ["state", "timeline"] {
+            let Some(part) = present(room, part) else {
+                continue;
+            };
+            if !part.is_object() {
+                return Err(bad());
+            }
+            if let Some(events) = present(part, "events") {
+                let events = events.as_array().ok_or_else(bad)?;
+                if !events.iter().all(Value::is_object) {
+                    return Err(bad());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn field<D: serde::de::DeserializeOwned + Default>(
     v: &Value,
     path: &[&str],
@@ -2742,6 +2937,43 @@ fn enc(s: &str) -> String {
 
 fn crypto_err(e: impl std::fmt::Display) -> AgentError {
     AgentError::Crypto(e.to_string())
+}
+
+/// A pairing as the state file records it, for a read-only listing (`status`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PairingRecord {
+    pub pairing_id: String,
+    pub user_id: String,
+    /// `active`, `awaiting-room`, `suspended` or `revoked`.
+    pub state: &'static str,
+    /// The agent's own reason, for a suspended pairing.
+    pub reason: Option<String>,
+}
+
+/// The pairings of the agent in `dir`, read from its state file only: the store is not
+/// opened, no lock is taken and nothing is written or deleted. The state file is
+/// replaced in one step when it is written, so it is read whole or not at all.
+pub fn read_pairings(dir: &Path) -> Result<Vec<PairingRecord>, AgentError> {
+    let bytes = std::fs::read(dir.join("state.json")).map_err(state_err)?;
+    let state: State = serde_json::from_slice(&bytes).map_err(state_err)?;
+    Ok(state
+        .pairings
+        .values()
+        .map(|p| {
+            let (state, reason) = match &p.state {
+                PairingState::Active => ("active", None),
+                PairingState::AwaitingRoom => ("awaiting-room", None),
+                PairingState::Suspended(why) => ("suspended", Some(why.clone())),
+                PairingState::Revoked => ("revoked", None),
+            };
+            PairingRecord {
+                pairing_id: p.id.clone(),
+                user_id: p.pin.user_id.clone(),
+                state,
+                reason,
+            }
+        })
+        .collect())
 }
 
 fn state_err(e: impl std::fmt::Display) -> AgentError {
@@ -2821,6 +3053,98 @@ mod tests {
     use ruma::{events::ToDeviceEventType, user_id, OwnedUserId};
 
     use super::*;
+
+    /// Mutation (#49): the /sync check never panics, and a response it passes has a sync
+    /// position within its bound.
+    #[test]
+    fn mutated_sync_responses_are_checked_without_panic() {
+        use crate::mutate::{each_case, mutate_value};
+        let seed = json!({
+            "next_batch": "s72594_4483_1934",
+            "to_device": { "events": [{ "type": "m.room.encrypted", "content": {} }] },
+            "device_lists": { "changed": ["@a:x"] },
+            "rooms": { "join": { "!r:x": {
+                "state": { "events": [] },
+                "timeline": { "events": [{ "type": "m.room.encrypted", "content": {} }] }
+            } } }
+        });
+        each_case(
+            "agent::check_sync",
+            0xEC,
+            std::time::Duration::from_secs(1),
+            |rng, _| {
+                let mutant = mutate_value(rng, &seed);
+                if check_sync(&mutant).is_ok() {
+                    let position = mutant["next_batch"].as_str().unwrap();
+                    assert!((1..=MAX_SYNC_TOKEN).contains(&position.len()));
+                }
+            },
+        );
+    }
+
+    /// The sync position and the parts of a /sync response the agent reads are checked
+    /// before any of it is used; anything else is a protocol error for the whole response.
+    #[test]
+    fn a_sync_response_is_checked_whole_before_use() {
+        let event = json!({ "type": "m.room.encrypted", "content": {} });
+        let room = json!({ "timeline": { "events": [event] }, "state": { "events": [] } });
+        let good = [
+            json!({ "next_batch": "s1" }),
+            json!({ "next_batch": "s".repeat(MAX_SYNC_TOKEN) }),
+            json!({ "next_batch": "s1", "rooms": null }),
+            json!({ "next_batch": "s1", "to_device": null }),
+            json!({ "next_batch": "s1", "to_device": {} }),
+            json!({ "next_batch": "s1", "to_device": { "events": [] } }),
+            json!({ "next_batch": "s1", "rooms": { "leave": {} } }),
+            json!({ "next_batch": "s1", "rooms": { "join": { "!r:x": room } } }),
+            json!({ "next_batch": "s1", "rooms": { "join": { "!r:x": {} } } }),
+            json!({ "next_batch": "s1", "rooms": { "join": { "!r:x": { "timeline": { "events": null } } } } }),
+        ];
+        for v in &good {
+            assert!(check_sync(v).is_ok(), "{v}");
+        }
+        let bad = [
+            json!([]),
+            json!({}),
+            json!({ "next_batch": 1 }),
+            json!({ "next_batch": "" }),
+            json!({ "next_batch": "s".repeat(MAX_SYNC_TOKEN + 1) }),
+            json!({ "next_batch": "s1", "to_device": [] }),
+            json!({ "next_batch": "s1", "to_device": "x" }),
+            json!({ "next_batch": "s1", "to_device": 1 }),
+            json!({ "next_batch": "s1", "rooms": [] }),
+            json!({ "next_batch": "s1", "rooms": { "join": [] } }),
+            json!({ "next_batch": "s1", "rooms": { "join": { "!r:x": [] } } }),
+            json!({ "next_batch": "s1", "rooms": { "join": { "!r:x": { "timeline": [] } } } }),
+            json!({ "next_batch": "s1", "rooms": { "join": { "!r:x": { "state": "x" } } } }),
+            json!({ "next_batch": "s1", "rooms": { "join": { "!r:x": { "timeline": { "events": {} } } } } }),
+            json!({ "next_batch": "s1", "rooms": { "join": { "!r:x": { "timeline": { "events": [1] } } } } }),
+            json!({ "next_batch": "s1", "rooms": { "join": { "!r:x": { "state": { "events": [null] } } } } }),
+        ];
+        for v in &bad {
+            assert!(
+                matches!(check_sync(v), Err(AgentError::Protocol("sync"))),
+                "{v}"
+            );
+        }
+    }
+
+    /// The drop log keeps the most recent reasons only, and counts all of them.
+    #[test]
+    fn the_drop_log_is_bounded_and_counts_everything() {
+        let mut log = DropLog::default();
+        for _ in 0..MAX_DROPS_KEPT {
+            log.push(DropReason::Replayed);
+        }
+        for _ in 0..1000 {
+            log.push(DropReason::NotEncrypted);
+        }
+        log.push(DropReason::Undecryptable);
+        assert_eq!(log.recent.len(), MAX_DROPS_KEPT);
+        assert_eq!(log.recent.back(), Some(&DropReason::Undecryptable));
+        assert!(!log.recent.contains(&DropReason::Replayed));
+        assert_eq!(log.total, MAX_DROPS_KEPT as u64 + 1001);
+    }
 
     fn request(recipients: &[(&str, DeviceIdOrAllDevices)]) -> ToDeviceRequest {
         let mut messages: BTreeMap<OwnedUserId, BTreeMap<DeviceIdOrAllDevices, _>> =

@@ -230,6 +230,10 @@ pub enum ReleaseError {
     AlreadyHeld,
     #[error("the transport could not take the reply now: {0}")]
     Unavailable(String),
+    #[error(
+        "with this text the reply would be longer than 4000 characters in all; nothing was changed"
+    )]
+    TooLong,
 }
 
 /// A2: SHA-256 over the reply `task` in RFC 8785 canonical form, as lower-case hex.
@@ -308,6 +312,8 @@ pub struct HeldSummary {
     pub project: String,
     pub revision: u64,
     pub expires_at: OffsetDateTime,
+    /// When the desk took the reply (the loop's time at [`Desk::place`]).
+    pub received_at: OffsetDateTime,
     /// The owner has decided on the current revision and the hand-over is pending.
     pub decided: bool,
 }
@@ -338,6 +344,9 @@ pub struct World<'a, R: Rules, F: FactScopes> {
 
 struct Held {
     item: ReleaseItem,
+    /// When the desk took it: the loop's time at [`Desk::place`]. Recorded then, never
+    /// derived later.
+    placed_at: OffsetDateTime,
     revision: u64,
     /// The snapshot as canonical JSON text. These bytes are what the digest covers and
     /// what is handed to the transport. Made when the revision is made.
@@ -689,6 +698,7 @@ impl Desk {
         }
         let revision = self.next_revision();
         let held = Held {
+            placed_at: world.time,
             item,
             revision,
             frozen,
@@ -913,6 +923,7 @@ impl Desk {
                 project: held.item.project.clone(),
                 revision: held.revision,
                 expires_at: held.item.expires_at,
+                received_at: held.placed_at,
                 decided: self.records.contains_key(key),
             })
             .collect()
@@ -1038,6 +1049,23 @@ impl Desk {
     ) -> Result<u64, ReleaseError> {
         let revision = self.next_revision();
         let held = self.held.get_mut(key).ok_or(ReleaseError::NotHeld)?;
+        let parts = &held.item.snapshot["artifacts"][0]["parts"];
+        if parts.get(index).is_none() {
+            return Err(ReleaseError::NotHeld);
+        }
+        // The answer stays within protocol 5.1 with the new text, counted before anything
+        // is changed: a refused edit leaves the revision, the text and any decision as
+        // they were.
+        let limit = crate::envelope::MAX_TEXT_CHARS;
+        let mut chars = crate::envelope::chars_up_to(text, limit);
+        for (n, other) in parts.as_array().into_iter().flatten().enumerate() {
+            if n != index {
+                chars += crate::envelope::chars_up_to(other["text"].as_str().unwrap_or(""), limit);
+            }
+        }
+        if chars > limit {
+            return Err(ReleaseError::TooLong);
+        }
         let Some(part) = held.item.snapshot["artifacts"][0]["parts"].get_mut(index) else {
             return Err(ReleaseError::NotHeld);
         };
@@ -1233,6 +1261,7 @@ mod tests {
             "metadata": { REPLY_EXT: { "inReplyTo": "req-1", "outcome": "answer" } },
         });
         Held {
+            placed_at: OffsetDateTime::UNIX_EPOCH,
             revision: 1,
             frozen: String::new(),
             item: ReleaseItem {

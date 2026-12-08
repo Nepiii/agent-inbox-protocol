@@ -22,7 +22,7 @@ pub fn repo() -> PathBuf {
 /// that one error is retried, a bounded number of times.
 pub fn spawn(command: &mut Command) -> Child {
     for _ in 0..100 {
-        match command.spawn() {
+        match super::spawn_guard::spawn(command) {
             Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy => {
                 std::thread::sleep(Duration::from_millis(20));
             }
@@ -155,6 +155,18 @@ impl Running {
         self.lines.lock().unwrap().join("\n")
     }
 
+    /// The index after the first line from `from` on that `matches` accepts, if one has
+    /// come yet. Unlike [`Running::wait_for`], it never waits.
+    pub fn seen(&self, from: usize, matches: impl Fn(&str) -> bool) -> Option<usize> {
+        let lines = self.lines.lock().unwrap();
+        lines
+            .iter()
+            .enumerate()
+            .skip(from)
+            .find(|(_, l)| matches(l))
+            .map(|(i, _)| i + 1)
+    }
+
     pub fn count(&self) -> usize {
         self.lines.lock().unwrap().len()
     }
@@ -250,9 +262,9 @@ pub fn stop(child: &mut Child, grace: Duration) {
         }
     };
     let term = |child: &Child| {
-        let _ = Command::new("kill")
-            .args(["-TERM", &child.id().to_string()])
-            .status();
+        let _ = super::spawn_guard::status(
+            Command::new("kill").args(["-TERM", &child.id().to_string()]),
+        );
     };
     if ended(child, Duration::ZERO) {
         return;
@@ -302,7 +314,11 @@ pub fn dev_relay_once(args: &[&str]) -> (ExitStatus, String) {
 }
 
 /// The relay as the quickstart starts it, under a name of the test's own (its data in
-/// `.relay/dev/<name>/`), stopped by its own Ctrl-C handling.
+/// `.relay/dev/<name>/`), stopped by its own Ctrl-C handling. [`DevRelay::stop`]
+/// deletes its data through the script and asserts that it did. A relay dropped without
+/// `stop` (a test that ends early, by a failed assertion or with no `stop` at all) has
+/// its data deleted by [`delete_relay_data`], best effort, with a failure reported on
+/// stderr.
 pub struct DevRelay {
     pub script: Running,
     pub url: String,
@@ -310,62 +326,52 @@ pub struct DevRelay {
 }
 
 impl DevRelay {
-    /// Starts it on a free port. A port taken by someone else between choosing and
-    /// starting makes the script refuse (it never takes another listener for the
-    /// relay); then another port is tried.
+    /// Starts it on a free port that its forwarder binds itself (`--port 0`): no port is
+    /// picked here and released for another process to take first.
     pub fn start(name: &str) -> Self {
         Self::start_with_env(name, &[])
     }
 
     /// [`DevRelay::start`], with these variables in the script's environment.
     pub fn start_with_env(name: &str, env: &[(&str, &str)]) -> Self {
-        for _ in 0..5 {
-            let port = std::net::TcpListener::bind("127.0.0.1:0")
-                .unwrap()
-                .local_addr()
-                .unwrap()
-                .port();
-            let mut command = Command::new(repo().join("scripts/dev-relay.sh"));
-            command
-                .args(["--port", &port.to_string(), "--name", name])
-                .envs(env.iter().copied())
-                .current_dir(repo());
-            let mut script = Running::start(command);
-            let url = format!("http://127.0.0.1:{port}");
-            match script.wait_for_any(
-                0,
-                &[
-                    "local relay ready: ",
-                    "already in use",
-                    "another process listens",
-                ],
-            ) {
-                0 => {
-                    let (line, _) = script.wait_for(0, "local relay ready: ");
-                    assert!(line.contains(&url), "{line}");
-                    return Self {
-                        script,
-                        url,
-                        name: name.to_owned(),
-                    };
-                }
-                _ => {
-                    let _ = wait_exit(&mut script.child, "the relay script");
-                }
-            }
+        let mut command = Command::new(repo().join("scripts/dev-relay.sh"));
+        command
+            .args(["--port", "0", "--name", name])
+            .envs(env.iter().copied())
+            .current_dir(repo());
+        let script = Running::start(command);
+        let (line, _) = script.wait_for(0, "local relay ready: ");
+        // "local relay ready: http://127.0.0.1:<port> (...". The port is the one the
+        // forwarder bound itself.
+        let url = line
+            .split("local relay ready: ")
+            .nth(1)
+            .and_then(|rest| rest.split_whitespace().next())
+            .unwrap_or_default()
+            .to_owned();
+        assert!(
+            url.starts_with("http://127.0.0.1:")
+                && url["http://127.0.0.1:".len()..]
+                    .parse::<u16>()
+                    .is_ok_and(|p| p > 0),
+            "{line}"
+        );
+        Self {
+            script,
+            url,
+            name: name.to_owned(),
         }
-        panic!("no free port for the relay after five tries");
     }
 
     /// Stops it the way the script's Ctrl-C does, checks that it ended cleanly, and
     /// deletes its data.
     pub fn stop(mut self) {
         let pid = self.script.child.id().to_string();
-        assert!(Command::new("kill")
-            .args(["-TERM", &pid])
-            .status()
-            .unwrap()
-            .success());
+        assert!(
+            super::spawn_guard::status(Command::new("kill").args(["-TERM", &pid]))
+                .unwrap()
+                .success()
+        );
         let status = wait_exit(&mut self.script.child, "the relay script");
         assert!(status.success(), "the relay script ended with {status}");
         self.script.wait_for(0, "local relay stopped");
@@ -379,12 +385,188 @@ impl Drop for DevRelay {
         // Only if it still runs (after `stop` it does not). The script stops its relay
         // on SIGTERM; it is given a minute for that, and is killed after that.
         stop(&mut self.script.child, Duration::from_secs(60));
-        let _ = std::fs::remove_file(
-            repo()
-                .join(".relay/dev")
-                .join(format!("{}.lock", self.name)),
-        );
+        // After `stop` the data is already gone; without `stop` this deletes it. The lock
+        // file stays either way. This may run while a test panics, where a second panic
+        // would abort the whole test binary, so it starts no process and nothing in it
+        // panics.
+        if let Err(why) = delete_relay_data(&self.name) {
+            let _ = writeln!(
+                std::io::stderr(),
+                "--- the data of local relay '{}' was not deleted: {why} ---",
+                self.name
+            );
+        }
     }
+}
+
+/// Deletes `.relay/dev/<name>/` as `dev-relay.sh reset` would, in this process, starting
+/// nothing and never panicking: for a relay dropped while a test may be unwinding.
+pub fn delete_relay_data(name: &str) -> Result<(), String> {
+    delete_relay_data_in(&repo(), name)
+}
+
+/// [`delete_relay_data`] for the repository at `repo`, with the script's checks, each on
+/// a directory already opened, so that no later change of a path can redirect it:
+/// - `name` is one path component;
+/// - `.relay` is a directory (not a link) of this user's that group and others cannot
+///   write, and `.relay/dev` is one (not a link) of this user's with mode 700;
+/// - the name's lock file is a regular file (not a link) of this user's, and its lock is
+///   taken, not waited for: while anything still holds the name (a relay that did not
+///   stop), nothing is deleted;
+/// - only a directory the script made is deleted: not a link, this user's, with the
+///   script's marker file in it. Its contents are deleted through the opened directory,
+///   never following a link.
+///
+/// The lock file always stays: removing it could let two holders lock two different
+/// files under the same name (the script keeps it for the same reason).
+///
+/// It runs under the spawn guard, as every lock a test takes is opened: no child is
+/// being started while its files are open, so no child holds a copy of the lock after
+/// it returns. Taking the guard does not panic.
+pub fn delete_relay_data_in(repo: &Path, name: &str) -> Result<(), String> {
+    super::spawn_guard::quietly(|| delete_relay_data_guarded(repo, name))
+}
+
+fn delete_relay_data_guarded(repo: &Path, name: &str) -> Result<(), String> {
+    use std::os::unix::ffi::OsStrExt;
+    if name.is_empty() || name == "." || name == ".." || name.contains('/') || name.contains('\0') {
+        return Err("the name is not one path component".into());
+    }
+    let uid = unsafe { libc::geteuid() };
+    let relay = open_dir(None, repo.join(".relay").as_os_str().as_bytes())
+        .map_err(|e| format!(".relay cannot be opened as a directory: {e}"))?;
+    let st = fstat(&relay)?;
+    if st.st_uid != uid || st.st_mode & 0o022 != 0 {
+        return Err(".relay is not this user's, or group or others can write it".into());
+    }
+    let dev = open_dir(Some(&relay), b"dev")
+        .map_err(|e| format!(".relay/dev cannot be opened as a directory: {e}"))?;
+    let st = fstat(&dev)?;
+    if st.st_uid != uid || st.st_mode & 0o777 != 0o700 {
+        return Err(".relay/dev is not this user's with mode 700".into());
+    }
+    // A FIFO or device there must not block the open: its type is checked first, without
+    // following a link, and the open itself does not wait (the opened file is checked
+    // again below, in case it was replaced in between).
+    let lock_name = format!("{name}.lock");
+    let named = stat_at(&dev, lock_name.as_bytes())
+        .map_err(|e| format!("its lock file cannot be read: {e}"))?;
+    if named.st_mode & libc::S_IFMT != libc::S_IFREG {
+        return Err("its lock file is not a regular file of this user's".into());
+    }
+    let lock = open_at(
+        Some(&dev),
+        lock_name.as_bytes(),
+        libc::O_WRONLY | libc::O_APPEND | libc::O_NONBLOCK,
+    )
+    .map_err(|e| format!("its lock file cannot be opened: {e}"))?;
+    let st = fstat(&lock)?;
+    if st.st_mode & libc::S_IFMT != libc::S_IFREG || st.st_uid != uid {
+        return Err("its lock file is not a regular file of this user's".into());
+    }
+    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        return Err(format!(
+            "its name is still held: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    let leaf = match open_dir(Some(&dev), name.as_bytes()) {
+        Ok(leaf) => leaf,
+        Err(e) if e.raw_os_error() == Some(libc::ENOENT) => return Ok(()),
+        Err(e) => return Err(format!("its directory cannot be opened: {e}")),
+    };
+    let st = fstat(&leaf)?;
+    let marked = stat_at(&leaf, b".dev-relay")
+        .is_ok_and(|marker| marker.st_mode & libc::S_IFMT == libc::S_IFREG);
+    if st.st_uid != uid || !marked {
+        return Err("its directory was not made by the script; nothing deleted".into());
+    }
+    remove_contents(&leaf).map_err(|e| format!("its directory could not be emptied: {e}"))?;
+    drop(leaf);
+    unlink_at(&dev, name.as_bytes(), libc::AT_REMOVEDIR)
+        .map_err(|e| format!("its directory could not be removed: {e}"))
+    // `lock` is closed here, which releases the name.
+}
+
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+/// Opens `name` relative to `at` (or as given, without `at`), never through a link in its
+/// last component, close-on-exec.
+fn open_at(at: Option<&OwnedFd>, name: &[u8], flags: libc::c_int) -> std::io::Result<OwnedFd> {
+    let c = std::ffi::CString::new(name).map_err(|_| std::io::ErrorKind::InvalidInput)?;
+    let dirfd = at.map_or(libc::AT_FDCWD, |d| d.as_raw_fd());
+    let fd = unsafe {
+        libc::openat(
+            dirfd,
+            c.as_ptr(),
+            flags | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+fn open_dir(at: Option<&OwnedFd>, name: &[u8]) -> std::io::Result<OwnedFd> {
+    open_at(at, name, libc::O_RDONLY | libc::O_DIRECTORY)
+}
+
+fn fstat(fd: &OwnedFd) -> Result<libc::stat, String> {
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(fd.as_raw_fd(), &mut st) } != 0 {
+        return Err(format!(
+            "cannot be read: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok(st)
+}
+
+/// What `name` in the opened directory is, without following a link.
+fn stat_at(dir: &OwnedFd, name: &[u8]) -> std::io::Result<libc::stat> {
+    let c = std::ffi::CString::new(name).map_err(|_| std::io::ErrorKind::InvalidInput)?;
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe {
+        libc::fstatat(
+            dir.as_raw_fd(),
+            c.as_ptr(),
+            &mut st,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    } != 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(st)
+}
+
+fn unlink_at(dir: &OwnedFd, name: &[u8], flags: libc::c_int) -> std::io::Result<()> {
+    let c = std::ffi::CString::new(name).map_err(|_| std::io::ErrorKind::InvalidInput)?;
+    if unsafe { libc::unlinkat(dir.as_raw_fd(), c.as_ptr(), flags) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Deletes everything in the opened directory: a subdirectory is opened (never through
+/// a link) and emptied first; anything else, links included, is unlinked, not followed.
+/// The entries are listed through the open directory itself (`/proc/self/fd`, Linux).
+fn remove_contents(dir: &OwnedFd) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    for entry in std::fs::read_dir(format!("/proc/self/fd/{}", dir.as_raw_fd()))? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name = name.as_bytes();
+        if stat_at(dir, name)?.st_mode & libc::S_IFMT == libc::S_IFDIR {
+            let child = open_dir(Some(dir), name)?;
+            remove_contents(&child)?;
+            unlink_at(dir, name, libc::AT_REMOVEDIR)?;
+        } else {
+            unlink_at(dir, name, 0)?;
+        }
+    }
+    Ok(())
 }
 
 /// The names in the environment a running process was started with (Linux). Values are
@@ -407,10 +589,10 @@ pub fn environ_names(pid: u32) -> Result<Vec<String>, &'static str> {
 
 /// The pid of the process that listens on 127.0.0.1:`port`, from `ss`.
 pub fn listener_pid(port: u16) -> Option<u32> {
-    let out = Command::new("ss")
-        .args(["-Hltnp", &format!("sport = :{port}")])
-        .output()
-        .ok()?;
+    let out = super::spawn_guard::output(
+        Command::new("ss").args(["-Hltnp", &format!("sport = :{port}")]),
+    )
+    .ok()?;
     let text = String::from_utf8_lossy(&out.stdout).into_owned();
     let at = text.find("pid=")? + 4;
     text[at..]

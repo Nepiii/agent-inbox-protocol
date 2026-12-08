@@ -12,8 +12,8 @@
 mod common;
 
 use std::{
-    io::{BufReader, Read, Write},
-    path::{Path, PathBuf},
+    io::BufReader,
+    path::Path,
     process::{Command, Stdio},
 };
 
@@ -23,119 +23,11 @@ use common::{
     scratch,
 };
 
-const BILLING: &str = "Invoice 7 for the seed order is 120 euros.";
+#[path = "support/owners.rs"]
+mod owners;
+use owners::*;
+
 const EDITED: &str = "Invoice 7 for the seed order is 120 euros, payable on delivery.";
-const DEADLINE: &str = "Seed order is due on 2030-03-01.";
-const ACTIVITY: &str = "The owner worked on the seed order on Tuesday evening.";
-
-fn program() -> PathBuf {
-    match std::env::var_os("AGENT_INBOX_BIN") {
-        Some(path) => PathBuf::from(path),
-        None => PathBuf::from(env!("CARGO_BIN_EXE_agent-inbox")),
-    }
-}
-
-/// One owner: a directory and two synthetic secrets, given through the environment.
-struct Owner {
-    dir: PathBuf,
-    passphrase: String,
-    password: String,
-}
-
-impl Owner {
-    fn new(root: &Path, name: &str) -> Self {
-        Self {
-            dir: root.join(name),
-            passphrase: format!(
-                "synthetic store passphrase of {name} {}",
-                std::process::id()
-            ),
-            password: format!("synthetic-relay-password-{name}-{}", std::process::id()),
-        }
-    }
-
-    fn command(&self, args: &[&str]) -> Command {
-        let mut command = Command::new(program());
-        command
-            .arg("--dir")
-            .arg(&self.dir)
-            .args(args)
-            .env_clear()
-            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
-            .env("AGENT_INBOX_STORE_PASSPHRASE", &self.passphrase)
-            .env("AGENT_INBOX_ACCOUNT_PASSWORD", &self.password);
-        command
-    }
-
-    /// A one-shot command; `input` is its standard input. Returns stdout and stderr.
-    fn once(&self, args: &[&str], input: &str) -> (String, String) {
-        let mut child = self
-            .command(args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(input.as_bytes())
-            .unwrap();
-        // The output is read while the command runs, so that a full pipe cannot block
-        // it; its end is waited for with a bound.
-        let read = |stream: Box<dyn Read + Send>| {
-            std::thread::spawn(move || {
-                let mut text = String::new();
-                BufReader::new(stream).read_to_string(&mut text).unwrap();
-                text
-            })
-        };
-        let out = read(Box::new(child.stdout.take().unwrap()));
-        let err = read(Box::new(child.stderr.take().unwrap()));
-        let status = wait_exit(&mut child, &format!("agent-inbox {args:?}"));
-        let (out, err) = (out.join().unwrap(), err.join().unwrap());
-        assert!(status.success(), "agent-inbox {args:?} failed: {err}");
-        (out, err)
-    }
-
-    /// `run` on a pseudo-terminal: its commands, approvals included, are read from its
-    /// controlling terminal only (#71), so they are typed there.
-    fn run(&self) -> Running {
-        Running::start_on_terminal(self.command(&["run"]))
-    }
-
-    fn secrets(&self) -> [&str; 2] {
-        [&self.passphrase, &self.password]
-    }
-}
-
-/// Bob's rules and facts, written as an owner writes them: the example rules for the
-/// pairing, and three synthetic facts.
-fn bob_records(dir: &Path, pairing: &str) {
-    let mut rules: Vec<serde_json::Value> = serde_json::from_value(example("rules")).unwrap();
-    for rule in &mut rules {
-        rule["peer"] = serde_json::json!(pairing);
-    }
-    std::fs::write(dir.join("rules.json"), serde_json::to_vec(&rules).unwrap()).unwrap();
-    let facts = serde_json::json!([
-        example("fact"),
-        {
-            "id": "fact-billing", "project": "example-garden-app", "answers": ["billing.question"],
-            "statement": BILLING,
-            "provenance": { "source": "note:example-003", "recordedAt": "2026-11-01T12:00:00Z" },
-            "synonyms": ["invoice"], "reviewed": true
-        },
-        {
-            "id": "fact-activity", "project": "example-garden-app", "answers": ["activity.query"],
-            "statement": ACTIVITY,
-            "provenance": { "source": "note:example-002", "recordedAt": "2026-11-01T20:00:00Z" },
-            "synonyms": ["seed order"], "reviewed": true
-        }
-    ]);
-    std::fs::write(dir.join("facts.json"), serde_json::to_vec(&facts).unwrap()).unwrap();
-}
-
 /// The request ID in an "Asked as ..." line.
 fn request_id(line: &str) -> String {
     line.trim()
@@ -166,15 +58,14 @@ fn the_owner_terminal_and_standard_input_are_kept_apart() {
     for (owner, name) in [(&alice, "alice"), (&bob, "bob")] {
         owner.once(&["init", "--relay", &relay.url, "--user", name], "");
     }
-    let (invite, _) = alice.once(&["pair", "invite"], "");
-    let (acceptance, _) = bob.once(&["pair", "accept"], &invite);
-    alice.once(&["pair", "confirm"], &acceptance);
+    pair_by_code(&alice, &bob);
     bob_records(&bob.dir, "pairing-0001");
 
     let mut b = Running::start_separate(bob.command(&["run"]));
     let mut bt = b.wait_for(0, "T| agent-inbox is running.").1;
     let mut a = Running::start_separate(alice.command(&["run"]));
     let mut at = a.wait_for(0, "T| agent-inbox is running.").1;
+    at = until_active(&mut a, at, true);
     a.type_terminal("ask pairing-0001 billing.question example-garden-app");
     a.wait_for(at, "T| Your question (one line):");
     a.type_terminal("What is the invoice amount for the seed order?");
@@ -300,9 +191,7 @@ fn a_stalled_standard_output_never_holds_up_the_owner() {
     for (owner, name) in [(&alice, "alice"), (&bob, "bob")] {
         owner.once(&["init", "--relay", &relay.url, "--user", name], "");
     }
-    let (invite, _) = alice.once(&["pair", "invite"], "");
-    let (acceptance, _) = bob.once(&["pair", "accept"], &invite);
-    alice.once(&["pair", "confirm"], &acceptance);
+    pair_by_code(&alice, &bob);
     std::fs::write(
         alice.dir.join("templates.json"),
         serde_json::to_vec(&example("templates")).unwrap(),
@@ -368,17 +257,22 @@ fn the_built_program_pairs_asks_holds_and_releases_only_what_was_approved() {
             "{out}"
         );
     }
-    let (invite, _) = alice.once(&["pair", "invite"], "");
-    let (acceptance, accepted) = bob.once(&["pair", "accept"], &invite);
-    assert!(accepted.contains("Paired as pairing-0001."), "{accepted}");
-    let (confirmed, _) = alice.once(&["pair", "confirm"], &acceptance);
-    assert!(confirmed.contains("Paired as pairing-0001."), "{confirmed}");
+    let (accepted, confirmed) = pair_by_code(&alice, &bob);
+    assert!(
+        accepted.contains("as pairing-0001 (code matched)"),
+        "{accepted}"
+    );
+    assert!(
+        confirmed.contains("as pairing-0001 (code matched)"),
+        "{confirmed}"
+    );
     bob_records(&bob.dir, "pairing-0001");
 
     let mut b = bob.run();
     b.wait_for(0, "3 rule(s), 3 fact(s) loaded, 0 fact record(s) rejected.");
     let mut a = alice.run();
     let mut at = a.wait_for(0, "agent-inbox is running.").1;
+    at = until_active(&mut a, at, false);
 
     // 1. An authorised question: answered automatically, with its source.
     a.type_line("ask pairing-0001 fact.lookup example-garden-app");
@@ -533,78 +427,6 @@ fn the_built_program_pairs_asks_holds_and_releases_only_what_was_approved() {
 
 // ---- an AI agent asks through the inbox (docs/spec/v0.1/agent-requester.md) ------------
 
-/// The bridge as an MCP client sees it: one JSON-RPC message per line.
-struct Mcp {
-    process: Running,
-    seen: usize,
-    next: u32,
-}
-
-impl Mcp {
-    /// The bridge, started as an agent harness starts it: no `--dir`, no secret, and an
-    /// environment with nothing but `PATH`.
-    fn start(socket: &Path, owner_uid: u32) -> Self {
-        let mut command = Command::new(program());
-        command
-            .arg("bridge")
-            .arg("--socket")
-            .arg(socket)
-            .arg("--owner-uid")
-            .arg(owner_uid.to_string())
-            .env_clear()
-            .env("PATH", std::env::var_os("PATH").unwrap_or_default());
-        Mcp {
-            process: Running::start(command),
-            seen: 0,
-            next: 0,
-        }
-    }
-
-    fn request(&mut self, method: &str, params: serde_json::Value) -> serde_json::Value {
-        self.next += 1;
-        let id = format!("c{}", self.next);
-        let message =
-            serde_json::json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
-        self.process.type_line(&message.to_string());
-        let (line, next) = self
-            .process
-            .wait_for(self.seen, &format!("\"id\":\"{id}\""));
-        self.seen = next;
-        serde_json::from_str(&line).unwrap()
-    }
-
-    fn notify(&mut self, method: &str) {
-        let message = serde_json::json!({ "jsonrpc": "2.0", "method": method });
-        self.process.type_line(&message.to_string());
-    }
-
-    /// A modern tools/call (2026-07-28: version and capabilities on every request).
-    fn tool(&mut self, name: &str, arguments: serde_json::Value) -> serde_json::Value {
-        let reply = self.request(
-            "tools/call",
-            serde_json::json!({ "name": name, "arguments": arguments, "_meta": modern() }),
-        );
-        reply["result"]["structuredContent"].clone()
-    }
-
-    fn children(&self) -> String {
-        let pid = self.process.child.id();
-        std::fs::read_to_string(format!("/proc/{pid}/task/{pid}/children")).unwrap_or_default()
-    }
-}
-
-fn modern() -> serde_json::Value {
-    serde_json::json!({
-        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
-        "io.modelcontextprotocol/clientCapabilities": {},
-        "io.modelcontextprotocol/clientInfo": { "name": "synthetic-test-client", "version": "0" }
-    })
-}
-
-fn my_uid() -> u32 {
-    std::os::unix::fs::MetadataExt::uid(&std::fs::metadata("/proc/self").unwrap())
-}
-
 /// The whole agent path through the built program: Alice's `run` serves an endpoint and
 /// grants her agent one template; an MCP client starts the bridge, lists the grant, asks
 /// Bob through it, and receives the reply over the local relay. Around it: the bridge
@@ -623,9 +445,7 @@ fn an_agent_asks_a_peer_through_a_grant_with_the_built_program() {
     for (owner, name) in [(&alice, "alice"), (&bob, "bob")] {
         owner.once(&["init", "--relay", &relay.url, "--user", name], "");
     }
-    let (invite, _) = alice.once(&["pair", "invite"], "");
-    let (acceptance, _) = bob.once(&["pair", "accept"], &invite);
-    alice.once(&["pair", "confirm"], &acceptance);
+    pair_by_code(&alice, &bob);
     bob_records(&bob.dir, "pairing-0001");
     std::fs::write(
         alice.dir.join("templates.json"),
@@ -652,6 +472,9 @@ fn an_agent_asks_a_peer_through_a_grant_with_the_built_program() {
     at = a
         .wait_for(at, "(2 template(s), 0 template record(s) rejected)")
         .1;
+
+    // A grant is refused until Alice's pairing is active (see `until_active`).
+    at = until_active(&mut a, at, false);
 
     // Alice grants her agent one template for Bob, after seeing what it allows.
     const PURPOSE: &str = "Plan the planting week (synthetic purpose marker)";
@@ -844,5 +667,1022 @@ fn an_agent_asks_a_peer_through_a_grant_with_the_built_program() {
         assert!(!alice_text.contains(secret) && !mcp.process.text().contains(secret));
     }
     let _ = at;
+    relay.stop();
+}
+
+/// `run --json` with both channels live: standard input takes JSON listing requests and
+/// standard output carries only their JSON answers, each with exactly the decided fields
+/// (no revision). Owner verbs sent as JSON are refused and change nothing: the held
+/// reply's revision, as the terminal shows it, is the same afterwards, and `show` and
+/// `approve` of that revision still work there. Nothing of the question reaches standard
+/// output. A malformed request closes the channel, and the owner is told on the terminal.
+#[test]
+fn run_json_lists_on_standard_output_and_decisions_stay_on_the_terminal() {
+    let root = scratch("cli-run-json");
+    let relay = DevRelay::start(&format!("t-{}-run-json", std::process::id()));
+    let (alice, bob) = (Owner::new(&root, "alice"), Owner::new(&root, "bob"));
+    for (owner, name) in [(&alice, "alice"), (&bob, "bob")] {
+        owner.once(&["init", "--relay", &relay.url, "--user", name], "");
+    }
+    pair_by_code(&alice, &bob);
+    bob_records(&bob.dir, "pairing-0001");
+
+    let mut b = Running::start_separate(bob.command(&["--json", "run"]));
+    let bt = b.wait_for(0, "T| agent-inbox is running.").1;
+    let mut a = Running::start_separate(alice.command(&["run"]));
+    let at = a.wait_for(0, "T| agent-inbox is running.").1;
+    let at = until_active(&mut a, at, true);
+    a.type_terminal("ask pairing-0001 billing.question example-garden-app");
+    a.wait_for(at, "T| Your question (one line):");
+    a.type_terminal("What is the synthetic run-json invoice amount?");
+    let at = a.wait_for(at, "T| Asked as ").1;
+    let bt = b
+        .wait_for(bt, "T| * A reply is waiting for your review. Type: held")
+        .1;
+
+    let json_line = |line: &str| -> serde_json::Value {
+        serde_json::from_str(line.strip_prefix("O| ").unwrap()).unwrap()
+    };
+    // The revision, as the owner sees it on the terminal (it is not in the JSON).
+    let listed_revision = |line: &str| -> String {
+        line.rsplit("revision ")
+            .next()
+            .unwrap()
+            .chars()
+            .take_while(char::is_ascii_digit)
+            .collect()
+    };
+    b.type_terminal("held");
+    let (listed, bt) = b.wait_for(bt, "T| 1. request ");
+    let held_revision = listed_revision(&listed);
+    assert!(!held_revision.is_empty(), "{listed}");
+
+    // A listing, with its id, and exactly the decided fields.
+    b.type_machine(r#"{"command":"held","id":"h1"}"#);
+    let (held, next) = b.wait_for(bt, r#""id":"h1""#);
+    let held = json_line(&held);
+    let item = &held["items"][0];
+    let mut fields: Vec<&str> = item
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    fields.sort_unstable();
+    assert_eq!(
+        fields,
+        [
+            "expiresAt",
+            "pairing",
+            "project",
+            "receivedAt",
+            "requestId",
+            "requestType",
+            "state"
+        ]
+    );
+    assert_eq!(item["state"], "awaiting-decision");
+    // Owner verbs, as JSON: refused, nothing repeated, nothing changed.
+    for verb in [
+        "approve", "refuse", "show", "edit", "quit", "revoke", "grant",
+    ] {
+        b.type_machine(&format!(r#"{{"command":"{verb}","id":"d-{verb}"}}"#));
+        b.wait_for(next, &format!(r#""error":"refused","id":"d-{verb}""#));
+    }
+    b.type_machine(r#"{"command":"held","id":"h2"}"#);
+    let (again, bt) = b.wait_for(next, r#""id":"h2""#);
+    assert_eq!(json_line(&again)["items"][0]["state"], "awaiting-decision");
+
+    // On the terminal: the same revision, then the decision.
+    b.type_terminal("held");
+    let (listed, bt) = b.wait_for(bt, "T| 1. request ");
+    assert_eq!(listed_revision(&listed), held_revision, "{listed}");
+    b.type_terminal("show 1");
+    let (header, next) = b.wait_for(bt, "T| Request ");
+    assert_eq!(revision(&header), held_revision);
+    let bt = b.wait_for(next, "T| To send exactly this").1;
+    b.type_terminal(&format!("approve 1 {held_revision}"));
+    let bt = b.wait_for(bt, ": sent.").1;
+    a.wait_for(at, "T| * Reply to ");
+
+    // A malformed request closes the machine channel; the owner is told.
+    b.type_machine("synthetic-not-json");
+    b.wait_for(bt, r#""error":"malformed""#);
+    b.wait_for(bt, "T| Standard input is closed");
+
+    let text = b.text();
+    let out: Vec<&str> = text.lines().filter(|l| l.starts_with("O| ")).collect();
+    assert!(out.len() >= 10, "{text}");
+    for line in &out {
+        let v = json_line(line);
+        assert!(v.is_object() && v["type"].is_string(), "{line}");
+        assert!(
+            !line.contains("run-json invoice"),
+            "the question reached stdout: {line}"
+        );
+        assert!(
+            !line.contains("revision"),
+            "a revision reached stdout: {line}"
+        );
+        assert!(
+            !line.contains("synthetic-not-json"),
+            "input was repeated: {line}"
+        );
+    }
+    assert!(text.contains("T|   | \"What is the synthetic run-json invoice amount?\""));
+
+    assert!(Command::new("kill")
+        .args(["-TERM", &b.child.id().to_string()])
+        .status()
+        .unwrap()
+        .success());
+    assert!(wait_exit(&mut b.child, "bob's run").success());
+    a.type_terminal("quit");
+    assert!(wait_exit(&mut a.child, "alice's run").success());
+    relay.stop();
+}
+
+/// `run --json` takes its requests on standard input: a terminal there is refused at once,
+/// before the store is opened. `run --non-interactive` never reads the terminal: a `quit`
+/// typed on it does nothing, and SIGTERM still stops it cleanly.
+#[test]
+fn run_json_needs_a_pipe_and_non_interactive_never_reads_the_terminal() {
+    let root = scratch("cli-run-modes");
+    let relay = DevRelay::start(&format!("t-{}-run-modes", std::process::id()));
+    let bob = Owner::new(&root, "bob");
+    bob.once(&["init", "--relay", &relay.url, "--user", "bob"], "");
+
+    let mut b = Running::start_on_terminal(bob.command(&["--json", "run"]));
+    let status = wait_exit(&mut b.child, "bob's run --json on a terminal");
+    assert_eq!(status.code(), Some(1), "{}", b.text());
+    assert!(b.text().contains("from a pipe or a file"), "{}", b.text());
+
+    let mut b = Running::start_on_terminal(bob.command(&["--non-interactive", "run"]));
+    let bt = b.wait_for(0, "agent-inbox is running.").1;
+    b.type_line("quit");
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    assert!(
+        b.child.try_wait().unwrap().is_none(),
+        "a line typed on the terminal was read: {}",
+        b.text()
+    );
+    assert!(!b.text()[..].contains("passphrase:"), "{}", b.text());
+    let _ = bt;
+    assert!(Command::new("kill")
+        .args(["-TERM", &b.child.id().to_string()])
+        .status()
+        .unwrap()
+        .success());
+    assert!(wait_exit(&mut b.child, "bob's run --non-interactive").success());
+    relay.stop();
+}
+
+/// `run --json`: a request line longer than the bound, with the writer still open and no
+/// newline after it, is answered at once with one `malformed` error; standard input is
+/// closed for further requests (a listing written after it gets no answer), the owner is
+/// told on the terminal and keeps control, and SIGTERM still stops run cleanly.
+#[test]
+fn run_json_closes_standard_input_on_an_over_long_line_at_once() {
+    let root = scratch("cli-run-json-long");
+    let relay = DevRelay::start(&format!("t-{}-run-json-long", std::process::id()));
+    let bob = Owner::new(&root, "bob");
+    bob.once(&["init", "--relay", &relay.url, "--user", "bob"], "");
+    let mut b = Running::start_separate(bob.command(&["--json", "run"]));
+    let bt = b.wait_for(0, "T| agent-inbox is running.").1;
+    b.type_machine(r#"{"command":"peers","id":"p1"}"#);
+    let bt = b.wait_for(bt, r#""id":"p1""#).1;
+    // 64 KiB and one byte, no newline, the pipe left open.
+    b.type_line(&format!("M-RAW {}", "x".repeat(64 * 1024 + 1)));
+    // Both, in either order: the terminal and standard output reach the test separately.
+    let after_error = b.wait_for(bt, r#""error":"malformed""#).1;
+    let after_notice = b.wait_for(bt, "T| Standard input is closed").1;
+    let bt = after_error.max(after_notice);
+    // Nothing more is read as a request.
+    b.type_machine("");
+    b.type_machine(r#"{"command":"peers","id":"p2"}"#);
+    // The owner still has control.
+    b.type_terminal("peers");
+    b.wait_for(bt, "T| No pairings.");
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    let text = b.text();
+    assert!(
+        !text.contains(r#""id":"p2""#),
+        "a request after the over-long line was answered"
+    );
+    assert_eq!(text.matches(r#""error":"malformed""#).count(), 1, "{text}");
+    assert!(
+        !text.contains("xxxxxxxx"),
+        "the over-long line was repeated"
+    );
+    assert!(Command::new("kill")
+        .args(["-TERM", &b.child.id().to_string()])
+        .status()
+        .unwrap()
+        .success());
+    assert!(wait_exit(&mut b.child, "bob's run").success());
+    relay.stop();
+}
+
+/// The files the program makes in an owner's directory are owner-only (0600) under a
+/// umask that would leave them readable by others (0002), for `init`, the pairing
+/// commands and `run`: config, rules, facts, the store's lock and state, and the
+/// inbox's markers and their lock. A loose staging file left by an earlier write is
+/// never reused: the state written over it is owner-only. The encryption library's
+/// files (under `crypto/`) are its own and are not checked here. Synthetic owners on
+/// the dev relay.
+#[test]
+fn the_owners_files_are_owner_only_under_a_loose_umask() {
+    use std::os::unix::{fs::PermissionsExt, process::CommandExt};
+    let root = scratch("cli-modes");
+    let relay = DevRelay::start(&format!("t-{}-modes", std::process::id()));
+    let (alice, bob) = (Owner::new(&root, "alice"), Owner::new(&root, "bob"));
+    let loose = |owner: &Owner, args: &[&str]| {
+        let mut command = owner.command(args);
+        // SAFETY: `umask` is async-signal-safe and touches nothing else.
+        unsafe {
+            command.pre_exec(|| {
+                libc::umask(0o002);
+                Ok(())
+            });
+        }
+        command
+    };
+    for (owner, name) in [(&alice, "alice"), (&bob, "bob")] {
+        let args = ["init", "--relay", &relay.url, "--user", name];
+        owner.once_as(loose(owner, &args), &args, "");
+    }
+    // A loose leftover where the state is staged, as an interrupted write could leave.
+    let leftover = alice.dir.join("state.json.tmp");
+    std::fs::write(&leftover, b"synthetic leftover").unwrap();
+    std::fs::set_permissions(&leftover, std::fs::Permissions::from_mode(0o666)).unwrap();
+    let (invite, invited) =
+        alice.once_as(loose(&alice, &["pair", "invite"]), &["pair", "invite"], "");
+    let code = printed_code(&invited);
+    let accept = ["--non-interactive", "pair", "accept", "--code", &code];
+    let (acceptance, accepted) = bob.once_as(loose(&bob, &accept), &accept, &invite);
+    let code = printed_code(&accepted);
+    let confirm = ["--non-interactive", "pair", "confirm", "--code", &code];
+    alice.once_as(loose(&alice, &confirm), &confirm, &acceptance);
+    assert!(!leftover.exists(), "the leftover was not replaced");
+    // `run` opens the inbox's markers; once it is running, SIGTERM stops it.
+    for owner in [&alice, &bob] {
+        let mut running = Running::start(loose(owner, &["run"]));
+        running.wait_for(0, "agent-inbox is running.");
+        assert!(Command::new("kill")
+            .args(["-TERM", &running.child.id().to_string()])
+            .status()
+            .unwrap()
+            .success());
+        assert!(wait_exit(&mut running.child, "agent-inbox run").success());
+    }
+
+    for owner in [&alice, &bob] {
+        let mut checked = Vec::new();
+        let mut folders = vec![owner.dir.clone()];
+        while let Some(folder) = folders.pop() {
+            for entry in std::fs::read_dir(&folder).unwrap() {
+                let path = entry.unwrap().path();
+                let meta = std::fs::symlink_metadata(&path).unwrap();
+                let name = path.strip_prefix(&owner.dir).unwrap().display().to_string();
+                if meta.is_dir() {
+                    if name != "crypto" {
+                        folders.push(path);
+                    }
+                    continue;
+                }
+                let mode = meta.permissions().mode() & 0o7777;
+                assert_eq!(mode, 0o600, "{name} is mode {mode:o}");
+                checked.push(name);
+            }
+        }
+        checked.sort();
+        for expected in [
+            "agent.lock",
+            "config.json",
+            "facts.json",
+            "markers.json",
+            "markers.lock",
+            "rules.json",
+            "state.json",
+        ] {
+            assert!(
+                checked.iter().any(|n| n == expected),
+                "{expected} missing: {checked:?}"
+            );
+        }
+    }
+}
+
+/// #111, with the built program: Alice asks the moment her `run` has started, without
+/// waiting for her pairing to join Bob's room (`until_active` is deliberately not used).
+/// The question is not lost: it waits until the room is joined, "Asked as" is printed
+/// only once it is committed, the answer comes, and Alice is never told it was not sent.
+/// Whether the question falls inside the window is a race, and on a fast machine it
+/// usually does not. The test prints the pairing's state at a `peers` sample just before
+/// the question, which cannot show where the question itself falls. It guards the
+/// first-use path either way. The deterministic check of the window is tests/exchange.rs
+/// (a_request_while_the_room_is_joined_is_not_now_and_goes_once_joined).
+#[test]
+fn a_question_asked_at_once_after_pairing_is_answered() {
+    let root = scratch("cli-first-ask");
+    let relay = DevRelay::start(&format!("t-{}-first-ask", std::process::id()));
+    let (alice, bob) = (Owner::new(&root, "alice"), Owner::new(&root, "bob"));
+    for (owner, name) in [(&alice, "alice"), (&bob, "bob")] {
+        owner.once(&["init", "--relay", &relay.url, "--user", name], "");
+    }
+    pair_by_code(&alice, &bob);
+    bob_records(&bob.dir, "pairing-0001");
+
+    let b = bob.run();
+    b.wait_for(0, "3 rule(s), 3 fact(s) loaded, 0 fact record(s) rejected.");
+    let mut a = alice.run();
+    let at = a.wait_for(0, "agent-inbox is running.").1;
+    // At once, without waiting: a sample of the pairing's state at this `peers`, which
+    // cannot show where the question itself falls.
+    a.type_line("peers");
+    a.type_line("ask pairing-0001 fact.lookup example-garden-app");
+    a.wait_for(at, "Your question (one line):");
+    a.type_line("When is the seed order due?");
+    let (asked, next) = a.wait_for(at, "Asked as ");
+    let id = request_id(&asked);
+    a.wait_for(next, &format!("Reply to {id} from pairing-0001: answer"));
+    let text = a.text();
+    assert!(!text.contains("was not sent"), "{text}");
+    let sampled = if text.contains("(awaiting-room)") {
+        "awaiting-room"
+    } else {
+        "active"
+    };
+    eprintln!("the pairing was {sampled} at the peers sample just before the question");
+
+    for (owner, mut running) in [("alice", a), ("bob", b)] {
+        running.type_line("quit");
+        drop(running.stdin.take());
+        let status = wait_exit(&mut running.child, &format!("{owner}'s run"));
+        assert!(status.success(), "{owner}'s run ended with {status}");
+    }
+}
+
+/// Reads a child's stream line by line as it comes, into shared text.
+fn collect(
+    stream: impl std::io::Read + Send + 'static,
+) -> std::sync::Arc<std::sync::Mutex<String>> {
+    let text = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    let into = text.clone();
+    std::thread::spawn(move || {
+        for line in std::io::BufRead::lines(BufReader::new(stream)) {
+            let Ok(line) = line else { break };
+            let mut text = into.lock().unwrap();
+            text.push_str(&line);
+            text.push('\n');
+        }
+    });
+    text
+}
+
+/// Waits, at most the usual bound, until `text` holds a line for which `found` is true.
+fn wait_line(
+    text: &std::sync::Arc<std::sync::Mutex<String>>,
+    what: &str,
+    found: impl Fn(&str) -> bool,
+) {
+    let start = std::time::Instant::now();
+    loop {
+        if text.lock().unwrap().lines().any(&found) {
+            return;
+        }
+        assert!(
+            start.elapsed() < common::process::WAIT,
+            "no {what} line; so far: {}",
+            text.lock().unwrap()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+/// A pipe for a child's standard error that is already full (its buffer filled before
+/// the child starts, and never read) or already closed (its read end gone). Both ends are
+/// close-on-exec (as `std::io::pipe` makes them); the child gets the write end as its
+/// descriptor 2.
+fn stderr_pipe(full: bool) -> (std::io::PipeWriter, Option<std::io::PipeReader>) {
+    use std::os::fd::AsRawFd;
+    let (read, write) = std::io::pipe().unwrap();
+    if !full {
+        drop(read);
+        return (write, None);
+    }
+    let fd = write.as_raw_fd();
+    // SAFETY: plain flag reads and changes on a descriptor owned here, each checked.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    assert!(flags >= 0, "F_GETFL: {}", std::io::Error::last_os_error());
+    let set = unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) };
+    assert_eq!(set, 0, "F_SETFL: {}", std::io::Error::last_os_error());
+    let mut w = &write;
+    // Large writes first; a write of 4096 bytes is all or nothing, so up to 4095 bytes
+    // may still be free: those are filled one at a time, until not one more fits.
+    let chunk = [b'x'; 4096];
+    while std::io::Write::write(&mut w, &chunk).is_ok() {}
+    while std::io::Write::write(&mut w, b"x").is_ok() {}
+    // Blocking again, as a pipe nobody reads is to its writer.
+    let set = unsafe { libc::fcntl(fd, libc::F_SETFL, flags) };
+    assert_eq!(set, 0, "F_SETFL: {}", std::io::Error::last_os_error());
+    (write, Some(read))
+}
+
+/// Waits, at most the usual bound, until the owner loop behind `socket` answers an agent:
+/// an `inbox_grants` call through the bridge, answered with the (empty) grant list. Only
+/// the owner loop answers it, so it is running. The socket may not be there, or not yet
+/// listening, when this starts; each try is a new bridge.
+fn owner_loop_answers(socket: &Path) {
+    let start = std::time::Instant::now();
+    loop {
+        let reply = Mcp::start(socket, my_uid()).tool("inbox_grants", serde_json::json!({}));
+        if reply.get("grants").is_some() {
+            assert_eq!(reply["grants"], serde_json::json!([]), "{reply}");
+            return;
+        }
+        assert!(
+            start.elapsed() < common::process::WAIT,
+            "the owner loop did not answer; last reply: {reply}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+/// Without a controlling terminal, `run` serving an agent endpoint still says that the
+/// agent runs with no isolation: on standard error, which `--json` keeps free of anything
+/// but objects. With `--json`, one JSON object with exactly `warning` and `text` (what
+/// `--help --json` declares); without it, the plain line. Standard output carries no
+/// owner text with `--json`. Each run is stopped with SIGTERM only once its owner loop
+/// has answered an agent, and must stop cleanly. (With a terminal the warning is on the
+/// terminal, as the other tests here show.)
+#[test]
+fn a_headless_run_warns_of_no_isolation_on_standard_error() {
+    let root = scratch("cli-headless");
+    let relay = DevRelay::start(&format!("t-{}-headless", std::process::id()));
+    let alice = Owner::new(&root, "alice");
+    alice.once(&["init", "--relay", &relay.url, "--user", "alice"], "");
+    std::fs::write(
+        alice.dir.join("templates.json"),
+        serde_json::to_vec(&example("templates")).unwrap(),
+    )
+    .unwrap();
+    let endpoint = root.join("ep");
+    let socket = endpoint.join("inbox.sock");
+    const WARNING: &str = "no isolation: the agent runs as you and can read everything you can";
+    let args = |json: bool| {
+        let mut args = vec!["run", "--non-interactive"];
+        if json {
+            args.insert(0, "--json");
+        }
+        args.extend(["--agent-endpoint", endpoint.to_str().unwrap()]);
+        args
+    };
+    let stop = |child: &mut std::process::Child, what: &str| {
+        assert!(Command::new("kill")
+            .args(["-TERM", &child.id().to_string()])
+            .status()
+            .unwrap()
+            .success());
+        let status = wait_exit(child, what);
+        drop(child.stdin.take());
+        assert!(status.success(), "{what}: {status}");
+        // A clean stop ends the owner loop and removes the socket.
+        assert!(!socket.exists(), "{what}: the socket was left behind");
+    };
+
+    // The warning, read as it comes: with --json one object, without it the line.
+    for json in [true, false] {
+        let mut child = alice
+            .command(&args(json))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let out = collect(child.stdout.take().unwrap());
+        let err = collect(child.stderr.take().unwrap());
+        wait_line(&err, "warning", |l| l.contains(WARNING));
+        owner_loop_answers(&socket);
+        stop(&mut child, if json { "run --json" } else { "run" });
+        let err = err.lock().unwrap().clone();
+        let lines: Vec<&str> = err.lines().filter(|l| !l.trim().is_empty()).collect();
+        if json {
+            assert_eq!(lines.len(), 1, "standard error: {err}");
+            let object: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
+            assert_eq!(
+                object,
+                serde_json::json!({ "warning": "no-isolation", "text": WARNING })
+            );
+            let out = out.lock().unwrap().clone();
+            assert!(out.trim().is_empty(), "standard output with --json: {out}");
+        } else {
+            assert!(lines.contains(&WARNING), "standard error: {err}");
+        }
+    }
+
+    // Standard error that nobody reads (full) or that is closed: the warning is best
+    // effort, and run starts and stops as usual. The evidence is the owner loop answering
+    // an agent, then the stop: SIGTERM ends a started owner loop cleanly (exit 0, socket
+    // removed). A start held up by a blocked write never reaches the loop, so no answer
+    // comes; a write that panicked would end the program with an error.
+    for (case, full) in [("full", true), ("closed", false)] {
+        let (stderr, keep) = stderr_pipe(full);
+        let mut child = alice
+            .command(&args(false))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::from(stderr))
+            .spawn()
+            .unwrap();
+        let _out = collect(child.stdout.take().unwrap());
+        owner_loop_answers(&socket);
+        stop(&mut child, &format!("run with standard error {case}"));
+        drop(keep);
+    }
+}
+
+/// `status` (Decision 002, section 5): it asks no secret and changes nothing, so it runs
+/// with no secret in the environment; it says where the inbox is, whether its relay
+/// answers and lists the pairings; with --json it gives exactly its declared fields.
+/// With the relay stopped it says that it does not answer; for a folder that is not an
+/// inbox it says so and how to make one.
+#[test]
+fn status_reports_the_inbox_without_secrets_or_changes() {
+    let root = scratch("cli-status");
+    let relay = DevRelay::start(&format!("t-{}-status", std::process::id()));
+    let (alice, bob) = (Owner::new(&root, "alice"), Owner::new(&root, "bob"));
+    for (owner, name) in [(&alice, "alice"), (&bob, "bob")] {
+        owner.once(&["init", "--relay", &relay.url, "--user", name], "");
+    }
+    pair_by_code(&alice, &bob);
+
+    // No secret: the environment holds none.
+    let status = |owner: &Owner, args: &[&str]| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_agent-inbox"));
+        command
+            .arg("--dir")
+            .arg(&owner.dir)
+            .args(args)
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .stdin(Stdio::null());
+        let out = common::spawn_guard::output(&mut command).unwrap();
+        (
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    let files = |owner: &Owner| {
+        let mut all: Vec<(String, Vec<u8>)> = std::fs::read_dir(&owner.dir)
+            .unwrap()
+            .filter_map(|e| {
+                let e = e.unwrap();
+                e.file_type().unwrap().is_file().then(|| {
+                    (
+                        e.file_name().to_string_lossy().into_owned(),
+                        std::fs::read(e.path()).unwrap(),
+                    )
+                })
+            })
+            .collect();
+        all.sort();
+        all
+    };
+    let before = files(&bob);
+    let (code, out, err) = status(&bob, &["status"]);
+    assert_eq!(code, Some(0), "{err}");
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(
+        lines[0],
+        format!(
+            "status: inbox at {} (user @bob:relay.test)",
+            bob.dir.display()
+        ),
+        "{out}"
+    );
+    assert_eq!(
+        lines[1],
+        format!("status: relay at {} answers", relay.url),
+        "{out}"
+    );
+    assert_eq!(lines[2], "status: 1 pairing", "{out}");
+    assert_eq!(
+        lines[3], "  pairing-0001  @alice:relay.test  active",
+        "{out}"
+    );
+    assert!(!err.to_lowercase().contains("passphrase"), "{err}");
+    assert_eq!(files(&bob), before, "status changed a file");
+
+    // `--dir .` from inside the folder prints the folder, not `folder/.`.
+    let mut command = Command::new(env!("CARGO_BIN_EXE_agent-inbox"));
+    command
+        .args(["--dir", ".", "status"])
+        .current_dir(&bob.dir)
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .stdin(Stdio::null());
+    let out = common::spawn_guard::output(&mut command).unwrap();
+    let out = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert_eq!(
+        out.lines().next().unwrap_or_default(),
+        format!(
+            "status: inbox at {} (user @bob:relay.test)",
+            bob.dir.display()
+        ),
+        "{out}"
+    );
+
+    // --json: exactly the declared fields.
+    let (code, out, err) = status(&bob, &["--json", "status"]);
+    assert_eq!(code, Some(0), "{err}");
+    let v: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
+    let mut keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    assert_eq!(keys, ["inbox", "pairings", "relay", "relayAnswers", "user"]);
+    assert_eq!(v["relayAnswers"], true);
+    assert_eq!(v["pairings"][0]["peer"], "@alice:relay.test");
+    assert_eq!(v["pairings"][0]["state"], "active");
+
+    // The relay stopped: it does not answer, and status still exits 0.
+    relay.stop();
+    let (code, out, err) = status(&bob, &["status"]);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(out.contains("does not answer"), "{out}");
+    assert_eq!(files(&bob), before, "status changed a file");
+
+    // A folder that is not an inbox.
+    let stranger = Owner::new(&root, "nobody");
+    std::fs::create_dir_all(&stranger.dir).unwrap();
+    let (code, _, err) = status(&stranger, &["status"]);
+    assert_eq!(code, Some(1), "{err}");
+    assert!(err.contains("no inbox at"), "{err}");
+}
+
+/// `setup` through the program, on a terminal, against a real relay (Decision 002,
+/// section 2): every question is answered as a person would, the inbox is made, the
+/// last lines say so and give the next step, and `status` then shows the new inbox with
+/// its relay answering. A second setup on the same folder touches nothing.
+#[test]
+fn setup_makes_an_inbox_by_asking() {
+    let root = scratch("cli-setup");
+    let relay = DevRelay::start(&format!("t-{}-setup", std::process::id()));
+    let inbox = root.join("carol inbox");
+    let name = format!("carol{}", std::process::id());
+    let helper = r#"
+import os, pty, select, sys, time
+program, pairs = sys.argv[1], sys.argv[2:]
+steps = [(pairs[i].encode(), pairs[i + 1].encode()) for i in range(0, len(pairs), 2)]
+pid, fd = pty.fork()
+if pid == 0:
+    os.environ["HOME"] = "/nonexistent-synthetic-home"
+    os.execv(program, [program, "setup"])
+seen = b""
+answered = 0
+status = None
+end = time.monotonic() + 120
+while time.monotonic() < end:
+    r, _, _ = select.select([fd], [], [], 0.2)
+    if r:
+        try:
+            chunk = os.read(fd, 4096)
+        except OSError:
+            chunk = b""
+        if chunk:
+            seen += chunk
+    if answered < len(steps) and seen.count(steps[answered][0]) > [s[0] for s in steps[:answered]].count(steps[answered][0]):
+        time.sleep(0.1)
+        # "^D" is the end of input (Ctrl-D), sent on its own.
+        os.write(fd, b"\x04" if steps[answered][1] == b"^D" else steps[answered][1] + b"\n")
+        answered += 1
+    done, st = os.waitpid(pid, os.WNOHANG)
+    if done:
+        status = st
+        break
+while True:
+    r, _, _ = select.select([fd], [], [], 0.3)
+    if not r:
+        break
+    try:
+        chunk = os.read(fd, 4096)
+    except OSError:
+        break
+    if not chunk:
+        break
+    seen += chunk
+if status is None:
+    os.kill(pid, 9)
+    os.waitpid(pid, 0)
+    code = -1
+else:
+    code = os.waitstatus_to_exitcode(status)
+sys.stdout.write(seen.decode("utf-8", "replace"))
+sys.stdout.write("\nEXIT %d\n" % code)
+"#;
+    let run_setup = |pairs: &[&str]| {
+        let mut args = vec![
+            "-I".to_owned(),
+            "-c".to_owned(),
+            helper.to_owned(),
+            env!("CARGO_BIN_EXE_agent-inbox").to_owned(),
+        ];
+        args.extend(pairs.iter().map(|p| (*p).to_owned()));
+        let out = Command::new("python3")
+            .args(&args)
+            .current_dir(&root)
+            .env_remove("AGENT_INBOX_STORE_PASSPHRASE")
+            .env_remove("AGENT_INBOX_ACCOUNT_PASSWORD")
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let folder = inbox.to_str().unwrap();
+    let screen = run_setup(&[
+        "keep its files?",
+        folder,
+        "Relay address",
+        &relay.url,
+        "name on the relay",
+        &name,
+        "Passphrase for",
+        "synthetic setup passphrase",
+        "Again, to check",
+        "synthetic setup passphrase",
+        "Password for",
+        "synthetic setup password",
+    ]);
+    assert!(screen.contains("EXIT 0"), "{screen}");
+    assert!(screen.contains("A relay answered."), "{screen}");
+    assert!(
+        screen.contains(&format!("setup: done, inbox at {folder}")),
+        "{screen}"
+    );
+    assert!(screen.contains(&format!("  cd '{folder}'")), "{screen}");
+    assert!(
+        screen.contains("  agent-inbox --dir . pair invite --minutes 30 --out invite.aip"),
+        "{screen}"
+    );
+    assert!(
+        !screen.contains("synthetic setup pass"),
+        "a secret was shown: {screen}"
+    );
+    assert!(inbox.join("config.json").is_file());
+
+    // status, with no secret: the new inbox, its relay answering, no pairing yet.
+    let out = Command::new(env!("CARGO_BIN_EXE_agent-inbox"))
+        .arg("--dir")
+        .arg(&inbox)
+        .arg("status")
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        text.contains(&format!("(user @{name}:relay.test)")),
+        "{text}"
+    );
+    assert!(text.contains("answers"), "{text}");
+    assert!(text.contains("status: 0 pairings"), "{text}");
+
+    // Ctrl-D at a hidden prompt (the passphrase): setup stops, asks nothing again and
+    // makes nothing.
+    let other = root.join("stopped inbox");
+    let screen = run_setup(&[
+        "keep its files?",
+        other.to_str().unwrap(),
+        "Relay address",
+        &relay.url,
+        "name on the relay",
+        &format!("dora{}", std::process::id()),
+        "Passphrase for",
+        "^D",
+    ]);
+    assert!(screen.contains("EXIT 1"), "{screen}");
+    assert!(screen.contains("nothing was made"), "{screen}");
+    assert_eq!(
+        screen.matches("Passphrase for").count(),
+        1,
+        "asked again: {screen}"
+    );
+    assert!(!other.exists(), "a folder was made");
+
+    // Again on the same folder: nothing is changed, and it says how to see the inbox.
+    let config = std::fs::read(inbox.join("config.json")).unwrap();
+    let screen = run_setup(&["keep its files?", folder]);
+    assert!(screen.contains("EXIT 1"), "{screen}");
+    assert!(screen.contains("an inbox exists at"), "{screen}");
+    assert_eq!(std::fs::read(inbox.join("config.json")).unwrap(), config);
+    relay.stop();
+}
+
+/// Decision 002, section 3, through the program: pairing by files, each checked with the
+/// code its sender printed (`--code`, as a script does). A file changed on the way is
+/// refused and changes nothing: no pin, no room, no state written, no acceptance file,
+/// and the inviter's invite is not consumed, so the genuine acceptance still works.
+#[test]
+fn a_changed_pairing_file_is_refused_and_changes_nothing() {
+    let root = scratch("cli-pair-files");
+    let relay = DevRelay::start(&format!("t-{}-pairfiles", std::process::id()));
+    let (alice, bob) = (Owner::new(&root, "alice"), Owner::new(&root, "bob"));
+    for (owner, name) in [(&alice, "alice"), (&bob, "bob")] {
+        owner.once(&["init", "--relay", &relay.url, "--user", name], "");
+    }
+    let state = |owner: &Owner| std::fs::read(owner.dir.join("state.json")).unwrap();
+    // A command run in `root`, where the files are, that may fail.
+    let attempt = |owner: &Owner, args: &[&str]| {
+        let mut command = owner.command(args);
+        command
+            .current_dir(&root)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let out = common::spawn_guard::output(&mut command).unwrap();
+        (
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+
+    let (status, out, err) = attempt(&alice, &["pair", "invite", "--out", "invite.aip"]);
+    assert_eq!(status, Some(0), "{err}");
+    let invite_path = root.join("invite.aip");
+    assert!(
+        out.contains(&format!(
+            "pair: invite written to {}",
+            invite_path.display()
+        )),
+        "{out}"
+    );
+    let invite_code = printed_code(&out);
+    let invite = std::fs::read_to_string(&invite_path).unwrap();
+
+    // Changed on the way: the expiry, the invite ID, a key of the pin. Checked against
+    // the code the genuine sender printed: refused, and nothing at all is done.
+    let before = state(&bob);
+    for (case, from, to) in [
+        ("expiry", "\"expiresAt\":\"2", "\"expiresAt\":\"3"),
+        ("invite ID", "\"inviteId\":\"", "\"inviteId\":\"x"),
+        ("pin", "\"deviceKey\":\"", "\"deviceKey\":\"A"),
+    ] {
+        assert!(invite.contains(from), "{case}");
+        let changed = invite.replacen(from, to, 1);
+        std::fs::write(root.join("changed.aip"), &changed).unwrap();
+        let (status, _, err) = attempt(
+            &bob,
+            &[
+                "--non-interactive",
+                "pair",
+                "accept",
+                "changed.aip",
+                "--code",
+                &invite_code,
+            ],
+        );
+        assert_eq!(status, Some(1), "{case}: {err}");
+        assert!(err.contains("does not match"), "{case}: {err}");
+        assert_eq!(state(&bob), before, "{case}: bob's state changed");
+        assert!(!root.join("acceptance.aip").exists(), "{case}");
+    }
+    // A wrong code for the genuine file: the same.
+    let (status, _, err) = attempt(
+        &bob,
+        &[
+            "--non-interactive",
+            "pair",
+            "accept",
+            "invite.aip",
+            "--code",
+            "00000 00000 00000 00000 00001",
+        ],
+    );
+    assert_eq!(status, Some(1), "{err}");
+    assert_eq!(state(&bob), before);
+
+    // An output that cannot be written (its folder is missing): refused after the
+    // comparison and before accepting, so nothing is stored and no room is made.
+    let (status, _, err) = attempt(
+        &bob,
+        &[
+            "--non-interactive",
+            "pair",
+            "accept",
+            "invite.aip",
+            "--code",
+            &invite_code,
+            "--out",
+            "missing/acceptance.aip",
+        ],
+    );
+    assert_eq!(status, Some(1), "{err}");
+    assert!(err.contains("nothing was done"), "{err}");
+    assert_eq!(state(&bob), before, "bob's state changed");
+    assert!(!root.join("missing").exists());
+
+    // The genuine file with its code: accepted; the acceptance is written next to it.
+    let (status, out, err) = attempt(
+        &bob,
+        &[
+            "--non-interactive",
+            "pair",
+            "accept",
+            "invite.aip",
+            "--code",
+            &invite_code,
+        ],
+    );
+    assert_eq!(status, Some(0), "{err}");
+    assert!(out.contains("as pairing-0001 (code matched)"), "{out}");
+    let acceptance_path = root.join("acceptance.aip");
+    assert!(
+        out.contains(&format!(
+            "pair: acceptance written to {}",
+            acceptance_path.display()
+        )),
+        "{out}"
+    );
+    assert!(out.contains("  agent-inbox --dir . run"), "{out}");
+    let acceptance_code = printed_code(&out);
+    let acceptance = std::fs::read_to_string(&acceptance_path).unwrap();
+
+    // The room changed on the way: refused, and Alice's invite is not consumed.
+    let before = state(&alice);
+    let changed = acceptance.replacen("\"roomId\":\"!", "\"roomId\":\"!x", 1);
+    assert_ne!(changed, acceptance);
+    std::fs::write(root.join("changed.aip"), &changed).unwrap();
+    let (status, _, err) = attempt(
+        &alice,
+        &[
+            "--non-interactive",
+            "pair",
+            "confirm",
+            "changed.aip",
+            "--code",
+            &acceptance_code,
+        ],
+    );
+    assert_eq!(status, Some(1), "{err}");
+    assert_eq!(state(&alice), before, "alice's state changed");
+
+    // The genuine acceptance still works.
+    let (status, out, err) = attempt(
+        &alice,
+        &[
+            "--non-interactive",
+            "pair",
+            "confirm",
+            "acceptance.aip",
+            "--code",
+            &acceptance_code,
+        ],
+    );
+    assert_eq!(status, Some(0), "{err}");
+    assert!(out.contains("as pairing-0001 (code matched)"), "{out}");
+
+    // An invite to a place that cannot be written: nothing is issued.
+    let before = state(&alice);
+    let (status, _, err) = attempt(&alice, &["pair", "invite", "--out", "missing/invite.aip"]);
+    assert_eq!(status, Some(1), "{err}");
+    assert!(err.contains("nothing was done"), "{err}");
+    assert_eq!(state(&alice), before);
+
+    // An existing file is not replaced, and nothing is issued for it.
+    let before = state(&alice);
+    let (status, _, err) = attempt(&alice, &["pair", "invite", "--out", "invite.aip"]);
+    assert_eq!(status, Some(1), "{err}");
+    assert!(err.contains("exists already"), "{err}");
+    assert_eq!(state(&alice), before);
+
+    // A malformed output path fails as typed: nothing is issued and no file is made
+    // under the name it would have had without its trailing `/` or `/.`.
+    for out in ["fresh.aip/.", "fresh.aip/"] {
+        let before = state(&alice);
+        let (status, _, err) = attempt(&alice, &["pair", "invite", "--out", out]);
+        assert_eq!(status, Some(1), "{out}: {err}");
+        assert_eq!(state(&alice), before, "{out}");
+        assert!(
+            !alice.dir.join("fresh.aip").exists(),
+            "{out} made fresh.aip"
+        );
+    }
+
+    // A malformed input path fails as typed too: `acceptance.aip/` is not read as the
+    // acceptance next to it.
+    let before = state(&alice);
+    let (status, _, err) = attempt(
+        &alice,
+        &[
+            "--non-interactive",
+            "pair",
+            "confirm",
+            "acceptance.aip/",
+            "--code",
+            &acceptance_code,
+        ],
+    );
+    assert_eq!(status, Some(1), "{err}");
+    assert_eq!(state(&alice), before);
     relay.stop();
 }

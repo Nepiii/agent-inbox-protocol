@@ -92,6 +92,8 @@ async fn while_stalled(stalled: impl Fn() -> bool) {
 #[derive(Default)]
 struct Wire {
     out: Vec<Out>,
+    /// Suspended pairings the owner has not been told of yet, with their reasons.
+    suspensions: Vec<(String, String)>,
     revoked: bool,
     /// Commits fail before anything is read.
     down: bool,
@@ -116,6 +118,10 @@ struct Wire {
     pruned_at: Vec<OffsetDateTime>,
     /// While set: the owner's own requests cannot be committed now.
     requests_down: bool,
+    /// The owner's own requests: the commit's outcome is not known (past the queue).
+    requests_uncertain: bool,
+    /// While set: a commit of the owner's own request does not finish.
+    request_stalled: bool,
     /// The owner's requests that were committed, as (pairing, request ID).
     asked: Vec<(String, String)>,
     /// The agent's requests that were taken and stored, in full.
@@ -262,6 +268,9 @@ impl Channel for Recorder {
         wire.version.send_modify(|v| *v += 1);
         Ok(())
     }
+    fn retire(&mut self, _: &str) -> Result<(), String> {
+        Err("only a revoked pairing can be retired".into())
+    }
     async fn request(
         &mut self,
         pairing: &str,
@@ -269,6 +278,12 @@ impl Channel for Recorder {
     ) -> Result<(), agent_inbox::owner::Unsent> {
         if self.wire.borrow().requests_down {
             return Err(agent_inbox::owner::Unsent::NotNow("relay down".into()));
+        }
+        while_stalled(|| self.wire.borrow().request_stalled).await;
+        if self.wire.borrow().requests_uncertain {
+            return Err(agent_inbox::owner::Unsent::Uncertain(
+                "the write's outcome is not known".into(),
+            ));
         }
         let id = message["messageId"].as_str().unwrap_or_default().to_owned();
         self.wire.borrow_mut().asked.push((pairing.to_owned(), id));
@@ -309,6 +324,9 @@ impl Channel for Recorder {
     }
     fn arrived(&mut self) -> Vec<agent_inbox::owner::Arrival> {
         std::mem::take(&mut self.wire.borrow_mut().arrivals)
+    }
+    fn suspended(&mut self) -> Vec<(String, String)> {
+        std::mem::take(&mut self.wire.borrow_mut().suspensions)
     }
     fn peers(&self) -> Vec<agent_inbox::owner::Peer> {
         let state = if self.wire.borrow().revoked {
@@ -428,14 +446,39 @@ struct Script {
     settled: Vec<(OffsetDateTime, ItemKey, Released)>,
     refused: Vec<(ItemKey, Option<(String, String)>)>,
     events: Vec<(OffsetDateTime, AgentEvent)>,
+    committed: Vec<(String, String)>,
+    unsent: Vec<(String, String, String)>,
+    uncertain: Vec<(String, String, String)>,
+    /// What the console was told, in order: `committed:`, `unsent:`, `uncertain:`,
+    /// `arrived:` with the request ID, and `answer` for each command's outcome.
+    order: Vec<String>,
     clock: Clock,
 }
 
 impl Console for Script {
+    fn committed(&mut self, pairing_id: &str, request_id: &str) {
+        self.order.push(format!("committed:{request_id}"));
+        self.committed
+            .push((pairing_id.to_owned(), request_id.to_owned()));
+    }
+    fn unsent(&mut self, pairing_id: &str, request_id: &str, why: &str) {
+        self.order.push(format!("unsent:{request_id}"));
+        self.unsent
+            .push((pairing_id.to_owned(), request_id.to_owned(), why.to_owned()));
+    }
+    fn uncertain(&mut self, pairing_id: &str, request_id: &str, why: &str) {
+        self.order.push(format!("uncertain:{request_id}"));
+        self.uncertain
+            .push((pairing_id.to_owned(), request_id.to_owned(), why.to_owned()));
+    }
     fn agent_event(&mut self, event: AgentEvent) {
         self.events.push((self.clock.now(), event));
     }
+    fn suspended(&mut self, pairing_id: &str, reason: &str) {
+        self.order.push(format!("suspended:{pairing_id}:{reason}"));
+    }
     fn arrived(&mut self, arrival: agent_inbox::owner::Arrival) {
+        self.order.push(format!("arrived:{}", arrival.in_reply_to));
         self.arrived.push(arrival);
     }
     fn settled(&mut self, key: &ItemKey, released: Released) {
@@ -453,6 +496,7 @@ impl Console for Script {
         self.todo.pop_front().map(|(_, command)| command)
     }
     fn answer(&mut self, outcome: Outcome) {
+        self.order.push("answer".into());
         self.answers.push((self.clock.now(), outcome));
     }
 }
@@ -471,6 +515,14 @@ struct Bench {
     refused: Vec<(ItemKey, Option<(String, String)>)>,
     /// What the loop told the owner about the agent, in the last run.
     events: Vec<(OffsetDateTime, AgentEvent)>,
+    /// The owner's own requests the loop reported committed, in the last run.
+    committed: Vec<(String, String)>,
+    /// The owner's own requests the loop reported as not sent, in the last run.
+    unsent: Vec<(String, String, String)>,
+    /// The owner's own requests reported as not known to be sent, in the last run.
+    uncertain: Vec<(String, String, String)>,
+    /// What the console was told, in order, in the last run (see `Script::order`).
+    order: Vec<String>,
 }
 
 fn bench(name: &str) -> Bench {
@@ -487,7 +539,7 @@ fn bench(name: &str) -> Bench {
     let owner = Owner::new(
         RuleTable::new(serde_json::from_value(example("rules")).unwrap()).unwrap(),
         MemoryFacts::new(facts).observed(read.clone()),
-        MarkerStore::create(&dir.join("markers.json")).unwrap(),
+        spawn_guard::quietly(|| MarkerStore::create(&dir.join("markers.json"))).unwrap(),
         Alerts::default(),
         Recorder {
             wire: wire.clone(),
@@ -508,6 +560,10 @@ fn bench(name: &str) -> Bench {
         arrived: Vec::new(),
         refused: Vec::new(),
         events: Vec::new(),
+        committed: Vec::new(),
+        unsent: Vec::new(),
+        uncertain: Vec::new(),
+        order: Vec::new(),
     }
 }
 
@@ -554,6 +610,10 @@ impl Bench {
             settled: Vec::new(),
             refused: Vec::new(),
             events: Vec::new(),
+            committed: Vec::new(),
+            unsent: Vec::new(),
+            uncertain: Vec::new(),
+            order: Vec::new(),
             clock,
         };
         self.owner
@@ -563,6 +623,10 @@ impl Bench {
         self.arrived = script.arrived;
         self.refused = script.refused;
         self.events = script.events;
+        self.committed = script.committed;
+        self.unsent = script.unsent;
+        self.uncertain = script.uncertain;
+        self.order = script.order;
         script.answers
     }
 }
@@ -1242,6 +1306,251 @@ async fn an_answer_before_the_commit_is_noted_still_reaches_the_console() {
     assert_eq!(b.arrived.len(), 1, "the answer was dropped as unsolicited");
 }
 
+/// A question that cannot be committed yet ("not now", as while a pairing is still
+/// joining its room) is tried again on later turns and committed once that works. The
+/// owner is told it is committed (the terminal's "Asked as") only then, and once; never
+/// before, and never as not sent.
+#[tokio::test(start_paused = true)]
+async fn a_question_is_reported_committed_only_once_it_is() {
+    let mut b = bench("question-committed");
+    b.wire.borrow_mut().requests_down = true;
+    let answers = b
+        .run(vec![
+            (
+                "2030-02-12T10:01:00Z",
+                Command::Ask {
+                    pairing_id: PEER.into(),
+                    message: question("req-q2", "2030-02-12T10:30:00Z"),
+                },
+            ),
+            ("2030-02-12T10:02:00Z", Command::Stop),
+        ])
+        .await;
+    assert!(matches!(answers[0].1, Outcome::Done));
+    assert!(b.committed.is_empty(), "told before it was committed");
+    assert!(b.unsent.is_empty(), "{:?}", b.unsent);
+    assert_eq!(
+        b.owner.pending_questions(),
+        1,
+        "dropped while it could still go"
+    );
+    b.wire.borrow_mut().requests_down = false;
+    // A turn of the loop (any command) tries the waiting question again.
+    b.run(vec![
+        ("2030-02-12T10:05:00Z", Command::Held),
+        ("2030-02-12T10:05:01Z", Command::Stop),
+    ])
+    .await;
+    assert_eq!(
+        b.committed,
+        [(PEER.to_owned(), "req-q2".to_owned())],
+        "committed, and told once"
+    );
+    assert!(b.unsent.is_empty(), "{:?}", b.unsent);
+    assert_eq!(
+        b.wire.borrow().asked,
+        [(PEER.to_owned(), "req-q2".to_owned())]
+    );
+    b.run(vec![("2030-02-12T10:06:00Z", Command::Stop)]).await;
+    assert!(b.committed.is_empty(), "told twice");
+}
+
+/// #111: a question still waiting to be committed goes at its deadline even while news
+/// is being taken in (a separate path in the loop), and the owner is told it was not
+/// sent. Taking in is held past the deadline; the relay does not take the question.
+#[tokio::test(start_paused = true)]
+async fn a_question_that_expires_while_news_is_taken_in_is_reported() {
+    let mut b = bench("ask-expires-in-news");
+    {
+        let mut wire = b.wire.borrow_mut();
+        wire.requests_down = true;
+        wire.take_in_stalled = true;
+        wire.later
+            .push_back((at("2030-02-12T10:05:00Z"), Vec::new(), false));
+    }
+    let (wire, clock) = (b.wire.clone(), b.clock);
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            tokio::task::spawn_local(async move {
+                clock.go_to("2030-02-12T10:15:00Z").await;
+                wire.borrow_mut().take_in_stalled = false;
+            });
+            b.run(vec![
+                (
+                    "2030-02-12T10:01:00Z",
+                    Command::Ask {
+                        pairing_id: PEER.into(),
+                        message: question("req-n1", "2030-02-12T10:10:00Z"),
+                    },
+                ),
+                ("2030-02-12T10:20:00Z", Command::Stop),
+            ])
+            .await
+        })
+        .await;
+    assert_eq!(
+        b.unsent,
+        [(
+            PEER.to_owned(),
+            "req-n1".to_owned(),
+            "its deadline passed before it could be sent".to_owned()
+        )]
+    );
+    assert!(b.committed.is_empty() && b.uncertain.is_empty());
+    assert_eq!(b.owner.pending_questions(), 0);
+}
+
+/// #111: "Asked as" (the console's `committed`) comes before the answer to the same
+/// question, also when the question is committed in a turn that then takes in the
+/// answer; and a stop right after a commit still tells it.
+#[tokio::test(start_paused = true)]
+async fn a_commit_is_told_before_its_answer_and_before_a_stop() {
+    let mut b = bench("ask-order");
+    let (wire, clock) = (b.wire.clone(), b.clock);
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            tokio::task::spawn_local(async move {
+                clock.go_to("2030-02-12T10:02:00Z").await;
+                let mut wire = wire.borrow_mut();
+                wire.arrivals.push(reply_to("req-o1", "answer"));
+                wire.news.push_back((vec![], false));
+            });
+            b.run(vec![
+                (
+                    "2030-02-12T10:01:00Z",
+                    Command::Ask {
+                        pairing_id: PEER.into(),
+                        message: question("req-o1", "2030-02-12T10:30:00Z"),
+                    },
+                ),
+                ("2030-02-12T10:05:00Z", Command::Stop),
+            ])
+            .await
+        })
+        .await;
+    let place = |entry: &str| b.order.iter().position(|e| e == entry);
+    let (done, committed, arrived) = (
+        place("answer").expect("no Done"),
+        place("committed:req-o1").expect("never told committed"),
+        place("arrived:req-o1").expect("the answer did not arrive"),
+    );
+    assert!(done < committed && committed < arrived, "{:?}", b.order);
+
+    // A stop right after the commit: told before the loop returns.
+    let mut b = bench("ask-stop");
+    b.run(vec![
+        (
+            "2030-02-12T10:01:00Z",
+            Command::Ask {
+                pairing_id: PEER.into(),
+                message: question("req-o2", "2030-02-12T10:30:00Z"),
+            },
+        ),
+        ("2030-02-12T10:01:01Z", Command::Stop),
+    ])
+    .await;
+    assert_eq!(
+        b.committed,
+        [(PEER.to_owned(), "req-o2".to_owned())],
+        "{:?}",
+        b.order
+    );
+}
+
+/// #111: a question whose commit may have got past the queue is never reported as "not
+/// sent" when it then goes at its deadline: it is reported as not known. Two ways: the
+/// commit's outcome was uncertain, or the commit was still under way (here held) when
+/// the deadline ended it. Control: a question the relay never took is "not sent" (see
+/// an_unsent_question_is_dropped_at_its_deadline_and_open_questions_are_bounded).
+#[tokio::test(start_paused = true)]
+async fn a_question_that_may_have_been_sent_is_not_reported_unsent() {
+    for (case, uncertain, stalled) in [("uncertain", true, false), ("held", false, true)] {
+        let mut b = bench(&format!("ask-maybe-{case}"));
+        {
+            let mut wire = b.wire.borrow_mut();
+            wire.requests_uncertain = uncertain;
+            wire.request_stalled = stalled;
+        }
+        b.run(vec![
+            (
+                "2030-02-12T10:01:00Z",
+                Command::Ask {
+                    pairing_id: PEER.into(),
+                    message: question("req-m1", "2030-02-12T10:10:00Z"),
+                },
+            ),
+            ("2030-02-12T10:12:00Z", Command::Stop),
+        ])
+        .await;
+        assert!(b.unsent.is_empty(), "{case}: {:?}", b.unsent);
+        assert!(b.committed.is_empty(), "{case}: {:?}", b.committed);
+        assert_eq!(
+            b.uncertain,
+            [(
+                PEER.to_owned(),
+                "req-m1".to_owned(),
+                "its deadline passed".to_owned()
+            )],
+            "{case}"
+        );
+        assert_eq!(b.owner.pending_questions(), 0, "{case}");
+    }
+}
+
+/// #111: a reply proves that its question reached the peer. A question whose commit was
+/// uncertain, and so is still being tried, is settled by its reply: it is told as
+/// committed before the reply is shown, and it is never tried again or reported as not
+/// known afterwards.
+#[tokio::test(start_paused = true)]
+async fn a_reply_settles_a_question_whose_commit_was_uncertain() {
+    let mut b = bench("ask-reply-settles");
+    b.wire.borrow_mut().requests_uncertain = true;
+    let (wire, clock) = (b.wire.clone(), b.clock);
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            tokio::task::spawn_local(async move {
+                clock.go_to("2030-02-12T10:02:00Z").await;
+                let mut wire = wire.borrow_mut();
+                wire.arrivals.push(reply_to("req-r1", "answer"));
+                wire.news.push_back((vec![], false));
+            });
+            b.run(vec![
+                (
+                    "2030-02-12T10:01:00Z",
+                    Command::Ask {
+                        pairing_id: PEER.into(),
+                        message: question("req-r1", "2030-02-12T10:10:00Z"),
+                    },
+                ),
+                ("2030-02-12T10:05:00Z", Command::Stop),
+            ])
+            .await
+        })
+        .await;
+    let place = |entry: &str| b.order.iter().position(|e| e == entry);
+    let committed = place("committed:req-r1").expect("not settled by its reply");
+    let arrived = place("arrived:req-r1").expect("the reply was not shown");
+    assert!(committed < arrived, "{:?}", b.order);
+    assert_eq!(b.owner.pending_questions(), 0, "still being tried");
+
+    // Past its deadline, with the relay taking commits again: no retry, no report.
+    b.wire.borrow_mut().requests_uncertain = false;
+    b.run(vec![
+        ("2030-02-12T10:08:00Z", Command::Held),
+        ("2030-02-12T10:12:00Z", Command::Stop),
+    ])
+    .await;
+    assert!(
+        b.wire.borrow().asked.is_empty(),
+        "tried again after its reply"
+    );
+    assert!(
+        b.committed.is_empty() && b.uncertain.is_empty() && b.unsent.is_empty(),
+        "{:?}",
+        b.order
+    );
+}
+
 /// A question that cannot be committed while the relay is down waits in memory only
 /// until its deadline: then it is gone, also while the relay is still down, and it is
 /// not sent when the relay comes back. The number of open questions is bounded.
@@ -1264,6 +1573,16 @@ async fn an_unsent_question_is_dropped_at_its_deadline_and_open_questions_are_bo
         .await;
     assert!(matches!(answers[0].1, Outcome::Done));
     assert_eq!(b.owner.pending_questions(), 0, "kept past its deadline");
+    // The owner is told: never committed, and not sent, with the reason.
+    assert!(b.committed.is_empty(), "{:?}", b.committed);
+    assert_eq!(
+        b.unsent,
+        [(
+            PEER.to_owned(),
+            "req-q1".to_owned(),
+            "its deadline passed before it could be sent".to_owned()
+        )]
+    );
     b.wire.borrow_mut().requests_down = false;
     assert!(run_until(&mut b, "2030-02-12T10:20:00Z").await);
     assert!(b.wire.borrow().asked.is_empty(), "sent after its deadline");
@@ -2304,14 +2623,20 @@ async fn an_answer_is_handed_off_only_once_written() {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[path = "support/bridge.rs"]
+mod bridge_support;
+#[path = "support/spawn_guard.rs"]
+mod spawn_guard;
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod over_the_socket {
     use super::*;
     use std::io::{BufRead, BufReader, Write};
     use std::os::unix::{fs::PermissionsExt, net::UnixStream};
 
     fn endpoint_dir(name: &str) -> PathBuf {
-        // Short: a socket path has at most 107 bytes, and CI checkouts are deep.
+        // Short: a socket path has at most 107 bytes (103 on macOS), and CI checkouts are deep.
         static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let n = N.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let label: String = name
@@ -2328,7 +2653,8 @@ mod over_the_socket {
     }
 
     fn me() -> u32 {
-        std::os::unix::fs::MetadataExt::uid(&std::fs::metadata("/proc/self").unwrap())
+        // SAFETY: `geteuid` has no preconditions and cannot fail.
+        unsafe { libc::geteuid() }
     }
 
     /// A bench whose owner serves a real endpoint, for the current user (configuration C).
@@ -2340,8 +2666,10 @@ mod over_the_socket {
             n += 1;
             format!("{n:032x}")
         });
-        let (endpoint, calls) =
-            agent_inbox::endpoint::Endpoint::serve(&endpoint_dir(name), me()).unwrap();
+        let (endpoint, calls) = spawn_guard::quietly(|| {
+            agent_inbox::endpoint::Endpoint::serve(&endpoint_dir(name), me())
+        })
+        .unwrap();
         b.owner.serve_agents(requester, me(), calls);
         (b, endpoint)
     }
@@ -2471,19 +2799,21 @@ mod over_the_socket {
                 Arc::new(AtomicBool::new(false)),
             );
             let (r1, r2) = (reached.clone(), release.clone());
-            let (endpoint, calls) = agent_inbox::endpoint::Endpoint::serve_with_write_barrier(
-                &endpoint_dir(case),
-                me(),
-                Arc::new(move |stage: &'static str| {
-                    if stage != pause_at {
-                        return;
-                    }
-                    r1.store(true, SeqCst);
-                    while !r2.load(SeqCst) {
-                        std::thread::sleep(std::time::Duration::from_millis(2));
-                    }
-                }),
-            )
+            let (endpoint, calls) = spawn_guard::quietly(|| {
+                agent_inbox::endpoint::Endpoint::serve_with_write_barrier(
+                    &endpoint_dir(case),
+                    me(),
+                    Arc::new(move |stage: &'static str| {
+                        if stage != pause_at {
+                            return;
+                        }
+                        r1.store(true, SeqCst);
+                        while !r2.load(SeqCst) {
+                            std::thread::sleep(std::time::Duration::from_millis(2));
+                        }
+                    }),
+                )
+            })
             .unwrap();
             b.owner.serve_agents(requester, me(), calls);
             // In the expiry case the grant ends at 10:16, while the write waits.
@@ -2643,6 +2973,248 @@ mod over_the_socket {
         }
     }
 
+    /// An agent asks through the program's own bridge (#68), end to end except the relay:
+    /// the bridge program, started with an empty environment (no secret and no owner
+    /// setup), speaks MCP on its standard input and output and reaches the real endpoint
+    /// over its real socket, served by the real owner loop. The relay leg is played by
+    /// the bench (an in-memory channel answering like a paired owner); it is not relay
+    /// evidence. The agent sees exactly the three tools, each with its published
+    /// outputSchema; `inbox_grants`, `inbox_ask` and `inbox_answer` give results whose
+    /// `structuredContent` fits that schema; the answer is the peer's, marked as no
+    /// isolation; and it is confirmed to the owner as handed off. Every wait is bounded
+    /// in wall-clock time, and a bridge that exits early or says nothing fails the test
+    /// (tests/support/bridge.rs).
+    #[tokio::test(start_paused = true)]
+    async fn an_agent_asks_through_the_bridge_program() {
+        use crate::bridge_support::{Bridge, BOUND};
+        use agent_inbox::bridge::schema;
+        use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+        use std::sync::Arc;
+        let (mut b, endpoint) = socket_bench("bridge-program");
+        let answers = b
+            .run(vec![
+                (
+                    START,
+                    Command::Grant(GrantSpec {
+                        peer: PEER.into(),
+                        templates: vec!["delivery-date".into()],
+                        purpose: "Plan the planting week".into(),
+                        max_asks: 5,
+                        minutes: 60,
+                    }),
+                ),
+                (START, Command::Stop),
+            ])
+            .await;
+        let Outcome::Granted(grant) = &answers[0].1 else {
+            panic!("{:?}", answers[0].1)
+        };
+        let grant = grant.id.clone();
+        let socket = endpoint.socket().to_owned();
+        let (ask_tx, ask_rx) = std::sync::mpsc::channel::<Value>();
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        let done = Arc::new(AtomicBool::new(false));
+        let done2 = done.clone();
+        // Set when the agent thread ends, however it ends (a panic included).
+        let ended = Arc::new(AtomicBool::new(false));
+        struct SetOnDrop(Arc<AtomicBool>);
+        impl Drop for SetOnDrop {
+            fn drop(&mut self) {
+                self.0.store(true, SeqCst);
+            }
+        }
+        let ended_guard = SetOnDrop(ended.clone());
+        let g2 = grant.clone();
+        // The agent: its harness starts the bridge and speaks MCP to it. If anything goes
+        // wrong here the thread ends, which the waits below see at once.
+        let agent = std::thread::spawn(move || {
+            let _ended = ended_guard;
+            let mut bridge = Bridge::start(&socket, me());
+            let listed = bridge.call(1, "tools/list", json!({}));
+            let grants = bridge.tool(2, "inbox_grants", json!({}));
+            let asked = bridge.tool(
+                3,
+                "inbox_ask",
+                json!({ "grant": g2, "template": "delivery-date", "inputs": { "item": "seed" } }),
+            );
+            ask_tx.send(asked.clone()).unwrap();
+            go_rx
+                .recv_timeout(BOUND)
+                .expect("the peer's answer never came");
+            let handle = asked["result"]["structuredContent"]["handle"]
+                .as_str()
+                .unwrap_or_else(|| panic!("no handle: {asked}"))
+                .to_owned();
+            let answered = bridge.tool(4, "inbox_answer", json!({ "handle": handle }));
+            done2.store(true, SeqCst);
+            // The harness ends the session: the bridge exits when its input ends.
+            let status = bridge.finish();
+            (listed, grants, asked, answered, status)
+        });
+        let wire = b.wire.clone();
+        let clock = b.clock;
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                tokio::task::spawn_local(async move {
+                    let start = std::time::Instant::now();
+                    let asked = loop {
+                        match ask_rx.try_recv() {
+                            Ok(r) => break r,
+                            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                                panic!("the agent ended before its ask was answered")
+                            }
+                            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                        }
+                        assert!(start.elapsed() < 3 * BOUND, "no ask within {:?}", 3 * BOUND);
+                        std::thread::sleep(std::time::Duration::from_millis(2));
+                        tokio::task::yield_now().await;
+                    };
+                    assert_eq!(asked["result"]["isError"], false, "{asked}");
+                    clock.go_to("2030-02-12T10:05:00Z").await;
+                    let id = wire.borrow().taken[0]["messageId"]
+                        .as_str()
+                        .unwrap()
+                        .to_owned();
+                    wire.borrow_mut().arrivals.push(reply_to(&id, "answer"));
+                    wire.borrow_mut().news.push_back((vec![], false));
+                    clock.go_to("2030-02-12T10:10:00Z").await;
+                    // The agent may already have ended (then the send fails, and the
+                    // wait below sees it).
+                    let _ = go_tx.send(());
+                    let start = std::time::Instant::now();
+                    while !done.load(SeqCst) {
+                        assert!(
+                            start.elapsed() < 3 * BOUND,
+                            "the answer was not taken within {:?}",
+                            3 * BOUND
+                        );
+                        assert!(
+                            !ended.load(SeqCst),
+                            "the agent ended before taking the answer"
+                        );
+                        std::thread::sleep(std::time::Duration::from_millis(2));
+                        tokio::task::yield_now().await;
+                    }
+                    clock.go_to("2030-02-12T10:30:00Z").await;
+                });
+                b.run(vec![("2030-02-12T10:40:00Z", Command::Stop)]).await
+            })
+            .await;
+        let (listed, grants, asked, answered, status) = agent.join().unwrap();
+        assert!(status.success(), "the bridge exited with {status}");
+
+        // Exactly the three tools, each with its published outputSchema; no owner control.
+        let tools = listed["result"]["tools"].as_array().unwrap();
+        let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
+        assert_eq!(names, ["inbox_grants", "inbox_ask", "inbox_answer"]);
+        for t in tools {
+            let name = t["name"].as_str().unwrap();
+            assert_eq!(t["outputSchema"], schema::output(name), "{name}");
+        }
+        // Each result as the agent got it: not an error, and its structured content fits
+        // the published schema.
+        for (name, reply) in [
+            ("inbox_grants", &grants),
+            ("inbox_ask", &asked),
+            ("inbox_answer", &answered),
+        ] {
+            let result = &reply["result"];
+            assert_eq!(result["isError"], false, "{name}: {reply}");
+            schema::check(&schema::output(name), &result["structuredContent"], name)
+                .unwrap_or_else(|e| panic!("{name}: {e}: {reply}"));
+        }
+        let listed_grants = grants["result"]["structuredContent"]["grants"]
+            .as_array()
+            .unwrap();
+        assert_eq!(listed_grants.len(), 1, "{grants}");
+        assert_eq!(listed_grants[0]["grant"], grant.as_str(), "{grants}");
+        let content = &answered["result"]["structuredContent"];
+        assert_eq!(content["status"], "answered", "{answered}");
+        assert_eq!(content["isolation"], "none", "{answered}");
+        assert!(
+            answered.to_string().contains("Due on 2030-03-01."),
+            "{answered}"
+        );
+
+        // Confirmed to the owner as handed off, served by a further turn.
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let mut all: Vec<AgentEvent> = b.events.iter().map(|(_, e)| e.clone()).collect();
+        b.run(vec![("2030-02-12T10:41:00Z", Command::Stop)]).await;
+        all.extend(b.events.iter().map(|(_, e)| e.clone()));
+        assert!(
+            all.iter()
+                .any(|e| matches!(e, AgentEvent::HandedOff { .. })),
+            "{all:?}"
+        );
+        drop(endpoint);
+    }
+
+    /// #111: the agent requester's deadlines are acted on while news is being taken in,
+    /// as the owner's own are: a grant that ends while taking in is held does not make
+    /// the loop spin (its deadline, once reached, would otherwise wake it again at once,
+    /// with no yield). Run on a thread of its own and waited for with a real-time bound,
+    /// so that a spin fails the test instead of holding it up. Afterwards the grant has
+    /// ended.
+    #[test]
+    fn a_grant_that_ends_while_news_is_taken_in_does_not_spin_the_loop() {
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .start_paused(true)
+                .build()
+                .unwrap();
+            let grants = runtime.block_on(async {
+                let (mut b, endpoint) = socket_bench("grant-ends-in-news");
+                {
+                    let mut wire = b.wire.borrow_mut();
+                    wire.take_in_stalled = true;
+                    wire.later
+                        .push_back((at("2030-02-12T10:03:00Z"), Vec::new(), false));
+                }
+                let (wire, clock) = (b.wire.clone(), b.clock);
+                let answers = tokio::task::LocalSet::new()
+                    .run_until(async {
+                        tokio::task::spawn_local(async move {
+                            clock.go_to("2030-02-12T10:20:00Z").await;
+                            wire.borrow_mut().take_in_stalled = false;
+                        });
+                        b.run(vec![
+                            (
+                                START,
+                                Command::Grant(GrantSpec {
+                                    peer: PEER.into(),
+                                    templates: vec!["delivery-date".into()],
+                                    purpose: "Plan the planting week".into(),
+                                    max_asks: 5,
+                                    minutes: 5,
+                                }),
+                            ),
+                            ("2030-02-12T10:25:00Z", Command::Grants),
+                            ("2030-02-12T10:26:00Z", Command::Stop),
+                        ])
+                        .await
+                    })
+                    .await;
+                drop(endpoint);
+                answers
+            });
+            let _ = done_tx.send(grants);
+        });
+        let answers = done_rx
+            .recv_timeout(std::time::Duration::from_secs(60))
+            .expect("the loop made no progress: it spun on a reached deadline");
+        assert!(
+            matches!(answers[0].1, Outcome::Granted(_)),
+            "{:?}",
+            answers[0].1
+        );
+        match &answers[1].1 {
+            Outcome::Grants(live) => assert!(live.is_empty(), "the grant did not end: {live:?}"),
+            other => panic!("{other:?}"),
+        }
+    }
+
     /// Idle bridges holding every session do not hold up the owner: commands are served
     /// and a held reply is destroyed at its deadline.
     #[tokio::test(start_paused = true)]
@@ -2742,4 +3314,32 @@ async fn a_grant_end_waits_for_an_unconfirmed_write_to_report_it() {
             assert_eq!((reports[0].queued, reports[0].uncertain), (0, 1));
         }
     }
+}
+
+/// #146: a pairing that is suspended when the loop starts is told to the owner at its
+/// first turn, before any command is answered, and once only while the loop runs.
+#[tokio::test(start_paused = true)]
+async fn a_suspended_pairing_is_told_to_the_owner_at_the_start_once() {
+    let mut b = bench("suspension-told");
+    b.wire
+        .borrow_mut()
+        .suspensions
+        .push((PEER.into(), "a synthetic reason".into()));
+    b.run(vec![
+        ("2030-02-12T10:01:00Z", Command::Peers),
+        ("2030-02-12T10:02:00Z", Command::Stop),
+    ])
+    .await;
+    let told: Vec<&String> = b
+        .order
+        .iter()
+        .filter(|o| o.starts_with("suspended:"))
+        .collect();
+    assert_eq!(told, [&format!("suspended:{PEER}:a synthetic reason")]);
+    assert_eq!(
+        b.order.first().map(String::as_str),
+        Some(format!("suspended:{PEER}:a synthetic reason").as_str()),
+        "told after a command was answered: {:?}",
+        b.order
+    );
 }

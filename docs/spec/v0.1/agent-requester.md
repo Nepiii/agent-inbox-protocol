@@ -80,7 +80,8 @@ owner's store directory, the owner's other files and the owner's terminal.
   refuses to serve the endpoint if any of this does not hold, and removes the socket
   when it exits.
 - AR3. **Both identities are checked, by the kernel's account of each side.**
-  - The owner process reads each connecting peer's UID from the kernel (`SO_PEERCRED`)
+  - The owner process reads each connecting peer's UID from the kernel (`SO_PEERCRED`
+    on Linux, `getpeereid` on macOS)
     and accepts only the configured harness UID: in A that UID and no other, not even
     the owner's own; in C the owner's own. A rejected connection gets no tool and no
     information.
@@ -114,7 +115,7 @@ does not change while it runs.
 |---|---|
 | `id` | Template ID: 1 to 64 characters from `A-Z a-z 0-9 - _`. |
 | `type` | A registered request type (protocol section 6). |
-| `project` | The project the question is about. |
+| `project` | The project the question is about: 1 to 128 bytes (protocol 5.1). |
 | `text` | The question as the peer will read it, with placeholders `{name}`. |
 | `inputs` | One entry per placeholder, each with a `kind` from the table below. |
 | `validMinutes` | The request's validity, 1 to 10080 (seven days, R3), cut short to the grant's end (G3). |
@@ -137,6 +138,9 @@ does not change while it runs.
   carry a value the owner considers sensitive (an invoice number, an amount). A template
   and a grant **do not guarantee** that nothing sensitive is disclosed; they bound what
   can be said, to whom, how often and until when.
+- T4. **Limits.** A rendered question must stay within protocol 5.1 (4000 characters).
+  A template whose `text`, with every placeholder counted as 64 characters (the longest
+  any input kind allows), could be longer is rejected at load, as in T2.
 
 ### 5.2 Grants (in the owner process only)
 
@@ -241,7 +245,8 @@ The agent API is exactly these three tools. Each result carries
 `"isolation": "isolated" | "none"` (configuration A or C) and, on success, only the
 fields listed. Their input and result schemas are published as data in
 [schemas/agent-tools.json](schemas/agent-tools.json), in the form of an MCP `tools/list`
-result, intended to become the source of the bridge's own `tools/list`; the examples in
+result. That file is the bridge's own `tools/list`, each tool's `outputSchema` included,
+and the results the bridge gives conform to it (a test checks every one); the examples in
 [examples/agent-tools.json](examples/agent-tools.json) conform to it.
 
 | Tool | Input | Result |
@@ -254,7 +259,11 @@ Errors are codes without payload: `inbox-unavailable`, `invalid-call` (the call'
 arguments do not fit the tool: a missing, extra or wrongly typed argument; nothing of
 them is repeated), `not-permitted` (no such grant for this caller, ended, expired, no ask
 left, pairing not active, template not in the grant), `invalid-input`, `too-many-open`
-(the owner's existing limit of open questions), and `unknown-handle`. Only an
+(the owner's existing limit of open questions), `unknown-handle`, and `result-too-large`
+(any tool: the result would be longer than 1 MiB, the most the bridge reads; it is not
+sent, nothing of it is left out silently, and the session stays open; for `inbox_grants`
+this means the grants and their templates are too many or too long: ask the owner to end
+some grants or shorten their templates). Only an
 `invalid-input` result, from `inbox_ask`, may carry `input`. `invalid-input` names the input only when the name is
 one the template declares, and never repeats a value; a missing, extra or unknown input
 name gives `invalid-input` with no name, so nothing the caller made up is echoed.
@@ -309,6 +318,11 @@ name gives `invalid-input` with no name, so nothing the caller made up is echoed
   fields. Control and bidirectional formatting characters are escaped as on the owner's
   terminal. `untrusted: true` marks it. A label does not make text safe to act on
   (threat model 3.4).
+- H4a. **Limits.** An answer reaches the agent only within protocol 5.1: at most 16
+  statements, at most 4000 characters of statement text in all, each with one
+  provenance entry (a `source` of at most 128 characters, a `project` of at most 128
+  bytes, and a wire time). A reply that is not within them is dropped when it arrives
+  and is never an answer.
 - H5. **What the owner sees.** The owner's terminal shows one line per accepted ask (grant,
   peer, type, project, request ID) and one when its answer is handed to the agent, with
   no question or answer text. The owner can still revoke the pairing or end the grant at

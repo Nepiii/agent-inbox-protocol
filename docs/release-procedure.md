@@ -58,10 +58,26 @@ In both, from the same exact commit:
   commit on `main`, and has finished release notes in `docs/releases/<tag>.md` (no
   `TODO(release)` left).
 - `linux` runs the full agent tests (`scripts/rust-check.sh`), then the release build, its
-  checks and its tar (`scripts/linux-release-check.sh`), all on the pinned `ubuntu-22.04`
+  checks, the check that `THIRD-PARTY-NOTICES` is exactly what
+  `scripts/third-party-notices.py` makes from the commit's `Cargo.lock`, and its tar
+  (`scripts/linux-release-check.sh`), all on the pinned `ubuntu-22.04`
   image that builds the shipped program. Its glibc (2.35) sets the oldest glibc the
   program needs, so it also runs on Debian 12 and Ubuntu 22.04. CI tests on a newer
   image; this job is the proof on the shipping one.
+- `linux-musl` runs the same tests and checks for the static build, in one step with one
+  fresh private build root made for the run (`AIP_MUSL_TARGET_DIR`, removed after)
+  (`RUST_CHECK_TARGET` and `RELEASE_TARGET` set to `x86_64-unknown-linux-musl`, with
+  `musl-tools` from the runner's archive for the C parts): step 3 of
+  `scripts/linux-release-check.sh` then checks that the program is a static PIE (ELF type
+  DYN with the PIE flag, no interpreter, a dynamic table for self-relocation only: no
+  shared library and no load-path tags), logged as `linkage: static PIE`, and the tar is
+  `agent-inbox-linux-x86_64-musl.tar`.
+- `linux-aarch64` is the `linux` job on GitHub's 64-bit Arm image of Ubuntu 22.04
+  (`ubuntu-22.04-arm`, glibc 2.35, so the same floor), building for the host
+  (`aarch64-unknown-linux-gnu`; no cross build). The script takes each architecture's loader,
+  machine and tar name from `arch_profile`; the tar is `agent-inbox-linux-aarch64.tar`. There
+  is no aarch64 static build: the pinned toolchain makes no static PIE for
+  `aarch64-unknown-linux-musl`, and a static program at a fixed address is not released.
 - `macos` runs `scripts/macos-check.sh`, as `.github/workflows/macos.yml` does.
 - Each build job prints its tar's SHA-256.
 
@@ -70,7 +86,7 @@ Only for a tag, the `release` job then runs. It is the only job with write permi
 
 1. checks each tar against the SHA-256 its build job printed;
 2. names the tars with the tag and writes `SHA256SUMS`;
-3. makes a build provenance attestation for both tars;
+3. makes a build provenance attestation for the four tars;
 4. creates the draft release with the notes.
 
 A draft is visible only to the repository's writers until it is published by hand.
@@ -102,9 +118,11 @@ and each run records its commit, its runners and its SHA-256 values in its log.
    the candidate, the dry run's Linux job is the exact-commit test run. From the dry run,
    record:
    - the run;
-   - both tars' SHA-256;
-   - the line `newest glibc symbol: GLIBC_<x.y> (floor <x.y>)` from the Linux job, which
-     must agree with the notes.
+   - the four tars' SHA-256;
+   - the line `linkage: static PIE (no interpreter, no shared library, no load-path tags)` from the
+     musl job;
+   - the line `newest glibc symbol: GLIBC_<x.y> (floor <x.y>)` from each glibc Linux job
+     (x86_64 and aarch64), which must agree with the notes.
 
    If any of these is missing, failed, or names another commit, C is not a candidate. If
    anything merges after C, the new head of `main` is not the candidate until it has all
@@ -141,15 +159,41 @@ and each run records its commit, its runners and its SHA-256 values in its log.
    gh release download v0.1.0 --repo Nepiii/agent-inbox-protocol --dir draft-check
    cd draft-check && sha256sum --check SHA256SUMS
    gh attestation verify agent-inbox-v0.1.0-linux-x86_64.tar --repo Nepiii/agent-inbox-protocol \
-     --signer-workflow Nepiii/agent-inbox-protocol/.github/workflows/release.yml \
+     --cert-identity https://github.com/Nepiii/agent-inbox-protocol/.github/workflows/release.yml@refs/tags/v0.1.0 \
      --source-ref refs/tags/v0.1.0 --source-digest <candidate commit> --deny-self-hosted-runners
    ```
 
-   Do the same for the macOS tar. Unpack each tar: it must hold exactly one file,
-   `agent-inbox`. On a matching machine, run `agent-inbox --help`. review-security makes
+   Do the same for the other Linux tars and the macOS tar. Unpack each tar: it must hold exactly two files,
+   `agent-inbox` and `THIRD-PARTY-NOTICES`, and the notices' `Cargo.lock sha256` line must
+   be the SHA-256 of the candidate commit's `Cargo.lock`. On a matching machine, run
+   `agent-inbox --help`. review-security makes
    the final verification of the candidate here.
 8. **The owner publishes the draft** (the release page, Publish release). Only then is the
    release public.
+
+## The site at release
+
+Until a release is published, the site and the docs say that none exists. The pages that
+change when one is are prepared in advance in an unmerged draft pull request, with
+`TODO(release)` markers. The site's build refuses `TODO(release)` in any built file (pages,
+styles, scripts, images, data) or in `README.md`, so that pull request cannot be merged while a placeholder remains. After step 8,
+fill in every marker from the published release, have it reviewed, merge it, and publish
+the site.
+
+| File | What changes |
+|---|---|
+| `README.md` | The status line and "Nothing has been released": name the release, for the local pilot only |
+| `SECURITY.md` | "No release has been published yet": the latest release is the supported one |
+| `docs/install.md` | The "No release has been published yet" note: the current release and its tag |
+| `docs/guide/limits.md` | "Nothing has been released", the "No release assurance" section, and the two-machine row (the result of #48, only from its independently checked evidence) |
+| `docs/guide/README.md`, `docs/guide/quickstart.md` | "Nothing has been released" in their status lines |
+| `site/src/lib/site.ts` | The status shown on every page ("not released") |
+| `site/src/pages/index.astro` | The home page's status section |
+| `site/src/lib/docs-map.ts` | The install page's description, also used in `llms.txt` |
+| `site/src/content/blog/` | The announcement (#93), whose markers are filled in the same way |
+
+Unchanged at release: the specification stays a draft (its own "Not released" refers to the
+specification), and nothing claims more than the release and its checked evidence show.
 
 ## If something fails
 

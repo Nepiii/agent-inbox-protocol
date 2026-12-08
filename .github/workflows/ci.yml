@@ -59,6 +59,19 @@ jobs:
       - name: Agent build and tests (pinned toolchain, local test relay on 127.0.0.1)
         run: scripts/rust-check.sh
 
+      # The docs agents follow literally (docs/cli.md, the quickstarts) against the program's
+      # own `--help --json`, both ways: nothing documented that it lacks, nothing it has that
+      # the reference leaves out.
+      - name: Documented command line matches the program (scripts/cli-docs-check.sh)
+        run: scripts/cli-docs-check.sh
+
+      # THIRD-PARTY-NOTICES, which every release tar carries, is exactly what the generator
+      # makes from this Cargo.lock and toolchain; then the check's own self-test.
+      - name: Third-party notices are current (scripts/third-party-notices.py --check)
+        run: |
+          python3 -I scripts/third-party-notices.py --check
+          scripts/third-party-notices-test.sh
+
       - name: Website build (audited offline npm install, pinned Node, no third-party requests)
         run: scripts/site-build.sh
 
@@ -109,3 +122,38 @@ jobs:
         env:
           EXPECTED_HEAD: ${{ github.event.pull_request.head.sha }}
         run: scripts/rust-check.sh
+
+  # #49: the owner and agent loop for five minutes with the release program
+  # (scripts/soak.sh): memory, descriptors and sockets must not grow, and every answer must
+  # be right. On pushes to main and the daily run only, not on pull requests, so that a
+  # regression shows within a day without slowing every review. Not a required check.
+  soak:
+    name: soak (owner and agent loop, 5 minutes, release program)
+    needs: ci
+    # Exactly those two events: not pull requests, and not a manual run either.
+    if: github.event_name == 'schedule' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - name: Check out the commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # As in the acceptance job: the test relay runs in a bubblewrap sandbox (#47).
+      - name: Relay sandbox (bubblewrap from the runner's Ubuntu archive only)
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y --no-install-recommends bubblewrap
+          apt-cache policy bubblewrap
+          bwrap --version
+          if ! bwrap --unshare-all --ro-bind / / true; then
+            # This runner only, which is discarded after the job: see the acceptance job.
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+            bwrap --unshare-all --ro-bind / / true
+          fi
+
+      - name: Soak (scripts/soak.sh)
+        env:
+          AGENT_INBOX_SOAK_SECS: "300"
+        run: scripts/soak.sh

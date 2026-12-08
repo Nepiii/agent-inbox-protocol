@@ -25,7 +25,8 @@ pub struct Invite {
     pub kind: InviteKind,
     pub invite_id: String,
     pub inviter: Pin,
-    #[serde(with = "time::serde::rfc3339")]
+    /// A wire time (protocol 5.1): UTC, written with `Z`; read only in that form.
+    #[serde(with = "crate::envelope::wire_time")]
     pub expires_at: OffsetDateTime,
 }
 
@@ -92,4 +93,87 @@ pub struct Pairing {
 pub struct IssuedInvite {
     #[serde(with = "time::serde::rfc3339")]
     pub expires_at: OffsetDateTime,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An invite or acceptance with a repeated field is not one (5.1 L4: the typed reading
+    /// refuses a repeated field, also inside the pin).
+    #[test]
+    fn an_invite_with_a_repeated_field_is_refused() {
+        let text = include_str!("../docs/spec/v0.1/examples/invite.json");
+        assert!(serde_json::from_str::<Invite>(text).is_ok());
+        let twice = text.replacen("\"aip\"", "\"aip\": \"0.1\", \"aip\"", 1);
+        assert!(serde_json::from_str::<Invite>(&twice).is_err());
+        let in_pin = text.replacen("\"userId\"", "\"userId\": \"@x:y\", \"userId\"", 1);
+        assert!(serde_json::from_str::<Invite>(&in_pin).is_err());
+        let acceptance = include_str!("../docs/spec/v0.1/examples/acceptance.json");
+        assert!(serde_json::from_str::<Acceptance>(acceptance).is_ok());
+        let twice = acceptance.replacen("\"roomId\"", "\"roomId\": \"!r:y\", \"roomId\"", 1);
+        assert!(serde_json::from_str::<Acceptance>(&twice).is_err());
+    }
+
+    /// Mutation (#49): invites and acceptances are read without panic, and an invite that
+    /// is read has a wire-time expiry.
+    #[test]
+    fn mutated_pairing_lines_are_read_without_panic() {
+        use crate::mutate::{each_case, mutate_bytes, mutate_value};
+        let invite: serde_json::Value =
+            serde_json::from_str(include_str!("../docs/spec/v0.1/examples/invite.json")).unwrap();
+        let acceptance: serde_json::Value =
+            serde_json::from_str(include_str!("../docs/spec/v0.1/examples/acceptance.json"))
+                .unwrap();
+        each_case(
+            "pairing lines",
+            0xE6,
+            std::time::Duration::from_secs(1),
+            |rng, _| {
+                if let Ok(read) = serde_json::from_value::<Invite>(mutate_value(rng, &invite)) {
+                    let text = serde_json::to_value(&read).unwrap();
+                    assert!(
+                        crate::envelope::utc_time(text["expiresAt"].as_str().unwrap()).is_some()
+                    );
+                }
+                let _ = serde_json::from_value::<Acceptance>(mutate_value(rng, &acceptance));
+                let bytes = mutate_bytes(rng, invite.to_string().as_bytes());
+                let _ = serde_json::from_slice::<Invite>(&bytes);
+            },
+        );
+    }
+
+    fn example() -> serde_json::Value {
+        serde_json::from_str(include_str!("../docs/spec/v0.1/examples/invite.json")).unwrap()
+    }
+
+    /// An invite's expiry is a wire time (protocol 5.1 L1): the spec's example and an
+    /// invite as this agent writes it are read; the same instant with an offset, or with a
+    /// lowercase z, is not an invite.
+    #[test]
+    fn an_invite_expiry_is_a_wire_time() {
+        let read = |v: &serde_json::Value| serde_json::from_value::<Invite>(v.clone());
+        assert!(read(&example()).is_ok());
+        for bad in [
+            "2030-02-01T13:00:00+01:00",
+            "2030-02-01T12:00:00z",
+            "2030-02-01T12:00:00+00:00",
+        ] {
+            let mut v = example();
+            v["expiresAt"] = serde_json::json!(bad);
+            assert!(read(&v).is_err(), "{bad}");
+        }
+        // As written: now, with nanoseconds, in UTC; read back the same.
+        let mut ours = read(&example()).unwrap();
+        ours.expires_at = OffsetDateTime::now_utc() + time::Duration::minutes(30);
+        let text = serde_json::to_value(&ours).unwrap();
+        assert!(text["expiresAt"].as_str().unwrap().ends_with('Z'), "{text}");
+        assert_eq!(read(&text).unwrap(), ours);
+        // An expiry with another offset is written in UTC.
+        ours.expires_at = ours
+            .expires_at
+            .to_offset(time::UtcOffset::from_hms(2, 0, 0).unwrap());
+        let text = serde_json::to_value(&ours).unwrap();
+        assert!(text["expiresAt"].as_str().unwrap().ends_with('Z'), "{text}");
+    }
 }

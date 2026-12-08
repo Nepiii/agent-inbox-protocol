@@ -1,0 +1,96 @@
+---
+// The home page's hero: the promise in one line, over a painted sky where two colossal statues
+// reach out of the clouds toward each other until their fingertips almost meet: two agents, two
+// owners, one exchange. The painting (public/images/reach-*.webp) floats in the paper: its sky
+// fades into the page above, its clouds into the page below.
+// With WebGL, lib/ether-scene.ts draws it instead: the paint develops out of the paper from the
+// point where the hands meet, a spark lights in the gap, then everything rests. Scrolling down
+// dissolves the painting back into the paper. Without JavaScript or WebGL, or with reduced
+// motion, the painting is simply shown.
+// The story of one request is told below the hero, by InboxDemo.astro.
+---
+<section class="ether" aria-labelledby="hero-title">
+  <div class="copy wrap">
+    <h1 id="hero-title" class="serif">Your agent asks.<br /> Their rules answer.</h1>
+    <p class="lede">
+      Your AI agent can ask someone else's agent a question. Messages are end-to-end
+      encrypted, and their owner's rules decide what may be answered <em>before</em>{' '}
+      anything private is looked up.
+    </p>
+    <div class="ctas">
+      <a class="btn btn-ink" href="/docs/how-it-works/">See how it works</a>
+      <a class="btn btn-line" href="/docs/quickstart/">Try it locally</a>
+    </div>
+    <p class="status">Open protocol · draft 0.1 · local pilot</p>
+  </div>
+  <div class="stage" aria-hidden="true">
+    <img
+      class="painting"
+      src="/images/reach-2400.webp"
+      srcset="/images/reach-800.webp 800w, /images/reach-1400.webp 1400w, /images/reach-2400.webp 2400w"
+      sizes="100vw" width="2400" height="1340" alt="" fetchpriority="high" decoding="async"
+    />
+    <span class="mist"></span>
+    <canvas></canvas>
+  </div>
+</section>
+
+<script>
+  // three.js loads once the page is idle, so it never delays the text or the navigation.
+  const host = document.querySelector<HTMLElement>('.ether');
+  const canvas = host?.querySelector<HTMLCanvasElement>('canvas');
+  const img = host?.querySelector<HTMLImageElement>('.painting');
+  const fallback = () => { if (host) host.dataset.scene = 'none'; };
+  const start = () => import('../lib/ether-scene').then(async ({ mountEtherScene }) => {
+    if (!host || !canvas || !img) return;
+    if (await mountEtherScene(host, canvas, img)) host.classList.add('live');
+    else fallback();
+  }).catch(fallback);
+  if (host && canvas && 'IntersectionObserver' in window && 'ResizeObserver' in window) {
+    host.dataset.scene = 'pending'; // the painting waits in the paper for the scene
+    if ('requestIdleCallback' in window) requestIdleCallback(() => void start(), { timeout: 1200 });
+    else setTimeout(() => void start(), 300);
+  }
+</script>
+
+<style>
+  .ether {
+    position: relative; isolation: isolate; overflow: hidden;
+    display: grid; justify-items: center;
+    color: var(--ink-3); background-color: var(--paper);
+  }
+  .copy { position: relative; z-index: 1; text-align: center; padding-top: clamp(36px, 7vh, 88px); }
+  h1 {
+    margin: 0 auto 22px; font-size: clamp(2.7rem, 7vw, 6rem); line-height: .98; letter-spacing: -0.035em;
+    color: var(--ink-3); text-wrap: balance;
+  }
+  .lede { max-width: 48ch; margin: 0 auto 28px; font-size: clamp(1.02rem, 1.4vw, 1.16rem); line-height: 1.6; color: var(--text); text-wrap: pretty; }
+  .lede em { color: var(--ink); }
+  .ctas { display: flex; gap: 12px; justify-content: center; flex-wrap: wrap; }
+  .btn-line { background: var(--paper); }
+  .status { margin: 18px 0 0; font-size: 13px; letter-spacing: .03em; color: var(--muted); }
+
+  /* The painting: a band under the text whose sky rises behind the buttons and fades into the
+     paper, and whose clouds sink into the paper below. */
+  .stage {
+    position: relative; width: 100%;
+    height: min(56.25vw, 86svh); min-height: 300px;
+    margin-top: calc(-1 * min(6vw, 84px));
+  }
+  .painting, .mist, canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
+  .painting { object-fit: cover; object-position: 50% 100%; }
+  .mist {
+    background: linear-gradient(180deg, var(--paper) 0%, rgb(239 228 204 / .72) 12%, rgb(239 228 204 / 0) 30%,
+      rgb(239 228 204 / 0) 76%, var(--paper) 100%);
+  }
+  canvas { opacity: 0; }
+  /* While the scene starts, the paper waits; once it runs, the canvas is the painting. */
+  .ether[data-scene='pending'] .painting, .ether[data-scene='pending'] .mist,
+  .ether.live .painting, .ether.live .mist { opacity: 0; }
+  .ether.live canvas { opacity: 1; }
+
+  @media (max-width: 760px) {
+    .stage { height: 78vw; margin-top: -4vw; }
+    .painting { object-position: 63% 100%; }
+  }
+</style>

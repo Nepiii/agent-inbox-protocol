@@ -1,0 +1,261 @@
+# Your inbox, step by step
+
+At the end of this page you have your own inbox, paired with one other person's, through the
+project's pilot relay. Each step has one block of commands and the line that tells you it
+worked. Type or paste each command as it is: none has anything to fill in.
+
+This is the **0.1 pilot**: use made-up names and content only, never real data
+([limits](limits.md)). The relay runs on a Linux machine of the project; you reach it through
+SSH access you already have.
+
+## Before you start
+
+- **A Mac with Apple silicon** (macOS 14 or later), or a Linux machine (x86_64 or 64-bit Arm),
+  and its Terminal.
+- **From the relay's operator**, through a channel you trust (a call, or a message from
+  someone you know):
+  - the relay machine's address, your account on it and its SSH port: SSH access you already
+    have, with your own key file (for example `~/.ssh/id_ed25519`);
+  - the fingerprint of the relay machine's host key, which starts with `SHA256:`;
+  - the project commit to build, 40 characters.
+- **The person you will pair with**, and a way to call them that is not the way you send them
+  files.
+- **The tools:** git, Python 3 and OpenSSH. On a Mac they come with Apple's command line tools
+  (step 1); on Linux they are usually installed, with `ss`.
+
+The first build downloads the toolchain and compiles the program. How long that takes depends on
+your machine and connection; the steps after it take a few minutes.
+
+## 1. The program
+
+**On a Mac**, check that Apple's command line tools are there:
+
+```
+xcode-select -p
+```
+
+It prints a folder. If it says they are missing, run `xcode-select --install` and follow
+Apple's installer, then go on.
+
+Then, on a Mac or on Linux, get the project into a new folder and build the program:
+
+```
+cd ~
+git clone https://github.com/Nepiii/agent-inbox-protocol.git aip-pilot
+cd ~/aip-pilot
+git rev-parse HEAD
+```
+
+The last line prints a commit. It must be the one the operator gave you; if it is not, stop and
+ask them. If `git` says `aip-pilot` already exists, you have an earlier copy: stop, and move that
+folder away yourself before you go on. Then:
+
+```
+cd ~/aip-pilot
+scripts/dev-toolchain.sh
+scripts/cargo.sh build --locked --release --bin agent-inbox
+```
+
+The first command installs the project's own Rust toolchain inside `~/aip-pilot` (nothing in
+your home folder or shell profile). The last one ends with a line that starts with
+`Finished`. The program is now in `~/aip-pilot/target/release`; nothing is installed anywhere
+else. Every terminal where you use it starts with one line that lets you type just
+`agent-inbox` there (it changes nothing else, and ends when you close that terminal):
+
+```
+export PATH=~/aip-pilot/target/release:$PATH
+agent-inbox --help | head -1
+```
+
+It worked if the last command prints `Usage: agent-inbox setup`.
+
+TODO(release): with the release out, this step becomes its download and checks
+([install from a release](../install.md)), for the tag the operator names; the build from a
+clone stays for another commit.
+
+## 2. The tunnel to the relay
+
+Open a **new terminal** for this and keep it open: closing it ends the tunnel.
+
+```
+cd ~/aip-pilot
+scripts/relay-tunnel.py
+```
+
+It asks, one at a time, for what the operator gave you: the relay machine's address, your
+account on it, its SSH port (press Enter for 22), the file of your SSH key, and the host key
+fingerprint. Paste the fingerprint from the operator's message, never from the screen: the
+script compares it with the key the machine presents and stops unless they are exactly the
+same.
+
+If you already reach the relay machine with a name of your own, such as `ssh relay-box`, the
+script can look up its address, account, port and key there instead:
+`scripts/relay-tunnel.py --from-ssh-config relay-box`. That runs your own SSH configuration for
+that name, which can run commands it names (it says so first); the tunnel itself never uses it.
+
+If your key has a passphrase, `ssh` asks for it next. It worked when it prints:
+
+```
+tunnel: relay at http://127.0.0.1:8008 answers (via ssh to …)
+```
+
+The tunnel uses its own one-off settings, never your SSH configuration, and removes them when
+it ends. While it is up, other programs on your computer can reach the relay at that address
+too; with this pilot's made-up data, that is accepted.
+
+## 3. Your inbox
+
+In another new terminal (you will use this one for steps 3 and 4):
+
+```
+export PATH=~/aip-pilot/target/release:$PATH
+agent-inbox setup
+```
+
+It asks one thing at a time:
+
+- **Where should your inbox keep its files?** Press Enter for the folder it suggests.
+- **Relay address**: press Enter. The address it suggests is the tunnel's; it answers
+  `A relay answered.`
+- **Your name on the relay**: a short name in lowercase letters, for example your first name.
+  If it is taken, it says so: choose another.
+- **A passphrase for your inbox's keys**, twice, and **a password for your relay account**.
+  Neither is shown as you type. Make both new, for this pilot only, and keep them where you
+  keep passwords: you need them each time you start your inbox.
+
+It worked when it prints `setup: done, inbox at` and your folder. It then shows the next two
+lines to run.
+
+## 4. Pairing with the other person
+
+You exchange two small files, and read each file's code aloud on a call, with the person
+themselves. The code shows that the file the other person received is the one you sent. Never
+send a code in the same message as its file: whoever could change the file there could change
+the code too.
+
+Each `pair` command asks for your passphrase (it calls it the store passphrase) and your
+password, like `setup`. The commands below use `~/agent-inbox`, the folder `setup` suggests;
+if you chose another, use the `cd` line `setup` printed.
+
+**One of you invites.** Run the two lines `setup` printed:
+
+```
+cd ~/agent-inbox
+agent-inbox --dir . pair invite --minutes 30 --out invite.aip
+```
+
+It prints `pair: invite written to`, the file's place, and a code of 25 digits in five groups.
+Send `invite.aip` to the other person (email, chat or AirDrop). Then call them and read them the
+code.
+
+**The other one accepts.** Save the file in Downloads, then:
+
+```
+cd ~/agent-inbox
+agent-inbox --dir . pair accept ~/Downloads/invite.aip
+```
+
+It shows the code of the file you received and asks `Same digits? [y/N]`. Answer `y` only if
+every digit matches the code read to you; anything else changes nothing. It worked when it
+prints `pair: accepted the invite of @…:… as pairing-0001 (code matched)`, with the other
+person's name (names show as `@name:` and the relay's name). It then writes `acceptance.aip`,
+prints its code, and the next lines to run. Send `acceptance.aip` back, and
+read its code on the same call.
+
+**The one who invited confirms.** Save the file in Downloads, then:
+
+```
+cd ~/agent-inbox
+agent-inbox --dir . pair confirm ~/Downloads/acceptance.aip
+```
+
+Compare its code the same way. It worked when it prints
+`pair: paired with @…:… as pairing-0001 (code matched)`.
+
+## 5. Start your inbox
+
+Each of you, in another new terminal that stays open while your inbox runs:
+
+```
+export PATH=~/aip-pilot/target/release:$PATH
+cd ~/agent-inbox
+agent-inbox --dir . run
+```
+
+It asks for your passphrase and password, then says `agent-inbox is running.` Then, in the
+terminal of steps 3 and 4:
+
+```
+cd ~/agent-inbox
+agent-inbox --dir . status
+```
+
+**You are done when `status` shows your pairing as `active`:**
+
+```
+status: inbox at /Users/you/agent-inbox (user @you:…)
+status: relay at http://127.0.0.1:8008 answers
+status: 1 pairing
+  pairing-0001  @…  active
+```
+
+Right after pairing, before your inbox has started, it shows `awaiting-room`. `status` shows
+the pairing, not whether the other person's inbox is running: to know that, ask them. Your inbox refuses every
+request until you add rules: what to write, and how to ask and answer, is in the
+[quickstart](quickstart.md#5-bobs-rules-and-facts) and the [command reference](../cli.md).
+
+## Trying it alone first
+
+To practise without a second person, make two inboxes on your own computer and pair them.
+Run `setup` twice: press Enter for the folder the first time, and give `~/agent-inbox-2` the
+second time, with another name. The second `setup` also suggests inviting: skip that, since
+this one accepts. Invite from the first, and accept with the second, with the file where it
+is:
+
+```
+cd ~/agent-inbox-2
+agent-inbox --dir . pair accept ~/agent-inbox/invite.aip
+```
+
+Then confirm with the first (`~/agent-inbox-2/acceptance.aip`), comparing each code between your
+own two screens, and start both. This is practice only: it shows the steps, and checks nobody
+else's file.
+
+## If something goes wrong
+
+| You see | What to do |
+|---|---|
+| `tunnel: refused: … presents a host key with fingerprint …` | Stop. Do not connect; ask the operator. |
+| `tunnel: refused: … needs a proxy or a jump host` | This route is not supported yet: ask the operator. |
+| `tunnel: refused: no relay answered through the tunnel` | The relay is not running: ask the operator. |
+| `tunnel: refused: something already listens on port 8008` | An earlier tunnel is still open: close that terminal. |
+| `No relay answered at http://127.0.0.1:8008` in `setup` | Start the tunnel (step 2), keep it open, then answer again. |
+| `That name is taken on this relay` | Choose another name. |
+| A code that does not match | Answer `n`: nothing changes. Ask for the file to be sent again. |
+| The invite has expired | The inviter makes a new one (step 4). |
+| `status: relay at … does not answer` | The tunnel ended, or the relay is down. If the tunnel's terminal says it ended, start it again (step 2); if it is still up, ask the operator. |
+| `awaiting-room` in `status` | Your inbox has not been started since pairing: start it (step 5). |
+| `agent-inbox: command not found` | Run the `export PATH=…` line (step 1) in this terminal. |
+
+## When you are finished
+
+Stop your inbox (type `quit` in its terminal; it returns to the prompt) and the tunnel (Ctrl-C
+in its terminal). This page installed nothing outside the folders you made, and never changed
+your SSH configuration or keys. To remove what you made, delete those folders yourself, only
+the ones you made in this run: the project folder (`~/aip-pilot`), your inbox (the folder
+`setup` printed), and the practice inbox, if you made one. Deleting a file is not secure
+erasure.
+
+## For the relay's operator
+
+The relay runs on a Linux machine, as in [two machines](../two-machines.md):
+
+```
+scripts/test-relay.sh
+scripts/dev-relay.sh --name pilot --port 8008
+```
+
+Give each person, through a channel they trust: their SSH access (an account they already have),
+the host key fingerprint (`ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub`) and the commit
+to build. Anyone who can reach the relay machine's loopback can register on this pilot relay,
+and the operator sees who talks to whom and when ([who sees what](visibility.md)).

@@ -96,28 +96,28 @@ async fn restart_keeps_identity_and_pairing_and_the_store_needs_its_key() {
         dir,
     } = bob;
     drop(agent);
-    let wrong = Agent::open(
+    let wrong = common::spawn_guard::quietly_async(Agent::open(
         tap.clone(),
         &account.user_id,
         &account.device_id,
         &dir,
         "not-the-passphrase",
         None,
-    )
+    ))
     .await;
     assert!(
         matches!(wrong, Err(AgentError::StorePassphrase)),
         "store opened with the wrong passphrase, or refused it with an unclear error"
     );
     // No password on reopen: the identity already exists, nothing is uploaded again.
-    let agent = Agent::open(
+    let agent = common::spawn_guard::quietly_async(Agent::open(
         tap.clone(),
         &account.user_id,
         &account.device_id,
         &dir,
         &passphrase(),
         None,
-    )
+    ))
     .await
     .unwrap();
     let mut bob = Party {
@@ -668,11 +668,11 @@ async fn cleartext_device_fields_carry_no_trust() {
                 }
             }
         });
-        let dropped_before = bob.agent.dropped().len();
+        let dropped_before = bob.agent.dropped_total();
         let got = deliver(&mut alice, &pa, &mut bob, &Envelope::request(request())).await;
-        let dropped = bob.agent.dropped().len() - dropped_before;
+        let dropped = bob.agent.dropped_total() - dropped_before;
         assert_eq!(
-            got.len() + dropped,
+            got.len() as u64 + dropped,
             1,
             "{variant}: event neither accepted nor discarded exactly once"
         );
@@ -1104,6 +1104,103 @@ fn request_with_id(id: &str) -> Value {
     message
 }
 
+fn since_on_disk(party: &Party) -> Value {
+    let state: Value =
+        serde_json::from_slice(&std::fs::read(party.dir.join("state.json")).unwrap()).unwrap();
+    state["since"].clone()
+}
+
+/// A hostile relay sends a /sync response with a sync position that is too long, with its
+/// to-device section in another structure, or with the pairing room's part in a shape the
+/// agent does not read. The response is refused as a whole before any of it is used:
+/// nothing is received or dropped, no further call goes to the relay (nothing reached the
+/// encryption library that would send), and no new sync position is saved. Here the next
+/// honest sync, from the same position, delivers the request exactly once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_malformed_sync_is_refused_whole_and_its_position_not_saved() {
+    let spoil_position: fn(&mut Value, &str) = |sync, _| {
+        sync["next_batch"] = json!("s".repeat(agent_inbox::agent::MAX_SYNC_TOKEN + 1));
+    };
+    let spoil_to_device: fn(&mut Value, &str) = |sync, _| {
+        sync["to_device"] = json!([{ "events": [] }]);
+    };
+    let spoil_room: fn(&mut Value, &str) = |sync, room| {
+        sync["rooms"]["join"][room]["timeline"] = json!(["not a timeline"]);
+    };
+    for (case, spoil) in [
+        ("position", spoil_position),
+        ("to-device", spoil_to_device),
+        ("room", spoil_room),
+    ] {
+        let mut alice = party(&format!("badsync-{case}"), "alice").await;
+        let mut bob = party(&format!("badsync-{case}"), "bob").await;
+        let (pa, pb) = pair(&mut alice, &mut bob).await;
+        let room = bob.agent.pairing_room(&pb).unwrap().to_owned();
+        let dropped = bob.agent.dropped_total();
+
+        alice
+            .agent
+            .send_unguarded(&pa, &Envelope::request(request()))
+            .await
+            .unwrap();
+        let spoiled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let seen = spoiled.clone();
+        bob.tap.rewrite(move |path, response| {
+            // Only a response that carries the request, so that it is the one refused.
+            if path.contains("/sync") && timeline(response, &room).is_some_and(|t| !t.is_empty()) {
+                spoil(response, &room);
+                seen.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+        // Syncs before the spoiled response carry nothing; the position before the
+        // refused one is the one that must stay.
+        let mut refused = None;
+        for _ in 0..10 {
+            let since = since_on_disk(&bob);
+            let before = bob.tap.calls().len();
+            match bob.agent.sync_once(500).await {
+                Err(AgentError::Protocol("sync")) => {
+                    refused = Some((since, before));
+                    break;
+                }
+                Ok(got) => assert!(
+                    got.is_empty(),
+                    "{case}: received before the spoiled response"
+                ),
+                Err(e) => panic!("{case}: {e:?}"),
+            }
+        }
+        let (since, before) = refused.unwrap_or_else(|| panic!("{case}: never refused"));
+        assert!(spoiled.load(std::sync::atomic::Ordering::SeqCst), "{case}");
+        let after: Vec<String> = bob.tap.calls()[before..]
+            .iter()
+            .map(|c| c.path.clone())
+            .collect();
+        assert!(
+            after.iter().all(|p| p.contains("/sync")),
+            "{case}: {after:?}"
+        );
+        assert_eq!(
+            since_on_disk(&bob),
+            since,
+            "{case}: the sync position moved"
+        );
+        assert_eq!(bob.agent.dropped_total(), dropped, "{case}");
+
+        bob.tap.clear_rewrite();
+        let got = bob.agent.sync_once(500).await.unwrap();
+        assert_eq!(got.len(), 1, "{case}: dropped {:?}", bob.agent.dropped());
+        assert_eq!(
+            got[0].parsed,
+            Parsed::Request {
+                request_id: "req-0001".into(),
+                message: request()
+            }
+        );
+        assert_ne!(since_on_disk(&bob), since, "{case}");
+    }
+}
+
 fn marks_on_disk(party: &Party, pairing: &str) -> Vec<u64> {
     let state: Value =
         serde_json::from_slice(&std::fs::read(party.dir.join("state.json")).unwrap()).unwrap();
@@ -1212,18 +1309,28 @@ async fn unavailable_replay_state_means_nothing_is_accepted() {
     let path = dir.join("state.json");
     let intact = std::fs::read(&path).unwrap();
     let reopen = || {
-        Agent::open(
+        common::spawn_guard::quietly_async(Agent::open(
             tap.clone(),
             &account.user_id,
             &account.device_id,
             &dir,
             "",
             None,
-        )
+        ))
     };
     let reopen_ok = |pass: String| {
         let (tap, account, dir) = (tap.clone(), account.clone(), dir.clone());
-        async move { Agent::open(tap, &account.user_id, &account.device_id, &dir, &pass, None).await }
+        async move {
+            common::spawn_guard::quietly_async(Agent::open(
+                tap,
+                &account.user_id,
+                &account.device_id,
+                &dir,
+                &pass,
+                None,
+            ))
+            .await
+        }
     };
     let _ = reopen;
 
@@ -1448,14 +1555,14 @@ async fn old_room_is_refused_when_pairing_again() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_store_cannot_be_opened_twice() {
     let bob = party("onewriter", "bob").await;
-    let second = Agent::open(
+    let second = common::spawn_guard::quietly_async(Agent::open(
         bob.tap.clone(),
         &bob.account.user_id,
         &bob.account.device_id,
         &bob.dir,
         &passphrase(),
         None,
-    )
+    ))
     .await;
     assert!(
         matches!(second, Err(AgentError::StoreBusy)),
@@ -1469,14 +1576,14 @@ async fn a_store_cannot_be_opened_twice() {
         dir,
     } = bob;
     drop(agent);
-    Agent::open(
+    common::spawn_guard::quietly_async(Agent::open(
         tap,
         &account.user_id,
         &account.device_id,
         &dir,
         &passphrase(),
         None,
-    )
+    ))
     .await
     .unwrap();
 }
@@ -1502,14 +1609,14 @@ async fn missing_state_with_surviving_key_store_is_refused() {
     } = bob;
     drop(agent);
     std::fs::remove_file(dir.join("state.json")).unwrap();
-    let reopened = Agent::open(
+    let reopened = common::spawn_guard::quietly_async(Agent::open(
         tap,
         &account.user_id,
         &account.device_id,
         &dir,
         &passphrase(),
         None,
-    )
+    ))
     .await;
     assert!(
         matches!(reopened, Err(AgentError::State(_))),
@@ -1546,14 +1653,14 @@ async fn a_store_directory_open_to_others_is_not_opened() {
     for loose in [0o770, 0o750, 0o707] {
         chmod(&fresh, loose);
         let asked = tap.calls().len();
-        let refused = Agent::open(
+        let refused = common::spawn_guard::quietly_async(Agent::open(
             tap.clone(),
             &account.user_id,
             &account.device_id,
             &fresh,
             &common::passphrase(),
             Some(&account.password),
-        )
+        ))
         .await;
         assert!(
             matches!(&refused, Err(AgentError::State(why)) if why.contains("must be mode 700")),
@@ -1576,14 +1683,14 @@ async fn a_store_directory_open_to_others_is_not_opened() {
         open_dir.join("link").join("new-store"),
     ] {
         let asked = tap.calls().len();
-        let refused = Agent::open(
+        let refused = common::spawn_guard::quietly_async(Agent::open(
             tap.clone(),
             &account.user_id,
             &account.device_id,
             &alias,
             &common::passphrase(),
             Some(&account.password),
-        )
+        ))
         .await;
         assert!(
             matches!(&refused, Err(AgentError::State(why)) if why.contains("link")),
@@ -1604,14 +1711,14 @@ async fn a_store_directory_open_to_others_is_not_opened() {
     let elsewhere = open_dir.join("copy-of-the-database");
     std::fs::hard_link(&database, &elsewhere).unwrap();
     let asked = tap.calls().len();
-    let refused = Agent::open(
+    let refused = common::spawn_guard::quietly_async(Agent::open(
         tap.clone(),
         &account.user_id,
         &account.device_id,
         &fresh,
         &common::passphrase(),
         Some(&account.password),
-    )
+    ))
     .await;
     assert!(
         matches!(&refused, Err(AgentError::State(why)) if why.contains("another name")),
@@ -1894,6 +2001,13 @@ async fn rejected_current_key_answer_halts_pairing() {
             "{variant}: {why:?}"
         );
         assert!(is_suspended(bob.agent.pairing_state(&pb)), "{variant}");
+        // The owner is told once, with the agent's own reason (#146).
+        assert_eq!(
+            agent_inbox::owner::Channel::suspended(&mut bob.agent),
+            [(pb.clone(), why.to_string())],
+            "{variant}"
+        );
+        assert!(agent_inbox::owner::Channel::suspended(&mut bob.agent).is_empty());
         let calls = bob.tap.calls();
         assert_eq!(
             calls.iter().filter(|c| c.path.contains("/send/")).count(),
@@ -1918,10 +2032,16 @@ async fn rejected_current_key_answer_halts_pairing() {
             dir,
         } = bob;
         drop(agent);
-        let agent = open(&account, &tap, &dir).await;
+        let mut agent = open(&account, &tap, &dir).await;
         assert!(
             is_suspended(agent.pairing_state(&pb)),
             "{variant}: halt was not kept"
+        );
+        // At each start, the owner is told again while it stays suspended.
+        assert_eq!(
+            agent_inbox::owner::Channel::suspended(&mut agent),
+            [(pb.clone(), why.to_string())],
+            "{variant}"
         );
     }
 }
@@ -1941,14 +2061,14 @@ async fn interrupted_first_setup_is_resumed_on_reopen() {
         let dir = scratch(&format!("{test}-alice"));
         let tap = Tap::new(&account);
         let open_once = || {
-            Agent::open(
+            common::spawn_guard::quietly_async(Agent::open(
                 tap.clone(),
                 &account.user_id,
                 &account.device_id,
                 &dir,
                 "synthetic-store",
                 Some(&account.password),
-            )
+            ))
         };
 
         tap.interrupt(Some(cut));
@@ -2085,14 +2205,14 @@ async fn a_different_own_identity_on_the_relay_is_refused() {
             .count()
     };
     let uploads_before = uploads(&tap);
-    let reopened = Agent::open(
+    let reopened = common::spawn_guard::quietly_async(Agent::open(
         tap.clone(),
         &account.user_id,
         &account.device_id,
         &dir,
         &passphrase(),
         Some(&account.password),
-    )
+    ))
     .await;
     assert!(
         matches!(reopened, Err(AgentError::State(_))),
@@ -2113,14 +2233,14 @@ async fn a_different_own_identity_on_the_relay_is_refused() {
     // Honest relay again: same agent, same identity, and it still has its private keys
     // (it can produce its pin and a peer can pair with it).
     tap.clear_rewrite();
-    let agent = Agent::open(
+    let agent = common::spawn_guard::quietly_async(Agent::open(
         tap.clone(),
         &account.user_id,
         &account.device_id,
         &dir,
         &passphrase(),
         None,
-    )
+    ))
     .await
     .unwrap();
     assert_eq!(agent.pin().await.unwrap(), pin);
@@ -2163,14 +2283,14 @@ async fn an_existing_identity_is_never_replaced() {
     let second = login_second_device(&alice.account, "SECONDDEVICE").await;
     let second_tap = Tap::new(&second);
     let fresh = scratch("noreplace-second");
-    let opened = Agent::open(
+    let opened = common::spawn_guard::quietly_async(Agent::open(
         second_tap.clone(),
         &second.user_id,
         &second.device_id,
         &fresh,
         &passphrase(),
         Some(&second.password),
-    )
+    ))
     .await;
     assert!(
         matches!(opened, Err(AgentError::State(_))),
@@ -2188,14 +2308,14 @@ async fn an_existing_identity_is_never_replaced() {
     drop(agent);
     std::fs::remove_dir_all(dir.join("crypto")).unwrap();
     let before = uploads(&tap);
-    let opened = Agent::open(
+    let opened = common::spawn_guard::quietly_async(Agent::open(
         tap.clone(),
         &account.user_id,
         &account.device_id,
         &dir,
         &passphrase(),
         Some(&account.password),
-    )
+    ))
     .await;
     assert!(
         opened.is_err(),
@@ -2303,7 +2423,7 @@ fn owner_for(
     agent_inbox::owner::Owner::new(
         RuleTable::new(rules).unwrap(),
         MemoryFacts::new(facts).observed(read),
-        MarkerStore::create(&dir.join("markers.json")).unwrap(),
+        common::spawn_guard::quietly(|| MarkerStore::create(&dir.join("markers.json"))).unwrap(),
         RelayAlerts::default(),
         agent,
         clock,
@@ -2758,14 +2878,18 @@ async fn undelivered_ciphertext_is_bounded_by_its_deadline_and_its_pairing() {
     assert!(now() > soon);
     tap.hang(Some("/_matrix/"));
     let passphrase = common::passphrase();
-    let starting = Agent::open(
+    let mut starting = Box::pin(common::spawn_guard::quietly_async(Agent::open(
         tap.clone(),
         &account.user_id,
         &account.device_id,
         &dir,
         &passphrase,
         Some(&account.password),
-    );
+    )));
+    // The lock is taken (under the guard) before the time limit starts.
+    assert!(common::spawn_guard::first_step(starting.as_mut())
+        .await
+        .is_pending());
     assert!(
         tokio::time::timeout(Duration::from_secs(3), starting)
             .await
@@ -2881,14 +3005,18 @@ async fn a_start_discards_stored_ciphertext_that_has_no_active_pairing() {
 
     tap.hang(Some("/_matrix/"));
     let passphrase = common::passphrase();
-    let starting = Agent::open(
+    let mut starting = Box::pin(common::spawn_guard::quietly_async(Agent::open(
         tap.clone(),
         &account.user_id,
         &account.device_id,
         &dir,
         &passphrase,
         Some(&account.password),
-    );
+    )));
+    // The lock is taken (under the guard) before the time limit starts.
+    assert!(common::spawn_guard::first_step(starting.as_mut())
+        .await
+        .is_pending());
     assert!(tokio::time::timeout(Duration::from_secs(3), starting)
         .await
         .is_err());
@@ -3419,14 +3547,14 @@ async fn subtle_or_malformed_own_identity_answers_are_refused() {
                 .count()
         };
         let uploads_before = uploads(&tap);
-        let reopened = Agent::open(
+        let reopened = common::spawn_guard::quietly_async(Agent::open(
             tap.clone(),
             &account.user_id,
             &account.device_id,
             &dir,
             &passphrase(),
             Some(&account.password),
-        )
+        ))
         .await;
         // Which guard refused matters: the first two kinds are decided before the answer
         // reaches the encryption library; only the stripped signature, whose key material
@@ -3464,14 +3592,14 @@ async fn subtle_or_malformed_own_identity_answers_are_refused() {
         );
 
         tap.clear_rewrite();
-        let agent = Agent::open(
+        let agent = common::spawn_guard::quietly_async(Agent::open(
             tap.clone(),
             &account.user_id,
             &account.device_id,
             &dir,
             &passphrase(),
             None,
-        )
+        ))
         .await
         .unwrap();
         assert_eq!(
@@ -3603,14 +3731,14 @@ async fn a_bad_answer_to_the_own_key_query_never_leads_to_publication() {
         let dir = scratch(&format!("{test}-new"));
         let tap = Tap::new(&account);
         bad_answers(&tap, account.user_id.clone(), variant);
-        let opened = Agent::open(
+        let opened = common::spawn_guard::quietly_async(Agent::open(
             tap.clone(),
             &account.user_id,
             &account.device_id,
             &dir,
             &passphrase(),
             Some(&account.password),
-        )
+        ))
         .await;
         assert!(
             opened.is_err(),
@@ -3623,14 +3751,14 @@ async fn a_bad_answer_to_the_own_key_query_never_leads_to_publication() {
             "{variant}: an identity was published on a bad answer"
         );
         tap.clear_rewrite();
-        let agent = Agent::open(
+        let agent = common::spawn_guard::quietly_async(Agent::open(
             tap.clone(),
             &account.user_id,
             &account.device_id,
             &dir,
             &passphrase(),
             Some(&account.password),
-        )
+        ))
         .await
         .unwrap();
         assert!(
@@ -3652,14 +3780,14 @@ async fn a_bad_answer_to_the_own_key_query_never_leads_to_publication() {
         let state_before = std::fs::read(dir.join("state.json")).unwrap();
         let uploads_before = uploads(&tap);
         bad_answers(&tap, account.user_id.clone(), variant);
-        let reopened = Agent::open(
+        let reopened = common::spawn_guard::quietly_async(Agent::open(
             tap.clone(),
             &account.user_id,
             &account.device_id,
             &dir,
             &passphrase(),
             Some(&account.password),
-        )
+        ))
         .await;
         assert!(
             reopened.is_err(),
@@ -3677,17 +3805,462 @@ async fn a_bad_answer_to_the_own_key_query_never_leads_to_publication() {
             "{variant}"
         );
         tap.clear_rewrite();
-        let agent = Agent::open(
+        let agent = common::spawn_guard::quietly_async(Agent::open(
             tap.clone(),
             &account.user_id,
             &account.device_id,
             &dir,
             &passphrase(),
             None,
-        )
+        ))
         .await
         .unwrap();
         assert_eq!(agent.pin().await.unwrap(), pin, "{variant}");
         assert_eq!(uploads(&tap), uploads_before, "{variant}");
     }
+}
+
+/// #111: after `pair confirm`, the inviter's pairing waits for the invitee's room until a
+/// sync joins it. A request asked in that window is "not now" (tried again by the owner
+/// loop until its deadline), not "never": nothing is sent while the pairing is not
+/// active, and once the room is joined the same request is committed and reaches the
+/// peer. Control: on a revoked pairing, a request is "never".
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_while_the_room_is_joined_is_not_now_and_goes_once_joined() {
+    use agent_inbox::owner::{Channel, Unsent};
+    let mut alice = party("awaiting-room", "alice").await;
+    let mut bob = party("awaiting-room", "bob").await;
+    let invite = alice
+        .agent
+        .create_invite(std::time::Duration::from_secs(600))
+        .await
+        .unwrap();
+    let (pb, acceptance) = bob.agent.accept_invite(&invite).await.unwrap();
+    let pa = alice.agent.confirm(&acceptance).await.unwrap();
+    assert_eq!(
+        alice.agent.pairing_state(&pa),
+        Some(&PairingState::AwaitingRoom)
+    );
+
+    let message = request_with_id("req-awaiting-1");
+    match alice.agent.request(&pa, &message).await {
+        Err(Unsent::NotNow(_)) => {}
+        other => panic!("expected not now while the room is joined, got {other:?}"),
+    }
+
+    // The room is joined on a sync; then the same request goes, and bob gets it.
+    for _ in 0..20 {
+        alice.agent.sync_once(200).await.unwrap();
+        if alice.agent.pairing_state(&pa) == Some(&PairingState::Active) {
+            break;
+        }
+    }
+    assert_eq!(alice.agent.pairing_state(&pa), Some(&PairingState::Active));
+    alice.agent.request(&pa, &message).await.unwrap();
+    // Committed (stored encrypted); the owner loop delivers it, as here.
+    alice.agent.flush_outgoing().await.unwrap();
+    let got = bob.agent.sync_once(500).await.unwrap();
+    assert_eq!(got.len(), 1, "dropped: {:?}", bob.agent.dropped());
+    assert_eq!(got[0].pairing_id, pb);
+    assert!(
+        matches!(&got[0].parsed, Parsed::Request { request_id, .. } if request_id == "req-awaiting-1"),
+        "{:?}",
+        got[0].parsed
+    );
+
+    // Control: a revoked pairing never becomes active again.
+    alice.agent.revoke(&pa).await.unwrap();
+    match alice
+        .agent
+        .request(&pa, &request_with_id("req-awaiting-2"))
+        .await
+    {
+        Err(Unsent::Never(_)) => {}
+        other => panic!("expected never on a revoked pairing, got {other:?}"),
+    }
+}
+
+// ---- bounded replay state and retiring (T4.5, T4.7) ----------------------------------
+
+/// Closes the party's agent, changes its stored state with `change`, and opens it again.
+async fn with_state(party: Party, change: impl FnOnce(&mut Value)) -> Party {
+    let Party {
+        account,
+        tap,
+        agent,
+        dir,
+    } = party;
+    drop(agent);
+    let path = dir.join("state.json");
+    let mut state: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    change(&mut state);
+    std::fs::write(&path, serde_json::to_vec(&state).unwrap()).unwrap();
+    let agent = open(&account, &tap, &dir).await;
+    Party {
+        account,
+        tap,
+        agent,
+        dir,
+    }
+}
+
+/// The stored state of a party, as written.
+fn stored(party: &Party) -> Value {
+    serde_json::from_slice(&std::fs::read(party.dir.join("state.json")).unwrap()).unwrap()
+}
+
+/// Adds synthetic replay marks to a stored pairing until it holds `total`.
+fn fill_marks(state: &mut Value, pairing: &str, total: usize) {
+    let marks = state["pairings"][pairing]["replay_marks"]
+        .as_object_mut()
+        .unwrap();
+    let mut i = 0;
+    while marks.len() < total {
+        marks.insert(format!("synthetic-session-{pairing}-{i}"), json!(0));
+        i += 1;
+    }
+}
+
+/// Makes the sender's next message open a new Megolm session, as after an interrupted
+/// key share (the agent discards the session it cannot vouch for).
+async fn next_message_in_a_new_session(party: Party, pairing: &str) -> Party {
+    let pairing = pairing.to_owned();
+    with_state(party, move |state| {
+        state["pairings"][&pairing]["key_share_open"] = json!(true);
+    })
+    .await
+}
+
+fn marks_of(party: &Party, pairing: &str) -> usize {
+    stored(party)["pairings"][pairing]["replay_marks"]
+        .as_object()
+        .unwrap()
+        .len()
+}
+
+/// A pairing at its bound of replay marks still admits a later message of a session it
+/// knows. A message that opens a new session suspends the pairing, durably, before any
+/// of it is admitted: no mark is added, nothing is handed on, what was queued for the
+/// pairing is gone, and the suspension holds after a restart.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_session_past_a_pairings_bound_suspends_it_first() {
+    use agent_inbox::agent::{MAX_MARKS_PER_PAIRING, PAIRING_REPLAY_STATE_FULL};
+    use agent_inbox::owner::Line;
+    let mut alice = party("pairbound", "alice").await;
+    let bob = party("pairbound", "bob").await;
+    let mut bob = bob;
+    let (pa, pb) = pair(&mut alice, &mut bob).await;
+    assert_eq!(
+        deliver(&mut alice, &pa, &mut bob, &Envelope::request(request()))
+            .await
+            .len(),
+        1
+    );
+    let pb2 = pb.clone();
+    let mut bob = with_state(bob, move |state| {
+        fill_marks(state, &pb2, MAX_MARKS_PER_PAIRING)
+    })
+    .await;
+    // The session already known: still admitted at the bound.
+    assert_eq!(
+        deliver(
+            &mut alice,
+            &pa,
+            &mut bob,
+            &Envelope::request(request_with_id("known"))
+        )
+        .await
+        .len(),
+        1
+    );
+    assert_eq!(marks_of(&bob, &pb), MAX_MARKS_PER_PAIRING);
+
+    // A new session: refused, and the pairing suspended.
+    let mut alice = next_message_in_a_new_session(alice, &pa).await;
+    let dropped_before = bob.agent.dropped_total();
+    assert!(
+        deliver(
+            &mut alice,
+            &pa,
+            &mut bob,
+            &Envelope::request(request_with_id("new"))
+        )
+        .await
+        .is_empty(),
+        "admitted a message of a new session past the bound"
+    );
+    assert_eq!(bob.agent.dropped_total(), dropped_before + 1);
+    assert_eq!(
+        bob.agent.dropped().last(),
+        Some(&DropReason::ReplayStateFull)
+    );
+    let suspended = PairingState::Suspended(PAIRING_REPLAY_STATE_FULL.into());
+    assert_eq!(bob.agent.pairing_state(&pb), Some(&suspended));
+    // The owner is told once, with the agent's reason (#146).
+    assert_eq!(
+        agent_inbox::owner::Channel::suspended(&mut bob.agent),
+        [(pb.clone(), PAIRING_REPLAY_STATE_FULL.to_owned())]
+    );
+    assert!(agent_inbox::owner::Channel::suspended(&mut bob.agent).is_empty());
+    assert!(
+        bob.agent.line().gone(&pb),
+        "the pairing's line is still open"
+    );
+    assert_eq!(
+        marks_of(&bob, &pb),
+        MAX_MARKS_PER_PAIRING,
+        "a mark was added"
+    );
+    assert_eq!(stored(&bob)["pairings"][&pb]["state"], json!("suspended"));
+    assert!(matches!(
+        bob.agent
+            .send_unguarded(&pb, &Envelope::reply(reply()))
+            .await,
+        Err(AgentError::PairingNotActive)
+    ));
+
+    // After a restart: still suspended, and nothing of the pairing is admitted.
+    let mut bob = with_state(bob, |_| {}).await;
+    assert_eq!(bob.agent.pairing_state(&pb), Some(&suspended));
+    assert!(deliver(
+        &mut alice,
+        &pa,
+        &mut bob,
+        &Envelope::request(request_with_id("again"))
+    )
+    .await
+    .is_empty());
+    assert_eq!(marks_of(&bob, &pb), MAX_MARKS_PER_PAIRING);
+}
+
+/// If the suspension at the bound cannot be written, the agent halts as for any failed
+/// write: nothing is handed on. Here the write fails before the state file is replaced,
+/// so reopened, the pairing is as it was on disk, and the same new session suspends it
+/// then.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_write_of_the_suspension_halts_the_agent() {
+    use agent_inbox::agent::MAX_MARKS_PER_PAIRING;
+    let mut alice = party("boundwrite", "alice").await;
+    let mut bob = party("boundwrite", "bob").await;
+    let (pa, pb) = pair(&mut alice, &mut bob).await;
+    let pb2 = pb.clone();
+    let mut bob = with_state(bob, move |state| {
+        fill_marks(state, &pb2, MAX_MARKS_PER_PAIRING)
+    })
+    .await;
+    let obstacle = bob.dir.join("state.json.tmp");
+    std::fs::create_dir(&obstacle).unwrap();
+    alice
+        .agent
+        .send_unguarded(&pa, &Envelope::request(request()))
+        .await
+        .unwrap();
+    assert!(
+        matches!(bob.agent.sync_once(500).await, Err(AgentError::State(_))),
+        "the suspension was not written, yet the sync went on"
+    );
+    assert!(matches!(
+        bob.agent.sync_once(0).await,
+        Err(AgentError::Halted)
+    ));
+    std::fs::remove_dir(&obstacle).unwrap();
+    let mut bob = with_state(bob, |_| {}).await;
+    assert_eq!(bob.agent.pairing_state(&pb), Some(&PairingState::Active));
+    assert_eq!(marks_of(&bob, &pb), MAX_MARKS_PER_PAIRING);
+    assert!(bob.agent.sync_once(500).await.unwrap().is_empty());
+    assert!(matches!(
+        bob.agent.pairing_state(&pb),
+        Some(PairingState::Suspended(_))
+    ));
+    assert_eq!(marks_of(&bob, &pb), MAX_MARKS_PER_PAIRING);
+}
+
+/// At the store's bound, a new session suspends the pairing it came for. The owner
+/// recovers by retiring revoked pairings: their marks go and their rooms stay refused,
+/// in one write. Pairing again then works in a new room, while the retired rooms are
+/// refused on both paths (as invitee and as inviter), also after a restart, and the old
+/// room's ciphertext is not admitted in the new one.
+#[tokio::test(flavor = "multi_thread")]
+async fn at_the_stores_bound_retiring_old_pairings_recovers() {
+    use agent_inbox::agent::{MAX_MARKS_IN_STORE, STORE_REPLAY_STATE_FULL};
+    let mut alice = party("storebound", "alice").await;
+    let mut bob = party("storebound", "bob").await;
+    let (pa, pb) = pair(&mut alice, &mut bob).await;
+    let first_room = bob.agent.pairing_room(&pb).unwrap().to_owned();
+    assert_eq!(
+        deliver(&mut alice, &pa, &mut bob, &Envelope::request(request()))
+            .await
+            .len(),
+        1
+    );
+    let old_event = seen_events(&bob.tap.calls(), &first_room)
+        .into_iter()
+        .rfind(|e| e["type"] == "m.room.encrypted")
+        .unwrap();
+
+    // An old, revoked pairing holds the rest of the store's capacity.
+    let old = "pairing-0900";
+    let old_room = "!synthetic-retired-room:relay.test";
+    let pb2 = pb.clone();
+    let mut bob = with_state(bob, move |state| {
+        let mut record = state["pairings"][&pb2].clone();
+        record["id"] = json!(old);
+        record["room_id"] = json!(old_room);
+        record["state"] = json!("revoked");
+        record["replay_marks"] = json!({});
+        record["shared_session"] = Value::Null;
+        state["pairings"][old] = record;
+        fill_marks(state, old, MAX_MARKS_IN_STORE - 1);
+    })
+    .await;
+
+    let mut alice = next_message_in_a_new_session(alice, &pa).await;
+    assert!(deliver(
+        &mut alice,
+        &pa,
+        &mut bob,
+        &Envelope::request(request_with_id("full"))
+    )
+    .await
+    .is_empty());
+    assert_eq!(
+        bob.agent.dropped().last(),
+        Some(&DropReason::ReplayStateFull)
+    );
+    assert_eq!(
+        bob.agent.pairing_state(&pb),
+        Some(&PairingState::Suspended(STORE_REPLAY_STATE_FULL.into()))
+    );
+
+    // Only a revoked pairing can be retired.
+    assert!(matches!(
+        bob.agent.retire(&pb),
+        Err(AgentError::PairingNotRevoked)
+    ));
+    assert!(matches!(
+        bob.agent.retire("pairing-0404"),
+        Err(AgentError::PairingNotActive)
+    ));
+    // Retire the old pairing, and this one after revoking it: one write each.
+    bob.agent.retire(old).unwrap();
+    bob.agent.revoke(&pb).await.unwrap();
+    bob.agent.retire(&pb).unwrap();
+    let state = stored(&bob);
+    assert!(state["pairings"].get(old).is_none() && state["pairings"].get(&pb).is_none());
+    let used: Vec<&str> = state["used_rooms"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r.as_str().unwrap())
+        .collect();
+    assert!(used.contains(&old_room) && used.contains(&first_room.as_str()));
+    assert!(matches!(
+        bob.agent.retire(&pb),
+        Err(AgentError::PairingNotActive)
+    ));
+    alice.agent.revoke(&pa).await.unwrap();
+
+    // After a restart, both retired rooms are refused on both paths.
+    let mut bob = with_state(bob, |_| {}).await;
+    for retired in [first_room.clone(), old_room.to_owned()] {
+        // Bob as invitee: the relay answers createRoom with the retired room.
+        let invite = alice
+            .agent
+            .create_invite(Duration::from_secs(600))
+            .await
+            .unwrap();
+        let reused = retired.clone();
+        bob.tap.rewrite(move |path, response| {
+            if path.contains("/createRoom") {
+                response["room_id"] = json!(reused);
+            }
+        });
+        assert!(
+            matches!(
+                bob.agent.accept_invite(&invite).await,
+                Err(AgentError::InvalidPairingInput(_))
+            ),
+            "accepted into retired room {retired}"
+        );
+        bob.tap.clear_rewrite();
+    }
+    // Bob as inviter: an acceptance that names a retired room.
+    let invite = bob
+        .agent
+        .create_invite(Duration::from_secs(600))
+        .await
+        .unwrap();
+    let (pa2, acceptance) = alice.agent.accept_invite(&invite).await.unwrap();
+    for retired in [first_room.clone(), old_room.to_owned()] {
+        let mut forged = acceptance.clone();
+        forged.room_id = retired.clone();
+        assert!(
+            matches!(
+                bob.agent.confirm(&forged).await,
+                Err(AgentError::InvalidPairingInput(_))
+            ),
+            "confirmed into retired room {retired}"
+        );
+    }
+
+    // The genuine acceptance works, in a new room, with capacity again.
+    let pb3 = bob.agent.confirm(&acceptance).await.unwrap();
+    for _ in 0..10 {
+        bob.agent.sync_once(300).await.unwrap();
+        if bob.agent.pairing_state(&pb3) == Some(&PairingState::Active) {
+            break;
+        }
+    }
+    assert_eq!(bob.agent.pairing_state(&pb3), Some(&PairingState::Active));
+    alice.agent.sync_once(0).await.unwrap();
+    assert_eq!(
+        deliver(
+            &mut alice,
+            &pa2,
+            &mut bob,
+            &Envelope::request(request_with_id("after"))
+        )
+        .await
+        .len(),
+        1
+    );
+
+    // The first room's ciphertext, replayed into the new room: not admitted.
+    let new_room = acceptance.room_id.clone();
+    bob.tap.rewrite(move |path, response| {
+        if path.contains("/sync") {
+            inject(response, &new_room, old_event.clone());
+        }
+    });
+    let dropped_before = bob.agent.dropped_total();
+    assert!(bob.agent.sync_once(0).await.unwrap().is_empty());
+    assert_eq!(bob.agent.dropped_total(), dropped_before + 1);
+    assert_eq!(bob.agent.pairing_state(&pb3), Some(&PairingState::Active));
+}
+
+/// If the retiring write fails before the state file is replaced (its temporary file
+/// cannot be made), the agent halts; reopened, the pairing is still revoked, with its
+/// marks, and its room is not yet in the record of used rooms. (A failure after the
+/// replacement, syncing the directory, may leave the retirement applied; T4.5.)
+#[tokio::test(flavor = "multi_thread")]
+async fn a_retire_failing_before_its_write_leaves_the_revoked_pairing() {
+    let mut alice = party("retirewrite", "alice").await;
+    let mut bob = party("retirewrite", "bob").await;
+    let (pa, pb) = pair(&mut alice, &mut bob).await;
+    assert_eq!(
+        deliver(&mut alice, &pa, &mut bob, &Envelope::request(request()))
+            .await
+            .len(),
+        1
+    );
+    bob.agent.revoke(&pb).await.unwrap();
+    let before = stored(&bob);
+    let obstacle = bob.dir.join("state.json.tmp");
+    std::fs::create_dir(&obstacle).unwrap();
+    assert!(matches!(bob.agent.retire(&pb), Err(AgentError::State(_))));
+    assert!(matches!(bob.agent.retire(&pb), Err(AgentError::Halted)));
+    std::fs::remove_dir(&obstacle).unwrap();
+    let bob = with_state(bob, |_| {}).await;
+    assert_eq!(bob.agent.pairing_state(&pb), Some(&PairingState::Revoked));
+    assert_eq!(stored(&bob), before);
 }

@@ -79,7 +79,18 @@ Matrix references are to
      and the hand-over, that message is lost and is not admitted again.
   5. A mark is kept for as long as its session key remains usable by the agent. Marks
      are stored with the pairing they belong to; they are never cleared while the
-     pairing exists.
+     pairing exists, also after it is revoked. The owner MAY **retire** a revoked
+     pairing: in one durable write of the state, its record and its marks are deleted
+     and its room ID is added to a permanent record of used rooms. That record is
+     consulted wherever P9 consults the pairings, and nothing in it can become a pairing
+     again: a retired room is never used again, so its old sessions can never be
+     presented to a pairing (B4), and an event in it belongs to no pairing and is not
+     admitted. Only a revoked pairing can be retired, and retiring cannot be undone. If
+     the write fails, the agent halts (item 6). The state then opens either as it was
+     (the pairing revoked, with its marks) or as retired (its room in the record of
+     used rooms), never as a mix: the new state replaces the old in one step, and only
+     a failure after that step (syncing its directory) leaves it applied. In both
+     states the room stays refused.
   6. If the marks of a pairing are missing, unreadable or cannot be written, the agent
      accepts nothing for that pairing and halts it. A new pairing uses a new room (P9),
      so the old sessions are not accepted for it (B4). The store has one writer at a
@@ -89,6 +100,18 @@ Matrix references are to
      it is restarted. A store restored from an older copy
      cannot be detected by the agent; that is a compromise of the owner's machine
      (threat model R-5).
+  7. **The number of marks is bounded**: at most 10,000 for one pairing and 20,000 for
+     the store, across all its pairings (5.1 L3). The bound is checked when an event
+     whose session has no mark yet has passed item 1. If adding its mark would pass
+     either bound, the agent suspends that pairing durably, before anything of the event
+     is admitted, and keeps every mark it has. A suspended pairing admits and sends
+     nothing, also after a restart; the owner recovers by revoking it, retiring it or
+     other revoked pairings (item 5), and pairing again. An event of a session that
+     already has a mark is checked against it (items 2 and 3) as before, also at the
+     bound. If the suspension cannot be written, the agent halts (item 6). The bound
+     governs adding marks: a store that already holds more still opens. At the store's
+     bound, a new session of any pairing suspends that pairing, even if its own marks are
+     few.
 
   T4 is transport admission. R6 in section 6 is separate: it is the request-level
   replay marker and applies to what T4 admitted.
@@ -151,7 +174,8 @@ channel they already trust. No new mechanism is introduced, and what the owner d
 unchanged: pass one invite and one acceptance.
 
 1. **Invite.** Alice's agent creates an [invite](examples/invite.json): `inviteId`, her
-   pin and an expiry. Alice gives it to Bob out of band.
+   pin and an expiry, `expiresAt`, a wire time (5.1 L1). Alice gives it to Bob out of
+   band. An invite whose `expiresAt` is in any other form is not an invite.
 2. **Acceptance.** Bob's agent binds Alice from the invite (4.1 B1), creates the pairing
    room, invites Alice's user ID, and produces an [acceptance](examples/acceptance.json):
    the same `inviteId`, Bob's pin, and the `roomId` of the room it created. Bob gives it
@@ -168,6 +192,27 @@ Rules:
   credential: knowing an invite does not pair anyone, because step 3 needs the acceptance
   that the owner supplies.
 - P2. The out-of-band channel MUST protect integrity. It need not be confidential.
+- P2a. **A channel that may not protect integrity** (an invite or acceptance sent as a
+  file by email or chat) is made sufficient by a transaction code (Decision 002).
+  - The code is SHA-256("aip-0.1 pairing code\0" ‖ kind ‖ "\0" ‖ the invite's or
+    acceptance's bytes without trailing whitespace), its first 80 bits read big-endian,
+    shown as 25 decimal digits. The kind is `invite` or `acceptance`.
+  - The sender's agent prints the code of what it wrote. The receiver's agent computes it
+    over the bytes it received, at most 16 KiB, and parses those same bytes as one
+    object of the expected kind, strictly (5.1 L4).
+  - The owners compare the two codes over a channel on which they recognise each other.
+  - An agent acts on a received invite or acceptance only after its owner confirms that
+    the codes match. Without an owner at a terminal, it acts only on one of two:
+    - the expected code, compared exactly. It counts only when it came from the expected
+      sender over a channel that authenticates that sender and protects integrity,
+      independently of the channel that brought the file; a code that came with the file
+      verifies nothing.
+    - an assertion by the caller that the channel that brought the file itself
+      authenticates the expected sender and protects integrity (P2). Nothing is compared,
+      and the result says so.
+  - Before that, nothing is stored, sent or signed, and an invite is not consumed. An
+    output file is created, new, before anything changes state, so that a destination
+    that cannot be written stops the command first.
 - P3. Owners MAY replace the exchange of fingerprints with Matrix
   [SAS verification](https://spec.matrix.org/v1.19/client-server-api/#short-authentication-string-sas-verification)
   performed by the library; the result is the same pin, and 4.1 applies unchanged.
@@ -192,9 +237,9 @@ Rules:
   (T5); the agent gets a new identity and every pairing is made again.
 - P9. **The pairing room is named out of band, and is new.** The inviter joins exactly
   the room named in the acceptance and no room the relay offers. Neither agent uses a
-  room that belongs, or ever belonged, to one of its pairings: the invitee refuses such a
-  room when the relay returns it at creation, and the inviter refuses an acceptance that
-  names one. Old Megolm sessions can therefore never be presented to a pairing whose
+  room that belongs, or ever belonged, to one of its pairings, retired ones included
+  (T4.5): the invitee refuses such a room when the relay returns it at creation, and the
+  inviter refuses an acceptance that names one. Old Megolm sessions can therefore never be presented to a pairing whose
   replay marks are empty (T4).
 - P10. **Before publishing anything about a peer**, the agent checks the whole
   candidate against the pin: identity, exactly one device, its ID and key, and the
@@ -279,6 +324,56 @@ pilot and not a compatibility commitment (decision Q1). Its `content` is:
   [cleartext](https://spec.matrix.org/v1.19/client-server-api/#forming-relationships-between-events)),
   and correlates messages only by `inReplyTo` inside the payload.
 
+### 5.1 Limits and wire times
+
+A receiver checks these after it has decrypted and decoded the event, and before it builds
+the question, matches it, keeps it or shows it, and before any rule or fact is
+consulted; anything over them is malformed (8.2): a request gets the uniform refusal,
+and a reply is dropped and never answered. Characters are Unicode scalar values.
+
+| What | Limit |
+|---|---|
+| A request's `parts` | At most 16, each with `text`; at most 4000 characters of text in all. |
+| An `answer` reply's artifact | Exactly one, with 1 to 16 text parts, at most 4000 characters of text in all, and exactly one provenance entry per part. |
+| A provenance `source` | 1 to 128 characters. |
+| A `project` | 1 to 128 bytes, in a request and in provenance. |
+
+- L1. **Wire times.** Every time on the wire (a request's `createdAt` and
+  `expiresAt`, provenance `recordedAt`, and an invite's `expiresAt`) is RFC 3339 in UTC,
+  written `YYYY-MM-DDTHH:MM:SS`, optionally followed by a `.` and 1 to 9 digits, and then
+  an uppercase `Z`. A time with an offset, a lowercase `t` or `z`, or another form is
+  malformed. This is a format rule; the checks of what a time means (R3, D4, P1) still
+  apply. Owners' own files keep their formats (section 7).
+- L2. A sender stays within these limits: an owner's question over 4000 characters, or
+  one about a project over 128 bytes, is not sent; a template that could render a longer
+  question is rejected when templates are loaded; a reply is composed from the matching
+  facts in order while its parts and text fit; and an owner's edit that would take a held
+  answer past 4000 characters in all is refused, leaving it as it was.
+- L3. **Replay state.** The agent keeps one replay mark (T4) for each Megolm session
+  from which it has admitted a room event for a pairing (transport admission, T4.3), for
+  as long as the pairing exists (T4.5). It keeps at most 10,000 marks for one pairing
+  and 20,000 for the store; a new session past either bound suspends the pairing
+  (T4.7), and retiring revoked pairings frees capacity (T4.5). These two bounds are
+  provisional. They count marks only, not the size of the store, the encryption
+  library's own store or the record of used rooms. The marks live in the state file,
+  which is rewritten and synced at every state write (each admission, each sync
+  position and each send), so their cost is paid on every write. Measured on the
+  project's Linux build machine (one run of ten admissions each, through the agent and
+  a local relay): with one mark the state file is 789 bytes and a sync that admits one
+  event takes 51 ms (median); at 10,000 marks, 0.50 MB and 100 ms; at 20,000, 1.0 MB and
+  152 ms, with 8 MB more resident memory after the store is reopened. Moving the marks
+  out of the state file, so that the bounds can rise without that cost, is tracked in
+  #145.
+- L4. **No repeated keys.** JSON in which an object has the same key twice, at any depth,
+  is malformed where the agent reads it from another party: a relay response, an invite
+  or acceptance, an agent's MCP message, an endpoint call and a line of `run`'s machine
+  channel (each refused as malformed input already is). JSON parsers disagree on which
+  value a repeated key keeps, so no reading of it is safe. A sender MUST NOT repeat a key.
+  A decrypted payload is the exception in 0.1: the pinned encryption library parses the
+  plaintext before the agent sees it (matrix-sdk-crypto 0.20, `InboundGroupSession::decrypt`),
+  keeping the last value of a repeated key and replacing invalid UTF-8, so the agent cannot
+  refuse either there (threat model R-18; #137).
+
 ## 6. Request
 
 A request is an A2A `Message` with `role` `ROLE_USER`, the extension
@@ -289,10 +384,13 @@ A request is an A2A `Message` with `role` `ROLE_USER`, the extension
 |---|---|---|
 | `type` | yes | Request type from the registry below. |
 | `project` | yes | The project scope the requester is asking about. A claim, not an authority. |
-| `createdAt` | yes | RFC 3339 UTC time. |
-| `expiresAt` | yes | RFC 3339 UTC time after which the request MUST NOT be processed. |
+| `createdAt` | yes | Wire time (5.1). |
+| `expiresAt` | yes | Wire time (5.1) after which the request MUST NOT be processed. |
 
-`messageId` is the request ID. `parts` carries the question as text.
+`messageId` is the request ID. `parts` carries the question as text, within the limits
+of 5.1. `role` MUST be exactly `ROLE_USER`; a request with another role, or none, is
+malformed (8.2) and gets the uniform refusal. The role is a format rule: it says nothing
+about who sent the request (E1).
 
 Request types in 0.1:
 
@@ -353,9 +451,9 @@ This is the local contract for #5; only the parts marked "sent" leave the machin
 | `id` | yes | no | Local identifier. |
 | `project` | yes | yes, in provenance | Exactly one project scope. |
 | `answers` | yes | no | The request types (section 6) this fact may be used to answer. A non-empty list of registered types. |
-| `statement` | yes | only as reply text | The fact. |
-| `provenance.source` | yes | yes | Owner-chosen reference to the record the fact came from. A reference, never content; choose labels that are safe to disclose. |
-| `provenance.recordedAt` | yes | yes | RFC 3339 UTC time the source recorded it. |
+| `statement` | yes | only as reply text | The fact. At most 4000 characters (5.1). |
+| `provenance.source` | yes | yes | Owner-chosen reference to the record the fact came from. A reference, never content; choose labels that are safe to disclose. At most 128 characters. |
+| `provenance.recordedAt` | yes | yes | RFC 3339 time the source recorded it, with any offset in the fact file. Sent as a wire time in UTC (5.1). |
 | `synonyms` | no | no | Other wordings a question may use for this fact. |
 | `reviewed` | no | no | `true` when the owner has checked the fact. |
 
@@ -440,7 +538,7 @@ A reply is an A2A `Task` ([example](examples/reply.json),
 
 | `outcome` | `status.state` | Content |
 |---|---|---|
-| `answer` | `TASK_STATE_COMPLETED` | One artifact with an `artifactId`, text parts, and `provenance` (list of `source`, `project`, `recordedAt`) in the artifact's extension metadata. |
+| `answer` | `TASK_STATE_COMPLETED` | One artifact with an `artifactId`, text parts, and `provenance` (list of `source`, `project`, `recordedAt`, one entry per part) in the artifact's extension metadata, within the limits of 5.1. An `answer` that is not is dropped, never answered and never accepted. |
 | `no-facts` | `TASK_STATE_COMPLETED` | No artifact. The project is in scope for this peer and holds nothing that answers. |
 | `refused` | `TASK_STATE_REJECTED` | No artifact, no reason, no other field. |
 | `unsupported` | `TASK_STATE_REJECTED` | Version, kind or extension not supported (E2). |
