@@ -234,6 +234,8 @@ cd ~/agent-inbox
 cp ~/aip-pilot/docs/spec/v0.1/examples/templates.json .
 ```
 
+`ls templates.json` now lists it.
+
 If it lists the file, keep it: it is yours. Then, below, grant one of your own templates
 instead of `delivery-date`.
 
@@ -247,7 +249,8 @@ agent-inbox --dir . run --agent
 It says `no isolation: the agent runs as you and can read everything you can`, and names
 its agent endpoint with the number of templates it read. Keep this terminal open.
 
-**Connect Claude Code.** In the terminal of steps 3 and 4:
+**Connect Claude Code.** In the terminal of steps 3 and 4 (or a new one, after its
+`export PATH=…` line):
 
 ```
 cd ~/agent-inbox
@@ -260,7 +263,8 @@ that a model can use it. It then says
 what connecting gives and how to undo it, and prints one line that starts with
 `claude mcp add`. In the same terminal, `cd` to the folder of a project where you use Claude
 Code, then copy that line from this terminal and run it. It is long, because it names the
-program and the socket in full: never pass it through chat or email, which can break it.
+program and the socket in full: never pass it through chat or email, which can break it. It
+worked when Claude Code prints `✔ Added stdio MCP server agent-inbox`.
 
 **Give your agent a grant.** In your inbox's terminal, for example 60 minutes and at most 3
 questions with the `delivery-date` template:
@@ -272,17 +276,25 @@ grant pairing-0001 60 3 delivery-date
 It asks what the grant is for, shows everything it allows, and makes it only if you answer
 `yes`.
 
-**Ask.** Start Claude Code in that project folder. Ask it to list its inbox grants, then to
-ask the other person's inbox through one. Your inbox's terminal shows one line for the
-question and one for the answer. Until the other person adds a rule for that kind of
-question, the answer is a refusal: that is expected, and it shows the path works.
+**Ask.** Start Claude Code in that project folder. If it asks whether you trust the folder,
+note that its first choice is to exit: choose the one that trusts it. Ask it to list its
+inbox grants, then to ask the other person's inbox through one. Your inbox's terminal shows
+one line for the question and one for the answer. The answer is the other person's, or a
+refusal if they have no rule for that kind of question yet: either shows the path works.
 
-**With Codex instead:** run `agent-inbox --dir . connect codex --user-wide`. Codex then
-loads the connection in every Codex session of yours, and its add command **replaces** a
-server of the same name. It prints the lookup and the add as two separate commands. Run the
-lookup, `codex mcp get agent-inbox`, first, and decide on anything it shows before you run
-the add. A lookup that fails does not prove there is no such server: the add can still
-replace one.
+**With Codex instead**, in your inbox's folder:
+
+```
+cd ~/agent-inbox
+agent-inbox --dir . connect codex --user-wide
+```
+
+Codex then loads the connection in every Codex session of yours, and its add command
+**replaces** a server of the same name. It prints the lookup and the add as two separate
+commands. Run the lookup, `codex mcp get agent-inbox`, first, and decide on anything it
+shows before you run the add. `No MCP server named 'agent-inbox' found` means Codex has
+none. Any other error means you don't know yet: a lookup that fails does not prove there is
+no such server, and the add can still replace one.
 
 **To undo it**, there are two separate things:
 
@@ -331,16 +343,18 @@ else's file.
 | `awaiting-room` in `status` | Your inbox has not been started since pairing: start it (step 5). |
 | `agent-inbox: command not found` | Run the `export PATH=…` line (step 1) in this terminal. |
 | `connect: your inbox's agent endpoint did not answer` | Read the reason it prints after it. Most often your inbox is not running with `--agent`: start it (step 6). The lines it prints are instructions only. |
-| `connect: a harness should not keep this program's path` | Read the reason it prints. If it shows how to install a private copy, run those lines; otherwise ask the operator. |
+| `connect: a harness should not keep this program's path` | Read the reason it prints. If it shows how to install a private copy, run those lines, and from then on use `~/.local/bin/agent-inbox` for `connect`. If it then names `~/.local/bin` itself, run `chmod go-w ~/.local/bin` and try again. Otherwise ask the operator. |
 
 ## When you are finished
 
 Stop your inbox (type `quit` in its terminal; it prints `agent-inbox stopped.`) and the
-tunnel (Ctrl-C in its terminal). If you connected your agent, undo that as step 6 says. This page installed nothing outside the folders you made,
-and never changed your SSH configuration or keys. To remove what you made, delete those folders yourself, only
-the ones you made in this run: the project folder (`~/aip-pilot`), your inbox (the folder
-`setup` printed), and the practice inbox, if you made one. Deleting a file is not secure
-erasure.
+tunnel (Ctrl-C in its terminal). If you connected your agent, undo that as step 6 says.
+Apart from a private copy at `~/.local/bin/agent-inbox`, if `connect` asked you to make one,
+this page installed nothing outside the folders you made, and never changed your SSH
+configuration or keys. To remove what you made, delete those yourself, only the ones you
+made in this run: the project folder (`~/aip-pilot`), your inbox (the folder `setup`
+printed), the practice inbox if you made one, and that private copy. Deleting a file is not
+secure erasure.
 
 ## For the relay's operator
 
