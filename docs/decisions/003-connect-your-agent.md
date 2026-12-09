@@ -1,8 +1,10 @@
 # Decision 003: connecting a person's coding agent
 
-Status: **proposed**. Design before code, for review by review-security (what the bridge
-exposes, how secrets reach it, what an agent can trigger) and the Product Lead. It lands
-after the v0.1.0 tag. Synthetic data only.
+Status: **agreed, and built in #170.** The design was reviewed before any code by
+review-security (what the bridge exposes, how secrets reach it, what an agent can trigger),
+which gave it a GO at 86b4e6ba, and by the Product Lead. Sections 1 to 7 are the design as
+agreed; section 8 lists where the code differs, each change made in #170's review.
+Synthetic data only.
 
 ## 1. The problem
 
@@ -246,3 +248,26 @@ rules and facts (section 5).
    quoting, the check against a live and a missing endpoint) and `docs/cli.md`.
 3. PR 2: the guide's section "6. Connect your agent" (build-web owns the guide; I supply
    the exact lines), then an evaluation by a fresh agent, like evaluation 006.
+
+## 8. As built (#170)
+
+- **Links.** `connect` resolves the program's path and prints that resolved path, so the
+  harness's configuration holds no link at all. The check refuses a link anywhere in the
+  path, instead of judging each link by its target and its parent.
+- **The path check is one walk.** From `/` down, each directory is opened through the one
+  above it (`openat`, `O_NOFOLLOW`, non-blocking) and checked through its own descriptor;
+  the file is checked through its parent's. A special file (a pipe) is refused before it
+  is opened.
+- **The probe** connects without blocking and waits with `poll` for what is left of the
+  one 5-second budget, before every write and read; no socket option is set per step.
+  The size bound applies to the framed line before it is parsed. The success line says
+  only `connect: your inbox's agent endpoint answers.`: it shows that a process running
+  as the caller answered a grants listing, not which program it is.
+- **The advice after a refused path** (from evaluation 007, under umask 002):
+  - to install a private copy, given as one line that stops at the first failing step
+    and makes missing folders private from the start;
+  - given only when the home directory's whole path passes the same walk, and
+    `~/.local`, `~/.local/bin` and the copy are each missing or private;
+  - otherwise in words, with nothing to copy.
+- Evaluation 007 (build-web) ran Claude Code end to end: grants listed, one ask
+  answered. Codex was checked up to `codex mcp get`.
