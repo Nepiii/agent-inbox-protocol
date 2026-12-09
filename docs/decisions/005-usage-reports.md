@@ -18,7 +18,7 @@ follow a person.
 - No identifier for a person, an install, an inbox, an account, a peer or a relay.
 - The three sources (opt-in reports, site counts, relay counts) are never joined, with each
   other or with anything else.
-- What is published cannot single anyone out by itself: small numbers are suppressed or
+- What is published reduces the risk of disclosing anyone: small numbers are suppressed or
   rolled up (section 6). These are thresholds on submissions and requests, not on unique
   people, and they are not a privacy guarantee: one person can report twice, and a report
   can be bogus. No identifier is added to prevent that.
@@ -65,8 +65,9 @@ Version 1, and nothing else:
 }
 ```
 
-- `version`: the program's release version (`MAJOR.MINOR.PATCH`), or `dev` for a build from
-  source.
+- `version`: one of the project's published release versions, from a fixed list the
+  collector is configured with, or `dev` for a build from source. Any other version is counted
+  as `other`.
 - `platform`: one of `linux-x86_64`, `linux-aarch64`, `macos-arm64`.
 - `reached`: the steps this inbox has reached since counting began, from a fixed list, each
   at most once. No dates, no order, no times between them: measuring time would need an
@@ -97,11 +98,15 @@ rules, facts, templates, file paths, IP addresses, times, or any install or inbo
   the program's, no cookie and no token, follows no redirect and uses no proxy.
 - **What the Worker keeps:** it checks the body against version 1 before any write. It must
   be at most 2 KiB and exactly one JSON object with exactly these keys, no duplicate key, and
-  every value from its allowlist (the version pattern, the platform list, the step list, the
-  error-code list, the buckets). A body that fails any check is refused with a 400, writes
-  nothing, and is not logged. A valid one adds 1, atomically, to the current month's counter
-  for each value on its own (a step, an error code with its bucket, the version, the
-  platform). No combination is stored, and no report is kept. The Worker reads no IP address
+  every value from its allowlist (the configured version list, the platform list, the step
+  list, the error-code list, the buckets). A body that fails any check is refused with a 400, writes
+  nothing, and is not logged. - **Its counters are a fixed set.** Each period has a fixed, predeclared set of keys: one
+  submission total, and one counter for each allowed value (each step, each error code with
+  each bucket, each listed version, `dev`, `other`, each platform). No value from a report
+  can create a new key: a value outside the lists is refused, or, for a version, counted as
+  `other`. A valid report adds 1 to the submission total and to each of its counters in **one
+  transaction**, so a failed write leaves no partial count. No combination is stored, and no
+  report is kept. The Worker reads no IP address
   and no header.
 - **What Cloudflare may see and keep, outside the project's control:** Cloudflare ends TLS
   for the Worker. So it receives the JSON body as well as each request's IP address, time and
@@ -117,9 +122,10 @@ rules, facts, templates, file paths, IP addresses, times, or any install or inbo
 
 ## 4. Site counts
 
-- Counted by the Worker that serves the site: one counter per page per month. There is no
-  cookie, no script, no third party, and no IP address or referrer stored. The same gate as
-  in 3d applies.
+- Counted by the Worker that serves the site: one counter per page per month, for the pages
+  in a fixed table of the site's canonical paths (anything else is counted as `other`). There
+  is no cookie, no script, no third party, and no IP address or referrer stored. The same
+  gate as in 3d applies.
 - Cloudflare's own edge sees each request, as it already does for serving the site. The
   site's privacy note says so, before counting starts.
 
@@ -135,20 +141,29 @@ No per-account figure is computed or published. Participants are told before the
 
 ## 6. Publication rule
 
-- Only closed periods that do not overlap: whole months for reports and site counts, whole
-  rounds for the relay. There are no live counters, no drill-down, and no re-publication of a
-  period with a different split.
-- **Reports:** a month is published only if it has at least 20 valid submissions. A cell
-  under 5 is not shown; neither is any total, complement or difference that would let a
-  reader work it out. If too much would be hidden, the month is rolled up into its quarter
-  (which is announced in advance as the coarser period); otherwise it is not published.
-- **Site:** a page's count is shown only when it is at least 5 for the month; the rest are
-  summed as "other pages", if that sum is at least 5.
-- **Relay:** a round's totals are published only if the round had at least 5 accounts.
-- **Retention:** monthly counters are deleted 24 months after their period ends; the
-  published tables stay. Each table says how many submissions or requests it covers, and
-  that it is a self-selected sample of people who chose to report, not a measure of everyone
-  and not a conversion rate.
+Its aim is to reduce the risk of disclosing anyone, not to guarantee it.
+
+- **Closed periods only, chosen before anything is published.** For each quarter, it is
+  decided before its first table whether it is published by month or as one quarter, never
+  both. A quarter is never published if any of its months already was. There are no live
+  counters, no drill-down, and no re-publication of a period with a different split.
+- **Reports:** a period is published only if it has at least 20 valid submissions. A cell
+  under 5 is not shown. Neither is any total, complement or difference that would let a
+  reader work it out: if one hidden cell could be recovered from the total and the visible
+  cells, the total is not shown either, or a second cell is hidden. If too much would be
+  hidden for a month of a quarter chosen as monthly, that month is not published.
+- **Site:** a page's count is shown only when it is at least 5 for the period. The pages
+  under 5 are shown together as "other pages" only if their sum is at least 5. No all-pages
+  total is shown when it would reveal a hidden page's count.
+- **Relay:** a round's totals are published only if the round had at least 5 accounts, and
+  each figure (pairing rooms, messages) only if it is at least 5.
+- **Retention:** counters are deleted 24 months after their period ends; the published tables
+  stay.
+- **What each table says:** which population it covers (reports: a self-selected sample of
+  people who chose to report, not everyone and not a conversion rate; site: requests to the
+  site's pages, from anyone, including automated clients; relay: accounts on the project's
+  pilot relay in that round), and, where it does not reveal a suppressed cell, how many
+  submissions or requests it covers.
 
 ## 7. `agent-inbox feedback`
 
@@ -181,7 +196,14 @@ No per-account figure is computed or published. Participants are told before the
    - refusal without a terminal;
    - `--disable` erasing the file;
    - a failed counter write not affecting `run`.
-4. The Worker for reports and site counts: its allowlist and its atomic counters, then the
-   gate in 3d, reviewed with its Cloudflare configuration.
-5. The privacy note and the usage page, then the first period that meets section 6.
-6. `agent-inbox feedback`.
+4. The Worker for reports and site counts, built and verified in a **test configuration**,
+   with synthetic requests only. Tests cover its allowlists, that unknown values create no new
+   key, and that a report's counters are written in one transaction or not at all. Then the
+   gate in 3d, reviewed with the real Cloudflare configuration.
+5. **Disclosures before counting.** The privacy note and the reports' explainer are
+   published, with their account of project-kept data and Cloudflare's processing, before the
+   real collector accepts any report and before site requests are counted. Relay participants
+   are told before their round is counted. The real collector stays off until both the
+   disclosures and the configuration review are done.
+6. The usage page, then the first period that meets section 6.
+7. `agent-inbox feedback`.
