@@ -323,7 +323,7 @@ fn no_access_granted(path: &Path) -> Result<(), String> {
 /// macOS: the extended access-control list of the open file `fd` is absent or holds
 /// deny entries only (see [`no_access_granted`]).
 #[cfg(target_os = "macos")]
-fn only_denies(fd: &std::os::fd::OwnedFd) -> Result<(), &'static str> {
+pub(crate) fn only_denies(fd: &std::os::fd::OwnedFd) -> Result<(), &'static str> {
     use std::os::fd::AsRawFd;
     // The ABI of Apple's <sys/acl.h>: `acl_type_t` and `acl_tag_t` are C enums (int),
     // `acl_t` and `acl_entry_t` are pointers to opaque structures.
