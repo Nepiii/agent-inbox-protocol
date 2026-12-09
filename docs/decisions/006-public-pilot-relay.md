@@ -52,7 +52,7 @@ rules below, to another company.
     keep 7 days at most while it runs.
 
   The operator records each teardown, showing the provider's list with no project-controlled
-  pilot server, volume or snapshot left, and removes the DNS name. The provider may still keep its own records (billing, its network logs) on
+  pilot server, volume, snapshot or reserved address left, and removes the DNS name. The provider may still keep its own records (billing, its network logs) on
   its own terms; the card names the provider's policy once chosen. Destroying the server does
   not remove copies on the participants' own computers, or anything they kept.
 - **Abuse:** registration by token only, a rate limit per account, a size limit per message,
@@ -80,36 +80,70 @@ sessions outlive it; it belongs to teardown.) No pilot opens until the owner
 agrees, review-security has reviewed these receipts, and the participants have read what the
 operator can see and for how long.
 
-## B on Google Cloud: the owner's clicks
+## B on Google Cloud: the owner's steps
 
-This uses the Google Cloud account the owner already has, in a **new project of its own**, so
-that the relay shares no project, permissions or network with the team's machine
-(`lume-main`). About 15 minutes, all in the Google Cloud console and Cloudflare:
+This uses the Google Cloud account the owner already has, in a **new project of its own**. A
+project is a useful boundary, not proof of isolation, so step 2 checks it. Nothing here opens
+the relay to anyone: the server is reachable only by the operator over SSH until the launch
+gate.
 
-1. **A new project.** Console, the project list at the top, **New project**. Name:
-   `aip-pilot-relay`. **Create**, then switch to it.
-2. **Billing.** **Billing**, **Link a billing account**: the same account as `lume-main`.
-3. **Compute Engine.** Open **Compute Engine**; when asked, **Enable** the API.
-4. **The server.** **VM instances**, **Create instance**:
-   - name `aip-relay-1`; region `europe-west4`, zone `europe-west4-a`; machine type
-     `e2-small`;
-   - **OS and storage:** Debian 12, a 10 GB disk;
-   - **Data protection:** **No backups** (the console may preselect a backup or snapshot
-     schedule: change it);
-   - **Networking:** tick **Allow HTTPS traffic** and **Allow HTTP traffic** (HTTP is used only
-     to obtain the certificate);
-   - **Create**.
-5. **A fixed address.** **VPC network**, **IP addresses**: on the server's external address,
-   **Promote to static address**. Note the address.
-6. **The name.** In Cloudflare, the DNS of `agentinboxprotocol.com`: add an **A** record
+1. **A new project.** Console, the project list at the top, **New project**: name it
+   `aip-pilot-relay` and create it. Then **Billing**, **Link a billing account** (the same
+   account as `lume-main`; billing can be shared). Open **Compute Engine** once, and
+   **Enable** its API when asked.
+2. **Check that it stands alone.**
+   - **IAM & Admin**, **IAM**: only the owner's own account is listed, with no inherited
+     role from an organisation or folder.
+   - **VPC network**: there is no Shared VPC and no peering.
+
+   If either is not so, stop and tell the lead.
+3. **The server, from Cloud Shell** (the `>_` icon at the top of the console; nothing to
+   install). Paste this block. The first line sets the operator's fixed address, from the
+   lead's message:
+
+   ```
+   OPERATOR_IP=203.0.113.7
+   gcloud config set project aip-pilot-relay
+   gcloud compute networks create relay-net --subnet-mode=custom
+   gcloud compute networks subnets create relay-sub \
+     --network=relay-net --region=europe-west4 --range=10.80.0.0/24
+   gcloud compute firewall-rules create relay-ssh-operator \
+     --network=relay-net --allow=tcp:22 \
+     --source-ranges="$OPERATOR_IP/32" --target-tags=relay
+   gcloud compute addresses create relay-ip --region=europe-west4
+   gcloud compute instances create aip-relay-1 \
+     --zone=europe-west4-a --machine-type=e2-small \
+     --image-family=debian-12 --image-project=debian-cloud \
+     --boot-disk-size=10GB --subnet=relay-sub \
+     --address=relay-ip --tags=relay \
+     --no-service-account --no-scopes \
+     --metadata=block-project-ssh-keys=true
+   gcloud compute addresses describe relay-ip \
+     --region=europe-west4 --format='value(address)'
+   ```
+
+   It makes a network of its own, whose only rule lets SSH in from the operator's address.
+   There is no HTTP or HTTPS rule, no service account, no snapshot schedule and no backup.
+   The last line prints the server's address.
+4. **The name.** In Cloudflare, the DNS of `agentinboxprotocol.com`: add an **A** record
    `relay` pointing at that address, with **Proxy status: DNS only** (grey cloud). With the
    proxy on, Cloudflare would end TLS and see what option A shows.
-7. **The operator's access.** On the server's page, **Edit**, **SSH keys**, **Add item**: paste
-   the one-line public key the operator sends (public, not a secret). **Save**.
+5. **The operator's key.** **Compute Engine**, the server, **Edit**, **SSH keys**, **Add
+   item**: paste the one-line public key the operator sends (public, not a secret). **Save**.
 
-The operator then installs the pinned relay and its configuration, and records the receipts
-above. Nothing is open to participants until they are reviewed. Restricting SSH to the
-operator's address, or to Google's IAP range, is part of that configuration and of its review.
+The operator then installs the pinned relay and its configuration, and checks that SSH is
+refused from any other address. Only at the launch gate, after review, is HTTPS opened, with
+one firewall rule for port 443:
+
+- **The certificate:** issued by Let's Encrypt through the TLS-ALPN challenge on port 443
+  itself, and renewed the same way. Port 80 stays closed, and no DNS credential is put on the
+  server.
+- **Copied from the team's machine:** nothing but the pinned relay's public release and its
+  configuration; no credential of `lume-main` goes there.
+
+**Cost:** about $13 a month for the e2-small's compute in europe-west4 (a public listing, to
+confirm in the console). The disk, the static IPv4 address and the traffic add a few dollars.
+At teardown, the static address is released too.
 
 Elsewhere (option B on another provider): the same steps in that provider's console, with an
 account the owner opens there.
@@ -117,9 +151,9 @@ account the owner opens there.
 ## What is needed from the owner
 
 1. The decision: B, A, C, or not now.
-2. For B: the clicks above, on Google Cloud in a new project (about $13 a month), or the same
-   at another provider.
-3. The DNS record, `relay.agentinboxprotocol.com`, DNS only (step 6 above).
+2. For B: the steps above, on Google Cloud in a new project (about $13 a month in compute,
+   plus a few dollars), or the same at another provider.
+3. The DNS record, `relay.agentinboxprotocol.com`, DNS only (step 4 above).
 4. Who operates it day to day, and so holds the metadata. The proposal: the project's lead
    seat, with the owner able to see everything the operator sees.
 
