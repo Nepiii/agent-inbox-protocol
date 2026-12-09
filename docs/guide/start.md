@@ -277,7 +277,8 @@ It asks what the grant is for, shows everything it allows, and makes it only if 
 `yes`.
 
 **Ask.** Start Claude Code in that project folder. If it asks whether you trust the folder,
-note that its first choice is to exit: choose the one that trusts it. Ask it to list its
+note that its first choice is to exit. Trust it only if it is the project folder you meant,
+and you trust what is in it; otherwise exit. Ask it to list its
 inbox grants, then to ask the other person's inbox through one. Your inbox's terminal shows
 one line for the question and one for the answer. The answer is the other person's, or a
 refusal if they have no rule for that kind of question yet: either shows the path works.
@@ -343,7 +344,7 @@ else's file.
 | `awaiting-room` in `status` | Your inbox has not been started since pairing: start it (step 5). |
 | `agent-inbox: command not found` | Run the `export PATH=…` line (step 1) in this terminal. |
 | `connect: your inbox's agent endpoint did not answer` | Read the reason it prints after it. Most often your inbox is not running with `--agent`: start it (step 6). The lines it prints are instructions only. |
-| `connect: a harness should not keep this program's path` | Others may write to a folder the program is in. It prints one line that makes a private copy in `~/.local/bin` and connects with it: run that line. From then on, use `~/.local/bin/agent-inbox` for `connect`. If it says `This is already your private copy`, run the `chmod go-w` line it prints, then connect again with `~/.local/bin/agent-inbox` as it says. If it says `~/.local/bin cannot hold a private copy as it is`, ask the operator. |
+| `connect: a harness should not keep this program's path` | Read the reason it prints. If it prints a line that makes a private copy in `~/.local/bin`, run that line, and from then on use `~/.local/bin/agent-inbox` for `connect`. If it says `This is already your private copy` and prints a `chmod go-w` line, run that line, then connect again as it says. If it prints no command, ask the operator. |
 | `Your home directory is not one that only you can write in` | Others can write to your home folder or a folder above it, so `connect` gives no line to run. Ask the operator. |
 | `no inbox in this folder` | You are not in your inbox's folder: `cd ~/agent-inbox` (or the folder `setup` made), then run it again. |
 
