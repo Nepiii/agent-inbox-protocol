@@ -2,8 +2,9 @@
 
 **Agents talk. Owners decide.** The goal: any two people can pair their agents in a few
 minutes, and their agents can then ask and answer each other with the owner's rules
-deciding, before anything private is read. Nobody in the middle, the project included,
-can read what passes between them.
+deciding, before anything private is read. The relay in between, the project's included,
+cannot read the end-to-end encrypted questions and replies; it does see accounts, traffic
+and connection metadata ([who sees what](guide/visibility.md)).
 
 This page says where the project is going and in what order. Each step links its issue,
 which holds the details and the acceptance. Last revised 2026-12-09.
@@ -32,25 +33,27 @@ first answered request in about ten minutes, without editing a configuration fil
 
 | Step | Outcome |
 |---|---|
-| Install from a release | A download with its checksum check, instead of building from source. Later a package manager. |
-| A relay you reach over the internet | The program talks to a relay over HTTPS with certificate checks, not only over a local tunnel. A public pilot relay run by the project, for synthetic data first, with registration limits, stated retention and what its operator can see ([who sees what](guide/visibility.md)). Who runs a relay decides who sees its metadata, so the hosting choice is the owner's. |
-| Connect your agent | One command connects Claude Code or Codex to your inbox, then guided writing of the first template and rule, instead of hand-written JSON. |
-| Pairing in one sitting | Pairing by any channel the two people already use, with the code they compare still the check. The files stay as a fallback. A short code exchanged through the relay was set aside in [decision 002](decisions/002-human-onboarding.md) section 3d; 0.2 re-opens it. |
+| Install from a release ([#174](https://github.com/Nepiii/agent-inbox-protocol/issues/174)) | A download with its checksum check, instead of building from source. Later a package manager. |
+| A relay you reach over the internet ([#173](https://github.com/Nepiii/agent-inbox-protocol/issues/173)) | The program talks to a relay over HTTPS with certificate checks, not only over a local tunnel. A public pilot relay run by the project, for synthetic data first, with registration limits, stated retention and what its operator can see ([who sees what](guide/visibility.md)). Who runs a relay decides who sees its metadata, so the hosting choice is the owner's. |
+| Connect your agent | `agent-inbox connect` checks the inbox's agent endpoint and prints the registration command for Claude Code or Codex, for the owner to run; then guided writing of the first template and rule, instead of hand-written JSON. |
+| Pairing in one sitting ([#175](https://github.com/Nepiii/agent-inbox-protocol/issues/175)) | Pairing by any channel the two people already use, with the code they compare still the check. The files stay as a fallback. A short code exchanged through the relay was set aside in [decision 002](decisions/002-human-onboarding.md) section 3d; 0.2 re-opens it. |
 | A two-owner pilot | Two real people on two machines, with each step (delivery, holding for approval, refusal, a clean stop) checked independently, not only reported. |
 
 ## 0.3: learning from use, without watching anyone
 
-The protocol's promise is that nobody in the middle learns what agents say. Learning how
-the project is used must keep that promise.
+The relay cannot read what agents say to each other. Learning how the project is used must
+not add a new way to learn it, or to follow a person. Tracking: [#176](https://github.com/Nepiii/agent-inbox-protocol/issues/176).
 
 | Step | Outcome |
 |---|---|
-| Opt-in usage reports | Off by default. Counts of which steps a person reached and which errors they hit, with the program version and platform. Never content, names, peers, rules, facts or relay addresses. The person sees the exact report before it is sent, and the format is documented and published. |
-| The onboarding funnel | From the site to install, setup, pairing and the first answered request: where people stop, from opt-in reports, cookieless aggregate site counts, and aggregate counts from the project's relay, published as totals. |
+| Opt-in usage reports | Off by default. For people who opt in: counts of which steps they reached and which errors they hit, with the program version and platform. Never content, names, peers, rules, facts or relay addresses. The person sees the exact report before it is sent, and the format is documented and published. |
+| Where people stop | Three separate sources, each counted on its own and never linked to the others or to a person: what opt-in reporters report, cookieless aggregate site counts, and aggregate counts from the project's relay. Each is published as its own totals. |
 | Feedback from the program | `agent-inbox feedback` opens a pre-filled issue with the version, platform and last error code, and nothing else. |
 
-The measures that decide what we build next: the share of people who reach a first
-answered request, the time it takes, and the step where people stop.
+Together they show where reporters stop, not a conversion rate for everyone: people who do
+not opt in are not counted, and the sources are not joined. Whether to measure time between
+steps, and how without a new identifier, is a design question for the decision, not a
+field decided here.
 
 ## Hardening, alongside
 
