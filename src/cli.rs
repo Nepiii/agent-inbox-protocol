@@ -3508,6 +3508,11 @@ the terminal.
 For scripts and agent harnesses:
   init --relay <http://127.0.0.1:port> --user <name> [--device <ID>]
                                   makes an inbox without questions
+  init --relay <https://relay> --user <name> [--relay-ca <file> --relay-ca-sha256 <hex>]
+                                  the same with a relay over HTTPS; --relay-ca pins its
+                                  private CA, once its SHA-256 is confirmed
+  relay-ca replace <file> [--relay-ca-sha256 <hex>]
+                                  replaces that pinned CA (rotated); sends nothing
   bridge --socket <path> --owner-uid <n>
                                   the MCP bridge an agent harness starts (no --dir;
                                   synthetic data only, no isolation)

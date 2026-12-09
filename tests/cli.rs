@@ -493,27 +493,70 @@ fn the_stored_content_control_needs_the_database_not_the_log() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A listener that accepts connections and never answers: if the program contacts
-/// this "relay", the test sees the connection.
-fn silent_relay() -> (std::net::TcpListener, String) {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.set_nonblocking(true).unwrap();
-    let url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
-    (listener, url)
+/// A relay front on 127.0.0.1: it forwards to `relay` until it is made silent, and then
+/// accepts connections and answers none, counting them. The inbox stays bound to one
+/// origin, as Decision 004's binding requires (a config.json pointed elsewhere is refused
+/// before anything is sent), while the test controls whether that origin answers.
+struct Front {
+    base: String,
+    silent: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    seen: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
 
-fn contacted(listener: &std::net::TcpListener) -> bool {
-    std::thread::sleep(Duration::from_millis(300));
-    listener.accept().is_ok()
-}
+impl Front {
+    fn start(relay: &str) -> Self {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let upstream = relay.strip_prefix("http://").unwrap().to_owned();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let silent = std::sync::Arc::new(AtomicBool::new(false));
+        let seen = std::sync::Arc::new(AtomicUsize::new(0));
+        let (quiet, count) = (silent.clone(), seen.clone());
+        std::thread::spawn(move || {
+            let mut held = Vec::new();
+            for stream in listener.incoming() {
+                let Ok(client) = stream else { continue };
+                if quiet.load(Ordering::SeqCst) {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    held.push(client);
+                    continue;
+                }
+                let Ok(server) = std::net::TcpStream::connect(&upstream) else {
+                    continue;
+                };
+                for (mut from, mut to) in [
+                    (client.try_clone().unwrap(), server.try_clone().unwrap()),
+                    (server, client),
+                ] {
+                    std::thread::spawn(move || {
+                        let _ = std::io::copy(&mut from, &mut to);
+                        let _ = to.shutdown(std::net::Shutdown::Both);
+                    });
+                }
+            }
+        });
+        Self { base, silent, seen }
+    }
 
-/// Point an initialised owner directory at another relay (config.json is not secret).
-fn point_at(dir: &Path, relay: &str) {
-    let path = dir.join("config.json");
-    let mut config: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-    config["relay"] = json!(relay);
-    std::fs::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();
+    fn silence(&self) {
+        self.silent.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn forward(&self) {
+        self.silent
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn seen(&self) -> usize {
+        self.seen.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Whether a connection came in the next 300 ms (while silent).
+    fn contacted(&self) -> bool {
+        let before = self.seen();
+        std::thread::sleep(Duration::from_millis(300));
+        self.seen() > before
+    }
 }
 
 /// The program refuses a directory it must not use before it reads its files or asks
@@ -522,21 +565,21 @@ fn point_at(dir: &Path, relay: &str) {
 /// happens even when the login fails.
 #[tokio::test(flavor = "multi_thread")]
 async fn nothing_is_asked_of_the_relay_before_the_store_is_checked_locked_and_cleaned() {
-    let relay = &relay().base;
+    let front = Front::start(&relay().base);
     let root = scratch("cli-startup");
     let dir = root.join("owner");
     let owner = Fixed::new("startup");
     cli::init(
         &dir,
-        relay,
+        &front.base,
         &format!("cli-startup-{}", std::process::id()),
         "STARTDEVICE",
         &mut &owner,
     )
     .await
     .unwrap();
-    let (listener, silent) = silent_relay();
-    point_at(&dir, &silent);
+    // The inbox's own relay now answers nothing, and counts what reaches it.
+    front.silence();
 
     // Positive control: a usable directory does contact the relay. The local phase
     // before that takes CPU-bound time of its own (opening the store derives its key
@@ -557,7 +600,7 @@ async fn nothing_is_asked_of_the_relay_before_the_store_is_checked_locked_and_cl
                 ),
                 () = tokio::time::sleep(Duration::from_millis(50)) => {}
             }
-            if listener.accept().is_ok() {
+            if front.seen() > 0 {
                 break true;
             }
             if started.elapsed() > Duration::from_secs(60) {
@@ -570,8 +613,8 @@ async fn nothing_is_asked_of_the_relay_before_the_store_is_checked_locked_and_cl
         "positive control: the relay was not contacted within {:?}",
         started.elapsed()
     );
+    // The attempt is dropped; let any connection it had started arrive and be counted.
     std::thread::sleep(Duration::from_millis(300));
-    while listener.accept().is_ok() {}
 
     // A directory others can enter.
     #[cfg(unix)]
@@ -580,7 +623,7 @@ async fn nothing_is_asked_of_the_relay_before_the_store_is_checked_locked_and_cl
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o770)).unwrap();
         let refused = cli::pair_invite(&dir, 10, &mut &owner).await;
         assert!(matches!(&refused, Err(Failure(why, _)) if why.contains("must be mode 700")));
-        assert!(!contacted(&listener), "an unsafe store led to a relay call");
+        assert!(!front.contacted(), "an unsafe store led to a relay call");
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
 
@@ -592,11 +635,11 @@ async fn nothing_is_asked_of_the_relay_before_the_store_is_checked_locked_and_cl
     ] {
         assert!(matches!(&refused, Err(Failure(why, _)) if why.contains("already open")));
     }
-    assert!(!contacted(&listener), "a store in use led to a relay call");
+    assert!(!front.contacted(), "a store in use led to a relay call");
     drop(holder);
 
     // Due ciphertext is deleted before the login, which here fails.
-    point_at(&dir, relay);
+    front.forward();
     let past = time::OffsetDateTime::now_utc() - time::Duration::minutes(1);
     agent_inbox::agent::plant_stored_ciphertext(&dir, &owner.passphrase, "pairing-0001", past)
         .await
@@ -619,17 +662,17 @@ async fn nothing_is_asked_of_the_relay_before_the_store_is_checked_locked_and_cl
 /// but the expired entry is gone from the store, and no relay was contacted.
 #[tokio::test(flavor = "multi_thread")]
 async fn due_ciphertext_is_deleted_even_when_the_owner_files_are_broken() {
-    let relay = &relay().base;
     let root = scratch("cli-broken-files");
     let owner = Fixed::new("broken");
     for (n, breakage) in ["malformed rules", "missing markers"]
         .into_iter()
         .enumerate()
     {
+        let front = Front::start(&relay().base);
         let dir = root.join(format!("owner-{n}"));
         cli::init(
             &dir,
-            relay,
+            &front.base,
             &format!("cli-broken-{n}-{}", std::process::id()),
             "BROKENDEVICE",
             &mut &owner,
@@ -646,8 +689,7 @@ async fn due_ciphertext_is_deleted_even_when_the_owner_files_are_broken() {
             "malformed rules" => std::fs::write(dir.join("rules.json"), b"{ not json").unwrap(),
             _ => std::fs::remove_file(dir.join("markers.json")).unwrap(),
         }
-        let (listener, silent) = silent_relay();
-        point_at(&dir, &silent);
+        front.silence();
         let ran = cli::run(&dir, &mut &owner, &b""[..], Screen::default()).await;
         assert!(ran.is_err(), "{breakage}: ran with broken files");
         assert_eq!(
@@ -655,7 +697,13 @@ async fn due_ciphertext_is_deleted_even_when_the_owner_files_are_broken() {
             0,
             "{breakage}: due ciphertext kept"
         );
-        assert!(!contacted(&listener), "{breakage}: the relay was contacted");
+        assert!(!front.contacted(), "{breakage}: the relay was contacted");
+        assert_eq!(front.seen(), 0, "{breakage}: the relay was contacted");
+        let why = ran.err().map(|e| e.0).unwrap_or_default();
+        assert!(
+            !why.contains("nothing was sent"),
+            "{breakage}: refused by the binding: {why}"
+        );
     }
 }
 
@@ -677,13 +725,13 @@ impl Secrets for &PassphraseOnly {
 /// no relay was contacted.
 #[tokio::test(flavor = "multi_thread")]
 async fn due_ciphertext_is_deleted_with_the_passphrase_alone() {
-    let relay = &relay().base;
+    let front = Front::start(&relay().base);
     let root = scratch("cli-passphrase-only");
     let dir = root.join("owner");
     let owner = Fixed::new("passphrase-only");
     cli::init(
         &dir,
-        relay,
+        &front.base,
         &format!("cli-ponly-{}", std::process::id()),
         "PONLYDEVICE",
         &mut &owner,
@@ -696,8 +744,7 @@ async fn due_ciphertext_is_deleted_with_the_passphrase_alone() {
         .unwrap();
     let stored = || agent_inbox::agent::stored_ciphertext_in(&dir, &owner.passphrase);
     assert_eq!(stored().await.unwrap(), 1, "positive control");
-    let (listener, silent) = silent_relay();
-    point_at(&dir, &silent);
+    front.silence();
     let only = PassphraseOnly(owner.passphrase.clone());
     for attempt in ["run", "pair invite"] {
         let failed = match attempt {
@@ -714,7 +761,8 @@ async fn due_ciphertext_is_deleted_with_the_passphrase_alone() {
         0,
         "due ciphertext kept without the relay password"
     );
-    assert!(!contacted(&listener), "the relay was contacted");
+    assert!(!front.contacted(), "the relay was contacted");
+    assert_eq!(front.seen(), 0, "the relay was contacted");
 }
 
 /// A user name the relay already has is refused in words at `init`: what happened and
