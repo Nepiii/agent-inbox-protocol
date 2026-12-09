@@ -24,7 +24,7 @@ So the choice of host decides who holds all of that.
 
 | | A. The team's VM, behind a Cloudflare Tunnel | **B. A separate small server, run by the project** | C. A managed Matrix host |
 |---|---|---|---|
-| Cost | None extra | About €6 a month (a small EU cloud server; price confirmed at order) | From about $5 a month (a 2023 price; to confirm) |
+| Cost | None extra | On Google Cloud, which the owner already uses: about $13 a month (e2-small in europe-west4; e2-micro about $7). Elsewhere: about €6 a month (a small EU server). Prices from public listings, to confirm at order | From about $5 a month (a 2023 price; to confirm) |
 | Who can see what the endpoint handles in clear | The project; **and Cloudflare**, which ends TLS at its edge | The project, which runs the endpoint; and the cloud provider, which can have privileged access to the machine, its disks and its memory | The hosting company, on its own terms |
 | The relay | The pinned relay version the tests use | The pinned relay version the tests use, with TLS on the server itself; its public configuration has not been exercised yet | The company's server software and settings, not ours |
 | Risk | A public entry point on the machine where the team's agents and credentials are | Isolated: the server holds nothing but the pilot relay | Retention, registration and logs set by someone else |
@@ -80,12 +80,46 @@ sessions outlive it; it belongs to teardown.) No pilot opens until the owner
 agrees, review-security has reviewed these receipts, and the participants have read what the
 operator can see and for how long.
 
+## B on Google Cloud: the owner's clicks
+
+This uses the Google Cloud account the owner already has, in a **new project of its own**, so
+that the relay shares no project, permissions or network with the team's machine
+(`lume-main`). About 15 minutes, all in the Google Cloud console and Cloudflare:
+
+1. **A new project.** Console, the project list at the top, **New project**. Name:
+   `aip-pilot-relay`. **Create**, then switch to it.
+2. **Billing.** **Billing**, **Link a billing account**: the same account as `lume-main`.
+3. **Compute Engine.** Open **Compute Engine**; when asked, **Enable** the API.
+4. **The server.** **VM instances**, **Create instance**:
+   - name `aip-relay-1`; region `europe-west4`, zone `europe-west4-a`; machine type
+     `e2-small`;
+   - **OS and storage:** Debian 12, a 10 GB disk;
+   - **Data protection:** **No backups** (the console may preselect a backup or snapshot
+     schedule: change it);
+   - **Networking:** tick **Allow HTTPS traffic** and **Allow HTTP traffic** (HTTP is used only
+     to obtain the certificate);
+   - **Create**.
+5. **A fixed address.** **VPC network**, **IP addresses**: on the server's external address,
+   **Promote to static address**. Note the address.
+6. **The name.** In Cloudflare, the DNS of `agentinboxprotocol.com`: add an **A** record
+   `relay` pointing at that address, with **Proxy status: DNS only** (grey cloud). With the
+   proxy on, Cloudflare would end TLS and see what option A shows.
+7. **The operator's access.** On the server's page, **Edit**, **SSH keys**, **Add item**: paste
+   the one-line public key the operator sends (public, not a secret). **Save**.
+
+The operator then installs the pinned relay and its configuration, and records the receipts
+above. Nothing is open to participants until they are reviewed. Restricting SSH to the
+operator's address, or to Google's IAP range, is part of that configuration and of its review.
+
+Elsewhere (option B on another provider): the same steps in that provider's console, with an
+account the owner opens there.
+
 ## What is needed from the owner
 
 1. The decision: B, A, C, or not now.
-2. For B: an account at a cloud provider, which can be his existing one, and a server of the
-   smallest size in an EU region (about €6 a month).
-3. A DNS record, `relay.agentinboxprotocol.com`, pointing at that server.
+2. For B: the clicks above, on Google Cloud in a new project (about $13 a month), or the same
+   at another provider.
+3. The DNS record, `relay.agentinboxprotocol.com`, DNS only (step 6 above).
 4. Who operates it day to day, and so holds the metadata. The proposal: the project's lead
    seat, with the owner able to see everything the operator sees.
 
