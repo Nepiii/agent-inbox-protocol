@@ -51,13 +51,14 @@ rules below, to another company.
   - the server's own TLS, front-end and system logs go with it, and those logs are set to
     keep 7 days at most while it runs.
 
-  The operator records each teardown, showing the provider's list with no server, volume or
-  snapshot left. The provider may still keep its own records (billing, its network logs) on
+  The operator records each teardown, showing the provider's list with no project-controlled
+  pilot server, volume or snapshot left, and removes the DNS name. The provider may still keep its own records (billing, its network logs) on
   its own terms; the card names the provider's policy once chosen. Destroying the server does
   not remove copies on the participants' own computers, or anything they kept.
 - **Abuse:** registration by token only, a rate limit per account, a size limit per message,
   and the operator can remove an account. A pilot round can be stopped at any time.
-- **Shutdown:** stop the relay, delete its data, remove the DNS name, delete the server.
+- **Shutdown:** stop the relay, or block incoming connections at the server's firewall; then
+  the teardown above, which also removes the DNS name.
 - **What the pages say:** the threat model and [who sees what](../guide/visibility.md) name
   the operator and the 7-day and 30-day limits before anyone registers.
 
@@ -67,11 +68,15 @@ reviewed by review-security:
 - registration without a token, and any federated or public registration path, is refused;
 - the limits hold, before and after login;
 - disabling an account, and revoking its tokens, works at once;
-- a round teardown leaves nothing at the provider, as described above.
+- after a round teardown, no project-controlled pilot server, volume or snapshot remains at
+  the provider.
 
 If the pinned relay (Tuwunel 2.1.0) cannot do one of these, this section changes and comes
-back for review. During a pilot, the operator and the owner can each cut access at once (stop
-the relay, or remove the DNS name) and revoke any account. No pilot opens until the owner
+back for review. During a pilot, the operator and the owner can each cut access at once, by
+stopping the relay or by blocking incoming connections at the server's firewall, and can
+revoke any account. That is tested before launch too: new connections are refused and
+existing ones end. (Removing the DNS name is not a way to cut access, since caches and open
+sessions outlive it; it belongs to teardown.) No pilot opens until the owner
 agrees, review-security has reviewed these receipts, and the participants have read what the
 operator can see and for how long.
 
