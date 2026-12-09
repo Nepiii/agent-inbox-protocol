@@ -149,8 +149,27 @@ async fn command(args: &[String], secrets: EnvOrTerminal) -> Result<(), Failure>
             relay,
             user,
             device,
+            relay_ca,
+            relay_ca_sha256,
         } => {
-            let config = cli::init(&dir, &relay, &user, &device, &mut secrets).await?;
+            let config = match relay_ca {
+                None => cli::init(&dir, &relay, &user, &device, &mut secrets).await?,
+                Some(file) => {
+                    // The address first: a CA with plain HTTP is refused before the CA is read.
+                    let origin = agent_inbox::relay::Origin::parse(&relay).map_err(|why| {
+                        Failure::refused(format!("the relay address is not accepted: {why}"))
+                    })?;
+                    let trust = cli::confirmed_ca(
+                        &file,
+                        relay_ca_sha256.as_deref(),
+                        mode,
+                        &mut cli::ask_on_terminal,
+                    )?;
+                    let relay =
+                        agent_inbox::relay::Relay::new(origin, trust).map_err(Failure::refused)?;
+                    cli::init_relay(&dir, &relay, &user, &device, &mut secrets).await?
+                }
+            };
             if mode.json {
                 json(serde_json::json!({
                     "userId": config.user_id,
@@ -162,6 +181,23 @@ async fn command(args: &[String], secrets: EnvOrTerminal) -> Result<(), Failure>
                 println!(
                     "Its rules are in rules.json and its facts in facts.json, in that directory."
                 );
+            }
+        }
+        Invocation::RelayCaReplace {
+            file,
+            relay_ca_sha256,
+        } => {
+            let trust = cli::confirmed_ca(
+                &file,
+                relay_ca_sha256.as_deref(),
+                mode,
+                &mut cli::ask_on_terminal,
+            )?;
+            let sha256 = cli::replace_relay_ca(&dir, trust, &mut secrets).await?;
+            if mode.json {
+                json(serde_json::json!({ "relayCaSha256": sha256 }));
+            } else {
+                println!("relay-ca: replaced; this inbox now trusts the CA with SHA-256 {sha256}");
             }
         }
         Invocation::PairInvite { minutes, out } => {
