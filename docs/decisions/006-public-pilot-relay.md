@@ -88,58 +88,89 @@ the relay to anyone: the server is reachable only by the operator over SSH until
 gate.
 
 1. **A new project.** Console, the project list at the top, **New project**: name it
-   `aip-pilot-relay` and create it. Then **Billing**, **Link a billing account** (the same
-   account as `lume-main`; billing can be shared). Open **Compute Engine** once, and
+   `aip-pilot-relay`. Under the name, the console shows the **project ID** it will use (it may
+   add digits): note it. Create the project. Then **Billing**, **Link a billing account** (the
+   same account as `lume-main`; billing can be shared). Open **Compute Engine** once, and
    **Enable** its API when asked.
 2. **Check that it stands alone.**
-   - **IAM & Admin**, **IAM**: only the owner's own account is listed, with no inherited
-     role from an organisation or folder.
-   - **VPC network**: there is no Shared VPC and no peering.
+   - **IAM & Admin**, **IAM**: the owner's own account, and Google-managed service agents,
+     which enabling Compute Engine creates (their addresses end in
+     `gserviceaccount.com` and the list marks them as Google-managed). Nobody else, no group,
+     and no role inherited from an organisation or folder.
+   - **VPC network**: no Shared VPC and no peering.
 
    If either is not so, stop and tell the lead.
 3. **The server, from Cloud Shell** (the `>_` icon at the top of the console; nothing to
-   install). Paste this block. The first line sets the operator's fixed address, from the
-   lead's message:
+   install). Replace the two values on the first two lines, the project ID from step 1 and
+   the operator's fixed address from the lead's message, then paste the whole block. It runs
+   in a shell of its own, and stops at the first step that fails. It checks the project ID
+   before anything else, and names it in every command, so it changes nothing else, even in
+   a shell used for `lume-main`.
 
    ```
-   OPERATOR_IP=203.0.113.7
-   gcloud config set project aip-pilot-relay
-   gcloud compute networks create relay-net --subnet-mode=custom
-   gcloud compute networks subnets create relay-sub \
-     --network=relay-net --region=europe-west4 --range=10.80.0.0/24
+   (
+   PROJECT=REPLACE-with-the-project-id
+   OPERATOR_IP=REPLACE-with-the-operator-address
+   set -euo pipefail
+   [[ "$PROJECT" != REPLACE* && "$OPERATOR_IP" != REPLACE* ]]
+   [[ "$OPERATOR_IP" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]]
+   N=$(gcloud projects describe "$PROJECT" --format='value(name)')
+   [[ "$N" == aip-pilot-relay ]]
+   P=(--project="$PROJECT")
+   gcloud compute networks create relay-net "${P[@]}" \
+     --subnet-mode=custom
+   gcloud compute networks subnets create relay-sub "${P[@]}" \
+     --network=relay-net --region=europe-west4 \
+     --range=10.80.0.0/24
    gcloud compute firewall-rules create relay-ssh-operator \
-     --network=relay-net --allow=tcp:22 \
+     "${P[@]}" --network=relay-net --allow=tcp:22 \
      --source-ranges="$OPERATOR_IP/32" --target-tags=relay
-   gcloud compute addresses create relay-ip --region=europe-west4
-   gcloud compute instances create aip-relay-1 \
+   gcloud compute addresses create relay-ip "${P[@]}" \
+     --region=europe-west4
+   gcloud compute instances create aip-relay-1 "${P[@]}" \
      --zone=europe-west4-a --machine-type=e2-small \
      --image-family=debian-12 --image-project=debian-cloud \
      --boot-disk-size=10GB --subnet=relay-sub \
      --address=relay-ip --tags=relay \
      --no-service-account --no-scopes \
      --metadata=block-project-ssh-keys=true
-   gcloud compute addresses describe relay-ip \
+   gcloud compute addresses describe relay-ip "${P[@]}" \
      --region=europe-west4 --format='value(address)'
+   )
    ```
 
    It makes a network of its own, whose only rule lets SSH in from the operator's address.
    There is no HTTP or HTTPS rule, no service account, no snapshot schedule and no backup.
-   The last line prints the server's address.
+   If a value was not replaced, or the project ID is not that project's, it stops before
+   creating anything. The last line prints the server's address. The operator's address is
+   checked before this step: it must be the operator's fixed public address, not one that
+   can change.
 4. **The name.** In Cloudflare, the DNS of `agentinboxprotocol.com`: add an **A** record
    `relay` pointing at that address, with **Proxy status: DNS only** (grey cloud). With the
    proxy on, Cloudflare would end TLS and see what option A shows.
 5. **The operator's key.** **Compute Engine**, the server, **Edit**, **SSH keys**, **Add
    item**: paste the one-line public key the operator sends (public, not a secret). **Save**.
 
-The operator then installs the pinned relay and its configuration, and checks that SSH is
-refused from any other address. Only at the launch gate, after review, is HTTPS opened, with
-one firewall rule for port 443:
+**After the owner's steps, in order**, each step reviewed before the next:
 
-- **The certificate:** issued by Let's Encrypt through the TLS-ALPN challenge on port 443
-  itself, and renewed the same way. Port 80 stays closed, and no DNS credential is put on the
-  server.
-- **Copied from the team's machine:** nothing but the pinned relay's public release and its
-  configuration; no credential of `lume-main` goes there.
+1. **Commissioning, closed.** The operator installs the pinned relay, and Caddy as the TLS
+   front end (a pinned release, checked by its checksum), and its configuration. Port 443 is
+   still closed. The operator tests through SSH only, and checks that SSH is refused from any
+   other address.
+2. **The certificate, with the application still closed.** One firewall rule opens 443 to
+   all. Caddy answers there only the TLS-ALPN challenge of Let's Encrypt, and refuses every
+   other request except from the reviewer's and the operator's addresses. Its HTTP challenge
+   is turned off and port 80 stays closed. Issuance is checked, and that the relay does not
+   answer from any other address.
+3. **Verification.** The reviewer reaches the relay over HTTPS from the allowed address and
+   records the receipts listed above.
+4. **Opening.** Only after the receipts are approved, and the owner agrees, does Caddy stop
+   refusing other addresses. Renewal uses the same TLS-ALPN challenge on 443, checked once
+   before the first renewal is due, with port 80 still closed.
+
+Nothing is copied from the team's machine but the pinned public releases and the
+configuration; no credential of `lume-main` goes there. There is no DNS credential on the
+server.
 
 **Cost:** about $13 a month for the e2-small's compute in europe-west4 (a public listing, to
 confirm in the console). The disk, the static IPv4 address and the traffic add a few dollars.
