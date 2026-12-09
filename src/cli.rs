@@ -659,6 +659,9 @@ pub fn confirmed_ca(
         return fail("the CA file is longer than one certificate can be");
     }
     let (der, sha256) = crate::relay::read_ca(&pem).map_err(Failure::refused)?;
+    // Validated as the pinned root it is to be, before it is confirmed or recorded.
+    crate::relay::check_anchor(&der)
+        .map_err(|why| Failure::refused(format!("{why}; nothing was changed")))?;
     let shown = crate::relay::hex(&sha256);
     match expected {
         Some(text) => {
@@ -4480,6 +4483,29 @@ mod tests {
             crate::relay::read_ca(pem_of(&long).as_bytes()).unwrap().0,
             long
         );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A CA file that is well-formed PEM but not a certificate the TLS library can take as
+    /// a trust anchor is refused before it is confirmed, even with its matching SHA-256.
+    #[test]
+    fn a_ca_that_is_not_a_trust_anchor_is_refused_before_anything() {
+        let dir = std::env::temp_dir().join(format!("aip-anchor-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("ca.pem");
+        let pem = pem_of(&[0x30, 0x03, 0x02, 0x01, 0x01]);
+        std::fs::write(&file, &pem).unwrap();
+        let (_, sha) = crate::relay::read_ca(pem.as_bytes()).unwrap();
+        let mut never = |_: &str| -> std::io::Result<String> { panic!("asked for a bad CA") };
+        let e = confirmed_ca(
+            &file,
+            Some(&crate::relay::hex(&sha)),
+            Mode::default(),
+            &mut never,
+        )
+        .unwrap_err();
+        assert!(e.0.contains("cannot be used as a trust anchor"), "{}", e.0);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -247,6 +247,19 @@ impl Relay {
     }
 }
 
+/// Whether `der` is usable as the one pinned root: the client a pinned relay would use is
+/// built with it as its only root (`tls_certs_only`), so a certificate the TLS library
+/// cannot take as a trust anchor is refused here, before anything is recorded.
+pub fn check_anchor(der: &[u8]) -> Result<(), &'static str> {
+    let certificate = reqwest::Certificate::from_der(der)
+        .map_err(|_| "the CA file's certificate cannot be used as a trust anchor")?;
+    reqwest::Client::builder()
+        .tls_certs_only([certificate])
+        .build()
+        .map(drop)
+        .map_err(|_| "the CA file's certificate cannot be used as a trust anchor")
+}
+
 /// Reads a pinned CA: exactly one PEM certificate (only whitespace around it), decoded
 /// strictly. Returns its DER bytes and their SHA-256.
 pub fn read_ca(pem: &[u8]) -> Result<(Vec<u8>, [u8; 32]), &'static str> {

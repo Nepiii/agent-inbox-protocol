@@ -423,6 +423,40 @@ async fn a_relay_over_https() {
     let session = cli::Session::open(&dir_a, &mut &alice).await.unwrap();
     session.close().await;
 
+    // A replacement CA that is well-formed PEM, with its own matching SHA-256, but not a
+    // certificate TLS can take as a trust anchor: refused before anything is written, and
+    // the inbox keeps its record, config.json and CA, and still works.
+    let bad = root.join("bad-ca.pem");
+    std::fs::write(
+        &bad,
+        "-----BEGIN CERTIFICATE-----\nMAMCAQE=\n-----END CERTIFICATE-----\n",
+    )
+    .unwrap();
+    let (_, bad_sha) = read_ca(&std::fs::read(&bad).unwrap()).unwrap();
+    let before = (
+        std::fs::read(dir_a.join("config.json")).unwrap(),
+        std::fs::read(dir_a.join("relay-ca.pem")).unwrap(),
+    );
+    let mut never = |_: &str| -> std::io::Result<String> { panic!("asked about a bad CA") };
+    let e = cli::confirmed_ca(
+        &bad,
+        Some(&agent_inbox::relay::hex(&bad_sha)),
+        cli::Mode::default(),
+        &mut never,
+    )
+    .unwrap_err();
+    assert!(e.0.contains("trust anchor"), "{}", e.0);
+    assert_eq!(
+        before,
+        (
+            std::fs::read(dir_a.join("config.json")).unwrap(),
+            std::fs::read(dir_a.join("relay-ca.pem")).unwrap(),
+        )
+    );
+    assert!(!dir_a.join("relay-ca.pem.new").exists());
+    let session = cli::Session::open(&dir_a, &mut &alice).await.unwrap();
+    session.close().await;
+
     // A redirect to another origin is not followed.
     let (port, count) = counting();
     let redirecting = Front::start(
