@@ -1151,6 +1151,180 @@ pub fn printed_folder(dir: &Path, cwd: &Path) -> PathBuf {
     absolute(dir, cwd).components().collect()
 }
 
+/// The directory inside the inbox folder that `run --agent` serves its agent endpoint in
+/// (Decision 003).
+pub const AGENT_DIR: &str = "agent";
+
+/// `connect claude|codex` (Decision 003): the lines to print, and whether the endpoint
+/// answered. It checks the inbox, the program's own path (refused, with nothing to copy,
+/// when a harness should not keep it) and the endpoint in `<inbox>/agent`; it writes no
+/// harness configuration and runs no harness.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub fn connect(
+    dir: &Path,
+    harness: &str,
+    user_wide: bool,
+    program: &Path,
+    me: u32,
+) -> Result<(Vec<String>, bool), Failure> {
+    use crate::connect::{self, Harness, Probe};
+    let harness = Harness::parse(harness)
+        .ok_or_else(|| Failure::refused("connect needs the harness: claude or codex"))?;
+    if harness == Harness::Codex && !user_wide {
+        return fail(
+            "connect codex: the tested codex mcp add registers the bridge for every Codex \
+             session of yours (user-wide), and replaces a server of the same name. Nothing \
+             was printed to run. If you want it user-wide, run: \
+             agent-inbox --dir . connect codex --user-wide",
+        );
+    }
+    if !dir.join("config.json").is_file() {
+        return fail(format!(
+            "no inbox in this folder ({}): cd to your inbox's folder, or create one with setup",
+            inert(&dir.to_string_lossy())
+        ));
+    }
+    let inbox = std::fs::canonicalize(dir).map_err(|e| {
+        Failure::refused(format!(
+            "the inbox folder cannot be resolved ({})",
+            e.kind()
+        ))
+    })?;
+    let socket = crate::endpoint::socket_path(&inbox.join(AGENT_DIR)).map_err(|why| {
+        Failure::refused(format!(
+            "the agent endpoint in this inbox folder does not fit a socket address: {why}"
+        ))
+    })?;
+    let socket_word = shell_word(&socket).ok_or_else(|| {
+        Failure::refused("the inbox folder's path cannot be printed as a command safely")
+    })?;
+    let program = std::fs::canonicalize(program).map_err(|e| {
+        Failure::refused(format!(
+            "the program's own path cannot be resolved ({})",
+            e.kind()
+        ))
+    })?;
+    if let Err(unsafe_) = connect::check_program(&program, me) {
+        let mut text = format!(
+            "connect: a harness should not keep this program's path: {}: {}. Nothing was printed to run.",
+            inert(&unsafe_.at.to_string_lossy()),
+            unsafe_.why
+        );
+        let home = std::env::var_os("HOME").and_then(|h| std::fs::canonicalize(h).ok());
+        // The home directory and every directory above it, as the program's path is
+        // checked: a line to copy is given only below a home that only the caller (or root)
+        // may write in.
+        let home_trust = home
+            .as_deref()
+            .map(|home| connect::check_directory(home, me));
+        // The part that failed, as it is now: the caller's own, and not a link.
+        let at_is_mine = std::fs::symlink_metadata(&unsafe_.at).is_ok_and(|m| {
+            !m.file_type().is_symlink() && std::os::unix::fs::MetadataExt::uid(&m) == me
+        });
+        // Where the advised copy would go, read (never changed) before anything is advised.
+        let destination = home.as_deref().map(|home| {
+            let local = home.join(".local");
+            [
+                connect::dir_spot(&local, me),
+                connect::dir_spot(&local.join("bin"), me),
+                connect::file_spot(&local.join("bin/agent-inbox"), me),
+            ]
+        });
+        let again = match harness {
+            Harness::Claude => "claude",
+            Harness::Codex => "codex --user-wide",
+        };
+        if let Some(advice) = private_copy_advice(
+            &program,
+            &unsafe_,
+            home.as_deref(),
+            home_trust.as_ref(),
+            at_is_mine,
+            destination,
+            again,
+        ) {
+            text.push('\n');
+            text.push_str(&advice);
+        }
+        return fail(text);
+    }
+    let program_word = shell_word(&program).ok_or_else(|| {
+        Failure::refused("the program's path cannot be printed as a command safely")
+    })?;
+    let found = connect::probe(&socket, me, connect::PROBE_BUDGET);
+    let answered = found == Probe::Answers;
+    let lines = connect::lines(harness, user_wide, &program_word, &socket_word, me, &found)
+        .ok_or_else(|| Failure::refused("connect codex needs --user-wide"))?;
+    Ok((lines, answered))
+}
+
+/// What `connect` advises when the program's path is refused (evaluation 007):
+/// - to install a private copy in `~/.local/bin`, as one line that stops at the first step
+///   that fails: the folders are made only where they are missing, private from the start
+///   (umask 077, so umask 002 cannot widen them), and existing ones are never changed. It
+///   is given only when the home directory and every directory above it pass the program
+///   path's checks (`home_trust`), and `destination` (`~/.local`, `~/.local/bin`, the copy)
+///   shows each as missing or private. Otherwise the advice says what is not, in words,
+///   with nothing to copy;
+/// - when the refused program already is that copy, the chmod of the part that failed, to
+///   copy, and then, in words, to run connect again: only if that part is the caller's own,
+///   not a link, inside a trusted home, and failed by its mode (every directory above it
+///   passed, as the walk stops at the first that fails);
+/// - nothing when neither applies (an access-control entry, another owner, a path that
+///   cannot be printed): the refusal says what failed.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn private_copy_advice(
+    program: &Path,
+    refused: &crate::connect::Unsafe,
+    home: Option<&Path>,
+    home_trust: Option<&Result<(), crate::connect::Unsafe>>,
+    at_is_mine: bool,
+    destination: Option<[crate::connect::Spot; 3]>,
+    again: &str,
+) -> Option<String> {
+    use crate::connect::Spot;
+    let home = home?;
+    if let Err(why) = home_trust? {
+        return Some(format!(
+            "Your home directory is not one that only you can write in ({}: {}), so no line is given to run. Install the program in a folder that only you can write in, then run connect from that copy.",
+            inert(&why.at.to_string_lossy()),
+            why.why
+        ));
+    }
+    let copy = home.join(".local/bin/agent-inbox");
+    if program != copy {
+        let word = shell_word(program)?;
+        let names = ["~/.local", "~/.local/bin", "~/.local/bin/agent-inbox"];
+        if let Some((name, why)) =
+            names
+                .iter()
+                .zip(destination?)
+                .find_map(|(name, spot)| match spot {
+                    Spot::Unsafe(why) => Some((name, why)),
+                    _ => None,
+                })
+        {
+            return Some(format!(
+                "~/.local/bin cannot hold a private copy as it is: {name}: {why}. Install the program in a folder of yours that only you can write (not a link), then run connect from that copy."
+            ));
+        }
+        return Some(format!(
+            "Install a private copy and connect with it, with this one line (it stops at the first step that fails):\n  (umask 077 && mkdir -p ~/.local/bin) && install -m 755 {word} ~/.local/bin/agent-inbox && ~/.local/bin/agent-inbox --dir . connect {again}"
+        ));
+    }
+    let by_mode = matches!(
+        refused.why,
+        "its group or others may write in it" | "its group or others may write it"
+    );
+    if !(by_mode && at_is_mine && refused.at.starts_with(home)) {
+        return None;
+    }
+    let at = shell_word(&refused.at)?;
+    Some(format!(
+        "This is already your private copy: take group and other write off that part:\n  chmod go-w {at}\nThen run connect again: ~/.local/bin/agent-inbox --dir . connect {again}"
+    ))
+}
+
 /// A path as one shell word, quoted when it needs to be; `None` for a path that cannot
 /// be printed as a command safely (not text, or with control characters).
 pub fn shell_word(path: &Path) -> Option<String> {
@@ -3012,6 +3186,10 @@ Usage: agent-inbox setup
                                   --agent-endpoint, an AI agent on this machine may
                                   ask through grants you give (no isolation: it runs
                                   as you); see docs/spec/v0.1/agent-requester.md
+  run --agent                     the same, with the endpoint in the inbox folder
+  connect claude                  checks run --agent's endpoint and the program's path,
+  connect codex --user-wide       then prints the harness's own command to add the
+                                  bridge (Codex: user-wide); writes no configuration
 
 The passphrase for your inbox's keys and the relay account password are asked for on
 the terminal.
@@ -3213,13 +3391,27 @@ pub const COMMANDS: &[CliCommand] = &[
         operand: None,
         dir: true,
         endpoint_only: false,
-        options: &[CliOption { flag: "--agent-endpoint", value: Some("<dir>"), required: false, endpoint_only: true }],
+        options: &[
+            CliOption { flag: "--agent", value: None, required: false, endpoint_only: true },
+            CliOption { flag: "--agent-endpoint", value: Some("<dir>"), required: false, endpoint_only: true },
+        ],
         modes: true,
         stdin: Some(
             "listing requests only, when it is not a terminal: held, rules, peers, grants (and help) as words, or with --json one JSON object per line, {\"command\": ..., \"id\": ...}",
         ),
         json: &["type", "items", "id"],
         about: "the live agent; its commands are typed on the controlling terminal. With --json, standard output carries one JSON object per line: each listing asked for, or an error",
+    },
+    CliCommand {
+        path: &["connect"],
+        operand: Some("<claude|codex>"),
+        dir: true,
+        endpoint_only: true,
+        options: &[CliOption { flag: "--user-wide", value: None, required: false, endpoint_only: true }],
+        modes: false,
+        stdin: None,
+        json: &[],
+        about: "checks that the inbox's agent endpoint (run --agent) answers, checks the program's path, and prints the harness's own command to add the bridge; writes no harness configuration",
     },
 ];
 
@@ -3390,6 +3582,13 @@ pub enum Invocation {
     },
     Run {
         agent_endpoint: Option<PathBuf>,
+        /// `--agent`: the endpoint in the inbox folder's `agent` directory.
+        agent: bool,
+    },
+    /// `connect claude|codex [--user-wide]` (Decision 003).
+    Connect {
+        harness: String,
+        user_wide: bool,
     },
     Status,
     Setup,
@@ -3558,9 +3757,27 @@ pub fn parse(args: &[String]) -> Result<(PathBuf, Invocation, Mode), Failure> {
         },
         ["status"] => Invocation::Status,
         ["setup"] => Invocation::Setup,
-        ["run"] => Invocation::Run {
-            agent_endpoint: take("--agent-endpoint").map(PathBuf::from),
-        },
+        ["run"] => {
+            let agent = take("--agent").is_some();
+            let agent_endpoint = take("--agent-endpoint").map(PathBuf::from);
+            if agent && agent_endpoint.is_some() {
+                return fail("give --agent or --agent-endpoint, not both");
+            }
+            Invocation::Run {
+                agent_endpoint,
+                agent,
+            }
+        }
+        ["connect"] => {
+            let harness = match operand.as_deref().and_then(Path::to_str) {
+                Some(word @ ("claude" | "codex")) => word.to_owned(),
+                _ => return fail("connect needs the harness: claude or codex"),
+            };
+            Invocation::Connect {
+                harness,
+                user_wide: take("--user-wide").is_some(),
+            }
+        }
         _ => return fail("unknown command"),
     };
     if !options.is_empty() {
@@ -3572,6 +3789,223 @@ pub fn parse(args: &[String]) -> Result<(PathBuf, Invocation, Mode), Failure> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// connect's advice for a refused program path (evaluation 007): install a private copy,
+    /// made private first; once it is that copy, take group/other write off the part that
+    /// failed; never an install of the copy onto itself; nothing for what chmod cannot fix.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn connect_advice_never_loops() {
+        use crate::connect::{Spot, Unsafe};
+        let home = Path::new("/home/alice");
+        let trusted: Result<(), Unsafe> = Ok(());
+        let t = Some(&trusted);
+        let refused = |at: &str, why| Unsafe {
+            at: PathBuf::from(at),
+            why,
+        };
+        let checkout = Path::new("/home/alice/aip-pilot/target/release/agent-inbox");
+        let shared = refused(
+            "/home/alice/aip-pilot",
+            "its group or others may write in it",
+        );
+        let fresh = Some([Spot::Missing; 3]);
+        let advice =
+            private_copy_advice(checkout, &shared, Some(home), t, true, fresh, "claude").unwrap();
+        assert_eq!(
+            advice,
+            "Install a private copy and connect with it, with this one line (it stops at the first step that fails):\n  (umask 077 && mkdir -p ~/.local/bin) && install -m 755 /home/alice/aip-pilot/target/release/agent-inbox ~/.local/bin/agent-inbox && ~/.local/bin/agent-inbox --dir . connect claude"
+        );
+        // Existing private folders and an existing copy of the caller's: the same line, which
+        // changes no existing permission.
+        let existing = Some([Spot::Private, Spot::Private, Spot::Private]);
+        assert_eq!(
+            private_copy_advice(checkout, &shared, Some(home), t, true, existing, "claude")
+                .unwrap(),
+            advice
+        );
+        assert!(!advice.contains("chmod"));
+        // A home (or a directory above it) that others may write in: an otherwise private
+        // destination gets words only, nothing to copy.
+        let open_home: Result<(), Unsafe> =
+            Err(refused("/home", "its group or others may write in it"));
+        for case in [
+            &shared,
+            &refused(
+                "/home/alice/.local/bin",
+                "its group or others may write in it",
+            ),
+        ] {
+            for program in [checkout, Path::new("/home/alice/.local/bin/agent-inbox")] {
+                let advice = private_copy_advice(
+                    program,
+                    case,
+                    Some(home),
+                    Some(&open_home),
+                    true,
+                    existing,
+                    "claude",
+                )
+                .unwrap();
+                assert!(advice.starts_with("Your home directory is not one that only you can write in (/home: its group or others may write in it), so no line is given to run."), "{advice}");
+                assert!(
+                    !advice.contains("\n")
+                        && !advice.contains("install -m")
+                        && !advice.contains("chmod"),
+                    "{advice}"
+                );
+            }
+        }
+        // A destination that is not private, or not what it seems: nothing to copy.
+        for (spots, named) in [
+            (
+                [Spot::Unsafe("it is a link"), Spot::Missing, Spot::Missing],
+                "~/.local: it is a link",
+            ),
+            (
+                [
+                    Spot::Private,
+                    Spot::Unsafe("its group or others may write in it"),
+                    Spot::Missing,
+                ],
+                "~/.local/bin: its group or others may write in it",
+            ),
+            (
+                [Spot::Private, Spot::Private, Spot::Unsafe("it is a link")],
+                "~/.local/bin/agent-inbox: it is a link",
+            ),
+            (
+                [
+                    Spot::Private,
+                    Spot::Unsafe("it is not yours"),
+                    Spot::Missing,
+                ],
+                "~/.local/bin: it is not yours",
+            ),
+        ] {
+            let advice = private_copy_advice(
+                checkout,
+                &shared,
+                Some(home),
+                t,
+                true,
+                Some(spots),
+                "claude",
+            )
+            .unwrap();
+            assert!(advice.contains(named), "{advice}");
+            assert!(
+                !advice.contains("install -m")
+                    && !advice.contains("chmod")
+                    && !advice.contains("\n  "),
+                "{advice}"
+            );
+        }
+        assert_eq!(
+            private_copy_advice(checkout, &shared, None, None, true, None, "claude"),
+            None
+        );
+        // Already the copy: the chmod of the part that failed to copy, then connect in words.
+        let copy = Path::new("/home/alice/.local/bin/agent-inbox");
+        let advice = private_copy_advice(
+            copy,
+            &refused(
+                "/home/alice/.local/bin",
+                "its group or others may write in it",
+            ),
+            Some(home),
+            t,
+            true,
+            fresh,
+            "codex --user-wide",
+        )
+        .unwrap();
+        assert_eq!(
+            advice,
+            "This is already your private copy: take group and other write off that part:\n  chmod go-w /home/alice/.local/bin\nThen run connect again: ~/.local/bin/agent-inbox --dir . connect codex --user-wide"
+        );
+        assert!(!advice.contains("install") && !advice.contains("&&"));
+        // Nothing the caller's chmod should touch: an access-control entry, a part that is
+        // another's or a link (at_is_mine false), a directory outside the home.
+        for (at, why, mine) in [
+            (
+                "/home/alice/.local/bin",
+                "an access-control entry lets someone else write in it",
+                true,
+            ),
+            (
+                "/home/alice/.local/bin",
+                "its group or others may write in it",
+                false,
+            ),
+            ("/home", "its group or others may write in it", true),
+        ] {
+            assert_eq!(
+                private_copy_advice(
+                    copy,
+                    &refused(at, why),
+                    Some(home),
+                    t,
+                    mine,
+                    fresh,
+                    "claude"
+                ),
+                None,
+                "{at} {why}"
+            );
+        }
+    }
+
+    /// The places the advice reads: missing, private, or why not, without following a link
+    /// and without changing anything.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn the_copy_destination_is_read_not_changed() {
+        use crate::connect::{dir_spot, file_spot, Spot};
+        use std::os::unix::fs::PermissionsExt;
+        // SAFETY: getuid cannot fail and has no preconditions.
+        let me = unsafe { libc::getuid() };
+        let root = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("cs{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir(&root).unwrap();
+        let mode =
+            |p: &Path, m| std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap();
+        mode(&root, 0o700);
+        assert_eq!(dir_spot(&root.join("none"), me), Spot::Missing);
+        assert_eq!(dir_spot(&root, me), Spot::Private);
+        let open = root.join("open");
+        std::fs::create_dir(&open).unwrap();
+        mode(&open, 0o775);
+        assert_eq!(
+            dir_spot(&open, me),
+            Spot::Unsafe("its group or others may write in it")
+        );
+        assert_eq!(
+            std::fs::metadata(&open).unwrap().permissions().mode() & 0o777,
+            0o775
+        );
+        let link = root.join("link");
+        std::os::unix::fs::symlink("/", &link).unwrap();
+        assert_eq!(dir_spot(&link, me), Spot::Unsafe("it is a link"));
+        assert_eq!(file_spot(&link, me), Spot::Unsafe("it is a link"));
+        assert_eq!(
+            dir_spot(&root, me.wrapping_add(1)),
+            Spot::Unsafe("it is not yours")
+        );
+        let file = root.join("agent-inbox");
+        assert_eq!(file_spot(&file, me), Spot::Missing);
+        std::fs::write(&file, b"synthetic").unwrap();
+        assert_eq!(file_spot(&file, me), Spot::Private);
+        assert_eq!(dir_spot(&file, me), Spot::Unsafe("it is not a directory"));
+        assert_eq!(
+            file_spot(&root, me),
+            Spot::Unsafe("it is not a regular file")
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 
     /// A machine-channel request with a repeated key is malformed (5.1 L4; the typed
     /// request refuses a repeated field).
@@ -4678,6 +5112,10 @@ mod tests {
                 };
                 a.extend(modes.iter().map(|m| (*m).to_owned()));
                 a.extend(c.path.iter().map(|w| (*w).to_owned()));
+                // A required operand (not shown in brackets): connect's harness.
+                if c.operand.is_some_and(|op| !op.starts_with('[')) {
+                    a.push("claude".into());
+                }
                 for o in with {
                     a.push(o.flag.into());
                     if o.value.is_some() {
@@ -4687,12 +5125,12 @@ mod tests {
                 a
             };
             let required: Vec<&CliOption> = c.options.iter().filter(|o| o.required).collect();
-            // --code and --trust-channel exclude each other: each is tried with the rest,
-            // and both together are refused.
+            // --code and --trust-channel exclude each other, as do --agent and
+            // --agent-endpoint: each is tried with the rest, and both together are refused.
             let every: Vec<&CliOption> = c
                 .options
                 .iter()
-                .filter(|o| o.flag != "--trust-channel")
+                .filter(|o| o.flag != "--trust-channel" && o.flag != "--agent")
                 .collect();
             assert!(parse(&base(&required, &[])).is_ok(), "{:?}", c.path);
             assert!(parse(&base(&every, &[])).is_ok(), "{:?}", c.path);
@@ -4700,6 +5138,17 @@ mod tests {
                 let trusting: Vec<&CliOption> =
                     c.options.iter().filter(|o| o.flag != "--code").collect();
                 assert!(parse(&base(&trusting, &[])).is_ok(), "{:?}", c.path);
+                let both: Vec<&CliOption> = c.options.iter().collect();
+                let e = parse(&base(&both, &[])).unwrap_err();
+                assert!(e.0.contains("not both"), "{:?}: {}", c.path, e.0);
+            }
+            if c.options.iter().any(|o| o.flag == "--agent") {
+                let in_inbox: Vec<&CliOption> = c
+                    .options
+                    .iter()
+                    .filter(|o| o.flag != "--agent-endpoint")
+                    .collect();
+                assert!(parse(&base(&in_inbox, &[])).is_ok(), "{:?}", c.path);
                 let both: Vec<&CliOption> = c.options.iter().collect();
                 let e = parse(&base(&both, &[])).unwrap_err();
                 assert!(e.0.contains("not both"), "{:?}: {}", c.path, e.0);
@@ -5674,10 +6123,45 @@ approve 1
             (
                 PathBuf::from("a"),
                 Invocation::Run {
-                    agent_endpoint: None
+                    agent_endpoint: None,
+                    agent: false,
                 }
             )
         );
+        // run --agent, and connect (Decision 003).
+        assert_eq!(
+            parse(&args("--dir a run --agent")).unwrap().1,
+            Invocation::Run {
+                agent_endpoint: None,
+                agent: true
+            }
+        );
+        let e = parse(&args("--dir a run --agent --agent-endpoint e")).unwrap_err();
+        assert_eq!(e.0, "give --agent or --agent-endpoint, not both");
+        assert_eq!(
+            parse(&args("--dir a connect claude")).unwrap().1,
+            Invocation::Connect {
+                harness: "claude".into(),
+                user_wide: false
+            }
+        );
+        assert_eq!(
+            parse(&args("--dir a connect codex --user-wide")).unwrap().1,
+            Invocation::Connect {
+                harness: "codex".into(),
+                user_wide: true
+            }
+        );
+        for bad in [
+            "--dir a connect",
+            "--dir a connect gemini",
+            "connect claude",
+            "--dir a connect claude extra",
+        ] {
+            assert!(parse(&args(bad)).is_err(), "{bad}");
+        }
+        assert!(parse(&args("--dir a run --user-wide")).is_err());
+        assert!(parse(&args("--dir a --json connect claude")).is_err());
         assert_eq!(
             parse(&args("--dir a pair invite --minutes 5")).unwrap().1,
             Invocation::PairInvite {

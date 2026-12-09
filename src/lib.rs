@@ -41,6 +41,8 @@
 pub mod agent;
 pub mod bridge;
 pub mod cli;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub mod connect;
 pub mod digest;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod endpoint;

@@ -380,7 +380,32 @@ async fn command(args: &[String], secrets: EnvOrTerminal) -> Result<(), Failure>
                 }
             }
         }
-        Invocation::Run { agent_endpoint } => {
+        Invocation::Connect { harness, user_wide } => {
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            {
+                let program = std::env::current_exe()?;
+                // SAFETY: getuid cannot fail and has no preconditions.
+                let me = unsafe { libc::getuid() };
+                let (lines, answered) = cli::connect(&dir, &harness, user_wide, &program, me)?;
+                for line in lines {
+                    println!("{line}");
+                }
+                if !answered {
+                    return Err(Failure::refused(
+                        "the agent endpoint did not answer: start run --agent, then connect again",
+                    ));
+                }
+            }
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            {
+                let _ = (harness, user_wide);
+                return Err(Failure::refused("connect exists on Linux and macOS only"));
+            }
+        }
+        Invocation::Run {
+            agent_endpoint,
+            agent,
+        } => {
             // Owner decisions, and every other command, are read from the controlling
             // terminal only (#71). Standard input, when it is not a terminal, is read for
             // listings only: as words, or with --json as one JSON request per line, each
@@ -394,7 +419,20 @@ async fn command(args: &[String], secrets: EnvOrTerminal) -> Result<(), Failure>
                 ));
             }
             let stop = stop_on_signal();
-            let endpoint = agent_endpoint.as_deref();
+            // --agent: the endpoint in the inbox folder itself, by its resolved path, which
+            // is the path connect prints for the bridge.
+            let in_inbox = if agent {
+                let inbox = std::fs::canonicalize(&dir).map_err(|e| {
+                    Failure::refused(format!(
+                        "the inbox folder cannot be resolved ({})",
+                        e.kind()
+                    ))
+                })?;
+                Some(inbox.join(cli::AGENT_DIR))
+            } else {
+                None
+            };
+            let endpoint = in_inbox.as_deref().or(agent_endpoint.as_deref());
             let terminal = if mode.non_interactive {
                 None
             } else {
