@@ -1,8 +1,9 @@
 # Decision 005: learning from use without watching anyone
 
-Status: **proposed**. Design before code, for review by review-security and the Product Lead.
-Roadmap 0.3, issue #176. **Nothing is collected before this is accepted, and before the
-collector's configuration has passed the gate in section 3d.**
+Status: **accepted** (Product Lead, 2026-12-09, after review-security's design review).
+Roadmap 0.3, issue #176. **Nothing is collected yet.** Real collection waits for the
+implementation's review, the collector configuration's gate (section 3d) and the published
+disclosures (section 9).
 
 ## 1. The problem, and what must not change
 
@@ -65,9 +66,10 @@ Version 1, and nothing else:
 }
 ```
 
-- `version`: one of the project's published release versions, from a fixed list the
-  collector is configured with, or `dev` for a build from source. Any other version is counted
-  as `other`.
+- `version`: the program's version, `MAJOR.MINOR.PATCH` (at most 16 characters), or `dev`
+  for a build from source. The collector counts the published releases on a fixed list it is
+  configured with. A version that is valid in form but not on that list is counted as
+  `other`, and the version itself is not stored.
 - `platform`: one of `linux-x86_64`, `linux-aarch64`, `macos-arm64`.
 - `reached`: the steps this inbox has reached since counting began, from a fixed list, each
   at most once. No dates, no order, no times between them: measuring time would need an
@@ -98,16 +100,16 @@ rules, facts, templates, file paths, IP addresses, times, or any install or inbo
   the program's, no cookie and no token, follows no redirect and uses no proxy.
 - **What the Worker keeps:** it checks the body against version 1 before any write. It must
   be at most 2 KiB and exactly one JSON object with exactly these keys, no duplicate key, and
-  every value from its allowlist (the configured version list, the platform list, the step
-  list, the error-code list, the buckets). A body that fails any check is refused with a 400, writes
-  nothing, and is not logged. - **Its counters are a fixed set.** Each period has a fixed, predeclared set of keys: one
+  every value from its allowlist (a version valid in form, the platform list, the step list,
+  the error-code list, the buckets). A body that fails any check is refused with a 400, writes
+  nothing, and is not logged.
+- **Its counters are a fixed set.** Each period has a fixed, predeclared set of keys: one
   submission total, and one counter for each allowed value (each step, each error code with
   each bucket, each listed version, `dev`, `other`, each platform). No value from a report
   can create a new key: a value outside the lists is refused, or, for a version, counted as
   `other`. A valid report adds 1 to the submission total and to each of its counters in **one
   transaction**, so a failed write leaves no partial count. No combination is stored, and no
-  report is kept. The Worker reads no IP address
-  and no header.
+  report is kept. The Worker reads no IP address and no header.
 - **What Cloudflare may see and keep, outside the project's control:** Cloudflare ends TLS
   for the Worker. So it receives the JSON body as well as each request's IP address, time and
   TLS details, and may process and keep them under its own terms. The explainer page says so
