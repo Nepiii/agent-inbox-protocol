@@ -10,24 +10,31 @@ running a public relay.
 
 ## Why it matters
 
-Whoever runs the relay sees its metadata: which accounts exist, which talk to which, when,
-how often and how much ([who sees what](../guide/visibility.md)). It never sees the content,
-which stays end-to-end encrypted. So the choice of host decides who holds that metadata.
+The inbox's questions and replies are end-to-end encrypted: the relay cannot read them. Everything
+else passes through the relay's TLS endpoint in clear, and whoever runs that endpoint, or has
+privileged access to its machine, can see it:
+- the account passwords, at registration and login, and the access tokens;
+- device and session information;
+- IP addresses, and which accounts talk to which, when, how often and how much
+  ([who sees what](../guide/visibility.md)).
+
+So the choice of host decides who holds all of that.
 
 ## The options
 
 | | A. The team's VM, behind a Cloudflare Tunnel | **B. A separate small server, run by the project** | C. A managed Matrix host |
 |---|---|---|---|
 | Cost | None extra | About €6 a month (a small EU cloud server; price confirmed at order) | From about $5 a month (a 2023 price; to confirm) |
-| Who sees the metadata | The project; **and Cloudflare**, which ends TLS at its edge, so it also sees the account logins and tokens in clear | The project; the cloud provider can reach the server, as with any rented machine | The hosting company, on its own terms |
-| The relay | The pinned, sandboxed relay the tests use | The pinned, sandboxed relay the tests use, with TLS on the server itself | The company's server software and settings, not ours |
+| Who can see what the endpoint handles in clear | The project; **and Cloudflare**, which ends TLS at its edge | The project, which runs the endpoint; and the cloud provider, which can have privileged access to the machine, its disks and its memory | The hosting company, on its own terms |
+| The relay | The pinned relay version the tests use | The pinned relay version the tests use, with TLS on the server itself; its public configuration has not been exercised yet | The company's server software and settings, not ours |
 | Risk | A public entry point on the machine where the team's agents and credentials are | Isolated: the server holds nothing but the pilot relay | Retention, registration and logs set by someone else |
 
 ## Recommendation: B
 
-B is a separate small server, run by the project. It keeps the metadata with the project and
-no third party in the TLS path. It also runs exactly the relay the tests run, and keeps a
-public service away from the machine the team works on. A is cheaper, but it puts Cloudflare
+B is a separate small server, run by the project. There is no separate TLS terminator in the
+path: what the endpoint handles in clear stays with the project and, as for any rented
+machine, within reach of the provider. It runs the same pinned relay version as the tests, and
+keeps a public service away from the machine the team works on. A is cheaper, but it puts Cloudflare
 inside the connection and a public door on the team's machine. C hands the metadata, and the
 rules below, to another company.
 
@@ -35,23 +42,38 @@ rules below, to another company.
 
 - **Who can register:** only people given a registration token by the operator, one per
   person, not open registration. Federation off: it talks to no other server.
-- **What it keeps, and for how long:** accounts, devices, room state, and the end-to-end
-  encrypted messages until delivered. Data is deleted at the end of each pilot round, and at
-  the latest after 30 days. There are no backups by design: the data is synthetic, and a lost
-  relay means pairing again. Server logs keep connection addresses and times for 7 days.
+- **What it keeps, and the maximum age:** accounts, devices, room state and the encrypted
+  messages are kept as the relay's event history: delivery does not delete them. So each
+  pilot round runs on a fresh server, and that server is destroyed when the round ends, and at
+  the latest 30 days after the round opened. Destroyed means:
+  - the server, its disk and any volume are deleted at the provider;
+  - no snapshots or provider backups are enabled at any time;
+  - the server's own TLS, front-end and system logs go with it, and those logs are set to
+    keep 7 days at most while it runs.
+
+  The operator records each teardown, showing the provider's list with no server, volume or
+  snapshot left. The provider may still keep its own records (billing, its network logs) on
+  its own terms; the card names the provider's policy once chosen. Destroying the server does
+  not remove copies on the participants' own computers, or anything they kept.
 - **Abuse:** registration by token only, a rate limit per account, a size limit per message,
   and the operator can remove an account. A pilot round can be stopped at any time.
 - **Shutdown:** stop the relay, delete its data, remove the DNS name, delete the server.
 - **What the pages say:** the threat model and [who sees what](../guide/visibility.md) name
   the operator and the 7-day and 30-day limits before anyone registers.
 
-Still to confirm on the pinned relay (Tuwunel 2.1.0) before anything is built:
-- registration tokens;
-- the per-account rate limit;
-- the message size limit;
-- deleting data without stopping the service.
+**Before any pilot opens**, on the exact version and configuration deployed, with receipts
+reviewed by review-security:
+- a registration token works once (or as often as set) and expires as set;
+- registration without a token, and any federated or public registration path, is refused;
+- the limits hold, before and after login;
+- disabling an account, and revoking its tokens, works at once;
+- a round teardown leaves nothing at the provider, as described above.
 
-Anything it cannot do changes this section, and comes back for review.
+If the pinned relay (Tuwunel 2.1.0) cannot do one of these, this section changes and comes
+back for review. During a pilot, the operator and the owner can each cut access at once (stop
+the relay, or remove the DNS name) and revoke any account. No pilot opens until the owner
+agrees, review-security has reviewed these receipts, and the participants have read what the
+operator can see and for how long.
 
 ## What is needed from the owner
 
@@ -62,5 +84,5 @@ Anything it cannot do changes this section, and comes back for review.
 4. Who operates it day to day, and so holds the metadata. The proposal: the project's lead
    seat, with the owner able to see everything the operator sees.
 
-Nothing is set up, and no registration token is issued, before the owner's decision and
-review-security's review of the running configuration.
+Nothing is set up, and no registration token is issued, before the owner's decision. No
+pilot opens before the receipts above are reviewed.
