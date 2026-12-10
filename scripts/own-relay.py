@@ -374,6 +374,52 @@ class Host:
     def is_root(self) -> bool:
         return os.geteuid() == 0
 
+    @staticmethod
+    def _identity(pid: int) -> tuple[tuple, str] | None:
+        """(argv, executable) of a running process, from /proc; None if it is gone."""
+        try:
+            argv = tuple(Path(f"/proc/{pid}/cmdline").read_bytes().decode().split("\0")[:-1])
+            exe = os.readlink(f"/proc/{pid}/exe")
+        except (FileNotFoundError, ProcessLookupError):
+            return None
+        return argv, exe
+
+    def process_inventory(self, wanted: dict) -> list[int] | None:
+        """PIDs whose exact argv is a key of wanted and whose executable is its value; None if
+        /proc cannot be listed."""
+        try:
+            entries = [e for e in os.listdir("/proc") if e.isdigit()]
+        except OSError:
+            return None
+        found = []
+        for e in entries:
+            try:
+                ident = self._identity(int(e))
+            except OSError:
+                return None  # a process that cannot be inspected is not 'absent'
+            if ident and ident[0] in wanted and ident[1] == wanted[ident[0]]:
+                found.append(int(e))
+        return found
+
+    def signal_managed(self, pid: int, sig: str) -> None:
+        """Signal that very process: open a pidfd (bound to it, never to a later process with the
+        same number), check it is still the console, then signal through the pidfd."""
+        import signal as _signal
+        try:
+            fd = os.pidfd_open(pid)
+        except ProcessLookupError:
+            return  # gone already
+        try:
+            ident = self._identity(pid)
+            own = console_argv()
+            if ident is None or ident[0] not in (tuple(own), ("/usr/sbin/runuser", "-u", "aip-relay", "--", *own)):
+                return  # no longer the console: nothing to signal
+            _signal.pidfd_send_signal(fd, getattr(_signal, f"SIG{sig}"))
+        except ProcessLookupError:
+            pass
+        finally:
+            os.close(fd)
+
 
 SERVICES = ("aip-relay-front.service", "aip-relay.service")
 
@@ -382,31 +428,36 @@ def console_argv() -> list[str]:
     return [str(at(f"{LIB}/tuwunel")), "-c", str(at(f"{ETC}/relay.toml")), "--maintenance", "--console"]
 
 
-def stray_consoles(host: "Host") -> list[int]:
-    """This command's own maintenance consoles still running (a parent killed with SIGKILL cannot
-    clean up after itself): matched by their exact command line, with or without runuser."""
+def stray_consoles(host: "Host") -> list[int] | None:
+    """This command's own maintenance consoles still running (a parent killed outright cannot
+    clean up after itself): each process whose exact argv is the console's (bare, or wrapped by
+    runuser) and whose executable is the expected one. None if the inventory cannot be read:
+    an unreadable list never counts as 'none left'."""
     own = console_argv()
-    wrapped = ["/usr/sbin/runuser", "-u", "aip-relay", "--", *own]
-    out = host.run(["ps", "-eo", "pid=,args="], check=False).stdout
-    pids = []
-    for line in out.splitlines():
-        parts = line.split()
-        if len(parts) > 1 and parts[1:] in (own, wrapped) and parts[0].isdigit():
-            pids.append(int(parts[0]))
-    return pids
+    wanted = {tuple(own): str(at(f"{LIB}/tuwunel")),
+              ("/usr/sbin/runuser", "-u", "aip-relay", "--", *own): "/usr/sbin/runuser"}
+    return host.process_inventory(wanted)
 
 
 def stop_stray_consoles(host: "Host") -> None:
-    """Stop them (TERM, then KILL) and show none is left, so the database lock is free."""
+    """Stop them (TERM, then KILL), each signal bound to that very process (a pidfd, opened and
+    then re-checked), and show from a successful inventory that none is left."""
     for sig in ("TERM", "KILL"):
         pids = stray_consoles(host)
+        if pids is None:
+            raise Stop("the process list could not be read: refused, since leftover consoles "
+                       "cannot be shown gone (nothing was committed, started or removed)")
         if not pids:
             return
         say(f"stopping {len(pids)} leftover maintenance console process(es) of this command: "
             + " ".join(map(str, pids)))
-        host.run(["kill", f"-{sig}", *map(str, pids)], check=False)
+        for pid in pids:
+            host.signal_managed(pid, sig)
         for _ in range(20):
-            if not stray_consoles(host):
+            left = stray_consoles(host)
+            if left is None:
+                raise Stop("the process list could not be read after signalling: refused")
+            if not left:
                 return
             time.sleep(0.5)
     raise Stop("a leftover maintenance console of this command would not stop: the relay stays down")
@@ -577,7 +628,11 @@ class Console:
             raise
 
     def kill(self) -> None:
-        """End the console and everything it started (its process group), and reap it."""
+        """End the console and everything it started (its process group), reap it, close its
+        terminal. Safe to call more than once."""
+        if getattr(self, "_done", False):
+            return
+        self._done = True
         try:
             os.killpg(self.pid, 9)
         except (ProcessLookupError, PermissionError):
@@ -637,20 +692,27 @@ class Console:
         kept = [p for p in pieces if p.strip() and not line.startswith(p.strip())]
         return "\n".join(kept)
 
-    def shutdown(self) -> int:
-        os.write(self.fd, b"server shutdown\r")
-        end = time.time() + 60
-        while time.time() < end:
-            self._read(0.2)
-            pid, status = os.waitpid(self.pid, os.WNOHANG)
-            if pid:
-                os.close(self.fd)
-                return os.waitstatus_to_exitcode(status)
-        os.kill(self.pid, 9)
-        os.waitpid(self.pid, 0)
-        os.close(self.fd)
+    def shutdown(self, limit: float = 60) -> int:
+        """server shutdown; a console that does not exit in time is ended with its whole group."""
+        try:
+            os.write(self.fd, b"server shutdown\r")
+            end = time.time() + limit
+            while time.time() < end:
+                self._read(0.2)
+                pid, status = os.waitpid(self.pid, os.WNOHANG)
+                if pid:
+                    self._done = True
+                    try:
+                        os.killpg(self.pid, 9)  # anything it left in its group
+                    except (ProcessLookupError, PermissionError):
+                        pass
+                    os.close(self.fd)
+                    return os.waitstatus_to_exitcode(status)
+        except BaseException:
+            self.kill()
+            raise
+        self.kill()
         raise Stop("the relay's console did not shut down")
-
 
 # ---------------------------------------------------------------- state helpers
 
@@ -738,7 +800,8 @@ def status(host: Host, quiet: bool = False) -> bool:
                 check(True, f"registration: on, {len(open_now)} invitation(s) unused when last "
                             f"listed ({invites['at']}); run invites for current uses")
             else:
-                check(True, "registration: on, no usable invitation; run invites or uninvite to turn it off")
+                check(True, "registration: on, no usable invitation, but the static token still "
+                            "permits registration until it is turned off: run invites or uninvite")
         else:
             check(False, f"registration: the relay did not answer ({reg})")
         check(backend_federation_closed(), "federation: closed")
@@ -1480,10 +1543,10 @@ class AdminOp:
         console = Console(str(at(f"{ETC}/relay.toml")))
         try:
             outputs = [console.command(c) for c in commands]
-        except BaseException:
-            console.kill()
-            raise
-        if console.shutdown() != 0:
+            code = console.shutdown()
+        finally:
+            console.kill()  # idempotent: a no-op after a clean shutdown
+        if code != 0:
             raise Stop("the relay's console did not shut down cleanly: the relay stays down "
                        "until install, rollback or a successful rerun")
         return outputs

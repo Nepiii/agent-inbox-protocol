@@ -187,11 +187,20 @@ command, and `status` says which of these holds:
 |---|---|---|
 | No invitation was ever made, or the last open one was revoked by `uninvite` | `false` | `registration: off` |
 | At least one invitation is unused and unexpired | `true` | `registration: on, N usable invitation(s)` |
-| Invitations exist, but every one is used or expired | `true` | `registration: on, no usable invitation; run uninvite or invites to turn it off` |
+| Invitations exist, but every one is used or expired | `true` | `registration: on, no usable invitation, but the static token still permits registration until it is turned off: run invites or uninvite` |
 
-In the third state, no account can be made: a used or expired token is refused, and the static
-token that meets the relay's startup check is never printed by this command (see the table). `invites` and `uninvite` turn
-registration off whenever they find no usable invitation.
+In the third state, a used or expired invitation is refused, but registration is still on, so
+the static token would still let someone make an account until registration is turned off.
+`invites` and `uninvite` turn it off whenever they find no usable invitation; run one of them
+once the last invitation is used. This command never prints the static token, but it is in the
+configuration, which the relay's own user can read (`root:aip-relay`, mode 640), and the relay's
+`token list` shows it to whoever runs its console (root).
+
+**If the static token may have been exposed,** rotate it: remove
+`/var/lib/aip-relay/static-token` and run `install` again, which writes a new one into the
+configuration; keep registration off until then. (This happened on the rehearsal server, where a
+receipt printed the console's `token list`: the value was removed from the record and rotated,
+with registration off and the relay restricted to the operator's address at the time.)
 
 ### `disable`
 

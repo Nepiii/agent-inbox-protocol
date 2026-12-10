@@ -162,6 +162,15 @@ class FakeHost:
     def systemctl(self, *args, check=True):
         return self.run(["systemctl", *args], check=check)
 
+    inventory = []  # sequence of process_inventory answers; [] when empty means "none left"
+
+    def process_inventory(self, wanted):
+        self.calls.append(("inventory",))
+        return self.inventory.pop(0) if self.inventory else []
+
+    def signal_managed(self, pid, sig):
+        self.calls.append(("signal", pid, sig))
+
     def is_root(self):
         return True
 
@@ -676,27 +685,74 @@ class Faults(unittest.TestCase):
         self.assertEqual((lib / "caddy").read_bytes(), b"old program")
         self.assertEqual([x.name for x in lib.iterdir()], ["caddy"], "the temporary was removed")
 
-    def test_stray_consoles_are_found_by_their_exact_command_line(self):
-        own = " ".join(r.console_argv())
-        ps = (f"  101 /usr/sbin/runuser -u aip-relay -- {own}\n  102 {own}\n"
-              f"  103 {own} --extra\n  104 /usr/local/bin/tuwunel -c /etc/aip-relay/relay.toml --maintenance --console\n"
-              f"  105 vim {own}\n")
-        self.assertEqual(r.stray_consoles(FakeHost({("ps",): (0, ps)})), [101, 102], "only its own, exactly")
+    def test_the_inventory_matches_exact_argv_and_executable(self):
+        own = tuple(r.console_argv())
+        procs = {"101": (("/usr/sbin/runuser", "-u", "aip-relay", "--", *own), "/usr/sbin/runuser"),
+                 "102": (own, str(r.at(f"{r.LIB}/tuwunel"))),
+                 "103": ((*own, "--extra"), str(r.at(f"{r.LIB}/tuwunel"))),
+                 "104": (own, "/usr/bin/python3"),               # same argv, another program
+                 "105": (("vim", *own), "/usr/bin/vim")}
+        host = r.Host()
+        orig_list, orig_id = r.os.listdir, r.Host._identity
+        self.addCleanup(setattr, r.os, "listdir", orig_list)
+        self.addCleanup(setattr, r.Host, "_identity", orig_id)
+        r.os.listdir = lambda p: list(procs) + ["self", "net"] if p == "/proc" else orig_list(p)
+        r.Host._identity = staticmethod(lambda pid: procs.get(str(pid)))
+        self.assertEqual(r.stray_consoles(host), [101, 102])
+        r.os.listdir = lambda p: (_ for _ in ()).throw(PermissionError()) if p == "/proc" else orig_list(p)
+        self.assertIsNone(r.stray_consoles(host), "an unreadable /proc is not 'none left'")
 
     def test_stray_consoles_are_stopped_and_shown_gone(self):
-        own = " ".join(r.console_argv())
-        state = {"alive": True}
-        host = FakeHost({("ps",): lambda: (0, f"  101 {own}\n" if state["alive"] else ""),
-                         ("kill",): lambda: (state.update(alive=False) or (0, ""))})
+        host = FakeHost()
+        host.inventory = [[101], []]
         r.stop_stray_consoles(host)
-        self.assertIn(("kill", "-TERM", "101"), host.calls)
-        stubborn = FakeHost({("ps",): (0, f"  101 {own}\n")})
+        self.assertIn(("signal", 101, "TERM"), host.calls)
         orig = r.time.sleep
         r.time.sleep = lambda n: None
         self.addCleanup(setattr, r.time, "sleep", orig)
+        stubborn = FakeHost()
+        stubborn.inventory = [[101]] * 50
         with self.assertRaises(r.Stop):
             r.stop_stray_consoles(stubborn)
-        self.assertIn(("kill", "-KILL", "101"), stubborn.calls)
+        self.assertIn(("signal", 101, "KILL"), stubborn.calls)
+
+    def test_a_failed_scan_never_counts_as_none_left(self):
+        for seq, label in (([None], "before signalling"), ([[101], None], "after signalling")):
+            host = FakeHost()
+            host.inventory = list(seq)
+            with self.subTest(label), self.assertRaises(r.Stop) as cm:
+                r.stop_stray_consoles(host)
+            self.assertIn("could not be read", str(cm.exception))
+
+    def synthetic_console(self, body, marker):
+        fake = r.ROOT / f"fake-console-{marker}"
+        fake.write_text(f"#!/bin/sh\nsleep {marker} &\n{body}\n")
+        fake.chmod(0o755)
+        return str(fake)
+
+    def assert_group_gone(self, marker, fake):
+        for _ in range(20):
+            out = subprocess.run(["ps", "-eo", "args="], capture_output=True, text=True).stdout
+            if f"sleep {marker}" not in out and fake not in out:
+                return
+            time.sleep(0.2)
+        self.fail(f"left running: {[l for l in out.splitlines() if str(marker) in l or fake in l]}")
+
+    def test_a_command_timeout_ends_the_wrapper_and_its_child(self):
+        fake = self.synthetic_console("printf 'uwu> '; read line; sleep 600", 6011)
+        c = r.Console("/dev/null", as_user=None, binary=fake, startup=10)
+        with self.assertRaises(r.Stop):
+            c.command("token list", limit=2)
+        c.kill()  # idempotent: a second call changes nothing
+        self.assert_group_gone(6011, fake)
+
+    def test_a_shutdown_timeout_ends_the_wrapper_and_its_child(self):
+        fake = self.synthetic_console("printf 'uwu> '; while read line; do :; done; sleep 600", 6012)
+        c = r.Console("/dev/null", as_user=None, binary=fake, startup=10)
+        with self.assertRaises(r.Stop):
+            c.shutdown(limit=2)
+        c.kill()
+        self.assert_group_gone(6012, fake)
 
     def test_a_console_that_never_answers_is_killed_and_reaped(self):
         fake = r.ROOT / "fake-tuwunel"
