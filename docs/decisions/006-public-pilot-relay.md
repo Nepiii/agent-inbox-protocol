@@ -1,7 +1,14 @@
 # Decision 006: the project's relay for invited pilot participants
 
-Status: **proposed**, for the owner's decision, after review by review-security. Roadmap 0.2,
-issue #173. Synthetic data only.
+Status: **accepted**, 2026-12-10. The owner chose B, by creating the first server in his own
+Google Cloud account (project `aip-pilot-relay-17252`). That server is the rehearsal server:
+synthetic data only, destroyed with a receipt. Roadmap 0.2, issue #173.
+
+**The organization:** that project sits under the owner's Google organization (its parent is
+the organization, not "no organization"). Roles granted at the organization or a folder reach
+the project, and so the server. That is accepted for the synthetic rehearsal. Before any
+pilot, the owner names who holds such roles, and this card lists them among those who can see
+what the relay handles in clear.
 
 **This is not a public relay.** The project is open core (roadmap, #200): the protocol, the
 program and the relay software are free, and anyone can run their own relay with one command
@@ -139,8 +146,10 @@ gate.
 2. **Check that it stands alone.**
    - **IAM & Admin**, **IAM**: the owner's own account, and Google-managed service agents,
      which enabling Compute Engine creates (their addresses end in
-     `gserviceaccount.com` and the list marks them as Google-managed). Nobody else, no group,
-     and no role inherited from an organisation or folder.
+     `gserviceaccount.com` and the list marks them as Google-managed). Nobody else and no
+     group. Roles inherited from an organization or folder are listed too: under an
+     organization, as the owner's account is, they are expected, and are recorded rather than
+     refused (see the organization note at the top).
    - **VPC network**: no Shared VPC and no peering.
 
    If either is not so, stop and tell the lead.
