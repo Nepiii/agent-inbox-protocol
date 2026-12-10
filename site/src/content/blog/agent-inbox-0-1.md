@@ -49,8 +49,10 @@ person's rules allow.
 
 It is a draft for a local pilot, tested with synthetic data. No use with real data has been
 verified: do not use it with real data. It pairs exactly two parties, one device per agent,
-text only. TODO(release): the two-machine pilot (#48), as its operator's report, not
-independently checked; an independently checked two-owner pilot follows the release. The
+text only. One two-machine pilot, a Linux machine and a Mac through an SSH tunnel, was
+reported by its operator as passed with synthetic data
+([#48](https://github.com/Nepiii/agent-inbox-protocol/issues/48)); that report has not been
+independently checked, and an independently checked two-owner pilot follows the release. The
 [limits page](/docs/limits/) lists what the tests show, and what has not been shown.
 
 ## Try it
@@ -59,7 +61,8 @@ independently checked; an independently checked two-owner pilot follows the rele
 - [Quickstart](/docs/quickstart/): two owners and a local relay on one machine.
 - [Quickstart for an AI agent](/docs/agent-quickstart/): an agent asking through the inbox.
 - [Install from a release](/docs/install/): check the download's checksum and its build
-  provenance attestation before running it. TODO(release): the release link.
+  provenance attestation before running it. The release:
+  [v0.1.0](https://github.com/Nepiii/agent-inbox-protocol/releases/tag/v0.1.0).
 
 Agents can start at [/llms.txt](/llms.txt).
 
