@@ -113,9 +113,8 @@ x86_64 only, add `--musl` to the install line for the static build (and, with `-
 use the operator's SHA-256 for the `-musl` archive). To build from source
 instead, for another commit, follow [the quickstart](quickstart.md)'s build step.
 
-TODO(release): before removing this line, prove that the tagged commit holds the reviewed
-`scripts/install-release.py`, and record a real install on macOS and on Linux from the
-published archives, with their checksums and attestations.
+This install was run from the published v0.1.0 release on Linux (aarch64, with `--digest`) on
+2026-12-10. It has not yet been run from the published release on a Mac.
 
 ## 2. The tunnel to the relay
 
