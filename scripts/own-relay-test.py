@@ -329,7 +329,7 @@ class Faults(unittest.TestCase):
         r.write_file(ours, "x", 0o644)
         (r.at(stuck) / "f").parent.mkdir(parents=True)
         (r.at(stuck) / "f").write_text("x")
-        for path in (ours, stuck):
+        for path in (ours, stuck, f"{stuck}/f"):  # a listed file that cannot be removed: a failure
             m.own("paths", path)
         foreign = r.at(f"{r.ETC}/not-ours")
         foreign.write_text("keep me")
@@ -343,7 +343,7 @@ class Faults(unittest.TestCase):
         self.assertFalse(r.at(ours).exists(), "its own file went")
         self.assertEqual(foreign.read_text(), "keep me", "a path it did not make stays")
         left = json.loads(r.at(r.MANIFEST).read_text())
-        self.assertEqual(left["paths"], [stuck], "the manifest keeps what is left, to run teardown again")
+        self.assertIn(f"{stuck}/f", left["paths"], "the manifest keeps what is left, to run teardown again")
         self.assertTrue(r.at(r.ACCESS).exists(), "state is kept while teardown is partial")
         ok = r.teardown(FakeHost({("systemctl", "is-active"): (3, "inactive\n")}),
                         confirm=lambda _: "relay.example.org")
@@ -966,6 +966,26 @@ class Faults(unittest.TestCase):
         with self.assertRaises(r.Stop):
             r.install(FakeHost(), args)
         self.assertEqual(json.loads(r.at(r.ACCESS).read_text()), old, "the narrower allowlist was not recorded")
+
+    def test_teardown_keeps_what_someone_else_put_in_its_folders(self):
+        """Rehearsal finding 11: a foreign file inside /etc/aip-relay went with the folder."""
+        m = r.Manifest()
+        r.write_file(r.ACCESS, json.dumps({"name": "relay.example.org", "mode": "open", "allow": []}), 0o600)
+        for d in (r.ETC, r.DATA):
+            r.at(d).mkdir(parents=True, exist_ok=True)
+            m.own("paths", d)
+        r.write_file(f"{r.ETC}/Caddyfile", "x", 0o644)
+        m.own("paths", f"{r.ETC}/Caddyfile")
+        r.at(f"{r.ETC}/not-ours.txt").write_text("someone else's")
+        sibling = r.at(f"{r.ETC}-not-ours.txt")
+        sibling.write_text("someone else's, beside it")
+        r.write_file(f"{r.DATA}/000001.sst", "relay data", 0o600)
+        ok = r.teardown(FakeHost({("systemctl", "is-active"): (3, "inactive\n")}), confirm=lambda _: "relay.example.org")
+        self.assertTrue(ok)
+        self.assertEqual(r.at(f"{r.ETC}/not-ours.txt").read_text(), "someone else's", "kept, with its folder")
+        self.assertEqual(sibling.read_text(), "someone else's, beside it", "a sibling is never touched")
+        self.assertFalse(r.at(f"{r.ETC}/Caddyfile").exists(), "its own file went")
+        self.assertFalse(r.at(r.DATA).exists(), "the service-written data folder went whole")
 
     def test_teardown_needs_the_name(self):
         r.Manifest().own("paths", f"{r.ETC}/x")

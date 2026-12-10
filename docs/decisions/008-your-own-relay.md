@@ -305,7 +305,13 @@ In every case the stored access mode is unchanged, and a restricted relay is nev
   setting that deletes old messages (`retention_seconds` concerns the copies kept of redacted
   events only).
 - **Teardown** stops both services, then removes, from the manifest only, the units, users,
-  data, configuration, certificates, nftables table and the namespace's journal files. It
+  configuration, binaries, nftables table and the namespace's journal files: each of its own
+  files one by one, then each folder it made only if that leaves it empty. Only the two folders
+  the services themselves write, the relay's data and the front's certificates, are removed
+  with everything in them. Anything else found in its folders was put there by someone else:
+  it is kept, with its folder, and reported; it is never counted as a failure. A failure to
+  remove one of its own entries keeps the manifest for a rerun. The lock file
+  (`/run/aip-relay.lock`) stays; it is empty and goes at the next reboot. It
   lists what it removed, and what it cannot remove:
   - the provider's snapshots, backups, disks and logs;
   - the DNS record;

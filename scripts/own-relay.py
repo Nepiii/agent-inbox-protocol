@@ -1724,6 +1724,8 @@ def cmd_disable(host: Host, account: str) -> None:
 
 # ---------------------------------------------------------------- teardown
 
+WHOLE_DIRS = (DATA, FRONT)  # the only folders removed with everything in them
+
 STATE_FILES = (MANIFEST, ACCESS, INVITES, STATIC_TOKEN, MARK_STOPPED, MARK_INCOMPLETE,
                f"{STATE}/firewall-pending", f"{STATE}/firewall-confirm")
 
@@ -1771,11 +1773,24 @@ def _teardown_locked(host: Host, manifest: Manifest) -> bool:
         except OSError:
             failed.append(str(d))
     left = []
+    kept = []
     for path in sorted(manifest.data["paths"], key=len, reverse=True):
         p = at(path)
         try:
             if p.is_dir() and not p.is_symlink():
-                shutil.rmtree(p)
+                if path in WHOLE_DIRS:
+                    shutil.rmtree(p)  # written by the services themselves: all of it is the relay's
+                else:
+                    # Its own listed files are gone already (deepest first); anything else in here
+                    # was put there by someone else and stays, with the folder.
+                    inside = sorted(x.name for x in p.iterdir())
+                    if inside:
+                        if any(f"{path}/{n}" in left for n in inside):
+                            left.append(path)  # one of its own entries failed: retried with it
+                            continue
+                        kept.append(f"{path} (holds what this command did not make: {', '.join(inside)})")
+                        continue
+                    p.rmdir()
             elif p.exists() or p.is_symlink():
                 p.unlink()
             else:
@@ -1799,6 +1814,8 @@ def _teardown_locked(host: Host, manifest: Manifest) -> bool:
             failed.append(f"package {pkg}")
     for r in removed:
         say(f"teardown: removed {r}")
+    for k in kept:
+        say(f"teardown: kept {k}")
     if failed:
         manifest.data.update(paths=left, users=left_users)
         at(STATE).mkdir(parents=True, exist_ok=True)
@@ -1817,6 +1834,7 @@ def _teardown_locked(host: Host, manifest: Manifest) -> bool:
             removed.append(STATE)
     except OSError:
         say(f"teardown: {STATE} holds files this command did not make; they were left")
+    say(f"teardown: {LOCK} stays (an empty lock file in /run, gone at the next reboot)")
     say("teardown: not removed here, and yours to remove at the provider: the server, its disks, "
         "snapshots and backups, its reserved address, the DNS record, and the provider's own logs. "
         "Copies on people's own computers stay theirs.")
