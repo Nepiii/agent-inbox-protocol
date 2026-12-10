@@ -1526,7 +1526,7 @@ pub async fn setup_questions(
 pub fn setup_done_lines(dir: &Path) -> Vec<String> {
     let mut lines = vec![
         format!("setup: done, inbox at {}", inert(&dir.to_string_lossy())),
-        "Its rules.json and facts.json start empty: until you add rules, every request is refused."
+        "Its rules.json and facts.json start empty: until you add rules (rule add), every request is refused."
             .to_owned(),
     ];
     if let Some(word) = shell_word(dir) {
@@ -1934,18 +1934,26 @@ pub fn inert_path(path: &Path) -> String {
     inert(&path.to_string_lossy())
 }
 
-/// The block that tells a person how to start `run` for the inbox at `dir` (absolute):
-/// in a second terminal, with its own `cd` line, so that it does not depend on where an
-/// earlier command was typed. Empty when the path cannot be printed as a command.
+/// The steps after pairing, for the inbox at `dir` (absolute): a fact and a rule first
+/// (run has nothing to answer from without them, and reads them only when it starts;
+/// evaluation 008), then run in a second terminal. Each block has its own `cd` line, so
+/// that it does not depend on where an earlier command was typed. Without a path that can
+/// be printed as a command, the same steps in words.
 pub fn run_next(dir: &Path) -> Vec<String> {
     match shell_word(dir) {
         Some(dir) => vec![
-            "Next, open a second terminal, keep it open, and run there:".to_owned(),
+            "Next, to answer this peer's questions, write a fact and a rule; each asks its questions:"
+                .to_owned(),
+            format!("  cd {dir}"),
+            "  agent-inbox --dir . fact add".to_owned(),
+            "  agent-inbox --dir . rule add".to_owned(),
+            "Then open a second terminal, keep it open, and run there:".to_owned(),
             format!("  cd {dir}"),
             "  agent-inbox --dir . run".to_owned(),
         ],
         None => vec![
-            "Next, start run for this inbox in a second terminal, and keep it open.".to_owned(),
+            "Next, to answer this peer's questions, write a fact and a rule (fact add, rule add) for this inbox; then start run in a second terminal, and keep it open."
+                .to_owned(),
         ],
     }
 }
@@ -5541,7 +5549,11 @@ mod tests {
         assert_eq!(
             run_next(Path::new("/home/a/my inbox")),
             [
-                "Next, open a second terminal, keep it open, and run there:",
+                "Next, to answer this peer's questions, write a fact and a rule; each asks its questions:",
+                "  cd '/home/a/my inbox'",
+                "  agent-inbox --dir . fact add",
+                "  agent-inbox --dir . rule add",
+                "Then open a second terminal, keep it open, and run there:",
                 "  cd '/home/a/my inbox'",
                 "  agent-inbox --dir . run",
             ]
@@ -5972,7 +5984,7 @@ mod tests {
             setup_done_lines(Path::new("/home/a/my inbox")),
             [
                 "setup: done, inbox at /home/a/my inbox",
-                "Its rules.json and facts.json start empty: until you add rules, every request is refused.",
+                "Its rules.json and facts.json start empty: until you add rules (rule add), every request is refused.",
                 "Next: invite someone to pair, or accept an invite you received.",
                 "To invite, run these two lines:",
                 "  cd '/home/a/my inbox'",
