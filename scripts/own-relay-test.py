@@ -215,6 +215,26 @@ class Faults(unittest.TestCase):
             r.check_conflicts(FakeHost(), r.Manifest())
         self.assertIn("without this command's manifest", str(cm.exception))
 
+    def test_a_missing_program_is_a_failed_command_not_a_crash(self):
+        host = r.Host()
+        out = host.run(["aip-no-such-program-xyz"], check=False)
+        self.assertEqual(out.returncode, 127)
+        with self.assertRaises(r.Stop):
+            host.run(["aip-no-such-program-xyz"])
+
+    def test_conflicts_before_nft_is_installed(self):
+        """The rehearsal's first finding: Debian 12's cloud image has no nft until install adds it."""
+        orig = r.shutil.which
+        self.addCleanup(setattr, r.shutil, "which", orig)
+        r.shutil.which = lambda name: None if name == "nft" else orig(name)
+        host = FakeHost({("nft",): (127, ""), ("iptables-save",): (127, ""), ("id",): (1, "")})
+        r.check_conflicts(host, r.Manifest())  # nothing in the way: no exception
+        host = FakeHost({("nft",): (127, ""), ("id",): (1, ""),
+                         ("iptables-save",): (0, "*filter\n-A INPUT -j DROP\nCOMMIT\n")})
+        with self.assertRaises(r.Stop) as cm:
+            r.check_conflicts(host, r.Manifest())
+        self.assertIn("iptables rules exist", str(cm.exception))
+
     def test_the_rollback_is_armed_and_proven_before_the_new_rules_load(self):
         host = FakeHost({("systemctl", "is-active"): (3, "inactive\n")})
         stage = r.ROOT / "stage"

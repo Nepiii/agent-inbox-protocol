@@ -360,7 +360,10 @@ class Host:
     """Everything that touches the system goes through here, so tests can replace it."""
 
     def run(self, cmd: list[str], check: bool = True, **kw) -> subprocess.CompletedProcess:
-        r = subprocess.run(cmd, capture_output=True, text=True, **kw)
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True, **kw)
+        except FileNotFoundError:  # a missing program is a failed command, never a crash
+            r = subprocess.CompletedProcess(cmd, 127, "", f"{cmd[0]}: not installed")
         if check and r.returncode != 0:
             raise Stop(f"{cmd[0]} failed: {(r.stderr or r.stdout).strip()[-300:]}")
         return r
@@ -792,6 +795,12 @@ def check_conflicts(host: Host, manifest: Manifest) -> None:
     for other in ("ufw", "firewalld"):
         if host.systemctl("is-active", other, check=False).stdout.strip() == "active":
             problems.append(f"{other} is active: one firewall manager at a time")
+    if not shutil.which("nft"):
+        # No nft yet (install adds it): no nftables rules can exist. A legacy iptables rule set
+        # would still be a firewall this command does not manage.
+        legacy = host.run(["iptables-save"], check=False)
+        if legacy.returncode == 0 and re.search(r"^-A ", legacy.stdout, re.M):
+            problems.append("iptables rules exist: this command manages nftables only")
     ruleset = host.run(["nft", "-j", "list", "ruleset"], check=False)
     if ruleset.returncode == 0 and ruleset.stdout.strip():
         try:
