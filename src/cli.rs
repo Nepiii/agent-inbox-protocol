@@ -54,7 +54,103 @@ const CS: &str = "/_matrix/client/v3";
 /// program's exit code. Never contains reply, fact or question text, a passphrase, a
 /// password or a token.
 #[derive(Debug)]
-pub struct Failure(pub String, pub Exit);
+pub struct Failure(pub String, pub Exit, pub &'static str);
+
+/// The fixed error codes (Decision 005, 3b): one per refusal a person can meet, printed
+/// with it and counted (if the person agreed to count) under it. `other` is every refusal
+/// without a code of its own. The list is also `--help --json`'s `usage.errors`, and
+/// `docs/spec/v0.1/usage-codes.json`, which `scripts/cli-docs-check.sh` compares.
+pub const ERROR_CODES: &[(&str, &str)] = &[
+    (
+        "relay-unreachable",
+        "the relay did not answer in time, or could not be connected to",
+    ),
+    (
+        "relay-not-a-relay",
+        "something answered, but not as a relay does",
+    ),
+    (
+        "relay-address-refused",
+        "the relay address is not one the program accepts",
+    ),
+    (
+        "relay-ca-refused",
+        "the pinned relay CA is missing, changed, or not a usable certificate",
+    ),
+    (
+        "relay-binding-mismatch",
+        "config.json names another relay than the account's; nothing was sent",
+    ),
+    ("name-taken", "the user name is already taken on the relay"),
+    (
+        "store-passphrase-wrong",
+        "the passphrase does not open the inbox's store",
+    ),
+    ("secret-missing", "a secret was not given, or was empty"),
+    ("store-in-use", "another process has the inbox open"),
+    (
+        "store-unsafe",
+        "the inbox's folder can be entered or changed by others",
+    ),
+    ("no-inbox-here", "this folder holds no inbox"),
+    ("inbox-exists", "this folder already holds an inbox"),
+    (
+        "code-mismatch",
+        "the pairing code was not confirmed, or --code did not match",
+    ),
+    (
+        "pairing-file-invalid",
+        "the invite or acceptance is not valid, or not of the expected kind",
+    ),
+    ("invite-expired", "the invite has expired"),
+    ("invite-used", "the invite is unknown here, or already used"),
+    (
+        "pairing-not-active",
+        "the pairing is not active (awaiting its room, suspended or revoked)",
+    ),
+    (
+        "endpoint-not-answering",
+        "the inbox's agent endpoint did not answer (run --agent)",
+    ),
+    (
+        "program-path-refused",
+        "a harness should not keep this program's path",
+    ),
+    ("other", "any other refusal"),
+];
+
+/// The steps a usage report may say were reached (Decision 005, 3b), each defined.
+pub const USAGE_STEPS: &[(&str, &str)] = &[
+    ("setup", "an inbox was made (setup or init)"),
+    ("paired", "pair accept or pair confirm succeeded"),
+    ("run", "run started its owner loop"),
+    (
+        "answered",
+        "this inbox received an answer to a question it asked",
+    ),
+    (
+        "agent-connected",
+        "connect's probe of the agent endpoint answered",
+    ),
+];
+
+/// The platforms a usage report may name, and its count buckets (Decision 005, 3b).
+pub const USAGE_PLATFORMS: &[&str] = &["linux-x86_64", "linux-aarch64", "macos-arm64"];
+pub const USAGE_BUCKETS: &[&str] = &["1", "2-5", "6+"];
+/// The usage report's format, as `usage-codes.json` names it.
+pub const USAGE_FORMAT: &str = "agent-inbox-usage-1";
+
+/// The usage codes as one object: `--help --json`'s `usage`, and exactly the content of
+/// `docs/spec/v0.1/usage-codes.json`.
+pub fn usage_codes() -> Value {
+    json!({
+        "format": USAGE_FORMAT,
+        "errors": ERROR_CODES.iter().map(|(code, meaning)| json!({"code": code, "meaning": meaning})).collect::<Vec<_>>(),
+        "steps": USAGE_STEPS.iter().map(|(step, meaning)| json!({"step": step, "meaning": meaning})).collect::<Vec<_>>(),
+        "platforms": USAGE_PLATFORMS,
+        "buckets": USAGE_BUCKETS,
+    })
+}
 
 /// The class of a failure: the program's exit code (0 is success). Stable for scripts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -71,10 +167,41 @@ pub enum Exit {
 
 impl Failure {
     pub fn refused(text: impl Into<String>) -> Self {
-        Self(text.into(), Exit::Refused)
+        Self(text.into(), Exit::Refused, "other")
     }
     pub fn secret(text: impl Into<String>) -> Self {
-        Self(text.into(), Exit::Secret)
+        Self(text.into(), Exit::Secret, "secret-missing")
+    }
+    /// The same failure, with its error code from [`ERROR_CODES`].
+    pub fn code(mut self, code: &'static str) -> Self {
+        debug_assert!(ERROR_CODES.iter().any(|(c, _)| *c == code), "{code}");
+        self.2 = code;
+        self
+    }
+}
+
+/// The error code of an agent error (Decision 005), by its type alone, never by its text.
+fn agent_error_code(e: &AgentError) -> &'static str {
+    match e {
+        AgentError::StorePassphrase => "store-passphrase-wrong",
+        AgentError::StoreBusy => "store-in-use",
+        AgentError::UnknownInvite => "invite-used",
+        AgentError::InviteExpired => "invite-expired",
+        AgentError::InvalidPairingInput(_) => "pairing-file-invalid",
+        AgentError::PairingNotActive => "pairing-not-active",
+        AgentError::Transport(t) => transport_error_code(t),
+        AgentError::StoreUnsafe(_) => "store-unsafe",
+        AgentError::NoStore => "no-inbox-here",
+        _ => "other",
+    }
+}
+
+fn transport_error_code(e: &TransportError) -> &'static str {
+    match e {
+        TransportError::Unreachable(_) => "relay-unreachable",
+        TransportError::NotJson => "relay-not-a-relay",
+        TransportError::AddressRefused(_) => "relay-address-refused",
+        _ => "other",
     }
 }
 
@@ -90,7 +217,15 @@ impl<E: std::error::Error + 'static> From<E> for Failure {
                 _ => Exit::Refused,
             },
         };
-        Self(e.to_string(), exit)
+        let code = match (
+            any.downcast_ref::<AgentError>(),
+            any.downcast_ref::<TransportError>(),
+        ) {
+            (Some(agent), _) => agent_error_code(agent),
+            (_, Some(transport)) => transport_error_code(transport),
+            _ => "other",
+        };
+        Self(e.to_string(), exit, code)
     }
 }
 
@@ -210,7 +345,7 @@ impl Secrets for EnvOrTerminal {
             .injected
             .iter()
             .find_map(|(kind, injected)| match injected {
-                Some(Err(Failure(why, _))) if *kind == secret => Some(why.clone()),
+                Some(Err(Failure(why, ..))) if *kind == secret => Some(why.clone()),
                 _ => None,
             });
         if let Some(why) = malformed {
@@ -323,27 +458,29 @@ pub const RELAY_CA_FILE: &str = "relay-ca.pem";
 /// fingerprint `config.json` gives. Anything else is refused, never system trust instead.
 pub fn config_relay(dir: &Path, config: &Config) -> Result<crate::relay::Relay, Failure> {
     use crate::relay::{Origin, Relay, Trust};
-    let origin = Origin::parse(&config.relay)
-        .map_err(|why| Failure::refused(format!("config.json's relay is not accepted: {why}")))?;
+    let origin = Origin::parse(&config.relay).map_err(|why| {
+        Failure::refused(format!("config.json's relay is not accepted: {why}"))
+            .code("relay-address-refused")
+    })?;
+    let ca_refused = |text: String| Failure::refused(text).code("relay-ca-refused");
     let trust = match &config.relay_ca_sha256 {
         None => Trust::System,
         Some(text) => {
             let expected = crate::relay::parse_sha256(text)
-                .ok_or_else(|| Failure::refused("config.json's relayCaSha256 is not a SHA-256"))?;
+                .ok_or_else(|| ca_refused("config.json's relayCaSha256 is not a SHA-256".into()))?;
             let pem = std::fs::read(dir.join(RELAY_CA_FILE)).map_err(|e| {
-                Failure::refused(format!(
+                ca_refused(format!(
                     "the pinned relay CA ({RELAY_CA_FILE}) cannot be read ({}); nothing was sent",
                     e.kind()
                 ))
             })?;
-            let (der, sha256) = crate::relay::read_ca(&pem).map_err(|why| {
-                Failure::refused(format!("{RELAY_CA_FILE}: {why}; nothing was sent"))
-            })?;
+            let (der, sha256) = crate::relay::read_ca(&pem)
+                .map_err(|why| ca_refused(format!("{RELAY_CA_FILE}: {why}; nothing was sent")))?;
             if sha256 != expected {
-                return fail(format!(
+                return Err(ca_refused(format!(
                     "{RELAY_CA_FILE} is not the CA config.json pins (SHA-256 {}); nothing was sent",
                     crate::relay::hex(&expected)
-                ));
+                )));
             }
             Trust::Pinned { sha256, der }
         }
@@ -413,11 +550,12 @@ fn binding_decision(
                 Failure::refused("this inbox's relay record cannot be read; nothing was sent")
             })?;
             if recorded != wanted {
-                return fail(format!(
+                return Err(Failure::refused(format!(
                     "config.json names {}, but this inbox's account is on {}; nothing was sent",
                     inert(&wanted.describe()),
                     inert(&recorded.describe())
-                ));
+                ))
+                .code("relay-binding-mismatch"));
             }
             Ok(None)
         }
@@ -426,9 +564,10 @@ fn binding_decision(
             // accepts no other), and it has no trust to choose but the system's.
             let loopback = !relay.origin.https && relay.trust == crate::relay::Trust::System;
             if !loopback {
-                return fail(
+                return Err(Failure::refused(
                     "this inbox has no relay record, and its relay is not this machine's; nothing was sent",
-                );
+                )
+                .code("relay-binding-mismatch"));
             }
             Ok(Some(serde_json::to_vec(&wanted)?))
         }
@@ -632,8 +771,10 @@ pub async fn init_relay(
 
 /// A relay address read strictly, in the system trust mode.
 pub fn system_relay(text: &str) -> Result<crate::relay::Relay, Failure> {
-    let origin = crate::relay::Origin::parse(text)
-        .map_err(|why| Failure::refused(format!("the relay address is not accepted: {why}")))?;
+    let origin = crate::relay::Origin::parse(text).map_err(|why| {
+        Failure::refused(format!("the relay address is not accepted: {why}"))
+            .code("relay-address-refused")
+    })?;
     crate::relay::Relay::new(origin, crate::relay::Trust::System).map_err(Failure::refused)
 }
 
@@ -654,14 +795,22 @@ pub fn confirmed_ca(
     let mut pem = Vec::new();
     std::fs::File::open(file)
         .and_then(|f| f.take(MAX_CA_FILE + 1).read_to_end(&mut pem))
-        .map_err(|e| Failure::refused(format!("the CA file cannot be read ({})", e.kind())))?;
+        .map_err(|e| {
+            Failure::refused(format!("the CA file cannot be read ({})", e.kind()))
+                .code("relay-ca-refused")
+        })?;
     if pem.len() as u64 > MAX_CA_FILE {
-        return fail("the CA file is longer than one certificate can be");
+        return Err(
+            Failure::refused("the CA file is longer than one certificate can be")
+                .code("relay-ca-refused"),
+        );
     }
-    let (der, sha256) = crate::relay::read_ca(&pem).map_err(Failure::refused)?;
+    let (der, sha256) = crate::relay::read_ca(&pem)
+        .map_err(|why| Failure::refused(why).code("relay-ca-refused"))?;
     // Validated as the pinned root it is to be, before it is confirmed or recorded.
-    crate::relay::check_anchor(&der)
-        .map_err(|why| Failure::refused(format!("{why}; nothing was changed")))?;
+    crate::relay::check_anchor(&der).map_err(|why| {
+        Failure::refused(format!("{why}; nothing was changed")).code("relay-ca-refused")
+    })?;
     let shown = crate::relay::hex(&sha256);
     match expected {
         Some(text) => {
@@ -669,9 +818,10 @@ pub fn confirmed_ca(
                 Failure::refused("--relay-ca-sha256 is 64 hex digits (colons allowed)")
             })?;
             if wanted != sha256 {
-                return fail(format!(
+                return Err(Failure::refused(format!(
                     "the CA file's SHA-256 is {shown}, not the one given; nothing was changed"
-                ));
+                ))
+                .code("relay-ca-refused"));
             }
         }
         None if mode.json || mode.non_interactive => {
@@ -709,8 +859,10 @@ pub async fn replace_relay_ca(
     let claimed = Claimed::new(dir, false)?;
     let dir = claimed.dir().to_owned();
     let mut config: Config = read_json(&dir.join("config.json"))?;
-    let origin = crate::relay::Origin::parse(&config.relay)
-        .map_err(|why| Failure::refused(format!("config.json's relay is not accepted: {why}")))?;
+    let origin = crate::relay::Origin::parse(&config.relay).map_err(|why| {
+        Failure::refused(format!("config.json's relay is not accepted: {why}"))
+            .code("relay-address-refused")
+    })?;
     let new = crate::relay::Relay::new(origin, trust).map_err(Failure::refused)?;
     let crate::relay::Trust::Pinned { der, .. } = &new.trust else {
         return fail("relay-ca replace needs a CA");
@@ -849,7 +1001,7 @@ async fn init_with(
         return changed();
     }
     if dir.join("config.json").exists() {
-        return fail("this directory already holds an agent");
+        return Err(Failure::refused("this directory already holds an agent").code("inbox-exists"));
     }
     let passphrase = secrets.get(Secret::StorePassphrase)?;
     let password = secrets.get(Secret::AccountPassword)?;
@@ -970,6 +1122,7 @@ fn registration_failure(e: TransportError) -> Failure {
     match &e {
         TransportError::Status { status: 400, body } if body["errcode"] == "M_USER_IN_USE" => {
             Failure::refused("this user name is already taken on this relay: choose another --user")
+                .code("name-taken")
         }
         _ => e.into(),
     }
@@ -1004,10 +1157,11 @@ pub struct StatusReport {
 /// while `run` does.
 pub async fn status(dir: &Path) -> Result<StatusReport, Failure> {
     if !dir.join("config.json").is_file() {
-        return fail(format!(
+        return Err(Failure::refused(format!(
             "no inbox at {}: create one with init",
             inert(&dir.to_string_lossy())
-        ));
+        ))
+        .code("no-inbox-here"));
     }
     let config: Config = read_json(&dir.join("config.json"))?;
     let pairings = crate::agent::read_pairings(dir)
@@ -1229,7 +1383,7 @@ pub async fn setup_questions(
                     " To see it, run these two lines:\n  cd {word}\n  agent-inbox --dir . status\nTo start another one, run setup again and give a new folder."
                 ));
             }
-            return fail(text);
+            return Err(Failure::refused(text).code("inbox-exists"));
         }
         match std::fs::symlink_metadata(&path) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -1493,10 +1647,11 @@ pub fn connect(
         );
     }
     if !dir.join("config.json").is_file() {
-        return fail(format!(
+        return Err(Failure::refused(format!(
             "no inbox in this folder ({}): cd to your inbox's folder, or create one with setup",
             inert(&dir.to_string_lossy())
-        ));
+        ))
+        .code("no-inbox-here"));
     }
     let inbox = std::fs::canonicalize(dir).map_err(|e| {
         Failure::refused(format!(
@@ -1560,7 +1715,7 @@ pub fn connect(
             text.push('\n');
             text.push_str(&advice);
         }
-        return fail(text);
+        return Err(Failure::refused(text).code("program-path-refused"));
     }
     let program_word = shell_word(&program).ok_or_else(|| {
         Failure::refused("the program's path cannot be printed as a command safely")
@@ -1670,8 +1825,10 @@ pub fn read_pairing_file(
 ) -> Result<Vec<u8>, Failure> {
     let full = absolute(path, cwd);
     match std::fs::File::open(&full) {
-        Ok(file) => crate::pairfile::read_bounded(file)
-            .map_err(|why| Failure::refused(format!("that is not an {}: {why}", kind.word()))),
+        Ok(file) => crate::pairfile::read_bounded(file).map_err(|why| {
+            Failure::refused(format!("that is not an {}: {why}", kind.word()))
+                .code("pairing-file-invalid")
+        }),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             let folder = full.parent().unwrap_or(cwd);
             let name = full.file_name().map(Path::new).unwrap_or(path);
@@ -1728,10 +1885,11 @@ pub fn check_pairing(
             if matches!(answer.trim(), "y" | "yes") {
                 Ok(PairBasis::CodeMatched)
             } else {
-                fail(format!(
+                Err(Failure::refused(format!(
                     "pair: the codes were not confirmed, so nothing was done with this {}.",
                     kind.word()
                 ))
+                .code("code-mismatch"))
             }
         }
         (true, _) => fail(
@@ -1742,10 +1900,11 @@ pub fn check_pairing(
             kind.word()
         )),
         (false, PairCheck::Code(expected)) if expected == code => Ok(PairBasis::CodeMatched),
-        (false, PairCheck::Code(_)) => fail(format!(
+        (false, PairCheck::Code(_)) => Err(Failure::refused(format!(
             "pair: --code does not match this {}, so nothing was done with it.",
             kind.word()
-        )),
+        ))
+        .code("code-mismatch")),
         (false, PairCheck::TrustChannel) => Ok(PairBasis::TrustedChannel),
     }
 }
@@ -3820,7 +3979,7 @@ pub fn help_json() -> Value {
             "options": c.options.iter().filter(|o| here(o.endpoint_only)).map(option).collect::<Vec<_>>(),
             "modes": c.modes,
             "stdin": c.stdin,
-            "json": if c.modes { json!({ "ok": c.json, "error": ["error", "exit"] }) } else { Value::Null },
+            "json": if c.modes { json!({ "ok": c.json, "error": ["error", "exit", "code"] }) } else { Value::Null },
             "about": c.about,
         })
     };
@@ -3874,6 +4033,7 @@ pub fn help_json() -> Value {
             .map(|(code, about)| json!({ "code": code, "about": about }))
             .collect::<Vec<_>>(),
         "environment": [STORE_PASSPHRASE, ACCOUNT_PASSWORD],
+        "usage": usage_codes(),
     })
 }
 
@@ -4359,6 +4519,77 @@ mod tests {
         std::fs::remove_dir_all(&root).unwrap();
     }
 
+    /// The usage codes (Decision 005): the committed `docs/spec/v0.1/usage-codes.json` is
+    /// exactly what the program says; codes are unique kebab-case, `other` is last; the
+    /// typed agent errors map to their codes, never by their text.
+    #[test]
+    fn the_usage_codes_are_one_list() {
+        let file: Value =
+            serde_json::from_str(include_str!("../docs/spec/v0.1/usage-codes.json")).unwrap();
+        assert_eq!(file, usage_codes());
+        let codes: Vec<&str> = ERROR_CODES.iter().map(|(c, _)| *c).collect();
+        let mut unique = codes.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(unique.len(), codes.len());
+        assert_eq!(codes.last(), Some(&"other"));
+        for code in &codes {
+            assert!(
+                code.bytes().all(|b| b.is_ascii_lowercase() || b == b'-'),
+                "{code}"
+            );
+        }
+        for (e, code) in [
+            (AgentError::StorePassphrase, "store-passphrase-wrong"),
+            (AgentError::StoreBusy, "store-in-use"),
+            (AgentError::UnknownInvite, "invite-used"),
+            (AgentError::InviteExpired, "invite-expired"),
+            (AgentError::InvalidPairingInput("x"), "pairing-file-invalid"),
+            (AgentError::PairingNotActive, "pairing-not-active"),
+            (
+                AgentError::Transport(TransportError::Unreachable("x".into())),
+                "relay-unreachable",
+            ),
+            (
+                AgentError::Transport(TransportError::NotJson),
+                "relay-not-a-relay",
+            ),
+            (AgentError::NoStore, "no-inbox-here"),
+            (AgentError::StoreUnsafe("synthetic".into()), "store-unsafe"),
+            // Local-state text that reads like a store refusal is still not one.
+            (
+                AgentError::State("there is no agent in this directory; must be mode 700".into()),
+                "other",
+            ),
+            (AgentError::Halted, "other"),
+        ] {
+            let failure: Failure = e.into();
+            assert_eq!(failure.2, code, "{}", failure.0);
+            assert!(codes.contains(&failure.2));
+        }
+        // The store directory's own refusal, as Claimed::new words it.
+        let dir = std::env::temp_dir().join(format!("aip-codes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o770)).unwrap();
+        }
+        let refused: Failure = crate::agent::Claimed::new(&dir, false)
+            .err()
+            .unwrap()
+            .into();
+        assert_eq!(refused.2, "store-unsafe", "{}", refused.0);
+        std::fs::remove_dir_all(&dir).unwrap();
+        let missing: Failure = crate::agent::Claimed::new(&dir, false)
+            .err()
+            .unwrap()
+            .into();
+        assert_eq!(missing.2, "no-inbox-here", "{}", missing.0);
+        assert_eq!(Failure::refused("x").2, "other");
+        assert_eq!(Failure::secret("x").2, "secret-missing");
+    }
+
     /// The relay binding (Decision 004, 3c): a record and the configured relay must agree
     /// in scheme, host, effective port and trust; a legacy inbox is adopted only on the two
     /// literal loopback forms, from local state; anything else is refused.
@@ -4391,6 +4622,7 @@ mod tests {
         ] {
             let e = binding_decision(Some(&record(&here)), &other).unwrap_err();
             assert!(e.0.contains("nothing was sent"), "{}", e.0);
+            assert_eq!(e.2, "relay-binding-mismatch", "{}", e.0);
         }
         let e = binding_decision(
             Some(&record(&relay("https://relay.example", pinned(1)))),
@@ -4398,6 +4630,7 @@ mod tests {
         )
         .unwrap_err();
         assert!(e.0.contains("pinned CA, SHA-256"), "{}", e.0);
+        assert_eq!(e.2, "relay-binding-mismatch");
         // A record that cannot be read.
         assert!(binding_decision(Some(b"not json"), &here).is_err());
         assert!(binding_decision(
@@ -4444,11 +4677,14 @@ mod tests {
             relay_ca_sha256: sha,
         };
         let good = config(Some(crate::relay::hex(&sha)));
+        // Each refusal of the pinned CA carries relay-ca-refused (Decision 005).
+        let ca_refused = |config: &Config| {
+            let e = config_relay(&dir, config).unwrap_err();
+            assert_eq!(e.2, "relay-ca-refused", "{}", e.0);
+            e.0
+        };
         // Missing.
-        assert!(config_relay(&dir, &good)
-            .unwrap_err()
-            .0
-            .contains("cannot be read"));
+        assert!(ca_refused(&good).contains("cannot be read"));
         // Present and matching.
         std::fs::write(dir.join(RELAY_CA_FILE), &pem).unwrap();
         assert!(matches!(
@@ -4457,18 +4693,43 @@ mod tests {
         ));
         // Another certificate in its place.
         std::fs::write(dir.join(RELAY_CA_FILE), pem_of(&[1, 2, 3])).unwrap();
-        assert!(config_relay(&dir, &good)
-            .unwrap_err()
-            .0
-            .contains("is not the CA config.json pins"));
+        assert!(ca_refused(&good).contains("is not the CA config.json pins"));
         // Not PEM, and two certificates.
         std::fs::write(dir.join(RELAY_CA_FILE), b"junk").unwrap();
-        assert!(config_relay(&dir, &good).is_err());
+        ca_refused(&good);
         std::fs::write(dir.join(RELAY_CA_FILE), format!("{pem}{pem}")).unwrap();
-        assert!(config_relay(&dir, &good).is_err());
+        ca_refused(&good);
         // A fingerprint that is not one; a pin with plain HTTP.
         std::fs::write(dir.join(RELAY_CA_FILE), &pem).unwrap();
-        assert!(config_relay(&dir, &config(Some("abc".into()))).is_err());
+        ca_refused(&config(Some("abc".into())));
+        // An address the grammar refuses: relay-address-refused, here and from the
+        // transport, which refuses it the same way.
+        let mut odd = good.clone();
+        odd.relay = "https://relay.example/path".into();
+        assert_eq!(
+            config_relay(&dir, &odd).unwrap_err().2,
+            "relay-address-refused"
+        );
+        assert_eq!(
+            system_relay("http://10.0.0.1:8008").unwrap_err().2,
+            "relay-address-refused"
+        );
+        let refused: Failure = crate::transport::HttpTransport::new("http://localhost:8008", "t")
+            .err()
+            .unwrap()
+            .into();
+        assert_eq!(refused.2, "relay-address-refused", "{}", refused.0);
+        // A CA file that is not one, or not the fingerprint given, when it is confirmed.
+        std::fs::write(dir.join("junk.pem"), b"junk").unwrap();
+        let mut never = |_: &str| -> std::io::Result<String> { panic!("asked") };
+        let confirm =
+            |file: &str, sha: &str, never: &mut dyn FnMut(&str) -> std::io::Result<String>| {
+                confirmed_ca(&dir.join(file), Some(sha), Mode::default(), never).unwrap_err()
+            };
+        let e = confirm("junk.pem", &crate::relay::hex(&sha), &mut never);
+        assert_eq!(e.2, "relay-ca-refused", "{}", e.0);
+        let e = confirm(RELAY_CA_FILE, &crate::relay::hex(&[0u8; 32]), &mut never);
+        assert_eq!(e.2, "relay-ca-refused", "{}", e.0);
         let mut http = good.clone();
         http.relay = "http://127.0.0.1:8008".into();
         assert!(config_relay(&dir, &http).is_err());
@@ -6530,7 +6791,7 @@ approve 1
             secrets.get(Secret::StorePassphrase).unwrap(),
             "synthetic-passphrase"
         );
-        let Failure(why, _) = secrets.get(Secret::AccountPassword).unwrap_err();
+        let Failure(why, ..) = secrets.get(Secret::AccountPassword).unwrap_err();
         assert!(
             why.contains(ACCOUNT_PASSWORD) && !why.contains("synthetic"),
             "{why}"
@@ -6579,7 +6840,7 @@ approve 1
             "--owner-uid 1000",
             "--socket s --owner-uid root",
         ] {
-            let Err(Failure(why, _)) = parse_bridge(&args(refused)) else {
+            let Err(Failure(why, ..)) = parse_bridge(&args(refused)) else {
                 panic!("{refused} was accepted");
             };
             assert!(!why.contains("SYNTHETIC-SECRET"), "{why}");
@@ -6601,7 +6862,7 @@ approve 1
             "--dir a pair invite --minutes --json",
             "--dir a run --agent-endpoint --json",
         ] {
-            let Failure(message, exit) = parse(&args(line)).unwrap_err();
+            let Failure(message, exit, ..) = parse(&args(line)).unwrap_err();
             assert_eq!(exit, Exit::Refused, "{line}");
             assert!(message.contains("needs a value"), "{line}: {message}");
         }
@@ -6680,7 +6941,7 @@ approve 1
             "--dir a --password synthetic-value run",
             "--dir a run -p",
         ] {
-            let Failure(message, _) = parse(&args(line)).unwrap_err();
+            let Failure(message, ..) = parse(&args(line)).unwrap_err();
             assert!(
                 message.contains("secrets are never given as options"),
                 "{line}"
@@ -6769,7 +7030,7 @@ approve 1
             let _ = std::fs::remove_dir_all(&dir);
             let relay = one_answer_relay(answer);
             let refused = init(&dir, &relay, "alice", "DEV", &mut TwoSecrets).await;
-            let Err(Failure(text, _)) = refused else {
+            let Err(Failure(text, ..)) = refused else {
                 panic!("{what}: registered")
             };
             assert!(
@@ -6848,7 +7109,7 @@ approve 1
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("facts.json");
         std::fs::write(&path, br#"[{"statement": "Invoice 7 is 120 euros" oops}]"#).unwrap();
-        let Failure(message, _) = read_json::<Value>(&path).unwrap_err();
+        let Failure(message, ..) = read_json::<Value>(&path).unwrap_err();
         std::fs::remove_dir_all(&dir).unwrap();
         assert!(message.contains("facts.json") && message.contains("line 1"));
         assert!(!message.contains("Invoice"), "{message}");
