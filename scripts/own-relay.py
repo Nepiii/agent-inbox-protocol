@@ -237,7 +237,7 @@ def render_units(nft_bin: str) -> dict[str, str]:
         "aip-relay.service": head + (
             "[Unit]\nDescription=Agent Inbox relay (Tuwunel, Decision 008)\n"
             "After=network-online.target aip-relay-firewall.service\n"
-            "Wants=network-online.target\n" + guard +
+            "Wants=network-online.target\nRequires=aip-relay-firewall.service\n" + guard +
             "\n[Service]\nUser=aip-relay\nGroup=aip-relay\n"
             f"ExecStart={LIB}/tuwunel -c {ETC}/relay.toml\n"
             f"ReadWritePaths={DATA}\nCapabilityBoundingSet=\nAmbientCapabilities=\n"
@@ -246,7 +246,7 @@ def render_units(nft_bin: str) -> dict[str, str]:
         "aip-relay-front.service": head + (
             "[Unit]\nDescription=Agent Inbox relay's TLS front (Caddy, Decision 008)\n"
             "After=network-online.target aip-relay.service aip-relay-firewall.service\n"
-            "Wants=network-online.target\n" + guard +
+            "Wants=network-online.target\nRequires=aip-relay-firewall.service\n" + guard +
             "\n[Service]\nUser=aip-relay-front\nGroup=aip-relay-front\n"
             f"ExecStart={LIB}/caddy run --config {ETC}/Caddyfile --adapter caddyfile\n"
             f"Environment=HOME={FRONT}\n"
@@ -347,6 +347,25 @@ class Host:
 
     def is_root(self) -> bool:
         return os.geteuid() == 0
+
+
+SERVICES = ("aip-relay-front.service", "aip-relay.service")
+
+
+def stop_services(host: "Host", units: tuple = SERVICES) -> None:
+    """Stop, then prove each is down. A failed or unproven stop raises: nothing may proceed."""
+    r = host.systemctl("stop", *units, check=False)
+    down = {u: host.systemctl("is-active", u, check=False).stdout.strip() for u in units}
+    still = [u for u, st in down.items() if st not in ("inactive", "failed")]
+    if r.returncode != 0 or still:
+        raise Stop("could not prove the relay stopped (" + ", ".join(f"{u}: {down[u]}" for u in units)
+                   + "): nothing else was done")
+
+
+def owned_or_absent(manifest: "Manifest", path: str) -> None:
+    """A path this command may write: absent, or recorded as its own."""
+    if (at(path).exists() or at(path).is_symlink()) and not manifest.owns("paths", path):
+        raise Stop(f"{path} exists and is not this command's: nothing was changed")
 
 
 def write_file(path: str, content: str | bytes, mode: int, owner: str | None = None,
@@ -588,8 +607,17 @@ def status(host: Host, quiet: bool = False) -> bool:
         else:
             check(False, f"registration: the relay did not answer ({reg})")
         check(backend_federation_closed(), "federation: closed")
-        cert = certificate(a["name"])
-        check(cert[0], cert[1])
+        state, line = certificate(a["name"])
+        if mode == "restricted":
+            # Restricted preflight: a pending certificate is expected until port 443 is reachable.
+            check(state != "invalid", line + ("" if state != "pending" else
+                                              " (normal while restricted, until Let's Encrypt can reach 443)"))
+        else:
+            check(state == "valid", line + ("" if state == "valid" else " (the relay is open: FAIL)"))
+        live = at(f"{ETC}/Caddyfile").read_text() if at(f"{ETC}/Caddyfile").exists() else ""
+        check(live == render_caddyfile(a["name"], a),
+              "front enforces the stored access mode" if live == render_caddyfile(a["name"], a)
+              else "front does NOT match the stored access mode")
     usage = shutil.disk_usage(at(DATA) if at(DATA).exists() else at("/"))
     free = usage.free / usage.total
     size = dir_size(at(DATA))
@@ -658,17 +686,22 @@ def backend_federation_closed() -> bool:
     return code in (403, 404)
 
 
-def certificate(name: str) -> tuple[bool, str]:
+def certificate(name: str) -> tuple[str, str]:
+    """'valid', 'pending' (no certificate offered yet) or 'invalid' (one offered, not valid for
+    this name or near its end)."""
     ctx = ssl.create_default_context()
     try:
         with socket.create_connection(("127.0.0.1", 443), timeout=5) as raw:
             with ctx.wrap_socket(raw, server_hostname=name) as tls:
                 cert = tls.getpeercert()
+    except ssl.SSLCertVerificationError as exc:
+        return "invalid", f"certificate for {name}: not valid ({exc.verify_message})"
     except (OSError, ssl.SSLError) as exc:
-        return True, (f"certificate for {name}: pending, none valid yet ({exc.__class__.__name__}); "
-                      "normal until Let's Encrypt can reach port 443")
+        return "pending", f"certificate for {name}: none offered yet ({exc.__class__.__name__})"
     left = ssl.cert_time_to_seconds(cert["notAfter"]) - time.time()
-    return left > 7 * 86400, f"certificate for {name}: valid, {left / 86400:.0f} days left"
+    if left <= 7 * 86400:
+        return "invalid", f"certificate for {name}: {left / 86400:.1f} days left"
+    return "valid", f"certificate for {name}: valid, {left / 86400:.0f} days left"
 
 
 # ---------------------------------------------------------------- install
@@ -703,9 +736,15 @@ def check_system(host: Host) -> str:
 
 
 def check_conflicts(host: Host, manifest: Manifest) -> None:
+    """Refuse, before anything changes, a server where anything this command would make already
+    exists and is not in its manifest."""
     problems = []
-    for unit, path in UNITS.items():
-        if at(path).exists() and not manifest.owns("paths", path):
+    if at(STATE).exists() and not at(MANIFEST).exists():
+        problems.append(f"{STATE} exists without this command's manifest")
+    for path in (DATA, FRONT, LIB, ETC, JOURNAL_CONF, *UNITS.values(),
+                 f"{ETC}/relay.toml", f"{ETC}/Caddyfile", f"{ETC}/firewall.nft",
+                 f"{LIB}/tuwunel", f"{LIB}/caddy"):
+        if (at(path).exists() or at(path).is_symlink()) and not manifest.owns("paths", path):
             problems.append(f"{path} exists and is not this command's")
     for user in USERS:
         if host.run(["id", "-u", user], check=False).returncode == 0 and not manifest.owns("users", user):
@@ -714,7 +753,7 @@ def check_conflicts(host: Host, manifest: Manifest) -> None:
         if host.systemctl("is-active", other, check=False).stdout.strip() == "active":
             problems.append(f"{other} is active: one firewall manager at a time")
     ruleset = host.run(["nft", "-j", "list", "ruleset"], check=False)
-    if ruleset.returncode == 0:
+    if ruleset.returncode == 0 and ruleset.stdout.strip():
         try:
             items = json.loads(ruleset.stdout).get("nftables", [])
         except ValueError:
@@ -808,7 +847,10 @@ def ensure_dirs(manifest: Manifest) -> None:
                               (FRONT, 0o700, "aip-relay-front"), (LIB, 0o755, "root"),
                               (ETC, 0o755, "root")):
         p = at(path)
-        if not p.exists():
+        if p.exists() or p.is_symlink():
+            if not manifest.owns("paths", path):
+                raise Stop(f"{path} exists and is not this command's: nothing was changed")
+        else:
             manifest.own("paths", path)
             p.mkdir(parents=True)
         os.chmod(p, mode)
@@ -825,6 +867,7 @@ def files_for(name: str, access: dict, registration: bool, ssh_from: list[str], 
     }
     for unit, content in render_units(nft_bin).items():
         files[UNITS[unit]] = (content, 0o644, "root", "root")
+    files["_ssh_from"] = ssh_from  # not a file: what the firewall confirmation checks
     return files
 
 
@@ -843,6 +886,13 @@ def validate_staged(host: Host, stage: Path, files: dict) -> None:
         raise Stop("the firewall table did not validate")
     relay_conf = stage / "relay.toml"
     relay_conf.write_text(files[f"{ETC}/relay.toml"][0])
+    shutil.chown(relay_conf, "root", "aip-relay")
+    os.chmod(relay_conf, 0o640)
+    validate_relay(host, stage, relay_conf)
+
+
+def validate_relay(host: Host, stage: Path, relay_conf: Path) -> None:
+    """The relay's own check, in maintenance mode, against a throwaway database."""
     shutil.chown(relay_conf, "root", "aip-relay")
     os.chmod(relay_conf, 0o640)
     tuwunel = stage / "tuwunel" if (stage / "tuwunel").exists() else at(f"{LIB}/tuwunel")
@@ -866,54 +916,89 @@ def validate_front(host: Host, caddy: Path, caddyfile: Path) -> None:
 
 
 def apply_firewall(host: Host, files: dict, stage: Path) -> None:
-    """Load the new table with an automatic rollback, unless a new SSH session confirms."""
+    """Arm the automatic rollback and prove it armed, then load the new table; keep it only if a
+    distinct SSH connection, from an allowed address, confirms within the time."""
     path = f"{ETC}/firewall.nft"
     new = files[path][0]
     if at(path).exists() and at(path).read_text() == new and \
             host.run(["nft", "list", "table", "inet", NFT_TABLE], check=False).returncode == 0:
         return
-    previous = at(path).read_text() if at(path).exists() else None
-    back = stage / "firewall.previous.nft"
-    back.write_text(previous if previous is not None else
-                    f"table inet {NFT_TABLE}\ndelete table inet {NFT_TABLE}\n")
     nft = shutil.which("nft") or "/usr/sbin/nft"
-    nonce = secrets.token_hex(4)
+    previous = at(path).read_text() if at(path).exists() else \
+        f"table inet {NFT_TABLE}\ndelete table inet {NFT_TABLE}\n"
+    nonce = secrets.token_hex(8)
     unit = f"aip-relay-fw-rollback-{nonce}"
-    keep = at(f"{STATE}/firewall-rollback-{nonce}.nft")
-    shutil.copy2(back, keep)  # the stage is removed when install ends; the timer may fire later
-    host.run([nft, "-f", str(stage / "firewall.nft")])
+    keep = f"{STATE}/firewall-rollback-{nonce}.nft"
+    write_file(keep, previous, 0o600)
     host.run(["systemd-run", "--unit", unit, "--on-active", f"{CONFIRM_SECONDS}s",
-              "--timer-property=AccuracySec=1s", nft, "-f", str(keep)])
-    confirm = at(f"{STATE}/firewall-confirm")
-    confirm.unlink(missing_ok=True)
-    write_file(f"{STATE}/firewall-nonce", nonce + "\n", 0o600)
+              "--timer-property=AccuracySec=1s", nft, "-f", str(at(keep))])
+    if host.systemctl("is-active", f"{unit}.timer", check=False).stdout.strip() != "active":
+        at(keep).unlink(missing_ok=True)
+        raise Stop("the firewall's automatic rollback could not be armed: the new rules were not loaded")
+    session = os.environ.get("SSH_CONNECTION", "")
+    write_file(f"{STATE}/firewall-pending", json.dumps({
+        "nonce": nonce, "unit": unit, "session": session,
+        "allowed": files["_ssh_from"]}) + "\n", 0o600)
+    try:
+        host.run([nft, "-f", str(stage / "firewall.nft")])
+    except Stop:
+        host.run([nft, "-f", str(at(keep))], check=False)
+        host.systemctl("stop", f"{unit}.timer", check=False)
+        raise
     say("the new firewall is loaded. Within 2 minutes, from a NEW SSH session, run:")
-    say(f"  sudo python3 -I {Path(__file__).resolve()} confirm-firewall {nonce}")
+    say(f"  sudo --preserve-env=SSH_CONNECTION python3 -I {Path(__file__).resolve()} confirm-firewall {nonce}")
     say("If you cannot connect, wait: the previous rules come back by themselves.")
+    confirm = at(f"{STATE}/firewall-confirm")
     end = time.time() + CONFIRM_SECONDS - 5
     while time.time() < end:
         if confirm.exists() and confirm.read_text().strip() == nonce:
             host.systemctl("stop", f"{unit}.timer", check=False)
-            keep.unlink(missing_ok=True)
-            confirm.unlink()
-            say("firewall confirmed from a new session")
+            if host.systemctl("is-active", f"{unit}.timer", check=False).stdout.strip() == "active":
+                raise Stop("confirmed, but the rollback timer would not stop: the previous rules "
+                           "will come back; run install again")
+            for f in (confirm, at(keep), at(f"{STATE}/firewall-pending")):
+                f.unlink(missing_ok=True)
+            say("firewall confirmed from a distinct SSH connection")
             return
         time.sleep(1)
+    # Not confirmed: wait for the rollback, and say only what can be shown.
+    for _ in range(30):
+        if host.systemctl("is-active", f"{unit}.timer", check=False).stdout.strip() != "active":
+            break
+        time.sleep(1)
+    restored = host.run([nft, "list", "table", "inet", NFT_TABLE], check=False).returncode != 0 \
+        if not at(path).exists() else None
+    at(f"{STATE}/firewall-pending").unlink(missing_ok=True)
+    if restored is False:
+        raise Stop("the firewall was not confirmed and the rollback could not be shown: check "
+                   f"`nft list table inet {NFT_TABLE}` before anything else")
     raise Stop("the firewall was not confirmed: the previous rules are back, nothing else changed")
 
 
 def confirm_firewall(nonce: str) -> None:
-    wanted = at(f"{STATE}/firewall-nonce")
-    if not wanted.exists() or wanted.read_text().strip() != nonce:
+    """From a distinct SSH connection, coming from an address the new rules allow."""
+    pending = read_json(f"{STATE}/firewall-pending", None)
+    if not pending or pending.get("nonce") != nonce:
         raise Stop("no firewall change waits for this confirmation")
+    here = os.environ.get("SSH_CONNECTION", "").split()
+    if len(here) < 2:
+        raise Stop("run it over SSH, with sudo --preserve-env=SSH_CONNECTION, as printed")
+    if " ".join(here[:2]) == " ".join(pending.get("session", "").split()[:2]):
+        raise Stop("this is the installing session: confirm from a NEW SSH connection")
+    client = ipaddress.ip_address(here[0])
+    if not any(client in ipaddress.ip_network(n) for n in pending.get("allowed", [])):
+        raise Stop(f"this connection comes from {client}, which --ssh-from does not include")
     write_file(f"{STATE}/firewall-confirm", nonce + "\n", 0o600)
-    say("confirmed: this session reached the server through the new firewall")
+    say("confirmed: a new SSH connection reached the server through the new firewall")
 
 
 def activate(host: Host, manifest: Manifest, files: dict, stage: Path, binaries: bool) -> None:
-    """Mark, swap, check offline (done before), commit, start, check live (Decision 008)."""
+    """Mark, prove stopped, swap (owned paths only), commit, start, check live (Decision 008)."""
+    files = {k: v for k, v in files.items() if not k.startswith("_")}
+    for path in files:
+        owned_or_absent(manifest, path)
     marker(MARK_INCOMPLETE, True)
-    host.systemctl("stop", "aip-relay-front.service", "aip-relay.service", check=False)
+    stop_services(host)
     for path, (content, mode, owner, group) in files.items():
         if not at(path).exists():
             manifest.own("paths", path)
@@ -924,9 +1009,10 @@ def activate(host: Host, manifest: Manifest, files: dict, stage: Path, binaries:
     if binaries:
         for b in ("tuwunel", "caddy"):
             dest = f"{LIB}/{b}"
+            owned_or_absent(manifest, dest)
             if at(dest).exists():
-                shutil.copy2(at(dest), at(dest + ".prev"))
                 manifest.own("paths", dest + ".prev")
+                shutil.copy2(at(dest), at(dest + ".prev"))
             else:
                 manifest.own("paths", dest)
             os.replace(stage / b, at(dest))
@@ -953,7 +1039,7 @@ def commit_and_start(host: Host) -> None:
         time.sleep(1)
     if not status(host, quiet=True):
         marker(MARK_INCOMPLETE, True)
-        host.systemctl("stop", "aip-relay-front.service", "aip-relay.service", check=False)
+        stop_services(host)
         status(host)
         raise Stop("the started relay failed its checks: both are stopped again, and stay down "
                    "until install or rollback")
@@ -1006,9 +1092,12 @@ def install(host: Host, args) -> None:
 # ---------------------------------------------------------------- access, stop, start
 
 def set_access(host: Host, access: dict) -> None:
+    """Validate offline, mark, prove the front stopped, swap the Caddyfile, store the mode, commit.
+    A failure before the commit leaves the front down (incomplete), never on the old policy."""
     manifest = Manifest()
     with Lock():
-        write_file(ACCESS, json.dumps(access, indent=1) + "\n", 0o600)
+        if incomplete():
+            raise Stop("an unfinished change: run install or rollback first")
         content = render_caddyfile(access["name"], access)
         stage = Path(tempfile.mkdtemp(prefix="aip-relay-stage-", dir=at(STATE)))
         try:
@@ -1017,8 +1106,9 @@ def set_access(host: Host, access: dict) -> None:
             os.chmod(stage / "Caddyfile", 0o644)
             validate_front(host, at(f"{LIB}/caddy"), stage / "Caddyfile")
             marker(MARK_INCOMPLETE, True)
-            host.systemctl("stop", "aip-relay-front.service", check=False)
+            stop_services(host, ("aip-relay-front.service",))
             write_file(f"{ETC}/Caddyfile", content, 0o644, "root", "root")
+            write_file(ACCESS, json.dumps(access, indent=1) + "\n", 0o600)
             manifest.data["committed"][f"{ETC}/Caddyfile"] = hashlib.sha256(content.encode()).hexdigest()
             manifest.save()
             commit_and_start(host)
@@ -1027,10 +1117,14 @@ def set_access(host: Host, access: dict) -> None:
 
 
 def cmd_open(host: Host) -> None:
+    """The explicit public step: only with a valid certificate, the name typed back."""
     a = access_state()
     if a["mode"] == "open":
         say("open: it is already open")
         return
+    state, line = certificate(a["name"])
+    if state != "valid":
+        raise Stop(f"not opened: {line}")
     typed = input(f"Any address will reach https://{a['name']}. Type its name to open it: ")
     if typed.strip() != a["name"]:
         raise Stop("not opened: the name typed did not match")
@@ -1047,9 +1141,9 @@ def cmd_restrict(host: Host, allow: list[str]) -> None:
 def cmd_stop(host: Host) -> None:
     with Lock():
         marker(MARK_STOPPED, True)
-        host.systemctl("stop", "aip-relay-front.service", "aip-relay.service", check=False)
-        host.systemctl("disable", "aip-relay.service", "aip-relay-front.service", check=False)
-    say("stop: both services are stopped and stay stopped (reboot included) until start")
+        stop_services(host)
+        host.systemctl("disable", *SERVICES, check=False)
+    say("stop: both services are proven stopped, and stay stopped (reboot included) until start")
 
 
 def cmd_start(host: Host) -> None:
@@ -1062,25 +1156,44 @@ def cmd_start(host: Host) -> None:
 
 
 def cmd_rollback(host: Host) -> None:
+    """Back to the previous files, with the front re-rendered from the stored access mode and
+    everything validated offline before the commit."""
     manifest = Manifest()
     with Lock():
         if not incomplete():
             raise Stop("nothing to roll back: no unfinished change")
+        stop_services(host)
+        a = access_state()
         restored = []
         for path in list(manifest.data["committed"]):
             prev = at(path + ".prev")
-            if prev.exists():
+            if prev.exists() and path != f"{ETC}/Caddyfile":
                 os.replace(prev, at(path))
                 restored.append(path)
-                manifest.data["committed"][path] = sha256_file(at(path))
         for b in ("tuwunel", "caddy"):
             prev = at(f"{LIB}/{b}.prev")
             if prev.exists():
                 os.replace(prev, at(f"{LIB}/{b}"))
                 restored.append(f"{LIB}/{b}")
+        # The front always follows the stored mode, never an older file.
+        write_file(f"{ETC}/Caddyfile", render_caddyfile(a["name"], a), 0o644, "root", "root")
+        stage = Path(tempfile.mkdtemp(prefix="aip-relay-stage-", dir=at(STATE)))
+        try:
+            os.chmod(stage, 0o755)
+            shutil.copy2(at(f"{ETC}/Caddyfile"), stage / "Caddyfile")
+            validate_front(host, at(f"{LIB}/caddy"), stage / "Caddyfile")
+            relay_conf = stage / "relay.toml"
+            shutil.copy2(at(f"{ETC}/relay.toml"), relay_conf)
+            validate_relay(host, stage, relay_conf)
+        finally:
+            shutil.rmtree(stage, ignore_errors=True)
+        for path in manifest.data["committed"]:
+            if at(path).exists():
+                manifest.data["committed"][path] = sha256_file(at(path))
         manifest.save()
         host.systemctl("daemon-reload")
-        say("rollback: restored " + (", ".join(restored) or "nothing (no previous files)"))
+        say("rollback: restored " + (", ".join(restored) or "nothing older") + "; the front follows "
+            f"the stored mode ({a['mode']})")
         commit_and_start(host)
 
 
@@ -1098,8 +1211,12 @@ class AdminOp:
         if incomplete():
             self.lock.__exit__(None, None, None)
             raise Stop("an unfinished change: run install or rollback first")
-        marker(MARK_INCOMPLETE, True)
-        self.host.systemctl("stop", "aip-relay-front.service", "aip-relay.service", check=False)
+        try:
+            marker(MARK_INCOMPLETE, True)
+            stop_services(self.host)
+        except BaseException:
+            self.lock.__exit__(None, None, None)
+            raise
         return self
 
     def console(self, commands: list[str]) -> list[str]:
@@ -1218,49 +1335,92 @@ def cmd_disable(host: Host, account: str) -> None:
 
 # ---------------------------------------------------------------- teardown
 
-def teardown(host: Host) -> None:
+STATE_FILES = (MANIFEST, ACCESS, INVITES, STATIC_TOKEN, LOCK, MARK_STOPPED, MARK_INCOMPLETE,
+               f"{STATE}/firewall-pending", f"{STATE}/firewall-confirm")
+
+
+def teardown(host: Host, confirm=input) -> bool:
+    """Remove what the manifest lists, nothing else. On any failure, keep a manifest of what is
+    left, say so, and return False."""
     manifest = Manifest()
     if not at(MANIFEST).exists():
         raise Stop("nothing to tear down: no manifest")
     a = read_json(ACCESS, {"name": "?"})
-    typed = input(f"This deletes the relay at {a['name']} and all its data. Type its name: ")
+    typed = confirm(f"This deletes the relay at {a['name']} and all its data. Type its name: ")
     if typed.strip() != a["name"]:
         raise Stop("not torn down: the name typed did not match")
-    removed = []
-    host.systemctl("stop", "aip-relay-front.service", "aip-relay.service", check=False)
+    removed, failed = [], []
+    try:
+        stop_services(host)
+    except Stop as exc:
+        failed.append(str(exc))
     for unit in manifest.data["units"]:
         host.systemctl("disable", unit, check=False)
     if manifest.data["nft"] or manifest.owns("units", "aip-relay-firewall.service"):
         host.systemctl("stop", "aip-relay-firewall.service", check=False)
-        if host.run(["nft", "delete", "table", "inet", NFT_TABLE], check=False).returncode == 0:
+        nft = host.run(["nft", "delete", "table", "inet", NFT_TABLE], check=False)
+        if nft.returncode == 0:
             removed.append(f"nftables table inet {NFT_TABLE}")
+        elif host.run(["nft", "list", "table", "inet", NFT_TABLE], check=False).returncode == 0:
+            failed.append(f"nftables table inet {NFT_TABLE}")
     host.systemctl("stop", "systemd-journald@aip-relay.service", check=False)
-    for d in sorted(at("/var/log/journal").glob("*.aip-relay")) if at("/var/log/journal").exists() else []:
-        shutil.rmtree(d)
-        removed.append(str(d))
+    journal = at("/var/log/journal")
+    for d in sorted(journal.glob("*.aip-relay")) if journal.exists() else []:
+        try:
+            shutil.rmtree(d)
+            removed.append(str(d))
+        except OSError:
+            failed.append(str(d))
+    left = []
     for path in sorted(manifest.data["paths"], key=len, reverse=True):
         p = at(path)
-        if p.is_dir() and not p.is_symlink():
-            shutil.rmtree(p)
+        try:
+            if p.is_dir() and not p.is_symlink():
+                shutil.rmtree(p)
+            elif p.exists() or p.is_symlink():
+                p.unlink()
+            else:
+                continue
             removed.append(path)
-        elif p.exists() or p.is_symlink():
-            p.unlink()
-            removed.append(path)
+        except OSError:
+            failed.append(path)
+            left.append(path)
     host.systemctl("daemon-reload", check=False)
+    left_users = []
     for user in manifest.data["users"]:
         if host.run(["userdel", user], check=False).returncode == 0:
             removed.append(f"user {user}")
+        else:
+            failed.append(f"user {user}")
+            left_users.append(user)
     for pkg in manifest.data["packages"]:
-        host.run(["apt-get", "remove", "-y", pkg], check=False)
-        removed.append(f"package {pkg} (installed by install)")
-    if at(STATE).exists():
-        shutil.rmtree(at(STATE))
-        removed.append(STATE)
+        if host.run(["apt-get", "remove", "-y", pkg], check=False).returncode == 0:
+            removed.append(f"package {pkg} (installed by install)")
+        else:
+            failed.append(f"package {pkg}")
     for r in removed:
         say(f"teardown: removed {r}")
+    if failed:
+        manifest.data.update(paths=left, users=left_users)
+        at(STATE).mkdir(parents=True, exist_ok=True)
+        manifest.save()
+        for f in failed:
+            say(f"teardown: NOT removed: {f}")
+        say(f"teardown: partial; what is left is listed in {MANIFEST}: run teardown again")
+        return False
+    for path in STATE_FILES:
+        at(path).unlink(missing_ok=True)
+    for f in at(STATE).glob("firewall-rollback-*.nft") if at(STATE).exists() else []:
+        f.unlink()
+    try:
+        at(STATE).rmdir()
+        removed.append(STATE)
+    except OSError:
+        say(f"teardown: {STATE} holds files this command did not make; they were left")
     say("teardown: not removed here, and yours to remove at the provider: the server, its disks, "
         "snapshots and backups, its reserved address, the DNS record, and the provider's own logs. "
         "Copies on people's own computers stay theirs.")
+    return True
 
 
 # ---------------------------------------------------------------- main
@@ -1317,7 +1477,7 @@ def main(argv: list[str] | None = None) -> int:
         elif args.cmd == "status":
             return 0 if status(host) else 1
         elif args.cmd == "teardown":
-            teardown(host)
+            return 0 if teardown(host) else 1
         elif args.cmd == "confirm-firewall":
             confirm_firewall(args.nonce)
     except Stop as exc:

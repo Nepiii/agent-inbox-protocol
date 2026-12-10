@@ -143,6 +143,156 @@ class Checks(unittest.TestCase):
         self.assertFalse(r.usable(entries[0], now=4102444800 + 10**9), "past its time, read as UTC")
 
 
+class FakeHost:
+    """Records every command; answers by the first matching rule (a tuple prefix -> result)."""
+
+    def __init__(self, rules=None):
+        self.calls, self.rules = [], dict(rules or {})
+
+    def run(self, cmd, check=True, **kw):
+        self.calls.append(tuple(cmd))
+        for prefix, (code, out) in self.rules.items():
+            if tuple(cmd[:len(prefix)]) == prefix:
+                if check and code != 0:
+                    raise r.Stop(f"{cmd[0]} failed")
+                return subprocess.CompletedProcess(cmd, code, out, "")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    def systemctl(self, *args, check=True):
+        return self.run(["systemctl", *args], check=check)
+
+    def is_root(self):
+        return True
+
+
+class Faults(unittest.TestCase):
+    """Fault paths, on a scratch root with a fake host: nothing here needs root or systemd."""
+
+    def setUp(self):
+        import shutil
+        shutil.rmtree(r.ROOT, ignore_errors=True)
+        r.ROOT.mkdir(parents=True)
+
+    def test_a_stop_that_fails_or_is_not_proven_raises(self):
+        for rules in ({("systemctl", "stop"): (1, "")},
+                      {("systemctl", "is-active", "aip-relay.service"): (0, "active\n")}):
+            with self.subTest(rules), self.assertRaises(r.Stop):
+                r.stop_services(FakeHost(rules))
+        r.stop_services(FakeHost({("systemctl", "is-active"): (3, "inactive\n")}))
+
+    def test_activation_never_swaps_after_a_failed_stop(self):
+        host = FakeHost({("systemctl", "stop"): (1, "")})
+        m = r.Manifest()
+        target = f"{r.ETC}/relay.toml"
+        with self.assertRaises(r.Stop):
+            r.activate(host, m, {target: ("new", 0o640, None, None)}, r.ROOT, binaries=False)
+        self.assertFalse(r.at(target).exists(), "nothing was written")
+        self.assertTrue(r.incomplete(), "the mark stays: systemd starts nothing")
+
+    def test_activation_refuses_a_path_it_does_not_own(self):
+        foreign = f"{r.ETC}/relay.toml"
+        r.at(foreign).parent.mkdir(parents=True)
+        r.at(foreign).write_text("someone else's")
+        with self.assertRaises(r.Stop):
+            r.activate(FakeHost(), r.Manifest(), {foreign: ("new", 0o640, None, None)}, r.ROOT, binaries=False)
+        self.assertEqual(r.at(foreign).read_text(), "someone else's")
+        self.assertFalse(r.incomplete(), "refused before anything was marked")
+
+    def test_conflicts_refuse_foreign_paths_users_and_tables(self):
+        r.at(r.ETC).mkdir(parents=True)
+        host = FakeHost({("id", "-u", "aip-relay"): (0, "999\n"),
+                         ("nft", "-j", "list", "ruleset"): (0, json.dumps({"nftables": [
+                             {"chain": {"family": "inet", "table": "filter", "name": "input", "hook": "input"}}]}))})
+        with self.assertRaises(r.Stop) as cm:
+            r.check_conflicts(host, r.Manifest())
+        text = str(cm.exception)
+        self.assertIn(f"{r.ETC} exists and is not this command's", text)
+        self.assertIn("a user named aip-relay exists", text)
+        self.assertIn("another firewall table filters input", text)
+        r.at(r.STATE).mkdir(parents=True)
+        with self.assertRaises(r.Stop) as cm:
+            r.check_conflicts(FakeHost(), r.Manifest())
+        self.assertIn("without this command's manifest", str(cm.exception))
+
+    def test_the_rollback_is_armed_and_proven_before_the_new_rules_load(self):
+        host = FakeHost({("systemctl", "is-active"): (3, "inactive\n")})
+        stage = r.ROOT / "stage"
+        stage.mkdir()
+        (stage / "firewall.nft").write_text("new rules")
+        files = {f"{r.ETC}/firewall.nft": ("new rules", 0o600, None, None), "_ssh_from": ["192.0.2.0/24"]}
+        with self.assertRaises(r.Stop) as cm:
+            r.apply_firewall(host, files, stage)
+        self.assertIn("could not be armed", str(cm.exception))
+        loads = [c for c in host.calls if c[1:2] == ("-f",) and c[-1].endswith("stage/firewall.nft")]
+        self.assertEqual(loads, [], "the new rules were never loaded")
+
+    def test_confirmation_needs_a_distinct_allowed_connection(self):
+        r.write_file(f"{r.STATE}/firewall-pending", json.dumps({
+            "nonce": "n1", "unit": "u", "session": "192.0.2.5 50000 10.0.0.2 22",
+            "allowed": ["192.0.2.0/24"]}), 0o600)
+        env = os.environ.copy()
+        try:
+            os.environ["SSH_CONNECTION"] = "192.0.2.5 50000 10.0.0.2 22"
+            with self.assertRaises(r.Stop):
+                r.confirm_firewall("n1")
+            os.environ["SSH_CONNECTION"] = "198.51.100.7 50001 10.0.0.2 22"
+            with self.assertRaises(r.Stop):
+                r.confirm_firewall("n1")
+            os.environ.pop("SSH_CONNECTION")
+            with self.assertRaises(r.Stop):
+                r.confirm_firewall("n1")
+            os.environ["SSH_CONNECTION"] = "192.0.2.5 50001 10.0.0.2 22"
+            with self.assertRaises(r.Stop):
+                r.confirm_firewall("wrong")
+            r.confirm_firewall("n1")
+            self.assertEqual(r.at(f"{r.STATE}/firewall-confirm").read_text().strip(), "n1")
+        finally:
+            os.environ.clear()
+            os.environ.update(env)
+
+    def test_units_need_the_firewall(self):
+        units = r.render_units("/usr/sbin/nft")
+        for unit in ("aip-relay.service", "aip-relay-front.service"):
+            self.assertIn("Requires=aip-relay-firewall.service", units[unit])
+
+    def test_teardown_is_manifest_only_and_keeps_a_manifest_when_it_fails(self):
+        m = r.Manifest()
+        r.write_file(r.ACCESS, json.dumps({"name": "relay.example.org", "mode": "restricted", "allow": []}), 0o600)
+        ours = f"{r.ETC}/Caddyfile"
+        stuck = f"{r.LIB}/locked"
+        r.write_file(ours, "x", 0o644)
+        (r.at(stuck) / "f").parent.mkdir(parents=True)
+        (r.at(stuck) / "f").write_text("x")
+        for path in (ours, stuck):
+            m.own("paths", path)
+        foreign = r.at(f"{r.ETC}/not-ours")
+        foreign.write_text("keep me")
+        r.at(stuck).chmod(0o500)  # its file cannot be removed: a failed removal
+        try:
+            ok = r.teardown(FakeHost({("systemctl", "is-active"): (3, "inactive\n")}),
+                            confirm=lambda _: "relay.example.org")
+        finally:
+            r.at(stuck).chmod(0o700)
+        self.assertFalse(ok)
+        self.assertFalse(r.at(ours).exists(), "its own file went")
+        self.assertEqual(foreign.read_text(), "keep me", "a path it did not make stays")
+        left = json.loads(r.at(r.MANIFEST).read_text())
+        self.assertEqual(left["paths"], [stuck], "the manifest keeps what is left, to run teardown again")
+        self.assertTrue(r.at(r.ACCESS).exists(), "state is kept while teardown is partial")
+        ok = r.teardown(FakeHost({("systemctl", "is-active"): (3, "inactive\n")}),
+                        confirm=lambda _: "relay.example.org")
+        self.assertTrue(ok)
+        self.assertFalse(r.at(stuck).exists())
+        self.assertEqual(foreign.read_text(), "keep me")
+        self.assertFalse(r.at(r.MANIFEST).exists())
+
+    def test_teardown_needs_the_name(self):
+        r.Manifest().own("paths", f"{r.ETC}/x")
+        r.write_file(r.ACCESS, json.dumps({"name": "relay.example.org", "mode": "open", "allow": []}), 0o600)
+        with self.assertRaises(r.Stop):
+            r.teardown(FakeHost(), confirm=lambda _: "relay.example.com")
+
+
 @unittest.skipUnless(TUWUNEL, "AIP_TEST_TUWUNEL not set")
 class RealRelay(unittest.TestCase):
     def setUp(self):
