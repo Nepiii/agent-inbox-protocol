@@ -41,6 +41,8 @@ scripts/dev-toolchain.sh
 # Every suite listed runs, and runs tests: six suites (the library and five test files),
 # each with tests passed and none ignored or filtered out. The test-only seams they use
 # are checked absent from the release program below.
+echo "== the release installer, with synthetic releases, on macOS's own tools"
+python3 -I scripts/install-release-test.py
 echo "== tests that apply on macOS"
 suites=target/macos-tests.txt
 mkdir -p target
