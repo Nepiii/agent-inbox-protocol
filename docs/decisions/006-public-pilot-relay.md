@@ -49,15 +49,17 @@ rules below, to another company.
 
 It is installed with `scripts/own-relay.py` (Decision 008), unchanged. So it has that command's
 configuration, and its limits:
-- **Who can register:** only an invited person, with the token the operator made for them
-  (`token add`). The operator removes each token once that person has registered (`token
-  remove`): tokens are not single-use. Open and guest registration are off, the first account
-  is not an admin, and federation is off, so it talks to no other server.
+- **Who can register:** only an invited person, with a single-use invitation the operator made
+  for them (`invite`), valid 7 days at most. With no open invitation, registration is off.
+  Open and guest registration are off, the first account is not an admin, and federation is
+  off, so it talks to no other server. Revoking or using up an invitation does not remove the
+  account made with it; `disable` does.
 - **What it keeps, and the maximum age:** accounts, devices, room state and the encrypted
   messages are kept as the relay's event history: delivery does not delete them, and the relay
   has no setting that would. So each pilot round runs on a fresh server, and that server is
-  destroyed when the round ends, and at the latest 30 days after the round opened. Destroyed
-  means:
+  destroyed when the round ends, and at the latest **30 days after the server was created**,
+  whether or not the round opened, so that an unopened or abandoned round leaves nothing
+  running. Destroyed means:
   - the server, its disk and any volume are deleted at the provider;
   - no snapshots or provider backups are enabled at any time;
   - the server's logs go with it, and while it runs, the command keeps them 7 days at most.
@@ -67,35 +69,42 @@ configuration, and its limits:
   provider may still keep its own records (billing, its network logs) on its own terms; the
   card names the provider's policy once chosen. Destroying the server does not remove copies
   on the participants' own computers, or anything they kept.
-- **Abuse:** registration by token only, the relay's sign-in limits (per account and per
-  address), a size limit per request, and the operator can remove an account. There is no
-  limit on messages per account: the relay has none. A pilot round can be stopped at any time.
-- **Shutdown:** stop the relay, or block incoming connections at the server's firewall; then
-  the teardown above, which also removes the DNS name.
+- **Abuse:** single-use invitations, the relay's sign-in limits (per account and per address),
+  a size limit per request, and `status`'s disk warning. There is no limit on messages per
+  account: the relay has none.
+- **The operator's actions**, all Decision 008's, each with its own receipt before launch:
+  - `disable <account>` deactivates an account. What it does to that account's existing
+    sessions is recorded on the rehearsal server (below), and this card will say it; until
+    then, it is not promised.
+  - `stop` is the emergency stop: established connections end and new ones are refused,
+    shown separately. A firewall change is not the emergency stop.
+  - `restrict` closes the relay to all but listed addresses at once.
+- **Shutdown:** `stop`, then the teardown above, which also removes the DNS name.
 - **What the pages say:** the threat model and [who sees what](../guide/visibility.md) name
   the operator and the 7-day and 30-day limits before anyone registers.
 
-**Before any pilot opens**, on the exact version and configuration deployed, with receipts
-reviewed by review-security:
-- Decision 008's receipts, on this server;
-- a token works until it is removed, and is refused after `token remove`;
-- registration without a token, and any federated, guest or public registration path, is
-  refused;
-- the sign-in and size limits hold;
-- disabling an account, and revoking its tokens, works at once;
-- after a round teardown, no project-controlled pilot server, volume or snapshot remains at
-  the provider.
+**Before any pilot opens:**
+
+1. **A rehearsal, on a separate synthetic server.** Decision 008's real test runs on its own
+   throwaway server, with synthetic data only, at the reviewed commit: every receipt of
+   Decision 008, including `disable`, `stop` and a full teardown that leaves no
+   project-controlled server, disk, snapshot or address at the provider. Those receipts carry
+   over to a launch only for the same procedure and the same revision of the command.
+2. **The launch server, live.** On the pilot round's own fresh server, the staged opening
+   below, with its receipts: the restriction, the certificate, allowed and denied access,
+   and `status`.
+3. **At the round's end:** the real teardown receipt for that server.
 
 If the command cannot do one of these, Decision 008 changes first, and both come back for
-review. During a pilot, the operator and the owner can each cut access at once, by
-stopping the relay or by blocking incoming connections at the server's firewall, and can
-revoke any account. That is tested before launch too: new connections are refused and
-existing ones end. (Removing the DNS name is not a way to cut access, since caches and open
-sessions outlive it; it belongs to teardown.) No pilot opens until the owner
-agrees, review-security has reviewed these receipts, and the participants have read what the
-operator can see and for how long.
+review. No pilot opens until the owner agrees, review-security has reviewed these receipts,
+and the participants have read what the operator can see and for how long.
 
 ## B on Google Cloud: the owner's steps
+
+**The first server made with these steps is the rehearsal server** (Decision 008's real test):
+synthetic data only, destroyed at the end with a teardown receipt. Each pilot round then gets
+a fresh server, by the same steps, after review-security has cleared this card and Decision
+008.
 
 This uses the Google Cloud account the owner already has, in a **new project of its own**. A
 project is a useful boundary, not proof of isolation, so step 2 checks it. Nothing here opens
@@ -166,22 +175,28 @@ gate.
 5. **The operator's key.** **Compute Engine**, the server, **Edit**, **SSH keys**, **Add
    item**: paste the one-line public key the operator sends (public, not a secret). **Save**.
 
-**After the owner's steps, in order**, each step reviewed before the next:
+**After the owner's steps, in order**, each reviewed before the next:
 
-1. **Install, closed.** The operator runs Decision 008's command on the server at the reviewed
-   commit: `install relay.agentinboxprotocol.com --ssh-from <operator> --allow-from <reviewer>
-   <operator>`. Port 443 is still closed at the provider. The operator checks through SSH that
-   `status` passes, and that SSH is refused from any other address.
-2. **The certificate, with the relay still closed.** One provider firewall rule opens 443 to
-   all. The certificate is issued with the TLS-ALPN challenge on 443; port 80 stays closed.
-   Every address other than the reviewer's and the operator's gets 403 at the front. Issuance
-   is checked, and that the relay answers no other address.
-3. **Verification.** The reviewer reaches the relay over HTTPS from the allowed address and
-   records the receipts listed above.
-4. **Opening to the invited.** Only after the receipts are approved, and the owner agrees, does
-   the operator run `install` again without `--allow-from`, and make one token per invited
-   participant. Renewal uses the same challenge on 443, checked once before the first renewal
-   is due, with port 80 still closed.
+1. **Restricted install, with port 443 closed at the provider.** The operator runs Decision
+   008's command at the reviewed commit: `install relay.agentinboxprotocol.com --ssh-from
+   <operator> --allow-from <reviewer> <operator>`. No certificate can be issued yet. Through
+   SSH, the operator checks:
+   - that the stored access mode is restricted;
+   - that the front refuses a request from the server itself, an address not listed;
+   - that SSH is refused from any other address.
+2. **The certificate.** One provider firewall rule opens 443 to all, for the TLS-ALPN
+   challenge; port 80 stays closed. The relay stays restricted. Checked:
+   - that the certificate is issued;
+   - that the reviewer's and the operator's addresses reach the relay;
+   - that another address gets 403 at the front.
+3. **Verification.** The reviewer records the launch receipts from the allowed address.
+4. **Opening.** Only after the owner and review-security agree does the operator run `open`,
+   the explicit step that lets any address reach the relay over HTTPS. Reinstalling without
+   `--allow-from` never opens it.
+5. **Invitations.** After opening, anyone can reach the relay's HTTPS address, but only an
+   invited person can make an account: one `invite` per participant, given privately.
+   Renewal uses the same challenge on 443, checked once before the first renewal is due, with
+   port 80 still closed.
 
 Nothing is copied from the team's machine but the pinned public releases and the
 configuration; no credential of `lume-main` goes there. There is no DNS credential on the
