@@ -8404,6 +8404,13 @@ approve 1
                 (Ok(_), "ok") => {}
                 (Err(Failure(text, _, code)), want) => {
                     assert_eq!(*code, want, "{case}: {text}");
+                    // A closed registration names both ways forward (Decision 009, 2c).
+                    if want == "registration-closed" {
+                        assert!(
+                            text.contains("ask its operator for an invitation, or for an account made for this inbox (then: init --existing-account)"),
+                            "{case}: {text}"
+                        );
+                    }
                     assert!(
                         !text.contains(SYNTHETIC_TOKEN) && !text.contains(SYNTHETIC_SESSION),
                         "{case}: {text}"
