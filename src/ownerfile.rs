@@ -14,8 +14,9 @@
 //! - [`lock`]: a lock file. A new one is owner-only; an existing one is opened as it is,
 //!   with its mode unchanged.
 //!
-//! Files the owner wrote (rules, facts) are never rewritten or changed here, and neither
-//! are the encryption library's files.
+//! Files the owner wrote (rules, facts) are rewritten only by the guided commands
+//! ([`crate::guided`]: `rule add`, `fact add`, `remove`) when the owner runs one, through
+//! [`staging`]; the encryption library's files are never changed here.
 
 use std::{fs::File, io, path::Path};
 

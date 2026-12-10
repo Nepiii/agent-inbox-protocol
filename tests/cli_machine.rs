@@ -77,6 +77,20 @@ fn json_error(r: &Ran) -> Value {
     let line = r.stderr.trim();
     let error: Value = serde_json::from_str(line).unwrap_or_else(|_| panic!("not JSON: {line}"));
     assert_eq!(error["exit"], r.code, "{error}");
+    // Its error code is one of the published list (docs/spec/v0.1/usage-codes.json).
+    let codes: Value =
+        serde_json::from_str(include_str!("../docs/spec/v0.1/usage-codes.json")).unwrap();
+    let code = error["code"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no code: {error}"));
+    assert!(
+        codes["errors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["code"] == code),
+        "{code} is not a published error code"
+    );
     error
 }
 
@@ -127,6 +141,7 @@ fn failures_have_their_exit_code_and_a_json_error() {
         "",
     );
     assert_eq!(r.code, 3, "{}", r.stderr);
+    assert_eq!(json_error(&r)["code"], "secret-missing");
     let message = json_error(&r)["error"].as_str().unwrap().to_owned();
     assert!(
         message.contains("is not set") && message.contains("AGENT_INBOX_"),
@@ -150,7 +165,7 @@ fn failures_have_their_exit_code_and_a_json_error() {
         "",
     );
     assert_eq!(r.code, 2, "{}", r.stderr);
-    json_error(&r);
+    assert_eq!(json_error(&r)["code"], "relay-unreachable");
     for (_, value) in &s {
         assert!(
             !r.stdout.contains(value) && !r.stderr.contains(value),
@@ -537,7 +552,7 @@ fn init_and_pairing_as_json_and_the_store_codes() {
         "",
     );
     assert_eq!(r.code, 4, "{}", r.stderr);
-    json_error(&r);
+    assert_eq!(json_error(&r)["code"], "store-in-use");
     outputs.push(r);
     // SIGTERM stops it as quit does: cleanly, with exit code 0.
     assert!(Command::new("kill")
@@ -738,6 +753,18 @@ fn an_endpoint_path_too_long_is_refused_before_the_store_or_a_secret_prompt() {
             "{stderr}"
         );
         assert!(stderr.contains("at most 107 fit"), "{stderr}");
+        // The way out, and its error code (Decision 005).
+        assert!(
+            stderr
+                .contains("run --agent-endpoint with a short private directory instead of --agent"),
+            "{stderr}"
+        );
+        assert!(
+            stderr
+                .trim_end()
+                .ends_with("[agent-endpoint-path-too-long]"),
+            "{stderr}"
+        );
         assert_eq!(stderr.lines().count(), 1, "{stderr}");
         assert!(
             !stderr.contains("forged"),
@@ -750,6 +777,22 @@ fn an_endpoint_path_too_long_is_refused_before_the_store_or_a_secret_prompt() {
         assert!(!long.exists(), "the endpoint directory was created");
     }
     assert!(!missing.exists(), "the missing store was created");
+    // With --json, the same refusal carries its code in the failure object.
+    let r = run(
+        &[
+            "--json",
+            "--non-interactive",
+            "--dir",
+            &d,
+            "run",
+            "--agent-endpoint",
+            long.to_str().unwrap(),
+        ],
+        &[],
+        "",
+    );
+    assert_eq!(r.code, 1, "{}", r.stderr);
+    assert_eq!(json_error(&r)["code"], "agent-endpoint-path-too-long");
 
     let short = root.join("ep");
     let (code, stderr) = run_on(&d, &short);

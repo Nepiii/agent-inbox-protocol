@@ -54,7 +54,107 @@ const CS: &str = "/_matrix/client/v3";
 /// program's exit code. Never contains reply, fact or question text, a passphrase, a
 /// password or a token.
 #[derive(Debug)]
-pub struct Failure(pub String, pub Exit);
+pub struct Failure(pub String, pub Exit, pub &'static str);
+
+/// The fixed error codes (Decision 005, 3b): one per refusal a person can meet, printed
+/// with it and counted (if the person agreed to count) under it. `other` is every refusal
+/// without a code of its own. The list is also `--help --json`'s `usage.errors`, and
+/// `docs/spec/v0.1/usage-codes.json`, which `scripts/cli-docs-check.sh` compares.
+pub const ERROR_CODES: &[(&str, &str)] = &[
+    (
+        "relay-unreachable",
+        "the relay did not answer in time, or could not be connected to",
+    ),
+    (
+        "relay-not-a-relay",
+        "something answered, but not as a relay does",
+    ),
+    (
+        "relay-address-refused",
+        "the relay address is not one the program accepts",
+    ),
+    (
+        "relay-ca-refused",
+        "the pinned relay CA is missing, changed, or not a usable certificate",
+    ),
+    (
+        "relay-binding-mismatch",
+        "config.json names another relay than the account's; nothing was sent",
+    ),
+    ("name-taken", "the user name is already taken on the relay"),
+    (
+        "store-passphrase-wrong",
+        "the passphrase does not open the inbox's store",
+    ),
+    ("secret-missing", "a secret was not given, or was empty"),
+    ("store-in-use", "another process has the inbox open"),
+    (
+        "store-unsafe",
+        "the inbox's folder can be entered or changed by others",
+    ),
+    ("no-inbox-here", "this folder holds no inbox"),
+    ("inbox-exists", "this folder already holds an inbox"),
+    (
+        "code-mismatch",
+        "the pairing code was not confirmed, or --code did not match",
+    ),
+    (
+        "pairing-file-invalid",
+        "the invite or acceptance is not valid, or not of the expected kind",
+    ),
+    ("invite-expired", "the invite has expired"),
+    ("invite-used", "the invite is unknown here, or already used"),
+    (
+        "pairing-not-active",
+        "the pairing is not active (awaiting its room, suspended or revoked)",
+    ),
+    (
+        "endpoint-not-answering",
+        "the inbox's agent endpoint did not answer (run --agent)",
+    ),
+    (
+        "agent-endpoint-path-too-long",
+        "the agent endpoint's socket path would not fit a socket address (the message says the way out for run or connect)",
+    ),
+    (
+        "program-path-refused",
+        "a harness should not keep this program's path",
+    ),
+    ("other", "any other refusal"),
+];
+
+/// The steps a usage report may say were reached (Decision 005, 3b), each defined.
+pub const USAGE_STEPS: &[(&str, &str)] = &[
+    ("setup", "an inbox was made (setup or init)"),
+    ("paired", "pair accept or pair confirm succeeded"),
+    ("run", "run started its owner loop"),
+    (
+        "answered",
+        "this inbox received an answer to a question it asked",
+    ),
+    (
+        "agent-connected",
+        "connect's probe of the agent endpoint answered",
+    ),
+];
+
+/// The platforms a usage report may name, and its count buckets (Decision 005, 3b).
+pub const USAGE_PLATFORMS: &[&str] = &["linux-x86_64", "linux-aarch64", "macos-arm64"];
+pub const USAGE_BUCKETS: &[&str] = &["1", "2-5", "6+"];
+/// The usage report's format, as `usage-codes.json` names it.
+pub const USAGE_FORMAT: &str = "agent-inbox-usage-1";
+
+/// The usage codes as one object: `--help --json`'s `usage`, and exactly the content of
+/// `docs/spec/v0.1/usage-codes.json`.
+pub fn usage_codes() -> Value {
+    json!({
+        "format": USAGE_FORMAT,
+        "errors": ERROR_CODES.iter().map(|(code, meaning)| json!({"code": code, "meaning": meaning})).collect::<Vec<_>>(),
+        "steps": USAGE_STEPS.iter().map(|(step, meaning)| json!({"step": step, "meaning": meaning})).collect::<Vec<_>>(),
+        "platforms": USAGE_PLATFORMS,
+        "buckets": USAGE_BUCKETS,
+    })
+}
 
 /// The class of a failure: the program's exit code (0 is success). Stable for scripts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -71,12 +171,74 @@ pub enum Exit {
 
 impl Failure {
     pub fn refused(text: impl Into<String>) -> Self {
-        Self(text.into(), Exit::Refused)
+        Self(text.into(), Exit::Refused, "other")
     }
     pub fn secret(text: impl Into<String>) -> Self {
-        Self(text.into(), Exit::Secret)
+        Self(text.into(), Exit::Secret, "secret-missing")
+    }
+    /// The same failure, with its error code from [`ERROR_CODES`].
+    pub fn code(mut self, code: &'static str) -> Self {
+        debug_assert!(ERROR_CODES.iter().any(|(c, _)| *c == code), "{code}");
+        self.2 = code;
+        self
     }
 }
+
+/// The error code of an agent error (Decision 005), by its type alone, never by its text.
+fn agent_error_code(e: &AgentError) -> &'static str {
+    match e {
+        AgentError::StorePassphrase => "store-passphrase-wrong",
+        AgentError::StoreBusy => "store-in-use",
+        AgentError::UnknownInvite => "invite-used",
+        AgentError::InviteExpired => "invite-expired",
+        AgentError::InvalidPairingInput(_) => "pairing-file-invalid",
+        AgentError::PairingNotActive => "pairing-not-active",
+        AgentError::Transport(t) => transport_error_code(t),
+        AgentError::StoreUnsafe(_) => "store-unsafe",
+        AgentError::NoStore => "no-inbox-here",
+        _ => "other",
+    }
+}
+
+fn transport_error_code(e: &TransportError) -> &'static str {
+    match e {
+        TransportError::Unreachable(_) => "relay-unreachable",
+        TransportError::NotJson => "relay-not-a-relay",
+        TransportError::AddressRefused(_) => "relay-address-refused",
+        _ => "other",
+    }
+}
+
+/// A refused endpoint path, with its code: `agent-endpoint-path-too-long` for a socket
+/// path that would not fit, by the error's type, and then `advice`: the way out, which
+/// differs between run and connect.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn endpoint_path_failure(
+    what: &str,
+    why: crate::endpoint::SocketPathError,
+    advice: &str,
+) -> Failure {
+    match why {
+        crate::endpoint::SocketPathError::TooLong(_) => {
+            Failure::refused(format!("{what}: {why} {advice}")).code("agent-endpoint-path-too-long")
+        }
+        crate::endpoint::SocketPathError::NotAbsolute(_) => {
+            Failure::refused(format!("{what}: {why}"))
+        }
+    }
+}
+
+/// run's way out of a socket path that would not fit.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const RUN_PATH_ADVICE: &str =
+    "Use a shorter folder, or run --agent-endpoint with a short private directory instead of --agent.";
+
+/// connect's: it always uses the inbox's own endpoint, so only a shorter inbox path helps,
+/// or the bridge added by hand for an endpoint elsewhere.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const CONNECT_PATH_ADVICE: &str = "connect uses the inbox's own endpoint (agent/inbox.sock in the inbox folder): \
+     move the inbox to a shorter path, or run --agent-endpoint with a short directory and add the bridge to your \
+     harness by hand (docs/cli.md, Connecting Claude Code or Codex).";
 
 impl<E: std::error::Error + 'static> From<E> for Failure {
     fn from(e: E) -> Self {
@@ -90,7 +252,15 @@ impl<E: std::error::Error + 'static> From<E> for Failure {
                 _ => Exit::Refused,
             },
         };
-        Self(e.to_string(), exit)
+        let code = match (
+            any.downcast_ref::<AgentError>(),
+            any.downcast_ref::<TransportError>(),
+        ) {
+            (Some(agent), _) => agent_error_code(agent),
+            (_, Some(transport)) => transport_error_code(transport),
+            _ => "other",
+        };
+        Self(e.to_string(), exit, code)
     }
 }
 
@@ -210,7 +380,7 @@ impl Secrets for EnvOrTerminal {
             .injected
             .iter()
             .find_map(|(kind, injected)| match injected {
-                Some(Err(Failure(why, _))) if *kind == secret => Some(why.clone()),
+                Some(Err(Failure(why, ..))) if *kind == secret => Some(why.clone()),
                 _ => None,
             });
         if let Some(why) = malformed {
@@ -323,27 +493,29 @@ pub const RELAY_CA_FILE: &str = "relay-ca.pem";
 /// fingerprint `config.json` gives. Anything else is refused, never system trust instead.
 pub fn config_relay(dir: &Path, config: &Config) -> Result<crate::relay::Relay, Failure> {
     use crate::relay::{Origin, Relay, Trust};
-    let origin = Origin::parse(&config.relay)
-        .map_err(|why| Failure::refused(format!("config.json's relay is not accepted: {why}")))?;
+    let origin = Origin::parse(&config.relay).map_err(|why| {
+        Failure::refused(format!("config.json's relay is not accepted: {why}"))
+            .code("relay-address-refused")
+    })?;
+    let ca_refused = |text: String| Failure::refused(text).code("relay-ca-refused");
     let trust = match &config.relay_ca_sha256 {
         None => Trust::System,
         Some(text) => {
             let expected = crate::relay::parse_sha256(text)
-                .ok_or_else(|| Failure::refused("config.json's relayCaSha256 is not a SHA-256"))?;
+                .ok_or_else(|| ca_refused("config.json's relayCaSha256 is not a SHA-256".into()))?;
             let pem = std::fs::read(dir.join(RELAY_CA_FILE)).map_err(|e| {
-                Failure::refused(format!(
+                ca_refused(format!(
                     "the pinned relay CA ({RELAY_CA_FILE}) cannot be read ({}); nothing was sent",
                     e.kind()
                 ))
             })?;
-            let (der, sha256) = crate::relay::read_ca(&pem).map_err(|why| {
-                Failure::refused(format!("{RELAY_CA_FILE}: {why}; nothing was sent"))
-            })?;
+            let (der, sha256) = crate::relay::read_ca(&pem)
+                .map_err(|why| ca_refused(format!("{RELAY_CA_FILE}: {why}; nothing was sent")))?;
             if sha256 != expected {
-                return fail(format!(
+                return Err(ca_refused(format!(
                     "{RELAY_CA_FILE} is not the CA config.json pins (SHA-256 {}); nothing was sent",
                     crate::relay::hex(&expected)
-                ));
+                )));
             }
             Trust::Pinned { sha256, der }
         }
@@ -413,11 +585,12 @@ fn binding_decision(
                 Failure::refused("this inbox's relay record cannot be read; nothing was sent")
             })?;
             if recorded != wanted {
-                return fail(format!(
+                return Err(Failure::refused(format!(
                     "config.json names {}, but this inbox's account is on {}; nothing was sent",
                     inert(&wanted.describe()),
                     inert(&recorded.describe())
-                ));
+                ))
+                .code("relay-binding-mismatch"));
             }
             Ok(None)
         }
@@ -426,9 +599,10 @@ fn binding_decision(
             // accepts no other), and it has no trust to choose but the system's.
             let loopback = !relay.origin.https && relay.trust == crate::relay::Trust::System;
             if !loopback {
-                return fail(
+                return Err(Failure::refused(
                     "this inbox has no relay record, and its relay is not this machine's; nothing was sent",
-                );
+                )
+                .code("relay-binding-mismatch"));
             }
             Ok(Some(serde_json::to_vec(&wanted)?))
         }
@@ -632,8 +806,10 @@ pub async fn init_relay(
 
 /// A relay address read strictly, in the system trust mode.
 pub fn system_relay(text: &str) -> Result<crate::relay::Relay, Failure> {
-    let origin = crate::relay::Origin::parse(text)
-        .map_err(|why| Failure::refused(format!("the relay address is not accepted: {why}")))?;
+    let origin = crate::relay::Origin::parse(text).map_err(|why| {
+        Failure::refused(format!("the relay address is not accepted: {why}"))
+            .code("relay-address-refused")
+    })?;
     crate::relay::Relay::new(origin, crate::relay::Trust::System).map_err(Failure::refused)
 }
 
@@ -654,14 +830,22 @@ pub fn confirmed_ca(
     let mut pem = Vec::new();
     std::fs::File::open(file)
         .and_then(|f| f.take(MAX_CA_FILE + 1).read_to_end(&mut pem))
-        .map_err(|e| Failure::refused(format!("the CA file cannot be read ({})", e.kind())))?;
+        .map_err(|e| {
+            Failure::refused(format!("the CA file cannot be read ({})", e.kind()))
+                .code("relay-ca-refused")
+        })?;
     if pem.len() as u64 > MAX_CA_FILE {
-        return fail("the CA file is longer than one certificate can be");
+        return Err(
+            Failure::refused("the CA file is longer than one certificate can be")
+                .code("relay-ca-refused"),
+        );
     }
-    let (der, sha256) = crate::relay::read_ca(&pem).map_err(Failure::refused)?;
+    let (der, sha256) = crate::relay::read_ca(&pem)
+        .map_err(|why| Failure::refused(why).code("relay-ca-refused"))?;
     // Validated as the pinned root it is to be, before it is confirmed or recorded.
-    crate::relay::check_anchor(&der)
-        .map_err(|why| Failure::refused(format!("{why}; nothing was changed")))?;
+    crate::relay::check_anchor(&der).map_err(|why| {
+        Failure::refused(format!("{why}; nothing was changed")).code("relay-ca-refused")
+    })?;
     let shown = crate::relay::hex(&sha256);
     match expected {
         Some(text) => {
@@ -669,9 +853,10 @@ pub fn confirmed_ca(
                 Failure::refused("--relay-ca-sha256 is 64 hex digits (colons allowed)")
             })?;
             if wanted != sha256 {
-                return fail(format!(
+                return Err(Failure::refused(format!(
                     "the CA file's SHA-256 is {shown}, not the one given; nothing was changed"
-                ));
+                ))
+                .code("relay-ca-refused"));
             }
         }
         None if mode.json || mode.non_interactive => {
@@ -709,8 +894,10 @@ pub async fn replace_relay_ca(
     let claimed = Claimed::new(dir, false)?;
     let dir = claimed.dir().to_owned();
     let mut config: Config = read_json(&dir.join("config.json"))?;
-    let origin = crate::relay::Origin::parse(&config.relay)
-        .map_err(|why| Failure::refused(format!("config.json's relay is not accepted: {why}")))?;
+    let origin = crate::relay::Origin::parse(&config.relay).map_err(|why| {
+        Failure::refused(format!("config.json's relay is not accepted: {why}"))
+            .code("relay-address-refused")
+    })?;
     let new = crate::relay::Relay::new(origin, trust).map_err(Failure::refused)?;
     let crate::relay::Trust::Pinned { der, .. } = &new.trust else {
         return fail("relay-ca replace needs a CA");
@@ -849,7 +1036,7 @@ async fn init_with(
         return changed();
     }
     if dir.join("config.json").exists() {
-        return fail("this directory already holds an agent");
+        return Err(Failure::refused("this directory already holds an agent").code("inbox-exists"));
     }
     let passphrase = secrets.get(Secret::StorePassphrase)?;
     let password = secrets.get(Secret::AccountPassword)?;
@@ -970,6 +1157,7 @@ fn registration_failure(e: TransportError) -> Failure {
     match &e {
         TransportError::Status { status: 400, body } if body["errcode"] == "M_USER_IN_USE" => {
             Failure::refused("this user name is already taken on this relay: choose another --user")
+                .code("name-taken")
         }
         _ => e.into(),
     }
@@ -1004,10 +1192,11 @@ pub struct StatusReport {
 /// while `run` does.
 pub async fn status(dir: &Path) -> Result<StatusReport, Failure> {
     if !dir.join("config.json").is_file() {
-        return fail(format!(
+        return Err(Failure::refused(format!(
             "no inbox at {}: create one with init",
             inert(&dir.to_string_lossy())
-        ));
+        ))
+        .code("no-inbox-here"));
     }
     let config: Config = read_json(&dir.join("config.json"))?;
     let pairings = crate::agent::read_pairings(dir)
@@ -1229,7 +1418,7 @@ pub async fn setup_questions(
                     " To see it, run these two lines:\n  cd {word}\n  agent-inbox --dir . status\nTo start another one, run setup again and give a new folder."
                 ));
             }
-            return fail(text);
+            return Err(Failure::refused(text).code("inbox-exists"));
         }
         match std::fs::symlink_metadata(&path) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -1372,7 +1561,7 @@ pub async fn setup_questions(
 pub fn setup_done_lines(dir: &Path) -> Vec<String> {
     let mut lines = vec![
         format!("setup: done, inbox at {}", inert(&dir.to_string_lossy())),
-        "Its rules.json and facts.json start empty: until you add rules, every request is refused."
+        "Its rules.json and facts.json start empty: until you add rules (rule add), every request is refused."
             .to_owned(),
     ];
     if let Some(word) = shell_word(dir) {
@@ -1493,10 +1682,11 @@ pub fn connect(
         );
     }
     if !dir.join("config.json").is_file() {
-        return fail(format!(
+        return Err(Failure::refused(format!(
             "no inbox in this folder ({}): cd to your inbox's folder, or create one with setup",
             inert(&dir.to_string_lossy())
-        ));
+        ))
+        .code("no-inbox-here"));
     }
     let inbox = std::fs::canonicalize(dir).map_err(|e| {
         Failure::refused(format!(
@@ -1505,9 +1695,11 @@ pub fn connect(
         ))
     })?;
     let socket = crate::endpoint::socket_path(&inbox.join(AGENT_DIR)).map_err(|why| {
-        Failure::refused(format!(
-            "the agent endpoint in this inbox folder does not fit a socket address: {why}"
-        ))
+        endpoint_path_failure(
+            "the agent endpoint in this inbox folder does not fit a socket address",
+            why,
+            CONNECT_PATH_ADVICE,
+        )
     })?;
     let socket_word = shell_word(&socket).ok_or_else(|| {
         Failure::refused("the inbox folder's path cannot be printed as a command safely")
@@ -1560,7 +1752,7 @@ pub fn connect(
             text.push('\n');
             text.push_str(&advice);
         }
-        return fail(text);
+        return Err(Failure::refused(text).code("program-path-refused"));
     }
     let program_word = shell_word(&program).ok_or_else(|| {
         Failure::refused("the program's path cannot be printed as a command safely")
@@ -1670,8 +1862,10 @@ pub fn read_pairing_file(
 ) -> Result<Vec<u8>, Failure> {
     let full = absolute(path, cwd);
     match std::fs::File::open(&full) {
-        Ok(file) => crate::pairfile::read_bounded(file)
-            .map_err(|why| Failure::refused(format!("that is not an {}: {why}", kind.word()))),
+        Ok(file) => crate::pairfile::read_bounded(file).map_err(|why| {
+            Failure::refused(format!("that is not an {}: {why}", kind.word()))
+                .code("pairing-file-invalid")
+        }),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             let folder = full.parent().unwrap_or(cwd);
             let name = full.file_name().map(Path::new).unwrap_or(path);
@@ -1728,10 +1922,11 @@ pub fn check_pairing(
             if matches!(answer.trim(), "y" | "yes") {
                 Ok(PairBasis::CodeMatched)
             } else {
-                fail(format!(
+                Err(Failure::refused(format!(
                     "pair: the codes were not confirmed, so nothing was done with this {}.",
                     kind.word()
                 ))
+                .code("code-mismatch"))
             }
         }
         (true, _) => fail(
@@ -1742,10 +1937,11 @@ pub fn check_pairing(
             kind.word()
         )),
         (false, PairCheck::Code(expected)) if expected == code => Ok(PairBasis::CodeMatched),
-        (false, PairCheck::Code(_)) => fail(format!(
+        (false, PairCheck::Code(_)) => Err(Failure::refused(format!(
             "pair: --code does not match this {}, so nothing was done with it.",
             kind.word()
-        )),
+        ))
+        .code("code-mismatch")),
         (false, PairCheck::TrustChannel) => Ok(PairBasis::TrustedChannel),
     }
 }
@@ -1775,18 +1971,26 @@ pub fn inert_path(path: &Path) -> String {
     inert(&path.to_string_lossy())
 }
 
-/// The block that tells a person how to start `run` for the inbox at `dir` (absolute):
-/// in a second terminal, with its own `cd` line, so that it does not depend on where an
-/// earlier command was typed. Empty when the path cannot be printed as a command.
+/// The steps after pairing, for the inbox at `dir` (absolute): a fact and a rule first
+/// (run has nothing to answer from without them, and reads them only when it starts;
+/// evaluation 008), then run in a second terminal. Each block has its own `cd` line, so
+/// that it does not depend on where an earlier command was typed. Without a path that can
+/// be printed as a command, the same steps in words.
 pub fn run_next(dir: &Path) -> Vec<String> {
     match shell_word(dir) {
         Some(dir) => vec![
-            "Next, open a second terminal, keep it open, and run there:".to_owned(),
+            "Next, to answer this peer's questions, write a fact and a rule; each asks its questions:"
+                .to_owned(),
+            format!("  cd {dir}"),
+            "  agent-inbox --dir . fact add".to_owned(),
+            "  agent-inbox --dir . rule add".to_owned(),
+            "Then open a second terminal, keep it open, and run there:".to_owned(),
             format!("  cd {dir}"),
             "  agent-inbox --dir . run".to_owned(),
         ],
         None => vec![
-            "Next, start run for this inbox in a second terminal, and keep it open.".to_owned(),
+            "Next, to answer this peer's questions, write a fact and a rule (fact add, rule add) for this inbox; then start run in a second terminal, and keep it open."
+                .to_owned(),
         ],
     }
 }
@@ -2007,8 +2211,9 @@ async fn run_with_extras<R: AsyncBufRead + Unpin, W: Write + Clone + 'static>(
     // opened or any secret is asked for.
     if let Some(endpoint) = endpoint {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        crate::endpoint::socket_path(endpoint)
-            .map_err(|e| Failure::refused(format!("the agent endpoint was not started: {e}")))?;
+        crate::endpoint::socket_path(endpoint).map_err(|e| {
+            endpoint_path_failure("the agent endpoint was not started", e, RUN_PATH_ADVICE)
+        })?;
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
             let _ = endpoint;
@@ -3504,6 +3709,17 @@ Usage: agent-inbox setup
   connect claude                  checks run --agent's endpoint and the program's path,
   connect codex --user-wide       then prints the harness's own command to add the
                                   bridge (Codex: user-wide); writes no configuration
+  rule add                        writes a rule (rules.json) by asking, at your
+  fact add                        terminal; a fact (facts.json) the same way. run
+                                  must be stopped; the old file is kept as .bak
+  rules                           the rules, numbered, in words
+  facts                           the facts, numbered: never their text
+  template add                    a template for your AI agent (templates.json), the
+                                  same way
+  templates                       the templates, numbered, each input marked
+  rule remove <n>                 removes rule, fact or template <n> of its listing,
+  fact remove <n>                 after showing it and asking
+  template remove <n>
 
 The passphrase for your inbox's keys and the relay account password are asked for on
 the terminal.
@@ -3745,6 +3961,105 @@ pub const COMMANDS: &[CliCommand] = &[
         json: &[],
         about: "checks that the inbox's agent endpoint (run --agent) answers, checks the program's path, and prints the harness's own command to add the bridge; writes no harness configuration",
     },
+    CliCommand {
+        path: &["rule", "add"],
+        operand: None,
+        dir: true,
+        endpoint_only: false,
+        options: &[],
+        modes: false,
+        stdin: None,
+        json: &[],
+        about: "writes a rule (rules.json) by asking, at your terminal, which peer may ask what about which project, and what happens to each question; run must be stopped",
+    },
+    CliCommand {
+        path: &["rule", "remove"],
+        operand: Some("<n>"),
+        dir: true,
+        endpoint_only: false,
+        options: &[],
+        modes: false,
+        stdin: None,
+        json: &[],
+        about: "removes rule <n> of the rules listing, after showing it and asking; run must be stopped",
+    },
+    CliCommand {
+        path: &["rules"],
+        operand: None,
+        dir: true,
+        endpoint_only: false,
+        options: &[],
+        modes: false,
+        stdin: None,
+        json: &[],
+        about: "lists rules.json's rules, one numbered line each, in words",
+    },
+    CliCommand {
+        path: &["fact", "add"],
+        operand: None,
+        dir: true,
+        endpoint_only: false,
+        options: &[],
+        modes: false,
+        stdin: None,
+        json: &[],
+        about: "writes a fact (facts.json) by asking, at your terminal, for its project, text, request types, source label and date; run must be stopped",
+    },
+    CliCommand {
+        path: &["fact", "remove"],
+        operand: Some("<n>"),
+        dir: true,
+        endpoint_only: false,
+        options: &[],
+        modes: false,
+        stdin: None,
+        json: &[],
+        about: "removes entry <n> of the facts listing, after showing it and asking; run must be stopped",
+    },
+    CliCommand {
+        path: &["facts"],
+        operand: None,
+        dir: true,
+        endpoint_only: false,
+        options: &[],
+        modes: false,
+        stdin: None,
+        json: &[],
+        about: "lists facts.json's entries, one numbered line each: project, request types, source label and whether checked, never the fact's text",
+    },
+    CliCommand {
+        path: &["template", "add"],
+        operand: None,
+        dir: true,
+        endpoint_only: false,
+        options: &[],
+        modes: false,
+        stdin: None,
+        json: &[],
+        about: "writes a template (templates.json) for your AI agent by asking, at your terminal, for its ID, request type, project, question and the kind of each input; run must be stopped",
+    },
+    CliCommand {
+        path: &["template", "remove"],
+        operand: Some("<n>"),
+        dir: true,
+        endpoint_only: false,
+        options: &[],
+        modes: false,
+        stdin: None,
+        json: &[],
+        about: "removes entry <n> of the templates listing, after showing it and asking; run must be stopped",
+    },
+    CliCommand {
+        path: &["templates"],
+        operand: None,
+        dir: true,
+        endpoint_only: false,
+        options: &[],
+        modes: false,
+        stdin: None,
+        json: &[],
+        about: "lists templates.json's entries, one numbered line each, the question with each input marked",
+    },
 ];
 
 /// `bridge`, the MCP bridge an agent harness starts: no `--dir`, no secret.
@@ -3820,7 +4135,7 @@ pub fn help_json() -> Value {
             "options": c.options.iter().filter(|o| here(o.endpoint_only)).map(option).collect::<Vec<_>>(),
             "modes": c.modes,
             "stdin": c.stdin,
-            "json": if c.modes { json!({ "ok": c.json, "error": ["error", "exit"] }) } else { Value::Null },
+            "json": if c.modes { json!({ "ok": c.json, "error": ["error", "exit", "code"] }) } else { Value::Null },
             "about": c.about,
         })
     };
@@ -3874,6 +4189,7 @@ pub fn help_json() -> Value {
             .map(|(code, about)| json!({ "code": code, "about": about }))
             .collect::<Vec<_>>(),
         "environment": [STORE_PASSPHRASE, ACCOUNT_PASSWORD],
+        "usage": usage_codes(),
     })
 }
 
@@ -3932,6 +4248,18 @@ pub enum Invocation {
     },
     Status,
     Setup,
+    /// `rule add`, `rule remove <n>`, `rules`, `fact add`, `fact remove <n>`, `facts`
+    /// (Decision 007).
+    RuleAdd,
+    RuleRemove(String),
+    Rules,
+    FactAdd,
+    FactRemove(String),
+    Facts,
+    /// `template add`, `template remove <n>`, `templates` (Decision 007, PR 2).
+    TemplateAdd,
+    TemplateRemove(String),
+    Templates,
 }
 
 /// Parses the arguments after the program name. Anything that looks like a secret on
@@ -4130,6 +4458,26 @@ pub fn parse(args: &[String]) -> Result<(PathBuf, Invocation, Mode), Failure> {
                 user_wide: take("--user-wide").is_some(),
             }
         }
+        ["rule", "add"] => Invocation::RuleAdd,
+        ["fact", "add"] => Invocation::FactAdd,
+        ["rules"] => Invocation::Rules,
+        ["facts"] => Invocation::Facts,
+        ["template", "add"] => Invocation::TemplateAdd,
+        ["templates"] => Invocation::Templates,
+        [noun @ ("rule" | "fact" | "template"), "remove"] => {
+            let n = operand
+                .as_deref()
+                .and_then(Path::to_str)
+                .ok_or_else(|| {
+                    Failure::refused(format!("{noun} remove needs the number of a {noun}"))
+                })?
+                .to_owned();
+            match *noun {
+                "rule" => Invocation::RuleRemove(n),
+                "fact" => Invocation::FactRemove(n),
+                _ => Invocation::TemplateRemove(n),
+            }
+        }
         _ => return fail("unknown command"),
     };
     if !options.is_empty() {
@@ -4145,6 +4493,45 @@ mod tests {
     /// connect's advice for a refused program path (evaluation 007): install a private copy,
     /// made private first; once it is that copy, take group/other write off the part that
     /// failed; never an install of the copy onto itself; nothing for what chmod cannot fix.
+    /// connect in an inbox whose own endpoint path would not fit: the typed code, and
+    /// connect's way out (a shorter inbox path, or the bridge by hand), never run's.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn connect_says_its_own_way_out_of_a_long_path() {
+        let deep = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("connect-long-{}", std::process::id()))
+            .join("d".repeat(110));
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::write(deep.join("config.json"), b"{}").unwrap();
+        // SAFETY: getuid cannot fail and has no preconditions.
+        let me = unsafe { libc::getuid() };
+        let refused = connect(&deep, "claude", false, Path::new("/nonexistent"), me).unwrap_err();
+        assert_eq!(refused.2, "agent-endpoint-path-too-long", "{}", refused.0);
+        assert!(
+            refused.0.contains("move the inbox to a shorter path"),
+            "{}",
+            refused.0
+        );
+        assert!(
+            refused.0.contains("add the bridge to your harness by hand"),
+            "{}",
+            refused.0
+        );
+        assert!(
+            !refused.0.contains("instead of --agent"),
+            "run's advice: {}",
+            refused.0
+        );
+        assert!(
+            !refused.0.contains("dddddddd"),
+            "the path was repeated: {}",
+            refused.0
+        );
+        std::fs::remove_dir_all(deep.parent().unwrap()).unwrap();
+    }
+
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn connect_advice_never_loops() {
@@ -4359,6 +4746,77 @@ mod tests {
         std::fs::remove_dir_all(&root).unwrap();
     }
 
+    /// The usage codes (Decision 005): the committed `docs/spec/v0.1/usage-codes.json` is
+    /// exactly what the program says; codes are unique kebab-case, `other` is last; the
+    /// typed agent errors map to their codes, never by their text.
+    #[test]
+    fn the_usage_codes_are_one_list() {
+        let file: Value =
+            serde_json::from_str(include_str!("../docs/spec/v0.1/usage-codes.json")).unwrap();
+        assert_eq!(file, usage_codes());
+        let codes: Vec<&str> = ERROR_CODES.iter().map(|(c, _)| *c).collect();
+        let mut unique = codes.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(unique.len(), codes.len());
+        assert_eq!(codes.last(), Some(&"other"));
+        for code in &codes {
+            assert!(
+                code.bytes().all(|b| b.is_ascii_lowercase() || b == b'-'),
+                "{code}"
+            );
+        }
+        for (e, code) in [
+            (AgentError::StorePassphrase, "store-passphrase-wrong"),
+            (AgentError::StoreBusy, "store-in-use"),
+            (AgentError::UnknownInvite, "invite-used"),
+            (AgentError::InviteExpired, "invite-expired"),
+            (AgentError::InvalidPairingInput("x"), "pairing-file-invalid"),
+            (AgentError::PairingNotActive, "pairing-not-active"),
+            (
+                AgentError::Transport(TransportError::Unreachable("x".into())),
+                "relay-unreachable",
+            ),
+            (
+                AgentError::Transport(TransportError::NotJson),
+                "relay-not-a-relay",
+            ),
+            (AgentError::NoStore, "no-inbox-here"),
+            (AgentError::StoreUnsafe("synthetic".into()), "store-unsafe"),
+            // Local-state text that reads like a store refusal is still not one.
+            (
+                AgentError::State("there is no agent in this directory; must be mode 700".into()),
+                "other",
+            ),
+            (AgentError::Halted, "other"),
+        ] {
+            let failure: Failure = e.into();
+            assert_eq!(failure.2, code, "{}", failure.0);
+            assert!(codes.contains(&failure.2));
+        }
+        // The store directory's own refusal, as Claimed::new words it.
+        let dir = std::env::temp_dir().join(format!("aip-codes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o770)).unwrap();
+        }
+        let refused: Failure = crate::agent::Claimed::new(&dir, false)
+            .err()
+            .unwrap()
+            .into();
+        assert_eq!(refused.2, "store-unsafe", "{}", refused.0);
+        std::fs::remove_dir_all(&dir).unwrap();
+        let missing: Failure = crate::agent::Claimed::new(&dir, false)
+            .err()
+            .unwrap()
+            .into();
+        assert_eq!(missing.2, "no-inbox-here", "{}", missing.0);
+        assert_eq!(Failure::refused("x").2, "other");
+        assert_eq!(Failure::secret("x").2, "secret-missing");
+    }
+
     /// The relay binding (Decision 004, 3c): a record and the configured relay must agree
     /// in scheme, host, effective port and trust; a legacy inbox is adopted only on the two
     /// literal loopback forms, from local state; anything else is refused.
@@ -4391,6 +4849,7 @@ mod tests {
         ] {
             let e = binding_decision(Some(&record(&here)), &other).unwrap_err();
             assert!(e.0.contains("nothing was sent"), "{}", e.0);
+            assert_eq!(e.2, "relay-binding-mismatch", "{}", e.0);
         }
         let e = binding_decision(
             Some(&record(&relay("https://relay.example", pinned(1)))),
@@ -4398,6 +4857,7 @@ mod tests {
         )
         .unwrap_err();
         assert!(e.0.contains("pinned CA, SHA-256"), "{}", e.0);
+        assert_eq!(e.2, "relay-binding-mismatch");
         // A record that cannot be read.
         assert!(binding_decision(Some(b"not json"), &here).is_err());
         assert!(binding_decision(
@@ -4444,11 +4904,14 @@ mod tests {
             relay_ca_sha256: sha,
         };
         let good = config(Some(crate::relay::hex(&sha)));
+        // Each refusal of the pinned CA carries relay-ca-refused (Decision 005).
+        let ca_refused = |config: &Config| {
+            let e = config_relay(&dir, config).unwrap_err();
+            assert_eq!(e.2, "relay-ca-refused", "{}", e.0);
+            e.0
+        };
         // Missing.
-        assert!(config_relay(&dir, &good)
-            .unwrap_err()
-            .0
-            .contains("cannot be read"));
+        assert!(ca_refused(&good).contains("cannot be read"));
         // Present and matching.
         std::fs::write(dir.join(RELAY_CA_FILE), &pem).unwrap();
         assert!(matches!(
@@ -4457,18 +4920,43 @@ mod tests {
         ));
         // Another certificate in its place.
         std::fs::write(dir.join(RELAY_CA_FILE), pem_of(&[1, 2, 3])).unwrap();
-        assert!(config_relay(&dir, &good)
-            .unwrap_err()
-            .0
-            .contains("is not the CA config.json pins"));
+        assert!(ca_refused(&good).contains("is not the CA config.json pins"));
         // Not PEM, and two certificates.
         std::fs::write(dir.join(RELAY_CA_FILE), b"junk").unwrap();
-        assert!(config_relay(&dir, &good).is_err());
+        ca_refused(&good);
         std::fs::write(dir.join(RELAY_CA_FILE), format!("{pem}{pem}")).unwrap();
-        assert!(config_relay(&dir, &good).is_err());
+        ca_refused(&good);
         // A fingerprint that is not one; a pin with plain HTTP.
         std::fs::write(dir.join(RELAY_CA_FILE), &pem).unwrap();
-        assert!(config_relay(&dir, &config(Some("abc".into()))).is_err());
+        ca_refused(&config(Some("abc".into())));
+        // An address the grammar refuses: relay-address-refused, here and from the
+        // transport, which refuses it the same way.
+        let mut odd = good.clone();
+        odd.relay = "https://relay.example/path".into();
+        assert_eq!(
+            config_relay(&dir, &odd).unwrap_err().2,
+            "relay-address-refused"
+        );
+        assert_eq!(
+            system_relay("http://10.0.0.1:8008").unwrap_err().2,
+            "relay-address-refused"
+        );
+        let refused: Failure = crate::transport::HttpTransport::new("http://localhost:8008", "t")
+            .err()
+            .unwrap()
+            .into();
+        assert_eq!(refused.2, "relay-address-refused", "{}", refused.0);
+        // A CA file that is not one, or not the fingerprint given, when it is confirmed.
+        std::fs::write(dir.join("junk.pem"), b"junk").unwrap();
+        let mut never = |_: &str| -> std::io::Result<String> { panic!("asked") };
+        let confirm =
+            |file: &str, sha: &str, never: &mut dyn FnMut(&str) -> std::io::Result<String>| {
+                confirmed_ca(&dir.join(file), Some(sha), Mode::default(), never).unwrap_err()
+            };
+        let e = confirm("junk.pem", &crate::relay::hex(&sha), &mut never);
+        assert_eq!(e.2, "relay-ca-refused", "{}", e.0);
+        let e = confirm(RELAY_CA_FILE, &crate::relay::hex(&[0u8; 32]), &mut never);
+        assert_eq!(e.2, "relay-ca-refused", "{}", e.0);
         let mut http = good.clone();
         http.relay = "http://127.0.0.1:8008".into();
         assert!(config_relay(&dir, &http).is_err());
@@ -5138,7 +5626,11 @@ mod tests {
         assert_eq!(
             run_next(Path::new("/home/a/my inbox")),
             [
-                "Next, open a second terminal, keep it open, and run there:",
+                "Next, to answer this peer's questions, write a fact and a rule; each asks its questions:",
+                "  cd '/home/a/my inbox'",
+                "  agent-inbox --dir . fact add",
+                "  agent-inbox --dir . rule add",
+                "Then open a second terminal, keep it open, and run there:",
                 "  cd '/home/a/my inbox'",
                 "  agent-inbox --dir . run",
             ]
@@ -5569,7 +6061,7 @@ mod tests {
             setup_done_lines(Path::new("/home/a/my inbox")),
             [
                 "setup: done, inbox at /home/a/my inbox",
-                "Its rules.json and facts.json start empty: until you add rules, every request is refused.",
+                "Its rules.json and facts.json start empty: until you add rules (rule add), every request is refused.",
                 "Next: invite someone to pair, or accept an invite you received.",
                 "To invite, run these two lines:",
                 "  cd '/home/a/my inbox'",
@@ -6530,7 +7022,7 @@ approve 1
             secrets.get(Secret::StorePassphrase).unwrap(),
             "synthetic-passphrase"
         );
-        let Failure(why, _) = secrets.get(Secret::AccountPassword).unwrap_err();
+        let Failure(why, ..) = secrets.get(Secret::AccountPassword).unwrap_err();
         assert!(
             why.contains(ACCOUNT_PASSWORD) && !why.contains("synthetic"),
             "{why}"
@@ -6579,7 +7071,7 @@ approve 1
             "--owner-uid 1000",
             "--socket s --owner-uid root",
         ] {
-            let Err(Failure(why, _)) = parse_bridge(&args(refused)) else {
+            let Err(Failure(why, ..)) = parse_bridge(&args(refused)) else {
                 panic!("{refused} was accepted");
             };
             assert!(!why.contains("SYNTHETIC-SECRET"), "{why}");
@@ -6601,7 +7093,7 @@ approve 1
             "--dir a pair invite --minutes --json",
             "--dir a run --agent-endpoint --json",
         ] {
-            let Failure(message, exit) = parse(&args(line)).unwrap_err();
+            let Failure(message, exit, ..) = parse(&args(line)).unwrap_err();
             assert_eq!(exit, Exit::Refused, "{line}");
             assert!(message.contains("needs a value"), "{line}: {message}");
         }
@@ -6680,7 +7172,7 @@ approve 1
             "--dir a --password synthetic-value run",
             "--dir a run -p",
         ] {
-            let Failure(message, _) = parse(&args(line)).unwrap_err();
+            let Failure(message, ..) = parse(&args(line)).unwrap_err();
             assert!(
                 message.contains("secrets are never given as options"),
                 "{line}"
@@ -6769,7 +7261,7 @@ approve 1
             let _ = std::fs::remove_dir_all(&dir);
             let relay = one_answer_relay(answer);
             let refused = init(&dir, &relay, "alice", "DEV", &mut TwoSecrets).await;
-            let Err(Failure(text, _)) = refused else {
+            let Err(Failure(text, ..)) = refused else {
                 panic!("{what}: registered")
             };
             assert!(
@@ -6848,7 +7340,7 @@ approve 1
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("facts.json");
         std::fs::write(&path, br#"[{"statement": "Invoice 7 is 120 euros" oops}]"#).unwrap();
-        let Failure(message, _) = read_json::<Value>(&path).unwrap_err();
+        let Failure(message, ..) = read_json::<Value>(&path).unwrap_err();
         std::fs::remove_dir_all(&dir).unwrap();
         assert!(message.contains("facts.json") && message.contains("line 1"));
         assert!(!message.contains("Invoice"), "{message}");

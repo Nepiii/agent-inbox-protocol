@@ -19,6 +19,8 @@ run() {
   rm -rf "$work/c" && mkdir -p "$work/c/docs/guide"
   cp docs/cli.md "$work/c/docs/"
   cp docs/guide/quickstart.md docs/guide/agent-quickstart.md "$work/c/docs/guide/"
+  mkdir -p "$work/c/docs/spec/v0.1"
+  cp docs/spec/v0.1/usage-codes.json "$work/c/docs/spec/v0.1/"
   cp "$help" "$work/c/help.json"
   (cd "$work/c" && python3 -I -c "import json
 def doc(name, old, new):
@@ -43,7 +45,7 @@ def run_json():
     text = re.sub(B + r'\{[^' + B + r']*\}' + B,
                   lambda m: '' if '\"id\"' in m.group() or '\"warning\"' in m.group() else m.group(), text)
     open('docs/cli.md', 'w').write(text)
-    prog(lambda d: [c.update(json={'ok': ['type', 'items', 'id'], 'error': ['error', 'exit'],
+    prog(lambda d: [c.update(json={'ok': ['type', 'items', 'id'], 'error': ['error', 'exit', 'code'],
         'requestError': ['type', 'error', 'id'],
         'listings': {'held': ['pairing', 'requestId'], 'peers': ['pairing', 'state']}}, modes=True)
         for c in d['commands'] if c['path'] == ['run']])
@@ -121,6 +123,10 @@ run 1 "the --json error object with ['error', 'id', 'type'] is not documented" "
 run 0 "documented exactly" "run_json(); run_json_doc()"
 run 1 "'run''s 'peers' listing documented ['pairing'], the program gives ['pairing', 'state']" \
   "run_json(); run_json_doc(peers=('pairing',))"
+run 1 "usage-codes.json is not the program's --help --json usage" "prog(lambda d: d['usage']['errors'].insert(0, {'code': 'made-up', 'meaning': 'x'}))"
+run 1 "the error code store-in-use is not documented" "doc('$C', '| store-in-use |', '| store-busy |')"
+run 1 "the error code store-busy is documented but the program has none" "doc('$C', '| store-in-use |', '| store-in-use | x |\n| store-busy |')"
+run 1 "no '## Error codes' section" "doc('$C', '## Error codes', '## Codes of errors')"
 run 2 "no usable --help --json" "prog(lambda d: d.pop('runCommands'))"
 run 2 "the docs describe the Linux program" "prog(lambda d: d.update(platform='macos'))"
 

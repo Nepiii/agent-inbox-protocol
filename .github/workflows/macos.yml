@@ -19,6 +19,8 @@ on:
       - "Cargo.lock"
       - "rust-toolchain.toml"
       - "scripts/macos-check.sh"
+      - "scripts/install-release.py"
+      - "scripts/install-release-test.py"
       - "THIRD-PARTY-NOTICES"
       - "scripts/third-party-notices.py"
       - "scripts/notices/**"

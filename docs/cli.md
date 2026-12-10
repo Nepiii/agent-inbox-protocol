@@ -27,6 +27,15 @@ agent-inbox --dir <directory> run [--agent-endpoint <dir>]  # the live agent
 agent-inbox --dir <directory> run --agent                   # with the agent endpoint in the inbox folder (below)
 agent-inbox --dir <directory> connect claude                # the line that connects Claude Code (below)
 agent-inbox --dir <directory> connect codex --user-wide     # the lines that connect Codex, user-wide (below)
+agent-inbox --dir <directory> rule add                      # a rule, by answering questions (below)
+agent-inbox --dir <directory> fact add                      # a fact, by answering questions (below)
+agent-inbox --dir <directory> rules                         # the rules, numbered
+agent-inbox --dir <directory> facts                         # the facts, numbered, without their text
+agent-inbox --dir <directory> rule remove <n>               # rule <n> of the listing
+agent-inbox --dir <directory> fact remove <n>               # entry <n> of the listing
+agent-inbox --dir <directory> template add                  # a template for your AI agent, by answering questions
+agent-inbox --dir <directory> templates                     # the templates, numbered
+agent-inbox --dir <directory> template remove <n>           # entry <n> of the listing
 agent-inbox bridge --socket <dir>/inbox.sock --owner-uid <n>  # for an AI agent (below)
 ```
 
@@ -62,7 +71,8 @@ agent-inbox bridge --socket <dir>/inbox.sock --owner-uid <n>  # for an AI agent 
   depth. That applies when a file is made: `state.json` and `markers.json` take it at
   their next write, while files made by an earlier version (`config.json`, the lock
   files) keep their mode, and files you wrote or put there yourself (rules, facts,
-  `templates.json`) and the crypto store are never changed. To check an older directory,
+  `templates.json`) and the crypto store are never changed, except by `rule add`,
+  `fact add` and `remove` when you run them (below). To check an older directory,
   look at named files (`ls -l config.json agent.lock markers.lock`) and, if you want,
   tighten those you choose one by one (`chmod 600 config.json`); don't change the whole
   directory recursively. See
@@ -118,7 +128,39 @@ agent-inbox bridge --socket <dir>/inbox.sock --owner-uid <n>  # for an AI agent 
 - `init` and `pair` open the store, do their one thing and exit. They cannot run
   while `run` is running on the same directory (the store has one writer).
 - Rules and facts are the owner's own files, `rules.json` and `facts.json`, read
-  when `run` starts.
+  when `run` starts. Write them by hand or with these commands (Decision 007), which
+  ask one question at a time and check each answer:
+  - `rule add`: which peer (from your pairings, by number), which request type, which
+    project, and what happens to each question: `needs-approval` (the default: each
+    answer waits for you to `approve` it in `run`), `auto` or `refuse`. For `auto`,
+    only facts you marked checked are used unless you say otherwise in a separate
+    question. Before it is written, you see what it would answer today: the facts, by
+    number and source label, never their text. Then you consent to it on its own:
+    `Let answers to this peer leave without you? [y/N]`.
+  - `fact add`: the project, the fact in one line, the request types it may answer,
+    its source label and the date the source recorded it (both are sent with every
+    answer, as is the project), whether you checked it against its source (no, unless
+    you say yes), and other wordings (never sent). Its ID is made for you (`fact-<n>`,
+    never sent). You see the rules that reach it; if an `auto` rule would answer it
+    without you, it names the peer and asks you first.
+  - `rules` and `facts` list the entries, numbered as in the file; `facts` shows a
+    fact's project, request types, source label and whether it is checked, never its
+    text, and lists the entries `run` rejects with the reason. They print to your
+    terminal only (not to a file or a pipe). `rule remove <n>` and `fact remove <n>`
+    show that one entry (a fact's text included) and ask.
+  - They run at your terminal only: questions and answers go through it, nothing is
+    read from standard input, and there is no `--json` or `--non-interactive`. That is
+    a gate for you, not isolation: anything running as you can still write the files.
+  - `run` must be stopped: they take the inbox's lock, the listings too. `run` needs
+    both files to start, so `rule add` refuses while `facts.json` is missing, and
+    `fact add` while `rules.json` is. What you saw is what is
+    written: just before the write, they read the files and your pairings again, and if
+    anything changed meanwhile they write nothing. A file that is not JSON or repeats a
+    key in one object is refused, never fixed. Every entry is kept as it was read
+    (fields this version does not know included); the file is rewritten pretty-printed,
+    and the previous one is kept, byte for byte, as `rules.json.bak` or
+    `facts.json.bak`.
+  - Nothing is sent. A change takes effect when `run` next starts.
 
 Inside `run`, type `help`. The commands are:
 
@@ -209,7 +251,8 @@ stop it.
   `relay-ca replace` gives `relayCaSha256`; `pair invite` gives `invite`,
   `text`, `code` and `file`; `pair accept` gives `pairing`, `acceptance`, `text`, `code`,
   `file` and `basis`; `pair confirm` gives `pairing` and `basis`. A failure is one JSON
-  object on standard error, `{"error": …, "exit": …}`, and never contains a secret.
+  object on standard error, `{"error": …, "exit": …, "code": …}`, and never contains a
+  secret; `code` is one of the [error codes](#error-codes).
   `text` is exactly what the `code` is taken over: give it as it is to the other side's
   `pair accept` or `pair confirm` (on standard input, or as a file), not a re-encoding of
   the `invite` or `acceptance` object, which would have another code. `file` is the
@@ -275,7 +318,7 @@ are: every owner command (`show`, `approve`, `refuse`, `edit`, `ask`, `grant`, `
   the owner's own text goes to standard error. Without a controlling terminal, run's
   notices are then not printed at all, with one exception: when it serves an agent
   endpoint, run writes the no-isolation warning to standard error as one JSON object,
-  `{"warning": "no-isolation", "text": …}`, beside the failure object `{"error": …, "exit": …}`
+  `{"warning": "no-isolation", "text": …}`, beside the failure object `{"error": …, "exit": …, "code": …}`
   it may write there. Events (a new held reply, a reply sent) are not
   offered yet (#98): ask for `held` when you need it.
 - **`run --non-interactive`:** never opens the terminal, even if there is one: no prompt
@@ -383,7 +426,17 @@ supported yet (#48), and a harness account other than yours is refused.
   of templates it read from `templates.json` in your store directory
   ([example](spec/v0.1/examples/templates.json)). Templates are your own words; the agent
   only fills in their inputs, each of a fixed kind (a choice, a date, a whole number in
-  a range, or a short reference). There is no free text.
+  a range, or a short reference). There is no free text. Write one with
+  `template add`, with `run` stopped: it asks for the template's ID, request type and
+  project, the question with each input as a `{name}`, the kind of each input, and how
+  long a question stays valid (60 minutes unless you say otherwise, at most seven days).
+  The question is checked as `run` checks it, and you see it as the peer will read it,
+  with an example of each input. The text is sent to the peer in your words: inputs
+  limit the format, not the meaning, and a choice, a reference or a number can still
+  carry something sensitive. A template sends nothing and grants nothing: after `run`
+  starts again, give your agent a `grant` with it. `templates` lists them (at your
+  terminal, with `run` stopped) and `template remove <n>` removes one, as for rules and
+  facts.
 - **On macOS** (tested in CI on Apple silicon, with the relay leg in memory), the same,
   with these differences. The [agent quickstart](guide/agent-quickstart.md#on-a-mac) has
   the details.
@@ -431,7 +484,9 @@ directory and writing the harness's configuration by hand:
   `<inbox>/agent/inbox.sock` by the folder's resolved path, with every check of
   `--agent-endpoint`. If that path does not fit a socket address, it is refused before the
   store is opened: use `--agent-endpoint` with a short directory then. Give one or the
-  other, not both.
+  other, not both. `connect` always uses the inbox's own endpoint, so for it the way out
+  is a shorter inbox path, or `--agent-endpoint` with the bridge added to the harness by
+  hand (below).
 - `connect claude` and `connect codex --user-wide` (Linux and macOS) write no harness
   configuration and run no harness. They print the harness's own command, for the person
   to run. First they check two things:
@@ -466,6 +521,39 @@ directory and writing the harness's configuration by hand:
   same name. `connect` prints the lookup (`codex mcp get agent-inbox`) and the add as two
   separate commands, the add with that warning. Without `--user-wide` it prints nothing to
   run, and exits 1.
+
+## Error codes
+
+Each refusal the program prints carries one of these codes: in brackets after the message
+(`agent-inbox: … [relay-unreachable]`), except `other`, and as `code` in a `--json` failure.
+They are fixed, and the guide's troubleshooting table names them. The same list, with the
+steps and platforms a usage report may name, is
+[`docs/spec/v0.1/usage-codes.json`](spec/v0.1/usage-codes.json) (Decision 005); the
+program's `--help --json` gives it as `usage`.
+
+| Code | Meaning |
+|---|---|
+| relay-unreachable | the relay did not answer in time, or could not be connected to |
+| relay-not-a-relay | something answered, but not as a relay does |
+| relay-address-refused | the relay address is not one the program accepts |
+| relay-ca-refused | the pinned relay CA is missing, changed, or not a usable certificate |
+| relay-binding-mismatch | config.json names another relay than the account's; nothing was sent |
+| name-taken | the user name is already taken on the relay |
+| store-passphrase-wrong | the passphrase does not open the inbox's store |
+| secret-missing | a secret was not given, or was empty |
+| store-in-use | another process has the inbox open |
+| store-unsafe | the inbox's folder can be entered or changed by others |
+| no-inbox-here | this folder holds no inbox |
+| inbox-exists | this folder already holds an inbox |
+| code-mismatch | the pairing code was not confirmed, or --code did not match |
+| pairing-file-invalid | the invite or acceptance is not valid, or not of the expected kind |
+| invite-expired | the invite has expired |
+| invite-used | the invite is unknown here, or already used |
+| pairing-not-active | the pairing is not active (awaiting its room, suspended or revoked) |
+| endpoint-not-answering | the inbox's agent endpoint did not answer (run --agent) |
+| agent-endpoint-path-too-long | the agent endpoint's socket path would not fit a socket address (the message says the way out for run or connect) |
+| program-path-refused | a harness should not keep this program's path |
+| other | any other refusal |
 
 ## Secrets
 
