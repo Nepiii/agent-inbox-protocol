@@ -17,14 +17,16 @@ SSH access you already have.
   - the relay machine's address, your account on it and its SSH port: SSH access you already
     have, with your own key file (for example `~/.ssh/id_ed25519`);
   - the fingerprint of the relay machine's host key, which starts with `SHA256:`;
-  - the project commit to build, 40 characters.
+  - the release's commit, 40 characters, and, if you do not use the GitHub CLI, the
+    program's SHA-256 for your computer.
 - **The person you will pair with**, and a way to call them that is not the way you send them
   files.
-- **The tools:** git, Python 3 and OpenSSH. On a Mac they come with Apple's command line tools
-  (step 1); on Linux they are usually installed, with `ss`.
+- **The tools:** git, Python 3, curl and OpenSSH. On a Mac they come with Apple's command line
+  tools (step 1); on Linux they are usually installed, with `ss`. To check where the program
+  was built, the [GitHub CLI](https://cli.github.com/), signed in (`gh auth login`); without
+  it, the SHA-256 from the operator does instead.
 
-The first build downloads the toolchain and compiles the program. How long that takes depends on
-your machine and connection; the steps after it take a few minutes.
+Step 1 downloads the program, with no build; the steps after it take a few minutes.
 
 ## 1. The program
 
@@ -38,70 +40,56 @@ xcode-select -p
 It prints a folder. If it says they are missing, run `xcode-select --install` and follow
 Apple's installer, then go on.
 
-Then two downloads, and no build. First the project's files, for the scripts and examples later
-steps use, at the release the operator names:
+Then the project's files, for the scripts and examples later steps use, at the release's
+commit. Put the commit the operator gave you on the first line, then run the block:
 
 ```
+C=REPLACE-with-the-commit-from-the-operator
 cd ~
 git clone https://github.com/Nepiii/agent-inbox-protocol.git aip-pilot
 cd ~/aip-pilot
-git checkout --quiet v0.1.0
-git rev-parse HEAD
+git checkout --quiet "$C" && git rev-parse HEAD
 ```
 
-The last line prints a commit; it must be the one the release page names for `v0.1.0`. If
-`git` says `aip-pilot` already exists, you have an earlier copy: stop, and move that folder
-away yourself before you go on.
+The last line prints the commit again. If `git` says `aip-pilot` already exists, you have an
+earlier copy: stop, and move that folder away yourself before you go on. If `checkout` fails,
+stop and ask the operator.
 
-Then the program, into a folder of its own that only you can write. This block picks the
-file for your computer, downloads it with its checksum list, and checks it:
-
-```
-(umask 077 && mkdir -p ~/aip)
-cd ~/aip
-case "$(uname -sm)" in
-  "Darwin arm64") P=macos-arm64 ;;
-  "Linux x86_64") P=linux-x86_64 ;;
-  "Linux aarch64") P=linux-aarch64 ;;
-  *) P=unsupported ;;
-esac
-F=agent-inbox-v0.1.0-$P.tar
-R=https://github.com/Nepiii/agent-inbox-protocol/releases/download
-U=$R/v0.1.0
-curl -fLO "$U/$F" && curl -fLO "$U/SHA256SUMS"
-```
-
-Check it before you run anything from it. On a Mac:
+Then the program, with the project's install script, in the same terminal:
 
 ```
-cd ~/aip
-shasum -a 256 --check --ignore-missing SHA256SUMS
+cd ~/aip-pilot
+scripts/install-release.sh v0.1.0 "$C"
 ```
 
-On Linux, the same with `sha256sum --check --ignore-missing SHA256SUMS`. It must print
-`OK` for the file. If it prints anything else, stop: do not run it. To also check that the
-project's release workflow built it, see [install from a release](../install.md) (it needs
-the GitHub CLI).
+It checks each stage before the next, and stops at the first that fails:
+1. this copy is at that commit, and the release's tag points at it;
+2. a release build exists for your computer;
+3. `~/aip` does not exist yet;
+4. the download matches its checksum;
+5. GitHub's record shows the program was built by the project's release workflow from that
+   commit (the GitHub CLI's check), or it matches the SHA-256 the operator gave you, with
+   `--digest` and that value at the end of the line;
+6. the download holds just the program and its licence notices.
 
-Then unpack the program, and make it the one your terminal runs:
+Then it installs them into a new `~/aip` that only you can read, and runs the program once. It
+worked when it prints `install: done:` and the line to use in each terminal:
 
 ```
-cd ~/aip
-tar -xf agent-inbox-v0.1.0-*.tar agent-inbox
 export PATH=~/aip:$PATH
 agent-inbox --help | head -1
 ```
 
-It worked if the last command prints `Usage: agent-inbox setup`. Every terminal where you use
-the program starts with that `export PATH=~/aip:$PATH` line, which lets you type just
-`agent-inbox` there (it changes nothing else, and ends when you close that terminal). On a
-Mac, a program downloaded this way, not through a browser, opens without a warning.
+That prints `Usage: agent-inbox setup`. Every terminal where you use the program starts with
+that `export PATH=~/aip:$PATH` line (it changes nothing else, and ends when you close that
+terminal). The program is not signed or notarized by Apple; the provenance check above is what
+shows where it came from.
 
-On Linux with an older system (Alpine, or one that says a `GLIBC_` version is not found),
-use the static build: put `P=linux-x86_64-musl` in place of the `case` block. To build from
-source instead, for another commit, follow [the quickstart](quickstart.md)'s build step.
+On Linux with an older system (Alpine, or one that says a `GLIBC_` version is not found), on
+x86_64 only, add `--musl` to the install line for the static build. To build from source
+instead, for another commit, follow [the quickstart](quickstart.md)'s build step.
 
-TODO(release): confirm the file names, the `v0.1.0` commit and the checks above against the
+TODO(release): confirm the release's file names, its commit and the checks above against the
 published release, then remove this line.
 
 ## 2. The tunnel to the relay
