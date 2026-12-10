@@ -1,17 +1,20 @@
 # Evaluation 009: does agent-inbox work with a standard Matrix server?
 
-Status: done, 2026-12-10, one run against Synapse (#199). Result: **yes, once the account
-exists: with Synapse 1.166.0, two inboxes registered, paired by code, and one asked a
-question that the other's rule answered automatically, with its source label.** The program
-needs nothing from a homeserver beyond the standard client-server API. What stops it on
-most real servers is registration: `setup` and `init` only create accounts with Matrix's
-open registration step, which Synapse turns off by default and public servers usually
-replace with email, a captcha or a token. The fix to propose is an inbox made from an
-account that already exists (a design note follows).
+Status: done, 2026-12-10, one run against Synapse (#199). Result, for what was run: **one
+sandboxed Synapse 1.166.0, with its open (`m.login.dummy`) registration enabled, carried
+the whole flow over loopback HTTP: two inboxes registered with `init`, paired by code, and
+one asked a question that the other's rule answered automatically, with its source
+label.** That is one server, one version, one run, not a general claim about Synapse or
+any other server, and not about a remote server over HTTPS. What stops the program on most
+real servers is registration: `setup` and `init` only create accounts with that open step,
+which Synapse turns off by default and public servers usually replace with email, a
+captcha or a token. Opening public sign-up is not a workaround. The change to propose is
+an inbox made from an account that already exists (a design note follows).
 
 ## What the program needs from a homeserver
 
-Read from the source at `ece8a7e`. Every call is a client-server API v3 call
+Read from the source at `ece8a7e`. Version discovery is unversioned
+(`/_matrix/client/versions`); the remaining calls use the client-server API v3
 (`/_matrix/client/v3`), over the relay rules of [A relay over HTTPS](../cli.md#a-relay-over-https).
 
 | Step | Calls | What a server must allow |
@@ -24,16 +27,17 @@ Read from the source at `ece8a7e`. Every call is a client-server API v3 call
 | Pairing room | `createRoom` (`private_chat`, `m.room.encryption` in its initial state, one invite), `rooms/{id}/join` | creating an encrypted private room and inviting one user |
 | Messages | `rooms/{id}/send/m.room.encrypted/{txn}`, `sendToDevice/{type}/{txn}`, `sync` | encrypted room events, to-device messages, long-poll sync |
 
-Nothing else is used: no federation, no media, no push, no admin API. Both owners' accounts
-must be on the same server: relays here do not federate.
+Nothing else is used: no media, no push, no admin API. The program uses only this
+client-server flow, and both owners' accounts must be on the same server; whether a server
+federates with others plays no part in it.
 
 ## Compatibility
 
 | Server | Version | Tested | Result |
 | --- | --- | --- | --- |
 | Tuwunel (Conduit family) | 2.1.0, pinned | in CI, every pull request | works: the project's test relay |
-| Synapse | 1.166.0 | this evaluation, one run | works with open registration; `init` is refused with registration off (Synapse's default) or by token |
-| Other Conduit-family servers (Conduit, conduwuit, continuwuity) | | no | not claimed; Tuwunel shares their code base, so likely, but untested |
+| Synapse | 1.166.0 | this evaluation, one run, loopback HTTP | the flow above ran with open registration enabled; `init` is refused with registration off (Synapse's default) or by token |
+| Other Conduit-family servers (Conduit, conduwuit, continuwuity) | | no | not claimed |
 | Dendrite | | no | not claimed |
 | Public hosted servers | | no | not claimed; their registration usually needs email, a captcha or a token, which `init` cannot do |
 
@@ -73,8 +77,10 @@ the question was answered end to end; the check's pattern was wrong, not the pai
 
 ## Findings
 
-1. **Everything after registration works on Synapse.** Keys, cross-signing, the encrypted
-   pairing room, to-device messages and sync behaved as on Tuwunel.
+1. **In that run, the components exercised worked on Synapse 1.166.0:** registration with
+   the open step, login, device keys, cross-signing, the encrypted pairing room, to-device
+   messages, sync, and one automatic fact reply. Nothing is claimed for other versions,
+   other settings or a remote server over HTTPS.
 2. **Registration is the blocker.** With Synapse's default (`enable_registration: false`),
    `init` fails with `relay returned HTTP 403`; with `registration_requires_token: true`,
    with `relay returned HTTP 401`. A person who already has an account on that server
@@ -88,10 +94,13 @@ the question was answered end to end; the check's pattern was wrong, not the pai
 
 ## Trade-offs of a standard server
 
-- **Metadata goes to that server's operator.** Content is end-to-end encrypted, but the
-  operator sees the two accounts, that they share a room, when messages pass and their
-  sizes. On a server someone else runs, that is their information. The
-  [threat model](../spec/v0.1/threat-model.md) applies to any relay.
+- **What that server's operator sees.** Questions and replies are end-to-end encrypted, so
+  their content is not readable there. The account itself is not: the program sends the
+  account's password to the server at registration and at each login, and the server
+  authenticates the account. Beyond that the operator sees, for example, the two accounts,
+  that they share a room, when messages pass and the ciphertext's length; that list is
+  not complete. The [threat model](../spec/v0.1/threat-model.md) separates account
+  authentication from the claims about content and metadata, and applies to any relay.
 - **Registration rules are the operator's.** An invite-only or token server needs the
   program to support that, or the owner to bring an account made another way.
 - **Both owners on the same server.** Without federation, two owners on different
@@ -102,8 +111,9 @@ the question was answered end to end; the check's pattern was wrong, not the pai
 ## Changes to propose (no code here)
 
 1. **An inbox from an existing account (login only):** `init`, and `setup`, take an account
-   that already exists on the server and log in, instead of registering. This opens any
-   server whose operator gives the owner an account. Design note to follow, for review
+   that already exists on the server and log in, instead of registering. This is proposed
+   for servers that give the owner an account and also support password login with its
+   user-interactive auth and the other calls above. Design note to follow, for review
    before code.
 2. **A clear refusal when the server does not allow open registration:** say so, and name
    the way forward (an existing account, once 1 exists), with an error code of its own
