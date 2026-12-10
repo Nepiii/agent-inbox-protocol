@@ -113,6 +113,10 @@ pub const ERROR_CODES: &[(&str, &str)] = &[
         "the inbox's agent endpoint did not answer (run --agent)",
     ),
     (
+        "agent-endpoint-path-too-long",
+        "the agent endpoint's socket path would not fit a socket address (the message says the way out for run or connect)",
+    ),
+    (
         "program-path-refused",
         "a harness should not keep this program's path",
     ),
@@ -204,6 +208,37 @@ fn transport_error_code(e: &TransportError) -> &'static str {
         _ => "other",
     }
 }
+
+/// A refused endpoint path, with its code: `agent-endpoint-path-too-long` for a socket
+/// path that would not fit, by the error's type, and then `advice`: the way out, which
+/// differs between run and connect.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn endpoint_path_failure(
+    what: &str,
+    why: crate::endpoint::SocketPathError,
+    advice: &str,
+) -> Failure {
+    match why {
+        crate::endpoint::SocketPathError::TooLong(_) => {
+            Failure::refused(format!("{what}: {why} {advice}")).code("agent-endpoint-path-too-long")
+        }
+        crate::endpoint::SocketPathError::NotAbsolute(_) => {
+            Failure::refused(format!("{what}: {why}"))
+        }
+    }
+}
+
+/// run's way out of a socket path that would not fit.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const RUN_PATH_ADVICE: &str =
+    "Use a shorter folder, or run --agent-endpoint with a short private directory instead of --agent.";
+
+/// connect's: it always uses the inbox's own endpoint, so only a shorter inbox path helps,
+/// or the bridge added by hand for an endpoint elsewhere.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const CONNECT_PATH_ADVICE: &str = "connect uses the inbox's own endpoint (agent/inbox.sock in the inbox folder): \
+     move the inbox to a shorter path, or run --agent-endpoint with a short directory and add the bridge to your \
+     harness by hand (docs/cli.md, Connecting Claude Code or Codex).";
 
 impl<E: std::error::Error + 'static> From<E> for Failure {
     fn from(e: E) -> Self {
@@ -1660,9 +1695,11 @@ pub fn connect(
         ))
     })?;
     let socket = crate::endpoint::socket_path(&inbox.join(AGENT_DIR)).map_err(|why| {
-        Failure::refused(format!(
-            "the agent endpoint in this inbox folder does not fit a socket address: {why}"
-        ))
+        endpoint_path_failure(
+            "the agent endpoint in this inbox folder does not fit a socket address",
+            why,
+            CONNECT_PATH_ADVICE,
+        )
     })?;
     let socket_word = shell_word(&socket).ok_or_else(|| {
         Failure::refused("the inbox folder's path cannot be printed as a command safely")
@@ -2174,8 +2211,9 @@ async fn run_with_extras<R: AsyncBufRead + Unpin, W: Write + Clone + 'static>(
     // opened or any secret is asked for.
     if let Some(endpoint) = endpoint {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        crate::endpoint::socket_path(endpoint)
-            .map_err(|e| Failure::refused(format!("the agent endpoint was not started: {e}")))?;
+        crate::endpoint::socket_path(endpoint).map_err(|e| {
+            endpoint_path_failure("the agent endpoint was not started", e, RUN_PATH_ADVICE)
+        })?;
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
             let _ = endpoint;
@@ -4455,6 +4493,45 @@ mod tests {
     /// connect's advice for a refused program path (evaluation 007): install a private copy,
     /// made private first; once it is that copy, take group/other write off the part that
     /// failed; never an install of the copy onto itself; nothing for what chmod cannot fix.
+    /// connect in an inbox whose own endpoint path would not fit: the typed code, and
+    /// connect's way out (a shorter inbox path, or the bridge by hand), never run's.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn connect_says_its_own_way_out_of_a_long_path() {
+        let deep = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("connect-long-{}", std::process::id()))
+            .join("d".repeat(110));
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::write(deep.join("config.json"), b"{}").unwrap();
+        // SAFETY: getuid cannot fail and has no preconditions.
+        let me = unsafe { libc::getuid() };
+        let refused = connect(&deep, "claude", false, Path::new("/nonexistent"), me).unwrap_err();
+        assert_eq!(refused.2, "agent-endpoint-path-too-long", "{}", refused.0);
+        assert!(
+            refused.0.contains("move the inbox to a shorter path"),
+            "{}",
+            refused.0
+        );
+        assert!(
+            refused.0.contains("add the bridge to your harness by hand"),
+            "{}",
+            refused.0
+        );
+        assert!(
+            !refused.0.contains("instead of --agent"),
+            "run's advice: {}",
+            refused.0
+        );
+        assert!(
+            !refused.0.contains("dddddddd"),
+            "the path was repeated: {}",
+            refused.0
+        );
+        std::fs::remove_dir_all(deep.parent().unwrap()).unwrap();
+    }
+
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn connect_advice_never_loops() {
