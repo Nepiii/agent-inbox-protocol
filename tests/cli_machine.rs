@@ -77,6 +77,20 @@ fn json_error(r: &Ran) -> Value {
     let line = r.stderr.trim();
     let error: Value = serde_json::from_str(line).unwrap_or_else(|_| panic!("not JSON: {line}"));
     assert_eq!(error["exit"], r.code, "{error}");
+    // Its error code is one of the published list (docs/spec/v0.1/usage-codes.json).
+    let codes: Value =
+        serde_json::from_str(include_str!("../docs/spec/v0.1/usage-codes.json")).unwrap();
+    let code = error["code"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no code: {error}"));
+    assert!(
+        codes["errors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["code"] == code),
+        "{code} is not a published error code"
+    );
     error
 }
 
@@ -127,6 +141,7 @@ fn failures_have_their_exit_code_and_a_json_error() {
         "",
     );
     assert_eq!(r.code, 3, "{}", r.stderr);
+    assert_eq!(json_error(&r)["code"], "secret-missing");
     let message = json_error(&r)["error"].as_str().unwrap().to_owned();
     assert!(
         message.contains("is not set") && message.contains("AGENT_INBOX_"),
@@ -150,7 +165,7 @@ fn failures_have_their_exit_code_and_a_json_error() {
         "",
     );
     assert_eq!(r.code, 2, "{}", r.stderr);
-    json_error(&r);
+    assert_eq!(json_error(&r)["code"], "relay-unreachable");
     for (_, value) in &s {
         assert!(
             !r.stdout.contains(value) && !r.stderr.contains(value),
@@ -537,7 +552,7 @@ fn init_and_pairing_as_json_and_the_store_codes() {
         "",
     );
     assert_eq!(r.code, 4, "{}", r.stderr);
-    json_error(&r);
+    assert_eq!(json_error(&r)["code"], "store-in-use");
     outputs.push(r);
     // SIGTERM stops it as quit does: cleanly, with exit code 0.
     assert!(Command::new("kill")
@@ -738,6 +753,18 @@ fn an_endpoint_path_too_long_is_refused_before_the_store_or_a_secret_prompt() {
             "{stderr}"
         );
         assert!(stderr.contains("at most 107 fit"), "{stderr}");
+        // The way out, and its error code (Decision 005).
+        assert!(
+            stderr
+                .contains("run --agent-endpoint with a short private directory instead of --agent"),
+            "{stderr}"
+        );
+        assert!(
+            stderr
+                .trim_end()
+                .ends_with("[agent-endpoint-path-too-long]"),
+            "{stderr}"
+        );
         assert_eq!(stderr.lines().count(), 1, "{stderr}");
         assert!(
             !stderr.contains("forged"),
@@ -750,6 +777,22 @@ fn an_endpoint_path_too_long_is_refused_before_the_store_or_a_secret_prompt() {
         assert!(!long.exists(), "the endpoint directory was created");
     }
     assert!(!missing.exists(), "the missing store was created");
+    // With --json, the same refusal carries its code in the failure object.
+    let r = run(
+        &[
+            "--json",
+            "--non-interactive",
+            "--dir",
+            &d,
+            "run",
+            "--agent-endpoint",
+            long.to_str().unwrap(),
+        ],
+        &[],
+        "",
+    );
+    assert_eq!(r.code, 1, "{}", r.stderr);
+    assert_eq!(json_error(&r)["code"], "agent-endpoint-path-too-long");
 
     let short = root.join("ep");
     let (code, stderr) = run_on(&d, &short);
@@ -891,4 +934,94 @@ fn pairing_at_a_terminal_compares_the_code_before_anything_else() {
     assert_eq!(exit, 1, "{screen}");
     assert!(screen.contains("for scripts"), "{screen}");
     assert!(!screen.contains("[y/N]"), "{screen}");
+}
+
+/// Decision 009, 2a, with the pinned relay registering by invitation only: without the
+/// invitation nothing carrying one is sent (secret-missing); a wrong one is refused as
+/// invitation-refused; the right one makes the inbox. The invitation is never shown, and
+/// never written into the inbox's folder.
+#[test]
+fn an_invitation_makes_the_account_and_is_never_shown() {
+    const TOKEN: &str = "synthetic-invitation-cm-0001";
+    let relay = common::start_relay_by_invitation("invitation-relay", TOKEN);
+    let id = std::process::id();
+    let s = secrets("invitation");
+    let base = env_of(&s);
+    let init = |name: &str, token: Option<&str>| {
+        let mut env = base.clone();
+        if let Some(token) = token {
+            env.push(("AGENT_INBOX_REGISTRATION_TOKEN", token));
+        }
+        let folder = dir(&format!("invitation-{name}"));
+        let r = run(
+            &[
+                "--json",
+                "--non-interactive",
+                "--dir",
+                &folder,
+                "init",
+                "--relay",
+                &relay.base,
+                "--user",
+                &format!("inv{name}{id}"),
+            ],
+            &env,
+            "",
+        );
+        (r, folder)
+    };
+    let mut outputs = Vec::new();
+
+    let (r, _) = init("none", None);
+    assert_eq!(r.code, 3, "{}", r.stderr);
+    let error = json_error(&r);
+    assert_eq!(error["code"], "secret-missing", "{error}");
+    assert!(
+        error["error"]
+            .as_str()
+            .unwrap()
+            .contains("AGENT_INBOX_REGISTRATION_TOKEN"),
+        "{error}"
+    );
+    outputs.push(r);
+
+    let (r, _) = init("wrong", Some("synthetic-not-the-invitation"));
+    assert_eq!(r.code, 1, "{}", r.stderr);
+    assert_eq!(json_error(&r)["code"], "invitation-refused");
+    assert!(
+        !r.stderr.contains("synthetic-not-the-invitation"),
+        "{}",
+        r.stderr
+    );
+    outputs.push(r);
+
+    let (r, folder) = init("right", Some(TOKEN));
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    let made: serde_json::Value = serde_json::from_str(r.stdout.trim()).unwrap();
+    assert_eq!(made["userId"], format!("@invright{id}:relay.test"));
+    outputs.push(r);
+
+    for r in &outputs {
+        assert!(
+            !r.stdout.contains(TOKEN) && !r.stderr.contains(TOKEN),
+            "{} {}",
+            r.stdout,
+            r.stderr
+        );
+    }
+    let mut stack = vec![std::path::PathBuf::from(&folder)];
+    while let Some(path) = stack.pop() {
+        for entry in std::fs::read_dir(&path).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if let Ok(bytes) = std::fs::read(&path) {
+                assert!(
+                    !bytes.windows(TOKEN.len()).any(|w| w == TOKEN.as_bytes()),
+                    "the invitation is in {}",
+                    path.display()
+                );
+            }
+        }
+    }
 }
