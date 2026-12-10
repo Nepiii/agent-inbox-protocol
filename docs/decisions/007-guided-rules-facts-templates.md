@@ -54,27 +54,61 @@ agent-inbox --dir . rule remove <n>   (and fact remove, template remove)
 - **One question at a time.** Each answer is checked when it is given, and asked again with
   the reason, as `setup` does.
 - **Nothing is written until the end.** Then a summary in words, `Write this rule? [y/N]`;
-  only `y` or `yes` writes.
-- **The whole file must still load.** The new file is checked with the same loader `run`
-  uses, before writing. A command never writes a file `run` would reject.
-- **Written atomically, and the old file kept** (the Product Lead, 2026-12-10):
-  - The file is rewritten pretty-printed. Every existing entry, and every field in it
-    (including fields this version does not know), is kept as it was read: the entries
-    are carried as JSON values, not re-built.
-  - A file that does not parse as JSON is refused, with nothing written: it is never
-    "fixed".
-  - The new file is written to a new file of the owner's only (0600), then renamed over
-    the old one.
-  - The previous file is kept as `<name>.bak` (0600, replaced each time), and the command
-    says so in one line.
-  - Layout can be lost; data cannot.
+  only `y` or `yes` writes. This confirmation is about writing the file. Automatic disclosure
+  has its own confirmation (2b, 2c), and this one never stands in for it.
+- **`run` must be stopped.** A command opens the inbox as every command does: the checked
+  private store directory (`Claimed::new`) and its owner lock, `agent.lock`. While `run`
+  holds the lock, the command refuses with `run is using this inbox: quit it first`. The
+  lock is held from the first read to the end of the write, so no other `agent-inbox`
+  process changes the files meanwhile.
+- **The owning terminal is a gate for the person, not isolation.** Any process running as
+  the owner can still write these files directly (configuration C), and the commands do
+  not change that.
+- **What the owner reviewed is what is changed.** The command keeps the exact bytes it
+  read. Immediately before the write, still under the lock, it reads the file again. If the
+  bytes differ, it refuses and writes nothing (`rules.json changed while you were answering;
+  nothing was written: run the command again`). For `remove <n>` and for a replace, the
+  entry at that number must also still be the one shown.
+- **Reading a file:**
+  - A file that does not parse as JSON is refused, with nothing written. So is a file with
+    a repeated key in any object, checked on the bytes before the file becomes a JSON value,
+    because a round trip would silently keep only one of the two. A file is never "fixed".
+  - Every existing entry, and every field in it (including fields this version does not
+    know), is carried as the JSON value read: nothing is re-built, dropped or repaired.
+- **The whole file must still load, with nothing rejected that was not rejected before.**
+  The new file is checked with the same loaders `run` uses. `rules.json` fails as a whole.
+  `facts.json` and `templates.json` load entry by entry and can reject an entry without a
+  file-level error, so the gate is explicit:
+  - the new entry must be accepted;
+  - every entry accepted before must still be accepted;
+  - entries already rejected stay as they were, are listed, and are never removed or
+    repaired by an add.
+- **Writing** (the Product Lead, 2026-12-10, and review-security):
+  - The file is rewritten pretty-printed; layout can be lost, data cannot.
+  - The previous file's exact bytes go to `<name>.bak`.
+  - Then the new file is written. Both are written as the store writes its private files:
+    created in the checked directory without following links (`O_NOFOLLOW`, exclusive
+    creation of a temporary name), mode 0600, flushed and synced, then renamed into place,
+    and the directory synced.
+  - The command says in one line that the previous file is kept as `<name>.bak`.
+  - If the backup cannot be written, nothing else is: the command stops before touching
+    the file.
+- **After a crash** at any point, the file is either the old one or the new one, never a
+  mix. If the crash came after the backup and before the rename, `<name>.bak` holds the
+  same bytes as the file, and a temporary file may be left behind; the next command
+  removes it under the lock.
 - **Duplicates:** a rule for the same (peer, request type, project) already exists: say
   so, show it, and ask whether to replace it, defaulting to no. A template with the same
   ID: the same.
-- **`run` reads the files only at start**, so the command ends with `run reads this when it
-  starts: restart run (quit, then agent-inbox --dir . run) to use it.`
-- **Values typed are the owner's own text.** They are shown inert, never interpreted, and
-  never echoed into a shell command.
+- **When an edit takes effect:** `run` reads the files only at start, so a change takes
+  effect when `run` next starts. The command ends with `run reads this when it starts:
+  start run again (agent-inbox --dir . run) to use it.`
+  - Writing a rule or a fact sends nothing.
+  - Writing a template sends nothing and grants nothing. An agent uses a template only
+    through a grant, so after a restart it needs a new grant (`grant`) in that run.
+- **Stored text is shown inert.** Values typed, IDs, labels, statements, template text and
+  every validation message quoting them are printed with control and escape characters
+  shown as visible escapes, never interpreted, and never echoed into a shell command.
 
 ### 2b. `rule add` (answering side)
 
@@ -85,14 +119,28 @@ agent-inbox --dir . rule remove <n>   (and fact remove, template remove)
 3. **Which project:** typed, 1 to 128 bytes, with the projects already named in `facts.json`
    offered as choices.
 4. **The decision:**
-   - `needs-approval` (offered first): `each answer waits for you to approve it in run`;
+   - `needs-approval` (the default, offered first): `each answer waits for you to approve
+     it in run`;
    - `auto`: `answers go out without you, from your facts`;
    - `refuse`: `every question is refused` (the same as no rule; useful to state it).
-5. **For `auto` only:** `Only from facts you marked reviewed? [Y/n]`, defaulting to yes
-   (`requireReviewed`).
-6. **The summary** names what it allows and, for `auto`, warns in one line that answers
-   leave without the owner. With F5 in mind it also lists the facts that this rule makes
-   reachable: the facts of that project whose `answers` include the type.
+5. **For `auto`, the disclosure it allows, then its own confirmation:**
+   - `requireReviewed` is on: only facts whose source the owner checked are used. Turning
+     it off is a separate question, `Also answer from facts you have NOT checked against
+     their source? [y/N]`, defaulting to no.
+   - Shown before confirming:
+     - the exact peer (user ID and pairing ID), project and request type;
+     - **eligible today:** each fact this rule would answer from automatically, by its
+       entry number and source label, with whether it is checked;
+     - **in scope but not eligible:** the facts of that project and type that are
+       unchecked (while `requireReviewed` is on);
+     - what each answer discloses besides the answer itself: the source label and when the
+       source recorded it;
+     - one line: `any fact you add later for this project and type is answered
+       automatically too`.
+   - Then `Let answers to this peer leave without you? [y/N]`, defaulting to no. Without
+     `y` the rule is not written as `auto`: the command offers `needs-approval` instead, or
+     stops.
+6. **The summary** names what it allows, then `Write this rule? [y/N]`.
 
 ### 2c. `fact add` (answering side)
 
@@ -100,15 +148,24 @@ agent-inbox --dir . rule remove <n>   (and fact remove, template remove)
 2. **The statement:** one line, at most 4000 characters, shown back inert.
 3. **The request types it may answer:** chosen from the registry, one or several. When
    several are chosen, the F5 warning in one line: `a peer can reach this fact through
-   whichever of these types has your most permissive rule`. The current rules for that
-   project and those types are shown.
-4. **The source label:** at most 128 characters, with the warning that it **is sent** with
-   every answer: `a label, never content; choose one you are happy to disclose`.
-5. **When the source recorded it:** defaults to now, or `YYYY-MM-DD`.
-6. **`reviewed`** is set to true: the owner has just typed the fact. **Question for
-   review-security:** is that right, or should `reviewed` be its own explicit question?
+   whichever of these types has your most permissive rule`.
+4. **The source label:** at most 128 characters. It **is sent** with every answer: `a
+   label, never content; choose one you are happy to disclose`.
+5. **When the source recorded it:** the date the source recorded the statement, not
+   today's date. Typed as `YYYY-MM-DD`; there is no default. It is sent with every answer
+   too, and the question says so.
+6. **Checked against its source:** `Have you checked this statement against its source?
+   [y/N]`, defaulting to no. Typing a fact is not checking it. `reviewed` is set only on
+   `y`.
 7. **Synonyms** are optional, comma-separated.
-8. The summary, then `Write this fact? [y/N]`.
+8. **What this fact becomes reachable through, before it is written:**
+   - For the chosen project and types, the existing rules, by peer and decision.
+   - If an `auto` rule would answer from this fact **after the next start of `run`** (an
+     `auto` rule with `requireReviewed` and a checked fact, or an `auto` rule without
+     `requireReviewed`, whether or not the fact is checked), the command names each such
+     peer. It then asks `This fact will be answered to <peer> without you. Continue?
+     [y/N]`, defaulting to no.
+9. The summary, then `Write this fact? [y/N]`.
 
 ### 2d. `template add` (asking side)
 
@@ -119,14 +176,23 @@ agent-inbox --dir . rule remove <n>   (and fact remove, template remove)
    minimum and maximum), or a reference (its maximum length). There is no free text (T1).
 4. **How long a question stays valid:** 1 to 10080 minutes, 60 by default.
 5. **The summary** shows the question as the peer will read it, with an example value for
-   each input, and repeats T3 in one line: `this text is sent to the peer in your words;
-   inputs limit the format, not the meaning`. Then `Write this template? [y/N]`.
+   each input. It repeats T3 in one line: `this text is sent to the peer in your words;
+   inputs limit the format, not the meaning: a choice, a reference or a number can still
+   carry something sensitive`. Then `Write this template? [y/N]`.
 
 ### 2e. The listings and `remove`
 
-`rules`, `facts` and `templates` print one numbered line per entry, in words, read with the
-same loader (entries `run` would reject are listed as rejected, with the reason).
-`remove <n>` shows the entry and asks `[y/N]`.
+- `rules`, `facts` and `templates` print one numbered line per entry, read with the same
+  loaders. Entries `run` would reject are listed as rejected, with the reason, shown
+  inert.
+- **`facts` lists metadata only:** the entry number, the project, the allowed request
+  types, the source label and whether it is checked. Statements are never printed in a
+  bulk listing or a validation message.
+- `remove <n>` shows that one entry and asks `[y/N]`. For a fact, its statement is shown
+  for that confirmation only, inert, on the owner's terminal. The entry at `<n>` must
+  still be the one shown when the file is written (2a).
+- No listing or `remove` is reachable through `--json`, the bridge or the machine
+  channel.
 
 ## 3. Trust: what changes and what does not
 
@@ -134,20 +200,24 @@ same loader (entries `run` would reject are listed as rejected, with the reason)
   nothing is sent.
 - **Consent stays the owner's, and explicit:**
   - every write follows a summary in words and a `y`;
+  - automatic disclosure has its own default-no confirmation, after the exact disclosure is
+    shown: for a new `auto` rule, and for a new fact an existing `auto` rule would answer
+    from. Answering from unchecked facts needs a further default-no answer;
   - the commands run at the owner's terminal only, so neither an agent through the bridge
     nor anything on standard input can add a rule, a fact or a template;
-  - an agent running as the owner can still write the JSON files directly (configuration C,
-    no isolation): that is unchanged and stated in the docs.
+  - that terminal is a gate for the person, not isolation: an agent running as the owner
+    can still write the JSON files directly (configuration C, no isolation). That is
+    unchanged and stated in the docs.
 - **The safer choice is the default:**
-  - `needs-approval` is offered first, and `auto` comes with its warning;
-  - `requireReviewed` defaults to on under `auto`;
-  - F5 is shown when it applies.
-- **Questions for review-security:**
-  1. Is the default-yes `requireReviewed` under `auto` right, or should `auto` be offered
-     only after an explicit "answers leave without you" confirmation?
-  2. `reviewed: true` for a fact the owner typed (2c, 6)?
-  3. Should the listings show the facts' statements, or only their project, types and
-     label? They are the owner's own data, shown on the owner's terminal.
+  - `needs-approval` is the default and offered first;
+  - `requireReviewed` is on under `auto`;
+  - a typed fact is unchecked unless the owner says it was checked against its source;
+  - F5 and T3 are shown when they apply.
+- **Answered by review-security (2026-12-10):**
+  1. Keep `requireReviewed` on by default, and add a separate default-no confirmation for
+     automatic disclosure (2b, 5).
+  2. Typing is not checking: `reviewed` is its own default-no question (2c, 6).
+  3. Listings show fact metadata only (2e).
 
 ## 4. Tests
 
@@ -157,9 +227,25 @@ same loader (entries `run` would reject are listed as rejected, with the reason)
   - `n`, an empty line or end of input writes nothing;
   - a duplicate asks before replacing;
   - a file `run` would reject after the change is refused, with nothing written.
-- Standard input, `--json` and `--non-interactive` are refused.
-- An atomic write that is interrupted leaves the old file whole.
-- The F5 warning, the `auto` warning and the T3 line appear when they apply.
+- Standard input, `--json` and `--non-interactive` are refused. With `run` holding the
+  lock, every command refuses.
+- **Stale target:** the file changed between reading and writing, and the entry at `<n>`
+  replaced, for `remove` and for a replace. Each is refused with nothing written.
+- **Preservation:** unknown fields and already rejected entries survive an add, byte for
+  byte as JSON values. A file with a repeated key is refused. `<name>.bak` holds the exact
+  previous bytes.
+- **Failures:** the backup cannot be written, so the file is untouched; a symlink at the
+  file, the backup or the temporary name is not followed; an interrupted write leaves the
+  old file or the new one whole.
+- **Automatic disclosure:**
+  - `auto` without its confirmation is not written;
+  - unchecked facts need their own `y`;
+  - a fact an existing `auto` rule would answer is named, and needs its `y`, including
+    under an `auto` rule without `requireReviewed`.
+- Statements never appear in `facts` or in a validation message. Stored text with control
+  characters is printed inert.
+- The F5 warning and the T3 line (with its sensitive-meaning clause) appear when they
+  apply.
 
 ## 5. Order of work
 
