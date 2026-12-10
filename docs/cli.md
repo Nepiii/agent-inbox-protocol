@@ -549,6 +549,7 @@ program's `--help --json` gives it as `usage`.
 | invite-used | the invite is unknown here, or already used |
 | pairing-not-active | the pairing is not active (awaiting its room, suspended or revoked) |
 | endpoint-not-answering | the inbox's agent endpoint did not answer (run --agent) |
+| agent-endpoint-path-too-long | the agent endpoint's socket path would not fit a socket address: a shorter folder, or --agent-endpoint <short dir> |
 | program-path-refused | a harness should not keep this program's path |
 | other | any other refusal |
 

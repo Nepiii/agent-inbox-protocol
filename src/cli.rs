@@ -113,6 +113,10 @@ pub const ERROR_CODES: &[(&str, &str)] = &[
         "the inbox's agent endpoint did not answer (run --agent)",
     ),
     (
+        "agent-endpoint-path-too-long",
+        "the agent endpoint's socket path would not fit a socket address: a shorter folder, or --agent-endpoint <short dir>",
+    ),
+    (
         "program-path-refused",
         "a harness should not keep this program's path",
     ),
@@ -203,6 +207,17 @@ fn transport_error_code(e: &TransportError) -> &'static str {
         TransportError::AddressRefused(_) => "relay-address-refused",
         _ => "other",
     }
+}
+
+/// A refused endpoint path, with its code: `agent-endpoint-path-too-long` for a socket
+/// path that would not fit, by the error's type.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn endpoint_path_failure(what: &str, why: crate::endpoint::SocketPathError) -> Failure {
+    let code = match why {
+        crate::endpoint::SocketPathError::TooLong(_) => "agent-endpoint-path-too-long",
+        crate::endpoint::SocketPathError::NotAbsolute(_) => "other",
+    };
+    Failure::refused(format!("{what}: {why}")).code(code)
 }
 
 impl<E: std::error::Error + 'static> From<E> for Failure {
@@ -1660,9 +1675,10 @@ pub fn connect(
         ))
     })?;
     let socket = crate::endpoint::socket_path(&inbox.join(AGENT_DIR)).map_err(|why| {
-        Failure::refused(format!(
-            "the agent endpoint in this inbox folder does not fit a socket address: {why}"
-        ))
+        endpoint_path_failure(
+            "the agent endpoint in this inbox folder does not fit a socket address",
+            why,
+        )
     })?;
     let socket_word = shell_word(&socket).ok_or_else(|| {
         Failure::refused("the inbox folder's path cannot be printed as a command safely")
@@ -2167,7 +2183,7 @@ async fn run_with_extras<R: AsyncBufRead + Unpin, W: Write + Clone + 'static>(
     if let Some(endpoint) = endpoint {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         crate::endpoint::socket_path(endpoint)
-            .map_err(|e| Failure::refused(format!("the agent endpoint was not started: {e}")))?;
+            .map_err(|e| endpoint_path_failure("the agent endpoint was not started", e))?;
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
             let _ = endpoint;

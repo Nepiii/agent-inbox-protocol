@@ -78,6 +78,10 @@
       "meaning": "the inbox's agent endpoint did not answer (run --agent)"
     },
     {
+      "code": "agent-endpoint-path-too-long",
+      "meaning": "the agent endpoint's socket path would not fit a socket address: a shorter folder, or --agent-endpoint <short dir>"
+    },
+    {
       "code": "program-path-refused",
       "meaning": "a harness should not keep this program's path"
     },
