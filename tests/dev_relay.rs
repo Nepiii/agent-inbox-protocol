@@ -474,6 +474,9 @@ fn a_database_path_that_is_a_link_is_refused() {
         "{text}"
     );
     drop(squatter);
+    // The released number can be taken by any other process on the machine before the
+    // next start; stand in for one, so that this test never depends on it staying free.
+    let _taken = TcpListener::bind(("127.0.0.1", port.parse::<u16>().unwrap()));
     let dir = leaf(&n);
     assert!(
         dir.join(".dev-relay").is_file(),
@@ -484,7 +487,8 @@ fn a_database_path_that_is_a_link_is_refused() {
     std::fs::write(target.join("sentinel"), b"synthetic owner data").unwrap();
     let before = contents(&target);
     std::os::unix::fs::symlink(&target, dir.join("db")).unwrap();
-    let (status, text) = dev_relay_once(&["--name", &n, "--port", &port]);
+    // --port 0: no number to have been taken meanwhile; the link is what is refused.
+    let (status, text) = dev_relay_once(&["--name", &n, "--port", "0"]);
     assert!(!status.success(), "started with a linked database: {text}");
     assert!(text.contains("db is a link"), "{text}");
     assert!(!text.contains("local relay ready"), "{text}");
@@ -1123,9 +1127,14 @@ fn an_abruptly_ended_launcher_leaves_nothing_running() {
     let r = gone_within(rpid, bound).expect("dev-relay.sh: the relay outlived its launcher");
     let f = gone_within(fpid, bound).expect("dev-relay.sh: the forwarder outlived its launcher");
     eprintln!("dev-relay.sh: relay gone after {r:?}, forwarder after {f:?}");
+    // The port is no longer held by either of them. Whether it can be bound again says
+    // nothing about them: another process on the machine may take the released number at
+    // once (stood in for here), so what is checked is who listens on it, if anyone.
+    let _taken = TcpListener::bind(("127.0.0.1", port));
+    let holder = listener_pid(port);
     assert!(
-        TcpListener::bind(("127.0.0.1", port)).is_ok(),
-        "the port is still held"
+        holder != Some(rpid) && holder != Some(fpid),
+        "the port is still held by the relay or its forwarder ({holder:?})"
     );
     // The name's lock was released with them: it starts again, and stops and resets.
     let again = DevRelay::start(&n);
