@@ -204,6 +204,7 @@ def render_nft(ssh_from: list[str]) -> str:
         f"table inet {NFT_TABLE}",
         f"delete table inet {NFT_TABLE}",
         f"table inet {NFT_TABLE} {{",
+        "\tcomment \"aip-relay @FINGERPRINT@\"",
         "\tchain input {",
         "\t\ttype filter hook input priority filter; policy drop;",
         "\t\tct state established,related accept",
@@ -219,7 +220,29 @@ def render_nft(ssh_from: list[str]) -> str:
     if v6:
         lines.append(f"\t\ttcp dport 22 ip6 saddr {{ {', '.join(v6)} }} accept")
     lines += ["\t\ttcp dport 443 accept", "\t}", "}", ""]
-    return "\n".join(lines)
+    text = "\n".join(lines)
+    return text.replace("@FINGERPRINT@", hashlib.sha256(text.encode()).hexdigest()[:16])
+
+
+def nft_fingerprint(text: str | None) -> str | None:
+    """The fingerprint a rules file puts in the live table; None for 'no table'."""
+    if text is None:
+        return None
+    m = re.search(r'comment "aip-relay ([0-9a-f]{16})"', text)
+    return m.group(1) if m else "unknown"
+
+
+def live_fingerprint(host: "Host") -> str | None:
+    """The fingerprint of the table in force: None if there is none. Raises if it cannot be read."""
+    tables = host.run(["nft", "list", "tables"], check=False)
+    if tables.returncode != 0:
+        raise Stop("the live firewall could not be read")
+    if f"table inet {NFT_TABLE}" not in tables.stdout:
+        return None
+    listed = host.run(["nft", "list", "table", "inet", NFT_TABLE], check=False)
+    if listed.returncode != 0:
+        raise Stop("the live firewall table could not be read")
+    return nft_fingerprint(listed.stdout) or "unknown"
 
 
 def render_units(nft_bin: str) -> dict[str, str]:
@@ -579,8 +602,12 @@ def status(host: Host, quiet: bool = False) -> bool:
         check(active == want, f"{unit}: {active}" + ("" if active == want else f" (expected {want})"))
     fw = host.systemctl("is-active", "aip-relay-firewall.service", check=False).stdout.strip()
     check(fw == "active", f"firewall table loaded at boot: {fw}")
-    nft = host.run(["nft", "list", "table", "inet", NFT_TABLE], check=False)
-    check(nft.returncode == 0, "firewall table present" if nft.returncode == 0 else "firewall table missing")
+    try:
+        live = live_fingerprint(host)
+    except Stop as exc:
+        live = f"unreadable ({exc})"
+    want = nft_fingerprint(at(f"{ETC}/firewall.nft").read_text()) if at(f"{ETC}/firewall.nft").exists() else "?"
+    check(live == want, f"firewall rules in force: {'the committed ones' if live == want else f'{live}, not {want}'}")
     arch = os.uname().machine
     for path, pin in ((f"{LIB}/tuwunel", RELAY_PINS[arch][2]), (f"{LIB}/caddy", CADDY_PINS[arch][2])):
         got = sha256_file(at(path)) if at(path).exists() else "missing"
@@ -917,34 +944,36 @@ def validate_front(host: Host, caddy: Path, caddyfile: Path) -> None:
 
 def apply_firewall(host: Host, files: dict, stage: Path) -> None:
     """Arm the automatic rollback and prove it armed, then load the new table; keep it only if a
-    distinct SSH connection, from an allowed address, confirms within the time."""
+    distinct SSH connection, from an allowed address, confirms within the time. Each outcome is
+    shown from the rules in force, by their fingerprint, never assumed."""
     path = f"{ETC}/firewall.nft"
     new = files[path][0]
-    if at(path).exists() and at(path).read_text() == new and \
-            host.run(["nft", "list", "table", "inet", NFT_TABLE], check=False).returncode == 0:
+    want = nft_fingerprint(new)
+    if live_fingerprint(host) == want:
         return
     nft = shutil.which("nft") or "/usr/sbin/nft"
-    previous = at(path).read_text() if at(path).exists() else \
+    previous_text = at(path).read_text() if at(path).exists() else None
+    previous = nft_fingerprint(previous_text)
+    rollback = previous_text if previous_text is not None else \
         f"table inet {NFT_TABLE}\ndelete table inet {NFT_TABLE}\n"
     nonce = secrets.token_hex(8)
     unit = f"aip-relay-fw-rollback-{nonce}"
     keep = f"{STATE}/firewall-rollback-{nonce}.nft"
-    write_file(keep, previous, 0o600)
+    write_file(keep, rollback, 0o600)
     host.run(["systemd-run", "--unit", unit, "--on-active", f"{CONFIRM_SECONDS}s",
               "--timer-property=AccuracySec=1s", nft, "-f", str(at(keep))])
     if host.systemctl("is-active", f"{unit}.timer", check=False).stdout.strip() != "active":
         at(keep).unlink(missing_ok=True)
         raise Stop("the firewall's automatic rollback could not be armed: the new rules were not loaded")
-    session = os.environ.get("SSH_CONNECTION", "")
-    write_file(f"{STATE}/firewall-pending", json.dumps({
-        "nonce": nonce, "unit": unit, "session": session,
-        "allowed": files["_ssh_from"]}) + "\n", 0o600)
-    try:
-        host.run([nft, "-f", str(stage / "firewall.nft")])
-    except Stop:
-        host.run([nft, "-f", str(at(keep))], check=False)
-        host.systemctl("stop", f"{unit}.timer", check=False)
-        raise
+    pending = f"{STATE}/firewall-pending"
+    write_file(pending, json.dumps({
+        "nonce": nonce, "unit": unit, "session": os.environ.get("SSH_CONNECTION", ""),
+        "allowed": files["_ssh_from"], "new": want, "previous": previous,
+        "rollback_file": keep}) + "\n", 0o600)
+    loaded = host.run([nft, "-f", str(stage / "firewall.nft")], check=False)
+    if loaded.returncode != 0:
+        raise Stop("the new firewall did not load; the armed rollback restores the previous rules "
+                   f"within {CONFIRM_SECONDS}s. Recovery records: {pending}")
     say("the new firewall is loaded. Within 2 minutes, from a NEW SSH session, run:")
     say(f"  sudo --preserve-env=SSH_CONNECTION python3 -I {Path(__file__).resolve()} confirm-firewall {nonce}")
     say("If you cannot connect, wait: the previous rules come back by themselves.")
@@ -953,26 +982,31 @@ def apply_firewall(host: Host, files: dict, stage: Path) -> None:
     while time.time() < end:
         if confirm.exists() and confirm.read_text().strip() == nonce:
             host.systemctl("stop", f"{unit}.timer", check=False)
-            if host.systemctl("is-active", f"{unit}.timer", check=False).stdout.strip() == "active":
-                raise Stop("confirmed, but the rollback timer would not stop: the previous rules "
-                           "will come back; run install again")
-            for f in (confirm, at(keep), at(f"{STATE}/firewall-pending")):
-                f.unlink(missing_ok=True)
-            say("firewall confirmed from a distinct SSH connection")
-            return
+            timer = host.systemctl("is-active", f"{unit}.timer", check=False).stdout.strip()
+            live = live_fingerprint(host)
+            if timer in ("inactive", "failed") and live == want:
+                for f in (confirm, at(keep), at(pending)):
+                    f.unlink(missing_ok=True)
+                say("firewall confirmed from a distinct SSH connection; the new rules are in force")
+                return
+            raise Stop(f"confirmed, but the new rules are not shown in force (timer {timer}, live "
+                       f"{live}, expected {want}): the rollback may have run first. Recovery records "
+                       f"kept: {pending}; run install again")
         time.sleep(1)
-    # Not confirmed: wait for the rollback, and say only what can be shown.
-    for _ in range(30):
-        if host.systemctl("is-active", f"{unit}.timer", check=False).stdout.strip() != "active":
+    # Not confirmed: wait for the rollback to finish, then show which rules are in force.
+    for _ in range(min(30, CONFIRM_SECONDS)):
+        if live_fingerprint(host) == previous:
             break
         time.sleep(1)
-    restored = host.run([nft, "list", "table", "inet", NFT_TABLE], check=False).returncode != 0 \
-        if not at(path).exists() else None
-    at(f"{STATE}/firewall-pending").unlink(missing_ok=True)
-    if restored is False:
-        raise Stop("the firewall was not confirmed and the rollback could not be shown: check "
-                   f"`nft list table inet {NFT_TABLE}` before anything else")
-    raise Stop("the firewall was not confirmed: the previous rules are back, nothing else changed")
+    live = live_fingerprint(host)
+    if live == previous:
+        for f in (confirm, at(keep), at(pending)):
+            f.unlink(missing_ok=True)
+        raise Stop("the firewall was not confirmed: the previous rules are shown back in force, "
+                   "nothing else changed")
+    raise Stop(f"the firewall was not confirmed, and the previous rules are NOT shown in force (live "
+               f"{live}, expected {previous}). Recovery records kept: {pending} and {keep}; load the "
+               "previous rules with nft -f before anything else")
 
 
 def confirm_firewall(nonce: str) -> None:
@@ -992,7 +1026,8 @@ def confirm_firewall(nonce: str) -> None:
     say("confirmed: a new SSH connection reached the server through the new firewall")
 
 
-def activate(host: Host, manifest: Manifest, files: dict, stage: Path, binaries: bool) -> None:
+def activate(host: Host, manifest: Manifest, files: dict, stage: Path, binaries: bool,
+             access: dict | None = None) -> None:
     """Mark, prove stopped, swap (owned paths only), commit, start, check live (Decision 008)."""
     files = {k: v for k, v in files.items() if not k.startswith("_")}
     for path in files:
@@ -1016,6 +1051,10 @@ def activate(host: Host, manifest: Manifest, files: dict, stage: Path, binaries:
             else:
                 manifest.own("paths", dest)
             os.replace(stage / b, at(dest))
+    if access is not None:  # the recorded policy changes only here, after the swap, still marked
+        if not manifest.owns("paths", ACCESS):
+            manifest.own("paths", ACCESS)
+        write_file(ACCESS, json.dumps(access, indent=1) + "\n", 0o600)
     for unit in UNITS:
         manifest.own("units", unit)
     host.systemctl("daemon-reload")
@@ -1072,8 +1111,6 @@ def install(host: Host, args) -> None:
         ensure_packages(host, manifest)
         ensure_users(host, manifest)
         ensure_dirs(manifest)
-        write_file(ACCESS, json.dumps(access, indent=1) + "\n", 0o600)
-        manifest.own("paths", ACCESS)
         stage = Path(tempfile.mkdtemp(prefix="aip-relay-stage-", dir=at(STATE)))
         try:
             stage_binaries(stage, arch)
@@ -1083,7 +1120,7 @@ def install(host: Host, args) -> None:
             files = files_for(name, access, registration, ssh_from, nft_bin)
             validate_staged(host, stage, files)
             apply_firewall(host, files, stage)
-            activate(host, manifest, files, stage, binaries=True)
+            activate(host, manifest, files, stage, binaries=True, access=access)
         finally:
             shutil.rmtree(stage, ignore_errors=True)
     say("install: done" + (" (stopped)" if stopped() else ""))
@@ -1349,11 +1386,22 @@ def teardown(host: Host, confirm=input) -> bool:
     typed = confirm(f"This deletes the relay at {a['name']} and all its data. Type its name: ")
     if typed.strip() != a["name"]:
         raise Stop("not torn down: the name typed did not match")
-    removed, failed = [], []
+    lock = Lock().__enter__()
     try:
-        stop_services(host)
-    except Stop as exc:
-        failed.append(str(exc))
+        return _teardown_locked(host, manifest)
+    finally:
+        lock.__exit__(None, None, None)
+        if not at(MANIFEST).exists():
+            at(LOCK).unlink(missing_ok=True)
+            try:
+                at(STATE).rmdir()
+            except OSError:
+                pass
+
+
+def _teardown_locked(host: Host, manifest: Manifest) -> bool:
+    removed, failed = [], []
+    stop_services(host)  # raises before anything is destroyed: manifest and firewall untouched
     for unit in manifest.data["units"]:
         host.systemctl("disable", unit, check=False)
     if manifest.data["nft"] or manifest.owns("units", "aip-relay-firewall.service"):
@@ -1409,13 +1457,12 @@ def teardown(host: Host, confirm=input) -> bool:
         say(f"teardown: partial; what is left is listed in {MANIFEST}: run teardown again")
         return False
     for path in STATE_FILES:
-        at(path).unlink(missing_ok=True)
+        if path != LOCK:  # the lock's inode stays while it is held
+            at(path).unlink(missing_ok=True)
     for f in at(STATE).glob("firewall-rollback-*.nft") if at(STATE).exists() else []:
         f.unlink()
-    try:
-        at(STATE).rmdir()
-        removed.append(STATE)
-    except OSError:
+    leftovers = [f.name for f in at(STATE).iterdir() if f.name != "lock"] if at(STATE).exists() else []
+    if leftovers:
         say(f"teardown: {STATE} holds files this command did not make; they were left")
     say("teardown: not removed here, and yours to remove at the provider: the server, its disks, "
         "snapshots and backups, its reserved address, the DNS record, and the provider's own logs. "

@@ -151,8 +151,9 @@ class FakeHost:
 
     def run(self, cmd, check=True, **kw):
         self.calls.append(tuple(cmd))
-        for prefix, (code, out) in self.rules.items():
+        for prefix, answer in self.rules.items():
             if tuple(cmd[:len(prefix)]) == prefix:
+                code, out = answer() if callable(answer) else answer
                 if check and code != 0:
                     raise r.Stop(f"{cmd[0]} failed")
                 return subprocess.CompletedProcess(cmd, code, out, "")
@@ -285,6 +286,112 @@ class Faults(unittest.TestCase):
         self.assertFalse(r.at(stuck).exists())
         self.assertEqual(foreign.read_text(), "keep me")
         self.assertFalse(r.at(r.MANIFEST).exists())
+
+    def test_teardown_destroys_nothing_after_a_failed_stop(self):
+        m = r.Manifest()
+        r.write_file(r.ACCESS, json.dumps({"name": "relay.example.org", "mode": "restricted", "allow": []}), 0o600)
+        data = f"{r.DATA}/db-file"
+        r.write_file(data, "the relay's data", 0o600)
+        m.own("paths", r.DATA)
+        m.own("units", "aip-relay.service")
+        m.own("nft", True)
+        before = r.at(r.MANIFEST).read_text()
+        host = FakeHost({("systemctl", "stop"): (1, "")})
+        with self.assertRaises(r.Stop):
+            r.teardown(host, confirm=lambda _: "relay.example.org")
+        self.assertEqual(r.at(data).read_text(), "the relay's data")
+        self.assertEqual(r.at(r.MANIFEST).read_text(), before, "the recovery state is unchanged")
+        self.assertFalse([c for c in host.calls if c[:2] == ("systemctl", "disable")], "no disable")
+        self.assertFalse([c for c in host.calls if c[:1] == ("nft",)], "the firewall is untouched")
+
+    def fw_case(self, live_sequence, confirm):
+        """apply_firewall with a fake live table whose fingerprint follows live_sequence."""
+        r.CONFIRM_SECONDS = 6
+        new = r.render_nft(["192.0.2.0/24"])
+        previous = r.render_nft(["198.51.100.0/24"])
+        r.write_file(f"{r.ETC}/firewall.nft", previous, 0o600)
+        stage = r.ROOT / "stage"
+        stage.mkdir()
+        (stage / "firewall.nft").write_text(new)
+        seq = iter(live_sequence)
+        current = {"fp": next(seq)}
+
+        def tables():
+            return 0, "table inet aip_relay\n" if current["fp"] else ""
+
+        def table():
+            fp = current["fp"]
+            try:
+                current["fp"] = next(seq)
+            except StopIteration:
+                pass
+            return 0, f'table inet aip_relay {{\n\tcomment "aip-relay {fp}"\n}}\n'
+        host = FakeHost({("systemctl", "is-active"): lambda: (0, "active\n") if not self.timer_stopped else (3, "inactive\n"),
+                         ("systemctl", "stop"): lambda: (setattr(self, "timer_stopped", True) or (0, "")),
+                         ("nft", "list", "tables"): tables, ("nft", "list", "table"): table})
+        self.timer_stopped = False
+        files = {f"{r.ETC}/firewall.nft": (new, 0o600, None, None), "_ssh_from": ["192.0.2.0/24"]}
+        if confirm:
+            saved = os.environ.get("SSH_CONNECTION")
+            self.addCleanup(lambda: os.environ.pop("SSH_CONNECTION", None) if saved is None
+                            else os.environ.__setitem__("SSH_CONNECTION", saved))
+            os.environ["SSH_CONNECTION"] = "192.0.2.9 40000 10.0.0.2 22"
+            orig = r.time.sleep
+
+            def sleep(n):
+                pending = json.loads(r.at(f"{r.STATE}/firewall-pending").read_text())
+                r.write_file(f"{r.STATE}/firewall-confirm", pending["nonce"] + "\n", 0o600)
+                orig(0)
+            r.time.sleep = sleep
+            self.addCleanup(setattr, r.time, "sleep", orig)
+        self.addCleanup(setattr, r, "CONFIRM_SECONDS", 120)
+        return host, files, stage, r.nft_fingerprint(new), r.nft_fingerprint(previous)
+
+    def test_a_confirmation_counts_only_with_the_new_rules_shown_in_force(self):
+        new_fp, prev_fp = r.nft_fingerprint(r.render_nft(["192.0.2.0/24"])), r.nft_fingerprint(r.render_nft(["198.51.100.0/24"]))
+        host, files, stage, _, _ = self.fw_case([prev_fp, prev_fp, prev_fp, prev_fp], confirm=True)
+        with self.assertRaises(r.Stop) as cm:
+            r.apply_firewall(host, files, stage)
+        self.assertIn("may have run first", str(cm.exception))
+        self.assertTrue(r.at(f"{r.STATE}/firewall-pending").exists(), "recovery records kept")
+
+    def test_an_unconfirmed_change_reports_only_what_it_can_show(self):
+        new_fp, prev_fp = r.nft_fingerprint(r.render_nft(["192.0.2.0/24"])), r.nft_fingerprint(r.render_nft(["198.51.100.0/24"]))
+        host, files, stage, _, _ = self.fw_case([prev_fp] + [new_fp] * 50, confirm=False)
+        with self.assertRaises(r.Stop) as cm:
+            r.apply_firewall(host, files, stage)
+        self.assertIn("NOT shown in force", str(cm.exception))
+        self.assertTrue(r.at(f"{r.STATE}/firewall-pending").exists(), "recovery records kept")
+
+    def test_an_unconfirmed_change_with_a_shown_rollback(self):
+        import shutil
+        new_fp, prev_fp = r.nft_fingerprint(r.render_nft(["192.0.2.0/24"])), r.nft_fingerprint(r.render_nft(["198.51.100.0/24"]))
+        host, files, stage, _, _ = self.fw_case([prev_fp, new_fp, new_fp, prev_fp, prev_fp, prev_fp], confirm=False)
+        with self.assertRaises(r.Stop) as cm:
+            r.apply_firewall(host, files, stage)
+        self.assertIn("shown back in force", str(cm.exception))
+        self.assertFalse(r.at(f"{r.STATE}/firewall-pending").exists())
+
+    def test_a_failed_reinstall_leaves_the_recorded_policy_unchanged(self):
+        old = {"name": "relay.example.org", "mode": "restricted", "allow": ["192.0.2.0/24"]}
+        r.write_file(r.ACCESS, json.dumps(old), 0o600)
+        r.Manifest().own("paths", r.ACCESS)
+        patches = {"check_clone": lambda: "0" * 40, "check_system": lambda h: "aarch64",
+                   "check_conflicts": lambda h, m: None, "check_name_resolves": lambda n: ["192.0.2.1"],
+                   "ensure_packages": lambda h, m: None, "ensure_users": lambda h, m: None,
+                   "ensure_dirs": lambda m: None}
+
+        def failing(stage, arch):
+            raise r.Stop("a staged check failed (on purpose)")
+        patches["stage_binaries"] = failing
+        for name, fn in patches.items():
+            self.addCleanup(setattr, r, name, getattr(r, name))
+            setattr(r, name, fn)
+        args = type("A", (), {"name": "relay.example.org", "ssh_from": ["192.0.2.0/24"],
+                              "allow_from": ["192.0.2.7/32"]})()
+        with self.assertRaises(r.Stop):
+            r.install(FakeHost(), args)
+        self.assertEqual(json.loads(r.at(r.ACCESS).read_text()), old, "the narrower allowlist was not recorded")
 
     def test_teardown_needs_the_name(self):
         r.Manifest().own("paths", f"{r.ETC}/x")
