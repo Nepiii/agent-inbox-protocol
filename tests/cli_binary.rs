@@ -1596,9 +1596,10 @@ fn setup_makes_an_inbox_by_asking() {
 
 /// Decision 009, 2b, through the program at a terminal: `setup` on a name that is taken.
 /// A person who says it is not their inbox's account is asked for another name. One who
-/// says it is gets an inbox from that account: setup says what that does, asks for that
-/// account's own password, logs in on a new random device and makes the inbox. The
-/// account was made beforehand by a helper standing in for the relay's operator.
+/// says it is gets an inbox from that account: setup says what that does, asks for the
+/// account's full Matrix ID and its own password, logs in to exactly that account on a
+/// new random device and makes the inbox. The account was made beforehand by a helper
+/// standing in for the relay's operator.
 #[test]
 fn setup_logs_in_to_an_account_made_for_the_inbox() {
     let root = scratch("cli-setup-existing");
@@ -1629,6 +1630,11 @@ fn setup_logs_in_to_an_account_made_for_the_inbox() {
             &name,
             question,
             "y",
+            // Its full ID is asked for until it is one: the bare name is not.
+            "Its full Matrix ID",
+            &name,
+            "Its full Matrix ID",
+            &user_id,
             "Passphrase for",
             "synthetic setup passphrase",
             "Again, to check",
@@ -1639,6 +1645,11 @@ fn setup_logs_in_to_an_account_made_for_the_inbox() {
     );
     assert!(screen.contains("EXIT 0"), "{screen}");
     assert!(screen.contains("Then choose another name."), "{screen}");
+    assert_eq!(
+        screen.matches("That is not the full Matrix ID of").count(),
+        1,
+        "{screen}"
+    );
     assert_eq!(
         screen
             .matches("adds a device to it and publishes its identity")

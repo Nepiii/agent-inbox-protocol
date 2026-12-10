@@ -397,12 +397,13 @@ async fn command(args: &[String], secrets: EnvOrTerminal) -> Result<(), Failure>
             .await?;
             let dir = answers.dir.clone();
             let (relay, user) = (answers.relay.clone(), answers.user.clone());
-            if answers.existing {
-                // The account exists (Decision 009, 2b): nothing is registered, and a
-                // refusal says itself what became of the device it logged in.
+            if let Some(account) = answers.existing_account.clone() {
+                // The account exists (Decision 009, 2b): nothing is registered, the login
+                // is for exactly the ID the person gave, and a refusal says itself what
+                // became of the device it logged in.
                 eprintln!("  Logging in to your account and making your keys ...");
                 let relay = cli::system_relay(&relay)?;
-                cli::init_existing_account(&dir, &relay, &user, &mut answers, true).await?;
+                cli::init_existing_account(&dir, &relay, &account, &mut answers, true).await?;
             } else {
                 eprintln!("  Creating your account and your keys ...");
                 cli::init_fresh(&dir, &relay, &user, "AGENTINBOX", &mut answers)

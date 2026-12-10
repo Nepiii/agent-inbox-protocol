@@ -25,6 +25,16 @@ pub struct Rule {
     pub identity_appears_from: Option<usize>,
     /// The login answer names another user; its device and token are the relay's.
     pub login_names_another_user: bool,
+    /// The login answer names the same user name on another server.
+    pub login_names_another_server: bool,
+    /// After the n-th answer to `GET .../devices`, the next answer to `POST .../keys/query`
+    /// files another encryption key under each device of the account asked about: keys
+    /// that are not the device's own. (The program's account check asks for the device
+    /// list and then the keys; nothing else asks for the device list.)
+    pub own_keys_replaced_after_device_list: Option<usize>,
+    /// The upload of the identity reaches the relay, which takes it, and the answer is
+    /// lost: the program gets HTTP 500 instead.
+    pub identity_upload_answer_lost: bool,
     /// Requests whose path contains this get HTTP 500, and never reach the relay.
     pub fail: Option<&'static str>,
     /// The first upload of the identity is answered with a request for the account's
@@ -88,6 +98,8 @@ struct Counts {
     devices: usize,
     keys_queries: usize,
     identity_uploads: usize,
+    /// The next keys answer is the one after the device list that the rule names.
+    replace_keys_next: bool,
 }
 
 /// One request: its method, path, the headers the relay needs, and its body.
@@ -246,6 +258,8 @@ fn serve(
                         list.push(json!({ "device_id": "APPEARED" }));
                     }
                 }
+                counts.replace_keys_next =
+                    rule.own_keys_replaced_after_device_list == Some(counts.devices);
             }
             if is("POST", "/keys/query") {
                 counts.keys_queries += 1;
@@ -257,13 +271,22 @@ fn serve(
                 let appears = rule
                     .identity_appears_from
                     .is_some_and(|from| counts.keys_queries >= from);
-                if let (true, Some(user)) = (appears, user) {
+                if let (true, Some(user)) = (appears, &user) {
                     for (section, usage) in [
                         ("master_keys", "master"),
                         ("self_signing_keys", "self_signing"),
                         ("user_signing_keys", "user_signing"),
                     ] {
-                        answer[section] = json!({ user.as_str(): cross_signing_key(&user, usage) });
+                        answer[section] = json!({ user.as_str(): cross_signing_key(user, usage) });
+                    }
+                }
+                if let (true, Some(user)) = (std::mem::take(&mut counts.replace_keys_next), &user) {
+                    // Any 32 bytes are a valid key of this kind; these are nobody's.
+                    const OTHER_KEY: &str = "QkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkI";
+                    if let Some(devices) = answer["device_keys"][user.as_str()].as_object_mut() {
+                        for (device, entry) in devices {
+                            entry["keys"][format!("curve25519:{device}")] = json!(OTHER_KEY);
+                        }
                     }
                 }
             }
@@ -275,12 +298,27 @@ fn serve(
                     .unwrap_or_default();
                 answer["user_id"] = json!(format!("@someone-else:{server}"));
             }
+            if rule.login_names_another_server && is("POST", "/login") {
+                let name = answer["user_id"]
+                    .as_str()
+                    .and_then(|id| id.split_once(':'))
+                    .map(|(name, _)| name.to_owned())
+                    .unwrap_or_default();
+                answer["user_id"] = json!(format!("{name}:another-server.test"));
+            }
         }
         let body = match answer {
             Some(answer) => answer.to_string().into_bytes(),
             None => body,
         };
-        (status, body)
+        if rule.identity_upload_answer_lost && is("POST", "/keys/device_signing/upload") {
+            synthetic(
+                500,
+                json!({ "errcode": "M_UNKNOWN", "error": "synthetic lost answer" }),
+            )
+        } else {
+            (status, body)
+        }
     };
     log.lock()
         .unwrap()

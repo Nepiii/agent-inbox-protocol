@@ -152,6 +152,19 @@ and `docs/cli.md` say so, and the program says it once before logging in.
    has appeared, the upload is not made.
    The refusal then says that the device and its keys may already be on the account.
 
+**As built (PR 2).** Three points are more exact in the program than in the text above:
+- "The expected user" is the account's complete Matrix ID, given by its owner: `--user
+  @name:server` with `--existing-account`, and asked for by `setup` after the `y`. The
+  login must be answered for exactly that ID. The server's name is not taken from the
+  relay's address, and never from the relay's answer.
+- At the first check no device keys at all may be on the account, not even under the new
+  device's ID. At the later checks what is filed under that ID must be exactly the keys
+  this device holds, signed by it.
+- The device this run logged in is logged out whenever making the inbox stops after the
+  login was checked, not only on the `account-in-use` refusal, and the refusal says
+  whether the identity is not, may be, or is on the account. `config.json` is written
+  last: until then the folder is not an inbox.
+
 **What it cannot promise.** These checks cannot stop another client from setting up the same
 account at the same moment: the account must be used by the inbox alone (the exclusive-use
 assumption above). The program does not claim an atomic "never overwrite" on servers that

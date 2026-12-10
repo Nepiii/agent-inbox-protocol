@@ -1072,11 +1072,11 @@ fn is_made_device(id: &str) -> bool {
 }
 
 /// Decision 009, 2b, with the built program and the pinned relay. An account made for the
-/// inbox (no device, no identity) gives an inbox, on a new random device. An account that
-/// holds anything else is refused as account-in-use, with nothing uploaded and only the
-/// device this run made logged out, as the relay itself then shows: an account with a
-/// device and an identity (the same account again), one with an identity and no device,
-/// and one with a device that never uploaded keys.
+/// inbox (no device, no identity), named by its full Matrix ID, gives an inbox, on a new
+/// random device. An account that holds anything else is refused as account-in-use, with
+/// nothing uploaded and only the device this run made logged out, as the relay itself
+/// then shows: an account with a device and an identity (the same account again), one
+/// with an identity and no device, and one with a device that never uploaded keys.
 #[test]
 fn an_existing_account_is_used_only_when_it_is_the_inboxs_alone() {
     let relay = &relay().base;
@@ -1091,8 +1091,8 @@ fn an_existing_account_is_used_only_when_it_is_the_inboxs_alone() {
         let text = error["error"].as_str().unwrap().to_owned();
         assert!(
             text.contains(reason)
-                && text.contains("nothing was uploaded")
-                && text.contains("was logged out"),
+                && text.contains("; nothing was uploaded; the device this made (AGENTINBOX-")
+                && text.ends_with(") was logged out"),
             "{text}"
         );
         // Neither secret is in a refusal.
@@ -1105,7 +1105,7 @@ fn an_existing_account_is_used_only_when_it_is_the_inboxs_alone() {
     // Made for the inbox, with no device: the inbox is made, on a new random device.
     let dedicated = format!("exdedicated{id}");
     let user_id = wait(register_without_device(relay, &dedicated, &password));
-    let r = init_existing(&dir("existing-dedicated"), relay, &dedicated, &env, &[]);
+    let r = init_existing(&dir("existing-dedicated"), relay, &user_id, &env, &[]);
     assert_eq!(r.code, 0, "{}", r.stderr);
     assert!(r.stderr.is_empty(), "{}", r.stderr);
     let made: Value = serde_json::from_str(r.stdout.trim()).unwrap();
@@ -1113,10 +1113,21 @@ fn an_existing_account_is_used_only_when_it_is_the_inboxs_alone() {
     assert!(is_made_device(&device), "{device}");
     assert_eq!(made["userId"], user_id.as_str(), "{made}");
 
+    // The account is named by its full ID. Its bare name is refused when the arguments are
+    // read: no folder is made and nothing is sent.
+    let folder = dir("existing-bare");
+    let r = init_existing(&folder, relay, &dedicated, &env, &[]);
+    assert_eq!(r.code, 1, "{}", r.stderr);
+    assert!(json_error(&r)["error"]
+        .as_str()
+        .unwrap()
+        .contains("full Matrix ID (@name:server)"));
+    assert!(!Path::new(&folder).exists(), "a folder was made");
+
     // The same account again, from another folder: it now holds that inbox's device and
     // its identity. Afterwards the relay shows the first inbox's device and its identity
     // as they were, and no second device.
-    let r = init_existing(&dir("existing-again"), relay, &dedicated, &env, &[]);
+    let r = init_existing(&dir("existing-again"), relay, &user_id, &env, &[]);
     refused(&r, "another device");
     let (observer, observing) = wait(login_as_another_client(relay, &dedicated, &password));
     let mut expected = vec![device.clone(), observing.clone()];
@@ -1142,7 +1153,7 @@ fn an_existing_account_is_used_only_when_it_is_the_inboxs_alone() {
     // could), which leaves its cross-signing keys. Refused for the identity; afterwards the
     // relay shows that identity unchanged and no device of the refused run.
     wait(logout_all(relay, &observer));
-    let r = init_existing(&dir("existing-identity"), relay, &dedicated, &env, &[]);
+    let r = init_existing(&dir("existing-identity"), relay, &user_id, &env, &[]);
     refused(&r, "cross-signing identity");
     let (observer, observing) = wait(login_as_another_client(relay, &dedicated, &password));
     assert_eq!(wait(devices_of(relay, &observer)), [observing]);
@@ -1167,21 +1178,15 @@ fn an_existing_account_is_used_only_when_it_is_the_inboxs_alone() {
         ("AGENT_INBOX_STORE_PASSPHRASE", s[0].1.as_str()),
         ("AGENT_INBOX_ACCOUNT_PASSWORD", used.password.as_str()),
     ];
-    let r = init_existing(
-        &dir("existing-used"),
-        relay,
-        &format!("exused{id}"),
-        &used_env,
-        &[],
-    );
+    let r = init_existing(&dir("existing-used"), relay, &used.user_id, &used_env, &[]);
     assert_eq!(r.code, 1, "{}", r.stderr);
     let error = json_error(&r);
     assert_eq!(error["code"], "account-in-use", "{error}");
     let text = error["error"].as_str().unwrap();
     assert!(
         text.contains("another device")
-            && text.contains("nothing was uploaded")
-            && text.contains("was logged out"),
+            && text.contains("; nothing was uploaded; the device this made (AGENTINBOX-")
+            && text.ends_with(") was logged out"),
         "{text}"
     );
     assert_eq!(wait(devices_of(relay, &used.token)), ["OTHERDEVICE"]);
@@ -1201,12 +1206,12 @@ fn an_existing_account_is_used_only_when_it_is_the_inboxs_alone() {
     // A wrong password: refused by the relay, nothing changed. Without --json the program
     // first says, once, what an existing account means; with --json it does not.
     let wrong = format!("exwrong{id}");
-    wait(register_without_device(
+    let wrong_id = wait(register_without_device(
         relay,
         &wrong,
         "synthetic-other-password",
     ));
-    let r = init_existing(&dir("existing-wrong"), relay, &wrong, &env, &[]);
+    let r = init_existing(&dir("existing-wrong"), relay, &wrong_id, &env, &[]);
     assert_eq!(r.code, 1, "{}", r.stderr);
     let error = json_error(&r);
     assert_eq!(error["code"], "other", "{error}");
@@ -1224,7 +1229,7 @@ fn an_existing_account_is_used_only_when_it_is_the_inboxs_alone() {
             "--relay",
             relay,
             "--user",
-            &wrong,
+            &wrong_id,
             "--existing-account",
         ],
         &env,
@@ -1249,7 +1254,7 @@ fn an_existing_account_is_used_only_when_it_is_the_inboxs_alone() {
     let r = init_existing(
         &dir("existing-device"),
         relay,
-        &dedicated,
+        &user_id,
         &env,
         &["--device", "MINE"],
     );
@@ -1260,14 +1265,19 @@ fn an_existing_account_is_used_only_when_it_is_the_inboxs_alone() {
         .contains("--device goes with a new account"));
 }
 
-/// Decision 009, 2b, when the account changes while its inbox is being made, or the relay
-/// answers for someone else. A front before the pinned relay plays that (tests/common/
-/// front.rs); what the relay holds afterwards is then read from the relay itself.
-/// - A device, or an identity, that appears after the first check: refused as
-///   account-in-use before the identity is uploaded, saying that it was not published and
-///   what became of the device this run made, which is logged out.
-/// - A login answered for another user: refused, the token never used, nothing logged out.
-/// - A failure elsewhere: the inbox is not made, and the device this run made is logged out.
+/// Decision 009, 2b, when the account changes while its inbox is being made, the relay
+/// answers for someone else, or making the inbox fails. A front before the pinned relay
+/// plays that (tests/common/front.rs); what the relay holds afterwards is then read from
+/// the relay itself.
+/// - A device that appears, an identity that appears, or keys under this device's ID that
+///   are not its own, after the first check: refused as account-in-use before the identity
+///   is uploaded (or before its retry), saying that it was not published; the device this
+///   run made is logged out.
+/// - A login answered for another user, or for the same name on another server: refused,
+///   the token never used, nothing logged out.
+/// - A failure before, during or after the identity's upload, and in the last local step:
+///   the device this run made is logged out, and the refusal says whether the identity is
+///   not, may be, or is on the account, as the relay then shows.
 #[test]
 fn an_account_that_changes_while_its_inbox_is_made_is_left_alone() {
     use common::front::{Front, Rule};
@@ -1276,6 +1286,7 @@ fn an_account_that_changes_while_its_inbox_is_made_is_left_alone() {
     let s = secrets("changing");
     let password = s[1].1.clone();
     let env = env_of(&s);
+    // An account made for an inbox: its name and its full ID.
     let account = |name: &str| {
         let name = format!("ex{name}{id}");
         let user_id = wait(register_without_device(relay, &name, &password));
@@ -1291,7 +1302,11 @@ fn an_account_that_changes_while_its_inbox_is_made_is_left_alone() {
             .collect();
         (devices, wait(keys_of(relay, &observer, user_id)))
     };
+    let has_identity = |keys: &Value, user_id: &str| keys["master_keys"][user_id].is_object();
     let uploads = |front: &Front| front.count("/keys/device_signing/upload");
+    const NOT_PUBLISHED: &str = "; the inbox was not made, and its identity was not published; the device this made (AGENTINBOX-";
+    const LOGGED_OUT: &str =
+        "), which may have had its keys on the account by then, was logged out";
 
     // Controls: through the front, unchanged, the inbox is made; and so it is on a relay
     // that asks for the account's password before it takes the identity. The account is
@@ -1309,7 +1324,7 @@ fn an_account_that_changes_while_its_inbox_is_made_is_left_alone() {
         let r = init_existing(
             &dir(&format!("changing-{case}")),
             &front.base,
-            &name,
+            &user_id,
             &env,
             &[],
         );
@@ -1334,15 +1349,17 @@ fn an_account_that_changes_while_its_inbox_is_made_is_left_alone() {
             devices.len() == 1 && is_made_device(&devices[0]),
             "{case}: {devices:?}"
         );
-        assert!(
-            keys["master_keys"][user_id.as_str()].is_object(),
-            "{case}: {keys}"
-        );
+        assert!(has_identity(&keys, &user_id), "{case}: {keys}");
     }
 
-    // The account changes after the first check. A device appears: at the check before
-    // the identity's upload, or at the one before its retry on a relay that asks for the
-    // password. An identity appears: in the first answer about keys after the first check.
+    // The account changes after the first check: at the check before the identity's
+    // upload, or at the one before its retry on a relay that asks for the password. A
+    // device appears; keys that are not this device's own are filed under its ID; or an
+    // identity appears, in the first answer about keys after the first check.
+    let asking = Rule {
+        asks_password_for_identity: true,
+        ..Rule::default()
+    };
     let cases = [
         (
             "device",
@@ -1351,15 +1368,34 @@ fn an_account_that_changes_while_its_inbox_is_made_is_left_alone() {
                 ..Rule::default()
             },
             "another device",
+            0,
         ),
         (
-            "retry",
+            "device-at-retry",
             Rule {
                 device_appears_from: Some(3),
-                asks_password_for_identity: true,
-                ..Rule::default()
+                ..asking
             },
             "another device",
+            1,
+        ),
+        (
+            "keys",
+            Rule {
+                own_keys_replaced_after_device_list: Some(2),
+                ..Rule::default()
+            },
+            "the keys filed for this device are not its own",
+            0,
+        ),
+        (
+            "keys-at-retry",
+            Rule {
+                own_keys_replaced_after_device_list: Some(3),
+                ..asking
+            },
+            "the keys filed for this device are not its own",
+            1,
         ),
         (
             "identity",
@@ -1368,15 +1404,16 @@ fn an_account_that_changes_while_its_inbox_is_made_is_left_alone() {
                 ..Rule::default()
             },
             "identity",
+            0,
         ),
     ];
-    for (case, rule, reason) in cases {
+    for (case, rule, reason, uploads_asked) in cases {
         let (name, user_id) = account(case);
         let front = Front::start(relay, rule);
         let r = init_existing(
             &dir(&format!("changing-{case}")),
             &front.base,
-            &name,
+            &user_id,
             &env,
             &[],
         );
@@ -1385,25 +1422,71 @@ fn an_account_that_changes_while_its_inbox_is_made_is_left_alone() {
         assert_eq!(error["code"], "account-in-use", "{case}: {error}");
         let text = error["error"].as_str().unwrap();
         assert!(
-            text.contains(reason)
-                && text.contains("the identity was not published")
-                && text.contains("and its keys may have been on the account by then, and the device was logged out"),
+            text.contains(reason) && text.contains(NOT_PUBLISHED) && text.ends_with(LOGGED_OUT),
             "{case}: {text}"
         );
         // The identity's upload: never made, or (at the retry) asked once, answered with
         // the request for the password, and not made again.
-        assert_eq!(
-            uploads(&front),
-            usize::from(case == "retry"),
-            "{case}: {:?}",
-            front.seen()
-        );
+        assert_eq!(uploads(&front), uploads_asked, "{case}: {:?}", front.seen());
         assert_eq!(front.count("/logout"), 1, "{case}: {:?}", front.seen());
         let (devices, keys) = held(&name, &user_id);
         assert!(devices.is_empty(), "{case}: {devices:?}");
+        assert!(!has_identity(&keys, &user_id), "{case}: {keys}");
         assert!(
-            keys["master_keys"].get(user_id.as_str()).is_none(),
+            keys["device_keys"][user_id.as_str()]
+                .as_object()
+                .unwrap()
+                .is_empty(),
             "{case}: {keys}"
+        );
+    }
+
+    // The login is answered for another user, or for the same name on another server
+    // (each with the device asked for): refused, and that was the only request. The
+    // device the relay made for that login is still there, since nothing may be logged
+    // out with a token that was not checked.
+    for (case, rule) in [
+        (
+            "other-user",
+            Rule {
+                login_names_another_user: true,
+                ..Rule::default()
+            },
+        ),
+        (
+            "other-server",
+            Rule {
+                login_names_another_server: true,
+                ..Rule::default()
+            },
+        ),
+    ] {
+        let (name, user_id) = account(case);
+        let front = Front::start(relay, rule);
+        let r = init_existing(
+            &dir(&format!("changing-{case}")),
+            &front.base,
+            &user_id,
+            &env,
+            &[],
+        );
+        assert_eq!(r.code, 1, "{case}: {}", r.stderr);
+        let error = json_error(&r);
+        assert_eq!(error["code"], "other", "{case}: {error}");
+        let text = error["error"].as_str().unwrap();
+        assert!(
+            text.contains("another account or device") && text.contains("nothing was logged out"),
+            "{case}: {text}"
+        );
+        assert_eq!(
+            front.seen(),
+            ["POST /_matrix/client/v3/login -> 200"],
+            "{case}"
+        );
+        let (devices, keys) = held(&name, &user_id);
+        assert!(
+            devices.len() == 1 && is_made_device(&devices[0]),
+            "{case}: {devices:?}"
         );
         assert!(
             keys["device_keys"][user_id.as_str()]
@@ -1414,64 +1497,97 @@ fn an_account_that_changes_while_its_inbox_is_made_is_left_alone() {
         );
     }
 
-    // The login is answered for another user (with the device asked for): refused, and
-    // that was the only request. The device the relay made for that login is still there,
-    // since nothing may be logged out with a token that was not verified.
-    let (name, user_id) = account("other");
-    let front = Front::start(
-        relay,
-        Rule {
-            login_names_another_user: true,
-            ..Rule::default()
-        },
-    );
-    let r = init_existing(&dir("changing-other"), &front.base, &name, &env, &[]);
-    assert_eq!(r.code, 1, "{}", r.stderr);
-    let error = json_error(&r);
-    assert_eq!(error["code"], "other", "{error}");
-    let text = error["error"].as_str().unwrap();
-    assert!(
-        text.contains("another account or device") && text.contains("nothing was logged out"),
-        "{text}"
-    );
-    assert_eq!(front.seen(), ["POST /_matrix/client/v3/login -> 200"]);
-    let (devices, keys) = held(&name, &user_id);
-    assert!(
-        devices.len() == 1 && is_made_device(&devices[0]),
-        "{devices:?}"
-    );
-    assert!(
-        keys["device_keys"][user_id.as_str()]
-            .as_object()
-            .unwrap()
-            .is_empty(),
-        "{keys}"
-    );
-
-    // A failure elsewhere (the relay fails the device's key upload): the inbox is not
-    // made, and the device this run made is logged out.
-    let (name, user_id) = account("failing");
-    let front = Front::start(
-        relay,
-        Rule {
-            fail: Some("/keys/upload"),
-            ..Rule::default()
-        },
-    );
-    let folder = dir("changing-failing");
-    let r = init_existing(&folder, &front.base, &name, &env, &[]);
-    assert_ne!(r.code, 0, "{}", r.stderr);
-    let text = json_error(&r)["error"].as_str().unwrap().to_owned();
-    assert!(
-        text.contains("the inbox was not made") && text.contains("was logged out"),
-        "{text}"
-    );
-    assert_eq!(front.count("/logout"), 1, "{:?}", front.seen());
-    assert!(!Path::new(&folder).join("config.json").exists());
-    let (devices, keys) = held(&name, &user_id);
-    assert!(devices.is_empty(), "{devices:?}");
-    assert!(
-        keys["master_keys"].get(user_id.as_str()).is_none(),
-        "{keys}"
-    );
+    // Making the inbox fails. Each time the device this run made is logged out, no
+    // config.json is left, and the refusal says what the relay then shows of the identity:
+    // - before the identity's upload (the relay fails the device's key upload): not
+    //   published;
+    // - the upload's answer is lost (the relay took it): it may have been published;
+    // - after the upload (the relay fails the upload of its signatures): published;
+    // - in the last local step (a marker store that is already there): published.
+    const MAY_BE: &str = "; the inbox was not made; its identity may have been published on the account (no answer said), and stays there if it was";
+    const PUBLISHED: &str =
+        "; the inbox was not made; its identity was published on the account and stays there";
+    let failures = [
+        (
+            "before",
+            Rule {
+                fail: Some("/keys/upload"),
+                ..Rule::default()
+            },
+            NOT_PUBLISHED,
+            false,
+        ),
+        (
+            "lost",
+            Rule {
+                identity_upload_answer_lost: true,
+                ..Rule::default()
+            },
+            MAY_BE,
+            true,
+        ),
+        (
+            "after",
+            Rule {
+                fail: Some("/keys/signatures/upload"),
+                ..Rule::default()
+            },
+            PUBLISHED,
+            true,
+        ),
+        ("local", Rule::default(), PUBLISHED, true),
+    ];
+    for (case, rule, said, on_the_relay) in failures {
+        let (name, user_id) = account(case);
+        let front = Front::start(relay, rule);
+        let folder = dir(&format!("changing-{case}"));
+        if case == "local" {
+            // The folder as init makes it, with a marker store already in it: making the
+            // inbox's own then fails, after the identity is on the relay.
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o700)).unwrap();
+            std::fs::write(Path::new(&folder).join("markers.json"), b"{}").unwrap();
+        }
+        let r = init_existing(&folder, &front.base, &user_id, &env, &[]);
+        assert_ne!(r.code, 0, "{case}: {}", r.stderr);
+        let error = json_error(&r);
+        let text = error["error"].as_str().unwrap();
+        assert!(
+            text.contains(said) && text.ends_with(LOGGED_OUT),
+            "{case}: {text}"
+        );
+        if case == "local" {
+            // The reason it failed is kept, before what is said of the account.
+            assert!(
+                text.starts_with(
+                    "the marker store is missing or unreadable: a marker store already exists; "
+                ),
+                "{case}: {text}"
+            );
+            // Nothing was logged out before the identity was published.
+            let seen = front.seen();
+            let at = |fragment: &str| seen.iter().position(|l| l.contains(fragment)).unwrap();
+            assert!(
+                at("/keys/signatures/upload") < at("/logout"),
+                "{case}: {seen:?}"
+            );
+        }
+        assert_eq!(front.count("/logout"), 1, "{case}: {:?}", front.seen());
+        assert!(
+            !Path::new(&folder).join("config.json").exists(),
+            "{case}: a config.json was left"
+        );
+        let (devices, keys) = held(&name, &user_id);
+        assert!(devices.is_empty(), "{case}: {devices:?}");
+        assert_eq!(
+            has_identity(&keys, &user_id),
+            on_the_relay,
+            "{case}: {keys}"
+        );
+        // A folder without config.json is not an inbox: the next command says so.
+        let r = run(&["--json", "--dir", &folder, "status"], &[], "");
+        assert_eq!(r.code, 1, "{case}: {}", r.stderr);
+        assert_eq!(json_error(&r)["code"], "no-inbox-here", "{case}");
+    }
 }

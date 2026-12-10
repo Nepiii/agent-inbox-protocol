@@ -626,38 +626,134 @@ impl<T: Transport> Loaded<T> {
 
     /// [`Loaded::start`] for an inbox being made from an account that already existed
     /// (Decision 009, 2b). The store's first identity is published only while the account
-    /// still holds nothing but this device: [`account_unused`] is asked again right before
-    /// the identity is uploaded, and before that upload's password retry. An identity the
-    /// relay shows for the account meanwhile, which this new store cannot hold, is the
-    /// same refusal. In each case the identity is not uploaded.
+    /// still holds nothing but this device and its own keys: that is asked again right
+    /// before the identity is uploaded, and before that upload's password retry. An
+    /// identity the relay shows for the account before then, which this new store cannot
+    /// hold, is the same refusal. In each case the identity is not uploaded.
+    ///
+    /// A failure says how far the identity had come by then, so that the caller can say
+    /// what is on the account.
     pub async fn start_on_existing_account(
         self,
         setup_password: Option<&str>,
-    ) -> Result<Agent<T>, AgentError> {
+    ) -> Result<Agent<T>, ExistingAccountFailure> {
         let mut agent = self.0;
-        agent.existing_account_setup = true;
-        agent.start_inner(setup_password).await?;
-        agent.existing_account_setup = false;
-        Ok(agent)
+        agent.on_existing_account = Some(IdentityOnAccount::NotPublished);
+        match agent.start_inner(setup_password).await {
+            Ok(()) => {
+                agent.on_existing_account = None;
+                Ok(agent)
+            }
+            Err(error) => Err(ExistingAccountFailure {
+                error,
+                identity: agent
+                    .on_existing_account
+                    .unwrap_or(IdentityOnAccount::NotPublished),
+            }),
+        }
     }
 }
 
-/// Decision 009, 2b: whether `user_id`'s account holds nothing but `device_id`. Two
+/// What is known of a new inbox's identity on an account that existed before, at the
+/// moment making the inbox stopped (Decision 009, 2b).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IdentityOnAccount {
+    /// Its upload was not sent, or the relay asked for the password instead of taking it.
+    NotPublished,
+    /// Its upload was sent, and no answer said that the relay took it or refused it.
+    MaybePublished,
+    /// The relay took it.
+    Published,
+}
+
+/// Why [`Loaded::start_on_existing_account`] stopped, and what is known of the identity
+/// on the account by then.
+#[derive(Debug)]
+pub struct ExistingAccountFailure {
+    pub error: AgentError,
+    pub identity: IdentityOnAccount,
+}
+
+/// Decision 009, 2b, the first check, before this device has uploaded anything: whether
+/// `user_id`'s account holds nothing but the device `device_id` just logged in. Two
 /// answers, both required:
 /// - the authenticated device inventory lists exactly that device (this also catches
 ///   devices that never uploaded keys, which keys/query cannot show);
 /// - a complete keys/query answer: no `failures`, the user present, no cross-signing keys
-///   (master, self-signing or user-signing), no keys of another device, and this device's
-///   own keys, once uploaded, named as its own.
+///   (master, self-signing or user-signing) and no device keys at all. Keys filed under
+///   this new device's own ID are not its own: it has uploaded none.
 ///
-/// It fails closed. Another device or identity material is [`AgentError::AccountInUse`];
-/// an answer that is missing, partial or malformed is [`AgentError::AccountUnclear`].
-/// Asked before anything is uploaded, and again before the identity is published.
+/// It fails closed. Another device, identity material or such keys are
+/// [`AgentError::AccountInUse`]; an answer that is missing, partial or malformed is
+/// [`AgentError::AccountUnclear`]. The checks before the identity is published ask the
+/// same, and there this device's keys must be exactly its own
+/// (`Agent::account_still_unused`).
 pub async fn account_unused<T: Transport>(
     transport: &T,
     user_id: &str,
     device_id: &str,
 ) -> Result<(), AgentError> {
+    let keys = account_inventory(transport, user_id, device_id).await?;
+    if keys["device_keys"][user_id].get(device_id).is_some() {
+        return Err(AgentError::AccountInUse(
+            "keys are already filed for this new device",
+        ));
+    }
+    Ok(())
+}
+
+/// What a keys/query answer files for one device, against the public keys that device
+/// holds locally.
+#[derive(Debug, PartialEq, Eq)]
+enum OwnEntry {
+    /// Nothing is filed for the device.
+    Absent,
+    /// What is filed does not parse as device keys, or names another account or device.
+    Malformed,
+    /// Device keys, but with other public keys than the device's, or without a valid
+    /// signature by the device's own key.
+    NotItsOwn,
+    /// Exactly the device's own signed keys.
+    ItsOwn,
+}
+
+/// What `answer` files for `device_id` of `user`, whose own public keys are `ed25519` and
+/// `curve25519` (unpadded base64, as the encryption library gives them).
+fn own_device_entry(
+    answer: &Value,
+    user: &UserId,
+    device_id: &str,
+    ed25519: &str,
+    curve25519: &str,
+) -> OwnEntry {
+    let filed = answer["device_keys"]
+        .get(user.as_str())
+        .and_then(|devices| devices.get(device_id));
+    if filed.is_none() {
+        return OwnEntry::Absent;
+    }
+    let Some(device) = KeyAnswer::parse(answer, user, device_id).device else {
+        return OwnEntry::Malformed;
+    };
+    let its_own = device.ed25519_key().map(|k| k.to_base64()).as_deref() == Some(ed25519)
+        && device.curve25519_key().map(|k| k.to_base64()).as_deref() == Some(curve25519)
+        && device.check_self_signature().is_ok();
+    if its_own {
+        OwnEntry::ItsOwn
+    } else {
+        OwnEntry::NotItsOwn
+    }
+}
+
+/// The part of the account check that is the same before and after this device uploaded
+/// its keys (Decision 009, 2b): exactly this device in the device inventory; a complete
+/// keys/query answer about the user; no cross-signing keys; no keys of another device.
+/// Returns the keys answer, for the caller to judge what it files for this device.
+async fn account_inventory<T: Transport>(
+    transport: &T,
+    user_id: &str,
+    device_id: &str,
+) -> Result<Value, AgentError> {
     use AgentError::{AccountInUse as InUse, AccountUnclear as Unclear};
     let devices = transport
         .call(Method::Get, &format!("{CS}/devices"), None)
@@ -705,19 +801,11 @@ pub async fn account_unused<T: Transport>(
             Some(_) => return Err(Unclear("the answer about its keys is malformed")),
         }
     }
-    // No other device's keys; this device's own, once uploaded, named as its own.
-    for (device, entry) in by_device {
-        if device != device_id {
-            return Err(InUse("another device has keys on it"));
-        }
-        let own = entry["user_id"] == user_id
-            && entry["device_id"] == device_id
-            && entry["keys"].is_object();
-        if !own {
-            return Err(Unclear("the answer about its keys is malformed"));
-        }
+    // No other device's keys. What is filed for this device is the caller's to judge.
+    if by_device.keys().any(|device| device != device_id) {
+        return Err(InUse("another device has keys on it"));
     }
-    Ok(())
+    Ok(keys)
 }
 
 pub struct Agent<T: Transport> {
@@ -747,10 +835,11 @@ pub struct Agent<T: Transport> {
     /// How long one [`crate::owner::Channel::wait`] asks the relay to wait for news.
     wait_ms: Arc<AtomicU32>,
     refused_outgoing: AtomicUsize,
-    /// True only while [`Loaded::start_on_existing_account`] runs: this new store's first
-    /// identity is going onto an account that existed before (Decision 009, 2b), so the
-    /// account must still be this inbox's alone when the identity is published.
-    existing_account_setup: bool,
+    /// Set only while [`Loaded::start_on_existing_account`] runs: this new store's first
+    /// identity is going onto an account that existed before (Decision 009, 2b), and this
+    /// is how far it has come. Until its upload is sent, the account must still be this
+    /// inbox's alone, and an identity the relay shows for it is another's.
+    on_existing_account: Option<IdentityOnAccount>,
 }
 
 impl<T: Transport> Agent<T> {
@@ -895,7 +984,7 @@ impl<T: Transport> Agent<T> {
             staged: Arc::default(),
             wait_ms: Arc::new(AtomicU32::new(30_000)),
             refused_outgoing: AtomicUsize::new(0),
-            existing_account_setup: false,
+            on_existing_account: None,
         };
         // Before anything else, and before the relay is asked anything: ciphertext that
         // fell due, or whose pairing went, while no agent was running is deleted.
@@ -1105,10 +1194,12 @@ impl<T: Transport> Agent<T> {
         let path = format!("{CS}/keys/device_signing/upload");
         // On an account that existed before, the identity is published only if the account
         // is still this inbox's alone (Decision 009, 2b): asked again right before the
-        // upload.
-        if self.existing_account_setup {
+        // upload. From the moment the upload is sent until an answer says what became of
+        // it, the identity may be on the account.
+        if self.guards_existing_account() {
             self.account_still_unused().await?;
         }
+        self.identity_reached(IdentityOnAccount::MaybePublished);
         match self
             .transport
             .call(Method::Post, &path, Some(body.clone()))
@@ -1119,12 +1210,14 @@ impl<T: Transport> Agent<T> {
                 status: 401,
                 body: challenge,
             }) => {
+                // The relay did not take it: it asks for the account's password first.
+                self.identity_reached(IdentityOnAccount::NotPublished);
                 let (Some(password), Some(session)) = (setup_password, challenge.get("session"))
                 else {
                     return Err(AgentError::SetupAuthRequired);
                 };
                 // And again before the password retry.
-                if self.existing_account_setup {
+                if self.guards_existing_account() {
                     self.account_still_unused().await?;
                 }
                 body["auth"] = json!({
@@ -1133,13 +1226,14 @@ impl<T: Transport> Agent<T> {
                     "password": password,
                     "session": session,
                 });
+                self.identity_reached(IdentityOnAccount::MaybePublished);
                 self.transport.call(Method::Post, &path, Some(body)).await?;
             }
             Err(e) => return Err(e.into()),
         }
         // The identity is on the account now: what the relay shows from here on is judged
         // as for any established store.
-        self.existing_account_setup = false;
+        self.identity_reached(IdentityOnAccount::Published);
         let signatures = serde_json::to_value(&bootstrap.upload_signatures_req.signed_keys)
             .map_err(crypto_err)?;
         self.upload_signatures(signatures).await?;
@@ -1151,15 +1245,48 @@ impl<T: Transport> Agent<T> {
         }
     }
 
-    /// [`account_unused`] for this agent: after its device keys are uploaded they are this
-    /// device's, and still no identity and no other device may be on the account.
+    /// The account check before the identity is published (Decision 009, 2b), and before
+    /// that upload's password retry. As [`account_unused`]: still no other device and no
+    /// identity. This device's keys were uploaded by now, so the answer must file them,
+    /// and they must be exactly its own: the public keys this store holds, signed by this
+    /// device. Anything else filed under its ID is not this inbox's.
     async fn account_still_unused(&self) -> Result<(), AgentError> {
-        account_unused(
-            self.transport.as_ref(),
-            self.user_id.as_str(),
-            self.machine.device_id().as_str(),
-        )
-        .await
+        let device_id = self.machine.device_id().as_str();
+        let keys =
+            account_inventory(self.transport.as_ref(), self.user_id.as_str(), device_id).await?;
+        let local = self.machine.identity_keys();
+        match own_device_entry(
+            &keys,
+            &self.user_id,
+            device_id,
+            &local.ed25519.to_base64(),
+            &local.curve25519.to_base64(),
+        ) {
+            OwnEntry::ItsOwn => Ok(()),
+            OwnEntry::Absent => Err(AgentError::AccountUnclear(
+                "the answer about its keys does not show this device's",
+            )),
+            OwnEntry::Malformed => Err(AgentError::AccountUnclear(
+                "the keys filed for this device are malformed",
+            )),
+            OwnEntry::NotItsOwn => Err(AgentError::AccountInUse(
+                "the keys filed for this device are not its own",
+            )),
+        }
+    }
+
+    /// Whether this new store's first identity is going onto an account that existed
+    /// before, and has not been sent yet (Decision 009, 2b).
+    fn guards_existing_account(&self) -> bool {
+        self.on_existing_account == Some(IdentityOnAccount::NotPublished)
+    }
+
+    /// Records how far the identity has come, for an inbox being made from an existing
+    /// account; nothing for any other store.
+    fn identity_reached(&mut self, reached: IdentityOnAccount) {
+        if self.on_existing_account.is_some() {
+            self.on_existing_account = Some(reached);
+        }
     }
 
     /// While this new store's first identity is going onto an account that existed before
@@ -1167,7 +1294,7 @@ impl<T: Transport> Agent<T> {
     /// store's, which holds none yet: it is the account's refusal, in place of
     /// `otherwise`.
     fn or_account_in_use(&self, otherwise: AgentError) -> AgentError {
-        if self.existing_account_setup {
+        if self.guards_existing_account() {
             AgentError::AccountInUse("an identity appeared on it")
         } else {
             otherwise
@@ -1177,7 +1304,7 @@ impl<T: Transport> Agent<T> {
     /// The same for an identity the relay shows malformed or in part: nothing then shows
     /// the account to be unused.
     fn or_account_unclear(&self, otherwise: AgentError) -> AgentError {
-        if self.existing_account_setup {
+        if self.guards_existing_account() {
             AgentError::AccountUnclear("the relay's keys for it are malformed or partial")
         } else {
             otherwise
@@ -1234,12 +1361,13 @@ impl<T: Transport> Agent<T> {
         // one about this device; it does not show that the relay is not withholding an
         // identity it holds.
         let local_keys = self.machine.identity_keys();
-        let own_device = KeyAnswer::parse(&v, &user, self.machine.device_id().as_str()).device;
-        let describes_this_device = own_device.as_ref().is_some_and(|device| {
-            device.ed25519_key() == Some(local_keys.ed25519)
-                && device.curve25519_key() == Some(local_keys.curve25519)
-                && device.check_self_signature().is_ok()
-        });
+        let describes_this_device = own_device_entry(
+            &v,
+            &user,
+            self.machine.device_id().as_str(),
+            &local_keys.ed25519.to_base64(),
+            &local_keys.curve25519.to_base64(),
+        ) == OwnEntry::ItsOwn;
         if !describes_this_device {
             return Err(AgentError::Protocol(
                 "the relay's answer about this agent's own account does not contain this device's signed keys",
@@ -3240,10 +3368,12 @@ mod tests {
         }
     }
 
-    /// Decision 009, 2b: account_unused accepts only a device list of exactly this device
-    /// and a complete keys answer with the user present, no identity and no other device's
-    /// keys. Another device or identity material is "in use"; an answer that is missing,
-    /// partial or malformed is "unclear". Both are refusals.
+    /// Decision 009, 2b, the first check, before the new device has uploaded anything:
+    /// account_unused accepts only a device list of exactly this device and a complete
+    /// keys answer with the user present, no identity and no device keys at all, not even
+    /// under the new device's own ID. Another device, identity material or any such keys
+    /// are "in use"; an answer that is missing, partial or malformed is "unclear". Both
+    /// are refusals.
     #[tokio::test]
     async fn an_account_is_unused_only_when_every_answer_says_so() {
         use serde_json::{json, Value};
@@ -3275,7 +3405,6 @@ mod tests {
                 })),
                 Unused,
             ),
-            ("its own keys", mine(), keys(json!({ "NEW": own })), Unused),
             // Another device, with or without keys, and identity material.
             (
                 "another device listed",
@@ -3296,7 +3425,7 @@ mod tests {
                 InUse("another device has keys"),
             ),
             (
-                "its own keys and another device's",
+                "keys under this device's ID and another device's",
                 mine(),
                 keys(json!({ "NEW": own, "OLD": {} })),
                 InUse("another device has keys"),
@@ -3318,6 +3447,26 @@ mod tests {
                 mine(),
                 with("user_signing_keys", json!({ me: {} })),
                 InUse("identity"),
+            ),
+            // Keys under the new device's own ID: it has uploaded none, so they are not
+            // its own, whatever they look like.
+            (
+                "keys under this device's ID",
+                mine(),
+                keys(json!({ "NEW": own })),
+                InUse("already filed"),
+            ),
+            (
+                "an empty entry under this device's ID",
+                mine(),
+                keys(json!({ "NEW": {} })),
+                InUse("already filed"),
+            ),
+            (
+                "a null entry under this device's ID",
+                mine(),
+                keys(json!({ "NEW": null })),
+                InUse("already filed"),
             ),
             // Missing, partial or malformed answers.
             (
@@ -3404,26 +3553,6 @@ mod tests {
                 with("user_signing_keys", Value::Null),
                 Unclear("malformed"),
             ),
-            (
-                "its own keys empty",
-                mine(),
-                keys(json!({ "NEW": {} })),
-                Unclear("malformed"),
-            ),
-            (
-                "its own keys filed for another device",
-                mine(),
-                keys(json!({ "NEW": { "user_id": me, "device_id": "OLD", "keys": {} } })),
-                Unclear("malformed"),
-            ),
-            (
-                "its own keys filed for another user",
-                mine(),
-                keys(
-                    json!({ "NEW": { "user_id": "@bob:relay.test", "device_id": "NEW", "keys": {} } }),
-                ),
-                Unclear("malformed"),
-            ),
         ];
         for (case, devices, keys, want) in cases {
             let got = match super::account_unused(&Canned(devices, keys), me, "NEW").await {
@@ -3438,6 +3567,104 @@ mod tests {
                 _ => false,
             };
             assert!(same, "{case}: got {got:?}, wanted {want:?}");
+        }
+    }
+
+    /// The signed device keys a new in-memory device would upload, and its two public
+    /// keys as the store gives them.
+    async fn new_device(user: &ruma::UserId, device: &str) -> (serde_json::Value, String, String) {
+        let machine = super::OlmMachine::new(user, device.into()).await;
+        let local = machine.identity_keys();
+        for request in machine.outgoing_requests().await.unwrap() {
+            if let super::AnyOutgoingRequest::KeysUpload(upload) = request.request() {
+                if let Some(keys) = &upload.device_keys {
+                    return (
+                        serde_json::to_value(keys).unwrap(),
+                        local.ed25519.to_base64(),
+                        local.curve25519.to_base64(),
+                    );
+                }
+            }
+        }
+        panic!("a new device has no keys to upload")
+    }
+
+    /// Decision 009, 2b, the checks before the identity is published: what the relay files
+    /// under this device's ID must be exactly its own signed keys. Real keys of two devices
+    /// with the same account and device ID stand for this device and for another's
+    /// material filed in its place.
+    #[tokio::test]
+    async fn a_devices_own_keys_are_told_from_others_filed_under_its_id() {
+        use super::OwnEntry::{Absent, ItsOwn, Malformed, NotItsOwn};
+        use serde_json::{json, Value};
+        let me = <&ruma::UserId>::try_from("@alice:relay.test").unwrap();
+        let (mine, ed25519, curve25519) = new_device(me, "NEW").await;
+        let (others, _, others_curve25519) = new_device(me, "NEW").await;
+        assert_ne!(mine, others);
+        let filed = |entry: Value| json!({ "device_keys": { me.as_str(): { "NEW": entry } } });
+        let altered = |change: &dyn Fn(&mut Value)| {
+            let mut entry = mine.clone();
+            change(&mut entry);
+            filed(entry)
+        };
+        let cases: Vec<(&str, Value, super::OwnEntry)> = vec![
+            ("its own signed keys", filed(mine.clone()), ItsOwn),
+            (
+                "nothing filed",
+                json!({ "device_keys": { me.as_str(): {} } }),
+                Absent,
+            ),
+            ("the user absent", json!({ "device_keys": {} }), Absent),
+            (
+                "its keys filed under another device's ID only",
+                json!({ "device_keys": { me.as_str(): { "OLD": mine.clone() } } }),
+                Absent,
+            ),
+            ("an empty entry", filed(json!({})), Malformed),
+            ("an entry that is no object", filed(json!("x")), Malformed),
+            ("a null entry", filed(Value::Null), Malformed),
+            (
+                "an entry naming another user",
+                altered(&|e| e["user_id"] = json!("@bob:relay.test")),
+                Malformed,
+            ),
+            (
+                "an entry naming another device",
+                altered(&|e| e["device_id"] = json!("OLD")),
+                Malformed,
+            ),
+            (
+                "an entry without keys",
+                altered(&|e| e["keys"] = json!({})),
+                NotItsOwn,
+            ),
+            // Another device's keys, validly signed by that device, filed under this ID.
+            (
+                "another device's signed keys",
+                filed(others.clone()),
+                NotItsOwn,
+            ),
+            // Its own entry with one key replaced: the signature no longer covers it.
+            (
+                "its entry with another encryption key",
+                altered(&|e| e["keys"]["curve25519:NEW"] = json!(others_curve25519)),
+                NotItsOwn,
+            ),
+            // Its own public keys, but not as it signed them.
+            (
+                "its keys with something it did not sign",
+                altered(&|e| e["algorithms"] = json!(["m.olm.v1.curve25519-aes-sha2"])),
+                NotItsOwn,
+            ),
+            (
+                "its keys without their signature",
+                altered(&|e| e["signatures"] = json!({})),
+                NotItsOwn,
+            ),
+        ];
+        for (case, answer, want) in cases {
+            let got = super::own_device_entry(&answer, me, "NEW", &ed25519, &curve25519);
+            assert_eq!(got, want, "{case}");
         }
     }
 

@@ -14,7 +14,7 @@ scripts/dev-relay.sh [--port <n>]                           # the local relay (s
 agent-inbox setup                                           # a new inbox, asking one question at a time
 agent-inbox --dir <directory> init --relay http://127.0.0.1:<port> --user <name> [--device <ID>]
 agent-inbox --dir <directory> init --relay https://<relay> --user <name> [--relay-ca <file> [--relay-ca-sha256 <64 hex digits>]]  # over HTTPS (below)
-agent-inbox --dir <directory> init --relay <relay> --user <name> --existing-account  # an account made for this inbox (below)
+agent-inbox --dir <directory> init --relay <relay> --user <@name:server> --existing-account  # an account made for this inbox (below)
 agent-inbox --dir <directory> relay-ca replace <file> [--relay-ca-sha256 <64 hex digits>]  # a rotated pinned CA (below)
 agent-inbox --dir <directory> pair invite [--minutes <n>] [--out <file>]  # an invite and its code
 agent-inbox --dir <directory> pair accept [<file>] [--out <file>]           # after comparing its code
@@ -51,9 +51,11 @@ agent-inbox bridge --socket <dir>/inbox.sock --owner-uid <n>  # for an AI agent 
     refused when the account is made);
     If the name is taken, `setup` asks `That name is taken on this relay. Is it an
     account made for this inbox, with its password? [y/N]`. Only `y` makes the inbox log
-    in to it, as `init --existing-account` does (below), instead of registering; `setup`
-    then says what that means, and asks for that account's own password where it
-    would ask for a new one. Any other answer asks for another name.
+    in to it, as `init --existing-account` does (below), instead of registering. `setup`
+    then says what that means and asks for the account's full Matrix ID as you were
+    given it (`@name:server`, of the name you typed), so that the login is for exactly
+    that account; where it would ask for a new password it asks for that account's own.
+    Any other answer asks for another name.
   - the passphrase for your inbox's keys, twice, and the relay account's password,
     neither shown as you type.
 
@@ -73,33 +75,43 @@ agent-inbox bridge --socket <dir>/inbox.sock --owner-uid <n>  # for an AI agent 
   inbox logs in, adds a device to the account and publishes the account's cross-signing
   identity. `init` says so once before it logs in (with `--json` it does not: this text
   and `--help` say it).
+  - **The account, by its full ID.** With this flag, `--user` is the account's full
+    Matrix ID, `@name:server`, as its operator gave it to you. A bare name is refused
+    before anything is touched. The server's name is never taken from the relay's
+    address: the two can differ.
   - **A new device, checked.** The device is new each time: `AGENTINBOX-` and 26 random
     characters (128 bits from the system's random source; `--device` is refused with
-    this flag). The relay's answer to the login must name the account asked for and
-    exactly this device. If it does not, the token is used for nothing and nothing is
-    logged out, since that could remove someone else's device. As for a new account, the
-    name is compared, not the homeserver part of the user ID. A login the relay refuses
-    is the name or the password, unless the relay refuses your address altogether
-    (`relay-access-refused`).
+    this flag). The relay's answer to the login must name exactly the account you gave,
+    server name included, and exactly this device, and carry a token. If it does not,
+    the token is used for nothing and nothing is logged out, since that could remove
+    someone else's device. A login the relay refuses is the name or the password, unless
+    the relay refuses your address altogether (`relay-access-refused`).
   - **An unused account, or nothing.** Before anything is uploaded, two answers must
     both show that the account holds nothing but this device. Its device list must show
     exactly this device (this catches a device that never uploaded keys). Its keys must
-    be a complete answer about this account, with no cross-signing identity and no other
-    device's keys. Another device or an identity is refused as `account-in-use` ("is not
-    one made for this inbox alone"); so is an answer that is missing, partial or
-    malformed ("could not be shown to be this inbox's alone"). There is no option to go
-    on anyway.
+    be a complete answer about this account, with no cross-signing identity and no
+    device keys at all: keys filed under the new device's own ID are not its own, since
+    it has uploaded none yet. Any of these is refused as `account-in-use` ("is not one
+    made for this inbox alone"); so is an answer that is missing, partial or malformed
+    ("could not be shown to be this inbox's alone"). There is no option to go on anyway.
   - **Asked again before the identity is published.** Right before the identity is
     uploaded, and again before that upload is retried with the account's password on a
-    relay that asks for it, both answers are asked for again. A device that appeared, or
-    an identity the relay shows for the account in any answer by then, is the same
-    refusal: the identity is not published.
-  - **Only its own device is ever logged out.** Whenever making the inbox stops after
-    the login was checked (the account is in use, or anything else fails), the program
-    logs out the one device it logged in, with that device's own token, and says so. A
-    Matrix server then removes that device and the keys it uploaded. If the logout fails,
-    the refusal names the device for the relay's operator to remove. Trying again will
-    say whether the account can still be used.
+    relay that asks for it, both answers are asked for again. By then this device has
+    uploaded its keys, and what the relay files under its ID must be exactly those: its
+    own public keys, signed by it. A device that appeared, keys under its ID that are not
+    its own, or an identity the relay shows for the account in any answer by then, is the
+    same refusal: the identity is not published.
+  - **Only its own device is ever logged out, and the refusal says what is left.**
+    Whenever making the inbox stops after the login was checked (the account is in use,
+    the relay fails, or a last local step fails), the program logs out the one device it
+    logged in, with that device's own token. A Matrix server then removes that device
+    and the keys it uploaded; if the logout fails, the refusal names the device for the
+    relay's operator to remove. The refusal keeps its reason, and then says what is known
+    of the identity on the account: not published; perhaps published (no answer said
+    whether the relay took it); or published. A published identity stays on the account,
+    which can then hold no other inbox as it is: ask the relay's operator for a new one.
+  - **An inbox, or none.** `config.json` is written last, and only whole. Until then
+    the folder is not an inbox, whatever else is in it, and every command says so.
   - **What this cannot promise.** These checks cannot stop another app from setting up
     the same account at the very same moment: the account must be used by the inbox
     alone. The program does not claim that it can never overwrite an identity on a

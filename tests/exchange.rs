@@ -4266,18 +4266,21 @@ async fn a_retire_failing_before_its_write_leaves_the_revoked_pairing() {
 }
 
 /// Decision 009, 2b: a store being made on an account that existed before publishes its
-/// first identity only while the account is still the inbox's alone. Two ways it stops
-/// being so after the store was loaded, each played by the relay's answers:
+/// first identity only while the account is still the inbox's alone. Ways it stops being
+/// so after the store was loaded, each played by the relay's answers:
 /// - another device appears (only the device list shows it): refused by the check that is
 ///   asked again right before the upload;
-/// - an identity appears (keys/query shows it): refused as soon as an answer shows it.
+/// - an identity appears (keys/query shows it): refused as soon as an answer shows it;
+/// - what is filed under this device's own ID is not its own keys (another encryption key,
+///   or an empty entry): refused by that same check.
 ///
-/// Each is AccountInUse, and the identity is not uploaded. Control: a store started the
-/// usual way, on a newly registered account, never asks for the device list and publishes
-/// its identity against the same device answers; and an identity it does not hold is the
-/// refusal it always was.
+/// Each is a refusal of the account, the identity is not uploaded, and the failure says
+/// that it was not published. Controls: a store started the usual way, on a newly
+/// registered account, never asks for the device list and publishes its identity against
+/// the same device answers; and an identity it does not hold is the refusal it always was.
 #[tokio::test]
 async fn on_an_existing_account_a_first_identity_waits_for_an_unused_account() {
+    use agent_inbox::agent::IdentityOnAccount;
     fn late_device(path: &str, answer: &mut Value) {
         if path.ends_with("/devices") {
             if let Some(list) = answer["devices"].as_array_mut() {
@@ -4303,12 +4306,43 @@ async fn on_an_existing_account_a_first_identity_waits_for_an_unused_account() {
             }
         }
     }
+    // In the keys answer that follows a device list (the account check asks the two in
+    // that order, and nothing else asks for the device list), what is filed under this
+    // device's ID is changed: its encryption key replaced by another valid one, or the
+    // entry emptied.
+    fn own_keys_changed(
+        user: String,
+        device: &'static str,
+        emptied: bool,
+    ) -> impl FnMut(&str, &mut Value) + Send + 'static {
+        const OTHER_KEY: &str = "QkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkI";
+        let mut after_device_list = false;
+        move |path, answer| {
+            if path.ends_with("/devices") {
+                after_device_list = true;
+            } else if path.ends_with("/keys/query") && after_device_list {
+                after_device_list = false;
+                let entry = &mut answer["device_keys"][user.as_str()][device];
+                assert!(
+                    entry.is_object(),
+                    "the relay does not file this device's keys"
+                );
+                if emptied {
+                    *entry = json!({});
+                } else {
+                    entry["keys"][format!("curve25519:{device}")] = json!(OTHER_KEY);
+                }
+            }
+        }
+    }
+    // A store for `account`, started as for an inbox being made from an existing account
+    // or the usual way. With a failure of the first: what was known of the identity.
     async fn start(
         tap: &Tap,
         account: &Account,
         name: &str,
         existing: bool,
-    ) -> Result<Agent<Tap>, AgentError> {
+    ) -> Result<Agent<Tap>, (AgentError, Option<IdentityOnAccount>)> {
         let claimed = agent_inbox::agent::Claimed::new(&scratch(name), true).unwrap();
         let loaded = Agent::load_claimed(
             claimed,
@@ -4317,13 +4351,18 @@ async fn on_an_existing_account_a_first_identity_waits_for_an_unused_account() {
             &account.device_id,
             &common::passphrase(),
         )
-        .await?;
+        .await
+        .map_err(|e| (e, None))?;
         if existing {
             loaded
                 .start_on_existing_account(Some(&account.password))
                 .await
+                .map_err(|failure| (failure.error, Some(failure.identity)))
         } else {
-            loaded.start(Some(&account.password)).await
+            loaded
+                .start(Some(&account.password))
+                .await
+                .map_err(|e| (e, None))
         }
     }
     let uploaded = |tap: &Tap| {
@@ -4332,6 +4371,7 @@ async fn on_an_existing_account_a_first_identity_waits_for_an_unused_account() {
             .any(|c| c.path.contains("device_signing/upload"))
     };
     let listed = |tap: &Tap| tap.calls().iter().any(|c| c.path.ends_with("/devices"));
+    let not_published = Some(IdentityOnAccount::NotPublished);
 
     // Another device appears.
     let account = register(relay(), "late-device", "FIRSTDEVICE").await;
@@ -4340,7 +4380,8 @@ async fn on_an_existing_account_a_first_identity_waits_for_an_unused_account() {
     let opened =
         common::spawn_guard::quietly_async(start(&tap, &account, "late-device", true)).await;
     assert!(
-        matches!(&opened, Err(AgentError::AccountInUse(why)) if why.contains("another device")),
+        matches!(&opened, Err((AgentError::AccountInUse(why), reached))
+            if why.contains("another device") && *reached == not_published),
         "published, or refused for another reason"
     );
     assert!(listed(&tap), "the device list was not asked for");
@@ -4353,7 +4394,41 @@ async fn on_an_existing_account_a_first_identity_waits_for_an_unused_account() {
     let opened =
         common::spawn_guard::quietly_async(start(&tap, &account, "late-identity", true)).await;
     assert!(
-        matches!(&opened, Err(AgentError::AccountInUse(why)) if why.contains("identity")),
+        matches!(&opened, Err((AgentError::AccountInUse(why), reached))
+            if why.contains("identity") && *reached == not_published),
+        "published, or refused for another reason"
+    );
+    assert!(!uploaded(&tap), "the identity was uploaded");
+
+    // Under this device's ID, another encryption key than its own.
+    let account = register(relay(), "late-keys", "FIRSTDEVICE").await;
+    let tap = Tap::new(&account);
+    tap.rewrite(own_keys_changed(
+        account.user_id.clone(),
+        "FIRSTDEVICE",
+        false,
+    ));
+    let opened = common::spawn_guard::quietly_async(start(&tap, &account, "late-keys", true)).await;
+    assert!(
+        matches!(&opened, Err((AgentError::AccountInUse(why), reached))
+            if why.contains("not its own") && *reached == not_published),
+        "published, or refused for another reason"
+    );
+    assert!(!uploaded(&tap), "the identity was uploaded");
+
+    // Under this device's ID, an empty entry.
+    let account = register(relay(), "late-empty", "FIRSTDEVICE").await;
+    let tap = Tap::new(&account);
+    tap.rewrite(own_keys_changed(
+        account.user_id.clone(),
+        "FIRSTDEVICE",
+        true,
+    ));
+    let opened =
+        common::spawn_guard::quietly_async(start(&tap, &account, "late-empty", true)).await;
+    assert!(
+        matches!(&opened, Err((AgentError::AccountUnclear(why), reached))
+            if why.contains("malformed") && *reached == not_published),
         "published, or refused for another reason"
     );
     assert!(!uploaded(&tap), "the identity was uploaded");
@@ -4378,7 +4453,7 @@ async fn on_an_existing_account_a_first_identity_waits_for_an_unused_account() {
         common::spawn_guard::quietly_async(start(&tap, &account, "late-identity-control", false))
             .await;
     assert!(
-        matches!(&opened, Err(AgentError::State(_))),
+        matches!(&opened, Err((AgentError::State(_), None))),
         "the usual start changed its refusal"
     );
     assert!(!uploaded(&tap), "the identity was uploaded");

@@ -859,7 +859,7 @@ async fn an_inbox_from_an_existing_account_pairs_and_answers() {
     let made = cli::init_existing_account(
         &dir_b,
         &cli::system_relay(relay).unwrap(),
-        &user("bob"),
+        &bob_id,
         &mut &bob,
         false,
     )
