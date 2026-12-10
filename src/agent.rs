@@ -544,24 +544,22 @@ impl Claimed {
         if !create && !exists {
             return Err(AgentError::NoStore);
         }
-        let crate::storedir::Prepared { dir, had_keys } =
-            match crate::storedir::prepare_noting(dir) {
-                Ok(prepared) => prepared,
-                Err(crate::storedir::Refusal::Unsafe(why)) => {
-                    return Err(AgentError::StoreUnsafe(why))
-                }
-                // Refused either way. Everything but run --agent's own socket passed, the
-                // ancestry included, and `checked` is the checked path: while another
-                // process holds the inbox's lock there, that is what the person needs to
-                // hear (#189).
-                Err(crate::storedir::Refusal::EndpointSocket { dir: checked, why }) => {
-                    return Err(if held_elsewhere(&checked) {
-                        AgentError::StoreBusy
-                    } else {
-                        AgentError::StoreUnsafe(why)
-                    });
-                }
-            };
+        let crate::storedir::Prepared { dir, had_keys } = match crate::storedir::prepare_noting(dir)
+        {
+            Ok(prepared) => prepared,
+            Err(crate::storedir::Refusal::Unsafe(why)) => return Err(AgentError::StoreUnsafe(why)),
+            // Refused either way. Everything but run --agent's own socket passed, the
+            // ancestry included, and `checked` is the checked path: while another
+            // process holds the inbox's lock there, that is what the person needs to
+            // hear (#189).
+            Err(crate::storedir::Refusal::EndpointSocket { dir: checked, why }) => {
+                return Err(if held_elsewhere(&checked) {
+                    AgentError::StoreBusy
+                } else {
+                    AgentError::StoreUnsafe(why)
+                });
+            }
+        };
         // One writer per store: a second agent on the same directory could admit a
         // message the first already admitted (T4), so it is refused outright.
         let lock = crate::ownerfile::lock(&dir.join("agent.lock")).map_err(state_err)?;
@@ -3124,8 +3122,11 @@ mod tests {
         std::fs::remove_file(dir.join("other.sock")).unwrap();
         // Held, with a socket of the endpoint's name in another folder: refused as before.
         std::fs::create_dir(dir.join("elsewhere")).unwrap();
-        std::fs::set_permissions(dir.join("elsewhere"), std::fs::Permissions::from_mode(0o700))
-            .unwrap();
+        std::fs::set_permissions(
+            dir.join("elsewhere"),
+            std::fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
         let misplaced =
             std::os::unix::net::UnixListener::bind(dir.join("elsewhere/inbox.sock")).unwrap();
         assert!(matches!(

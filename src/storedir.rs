@@ -57,6 +57,7 @@ pub(crate) enum Refusal {
     EndpointSocket { dir: PathBuf, why: String },
 }
 
+#[cfg(test)]
 impl Refusal {
     pub(crate) fn text(self) -> String {
         match self {
@@ -66,8 +67,8 @@ impl Refusal {
 }
 
 /// Makes sure `dir` may be used as a store and exists. The error text names paths and
-/// modes only.
-#[cfg(unix)]
+/// modes only. (The program uses [`prepare_noting`]; this form is for the tests.)
+#[cfg(all(unix, test))]
 pub(crate) fn prepare(dir: &Path) -> Result<Prepared, String> {
     prepare_noting(dir).map_err(Refusal::text)
 }
@@ -100,8 +101,7 @@ pub(crate) fn prepare(dir: &Path) -> Result<Prepared, String> {
 #[cfg(unix)]
 type OwnerOf<'a> = &'a dyn Fn(&Path, &std::fs::Metadata) -> u32;
 
-#[cfg(unix)]
-#[allow(dead_code)] // used by the tests
+#[cfg(all(unix, test))]
 fn prepare_as(dir: &Path, me: u32, owner_of: OwnerOf<'_>) -> Result<Prepared, String> {
     prepare_as_noting(dir, me, owner_of).map_err(Refusal::text)
 }
@@ -144,10 +144,13 @@ fn prepare_steps(dir: &Path, me: u32, owner_of: OwnerOf<'_>) -> Result<Prepared,
 
     // 2. What exists of the path, and what is above it, before anything is created.
     if existing != absolute {
-        let meta = std::fs::symlink_metadata(&existing)
-            .map_err(|e| unsafe_(shown(&existing, e)))?;
+        let meta =
+            std::fs::symlink_metadata(&existing).map_err(|e| unsafe_(shown(&existing, e)))?;
         if !meta.is_dir() {
-            return Err(unsafe_(format!("{} is not a directory", existing.display())));
+            return Err(unsafe_(format!(
+                "{} is not a directory",
+                existing.display()
+            )));
         }
         let mut chain = vec![(existing.clone(), owner_of(&existing, &meta), meta.mode())];
         chain.extend(above(&existing, owner_of).map_err(unsafe_)?);
@@ -460,8 +463,7 @@ fn above(path: &Path, owner_of: OwnerOf<'_>) -> Result<Vec<(PathBuf, u32, u32)>,
 }
 
 /// `dir` must be an alias-free absolute path.
-#[cfg(unix)]
-#[allow(dead_code)] // used by the tests
+#[cfg(all(unix, test))]
 fn check(dir: &Path, me: u32, owner_of: OwnerOf<'_>) -> Result<(), String> {
     match check_noting(dir, me, owner_of)? {
         None => Ok(()),
@@ -486,8 +488,7 @@ fn check_noting(dir: &Path, me: u32, owner_of: OwnerOf<'_>) -> Result<Option<Str
 #[cfg(unix)]
 type Listing<'a> = &'a dyn Fn(&Path) -> Result<Vec<PathBuf>, String>;
 
-#[cfg(unix)]
-#[allow(dead_code)] // used by the tests
+#[cfg(all(unix, test))]
 fn check_listed(
     dir: &Path,
     me: u32,
