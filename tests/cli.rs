@@ -633,7 +633,9 @@ async fn nothing_is_asked_of_the_relay_before_the_store_is_checked_locked_and_cl
         cli::pair_invite(&dir, 10, &mut &owner).await.map(drop),
         cli::run(&dir, &mut &owner, &b""[..], Screen::default()).await,
     ] {
-        assert!(matches!(&refused, Err(Failure(why, ..)) if why.contains("already open")));
+        assert!(
+            matches!(&refused, Err(Failure(why, _, "store-in-use")) if why.contains("run is using this inbox"))
+        );
     }
     assert!(!front.contacted(), "a store in use led to a relay call");
     drop(holder);
