@@ -1,0 +1,133 @@
+{
+  "buckets": [
+    "1",
+    "2-5",
+    "6+"
+  ],
+  "errors": [
+    {
+      "code": "relay-unreachable",
+      "meaning": "the relay did not answer in time, or could not be connected to"
+    },
+    {
+      "code": "relay-not-a-relay",
+      "meaning": "something answered, but not as a relay does"
+    },
+    {
+      "code": "relay-address-refused",
+      "meaning": "the relay address is not one the program accepts"
+    },
+    {
+      "code": "relay-ca-refused",
+      "meaning": "the pinned relay CA is missing, changed, or not a usable certificate"
+    },
+    {
+      "code": "relay-binding-mismatch",
+      "meaning": "config.json names another relay than the account's; nothing was sent"
+    },
+    {
+      "code": "name-taken",
+      "meaning": "the user name is already taken on the relay"
+    },
+    {
+      "code": "registration-closed",
+      "meaning": "the relay does not let the program create an account now (ask its operator for an invitation)"
+    },
+    {
+      "code": "invitation-refused",
+      "meaning": "the relay did not accept the invitation (it may be used, expired or revoked)"
+    },
+    {
+      "code": "relay-access-refused",
+      "meaning": "the relay refused this address (it may not be open to it yet)"
+    },
+    {
+      "code": "store-passphrase-wrong",
+      "meaning": "the passphrase does not open the inbox's store"
+    },
+    {
+      "code": "secret-missing",
+      "meaning": "a secret was not given, or was empty"
+    },
+    {
+      "code": "store-in-use",
+      "meaning": "another process has the inbox open"
+    },
+    {
+      "code": "store-unsafe",
+      "meaning": "the inbox's folder can be entered or changed by others"
+    },
+    {
+      "code": "no-inbox-here",
+      "meaning": "this folder holds no inbox"
+    },
+    {
+      "code": "inbox-exists",
+      "meaning": "this folder already holds an inbox"
+    },
+    {
+      "code": "code-mismatch",
+      "meaning": "the pairing code was not confirmed, or --code did not match"
+    },
+    {
+      "code": "pairing-file-invalid",
+      "meaning": "the invite or acceptance is not valid, or not of the expected kind"
+    },
+    {
+      "code": "invite-expired",
+      "meaning": "the invite has expired"
+    },
+    {
+      "code": "invite-used",
+      "meaning": "the invite is unknown here, or already used"
+    },
+    {
+      "code": "pairing-not-active",
+      "meaning": "the pairing is not active (awaiting its room, suspended or revoked)"
+    },
+    {
+      "code": "endpoint-not-answering",
+      "meaning": "the inbox's agent endpoint did not answer (run --agent)"
+    },
+    {
+      "code": "agent-endpoint-path-too-long",
+      "meaning": "the agent endpoint's socket path would not fit a socket address (the message says the way out for run or connect)"
+    },
+    {
+      "code": "program-path-refused",
+      "meaning": "a harness should not keep this program's path"
+    },
+    {
+      "code": "other",
+      "meaning": "any other refusal"
+    }
+  ],
+  "format": "agent-inbox-usage-1",
+  "platforms": [
+    "linux-x86_64",
+    "linux-aarch64",
+    "macos-arm64"
+  ],
+  "steps": [
+    {
+      "meaning": "an inbox was made (setup or init)",
+      "step": "setup"
+    },
+    {
+      "meaning": "pair accept or pair confirm succeeded",
+      "step": "paired"
+    },
+    {
+      "meaning": "run started its owner loop",
+      "step": "run"
+    },
+    {
+      "meaning": "this inbox received an answer to a question it asked",
+      "step": "answered"
+    },
+    {
+      "meaning": "connect's probe of the agent endpoint answered",
+      "step": "agent-connected"
+    }
+  ]
+}

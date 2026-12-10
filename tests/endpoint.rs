@@ -708,7 +708,9 @@ fn the_socket_path_bound_is_exact() {
     ));
     drop(endpoint);
     let over = base.join("a".repeat(room + 1));
-    let refused = agent_inbox::endpoint::socket_path(&over).unwrap_err();
+    let refused = agent_inbox::endpoint::socket_path(&over)
+        .unwrap_err()
+        .to_string();
     assert!(
         refused.contains(&format!("{} bytes", MAX_SOCKET_PATH + 1)),
         "{refused}"

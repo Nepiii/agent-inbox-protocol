@@ -47,6 +47,9 @@ use crate::{
 pub const STORE_PASSPHRASE: &str = "AGENT_INBOX_STORE_PASSPHRASE";
 /// Name of the environment variable a secret manager may set for the account password.
 pub const ACCOUNT_PASSWORD: &str = "AGENT_INBOX_ACCOUNT_PASSWORD";
+/// The relay operator's invitation, for a relay that registers by invitation only
+/// (Decision 009): a secret, as the other two are.
+pub const REGISTRATION_TOKEN: &str = "AGENT_INBOX_REGISTRATION_TOKEN";
 
 const CS: &str = "/_matrix/client/v3";
 
@@ -54,7 +57,119 @@ const CS: &str = "/_matrix/client/v3";
 /// program's exit code. Never contains reply, fact or question text, a passphrase, a
 /// password or a token.
 #[derive(Debug)]
-pub struct Failure(pub String, pub Exit);
+pub struct Failure(pub String, pub Exit, pub &'static str);
+
+/// The fixed error codes (Decision 005, 3b): one per refusal a person can meet, printed
+/// with it and counted (if the person agreed to count) under it. `other` is every refusal
+/// without a code of its own. The list is also `--help --json`'s `usage.errors`, and
+/// `docs/spec/v0.1/usage-codes.json`, which `scripts/cli-docs-check.sh` compares.
+pub const ERROR_CODES: &[(&str, &str)] = &[
+    (
+        "relay-unreachable",
+        "the relay did not answer in time, or could not be connected to",
+    ),
+    (
+        "relay-not-a-relay",
+        "something answered, but not as a relay does",
+    ),
+    (
+        "relay-address-refused",
+        "the relay address is not one the program accepts",
+    ),
+    (
+        "relay-ca-refused",
+        "the pinned relay CA is missing, changed, or not a usable certificate",
+    ),
+    (
+        "relay-binding-mismatch",
+        "config.json names another relay than the account's; nothing was sent",
+    ),
+    ("name-taken", "the user name is already taken on the relay"),
+    (
+        "registration-closed",
+        "the relay does not let the program create an account now (ask its operator for an invitation)",
+    ),
+    (
+        "invitation-refused",
+        "the relay did not accept the invitation (it may be used, expired or revoked)",
+    ),
+    (
+        "relay-access-refused",
+        "the relay refused this address (it may not be open to it yet)",
+    ),
+    (
+        "store-passphrase-wrong",
+        "the passphrase does not open the inbox's store",
+    ),
+    ("secret-missing", "a secret was not given, or was empty"),
+    ("store-in-use", "another process has the inbox open"),
+    (
+        "store-unsafe",
+        "the inbox's folder can be entered or changed by others",
+    ),
+    ("no-inbox-here", "this folder holds no inbox"),
+    ("inbox-exists", "this folder already holds an inbox"),
+    (
+        "code-mismatch",
+        "the pairing code was not confirmed, or --code did not match",
+    ),
+    (
+        "pairing-file-invalid",
+        "the invite or acceptance is not valid, or not of the expected kind",
+    ),
+    ("invite-expired", "the invite has expired"),
+    ("invite-used", "the invite is unknown here, or already used"),
+    (
+        "pairing-not-active",
+        "the pairing is not active (awaiting its room, suspended or revoked)",
+    ),
+    (
+        "endpoint-not-answering",
+        "the inbox's agent endpoint did not answer (run --agent)",
+    ),
+    (
+        "agent-endpoint-path-too-long",
+        "the agent endpoint's socket path would not fit a socket address (the message says the way out for run or connect)",
+    ),
+    (
+        "program-path-refused",
+        "a harness should not keep this program's path",
+    ),
+    ("other", "any other refusal"),
+];
+
+/// The steps a usage report may say were reached (Decision 005, 3b), each defined.
+pub const USAGE_STEPS: &[(&str, &str)] = &[
+    ("setup", "an inbox was made (setup or init)"),
+    ("paired", "pair accept or pair confirm succeeded"),
+    ("run", "run started its owner loop"),
+    (
+        "answered",
+        "this inbox received an answer to a question it asked",
+    ),
+    (
+        "agent-connected",
+        "connect's probe of the agent endpoint answered",
+    ),
+];
+
+/// The platforms a usage report may name, and its count buckets (Decision 005, 3b).
+pub const USAGE_PLATFORMS: &[&str] = &["linux-x86_64", "linux-aarch64", "macos-arm64"];
+pub const USAGE_BUCKETS: &[&str] = &["1", "2-5", "6+"];
+/// The usage report's format, as `usage-codes.json` names it.
+pub const USAGE_FORMAT: &str = "agent-inbox-usage-1";
+
+/// The usage codes as one object: `--help --json`'s `usage`, and exactly the content of
+/// `docs/spec/v0.1/usage-codes.json`.
+pub fn usage_codes() -> Value {
+    json!({
+        "format": USAGE_FORMAT,
+        "errors": ERROR_CODES.iter().map(|(code, meaning)| json!({"code": code, "meaning": meaning})).collect::<Vec<_>>(),
+        "steps": USAGE_STEPS.iter().map(|(step, meaning)| json!({"step": step, "meaning": meaning})).collect::<Vec<_>>(),
+        "platforms": USAGE_PLATFORMS,
+        "buckets": USAGE_BUCKETS,
+    })
+}
 
 /// The class of a failure: the program's exit code (0 is success). Stable for scripts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -71,12 +186,74 @@ pub enum Exit {
 
 impl Failure {
     pub fn refused(text: impl Into<String>) -> Self {
-        Self(text.into(), Exit::Refused)
+        Self(text.into(), Exit::Refused, "other")
     }
     pub fn secret(text: impl Into<String>) -> Self {
-        Self(text.into(), Exit::Secret)
+        Self(text.into(), Exit::Secret, "secret-missing")
+    }
+    /// The same failure, with its error code from [`ERROR_CODES`].
+    pub fn code(mut self, code: &'static str) -> Self {
+        debug_assert!(ERROR_CODES.iter().any(|(c, _)| *c == code), "{code}");
+        self.2 = code;
+        self
     }
 }
+
+/// The error code of an agent error (Decision 005), by its type alone, never by its text.
+fn agent_error_code(e: &AgentError) -> &'static str {
+    match e {
+        AgentError::StorePassphrase => "store-passphrase-wrong",
+        AgentError::StoreBusy => "store-in-use",
+        AgentError::UnknownInvite => "invite-used",
+        AgentError::InviteExpired => "invite-expired",
+        AgentError::InvalidPairingInput(_) => "pairing-file-invalid",
+        AgentError::PairingNotActive => "pairing-not-active",
+        AgentError::Transport(t) => transport_error_code(t),
+        AgentError::StoreUnsafe(_) => "store-unsafe",
+        AgentError::NoStore => "no-inbox-here",
+        _ => "other",
+    }
+}
+
+fn transport_error_code(e: &TransportError) -> &'static str {
+    match e {
+        TransportError::Unreachable(_) => "relay-unreachable",
+        TransportError::NotJson => "relay-not-a-relay",
+        TransportError::AddressRefused(_) => "relay-address-refused",
+        _ => "other",
+    }
+}
+
+/// A refused endpoint path, with its code: `agent-endpoint-path-too-long` for a socket
+/// path that would not fit, by the error's type, and then `advice`: the way out, which
+/// differs between run and connect.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn endpoint_path_failure(
+    what: &str,
+    why: crate::endpoint::SocketPathError,
+    advice: &str,
+) -> Failure {
+    match why {
+        crate::endpoint::SocketPathError::TooLong(_) => {
+            Failure::refused(format!("{what}: {why} {advice}")).code("agent-endpoint-path-too-long")
+        }
+        crate::endpoint::SocketPathError::NotAbsolute(_) => {
+            Failure::refused(format!("{what}: {why}"))
+        }
+    }
+}
+
+/// run's way out of a socket path that would not fit.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const RUN_PATH_ADVICE: &str =
+    "Use a shorter folder, or run --agent-endpoint with a short private directory instead of --agent.";
+
+/// connect's: it always uses the inbox's own endpoint, so only a shorter inbox path helps,
+/// or the bridge added by hand for an endpoint elsewhere.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const CONNECT_PATH_ADVICE: &str = "connect uses the inbox's own endpoint (agent/inbox.sock in the inbox folder): \
+     move the inbox to a shorter path, or run --agent-endpoint with a short directory and add the bridge to your \
+     harness by hand (docs/cli.md, Connecting Claude Code or Codex).";
 
 impl<E: std::error::Error + 'static> From<E> for Failure {
     fn from(e: E) -> Self {
@@ -90,7 +267,15 @@ impl<E: std::error::Error + 'static> From<E> for Failure {
                 _ => Exit::Refused,
             },
         };
-        Self(e.to_string(), exit)
+        let code = match (
+            any.downcast_ref::<AgentError>(),
+            any.downcast_ref::<TransportError>(),
+        ) {
+            (Some(agent), _) => agent_error_code(agent),
+            (_, Some(transport)) => transport_error_code(transport),
+            _ => "other",
+        };
+        Self(e.to_string(), exit, code)
     }
 }
 
@@ -123,6 +308,8 @@ fn fail<T>(text: impl Into<String>) -> Result<T, Failure> {
 pub enum Secret {
     StorePassphrase,
     AccountPassword,
+    /// Asked for only when the relay asks for an invitation (Decision 009, 2a).
+    RegistrationToken,
 }
 
 impl Secret {
@@ -130,12 +317,14 @@ impl Secret {
         match self {
             Self::StorePassphrase => STORE_PASSPHRASE,
             Self::AccountPassword => ACCOUNT_PASSWORD,
+            Self::RegistrationToken => REGISTRATION_TOKEN,
         }
     }
     fn prompt(self) -> &'static str {
         match self {
             Self::StorePassphrase => "Passphrase for your inbox's keys: ",
             Self::AccountPassword => "Relay account password: ",
+            Self::RegistrationToken => "Invitation from the relay's operator (not shown): ",
         }
     }
 }
@@ -155,7 +344,7 @@ pub trait Secrets {
 /// for a secret manager that injects them into this one process.
 pub struct EnvOrTerminal {
     /// What the environment held for each secret, taken out of it at once.
-    injected: [(Secret, Option<Result<String, Failure>>); 2],
+    injected: [(Secret, Option<Result<String, Failure>>); 3],
     /// Never open the terminal: a secret not in the environment fails at once.
     non_interactive: bool,
 }
@@ -189,6 +378,7 @@ impl EnvOrTerminal {
             injected: [
                 (Secret::StorePassphrase, take(Secret::StorePassphrase)),
                 (Secret::AccountPassword, take(Secret::AccountPassword)),
+                (Secret::RegistrationToken, take(Secret::RegistrationToken)),
             ],
             non_interactive: false,
         }
@@ -210,7 +400,7 @@ impl Secrets for EnvOrTerminal {
             .injected
             .iter()
             .find_map(|(kind, injected)| match injected {
-                Some(Err(Failure(why, _))) if *kind == secret => Some(why.clone()),
+                Some(Err(Failure(why, ..))) if *kind == secret => Some(why.clone()),
                 _ => None,
             });
         if let Some(why) = malformed {
@@ -323,27 +513,29 @@ pub const RELAY_CA_FILE: &str = "relay-ca.pem";
 /// fingerprint `config.json` gives. Anything else is refused, never system trust instead.
 pub fn config_relay(dir: &Path, config: &Config) -> Result<crate::relay::Relay, Failure> {
     use crate::relay::{Origin, Relay, Trust};
-    let origin = Origin::parse(&config.relay)
-        .map_err(|why| Failure::refused(format!("config.json's relay is not accepted: {why}")))?;
+    let origin = Origin::parse(&config.relay).map_err(|why| {
+        Failure::refused(format!("config.json's relay is not accepted: {why}"))
+            .code("relay-address-refused")
+    })?;
+    let ca_refused = |text: String| Failure::refused(text).code("relay-ca-refused");
     let trust = match &config.relay_ca_sha256 {
         None => Trust::System,
         Some(text) => {
             let expected = crate::relay::parse_sha256(text)
-                .ok_or_else(|| Failure::refused("config.json's relayCaSha256 is not a SHA-256"))?;
+                .ok_or_else(|| ca_refused("config.json's relayCaSha256 is not a SHA-256".into()))?;
             let pem = std::fs::read(dir.join(RELAY_CA_FILE)).map_err(|e| {
-                Failure::refused(format!(
+                ca_refused(format!(
                     "the pinned relay CA ({RELAY_CA_FILE}) cannot be read ({}); nothing was sent",
                     e.kind()
                 ))
             })?;
-            let (der, sha256) = crate::relay::read_ca(&pem).map_err(|why| {
-                Failure::refused(format!("{RELAY_CA_FILE}: {why}; nothing was sent"))
-            })?;
+            let (der, sha256) = crate::relay::read_ca(&pem)
+                .map_err(|why| ca_refused(format!("{RELAY_CA_FILE}: {why}; nothing was sent")))?;
             if sha256 != expected {
-                return fail(format!(
+                return Err(ca_refused(format!(
                     "{RELAY_CA_FILE} is not the CA config.json pins (SHA-256 {}); nothing was sent",
                     crate::relay::hex(&expected)
-                ));
+                )));
             }
             Trust::Pinned { sha256, der }
         }
@@ -413,11 +605,12 @@ fn binding_decision(
                 Failure::refused("this inbox's relay record cannot be read; nothing was sent")
             })?;
             if recorded != wanted {
-                return fail(format!(
+                return Err(Failure::refused(format!(
                     "config.json names {}, but this inbox's account is on {}; nothing was sent",
                     inert(&wanted.describe()),
                     inert(&recorded.describe())
-                ));
+                ))
+                .code("relay-binding-mismatch"));
             }
             Ok(None)
         }
@@ -426,9 +619,10 @@ fn binding_decision(
             // accepts no other), and it has no trust to choose but the system's.
             let loopback = !relay.origin.https && relay.trust == crate::relay::Trust::System;
             if !loopback {
-                return fail(
+                return Err(Failure::refused(
                     "this inbox has no relay record, and its relay is not this machine's; nothing was sent",
-                );
+                )
+                .code("relay-binding-mismatch"));
             }
             Ok(Some(serde_json::to_vec(&wanted)?))
         }
@@ -632,8 +826,10 @@ pub async fn init_relay(
 
 /// A relay address read strictly, in the system trust mode.
 pub fn system_relay(text: &str) -> Result<crate::relay::Relay, Failure> {
-    let origin = crate::relay::Origin::parse(text)
-        .map_err(|why| Failure::refused(format!("the relay address is not accepted: {why}")))?;
+    let origin = crate::relay::Origin::parse(text).map_err(|why| {
+        Failure::refused(format!("the relay address is not accepted: {why}"))
+            .code("relay-address-refused")
+    })?;
     crate::relay::Relay::new(origin, crate::relay::Trust::System).map_err(Failure::refused)
 }
 
@@ -654,14 +850,22 @@ pub fn confirmed_ca(
     let mut pem = Vec::new();
     std::fs::File::open(file)
         .and_then(|f| f.take(MAX_CA_FILE + 1).read_to_end(&mut pem))
-        .map_err(|e| Failure::refused(format!("the CA file cannot be read ({})", e.kind())))?;
+        .map_err(|e| {
+            Failure::refused(format!("the CA file cannot be read ({})", e.kind()))
+                .code("relay-ca-refused")
+        })?;
     if pem.len() as u64 > MAX_CA_FILE {
-        return fail("the CA file is longer than one certificate can be");
+        return Err(
+            Failure::refused("the CA file is longer than one certificate can be")
+                .code("relay-ca-refused"),
+        );
     }
-    let (der, sha256) = crate::relay::read_ca(&pem).map_err(Failure::refused)?;
+    let (der, sha256) = crate::relay::read_ca(&pem)
+        .map_err(|why| Failure::refused(why).code("relay-ca-refused"))?;
     // Validated as the pinned root it is to be, before it is confirmed or recorded.
-    crate::relay::check_anchor(&der)
-        .map_err(|why| Failure::refused(format!("{why}; nothing was changed")))?;
+    crate::relay::check_anchor(&der).map_err(|why| {
+        Failure::refused(format!("{why}; nothing was changed")).code("relay-ca-refused")
+    })?;
     let shown = crate::relay::hex(&sha256);
     match expected {
         Some(text) => {
@@ -669,9 +873,10 @@ pub fn confirmed_ca(
                 Failure::refused("--relay-ca-sha256 is 64 hex digits (colons allowed)")
             })?;
             if wanted != sha256 {
-                return fail(format!(
+                return Err(Failure::refused(format!(
                     "the CA file's SHA-256 is {shown}, not the one given; nothing was changed"
-                ));
+                ))
+                .code("relay-ca-refused"));
             }
         }
         None if mode.json || mode.non_interactive => {
@@ -709,8 +914,10 @@ pub async fn replace_relay_ca(
     let claimed = Claimed::new(dir, false)?;
     let dir = claimed.dir().to_owned();
     let mut config: Config = read_json(&dir.join("config.json"))?;
-    let origin = crate::relay::Origin::parse(&config.relay)
-        .map_err(|why| Failure::refused(format!("config.json's relay is not accepted: {why}")))?;
+    let origin = crate::relay::Origin::parse(&config.relay).map_err(|why| {
+        Failure::refused(format!("config.json's relay is not accepted: {why}"))
+            .code("relay-address-refused")
+    })?;
     let new = crate::relay::Relay::new(origin, trust).map_err(Failure::refused)?;
     let crate::relay::Trust::Pinned { der, .. } = &new.trust else {
         return fail("relay-ca replace needs a CA");
@@ -849,7 +1056,7 @@ async fn init_with(
         return changed();
     }
     if dir.join("config.json").exists() {
-        return fail("this directory already holds an agent");
+        return Err(Failure::refused("this directory already holds an agent").code("inbox-exists"));
     }
     let passphrase = secrets.get(Secret::StorePassphrase)?;
     let password = secrets.get(Secret::AccountPassword)?;
@@ -859,34 +1066,28 @@ async fn init_with(
         ));
     }
     let anonymous = HttpTransport::for_relay(relay, "")?;
-    let path = format!("{CS}/register");
-    let mut body = json!({
-        "username": user, "password": password, "device_id": device_id,
-        "auth": { "type": "m.login.dummy" },
-    });
-    let registered = match anonymous
-        .call(Method::Post, &path, Some(body.clone()))
-        .await
-    {
-        Ok(answer) => answer,
-        // Some relays tie the dummy stage to a session they hand out first.
-        Err(TransportError::Status {
-            status: 401,
-            body: challenge,
-        }) => {
-            body["auth"]["session"] = challenge["session"].clone();
-            anonymous
-                .call(Method::Post, &path, Some(body))
-                .await
-                .map_err(registration_failure)?
+    let Registered {
+        answer: registered,
+        invitation_sent,
+    } = register_account(&anonymous, user, &password, device_id, secrets).await?;
+    // A refusal of the answer below, after the invitation went out, still says that it
+    // may have been used; the answer's credentials are never used or saved either way.
+    let refuse = |why: &str| -> Failure {
+        if invitation_sent {
+            Failure::refused(format!(
+                "{why}; the invitation may have been used (its operator's list of invitations shows its uses)"
+            ))
+        } else {
+            Failure::refused(why)
         }
-        Err(e) => return Err(registration_failure(e)),
     };
     let (Some(user_id), Some(token)) = (
         registered["user_id"].as_str(),
         registered["access_token"].as_str(),
     ) else {
-        return fail("the relay's answer to the registration is incomplete");
+        return Err(refuse(
+            "the relay's answer to the registration is incomplete",
+        ));
     };
     // The account registered must be the one asked for, on this device, before its token
     // is used or anything about it is saved: the answer must name a user ID whose localpart
@@ -897,7 +1098,9 @@ async fn init_with(
         .ok()
         .is_some_and(|id| id.localpart() == user);
     if !asked || registered["device_id"].as_str() != Some(device_id) {
-        return fail("the relay registered an account or device other than the one asked for");
+        return Err(refuse(
+            "the relay registered an account or device other than the one asked for",
+        ));
     }
     let config = Config {
         relay: relay.origin.base(),
@@ -963,6 +1166,342 @@ pub async fn pair_accept(
     Ok(accepted?)
 }
 
+// ---- registration (Decision 009, 2a) -------------------------------------------------------
+
+const DUMMY_STAGE: &str = "m.login.dummy";
+const TOKEN_STAGE: &str = "m.login.registration_token";
+/// The longest session ID taken from a relay's registration challenge.
+const MAX_SESSION: usize = 255;
+
+/// A relay's user-interactive registration challenge (an HTTP 401), read strictly.
+struct Challenge {
+    session: String,
+    flows: Vec<Vec<String>>,
+    completed: Vec<String>,
+    /// A Matrix error code given with the challenge, if it is one.
+    errcode: Option<String>,
+    /// Whether the answer carried any error at all (`errcode` or `error`, whatever their
+    /// form): a challenge with an error is never clean, even if its code was not kept.
+    has_error: bool,
+}
+
+fn read_challenge(body: &Value) -> Option<Challenge> {
+    let session = body["session"]
+        .as_str()
+        .filter(|s| {
+            (1..=MAX_SESSION).contains(&s.len())
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_.=+/".contains(&b))
+        })?
+        .to_owned();
+    let strings = |v: &Value| -> Option<Vec<String>> {
+        v.as_array()?
+            .iter()
+            .map(|x| x.as_str().map(str::to_owned))
+            .collect()
+    };
+    let flows = body["flows"]
+        .as_array()?
+        .iter()
+        .map(|f| strings(&f["stages"]))
+        .collect::<Option<Vec<_>>>()?;
+    let completed = match &body["completed"] {
+        Value::Null => Vec::new(),
+        v => strings(v)?,
+    };
+    let errcode = body["errcode"]
+        .as_str()
+        .filter(|c| c.len() <= 64 && c.bytes().all(|b| b.is_ascii_uppercase() || b == b'_'))
+        .map(str::to_owned);
+    // By the key's presence: indexing gives Null both for an absent key and for an
+    // explicit null, and an explicit null is still an error field the answer carried.
+    let has_error = body.get("errcode").is_some() || body.get("error").is_some();
+    Some(Challenge {
+        session,
+        flows,
+        completed,
+        errcode,
+        has_error,
+    })
+}
+
+/// How the program will complete a challenge: one flow it supports entirely, or none.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Plan {
+    /// The dummy stage alone, in the relay's session (an open relay).
+    Dummy,
+    /// The invitation, then the dummy stage if the flow has one.
+    Token { then_dummy: bool },
+}
+
+fn choose_flow(c: &Challenge) -> Option<Plan> {
+    let is =
+        |f: &Vec<String>, stages: &[&str]| f.iter().map(String::as_str).eq(stages.iter().copied());
+    if c.flows.iter().any(|f| is(f, &[DUMMY_STAGE])) {
+        Some(Plan::Dummy)
+    } else if c.flows.iter().any(|f| is(f, &[TOKEN_STAGE])) {
+        Some(Plan::Token { then_dummy: false })
+    } else if c.flows.iter().any(|f| is(f, &[TOKEN_STAGE, DUMMY_STAGE])) {
+        Some(Plan::Token { then_dummy: true })
+    } else {
+        None
+    }
+}
+
+/// A stage as it may be shown: fixed text for the stages the Matrix specification names,
+/// and one placeholder for anything else. Nothing the relay sent is ever printed.
+fn stage_name(stage: &str) -> &'static str {
+    match stage {
+        DUMMY_STAGE => "no step (m.login.dummy)",
+        TOKEN_STAGE => "an invitation (m.login.registration_token)",
+        "m.login.recaptcha" => "a captcha",
+        "m.login.email.identity" => "an email address",
+        "m.login.msisdn" => "a phone number",
+        "m.login.terms" => "accepting terms",
+        "m.login.sso" => "single sign-on",
+        _ => "a step the program does not know",
+    }
+}
+
+fn registration_closed(c: Option<&Challenge>) -> Failure {
+    let mut asked: Vec<&'static str> = c
+        .map(|c| c.flows.iter().flatten().map(|s| stage_name(s)).collect())
+        .unwrap_or_default();
+    asked.sort_unstable();
+    asked.dedup();
+    asked.truncate(8);
+    let said = if asked.is_empty() {
+        String::new()
+    } else {
+        format!(" (it asks for: {})", asked.join(", "))
+    };
+    Failure::refused(format!(
+        "this relay does not let the program create an account now{said}: ask its operator for an invitation; nothing was registered"
+    ))
+    .code("registration-closed")
+}
+
+/// The relay's answer did not say whether the account was made.
+fn registration_uncertain() -> Failure {
+    Failure::refused(
+        "the relay's answer did not say whether the account was made, so nothing more was sent: the invitation may have been used (its operator's list of invitations shows its uses)",
+    )
+}
+
+/// A 403 to `register`: registration is closed, unless the relay refuses this address
+/// altogether (its versions answer is a 403 too). A 403 says that access was refused,
+/// not why.
+async fn closed_or_access_refused(anonymous: &HttpTransport) -> Failure {
+    match anonymous
+        .call(Method::Get, "/_matrix/client/versions", None)
+        .await
+    {
+        Err(TransportError::Status { status: 403, .. }) => access_refused(),
+        _ => registration_closed(None),
+    }
+}
+
+fn access_refused() -> Failure {
+    Failure::refused(
+        "the relay refused this address (it may not be open to it yet): ask its operator; nothing was registered",
+    )
+    .code("relay-access-refused")
+}
+
+/// What a registration answered, and whether a request carrying the invitation was sent
+/// (then a refusal of that answer must still say the invitation may have been used).
+#[derive(Debug)]
+struct Registered {
+    answer: Value,
+    invitation_sent: bool,
+}
+
+/// `register`, with the dummy stage first, and an invitation only when the relay asks
+/// for one in a flow the program can complete (Decision 009, 2a): the session, the flows,
+/// the user name, the origin and the trust stay fixed; the name is checked before the
+/// invitation is used; the invitation is sent once, and never again after an unclear
+/// answer.
+async fn register_account(
+    anonymous: &HttpTransport,
+    user: &str,
+    password: &str,
+    device_id: &str,
+    secrets: &mut impl Secrets,
+) -> Result<Registered, Failure> {
+    let path = format!("{CS}/register");
+    let body = |auth: Value| {
+        json!({
+            "username": user, "password": password, "device_id": device_id, "auth": auth,
+        })
+    };
+    let without = |answer: Value| Registered {
+        answer,
+        invitation_sent: false,
+    };
+    let challenge = match anonymous
+        .call(
+            Method::Post,
+            &path,
+            Some(body(json!({ "type": DUMMY_STAGE }))),
+        )
+        .await
+    {
+        Ok(answer) => return Ok(without(answer)),
+        Err(TransportError::Status { status: 403, .. }) => {
+            return Err(closed_or_access_refused(anonymous).await)
+        }
+        Err(TransportError::Status {
+            status: 401,
+            body: answer,
+        }) => read_challenge(&answer).ok_or_else(|| {
+            Failure::refused(
+                "the relay's registration challenge is malformed: nothing was registered",
+            )
+        })?,
+        Err(e) => return Err(registration_failure(e)),
+    };
+    let session = challenge.session.clone();
+    match choose_flow(&challenge) {
+        None => Err(registration_closed(Some(&challenge))),
+        // An open relay that ties the dummy stage to its session.
+        Some(Plan::Dummy) => anonymous
+            .call(
+                Method::Post,
+                &path,
+                Some(body(json!({ "type": DUMMY_STAGE, "session": session }))),
+            )
+            .await
+            .map(without)
+            .map_err(registration_failure),
+        Some(Plan::Token { then_dummy }) => {
+            // The state the relay starts from: only the dummy stage, which was sent, may
+            // already be completed.
+            if challenge.completed.iter().any(|s| s != DUMMY_STAGE) {
+                return Err(registration_uncertain_before());
+            }
+            // The name first, so that a name the relay says is taken does not use the
+            // invitation. This is advice, not a reservation.
+            match anonymous
+                .call(
+                    Method::Get,
+                    &format!("{CS}/register/available?username={}", query_value(user)),
+                    None,
+                )
+                .await
+            {
+                Ok(v) if v["available"] == Value::Bool(true) => {}
+                Err(TransportError::Status { status: 400, body })
+                    if body["errcode"] == "M_USER_IN_USE" =>
+                {
+                    return Err(Failure::refused(
+                        "this user name is already taken on this relay: choose another; the invitation was not used",
+                    )
+                    .code("name-taken"))
+                }
+                _ => {
+                    return fail(
+                        "the relay did not say whether this name is free, so the invitation was not used: try again",
+                    )
+                }
+            }
+            // No request carrying an invitation is sent without one.
+            let token = secrets.get(Secret::RegistrationToken)?;
+            let sent = anonymous
+                .call(
+                    Method::Post,
+                    &path,
+                    Some(body(
+                        json!({ "type": TOKEN_STAGE, "token": token, "session": session }),
+                    )),
+                )
+                .await;
+            drop(token);
+            let sent_ok = |answer: Value| Registered {
+                answer,
+                invitation_sent: true,
+            };
+            let next = match sent {
+                Ok(answer) => return Ok(sent_ok(answer)),
+                Err(TransportError::Status {
+                    status: 401,
+                    body: answer,
+                }) => read_challenge(&answer).ok_or_else(registration_uncertain)?,
+                Err(TransportError::Status { status: 400, body })
+                    if body["errcode"] == "M_USER_IN_USE" =>
+                {
+                    return Err(Failure::refused(
+                        "this user name was taken just now: choose another; the invitation may have been used (its operator can tell)",
+                    )
+                    .code("name-taken"))
+                }
+                Err(_) => return Err(registration_uncertain()),
+            };
+            // The same session and the same flows, and nothing completed but what was
+            // sent.
+            if next.session != session
+                || next.flows != challenge.flows
+                || next
+                    .completed
+                    .iter()
+                    .any(|s| s != DUMMY_STAGE && s != TOKEN_STAGE)
+            {
+                return Err(registration_uncertain());
+            }
+            if !next.completed.iter().any(|s| s == TOKEN_STAGE) {
+                // Refused only when the answer refuses the invitation itself: its stage
+                // left incomplete, with M_FORBIDDEN, which is what the pinned relay gives an
+                // invalid invitation. M_UNAUTHORIZED is a generic authorization error, and a
+                // rate limit or any other error is not a refusal of the invitation either.
+                let refusal = next.errcode.as_deref() == Some("M_FORBIDDEN");
+                return Err(if refusal {
+                    Failure::refused(
+                        "the relay did not accept this invitation (it may be used, expired or revoked): ask its operator for a new one",
+                    )
+                    .code("invitation-refused")
+                } else {
+                    registration_uncertain()
+                });
+            }
+            // The invitation's stage completed: the dummy stage follows only on a clean
+            // challenge. An error beside the completed stage contradicts it.
+            if !then_dummy || next.has_error || next.completed.iter().any(|s| s == DUMMY_STAGE) {
+                return Err(registration_uncertain());
+            }
+            anonymous
+                .call(
+                    Method::Post,
+                    &path,
+                    Some(body(json!({ "type": DUMMY_STAGE, "session": session }))),
+                )
+                .await
+                .map(sent_ok)
+                .map_err(|_| registration_uncertain())
+        }
+    }
+}
+
+/// The relay's challenge was not in a state the program starts from: nothing carrying the
+/// invitation was asked for or sent.
+fn registration_uncertain_before() -> Failure {
+    Failure::refused(
+        "the relay's registration challenge was not in the state this program starts from, so the invitation was not asked for or sent: nothing was registered",
+    )
+}
+
+/// `text` as a URL query value: unreserved characters as they are, every other byte
+/// percent-encoded, so that the name checked is exactly the name registered.
+fn query_value(text: &str) -> String {
+    text.bytes()
+        .map(|b| {
+            if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
+                (b as char).to_string()
+            } else {
+                format!("%{b:02X}")
+            }
+        })
+        .collect()
+}
+
 /// A failed registration, as the owner sees it. A user name the relay already has
 /// (Matrix: HTTP 400 with `M_USER_IN_USE`) is said in words; anything else is reported
 /// as before. Either way it is a refusal, and nothing of the relay's answer is shown.
@@ -970,6 +1509,7 @@ fn registration_failure(e: TransportError) -> Failure {
     match &e {
         TransportError::Status { status: 400, body } if body["errcode"] == "M_USER_IN_USE" => {
             Failure::refused("this user name is already taken on this relay: choose another --user")
+                .code("name-taken")
         }
         _ => e.into(),
     }
@@ -1004,10 +1544,11 @@ pub struct StatusReport {
 /// while `run` does.
 pub async fn status(dir: &Path) -> Result<StatusReport, Failure> {
     if !dir.join("config.json").is_file() {
-        return fail(format!(
+        return Err(Failure::refused(format!(
             "no inbox at {}: create one with init",
             inert(&dir.to_string_lossy())
-        ));
+        ))
+        .code("no-inbox-here"));
     }
     let config: Config = read_json(&dir.join("config.json"))?;
     let pairings = crate::agent::read_pairings(dir)
@@ -1068,6 +1609,11 @@ pub fn status_lines(inbox: &Path, report: &StatusReport) -> Vec<String> {
         ),
         if report.relay_answers {
             format!("status: relay at {} answers", inert(&report.relay))
+        } else if report.relay.starts_with("https://") {
+            format!(
+                "status: relay at {} does not answer: check that it is running and reachable, and that its certificate is valid for this address (with a pinned CA, that it chains to relay-ca.pem)",
+                inert(&report.relay)
+            )
         } else {
             format!(
                 "status: relay at {} does not answer: check that it is running (and, on another machine, your tunnel)",
@@ -1117,6 +1663,12 @@ pub trait SetupChecks {
         relay: &str,
         name: &str,
     ) -> impl std::future::Future<Output = Option<bool>>;
+    /// Whether the relay refuses this address outright (its versions answer is a 403), for
+    /// a relay that did not answer as one (Decision 009, 2c). A 403 says that access was
+    /// refused, not why.
+    fn relay_refuses_access(&mut self, _relay: &str) -> impl std::future::Future<Output = bool> {
+        async { false }
+    }
 }
 
 /// The relay, asked for real: one unauthenticated request each, with a 5-second limit,
@@ -1126,6 +1678,20 @@ pub struct LiveChecks;
 impl SetupChecks for LiveChecks {
     async fn relay_answers(&mut self, relay: &str) -> bool {
         relay_answers(relay).await
+    }
+
+    async fn relay_refuses_access(&mut self, relay: &str) -> bool {
+        let Ok(probe) = HttpTransport::new(relay, "") else {
+            return false;
+        };
+        matches!(
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                probe.call(Method::Get, "/_matrix/client/versions", None),
+            )
+            .await,
+            Ok(Err(TransportError::Status { status: 403, .. }))
+        )
     }
 
     async fn name_free(&mut self, relay: &str, name: &str) -> Option<bool> {
@@ -1167,6 +1733,18 @@ impl Secrets for SetupAnswers {
         Ok(match secret {
             Secret::StorePassphrase => self.passphrase.clone(),
             Secret::AccountPassword => self.password.clone(),
+            // Only when the relay asks for one, at setup's own terminal, hidden.
+            Secret::RegistrationToken => {
+                let typed = prompt_without_echo(secret.prompt()).map_err(|_| {
+                    Failure::secret("no invitation was typed: nothing was registered")
+                })?;
+                if typed.is_empty() {
+                    return Err(Failure::secret(
+                        "no invitation was typed: nothing was registered",
+                    ));
+                }
+                typed
+            }
         })
     }
 }
@@ -1229,7 +1807,7 @@ pub async fn setup_questions(
                     " To see it, run these two lines:\n  cd {word}\n  agent-inbox --dir . status\nTo start another one, run setup again and give a new folder."
                 ));
             }
-            return fail(text);
+            return Err(Failure::refused(text).code("inbox-exists"));
         }
         match std::fs::symlink_metadata(&path) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -1259,7 +1837,7 @@ pub async fn setup_questions(
     for _ in 0..SETUP_TRIES {
         let typed = io
             .ask(&format!(
-                "Relay address (the one your relay, or your tunnel to it, gives you) [{default}] "
+                "Relay address: https://… for a relay with a certificate, or your local relay's or tunnel's http://127.0.0.1 address [{default}] "
             ))
             .map_err(stopped)?;
         let typed = match typed.trim() {
@@ -1268,15 +1846,27 @@ pub async fn setup_questions(
         };
         if let Err(e) = HttpTransport::new(&typed, "") {
             io.say(&format!(
-                "That is not a relay address this inbox can use ({e}). It looks like {default}."
+                "That is not a relay address this inbox can use ({e}). It looks like https://relay.example.org or {default}."
             ));
             continue;
         }
         if !checks.relay_answers(&typed).await {
-            io.say(&format!(
-                "No relay answered at {} within 5 seconds: start it (or your tunnel), then try again.",
-                inert(&typed)
-            ));
+            if checks.relay_refuses_access(&typed).await {
+                io.say(&format!(
+                    "The relay at {} refused this address (it may not be open to it yet): ask its operator, then try again.",
+                    inert(&typed)
+                ));
+            } else if typed.starts_with("https://") {
+                io.say(&format!(
+                    "No relay answered at {} within 5 seconds, or its certificate is not one this machine trusts: check the address, and that the relay is running. A relay with a certificate from a private CA is set up with init --relay-ca (docs/cli.md, A relay over HTTPS).",
+                    inert(&typed)
+                ));
+            } else {
+                io.say(&format!(
+                    "No relay answered at {} within 5 seconds: start it (or your tunnel), then try again.",
+                    inert(&typed)
+                ));
+            }
             continue;
         }
         io.say("  A relay answered.");
@@ -1372,7 +1962,7 @@ pub async fn setup_questions(
 pub fn setup_done_lines(dir: &Path) -> Vec<String> {
     let mut lines = vec![
         format!("setup: done, inbox at {}", inert(&dir.to_string_lossy())),
-        "Its rules.json and facts.json start empty: until you add rules, every request is refused."
+        "Its rules.json and facts.json start empty: until you add rules (rule add), every request is refused."
             .to_owned(),
     ];
     if let Some(word) = shell_word(dir) {
@@ -1493,10 +2083,11 @@ pub fn connect(
         );
     }
     if !dir.join("config.json").is_file() {
-        return fail(format!(
+        return Err(Failure::refused(format!(
             "no inbox in this folder ({}): cd to your inbox's folder, or create one with setup",
             inert(&dir.to_string_lossy())
-        ));
+        ))
+        .code("no-inbox-here"));
     }
     let inbox = std::fs::canonicalize(dir).map_err(|e| {
         Failure::refused(format!(
@@ -1505,9 +2096,11 @@ pub fn connect(
         ))
     })?;
     let socket = crate::endpoint::socket_path(&inbox.join(AGENT_DIR)).map_err(|why| {
-        Failure::refused(format!(
-            "the agent endpoint in this inbox folder does not fit a socket address: {why}"
-        ))
+        endpoint_path_failure(
+            "the agent endpoint in this inbox folder does not fit a socket address",
+            why,
+            CONNECT_PATH_ADVICE,
+        )
     })?;
     let socket_word = shell_word(&socket).ok_or_else(|| {
         Failure::refused("the inbox folder's path cannot be printed as a command safely")
@@ -1560,7 +2153,7 @@ pub fn connect(
             text.push('\n');
             text.push_str(&advice);
         }
-        return fail(text);
+        return Err(Failure::refused(text).code("program-path-refused"));
     }
     let program_word = shell_word(&program).ok_or_else(|| {
         Failure::refused("the program's path cannot be printed as a command safely")
@@ -1670,8 +2263,10 @@ pub fn read_pairing_file(
 ) -> Result<Vec<u8>, Failure> {
     let full = absolute(path, cwd);
     match std::fs::File::open(&full) {
-        Ok(file) => crate::pairfile::read_bounded(file)
-            .map_err(|why| Failure::refused(format!("that is not an {}: {why}", kind.word()))),
+        Ok(file) => crate::pairfile::read_bounded(file).map_err(|why| {
+            Failure::refused(format!("that is not an {}: {why}", kind.word()))
+                .code("pairing-file-invalid")
+        }),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             let folder = full.parent().unwrap_or(cwd);
             let name = full.file_name().map(Path::new).unwrap_or(path);
@@ -1728,10 +2323,11 @@ pub fn check_pairing(
             if matches!(answer.trim(), "y" | "yes") {
                 Ok(PairBasis::CodeMatched)
             } else {
-                fail(format!(
+                Err(Failure::refused(format!(
                     "pair: the codes were not confirmed, so nothing was done with this {}.",
                     kind.word()
                 ))
+                .code("code-mismatch"))
             }
         }
         (true, _) => fail(
@@ -1742,10 +2338,11 @@ pub fn check_pairing(
             kind.word()
         )),
         (false, PairCheck::Code(expected)) if expected == code => Ok(PairBasis::CodeMatched),
-        (false, PairCheck::Code(_)) => fail(format!(
+        (false, PairCheck::Code(_)) => Err(Failure::refused(format!(
             "pair: --code does not match this {}, so nothing was done with it.",
             kind.word()
-        )),
+        ))
+        .code("code-mismatch")),
         (false, PairCheck::TrustChannel) => Ok(PairBasis::TrustedChannel),
     }
 }
@@ -1775,18 +2372,26 @@ pub fn inert_path(path: &Path) -> String {
     inert(&path.to_string_lossy())
 }
 
-/// The block that tells a person how to start `run` for the inbox at `dir` (absolute):
-/// in a second terminal, with its own `cd` line, so that it does not depend on where an
-/// earlier command was typed. Empty when the path cannot be printed as a command.
+/// The steps after pairing, for the inbox at `dir` (absolute): a fact and a rule first
+/// (run has nothing to answer from without them, and reads them only when it starts;
+/// evaluation 008), then run in a second terminal. Each block has its own `cd` line, so
+/// that it does not depend on where an earlier command was typed. Without a path that can
+/// be printed as a command, the same steps in words.
 pub fn run_next(dir: &Path) -> Vec<String> {
     match shell_word(dir) {
         Some(dir) => vec![
-            "Next, open a second terminal, keep it open, and run there:".to_owned(),
+            "Next, to answer this peer's questions, write a fact and a rule; each asks its questions:"
+                .to_owned(),
+            format!("  cd {dir}"),
+            "  agent-inbox --dir . fact add".to_owned(),
+            "  agent-inbox --dir . rule add".to_owned(),
+            "Then open a second terminal, keep it open, and run there:".to_owned(),
             format!("  cd {dir}"),
             "  agent-inbox --dir . run".to_owned(),
         ],
         None => vec![
-            "Next, start run for this inbox in a second terminal, and keep it open.".to_owned(),
+            "Next, to answer this peer's questions, write a fact and a rule (fact add, rule add) for this inbox; then start run in a second terminal, and keep it open."
+                .to_owned(),
         ],
     }
 }
@@ -2007,8 +2612,9 @@ async fn run_with_extras<R: AsyncBufRead + Unpin, W: Write + Clone + 'static>(
     // opened or any secret is asked for.
     if let Some(endpoint) = endpoint {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        crate::endpoint::socket_path(endpoint)
-            .map_err(|e| Failure::refused(format!("the agent endpoint was not started: {e}")))?;
+        crate::endpoint::socket_path(endpoint).map_err(|e| {
+            endpoint_path_failure("the agent endpoint was not started", e, RUN_PATH_ADVICE)
+        })?;
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
             let _ = endpoint;
@@ -3504,6 +4110,17 @@ Usage: agent-inbox setup
   connect claude                  checks run --agent's endpoint and the program's path,
   connect codex --user-wide       then prints the harness's own command to add the
                                   bridge (Codex: user-wide); writes no configuration
+  rule add                        writes a rule (rules.json) by asking, at your
+  fact add                        terminal; a fact (facts.json) the same way. run
+                                  must be stopped; the old file is kept as .bak
+  rules                           the rules, numbered, in words
+  facts                           the facts, numbered: never their text
+  template add                    a template for your AI agent (templates.json), the
+                                  same way
+  templates                       the templates, numbered, each input marked
+  rule remove <n>                 removes rule, fact or template <n> of its listing,
+  fact remove <n>                 after showing it and asking
+  template remove <n>
 
 The passphrase for your inbox's keys and the relay account password are asked for on
 the terminal.
@@ -3524,8 +4141,9 @@ For scripts and agent harnesses:
   sender gave over a channel that authenticates them) or --trust-channel (the file's
   own channel does; nothing is compared).
   A secret manager may put the two secrets into this process's environment as
-  AGENT_INBOX_STORE_PASSPHRASE and AGENT_INBOX_ACCOUNT_PASSWORD. They are not accepted
-  as arguments and are not read from files.
+  AGENT_INBOX_STORE_PASSPHRASE and AGENT_INBOX_ACCOUNT_PASSWORD, and a relay operator's
+  invitation, when the relay asks for one, as AGENT_INBOX_REGISTRATION_TOKEN. They are
+  not accepted as arguments and are not read from files.
   --json              the result as one JSON object on standard output; a failure as
                       one JSON object on standard error (init, pair and run; run's
                       decisions stay on its terminal). This is the owner's own
@@ -3745,6 +4363,105 @@ pub const COMMANDS: &[CliCommand] = &[
         json: &[],
         about: "checks that the inbox's agent endpoint (run --agent) answers, checks the program's path, and prints the harness's own command to add the bridge; writes no harness configuration",
     },
+    CliCommand {
+        path: &["rule", "add"],
+        operand: None,
+        dir: true,
+        endpoint_only: false,
+        options: &[],
+        modes: false,
+        stdin: None,
+        json: &[],
+        about: "writes a rule (rules.json) by asking, at your terminal, which peer may ask what about which project, and what happens to each question; run must be stopped",
+    },
+    CliCommand {
+        path: &["rule", "remove"],
+        operand: Some("<n>"),
+        dir: true,
+        endpoint_only: false,
+        options: &[],
+        modes: false,
+        stdin: None,
+        json: &[],
+        about: "removes rule <n> of the rules listing, after showing it and asking; run must be stopped",
+    },
+    CliCommand {
+        path: &["rules"],
+        operand: None,
+        dir: true,
+        endpoint_only: false,
+        options: &[],
+        modes: false,
+        stdin: None,
+        json: &[],
+        about: "lists rules.json's rules, one numbered line each, in words",
+    },
+    CliCommand {
+        path: &["fact", "add"],
+        operand: None,
+        dir: true,
+        endpoint_only: false,
+        options: &[],
+        modes: false,
+        stdin: None,
+        json: &[],
+        about: "writes a fact (facts.json) by asking, at your terminal, for its project, text, request types, source label and date; run must be stopped",
+    },
+    CliCommand {
+        path: &["fact", "remove"],
+        operand: Some("<n>"),
+        dir: true,
+        endpoint_only: false,
+        options: &[],
+        modes: false,
+        stdin: None,
+        json: &[],
+        about: "removes entry <n> of the facts listing, after showing it and asking; run must be stopped",
+    },
+    CliCommand {
+        path: &["facts"],
+        operand: None,
+        dir: true,
+        endpoint_only: false,
+        options: &[],
+        modes: false,
+        stdin: None,
+        json: &[],
+        about: "lists facts.json's entries, one numbered line each: project, request types, source label and whether checked, never the fact's text",
+    },
+    CliCommand {
+        path: &["template", "add"],
+        operand: None,
+        dir: true,
+        endpoint_only: false,
+        options: &[],
+        modes: false,
+        stdin: None,
+        json: &[],
+        about: "writes a template (templates.json) for your AI agent by asking, at your terminal, for its ID, request type, project, question and the kind of each input; run must be stopped",
+    },
+    CliCommand {
+        path: &["template", "remove"],
+        operand: Some("<n>"),
+        dir: true,
+        endpoint_only: false,
+        options: &[],
+        modes: false,
+        stdin: None,
+        json: &[],
+        about: "removes entry <n> of the templates listing, after showing it and asking; run must be stopped",
+    },
+    CliCommand {
+        path: &["templates"],
+        operand: None,
+        dir: true,
+        endpoint_only: false,
+        options: &[],
+        modes: false,
+        stdin: None,
+        json: &[],
+        about: "lists templates.json's entries, one numbered line each, the question with each input marked",
+    },
 ];
 
 /// `bridge`, the MCP bridge an agent harness starts: no `--dir`, no secret.
@@ -3820,7 +4537,7 @@ pub fn help_json() -> Value {
             "options": c.options.iter().filter(|o| here(o.endpoint_only)).map(option).collect::<Vec<_>>(),
             "modes": c.modes,
             "stdin": c.stdin,
-            "json": if c.modes { json!({ "ok": c.json, "error": ["error", "exit"] }) } else { Value::Null },
+            "json": if c.modes { json!({ "ok": c.json, "error": ["error", "exit", "code"] }) } else { Value::Null },
             "about": c.about,
         })
     };
@@ -3873,7 +4590,8 @@ pub fn help_json() -> Value {
             .iter()
             .map(|(code, about)| json!({ "code": code, "about": about }))
             .collect::<Vec<_>>(),
-        "environment": [STORE_PASSPHRASE, ACCOUNT_PASSWORD],
+        "environment": [STORE_PASSPHRASE, ACCOUNT_PASSWORD, REGISTRATION_TOKEN],
+        "usage": usage_codes(),
     })
 }
 
@@ -3932,6 +4650,18 @@ pub enum Invocation {
     },
     Status,
     Setup,
+    /// `rule add`, `rule remove <n>`, `rules`, `fact add`, `fact remove <n>`, `facts`
+    /// (Decision 007).
+    RuleAdd,
+    RuleRemove(String),
+    Rules,
+    FactAdd,
+    FactRemove(String),
+    Facts,
+    /// `template add`, `template remove <n>`, `templates` (Decision 007, PR 2).
+    TemplateAdd,
+    TemplateRemove(String),
+    Templates,
 }
 
 /// Parses the arguments after the program name. Anything that looks like a secret on
@@ -4130,6 +4860,26 @@ pub fn parse(args: &[String]) -> Result<(PathBuf, Invocation, Mode), Failure> {
                 user_wide: take("--user-wide").is_some(),
             }
         }
+        ["rule", "add"] => Invocation::RuleAdd,
+        ["fact", "add"] => Invocation::FactAdd,
+        ["rules"] => Invocation::Rules,
+        ["facts"] => Invocation::Facts,
+        ["template", "add"] => Invocation::TemplateAdd,
+        ["templates"] => Invocation::Templates,
+        [noun @ ("rule" | "fact" | "template"), "remove"] => {
+            let n = operand
+                .as_deref()
+                .and_then(Path::to_str)
+                .ok_or_else(|| {
+                    Failure::refused(format!("{noun} remove needs the number of a {noun}"))
+                })?
+                .to_owned();
+            match *noun {
+                "rule" => Invocation::RuleRemove(n),
+                "fact" => Invocation::FactRemove(n),
+                _ => Invocation::TemplateRemove(n),
+            }
+        }
         _ => return fail("unknown command"),
     };
     if !options.is_empty() {
@@ -4145,6 +4895,45 @@ mod tests {
     /// connect's advice for a refused program path (evaluation 007): install a private copy,
     /// made private first; once it is that copy, take group/other write off the part that
     /// failed; never an install of the copy onto itself; nothing for what chmod cannot fix.
+    /// connect in an inbox whose own endpoint path would not fit: the typed code, and
+    /// connect's way out (a shorter inbox path, or the bridge by hand), never run's.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn connect_says_its_own_way_out_of_a_long_path() {
+        let deep = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("connect-long-{}", std::process::id()))
+            .join("d".repeat(110));
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::write(deep.join("config.json"), b"{}").unwrap();
+        // SAFETY: getuid cannot fail and has no preconditions.
+        let me = unsafe { libc::getuid() };
+        let refused = connect(&deep, "claude", false, Path::new("/nonexistent"), me).unwrap_err();
+        assert_eq!(refused.2, "agent-endpoint-path-too-long", "{}", refused.0);
+        assert!(
+            refused.0.contains("move the inbox to a shorter path"),
+            "{}",
+            refused.0
+        );
+        assert!(
+            refused.0.contains("add the bridge to your harness by hand"),
+            "{}",
+            refused.0
+        );
+        assert!(
+            !refused.0.contains("instead of --agent"),
+            "run's advice: {}",
+            refused.0
+        );
+        assert!(
+            !refused.0.contains("dddddddd"),
+            "the path was repeated: {}",
+            refused.0
+        );
+        std::fs::remove_dir_all(deep.parent().unwrap()).unwrap();
+    }
+
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn connect_advice_never_loops() {
@@ -4359,6 +5148,77 @@ mod tests {
         std::fs::remove_dir_all(&root).unwrap();
     }
 
+    /// The usage codes (Decision 005): the committed `docs/spec/v0.1/usage-codes.json` is
+    /// exactly what the program says; codes are unique kebab-case, `other` is last; the
+    /// typed agent errors map to their codes, never by their text.
+    #[test]
+    fn the_usage_codes_are_one_list() {
+        let file: Value =
+            serde_json::from_str(include_str!("../docs/spec/v0.1/usage-codes.json")).unwrap();
+        assert_eq!(file, usage_codes());
+        let codes: Vec<&str> = ERROR_CODES.iter().map(|(c, _)| *c).collect();
+        let mut unique = codes.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(unique.len(), codes.len());
+        assert_eq!(codes.last(), Some(&"other"));
+        for code in &codes {
+            assert!(
+                code.bytes().all(|b| b.is_ascii_lowercase() || b == b'-'),
+                "{code}"
+            );
+        }
+        for (e, code) in [
+            (AgentError::StorePassphrase, "store-passphrase-wrong"),
+            (AgentError::StoreBusy, "store-in-use"),
+            (AgentError::UnknownInvite, "invite-used"),
+            (AgentError::InviteExpired, "invite-expired"),
+            (AgentError::InvalidPairingInput("x"), "pairing-file-invalid"),
+            (AgentError::PairingNotActive, "pairing-not-active"),
+            (
+                AgentError::Transport(TransportError::Unreachable("x".into())),
+                "relay-unreachable",
+            ),
+            (
+                AgentError::Transport(TransportError::NotJson),
+                "relay-not-a-relay",
+            ),
+            (AgentError::NoStore, "no-inbox-here"),
+            (AgentError::StoreUnsafe("synthetic".into()), "store-unsafe"),
+            // Local-state text that reads like a store refusal is still not one.
+            (
+                AgentError::State("there is no agent in this directory; must be mode 700".into()),
+                "other",
+            ),
+            (AgentError::Halted, "other"),
+        ] {
+            let failure: Failure = e.into();
+            assert_eq!(failure.2, code, "{}", failure.0);
+            assert!(codes.contains(&failure.2));
+        }
+        // The store directory's own refusal, as Claimed::new words it.
+        let dir = std::env::temp_dir().join(format!("aip-codes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o770)).unwrap();
+        }
+        let refused: Failure = crate::agent::Claimed::new(&dir, false)
+            .err()
+            .unwrap()
+            .into();
+        assert_eq!(refused.2, "store-unsafe", "{}", refused.0);
+        std::fs::remove_dir_all(&dir).unwrap();
+        let missing: Failure = crate::agent::Claimed::new(&dir, false)
+            .err()
+            .unwrap()
+            .into();
+        assert_eq!(missing.2, "no-inbox-here", "{}", missing.0);
+        assert_eq!(Failure::refused("x").2, "other");
+        assert_eq!(Failure::secret("x").2, "secret-missing");
+    }
+
     /// The relay binding (Decision 004, 3c): a record and the configured relay must agree
     /// in scheme, host, effective port and trust; a legacy inbox is adopted only on the two
     /// literal loopback forms, from local state; anything else is refused.
@@ -4391,6 +5251,7 @@ mod tests {
         ] {
             let e = binding_decision(Some(&record(&here)), &other).unwrap_err();
             assert!(e.0.contains("nothing was sent"), "{}", e.0);
+            assert_eq!(e.2, "relay-binding-mismatch", "{}", e.0);
         }
         let e = binding_decision(
             Some(&record(&relay("https://relay.example", pinned(1)))),
@@ -4398,6 +5259,7 @@ mod tests {
         )
         .unwrap_err();
         assert!(e.0.contains("pinned CA, SHA-256"), "{}", e.0);
+        assert_eq!(e.2, "relay-binding-mismatch");
         // A record that cannot be read.
         assert!(binding_decision(Some(b"not json"), &here).is_err());
         assert!(binding_decision(
@@ -4444,11 +5306,14 @@ mod tests {
             relay_ca_sha256: sha,
         };
         let good = config(Some(crate::relay::hex(&sha)));
+        // Each refusal of the pinned CA carries relay-ca-refused (Decision 005).
+        let ca_refused = |config: &Config| {
+            let e = config_relay(&dir, config).unwrap_err();
+            assert_eq!(e.2, "relay-ca-refused", "{}", e.0);
+            e.0
+        };
         // Missing.
-        assert!(config_relay(&dir, &good)
-            .unwrap_err()
-            .0
-            .contains("cannot be read"));
+        assert!(ca_refused(&good).contains("cannot be read"));
         // Present and matching.
         std::fs::write(dir.join(RELAY_CA_FILE), &pem).unwrap();
         assert!(matches!(
@@ -4457,18 +5322,43 @@ mod tests {
         ));
         // Another certificate in its place.
         std::fs::write(dir.join(RELAY_CA_FILE), pem_of(&[1, 2, 3])).unwrap();
-        assert!(config_relay(&dir, &good)
-            .unwrap_err()
-            .0
-            .contains("is not the CA config.json pins"));
+        assert!(ca_refused(&good).contains("is not the CA config.json pins"));
         // Not PEM, and two certificates.
         std::fs::write(dir.join(RELAY_CA_FILE), b"junk").unwrap();
-        assert!(config_relay(&dir, &good).is_err());
+        ca_refused(&good);
         std::fs::write(dir.join(RELAY_CA_FILE), format!("{pem}{pem}")).unwrap();
-        assert!(config_relay(&dir, &good).is_err());
+        ca_refused(&good);
         // A fingerprint that is not one; a pin with plain HTTP.
         std::fs::write(dir.join(RELAY_CA_FILE), &pem).unwrap();
-        assert!(config_relay(&dir, &config(Some("abc".into()))).is_err());
+        ca_refused(&config(Some("abc".into())));
+        // An address the grammar refuses: relay-address-refused, here and from the
+        // transport, which refuses it the same way.
+        let mut odd = good.clone();
+        odd.relay = "https://relay.example/path".into();
+        assert_eq!(
+            config_relay(&dir, &odd).unwrap_err().2,
+            "relay-address-refused"
+        );
+        assert_eq!(
+            system_relay("http://10.0.0.1:8008").unwrap_err().2,
+            "relay-address-refused"
+        );
+        let refused: Failure = crate::transport::HttpTransport::new("http://localhost:8008", "t")
+            .err()
+            .unwrap()
+            .into();
+        assert_eq!(refused.2, "relay-address-refused", "{}", refused.0);
+        // A CA file that is not one, or not the fingerprint given, when it is confirmed.
+        std::fs::write(dir.join("junk.pem"), b"junk").unwrap();
+        let mut never = |_: &str| -> std::io::Result<String> { panic!("asked") };
+        let confirm =
+            |file: &str, sha: &str, never: &mut dyn FnMut(&str) -> std::io::Result<String>| {
+                confirmed_ca(&dir.join(file), Some(sha), Mode::default(), never).unwrap_err()
+            };
+        let e = confirm("junk.pem", &crate::relay::hex(&sha), &mut never);
+        assert_eq!(e.2, "relay-ca-refused", "{}", e.0);
+        let e = confirm(RELAY_CA_FILE, &crate::relay::hex(&[0u8; 32]), &mut never);
+        assert_eq!(e.2, "relay-ca-refused", "{}", e.0);
         let mut http = good.clone();
         http.relay = "http://127.0.0.1:8008".into();
         assert!(config_relay(&dir, &http).is_err());
@@ -5138,7 +6028,11 @@ mod tests {
         assert_eq!(
             run_next(Path::new("/home/a/my inbox")),
             [
-                "Next, open a second terminal, keep it open, and run there:",
+                "Next, to answer this peer's questions, write a fact and a rule; each asks its questions:",
+                "  cd '/home/a/my inbox'",
+                "  agent-inbox --dir . fact add",
+                "  agent-inbox --dir . rule add",
+                "Then open a second terminal, keep it open, and run there:",
                 "  cd '/home/a/my inbox'",
                 "  agent-inbox --dir . run",
             ]
@@ -5261,6 +6155,19 @@ mod tests {
             "status: inbox at /home/a/inbox (user @alice:relay.test)"
         );
         assert!(lines[1].starts_with("status: relay at http://127.0.0.1:8008 does not answer"));
+        assert!(lines[1].contains("your tunnel"), "{}", lines[1]);
+        let over_https = StatusReport {
+            user_id: "@alice:relay.example".into(),
+            relay: "https://relay.example:443".into(),
+            relay_answers: false,
+            pairings: Vec::new(),
+        };
+        let https_line = &status_lines(Path::new("/home/a/inbox"), &over_https)[1];
+        assert!(
+            https_line.contains("its certificate is valid for this address"),
+            "{https_line}"
+        );
+        assert!(!https_line.contains("tunnel"), "{https_line}");
         assert_eq!(lines[2], "status: 1 pairing");
         assert!(lines[3].starts_with("  pairing-0002  @bob"));
         assert!(
@@ -5312,6 +6219,8 @@ mod tests {
     /// The relay as `setup` sees it: whether it answers, and the names it has taken.
     struct Relay {
         answers: bool,
+        /// Whether it refuses this address outright (a 403 to its versions answer).
+        refuses: bool,
         taken: &'static [&'static str],
         /// Names the relay does not answer about.
         unknown: &'static [&'static str],
@@ -5320,6 +6229,9 @@ mod tests {
     impl SetupChecks for Relay {
         async fn relay_answers(&mut self, _: &str) -> bool {
             self.answers
+        }
+        async fn relay_refuses_access(&mut self, _: &str) -> bool {
+            self.refuses
         }
         async fn name_free(&mut self, _: &str, name: &str) -> Option<bool> {
             if self.unknown.contains(&name) {
@@ -5369,6 +6281,7 @@ mod tests {
         ]);
         let mut relay = Relay {
             answers: true,
+            refuses: false,
             taken: &["taken"],
             unknown: &[],
         };
@@ -5420,6 +6333,7 @@ mod tests {
         let mut person = Person::new(&["~/my inbox", "never asked"]);
         let mut relay = Relay {
             answers: true,
+            refuses: false,
             taken: &[],
             unknown: &[],
         };
@@ -5443,6 +6357,7 @@ mod tests {
         let mut person = Person::new(&["", "", "", "", "", ""]);
         let mut silent = Relay {
             answers: false,
+            refuses: false,
             taken: &[],
             unknown: &[],
         };
@@ -5452,6 +6367,25 @@ mod tests {
             .unwrap();
         assert!(e.0.contains("stopped after 5 tries"), "{}", e.0);
         assert!(person.said.iter().any(|l| l.contains("No relay answered")));
+
+        // A relay that refuses this address (Decision 009, 2c): said as such.
+        let mut person = Person::new(&["", "", "", "", "", ""]);
+        let mut refusing = Relay {
+            answers: false,
+            refuses: true,
+            taken: &[],
+            unknown: &[],
+        };
+        let _ = setup_questions(&mut person, &mut refusing, Path::new("/"), Some(&home)).await;
+        assert!(
+            person
+                .said
+                .iter()
+                .any(|l| l.contains("refused this address (it may not be open to it yet)")),
+            "{:?}",
+            person.said
+        );
+        assert!(!person.said.iter().any(|l| l.contains("No relay answered")));
 
         // The end of input.
         let mut person = Person::new(&[""]);
@@ -5472,6 +6406,7 @@ mod tests {
         let mut person = Person::new(&["", "", "carol", "p", "p", "w"]);
         let mut relay = Relay {
             answers: true,
+            refuses: false,
             taken: &[],
             unknown: &["carol"],
         };
@@ -5569,7 +6504,7 @@ mod tests {
             setup_done_lines(Path::new("/home/a/my inbox")),
             [
                 "setup: done, inbox at /home/a/my inbox",
-                "Its rules.json and facts.json start empty: until you add rules, every request is refused.",
+                "Its rules.json and facts.json start empty: until you add rules (rule add), every request is refused.",
                 "Next: invite someone to pair, or accept an invite you received.",
                 "To invite, run these two lines:",
                 "  cd '/home/a/my inbox'",
@@ -5775,7 +6710,7 @@ mod tests {
         );
         assert_eq!(
             help["environment"],
-            json!([STORE_PASSPHRASE, ACCOUNT_PASSWORD])
+            json!([STORE_PASSPHRASE, ACCOUNT_PASSWORD, REGISTRATION_TOKEN])
         );
         // run --json: its loop answers and each listing's fields are the constants the
         // answers are built from (pinned against the answers in the JSON channel's tests).
@@ -6523,6 +7458,7 @@ approve 1
                         ACCOUNT_PASSWORD
                     )))),
                 ),
+                (Secret::RegistrationToken, None),
             ],
             non_interactive: false,
         };
@@ -6530,7 +7466,7 @@ approve 1
             secrets.get(Secret::StorePassphrase).unwrap(),
             "synthetic-passphrase"
         );
-        let Failure(why, _) = secrets.get(Secret::AccountPassword).unwrap_err();
+        let Failure(why, ..) = secrets.get(Secret::AccountPassword).unwrap_err();
         assert!(
             why.contains(ACCOUNT_PASSWORD) && !why.contains("synthetic"),
             "{why}"
@@ -6579,7 +7515,7 @@ approve 1
             "--owner-uid 1000",
             "--socket s --owner-uid root",
         ] {
-            let Err(Failure(why, _)) = parse_bridge(&args(refused)) else {
+            let Err(Failure(why, ..)) = parse_bridge(&args(refused)) else {
                 panic!("{refused} was accepted");
             };
             assert!(!why.contains("SYNTHETIC-SECRET"), "{why}");
@@ -6601,7 +7537,7 @@ approve 1
             "--dir a pair invite --minutes --json",
             "--dir a run --agent-endpoint --json",
         ] {
-            let Failure(message, exit) = parse(&args(line)).unwrap_err();
+            let Failure(message, exit, ..) = parse(&args(line)).unwrap_err();
             assert_eq!(exit, Exit::Refused, "{line}");
             assert!(message.contains("needs a value"), "{line}: {message}");
         }
@@ -6680,7 +7616,7 @@ approve 1
             "--dir a --password synthetic-value run",
             "--dir a run -p",
         ] {
-            let Failure(message, _) = parse(&args(line)).unwrap_err();
+            let Failure(message, ..) = parse(&args(line)).unwrap_err();
             assert!(
                 message.contains("secrets are never given as options"),
                 "{line}"
@@ -6720,6 +7656,517 @@ approve 1
             );
         });
         format!("http://127.0.0.1:{port}")
+    }
+
+    /// A stand-in relay that answers each request in turn with the next (status, body),
+    /// closes every connection after its answer, and stops answering when the list ends
+    /// (the next request gets a dropped connection). Status 0 reads the request and closes
+    /// the connection without an answer. It records each request as
+    /// "METHOD path body".
+    fn scripted_relay(
+        answers: Vec<(u16, serde_json::Value)>,
+    ) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        use std::io::{Read as _, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = seen.clone();
+        std::thread::spawn(move || {
+            for (status, body) in answers {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return;
+                };
+                let mut head = Vec::new();
+                let mut byte = [0u8; 1];
+                while !head.ends_with(b"\r\n\r\n") && stream.read(&mut byte).unwrap_or(0) == 1 {
+                    head.push(byte[0]);
+                }
+                let text = String::from_utf8_lossy(&head).into_owned();
+                let length: usize = text
+                    .to_lowercase()
+                    .lines()
+                    .find_map(|l| l.strip_prefix("content-length:").map(str::to_owned))
+                    .and_then(|n| n.trim().parse().ok())
+                    .unwrap_or(0);
+                let mut rest = vec![0u8; length];
+                let _ = stream.read_exact(&mut rest);
+                let line = text.lines().next().unwrap_or_default().to_owned();
+                let mut parts = line.split(' ');
+                let (method, path) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
+                log.lock().unwrap().push(format!(
+                    "{method} {path} {}",
+                    String::from_utf8_lossy(&rest)
+                ));
+                if status == 0 {
+                    continue;
+                }
+                let reply = body.to_string();
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                    reply.len()
+                );
+            }
+        });
+        (format!("http://127.0.0.1:{port}"), seen)
+    }
+
+    /// Secrets for the registration tests: the invitation, or none, counting the asks.
+    struct Invitation(Option<&'static str>, usize);
+    impl Secrets for Invitation {
+        fn get(&mut self, secret: Secret) -> Result<String, Failure> {
+            assert_eq!(secret, Secret::RegistrationToken);
+            self.1 += 1;
+            self.0
+                .map(str::to_owned)
+                .ok_or_else(|| Failure::secret("no invitation"))
+        }
+    }
+
+    const SYNTHETIC_TOKEN: &str = "synthetic-invitation-0001";
+
+    /// One registration case: its name, the relay's answers in turn, the invitation the
+    /// owner has, the code expected ("ok" for success), the requests the relay should see,
+    /// and how many times the invitation should be asked for.
+    type RegistrationCase = (
+        &'static str,
+        Vec<(u16, serde_json::Value)>,
+        Option<&'static str>,
+        &'static str,
+        usize,
+        usize,
+    );
+    const SYNTHETIC_SESSION: &str = "synthsessionAAAA";
+
+    /// Decision 009, 2a: how register_account meets each answer a relay can give.
+    #[tokio::test]
+    async fn registration_by_invitation_meets_every_answer() {
+        let token_flow = |stages: serde_json::Value| json!({ "flows": [{ "stages": stages }], "session": SYNTHETIC_SESSION });
+        let challenge = || token_flow(json!([TOKEN_STAGE]));
+        let free = || (200, json!({ "available": true }));
+        let made = || {
+            (
+                200,
+                json!({ "user_id": "@alice:relay.test", "access_token": "t", "device_id": "DEV" }),
+            )
+        };
+        // (case, answers, invitation, expected code or "ok", expected requests, asks)
+        let cases: Vec<RegistrationCase> = vec![
+            (
+                "token",
+                vec![(401, challenge()), free(), made()],
+                Some(SYNTHETIC_TOKEN),
+                "ok",
+                3,
+                1,
+            ),
+            (
+                "token then dummy",
+                vec![
+                    (401, token_flow(json!([TOKEN_STAGE, DUMMY_STAGE]))),
+                    free(),
+                    (
+                        401,
+                        json!({ "flows": [{ "stages": [TOKEN_STAGE, DUMMY_STAGE] }], "completed": [TOKEN_STAGE], "session": SYNTHETIC_SESSION }),
+                    ),
+                    made(),
+                ],
+                Some(SYNTHETIC_TOKEN),
+                "ok",
+                4,
+                1,
+            ),
+            (
+                "open, with a session",
+                vec![
+                    (
+                        401,
+                        json!({ "flows": [{ "stages": [DUMMY_STAGE] }], "session": SYNTHETIC_SESSION }),
+                    ),
+                    made(),
+                ],
+                None,
+                "ok",
+                2,
+                0,
+            ),
+            (
+                "token with terms",
+                vec![(401, token_flow(json!([TOKEN_STAGE, "m.login.terms"])))],
+                Some(SYNTHETIC_TOKEN),
+                "registration-closed",
+                1,
+                0,
+            ),
+            (
+                "closed",
+                vec![
+                    (403, json!({ "errcode": "M_FORBIDDEN" })),
+                    (200, json!({ "versions": ["v1.11"] })),
+                ],
+                None,
+                "registration-closed",
+                2,
+                0,
+            ),
+            (
+                "access refused",
+                vec![(403, json!({})), (403, json!({}))],
+                None,
+                "relay-access-refused",
+                2,
+                0,
+            ),
+            (
+                "refused token",
+                vec![
+                    (401, challenge()),
+                    free(),
+                    (
+                        401,
+                        json!({ "flows": [{ "stages": [TOKEN_STAGE] }], "session": SYNTHETIC_SESSION, "errcode": "M_FORBIDDEN", "error": "Invalid registration token." }),
+                    ),
+                ],
+                Some(SYNTHETIC_TOKEN),
+                "invitation-refused",
+                3,
+                1,
+            ),
+            (
+                "generic 401 after the token",
+                vec![
+                    (401, challenge()),
+                    free(),
+                    (
+                        401,
+                        json!({ "flows": [{ "stages": [TOKEN_STAGE] }], "session": SYNTHETIC_SESSION }),
+                    ),
+                ],
+                Some(SYNTHETIC_TOKEN),
+                "other",
+                3,
+                1,
+            ),
+            (
+                "changed session",
+                vec![
+                    (401, challenge()),
+                    free(),
+                    (
+                        401,
+                        json!({ "flows": [{ "stages": [TOKEN_STAGE] }], "session": "othersession", "errcode": "M_FORBIDDEN" }),
+                    ),
+                ],
+                Some(SYNTHETIC_TOKEN),
+                "other",
+                3,
+                1,
+            ),
+            (
+                "malformed session",
+                vec![(
+                    401,
+                    json!({ "flows": [{ "stages": [TOKEN_STAGE] }], "session": "bad session\n" }),
+                )],
+                Some(SYNTHETIC_TOKEN),
+                "other",
+                1,
+                0,
+            ),
+            (
+                "a stage completed that was not sent",
+                vec![
+                    (401, challenge()),
+                    free(),
+                    (
+                        401,
+                        json!({ "flows": [{ "stages": [TOKEN_STAGE] }], "completed": ["m.login.terms"], "session": SYNTHETIC_SESSION }),
+                    ),
+                ],
+                Some(SYNTHETIC_TOKEN),
+                "other",
+                3,
+                1,
+            ),
+            (
+                "a stage completed before anything was sent",
+                vec![(
+                    401,
+                    json!({ "flows": [{ "stages": [TOKEN_STAGE] }], "completed": [TOKEN_STAGE], "session": SYNTHETIC_SESSION }),
+                )],
+                Some(SYNTHETIC_TOKEN),
+                "other",
+                1,
+                0,
+            ),
+            (
+                "a changed flow after the token",
+                vec![
+                    (401, challenge()),
+                    free(),
+                    (
+                        401,
+                        json!({ "flows": [{ "stages": [TOKEN_STAGE, "m.login.terms"] }], "session": SYNTHETIC_SESSION, "errcode": "M_FORBIDDEN" }),
+                    ),
+                ],
+                Some(SYNTHETIC_TOKEN),
+                "other",
+                3,
+                1,
+            ),
+            (
+                "a generic M_UNAUTHORIZED on the token's stage",
+                vec![
+                    (401, challenge()),
+                    free(),
+                    (
+                        401,
+                        json!({ "flows": [{ "stages": [TOKEN_STAGE] }], "session": SYNTHETIC_SESSION, "errcode": "M_UNAUTHORIZED" }),
+                    ),
+                ],
+                Some(SYNTHETIC_TOKEN),
+                "other",
+                3,
+                1,
+            ),
+            (
+                "token completed beside a discarded error code, before the dummy stage",
+                vec![
+                    (401, token_flow(json!([TOKEN_STAGE, DUMMY_STAGE]))),
+                    free(),
+                    (
+                        401,
+                        json!({ "flows": [{ "stages": [TOKEN_STAGE, DUMMY_STAGE] }], "completed": [TOKEN_STAGE], "session": SYNTHETIC_SESSION, "errcode": "com.example.synthetic_error" }),
+                    ),
+                    // Answered if a dummy request were sent: it must not be.
+                    made(),
+                ],
+                Some(SYNTHETIC_TOKEN),
+                "other",
+                3,
+                1,
+            ),
+            (
+                "token completed beside an explicit null error code, before the dummy stage",
+                vec![
+                    (401, token_flow(json!([TOKEN_STAGE, DUMMY_STAGE]))),
+                    free(),
+                    (
+                        401,
+                        json!({ "flows": [{ "stages": [TOKEN_STAGE, DUMMY_STAGE] }], "completed": [TOKEN_STAGE], "session": SYNTHETIC_SESSION, "errcode": null }),
+                    ),
+                    made(),
+                ],
+                Some(SYNTHETIC_TOKEN),
+                "other",
+                3,
+                1,
+            ),
+            (
+                "token completed beside an error with no code, before the dummy stage",
+                vec![
+                    (401, token_flow(json!([TOKEN_STAGE, DUMMY_STAGE]))),
+                    free(),
+                    (
+                        401,
+                        json!({ "flows": [{ "stages": [TOKEN_STAGE, DUMMY_STAGE] }], "completed": [TOKEN_STAGE], "session": SYNTHETIC_SESSION, "error": "synthetic text that is never shown" }),
+                    ),
+                    made(),
+                ],
+                Some(SYNTHETIC_TOKEN),
+                "other",
+                3,
+                1,
+            ),
+            (
+                "token completed beside an error, before the dummy stage",
+                vec![
+                    (401, token_flow(json!([TOKEN_STAGE, DUMMY_STAGE]))),
+                    free(),
+                    (
+                        401,
+                        json!({ "flows": [{ "stages": [TOKEN_STAGE, DUMMY_STAGE] }], "completed": [TOKEN_STAGE], "session": SYNTHETIC_SESSION, "errcode": "M_FORBIDDEN" }),
+                    ),
+                    // Answered if a dummy request were sent: it must not be.
+                    made(),
+                ],
+                Some(SYNTHETIC_TOKEN),
+                "other",
+                3,
+                1,
+            ),
+            (
+                "a rate limit on the token's stage",
+                vec![
+                    (401, challenge()),
+                    free(),
+                    (
+                        401,
+                        json!({ "flows": [{ "stages": [TOKEN_STAGE] }], "session": SYNTHETIC_SESSION, "errcode": "M_LIMIT_EXCEEDED" }),
+                    ),
+                ],
+                Some(SYNTHETIC_TOKEN),
+                "other",
+                3,
+                1,
+            ),
+            (
+                "an opaque stage",
+                vec![(
+                    401,
+                    token_flow(json!([
+                        TOKEN_STAGE,
+                        "opaqueSyntheticSessionShapedValue0001"
+                    ])),
+                )],
+                Some(SYNTHETIC_TOKEN),
+                "registration-closed",
+                1,
+                0,
+            ),
+            (
+                "dropped after the token",
+                vec![(401, challenge()), free(), (0, json!(null))],
+                Some(SYNTHETIC_TOKEN),
+                "other",
+                3,
+                1,
+            ),
+            (
+                "name taken",
+                vec![
+                    (401, challenge()),
+                    (400, json!({ "errcode": "M_USER_IN_USE" })),
+                ],
+                Some(SYNTHETIC_TOKEN),
+                "name-taken",
+                2,
+                0,
+            ),
+            (
+                "no invitation given",
+                vec![(401, challenge()), free()],
+                None,
+                "secret-missing",
+                2,
+                1,
+            ),
+        ];
+        for (case, answers, invitation, expected, requests, asks) in cases {
+            let (url, seen) = scripted_relay(answers);
+            let relay = HttpTransport::new(&url, "").unwrap();
+            let mut secrets = Invitation(invitation, 0);
+            let got = register_account(&relay, "alice", "synthetic-pw", "DEV", &mut secrets).await;
+            let seen = seen.lock().unwrap().clone();
+            match (&got, expected) {
+                (Ok(_), "ok") => {}
+                (Err(Failure(text, _, code)), want) => {
+                    assert_eq!(*code, want, "{case}: {text}");
+                    assert!(
+                        !text.contains(SYNTHETIC_TOKEN) && !text.contains(SYNTHETIC_SESSION),
+                        "{case}: {text}"
+                    );
+                    assert!(
+                        !text.contains("opaqueSyntheticSessionShapedValue0001"),
+                        "{case}: {text}"
+                    );
+                    assert!(
+                        !text.contains("synthetic text that is never shown")
+                            && !text.contains("com.example.synthetic_error"),
+                        "{case}: {text}"
+                    );
+                    if [
+                        "dropped after the token",
+                        "changed session",
+                        "a changed flow after the token",
+                        "a rate limit on the token's stage",
+                        "a generic M_UNAUTHORIZED on the token's stage",
+                        "token completed beside an error, before the dummy stage",
+                        "token completed beside a discarded error code, before the dummy stage",
+                        "token completed beside an error with no code, before the dummy stage",
+                        "token completed beside an explicit null error code, before the dummy stage",
+                    ]
+                    .contains(&case)
+                    {
+                        assert!(text.contains("may have been used"), "{case}: {text}");
+                    }
+                }
+                (other, _) => panic!("{case}: {other:?}"),
+            }
+            // The invitation is asked for and sent at most once, only after the name check,
+            // and only in the request that completes its stage.
+            assert_eq!(secrets.1, asks, "{case}: asks");
+            assert_eq!(seen.len(), requests, "{case}: {seen:?}");
+            let with_token: Vec<usize> = (0..seen.len())
+                .filter(|&i| seen[i].contains(SYNTHETIC_TOKEN))
+                .collect();
+            assert!(with_token.len() <= 1, "{case}: {seen:?}");
+            if let Some(&i) = with_token.first() {
+                assert!(
+                    seen[i].starts_with("POST /_matrix/client/v3/register "),
+                    "{case}"
+                );
+                assert!(
+                    seen[i].contains(SYNTHETIC_SESSION) && seen[i].contains(TOKEN_STAGE),
+                    "{case}"
+                );
+                assert!(
+                    seen[..i]
+                        .iter()
+                        .any(|r| r.starts_with("GET /_matrix/client/v3/register/available")),
+                    "{case}: name not checked first"
+                );
+            }
+        }
+    }
+
+    /// Decision 009: an answer refused after the invitation went out (another account,
+    /// or no device) still says that the invitation may have been used, and its token is
+    /// never used: no configuration is made.
+    #[tokio::test]
+    async fn a_refused_answer_after_an_invitation_says_it_may_be_used() {
+        struct TokenAndTwo;
+        impl Secrets for TokenAndTwo {
+            fn get(&mut self, secret: Secret) -> Result<String, Failure> {
+                Ok(match secret {
+                    Secret::RegistrationToken => SYNTHETIC_TOKEN.into(),
+                    _ => "synthetic-secret".into(),
+                })
+            }
+        }
+        for (answer, what) in [
+            (
+                json!({ "user_id": "@mallory:relay.test", "access_token": "t", "device_id": "DEV" }),
+                "another-user",
+            ),
+            (
+                json!({ "user_id": "@alice:relay.test", "access_token": "t" }),
+                "no-device",
+            ),
+        ] {
+            let dir = std::env::temp_dir()
+                .canonicalize()
+                .unwrap()
+                .join(format!("reg-inv-{what}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let (url, _) = scripted_relay(vec![
+                (
+                    401,
+                    json!({ "flows": [{ "stages": [TOKEN_STAGE] }], "session": SYNTHETIC_SESSION }),
+                ),
+                (200, json!({ "available": true })),
+                (200, answer),
+            ]);
+            let Err(Failure(text, ..)) = init(&dir, &url, "alice", "DEV", &mut TokenAndTwo).await
+            else {
+                panic!("{what}: registered")
+            };
+            assert!(text.contains("may have been used"), "{what}: {text}");
+            assert!(!dir.join("config.json").exists(), "{what}");
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+        assert_eq!(query_value("a b/c?d&e"), "a%20b%2Fc%3Fd%26e");
+        assert_eq!(query_value("alice.bob_1-x~"), "alice.bob_1-x~");
     }
 
     struct TwoSecrets;
@@ -6769,7 +8216,7 @@ approve 1
             let _ = std::fs::remove_dir_all(&dir);
             let relay = one_answer_relay(answer);
             let refused = init(&dir, &relay, "alice", "DEV", &mut TwoSecrets).await;
-            let Err(Failure(text, _)) = refused else {
+            let Err(Failure(text, ..)) = refused else {
                 panic!("{what}: registered")
             };
             assert!(
@@ -6848,7 +8295,7 @@ approve 1
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("facts.json");
         std::fs::write(&path, br#"[{"statement": "Invoice 7 is 120 euros" oops}]"#).unwrap();
-        let Failure(message, _) = read_json::<Value>(&path).unwrap_err();
+        let Failure(message, ..) = read_json::<Value>(&path).unwrap_err();
         std::fs::remove_dir_all(&dir).unwrap();
         assert!(message.contains("facts.json") && message.contains("line 1"));
         assert!(!message.contains("Invoice"), "{message}");
