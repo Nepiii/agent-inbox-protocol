@@ -213,6 +213,9 @@ struct State {
 
 /// The name under which undelivered ciphertext is kept in the encrypted store.
 const OUTGOING: &str = "agent-inbox.outgoing";
+/// The relay this inbox's account is on, with its trust mode (Decision 004): kept with the
+/// store's encrypted values, so only the passphrase's holder can change it.
+const RELAY_BINDING: &str = "agent-inbox.relay-binding";
 /// How long an event that answers no request and carries no deadline of its own waits
 /// for the relay.
 const UNDELIVERED_GRACE: time::Duration = time::Duration::minutes(5);
@@ -543,6 +546,17 @@ impl Claimed {
 pub struct Loaded<T: Transport>(Agent<T>);
 
 impl<T: Transport> Loaded<T> {
+    /// The relay binding the store keeps (Decision 004), as recorded: `None` if there is
+    /// none yet.
+    pub async fn relay_binding(&self) -> Result<Option<Vec<u8>>, AgentError> {
+        self.0.relay_binding().await
+    }
+
+    /// Records the relay binding in the store's encrypted values.
+    pub async fn set_relay_binding(&self, record: Vec<u8>) -> Result<(), AgentError> {
+        self.0.set_relay_binding(record).await
+    }
+
     /// Checks the store's own identity (and publishes it if it is not published yet);
     /// only then is the agent handed out.
     pub async fn start(self, setup_password: Option<&str>) -> Result<Agent<T>, AgentError> {
@@ -582,6 +596,24 @@ pub struct Agent<T: Transport> {
 }
 
 impl<T: Transport> Agent<T> {
+    /// The relay binding the store keeps (Decision 004), if any.
+    pub async fn relay_binding(&self) -> Result<Option<Vec<u8>>, AgentError> {
+        self.machine
+            .store()
+            .get_custom_value(RELAY_BINDING)
+            .await
+            .map_err(crypto_err)
+    }
+
+    /// Records the relay binding in the store's encrypted values.
+    pub async fn set_relay_binding(&self, record: Vec<u8>) -> Result<(), AgentError> {
+        self.machine
+            .store()
+            .set_custom_value(RELAY_BINDING, record)
+            .await
+            .map_err(crypto_err)
+    }
+
     /// Opens (or creates) the agent's local state in `dir`. Device keys live in the
     /// library's SQLite store, encrypted with `passphrase`.
     pub async fn open(
