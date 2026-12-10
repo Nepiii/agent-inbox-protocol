@@ -70,8 +70,10 @@ certificate store. It records each one before making it.
 Nothing is started or reloaded until everything has been staged and checked. A failure at any
 point leaves the running state as it was, and says what failed.
 
-1. **Checks:** the system (Debian 12, x86_64 or aarch64, systemd, nftables); `<name>` resolves
-   to this server's public addresses; ports 443 and 80 are free; the ownership checks above;
+1. **Checks:** the system (Debian 12, x86_64 or aarch64, systemd, nftables); `<name>`
+   resolves, and its addresses are printed (behind a provider's address translation the server
+   cannot see its own public address: the certificate's issuance is what shows the name points
+   here); ports 443 and 80 are free; the ownership checks above;
    and that SSH from `--ssh-from` (default: the address of the current SSH session) will
    still be allowed.
 2. **Stage:** into a new staging directory, owned by root:
@@ -126,7 +128,7 @@ the previous, checked configuration in place.
 | `http.ip_source` | `"rightmost_x_forwarded_for"` | Behind Caddy (which sets it from the direct peer), the sign-in limits count each client's address. |
 | `rate_limiting.login.*` | the defaults | Wrong passwords and sign-ins are limited per account and per address. |
 | `save_unredacted_events` | `false` | It keeps no copy of what a redaction removed. |
-| `max_request_size` | set from the program's largest request, with room to spare | A size limit per request, also enforced at the front. |
+| `max_request_size` | `"10 MiB"`, the lowest the relay accepts (it refuses to start below 10 MB) | The real limit is the front's: 1 MB per request. |
 | `media.url_preview.domain_contains_allowlist`, `domain_explicit_allowlist`, `url_contains_allowlist` | `[]` (their defaults) | No URL preview is ever fetched. |
 | `presence.allow_local`, `allow_incoming`, `allow_outgoing` | `false` | No presence. |
 | `logging.filter` | `"warn"` | Fewer log lines. |

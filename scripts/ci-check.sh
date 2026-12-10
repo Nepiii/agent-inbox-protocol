@@ -35,6 +35,7 @@ python3 -I "$here/aip-gh-review-service-test.py" > /dev/null 2>&1 || { python3 -
 python3 -I "$here/relay-tunnel-test.py" > /dev/null 2>&1 || { python3 -I "$here/relay-tunnel-test.py"; fail=1; }
 # Installing from a release: one exact archive, its provenance, a fresh private folder.
 python3 -I "$here/install-release-test.py" > /dev/null 2>&1 || { python3 -I "$here/install-release-test.py"; fail=1; }
+python3 -I "$here/own-relay-test.py" > /dev/null 2>&1 || { python3 -I "$here/own-relay-test.py"; fail=1; }
 
 # Static analysis (actionlint + shellcheck).
 "$here/static-checks.sh" || fail=1
