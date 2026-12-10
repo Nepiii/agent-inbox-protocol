@@ -70,7 +70,17 @@ certificate store. It records each one before making it.
 Nothing is started or reloaded until everything has been staged and checked. A failure at any
 point leaves the running state as it was, and says what failed.
 
-1. **Checks:** the system (Debian 12, x86_64 or aarch64, systemd, nftables); `<name>`
+1. **Prerequisites,** installed by the operator before anything else, never by the command:
+   `git` (for the clone), `nftables`, `zstd` and `curl`. Debian 12's cloud images lack `git` and
+   `nftables`. Without them the command stops at once, naming the `apt-get install` line, and
+   changes nothing, so the firewall's first state can be recorded before anything changes.
+   **The live firewall, read authoritatively:** the nftables rule set must be readable and
+   valid, and hold no chain attached to the network but this command's own (any policy,
+   with or without rules); the kernel's legacy iptables table lists
+   (`/proc/net/ip_tables_names`, `ip6_tables_names`) must be empty or absent. An inspection
+   that fails, or cannot be parsed, refuses: a tool that cannot look never counts as "nothing
+   there". It is read again just before the firewall is changed.
+   **Checks:** the system (Debian 12, x86_64 or aarch64, systemd); `<name>`
    resolves, and its addresses are printed (behind a provider's address translation the server
    cannot see its own public address: the certificate's issuance is what shows the name points
    here); ports 443 and 80 are free; the ownership checks above;

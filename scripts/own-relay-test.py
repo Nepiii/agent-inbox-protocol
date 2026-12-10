@@ -209,7 +209,7 @@ class Faults(unittest.TestCase):
         text = str(cm.exception)
         self.assertIn(f"{r.ETC} exists and is not this command's", text)
         self.assertIn("a user named aip-relay exists", text)
-        self.assertIn("another firewall table filters input", text)
+        self.assertIn("another firewall chain is attached to the network (inet filter input", text)
         r.at(r.STATE).mkdir(parents=True)
         with self.assertRaises(r.Stop) as cm:
             r.check_conflicts(FakeHost(), r.Manifest())
@@ -222,18 +222,51 @@ class Faults(unittest.TestCase):
         with self.assertRaises(r.Stop):
             host.run(["aip-no-such-program-xyz"])
 
-    def test_conflicts_before_nft_is_installed(self):
-        """The rehearsal's first finding: Debian 12's cloud image has no nft until install adds it."""
+    def test_prerequisites_are_installed_by_the_operator(self):
         orig = r.shutil.which
         self.addCleanup(setattr, r.shutil, "which", orig)
-        r.shutil.which = lambda name: None if name == "nft" else orig(name)
-        host = FakeHost({("nft",): (127, ""), ("iptables-save",): (127, ""), ("id",): (1, "")})
-        r.check_conflicts(host, r.Manifest())  # nothing in the way: no exception
-        host = FakeHost({("nft",): (127, ""), ("id",): (1, ""),
-                         ("iptables-save",): (0, "*filter\n-A INPUT -j DROP\nCOMMIT\n")})
+        r.shutil.which = lambda name: None if name in ("nft", "zstd") else orig(name)
         with self.assertRaises(r.Stop) as cm:
-            r.check_conflicts(host, r.Manifest())
-        self.assertIn("iptables rules exist", str(cm.exception))
+            r.check_prerequisites()
+        self.assertIn("sudo apt-get install nftables zstd", str(cm.exception))
+        self.assertIn("nothing was changed", str(cm.exception))
+
+    def test_the_firewall_read_is_authoritative_and_fails_closed(self):
+        empty = json.dumps({"nftables": [{"metainfo": {"version": "1.0.6"}}]})
+        self.assertEqual(r.firewall_problems(FakeHost({("nft",): (0, empty)})), [], "verified empty")
+        cases = {
+            "read failure": FakeHost({("nft",): (1, "")}),
+            "missing nft": FakeHost({("nft",): (127, "")}),
+            "malformed JSON": FakeHost({("nft",): (0, "{not json")}),
+            "no list": FakeHost({("nft",): (0, json.dumps({"nftables": "x"}))}),
+            "a restrictive policy with no rules": FakeHost({("nft",): (0, json.dumps({"nftables": [
+                {"chain": {"family": "ip", "table": "filter", "name": "INPUT", "hook": "input", "policy": "drop"}}]}))}),
+            "an output filter": FakeHost({("nft",): (0, json.dumps({"nftables": [
+                {"chain": {"family": "inet", "table": "x", "name": "out", "hook": "output", "policy": "accept"}}]}))}),
+        }
+        for label, host in cases.items():
+            with self.subTest(label):
+                self.assertTrue(r.firewall_problems(host), label)
+        ours = json.dumps({"nftables": [{"chain": {"family": "inet", "table": r.NFT_TABLE, "name": "input",
+                                                   "hook": "input", "policy": "drop"}}]})
+        self.assertEqual(r.firewall_problems(FakeHost({("nft",): (0, ours)})), [], "its own table is not a conflict")
+
+    def test_legacy_iptables_tables_in_the_kernel_are_refused(self):
+        empty = json.dumps({"nftables": []})
+        proc = r.at("/proc/net/ip_tables_names")
+        proc.parent.mkdir(parents=True)
+        proc.write_text("")
+        self.assertEqual(r.firewall_problems(FakeHost({("nft",): (0, empty)})), [], "the module loaded, no table")
+        proc.write_text("filter\n")
+        problems = r.firewall_problems(FakeHost({("nft",): (0, empty)}))
+        self.assertTrue(any("legacy iptables tables are loaded (filter" in p for p in problems), problems)
+        proc.chmod(0o000)
+        try:
+            if os.geteuid() != 0:
+                problems = r.firewall_problems(FakeHost({("nft",): (0, empty)}))
+                self.assertTrue(any("could not be read" in p for p in problems), problems)
+        finally:
+            proc.chmod(0o644)
 
     def test_the_rollback_is_armed_and_proven_before_the_new_rules_load(self):
         host = FakeHost({("systemctl", "is-active"): (3, "inactive\n")})
@@ -532,7 +565,7 @@ class Faults(unittest.TestCase):
         r.Manifest().own("paths", r.ACCESS)
         patches = {"check_clone": lambda: "0" * 40, "check_system": lambda h: "aarch64",
                    "check_conflicts": lambda h, m: None, "check_name_resolves": lambda n: ["192.0.2.1"],
-                   "ensure_packages": lambda h, m: None, "ensure_users": lambda h, m: None,
+                   "check_prerequisites": lambda: None, "ensure_users": lambda h, m: None,
                    "ensure_dirs": lambda m: None}
 
         def failing(stage, arch):

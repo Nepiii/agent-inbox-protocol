@@ -795,29 +795,59 @@ def check_conflicts(host: Host, manifest: Manifest) -> None:
     for other in ("ufw", "firewalld"):
         if host.systemctl("is-active", other, check=False).stdout.strip() == "active":
             problems.append(f"{other} is active: one firewall manager at a time")
-    if not shutil.which("nft"):
-        # No nft yet (install adds it): no nftables rules can exist. A legacy iptables rule set
-        # would still be a firewall this command does not manage.
-        legacy = host.run(["iptables-save"], check=False)
-        if legacy.returncode == 0 and re.search(r"^-A ", legacy.stdout, re.M):
-            problems.append("iptables rules exist: this command manages nftables only")
-    ruleset = host.run(["nft", "-j", "list", "ruleset"], check=False)
-    if ruleset.returncode == 0 and ruleset.stdout.strip():
-        try:
-            items = json.loads(ruleset.stdout).get("nftables", [])
-        except ValueError:
-            items = []
-        for item in items:
-            chain = item.get("chain")
-            if chain and chain.get("hook") == "input" and chain.get("table") != NFT_TABLE:
-                problems.append(f"another firewall table filters input ({chain.get('family')} "
-                                f"{chain.get('table')}): this command does not change it")
+    problems += firewall_problems(host)
     listening = host.run(["ss", "-Htln"], check=False).stdout
     for port in (80, 443):
         if re.search(rf"[:\]]{port}\s", listening) and not manifest.owns("units", "aip-relay-front.service"):
             problems.append(f"something already listens on port {port}")
     if problems:
         raise Stop("refused, nothing changed:\n  " + "\n  ".join(problems))
+
+
+PREREQUISITES = {"nft": "nftables", "zstd": "zstd", "curl": "curl", "git": "git"}
+
+
+def check_prerequisites() -> None:
+    """The tools this command needs and never installs itself (Decision 008: the operator
+    installs them, so the firewall's first state can be recorded before anything changes)."""
+    missing = [pkg for tool, pkg in PREREQUISITES.items() if not shutil.which(tool)]
+    if missing:
+        raise Stop("install these first (nothing was changed): sudo apt-get install "
+                   + " ".join(sorted(set(missing))))
+
+
+def firewall_problems(host: Host) -> list[str]:
+    """The live firewall, read authoritatively. Anything unreadable, malformed or not this
+    command's is a problem: a tool that cannot look is never taken as 'nothing there'."""
+    problems = []
+    ruleset = host.run(["nft", "-j", "list", "ruleset"], check=False)
+    if ruleset.returncode != 0:
+        return ["the live nftables rule set could not be read: refused, since it cannot be shown empty"]
+    try:
+        items = json.loads(ruleset.stdout or "{}").get("nftables")
+        if not isinstance(items, list):
+            raise ValueError
+    except (ValueError, AttributeError):
+        return ["the live nftables rule set was not readable JSON: refused"]
+    for item in items:
+        chain = item.get("chain") if isinstance(item, dict) else None
+        if chain and chain.get("hook") and chain.get("table") != NFT_TABLE:
+            problems.append(f"another firewall chain is attached to the network ({chain.get('family')} "
+                            f"{chain.get('table')} {chain.get('name')}, hook {chain.get('hook')}, "
+                            f"policy {chain.get('policy', '?')}): this command does not change it")
+    for proc in ("/proc/net/ip_tables_names", "/proc/net/ip6_tables_names"):
+        p = at(proc)
+        if not p.exists():
+            continue  # the legacy module is not loaded: the kernel holds no legacy table
+        try:
+            names = p.read_text().split()
+        except OSError:
+            problems.append(f"{proc} could not be read: refused")
+            continue
+        if names:
+            problems.append(f"legacy iptables tables are loaded ({', '.join(names)}, {proc}): "
+                            "this command manages nftables only")
+    return problems
 
 
 def check_name_resolves(name: str) -> list[str]:
@@ -872,15 +902,6 @@ def stage_binaries(stage: Path, arch: str) -> None:
     os.chmod(stage / "caddy", 0o755)
     zst.unlink()
     tgz.unlink()
-
-
-def ensure_packages(host: Host, manifest: Manifest) -> None:
-    need = [p for p, tool in (("nftables", "nft"), ("zstd", "zstd")) if not shutil.which(tool)]
-    if need:
-        for p in need:
-            manifest.own("packages", p)
-        host.run(["apt-get", "update"])
-        host.run(["apt-get", "install", "-y", "--no-install-recommends", *need])
 
 
 def ensure_users(host: Host, manifest: Manifest) -> None:
@@ -1168,12 +1189,12 @@ def install(host: Host, args) -> None:
             if access["mode"] == "open":
                 raise Stop("the relay is open: use restrict --allow-from to restrict it")
             access["allow"] = parse_addresses(args.allow_from, "--allow-from")
+    check_prerequisites()
     check_conflicts(host, manifest)
     addresses = check_name_resolves(name)
     check_ssh_session(ssh_from)
     say(f"installing at clone {head}: https://{name} ({', '.join(addresses)}), access {access['mode']}")
     with Lock():
-        ensure_packages(host, manifest)
         ensure_users(host, manifest)
         ensure_dirs(manifest)
         stage = Path(tempfile.mkdtemp(prefix="aip-relay-stage-", dir=at(STATE)))
@@ -1184,6 +1205,9 @@ def install(host: Host, args) -> None:
             nft_bin = shutil.which("nft") or "/usr/sbin/nft"
             files = files_for(name, access, registration, ssh_from, nft_bin)
             validate_staged(host, stage, files)
+            problems = firewall_problems(host)  # read again, just before the live change
+            if problems:
+                raise Stop("refused before the firewall change, nothing applied:\n  " + "\n  ".join(problems))
             apply_firewall(host, files, stage)
             activate(host, manifest, files, stage, binaries=True, access=access)
         finally:
