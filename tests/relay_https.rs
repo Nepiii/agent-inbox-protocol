@@ -156,11 +156,27 @@ fn mint_leaf(dir: &Path, ca: &str, name: &str, section: &str, subject: &str, day
     )
 }
 
-/// The TLS front: its process, its port and its log.
+/// The TLS front: its process, its port and its log. The process belongs to the test that
+/// holds this: it ends when this is dropped.
 struct Front {
-    _process: Running,
+    process: Running,
     port: u16,
     log: PathBuf,
+}
+
+/// Letting go of the front ends it. Its standard input is closed, which is what it waits
+/// for (`tls_front.py`), and it is then waited for, so that nothing of it is left; if it
+/// has not ended by itself it is stopped. A passing test's `Running` does none of this
+/// by itself: most of what tests start ends on its own, and the front never did.
+impl Drop for Front {
+    fn drop(&mut self) {
+        drop(self.process.stdin.take());
+        let end = std::time::Instant::now() + Duration::from_secs(5);
+        while matches!(self.process.child.try_wait(), Ok(None)) && std::time::Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        common::process::stop(&mut self.process.child, Duration::from_secs(5));
+    }
 }
 
 impl Front {
@@ -191,11 +207,7 @@ impl Front {
                     .ok()
             })
             .expect("the TLS front did not start");
-        Front {
-            _process: process,
-            port,
-            log,
-        }
+        Front { process, port, log }
     }
 
     fn origin(&self) -> String {
@@ -478,4 +490,145 @@ async fn a_relay_over_https() {
         .is_err());
     std::thread::sleep(Duration::from_millis(300));
     assert_eq!(count.load(Ordering::SeqCst), 0);
+}
+
+/// Whether the process `pid` still runs: it is there and has not ended. A process that
+/// has ended and was not waited for yet runs nothing.
+fn still_runs(pid: u32) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            .ok()
+            .and_then(|stat| common::spawn_guard::state_in_stat(&stat).map(|s| s != "Z"))
+            .unwrap_or(false)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let out = common::spawn_guard::output(Command::new("ps").args([
+            "-o",
+            "stat=",
+            "-p",
+            &pid.to_string(),
+        ]))
+        .unwrap();
+        let state = String::from_utf8_lossy(&out.stdout);
+        !state.trim().is_empty() && !state.trim().starts_with('Z')
+    }
+}
+
+/// Waits until the process `pid` no longer runs, at most `within`; whether it ended.
+fn ends_within(pid: u32, within: Duration) -> bool {
+    let end = std::time::Instant::now() + within;
+    while still_runs(pid) {
+        if std::time::Instant::now() >= end {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    true
+}
+
+/// A front of its own in `root`, with a synthetic certificate made there: it answers
+/// every request with a redirect, so it needs no relay.
+fn a_front_alone(root: &Path) -> Front {
+    std::fs::write(root.join("openssl.cnf"), OPENSSL_CONFIG).unwrap();
+    mint_ca(root, "ca1");
+    assert!(mint_leaf(
+        root,
+        "ca1",
+        "ip",
+        "ip",
+        "/CN=synthetic relay",
+        "3"
+    ));
+    Front::start(root, "ip", "redirect", "https://127.0.0.1:9/")
+}
+
+/// The TLS front is a process of its test: when the test lets go of it, it is gone.
+/// (Every passing run used to leave its fronts running for good.)
+#[test]
+fn a_front_is_gone_when_its_test_lets_go_of_it() {
+    let root = scratch("https-front-let-go");
+    let front = a_front_alone(&root);
+    let pid = front.process.child.id();
+    assert!(still_runs(pid), "the front is not running");
+    drop(front);
+    assert!(!still_runs(pid), "the front outlived its test");
+}
+
+/// The folder with the certificates, for the process that the next test starts and kills.
+const FRONT_HOLDER: &str = "AIP_TEST_FRONT_HOLDER";
+
+/// A test process that is killed lets go of nothing. Its front ends by itself all the
+/// same: it watches its standard input, whose other end only that test process held.
+/// The process killed here is this test binary again, running the helper below alone.
+#[test]
+fn a_front_does_not_outlive_a_test_process_that_is_killed() {
+    use std::io::BufRead as _;
+    let root = scratch("https-front-killed");
+    std::fs::write(root.join("openssl.cnf"), OPENSSL_CONFIG).unwrap();
+    mint_ca(&root, "ca1");
+    assert!(mint_leaf(
+        &root,
+        "ca1",
+        "ip",
+        "ip",
+        "/CN=synthetic relay",
+        "3"
+    ));
+    let mut holder = common::spawn_guard::spawn(
+        Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "holds_a_front_until_it_is_killed", "--nocapture"])
+            .env(FRONT_HOLDER, &root)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null()),
+    )
+    .unwrap();
+    // The helper says which process its front is; it is waited for at most a minute.
+    let (said, heard) = std::sync::mpsc::channel();
+    let output = holder.stdout.take().unwrap();
+    std::thread::spawn(move || {
+        for line in std::io::BufReader::new(output)
+            .lines()
+            .map_while(Result::ok)
+        {
+            if let Some(pid) = line.strip_prefix("front ") {
+                let _ = said.send(pid.trim().parse::<u32>().ok());
+                return;
+            }
+        }
+        let _ = said.send(None);
+    });
+    let pid = heard.recv_timeout(Duration::from_secs(60)).ok().flatten();
+    let Some(pid) = pid else {
+        let _ = holder.kill();
+        let _ = holder.wait();
+        panic!("the helper did not start a front");
+    };
+    assert!(still_runs(pid), "the front is not running");
+    // Killed outright: nothing in it runs again, no drop and no handler.
+    holder.kill().unwrap();
+    holder.wait().unwrap();
+    let ended = ends_within(pid, Duration::from_secs(20));
+    if !ended {
+        // So that this test, failing, leaves nothing running: that one process, by its ID.
+        let _ = common::spawn_guard::status(Command::new("kill").args(["-KILL", &pid.to_string()]));
+    }
+    assert!(ended, "the front outlived the test process that started it");
+}
+
+/// Not a test of its own: the process that the test above starts and kills. In any other
+/// run it has nothing to do. Started by that test, it starts a front with the certificates
+/// the test made, says which process the front is, and waits to be killed.
+#[test]
+fn holds_a_front_until_it_is_killed() {
+    let Some(root) = std::env::var_os(FRONT_HOLDER) else {
+        return;
+    };
+    let front = Front::start(Path::new(&root), "ip", "redirect", "https://127.0.0.1:9/");
+    println!("front {}", front.process.child.id());
+    loop {
+        std::thread::sleep(Duration::from_secs(60));
+    }
 }

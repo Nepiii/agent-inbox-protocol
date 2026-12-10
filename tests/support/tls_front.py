@@ -11,6 +11,10 @@ to <log-file>: 'handshake-failed' when the TLS handshake did not complete, or 'r
 with the number of application bytes the client sent after the handshake. So a test can
 show that a refused certificate let no HTTP request through. Loopback only; synthetic
 data only.
+
+It ends when its standard input ends. The test that starts it holds the other end, so the
+front never outlives its test: not when the test lets go of it, and not when the test
+process is gone without doing so (killed, or timed out).
 """
 import os
 import socket
@@ -85,7 +89,18 @@ def serve(raw, context):
             pass
 
 
+def end_with_the_test():
+    """Reads standard input to its end, then ends the whole process at once."""
+    try:
+        while sys.stdin.buffer.read(4096):
+            pass
+    except OSError:
+        pass
+    os._exit(0)
+
+
 def main():
+    threading.Thread(target=end_with_the_test, daemon=True).start()
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.minimum_version = ssl.TLSVersion.TLSv1_2
     context.load_cert_chain(cert, key)
