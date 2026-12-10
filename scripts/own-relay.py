@@ -165,7 +165,9 @@ def render_caddyfile(name: str, access: dict, internal_tls: bool = False) -> str
     if access["mode"] == "restricted":
         peers = " ".join(access["allow"])
         matcher = f"\t@outsider not remote_ip {peers}\n"
-        gate = "\t\trespond @outsider 403\n"
+        # A Matrix-style refusal, so a client reads it as one (the program: relay-access-refused).
+        gate = ("\t\theader @outsider Content-Type application/json\n"
+                "\t\trespond @outsider `{\"errcode\":\"M_FORBIDDEN\",\"error\":\"This relay is not open to this address.\"}` 403\n")
     else:
         matcher = gate = ""
     return (

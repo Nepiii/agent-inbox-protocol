@@ -59,8 +59,9 @@ class Rendering(unittest.TestCase):
     def test_front_restricted_and_open(self):
         restricted = r.render_caddyfile("relay.example.org", {"mode": "restricted", "allow": ["192.0.2.7/32"]})
         self.assertIn("@outsider not remote_ip 192.0.2.7/32", restricted)
-        self.assertIn("respond @outsider 403", restricted)
-        self.assertLess(restricted.index("respond @outsider 403"), restricted.index("reverse_proxy @client"))
+        self.assertIn('"errcode":"M_FORBIDDEN"', restricted)
+        self.assertIn("header @outsider Content-Type application/json", restricted)
+        self.assertLess(restricted.index("respond @outsider"), restricted.index("reverse_proxy @client"))
         self.assertIn("route {", restricted)
         self.assertNotIn("client_ip", restricted)
         self.assertNotIn("trusted_proxies", restricted)
@@ -1096,7 +1097,9 @@ class RealFront(unittest.TestCase):
 
     def test_restricted_refuses_an_unlisted_peer_whatever_its_headers(self):
         get = self.run_front({"mode": "restricted", "allow": ["192.0.2.7/32"]})
-        self.assertEqual(get("/_matrix/client/versions")[0], 403)
+        code, body = get("/_matrix/client/versions")
+        self.assertEqual(code, 403)
+        self.assertEqual(json.loads(body)["errcode"], "M_FORBIDDEN", "a Matrix-style refusal a client can read")
         code, _ = get("/_matrix/client/versions", headers={"X-Forwarded-For": "192.0.2.7"})
         self.assertEqual(code, 403, "a client's own X-Forwarded-For does not widen access")
 
