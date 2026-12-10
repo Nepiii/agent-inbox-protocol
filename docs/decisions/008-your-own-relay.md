@@ -224,20 +224,33 @@ same check. Neither removes `stopped`.
 
 ### Admin operations
 
-An admin operation writes `incomplete` before stopping the relay, runs the relay's console in
-a **separate, private** maintenance process, never through the production unit, and removes
-`incomplete` only after the relay is back and `status` passes. A failed or interrupted admin
-operation therefore leaves the relay stopped, by the same interlock.
+The same order as activation: change while down, check offline, commit, start, check live.
+1. **Mark:** write and sync `incomplete`, then stop the relay through its unit.
+2. **Change, offline:** run the relay's console in a **separate, private** maintenance process,
+   never through the production unit, which refuses all connections. Type the admin command,
+   then `server shutdown`. A failed command, or a console that does not shut down cleanly,
+   ends the operation here: `incomplete` stays, and the relay stays down.
+3. **Commit:** remove `incomplete`.
+4. **Start and check live:** if `stopped` is absent, start the relay through its unit and run
+   `status`. If `status` fails, write `incomplete` again and stop the relay. If `stopped` is
+   present, the relay is not started: the operation ends after step 3, with the relay still
+   stopped.
+
+On a stopped relay, an admin operation therefore uses only the offline steps, and leaves
+`stopped` as it was.
 
 ### What each failure leaves
 
-| Failure | What is left |
+A start condition keeps a unit from starting; it does not stop one that is already running.
+So the commit (the marker's removal) is the boundary:
+
+| When it fails or is interrupted | What is left |
 |---|---|
-| A check, download, checksum or staged validation fails | The previous configuration, running as it was (or stopped, if it was). Nothing was moved, and no marker was written. |
-| The firewall change is not confirmed from a new SSH session | The previous firewall rules, restored automatically; the rest as before. |
-| Anything fails after `incomplete` is written, or the command is killed then | **Both services down, and systemd will not start them** (`incomplete`). `install` or `rollback` recovers. |
-| An admin operation fails or is interrupted | The same: the relay down until `install`, `rollback` or a successful admin rerun. |
-| A reboot at any of these points | The same state as before the reboot: the markers persist. |
+| A check, download, checksum or staged validation, before anything is marked | The previous configuration, running as it was (or stopped, if it was). Nothing was moved, and no marker was written. |
+| The firewall change, not confirmed from a new SSH session | The previous firewall rules, restored automatically; the rest as before. |
+| After `incomplete` is written and before the commit (an activation or an admin operation, or the command killed then) | Both services down, and systemd will not start them. `install`, `rollback` or a successful rerun recovers. |
+| After the commit, while starting or running `status` | The units are started by then. The command writes `incomplete` again and stops both; if it is killed before it can, the services keep running the configuration that passed the offline checks, and the next `status` reports the unconfirmed start. |
+| A reboot at any of these points | The markers persist, so the same state as above. |
 
 In every case the stored access mode is unchanged, and a restricted relay is never left open.
 
@@ -328,11 +341,14 @@ receipts reviewed by review-security:
 13. **`stop`:** an established connection ends and a new one is refused. The stop holds across
     a reboot, an `install`, an admin command and a direct `systemctl start` of either unit;
     only `start` brings it back.
-14. **Failures:** the command killed (SIGKILL) after `incomplete` is written, during an
-    activation and during an admin operation, then the server rebooted: neither service runs,
-    a direct `systemctl start` is refused by the condition, the access mode is unchanged, and
-    `install` (or `rollback`) recovers to a checked, committed state.
-15. **Teardown:**
+14. **Failures:** the command killed (SIGKILL) after `incomplete` is written and before the
+    commit, during an activation and during an admin operation, then the server rebooted:
+    neither service runs, a direct `systemctl start` is refused by the condition, the access
+    mode is unchanged, and `install` (or `rollback`) recovers to a checked, committed state.
+15. **Admin operations:** one normal `invite` on a running relay, through the restart and the
+    live check; the same on a stopped relay, which stays stopped; and an interruption at the
+    commit boundary, before and after the marker's removal, each leaving what the table says.
+16. **Teardown:**
     - after a partial install (stopped on purpose), `teardown` or a new `install` clears
       exactly what the manifest lists;
     - a full `teardown` leaves no service, user, unit, file, table, certificate or journal file
