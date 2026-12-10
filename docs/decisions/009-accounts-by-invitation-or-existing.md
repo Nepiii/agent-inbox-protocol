@@ -1,8 +1,10 @@
 # Decision 009: an account by invitation, or one that already exists
 
-Status: **proposed**. Design before code, for review by review-security (where account
-credentials and tokens go, and what an inbox may do to an account it did not make) and the
-Product Lead. Issues #198 and #199; follows Decisions 004 and 008. Synthetic data only.
+Status: **accepted** (2026-12-10). review-security's design GO and the Product Lead's
+agreement for PR 1 (registration by invitation, and the refusals; implemented in #206). PR 2
+(an existing account) follows its device-inventory correction (2b), for review-security's
+confirmation before code. Issues #198 and #199; follows Decisions 004 and 008. Synthetic
+data only.
 
 ## 1. The problem
 
