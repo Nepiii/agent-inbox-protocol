@@ -248,7 +248,8 @@ stop it.
   `relay-ca replace` gives `relayCaSha256`; `pair invite` gives `invite`,
   `text`, `code` and `file`; `pair accept` gives `pairing`, `acceptance`, `text`, `code`,
   `file` and `basis`; `pair confirm` gives `pairing` and `basis`. A failure is one JSON
-  object on standard error, `{"error": …, "exit": …}`, and never contains a secret.
+  object on standard error, `{"error": …, "exit": …, "code": …}`, and never contains a
+  secret; `code` is one of the [error codes](#error-codes).
   `text` is exactly what the `code` is taken over: give it as it is to the other side's
   `pair accept` or `pair confirm` (on standard input, or as a file), not a re-encoding of
   the `invite` or `acceptance` object, which would have another code. `file` is the
@@ -314,7 +315,7 @@ are: every owner command (`show`, `approve`, `refuse`, `edit`, `ask`, `grant`, `
   the owner's own text goes to standard error. Without a controlling terminal, run's
   notices are then not printed at all, with one exception: when it serves an agent
   endpoint, run writes the no-isolation warning to standard error as one JSON object,
-  `{"warning": "no-isolation", "text": …}`, beside the failure object `{"error": …, "exit": …}`
+  `{"warning": "no-isolation", "text": …}`, beside the failure object `{"error": …, "exit": …, "code": …}`
   it may write there. Events (a new held reply, a reply sent) are not
   offered yet (#98): ask for `held` when you need it.
 - **`run --non-interactive`:** never opens the terminal, even if there is one: no prompt
@@ -505,6 +506,38 @@ directory and writing the harness's configuration by hand:
   same name. `connect` prints the lookup (`codex mcp get agent-inbox`) and the add as two
   separate commands, the add with that warning. Without `--user-wide` it prints nothing to
   run, and exits 1.
+
+## Error codes
+
+Each refusal the program prints carries one of these codes: in brackets after the message
+(`agent-inbox: … [relay-unreachable]`), except `other`, and as `code` in a `--json` failure.
+They are fixed, and the guide's troubleshooting table names them. The same list, with the
+steps and platforms a usage report may name, is
+[`docs/spec/v0.1/usage-codes.json`](spec/v0.1/usage-codes.json) (Decision 005); the
+program's `--help --json` gives it as `usage`.
+
+| Code | Meaning |
+|---|---|
+| relay-unreachable | the relay did not answer in time, or could not be connected to |
+| relay-not-a-relay | something answered, but not as a relay does |
+| relay-address-refused | the relay address is not one the program accepts |
+| relay-ca-refused | the pinned relay CA is missing, changed, or not a usable certificate |
+| relay-binding-mismatch | config.json names another relay than the account's; nothing was sent |
+| name-taken | the user name is already taken on the relay |
+| store-passphrase-wrong | the passphrase does not open the inbox's store |
+| secret-missing | a secret was not given, or was empty |
+| store-in-use | another process has the inbox open |
+| store-unsafe | the inbox's folder can be entered or changed by others |
+| no-inbox-here | this folder holds no inbox |
+| inbox-exists | this folder already holds an inbox |
+| code-mismatch | the pairing code was not confirmed, or --code did not match |
+| pairing-file-invalid | the invite or acceptance is not valid, or not of the expected kind |
+| invite-expired | the invite has expired |
+| invite-used | the invite is unknown here, or already used |
+| pairing-not-active | the pairing is not active (awaiting its room, suspended or revoked) |
+| endpoint-not-answering | the inbox's agent endpoint did not answer (run --agent) |
+| program-path-refused | a harness should not keep this program's path |
+| other | any other refusal |
 
 ## Secrets
 

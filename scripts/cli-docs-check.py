@@ -61,6 +61,7 @@ import sys
 from pathlib import Path
 
 REFERENCE = "docs/cli.md"
+USAGE_CODES = "docs/spec/v0.1/usage-codes.json"
 GUIDES = ("docs/guide/quickstart.md", "docs/guide/agent-quickstart.md")
 # Variables the docs may name that the program itself does not read.
 NOT_THE_PROGRAMS = {"AGENT_INBOX_TEST_RELAY": "the test suite's choice of relay (tests/common/mod.rs)"}
@@ -274,6 +275,32 @@ def check(help_, repo):
         for c in sorted(documented_codes - real_codes):
             problems.append(f"{REFERENCE}: exit code {c} is documented but the program has none")
 
+    # Error codes (Decision 005): docs/spec/v0.1/usage-codes.json is exactly the program's
+    # `usage`, which the usage reports' collector builds its allowlist from; and the
+    # reference documents every error code, once, in its error-codes table, and no other.
+    usage = help_.get("usage")
+    try:
+        committed = json.loads((repo / USAGE_CODES).read_text())
+    except (OSError, ValueError) as exc:
+        problems.append(f"{USAGE_CODES} cannot be read ({exc.__class__.__name__})")
+    else:
+        if committed != usage:
+            problems.append(f"{USAGE_CODES} is not the program's --help --json usage: regenerate it")
+    section = re.search(r"^## Error codes\n(.*?)(?=^## |\Z)", reference, re.S | re.M)
+    if not section:
+        problems.append(f"{REFERENCE}: no '## Error codes' section")
+    else:
+        rows = re.findall(r"^\| ([a-z][a-z-]*) \|", section.group(1), re.M)
+        real_errors = [e["code"] for e in (usage or {}).get("errors", [])]
+        for code in sorted({r for r in rows if rows.count(r) > 1}):
+            problems.append(f"{REFERENCE}: the error code {code} is documented twice")
+        for code in real_errors:
+            if code not in rows:
+                problems.append(f"{REFERENCE}: the error code {code} is not documented")
+        for code in rows:
+            if code not in real_errors:
+                problems.append(f"{REFERENCE}: the error code {code} is documented but the program has none")
+
     # --json result fields ("`init` gives `userId`, ...", "`run --json` gives ...", and for
     # run's listings "`held` gives ..."): each declared once, each for a real command or listing.
     gives = {}
@@ -365,7 +392,8 @@ def main(argv):
     if problems:
         return 1
     print(f"cli docs check: {len(help_['commands'])} commands, {len(help_['runCommands'])} run commands, "
-          f"{len(help_['exitCodes'])} exit codes and {len(help_['environment'])} environment variables "
+          f"{len(help_['exitCodes'])} exit codes, {len((help_.get('usage') or {}).get('errors', []))} error codes "
+          f"and {len(help_['environment'])} environment variables "
           f"documented exactly; every invocation and mention in {', '.join((REFERENCE, *GUIDES))} "
           "has a command and flags of the program's shape (values not checked)")
     return 0

@@ -77,6 +77,20 @@ fn json_error(r: &Ran) -> Value {
     let line = r.stderr.trim();
     let error: Value = serde_json::from_str(line).unwrap_or_else(|_| panic!("not JSON: {line}"));
     assert_eq!(error["exit"], r.code, "{error}");
+    // Its error code is one of the published list (docs/spec/v0.1/usage-codes.json).
+    let codes: Value =
+        serde_json::from_str(include_str!("../docs/spec/v0.1/usage-codes.json")).unwrap();
+    let code = error["code"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no code: {error}"));
+    assert!(
+        codes["errors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["code"] == code),
+        "{code} is not a published error code"
+    );
     error
 }
 
@@ -127,6 +141,7 @@ fn failures_have_their_exit_code_and_a_json_error() {
         "",
     );
     assert_eq!(r.code, 3, "{}", r.stderr);
+    assert_eq!(json_error(&r)["code"], "secret-missing");
     let message = json_error(&r)["error"].as_str().unwrap().to_owned();
     assert!(
         message.contains("is not set") && message.contains("AGENT_INBOX_"),
@@ -150,7 +165,7 @@ fn failures_have_their_exit_code_and_a_json_error() {
         "",
     );
     assert_eq!(r.code, 2, "{}", r.stderr);
-    json_error(&r);
+    assert_eq!(json_error(&r)["code"], "relay-unreachable");
     for (_, value) in &s {
         assert!(
             !r.stdout.contains(value) && !r.stderr.contains(value),
@@ -537,7 +552,7 @@ fn init_and_pairing_as_json_and_the_store_codes() {
         "",
     );
     assert_eq!(r.code, 4, "{}", r.stderr);
-    json_error(&r);
+    assert_eq!(json_error(&r)["code"], "store-in-use");
     outputs.push(r);
     // SIGTERM stops it as quit does: cleanly, with exit code 0.
     assert!(Command::new("kill")
