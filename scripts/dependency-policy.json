@@ -8,5 +8,22 @@
   "npm_not_installed": ["@img/colour", "@img/sharp-darwin-arm64", "@img/sharp-darwin-x64", "@img/sharp-freebsd-wasm32", "@img/sharp-libvips-darwin-arm64", "@img/sharp-libvips-darwin-x64", "@img/sharp-libvips-linux-arm", "@img/sharp-libvips-linux-arm64", "@img/sharp-libvips-linux-ppc64", "@img/sharp-libvips-linux-riscv64", "@img/sharp-libvips-linux-s390x", "@img/sharp-libvips-linux-x64", "@img/sharp-libvips-linuxmusl-arm64", "@img/sharp-libvips-linuxmusl-x64", "@img/sharp-linux-arm", "@img/sharp-linux-arm64", "@img/sharp-linux-ppc64", "@img/sharp-linux-riscv64", "@img/sharp-linux-s390x", "@img/sharp-linux-x64", "@img/sharp-linuxmusl-arm64", "@img/sharp-linuxmusl-x64", "@img/sharp-wasm32", "@img/sharp-webcontainers-wasm32", "@img/sharp-win32-arm64", "@img/sharp-win32-ia32", "@img/sharp-win32-x64", "sharp"],
   "recognised_not_allowed": ["AGPL-3.0-only", "AGPL-3.0-or-later", "BSD-1-Clause", "EPL-2.0", "GPL-2.0-only", "GPL-2.0-or-later", "GPL-3.0-only", "GPL-3.0-or-later", "LGPL-2.1-only", "LGPL-2.1-or-later", "LGPL-3.0-only", "LGPL-3.0-or-later", "MIT-0", "PSF-2.0", "Unicode-DFS-2016", "Unlicense"],
   "recognised_exceptions": ["Autoconf-exception-3.0", "Bison-exception-2.2", "Classpath-exception-2.0", "GCC-exception-2.0", "GCC-exception-3.1", "LGPL-3.0-linking-exception", "LLVM-exception", "Libtool-exception", "OCaml-LGPL-linking-exception", "OpenJDK-assembly-exception-1.0", "Swift-exception", "Universal-FOSS-exception-1.0"],
-  "python_licence_overrides": {}
+  "python_licence_overrides": {},
+  "advisory_exceptions": [
+    {
+      "ecosystem": "npm",
+      "name": "css-what",
+      "version": "7.0.0",
+      "ids": ["GHSA-2xp8-p559-r942", "GHSA-4x64-245j-54h4", "GHSA-9j36-46c5-8qff"],
+      "granted": "2026-12-10",
+      "expires": "2027-01-09",
+      "reason": "Locked only through astro -> svgo 4.1.0, whose newest release requires css-what ^7.0.0; the fix is in 8.1.0. The site's build never loads svgo (astro uses it only for its opt-in SVG optimiser, which the site does not configure), and site/scripts/forbid-sharp.mjs fails the build before any module of svgo, css-select or css-what runs, whether asked for by name or resolved to (real path or package.json name).",
+      "tracking": "https://github.com/Nepiii/agent-inbox-protocol/issues/185",
+      "upstream_unchanged": [
+        {"package": "astro", "dependency": "svgo", "range": "^4.1.0"},
+        {"package": "svgo", "dependency": "css-what", "range": "^7.0.0"},
+        {"package": "svgo", "dependency": "css-select", "range": "^6.0.0"}
+      ]
+    }
+  ]
 }
