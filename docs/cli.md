@@ -539,6 +539,9 @@ program's `--help --json` gives it as `usage`.
 | relay-ca-refused | the pinned relay CA is missing, changed, or not a usable certificate |
 | relay-binding-mismatch | config.json names another relay than the account's; nothing was sent |
 | name-taken | the user name is already taken on the relay |
+| registration-closed | the relay does not let the program create an account now (ask its operator for an invitation) |
+| invitation-refused | the relay did not accept the invitation (it may be used, expired or revoked) |
+| relay-access-refused | the relay refused this address (it may not be open to it yet) |
 | store-passphrase-wrong | the passphrase does not open the inbox's store |
 | secret-missing | a secret was not given, or was empty |
 | store-in-use | another process has the inbox open |
@@ -585,6 +588,27 @@ open the store is reported as such, without repeating it.
 - **Without a secret manager**, type them at the prompt each time. Do not put either
   one into a file, a shell profile or a command line: that would leave the store's
   encryption guarded by a readable file.
+
+**An invitation** (Decision 009) is a third secret, needed only to make an account on a
+relay that registers by invitation, such as one run with Decision 008's script. Its
+operator gives it to you; it is single-use and expires.
+
+- `setup` and `init` ask for it only when the relay asks for one. `setup` asks at its
+  terminal, hidden (`Invitation from the relay's operator (not shown):`). `init` asks
+  the same way, or takes it from `AGENT_INBOX_REGISTRATION_TOKEN`, taken out of the
+  environment with the other two; with `--non-interactive` and no such variable, `init`
+  stops before sending anything that carries an invitation.
+- Your name is checked first: if the relay says it is taken, no invitation is sent.
+  That check does not reserve the name, so another registration can still take it in
+  between. The invitation is sent once. If the relay refuses it, the refusal says so (`invitation-refused`): ask
+  the operator for a new one. If the answer does not say whether the account was made
+  (a dropped connection, for example), nothing more is sent, and the invitation may
+  have been used: the operator's list of invitations shows it.
+- It is never an argument, never shown, never written to a file, and never in a
+  `--json` answer or an error.
+- A relay that registers no one now (`registration-closed`) or refuses your address
+  (`relay-access-refused`) is said to be so; opening public sign-up on a relay is never
+  the way around it.
 
 ## The local relay
 
