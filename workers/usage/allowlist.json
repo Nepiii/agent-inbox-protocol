@@ -1,0 +1,46 @@
+{
+  "_comment": "PROVISIONAL until build-protocol's docs/spec/v0.1/usage-codes.json lands; then this file is generated from it and checked against it.",
+  "versions": [
+    "0.1.0"
+  ],
+  "platforms": [
+    "linux-x86_64",
+    "linux-aarch64",
+    "macos-arm64"
+  ],
+  "steps": [
+    "setup",
+    "paired",
+    "run",
+    "answered",
+    "agent-connected"
+  ],
+  "errors": [
+    "relay-unreachable",
+    "relay-not-a-relay",
+    "relay-address-refused",
+    "relay-certificate-refused",
+    "relay-ca-refused",
+    "relay-binding-mismatch",
+    "name-taken",
+    "store-passphrase-wrong",
+    "secret-missing",
+    "store-in-use",
+    "store-unsafe",
+    "no-inbox-here",
+    "inbox-exists",
+    "code-mismatch",
+    "pairing-file-invalid",
+    "invite-expired",
+    "invite-used",
+    "pairing-not-active",
+    "endpoint-not-answering",
+    "program-path-refused",
+    "other"
+  ],
+  "buckets": [
+    "1",
+    "2-5",
+    "6+"
+  ]
+}
