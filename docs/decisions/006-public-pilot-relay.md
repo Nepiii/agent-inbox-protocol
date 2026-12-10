@@ -122,6 +122,14 @@ configuration, and its limits:
    and `status`.
 3. **At the round's end:** the real teardown receipt for that server.
 
+**The rehearsal ran on 2026-12-10** (Decision 008's record): every step above but `open`, on
+a server named under `sslip.io`, since the DNS could not be changed that day. It was torn down
+and deleted at the provider, with the 30-day deletion time and action read back first. Eleven
+findings were fixed in the command. Its receipts were taken at commit `2b6f6c2`; the merged
+command differs from it in two places (the front's JSON 403 and teardown's ownership), so the
+launch shows both on its own server: an unlisted address's 403 at step 1, and teardown at the
+round's end.
+
 If the command cannot do one of these, Decision 008 changes first, and both come back for
 review. No pilot opens until the owner agrees, review-security has reviewed these receipts,
 and the participants have read what the operator can see and for how long.
@@ -170,6 +178,14 @@ gate.
    N=$(gcloud projects describe "$PROJECT" --format='value(name)')
    [[ "$N" == aip-pilot-relay ]]
    P=(--project="$PROJECT")
+   if gcloud compute networks describe default "${P[@]}" >/dev/null 2>&1; then
+     mapfile -t R < <(gcloud compute firewall-rules list "${P[@]}" \
+       --filter='network~/networks/default$' --format='value(name)')
+     if (( ${#R[@]} )); then
+       gcloud compute firewall-rules delete "${R[@]}" "${P[@]}" --quiet
+     fi
+     gcloud compute networks delete default "${P[@]}" --quiet
+   fi
    DEADLINE=$(date -u -d '+30 days' +%Y-%m-%dT%H:%M:%SZ)
    gcloud compute networks create relay-net "${P[@]}" \
      --subnet-mode=custom
@@ -200,7 +216,9 @@ gate.
    )
    ```
 
-   It makes a network of its own, whose only rule lets SSH in from the operator's address.
+   It first deletes the `default` network that enabling Compute Engine creates, with its
+   rules (which let SSH and RDP in from anywhere), so nothing can ever land on it. Then it
+   makes a network of its own, whose only rule lets SSH in from the operator's address.
    Google deletes the server at the printed time, 30 days after creation (the backstop
    above); the block stops if the stored time differs.
    There is no HTTP or HTTPS rule, no service account, no snapshot schedule and no backup.
@@ -214,7 +232,9 @@ gate.
 5. **The operator's key.** **Compute Engine**, the server, **Edit**, **SSH keys**, **Add
    item**: paste the one-line public key the operator sends (public, not a secret). **Save**.
 
-**After the owner's steps, in order**, each reviewed before the next:
+**After the owner's steps, in order**, each reviewed before the next. The operator first
+installs `git` and `nftables` from Debian's own packages, which the image lacks; the command
+installs no package itself.
 
 1. **Restricted install, with port 443 closed at the provider.** The operator runs Decision
    008's command at the reviewed commit: `install relay.agentinboxprotocol.com --ssh-from
@@ -223,8 +243,10 @@ gate.
    - that the stored access mode is restricted;
    - that the front refuses a request from the server itself, an address not listed;
    - that SSH is refused from any other address.
-2. **The certificate.** One provider firewall rule opens 443 to all, for the TLS-ALPN
-   challenge; port 80 stays closed. The relay stays restricted. Checked:
+2. **The certificate.** As soon as the closed checks pass, one provider firewall rule opens
+   443 to all, for the TLS-ALPN challenge; port 80 stays closed. Let's Encrypt allows 5 failed
+   validations per name per hour, and the front retries while 443 is closed: a long wait can
+   lock the name for an hour (the rehearsal's finding 8). The relay stays restricted. Checked:
    - that the certificate is issued;
    - that the reviewer's and the operator's addresses reach the relay;
    - that another address gets 403 at the front.
