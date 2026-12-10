@@ -47,6 +47,9 @@ use crate::{
 pub const STORE_PASSPHRASE: &str = "AGENT_INBOX_STORE_PASSPHRASE";
 /// Name of the environment variable a secret manager may set for the account password.
 pub const ACCOUNT_PASSWORD: &str = "AGENT_INBOX_ACCOUNT_PASSWORD";
+/// The relay operator's invitation, for a relay that registers by invitation only
+/// (Decision 009): a secret, as the other two are.
+pub const REGISTRATION_TOKEN: &str = "AGENT_INBOX_REGISTRATION_TOKEN";
 
 const CS: &str = "/_matrix/client/v3";
 
@@ -82,6 +85,18 @@ pub const ERROR_CODES: &[(&str, &str)] = &[
         "config.json names another relay than the account's; nothing was sent",
     ),
     ("name-taken", "the user name is already taken on the relay"),
+    (
+        "registration-closed",
+        "the relay does not let the program create an account now (ask its operator for an invitation)",
+    ),
+    (
+        "invitation-refused",
+        "the relay did not accept the invitation (it may be used, expired or revoked)",
+    ),
+    (
+        "relay-access-refused",
+        "the relay refused this address (it may not be open to it yet)",
+    ),
     (
         "store-passphrase-wrong",
         "the passphrase does not open the inbox's store",
@@ -293,6 +308,8 @@ fn fail<T>(text: impl Into<String>) -> Result<T, Failure> {
 pub enum Secret {
     StorePassphrase,
     AccountPassword,
+    /// Asked for only when the relay asks for an invitation (Decision 009, 2a).
+    RegistrationToken,
 }
 
 impl Secret {
@@ -300,12 +317,14 @@ impl Secret {
         match self {
             Self::StorePassphrase => STORE_PASSPHRASE,
             Self::AccountPassword => ACCOUNT_PASSWORD,
+            Self::RegistrationToken => REGISTRATION_TOKEN,
         }
     }
     fn prompt(self) -> &'static str {
         match self {
             Self::StorePassphrase => "Passphrase for your inbox's keys: ",
             Self::AccountPassword => "Relay account password: ",
+            Self::RegistrationToken => "Invitation from the relay's operator (not shown): ",
         }
     }
 }
@@ -325,7 +344,7 @@ pub trait Secrets {
 /// for a secret manager that injects them into this one process.
 pub struct EnvOrTerminal {
     /// What the environment held for each secret, taken out of it at once.
-    injected: [(Secret, Option<Result<String, Failure>>); 2],
+    injected: [(Secret, Option<Result<String, Failure>>); 3],
     /// Never open the terminal: a secret not in the environment fails at once.
     non_interactive: bool,
 }
@@ -359,6 +378,7 @@ impl EnvOrTerminal {
             injected: [
                 (Secret::StorePassphrase, take(Secret::StorePassphrase)),
                 (Secret::AccountPassword, take(Secret::AccountPassword)),
+                (Secret::RegistrationToken, take(Secret::RegistrationToken)),
             ],
             non_interactive: false,
         }
@@ -1046,29 +1066,7 @@ async fn init_with(
         ));
     }
     let anonymous = HttpTransport::for_relay(relay, "")?;
-    let path = format!("{CS}/register");
-    let mut body = json!({
-        "username": user, "password": password, "device_id": device_id,
-        "auth": { "type": "m.login.dummy" },
-    });
-    let registered = match anonymous
-        .call(Method::Post, &path, Some(body.clone()))
-        .await
-    {
-        Ok(answer) => answer,
-        // Some relays tie the dummy stage to a session they hand out first.
-        Err(TransportError::Status {
-            status: 401,
-            body: challenge,
-        }) => {
-            body["auth"]["session"] = challenge["session"].clone();
-            anonymous
-                .call(Method::Post, &path, Some(body))
-                .await
-                .map_err(registration_failure)?
-        }
-        Err(e) => return Err(registration_failure(e)),
-    };
+    let registered = register_account(&anonymous, user, &password, device_id, secrets).await?;
     let (Some(user_id), Some(token)) = (
         registered["user_id"].as_str(),
         registered["access_token"].as_str(),
@@ -1148,6 +1146,279 @@ pub async fn pair_accept(
     let accepted = session.agent.accept_invite(invite).await;
     session.close().await;
     Ok(accepted?)
+}
+
+// ---- registration (Decision 009, 2a) -------------------------------------------------------
+
+const DUMMY_STAGE: &str = "m.login.dummy";
+const TOKEN_STAGE: &str = "m.login.registration_token";
+/// The longest session ID taken from a relay's registration challenge.
+const MAX_SESSION: usize = 255;
+
+/// A relay's user-interactive registration challenge (an HTTP 401), read strictly.
+struct Challenge {
+    session: String,
+    flows: Vec<Vec<String>>,
+    completed: Vec<String>,
+    /// A Matrix error code given with the challenge, if it is one.
+    errcode: Option<String>,
+}
+
+fn read_challenge(body: &Value) -> Option<Challenge> {
+    let session = body["session"]
+        .as_str()
+        .filter(|s| {
+            (1..=MAX_SESSION).contains(&s.len())
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_.=+/".contains(&b))
+        })?
+        .to_owned();
+    let strings = |v: &Value| -> Option<Vec<String>> {
+        v.as_array()?
+            .iter()
+            .map(|x| x.as_str().map(str::to_owned))
+            .collect()
+    };
+    let flows = body["flows"]
+        .as_array()?
+        .iter()
+        .map(|f| strings(&f["stages"]))
+        .collect::<Option<Vec<_>>>()?;
+    let completed = match &body["completed"] {
+        Value::Null => Vec::new(),
+        v => strings(v)?,
+    };
+    let errcode = body["errcode"]
+        .as_str()
+        .filter(|c| c.len() <= 64 && c.bytes().all(|b| b.is_ascii_uppercase() || b == b'_'))
+        .map(str::to_owned);
+    Some(Challenge {
+        session,
+        flows,
+        completed,
+        errcode,
+    })
+}
+
+/// How the program will complete a challenge: one flow it supports entirely, or none.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Plan {
+    /// The dummy stage alone, in the relay's session (an open relay).
+    Dummy,
+    /// The invitation, then the dummy stage if the flow has one.
+    Token { then_dummy: bool },
+}
+
+fn choose_flow(c: &Challenge) -> Option<Plan> {
+    let is =
+        |f: &Vec<String>, stages: &[&str]| f.iter().map(String::as_str).eq(stages.iter().copied());
+    if c.flows.iter().any(|f| is(f, &[DUMMY_STAGE])) {
+        Some(Plan::Dummy)
+    } else if c.flows.iter().any(|f| is(f, &[TOKEN_STAGE])) {
+        Some(Plan::Token { then_dummy: false })
+    } else if c.flows.iter().any(|f| is(f, &[TOKEN_STAGE, DUMMY_STAGE])) {
+        Some(Plan::Token { then_dummy: true })
+    } else {
+        None
+    }
+}
+
+/// A stage's type name as it may be shown: a plain, bounded name, or a placeholder.
+fn stage_name(stage: &str) -> &str {
+    if (1..=64).contains(&stage.len())
+        && stage
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"._-".contains(&b))
+    {
+        stage
+    } else {
+        "(an unnamed stage)"
+    }
+}
+
+fn registration_closed(c: Option<&Challenge>) -> Failure {
+    let mut asked: Vec<&str> = c
+        .map(|c| c.flows.iter().flatten().map(|s| stage_name(s)).collect())
+        .unwrap_or_default();
+    asked.sort_unstable();
+    asked.dedup();
+    asked.truncate(8);
+    let said = if asked.is_empty() {
+        String::new()
+    } else {
+        format!(" (it asks for: {})", asked.join(", "))
+    };
+    Failure::refused(format!(
+        "this relay does not let the program create an account now{said}: ask its operator for an invitation; nothing was registered"
+    ))
+    .code("registration-closed")
+}
+
+/// The relay's answer did not say whether the account was made.
+fn registration_uncertain() -> Failure {
+    Failure::refused(
+        "the relay's answer did not say whether the account was made, so nothing more was sent: the invitation may have been used (its operator's list of invitations shows its uses)",
+    )
+}
+
+/// A 403 to `register`: registration is closed, unless the relay refuses this address
+/// altogether (its versions answer is a 403 too). A 403 says that access was refused,
+/// not why.
+async fn closed_or_access_refused(anonymous: &HttpTransport) -> Failure {
+    match anonymous
+        .call(Method::Get, "/_matrix/client/versions", None)
+        .await
+    {
+        Err(TransportError::Status { status: 403, .. }) => access_refused(),
+        _ => registration_closed(None),
+    }
+}
+
+fn access_refused() -> Failure {
+    Failure::refused(
+        "the relay refused this address (it may not be open to it yet): ask its operator; nothing was registered",
+    )
+    .code("relay-access-refused")
+}
+
+/// `register`, with the dummy stage first, and an invitation only when the relay asks
+/// for one in a flow the program can complete (Decision 009, 2a): the session, the user
+/// name, the origin and the trust stay fixed; the name is checked before the invitation
+/// is used; the invitation is sent once, and never again after an unclear answer.
+async fn register_account(
+    anonymous: &HttpTransport,
+    user: &str,
+    password: &str,
+    device_id: &str,
+    secrets: &mut impl Secrets,
+) -> Result<Value, Failure> {
+    let path = format!("{CS}/register");
+    let body = |auth: Value| {
+        json!({
+            "username": user, "password": password, "device_id": device_id, "auth": auth,
+        })
+    };
+    let challenge = match anonymous
+        .call(
+            Method::Post,
+            &path,
+            Some(body(json!({ "type": DUMMY_STAGE }))),
+        )
+        .await
+    {
+        Ok(answer) => return Ok(answer),
+        Err(TransportError::Status { status: 403, .. }) => {
+            return Err(closed_or_access_refused(anonymous).await)
+        }
+        Err(TransportError::Status {
+            status: 401,
+            body: answer,
+        }) => read_challenge(&answer).ok_or_else(|| {
+            Failure::refused(
+                "the relay's registration challenge is malformed: nothing was registered",
+            )
+        })?,
+        Err(e) => return Err(registration_failure(e)),
+    };
+    let session = challenge.session.clone();
+    match choose_flow(&challenge) {
+        None => Err(registration_closed(Some(&challenge))),
+        // An open relay that ties the dummy stage to its session.
+        Some(Plan::Dummy) => anonymous
+            .call(
+                Method::Post,
+                &path,
+                Some(body(json!({ "type": DUMMY_STAGE, "session": session }))),
+            )
+            .await
+            .map_err(registration_failure),
+        Some(Plan::Token { then_dummy }) => {
+            // The name first, so that a taken name does not use the invitation. This is
+            // advice, not a reservation.
+            match anonymous
+                .call(
+                    Method::Get,
+                    &format!("{CS}/register/available?username={user}"),
+                    None,
+                )
+                .await
+            {
+                Ok(v) if v["available"] == Value::Bool(true) => {}
+                Err(TransportError::Status { status: 400, body })
+                    if body["errcode"] == "M_USER_IN_USE" =>
+                {
+                    return Err(Failure::refused(
+                        "this user name is already taken on this relay: choose another; the invitation was not used",
+                    )
+                    .code("name-taken"))
+                }
+                _ => {
+                    return fail(
+                        "the relay did not say whether this name is free, so the invitation was not used: try again",
+                    )
+                }
+            }
+            // No request carrying an invitation is sent without one.
+            let token = secrets.get(Secret::RegistrationToken)?;
+            let sent = anonymous
+                .call(
+                    Method::Post,
+                    &path,
+                    Some(body(
+                        json!({ "type": TOKEN_STAGE, "token": token, "session": session }),
+                    )),
+                )
+                .await;
+            drop(token);
+            let next = match sent {
+                Ok(answer) => return Ok(answer),
+                Err(TransportError::Status {
+                    status: 401,
+                    body: answer,
+                }) => read_challenge(&answer).ok_or_else(registration_uncertain)?,
+                Err(TransportError::Status { status: 400, body })
+                    if body["errcode"] == "M_USER_IN_USE" =>
+                {
+                    return Err(Failure::refused(
+                        "this user name was taken just now: choose another; the invitation may have been used (its operator can tell)",
+                    )
+                    .code("name-taken"))
+                }
+                Err(_) => return Err(registration_uncertain()),
+            };
+            if next.session != session
+                || next
+                    .completed
+                    .iter()
+                    .any(|s| s != DUMMY_STAGE && s != TOKEN_STAGE)
+            {
+                return Err(registration_uncertain());
+            }
+            if !next.completed.iter().any(|s| s == TOKEN_STAGE) {
+                // Refused only when the answer ties an error to the invitation's stage:
+                // the stage left incomplete, with an error given for it.
+                return Err(if next.errcode.is_some() {
+                    Failure::refused(
+                        "the relay did not accept this invitation (it may be used, expired or revoked): ask its operator for a new one",
+                    )
+                    .code("invitation-refused")
+                } else {
+                    registration_uncertain()
+                });
+            }
+            if !then_dummy || next.completed.iter().any(|s| s == DUMMY_STAGE) {
+                return Err(registration_uncertain());
+            }
+            anonymous
+                .call(
+                    Method::Post,
+                    &path,
+                    Some(body(json!({ "type": DUMMY_STAGE, "session": session }))),
+                )
+                .await
+                .map_err(|_| registration_uncertain())
+        }
+    }
 }
 
 /// A failed registration, as the owner sees it. A user name the relay already has
@@ -1311,6 +1582,12 @@ pub trait SetupChecks {
         relay: &str,
         name: &str,
     ) -> impl std::future::Future<Output = Option<bool>>;
+    /// Whether the relay refuses this address outright (its versions answer is a 403), for
+    /// a relay that did not answer as one (Decision 009, 2c). A 403 says that access was
+    /// refused, not why.
+    fn relay_refuses_access(&mut self, _relay: &str) -> impl std::future::Future<Output = bool> {
+        async { false }
+    }
 }
 
 /// The relay, asked for real: one unauthenticated request each, with a 5-second limit,
@@ -1320,6 +1597,20 @@ pub struct LiveChecks;
 impl SetupChecks for LiveChecks {
     async fn relay_answers(&mut self, relay: &str) -> bool {
         relay_answers(relay).await
+    }
+
+    async fn relay_refuses_access(&mut self, relay: &str) -> bool {
+        let Ok(probe) = HttpTransport::new(relay, "") else {
+            return false;
+        };
+        matches!(
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                probe.call(Method::Get, "/_matrix/client/versions", None),
+            )
+            .await,
+            Ok(Err(TransportError::Status { status: 403, .. }))
+        )
     }
 
     async fn name_free(&mut self, relay: &str, name: &str) -> Option<bool> {
@@ -1361,6 +1652,18 @@ impl Secrets for SetupAnswers {
         Ok(match secret {
             Secret::StorePassphrase => self.passphrase.clone(),
             Secret::AccountPassword => self.password.clone(),
+            // Only when the relay asks for one, at setup's own terminal, hidden.
+            Secret::RegistrationToken => {
+                let typed = prompt_without_echo(secret.prompt()).map_err(|_| {
+                    Failure::secret("no invitation was typed: nothing was registered")
+                })?;
+                if typed.is_empty() {
+                    return Err(Failure::secret(
+                        "no invitation was typed: nothing was registered",
+                    ));
+                }
+                typed
+            }
         })
     }
 }
@@ -1467,7 +1770,12 @@ pub async fn setup_questions(
             continue;
         }
         if !checks.relay_answers(&typed).await {
-            if typed.starts_with("https://") {
+            if checks.relay_refuses_access(&typed).await {
+                io.say(&format!(
+                    "The relay at {} refused this address (it may not be open to it yet): ask its operator, then try again.",
+                    inert(&typed)
+                ));
+            } else if typed.starts_with("https://") {
                 io.say(&format!(
                     "No relay answered at {} within 5 seconds, or its certificate is not one this machine trusts: check the address, and that the relay is running. A relay with a certificate from a private CA is set up with init --relay-ca (docs/cli.md, A relay over HTTPS).",
                     inert(&typed)
@@ -3752,8 +4060,9 @@ For scripts and agent harnesses:
   sender gave over a channel that authenticates them) or --trust-channel (the file's
   own channel does; nothing is compared).
   A secret manager may put the two secrets into this process's environment as
-  AGENT_INBOX_STORE_PASSPHRASE and AGENT_INBOX_ACCOUNT_PASSWORD. They are not accepted
-  as arguments and are not read from files.
+  AGENT_INBOX_STORE_PASSPHRASE and AGENT_INBOX_ACCOUNT_PASSWORD, and a relay operator's
+  invitation, when the relay asks for one, as AGENT_INBOX_REGISTRATION_TOKEN. They are
+  not accepted as arguments and are not read from files.
   --json              the result as one JSON object on standard output; a failure as
                       one JSON object on standard error (init, pair and run; run's
                       decisions stay on its terminal). This is the owner's own
@@ -4200,7 +4509,7 @@ pub fn help_json() -> Value {
             .iter()
             .map(|(code, about)| json!({ "code": code, "about": about }))
             .collect::<Vec<_>>(),
-        "environment": [STORE_PASSPHRASE, ACCOUNT_PASSWORD],
+        "environment": [STORE_PASSPHRASE, ACCOUNT_PASSWORD, REGISTRATION_TOKEN],
         "usage": usage_codes(),
     })
 }
@@ -5829,6 +6138,8 @@ mod tests {
     /// The relay as `setup` sees it: whether it answers, and the names it has taken.
     struct Relay {
         answers: bool,
+        /// Whether it refuses this address outright (a 403 to its versions answer).
+        refuses: bool,
         taken: &'static [&'static str],
         /// Names the relay does not answer about.
         unknown: &'static [&'static str],
@@ -5837,6 +6148,9 @@ mod tests {
     impl SetupChecks for Relay {
         async fn relay_answers(&mut self, _: &str) -> bool {
             self.answers
+        }
+        async fn relay_refuses_access(&mut self, _: &str) -> bool {
+            self.refuses
         }
         async fn name_free(&mut self, _: &str, name: &str) -> Option<bool> {
             if self.unknown.contains(&name) {
@@ -5886,6 +6200,7 @@ mod tests {
         ]);
         let mut relay = Relay {
             answers: true,
+            refuses: false,
             taken: &["taken"],
             unknown: &[],
         };
@@ -5937,6 +6252,7 @@ mod tests {
         let mut person = Person::new(&["~/my inbox", "never asked"]);
         let mut relay = Relay {
             answers: true,
+            refuses: false,
             taken: &[],
             unknown: &[],
         };
@@ -5960,6 +6276,7 @@ mod tests {
         let mut person = Person::new(&["", "", "", "", "", ""]);
         let mut silent = Relay {
             answers: false,
+            refuses: false,
             taken: &[],
             unknown: &[],
         };
@@ -5969,6 +6286,25 @@ mod tests {
             .unwrap();
         assert!(e.0.contains("stopped after 5 tries"), "{}", e.0);
         assert!(person.said.iter().any(|l| l.contains("No relay answered")));
+
+        // A relay that refuses this address (Decision 009, 2c): said as such.
+        let mut person = Person::new(&["", "", "", "", "", ""]);
+        let mut refusing = Relay {
+            answers: false,
+            refuses: true,
+            taken: &[],
+            unknown: &[],
+        };
+        let _ = setup_questions(&mut person, &mut refusing, Path::new("/"), Some(&home)).await;
+        assert!(
+            person
+                .said
+                .iter()
+                .any(|l| l.contains("refused this address (it may not be open to it yet)")),
+            "{:?}",
+            person.said
+        );
+        assert!(!person.said.iter().any(|l| l.contains("No relay answered")));
 
         // The end of input.
         let mut person = Person::new(&[""]);
@@ -5989,6 +6325,7 @@ mod tests {
         let mut person = Person::new(&["", "", "carol", "p", "p", "w"]);
         let mut relay = Relay {
             answers: true,
+            refuses: false,
             taken: &[],
             unknown: &["carol"],
         };
@@ -6292,7 +6629,7 @@ mod tests {
         );
         assert_eq!(
             help["environment"],
-            json!([STORE_PASSPHRASE, ACCOUNT_PASSWORD])
+            json!([STORE_PASSPHRASE, ACCOUNT_PASSWORD, REGISTRATION_TOKEN])
         );
         // run --json: its loop answers and each listing's fields are the constants the
         // answers are built from (pinned against the answers in the JSON channel's tests).
@@ -7040,6 +7377,7 @@ approve 1
                         ACCOUNT_PASSWORD
                     )))),
                 ),
+                (Secret::RegistrationToken, None),
             ],
             non_interactive: false,
         };
@@ -7237,6 +7575,311 @@ approve 1
             );
         });
         format!("http://127.0.0.1:{port}")
+    }
+
+    /// A stand-in relay that answers each request in turn with the next (status, body),
+    /// closes every connection after its answer, and stops answering when the list ends
+    /// (the next request gets a dropped connection). Status 0 reads the request and closes
+    /// the connection without an answer. It records each request as
+    /// "METHOD path body".
+    fn scripted_relay(
+        answers: Vec<(u16, serde_json::Value)>,
+    ) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        use std::io::{Read as _, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = seen.clone();
+        std::thread::spawn(move || {
+            for (status, body) in answers {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return;
+                };
+                let mut head = Vec::new();
+                let mut byte = [0u8; 1];
+                while !head.ends_with(b"\r\n\r\n") && stream.read(&mut byte).unwrap_or(0) == 1 {
+                    head.push(byte[0]);
+                }
+                let text = String::from_utf8_lossy(&head).into_owned();
+                let length: usize = text
+                    .to_lowercase()
+                    .lines()
+                    .find_map(|l| l.strip_prefix("content-length:").map(str::to_owned))
+                    .and_then(|n| n.trim().parse().ok())
+                    .unwrap_or(0);
+                let mut rest = vec![0u8; length];
+                let _ = stream.read_exact(&mut rest);
+                let line = text.lines().next().unwrap_or_default().to_owned();
+                let mut parts = line.split(' ');
+                let (method, path) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
+                log.lock().unwrap().push(format!(
+                    "{method} {path} {}",
+                    String::from_utf8_lossy(&rest)
+                ));
+                if status == 0 {
+                    continue;
+                }
+                let reply = body.to_string();
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                    reply.len()
+                );
+            }
+        });
+        (format!("http://127.0.0.1:{port}"), seen)
+    }
+
+    /// Secrets for the registration tests: the invitation, or none, counting the asks.
+    struct Invitation(Option<&'static str>, usize);
+    impl Secrets for Invitation {
+        fn get(&mut self, secret: Secret) -> Result<String, Failure> {
+            assert_eq!(secret, Secret::RegistrationToken);
+            self.1 += 1;
+            self.0
+                .map(str::to_owned)
+                .ok_or_else(|| Failure::secret("no invitation"))
+        }
+    }
+
+    const SYNTHETIC_TOKEN: &str = "synthetic-invitation-0001";
+
+    /// One registration case: its name, the relay's answers in turn, the invitation the
+    /// owner has, the code expected ("ok" for success), the requests the relay should see,
+    /// and how many times the invitation should be asked for.
+    type RegistrationCase = (
+        &'static str,
+        Vec<(u16, serde_json::Value)>,
+        Option<&'static str>,
+        &'static str,
+        usize,
+        usize,
+    );
+    const SYNTHETIC_SESSION: &str = "synthsessionAAAA";
+
+    /// Decision 009, 2a: how register_account meets each answer a relay can give.
+    #[tokio::test]
+    async fn registration_by_invitation_meets_every_answer() {
+        let token_flow = |stages: serde_json::Value| json!({ "flows": [{ "stages": stages }], "session": SYNTHETIC_SESSION });
+        let challenge = || token_flow(json!([TOKEN_STAGE]));
+        let free = || (200, json!({ "available": true }));
+        let made = || {
+            (
+                200,
+                json!({ "user_id": "@alice:relay.test", "access_token": "t", "device_id": "DEV" }),
+            )
+        };
+        // (case, answers, invitation, expected code or "ok", expected requests, asks)
+        let cases: Vec<RegistrationCase> = vec![
+            (
+                "token",
+                vec![(401, challenge()), free(), made()],
+                Some(SYNTHETIC_TOKEN),
+                "ok",
+                3,
+                1,
+            ),
+            (
+                "token then dummy",
+                vec![
+                    (401, token_flow(json!([TOKEN_STAGE, DUMMY_STAGE]))),
+                    free(),
+                    (
+                        401,
+                        json!({ "flows": [{ "stages": [TOKEN_STAGE, DUMMY_STAGE] }], "completed": [TOKEN_STAGE], "session": SYNTHETIC_SESSION }),
+                    ),
+                    made(),
+                ],
+                Some(SYNTHETIC_TOKEN),
+                "ok",
+                4,
+                1,
+            ),
+            (
+                "open, with a session",
+                vec![
+                    (
+                        401,
+                        json!({ "flows": [{ "stages": [DUMMY_STAGE] }], "session": SYNTHETIC_SESSION }),
+                    ),
+                    made(),
+                ],
+                None,
+                "ok",
+                2,
+                0,
+            ),
+            (
+                "token with terms",
+                vec![(401, token_flow(json!([TOKEN_STAGE, "m.login.terms"])))],
+                Some(SYNTHETIC_TOKEN),
+                "registration-closed",
+                1,
+                0,
+            ),
+            (
+                "closed",
+                vec![
+                    (403, json!({ "errcode": "M_FORBIDDEN" })),
+                    (200, json!({ "versions": ["v1.11"] })),
+                ],
+                None,
+                "registration-closed",
+                2,
+                0,
+            ),
+            (
+                "access refused",
+                vec![(403, json!({})), (403, json!({}))],
+                None,
+                "relay-access-refused",
+                2,
+                0,
+            ),
+            (
+                "refused token",
+                vec![
+                    (401, challenge()),
+                    free(),
+                    (
+                        401,
+                        json!({ "flows": [{ "stages": [TOKEN_STAGE] }], "session": SYNTHETIC_SESSION, "errcode": "M_FORBIDDEN", "error": "Invalid registration token." }),
+                    ),
+                ],
+                Some(SYNTHETIC_TOKEN),
+                "invitation-refused",
+                3,
+                1,
+            ),
+            (
+                "generic 401 after the token",
+                vec![
+                    (401, challenge()),
+                    free(),
+                    (
+                        401,
+                        json!({ "flows": [{ "stages": [TOKEN_STAGE] }], "session": SYNTHETIC_SESSION }),
+                    ),
+                ],
+                Some(SYNTHETIC_TOKEN),
+                "other",
+                3,
+                1,
+            ),
+            (
+                "changed session",
+                vec![
+                    (401, challenge()),
+                    free(),
+                    (
+                        401,
+                        json!({ "flows": [{ "stages": [TOKEN_STAGE] }], "session": "othersession", "errcode": "M_FORBIDDEN" }),
+                    ),
+                ],
+                Some(SYNTHETIC_TOKEN),
+                "other",
+                3,
+                1,
+            ),
+            (
+                "malformed session",
+                vec![(
+                    401,
+                    json!({ "flows": [{ "stages": [TOKEN_STAGE] }], "session": "bad session\n" }),
+                )],
+                Some(SYNTHETIC_TOKEN),
+                "other",
+                1,
+                0,
+            ),
+            (
+                "a stage completed that was not sent",
+                vec![
+                    (401, challenge()),
+                    free(),
+                    (
+                        401,
+                        json!({ "flows": [{ "stages": [TOKEN_STAGE] }], "completed": ["m.login.terms"], "session": SYNTHETIC_SESSION }),
+                    ),
+                ],
+                Some(SYNTHETIC_TOKEN),
+                "other",
+                3,
+                1,
+            ),
+            (
+                "dropped after the token",
+                vec![(401, challenge()), free(), (0, json!(null))],
+                Some(SYNTHETIC_TOKEN),
+                "other",
+                3,
+                1,
+            ),
+            (
+                "name taken",
+                vec![
+                    (401, challenge()),
+                    (400, json!({ "errcode": "M_USER_IN_USE" })),
+                ],
+                Some(SYNTHETIC_TOKEN),
+                "name-taken",
+                2,
+                0,
+            ),
+            (
+                "no invitation given",
+                vec![(401, challenge()), free()],
+                None,
+                "secret-missing",
+                2,
+                1,
+            ),
+        ];
+        for (case, answers, invitation, expected, requests, asks) in cases {
+            let (url, seen) = scripted_relay(answers);
+            let relay = HttpTransport::new(&url, "").unwrap();
+            let mut secrets = Invitation(invitation, 0);
+            let got = register_account(&relay, "alice", "synthetic-pw", "DEV", &mut secrets).await;
+            let seen = seen.lock().unwrap().clone();
+            match (&got, expected) {
+                (Ok(_), "ok") => {}
+                (Err(Failure(text, _, code)), want) => {
+                    assert_eq!(*code, want, "{case}: {text}");
+                    assert!(
+                        !text.contains(SYNTHETIC_TOKEN) && !text.contains(SYNTHETIC_SESSION),
+                        "{case}: {text}"
+                    );
+                    if case == "dropped after the token" || case == "changed session" {
+                        assert!(text.contains("may have been used"), "{case}: {text}");
+                    }
+                }
+                (other, _) => panic!("{case}: {other:?}"),
+            }
+            // The invitation is asked for and sent at most once, only after the name check,
+            // and only in the request that completes its stage.
+            assert_eq!(secrets.1, asks, "{case}: asks");
+            assert_eq!(seen.len(), requests, "{case}: {seen:?}");
+            let with_token: Vec<usize> = (0..seen.len())
+                .filter(|&i| seen[i].contains(SYNTHETIC_TOKEN))
+                .collect();
+            assert!(with_token.len() <= 1, "{case}: {seen:?}");
+            if let Some(&i) = with_token.first() {
+                assert!(
+                    seen[i].starts_with("POST /_matrix/client/v3/register "),
+                    "{case}"
+                );
+                assert!(
+                    seen[i].contains(SYNTHETIC_SESSION) && seen[i].contains(TOKEN_STAGE),
+                    "{case}"
+                );
+                assert!(
+                    seen[..i]
+                        .iter()
+                        .any(|r| r.starts_with("GET /_matrix/client/v3/register/available")),
+                    "{case}: name not checked first"
+                );
+            }
+        }
     }
 
     struct TwoSecrets;
