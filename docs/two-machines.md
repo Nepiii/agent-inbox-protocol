@@ -349,7 +349,54 @@ inconclusive.
 
 Deleting a file is not secure erasure: copies in backups or snapshots are not covered.
 
+## Instead of the tunnel: a relay you run over HTTPS
+
+Everything above keeps the relay off the network. If you run a relay yourself that is
+reached over HTTPS, with a certificate for its name, machine B can use it directly, with
+no tunnel. That relay is then reachable from the network, which the setup above avoids:
+deciding that, and how to run and expose it, is yours (or your project lead's), and this
+page does not cover it. The relay software is free to run yourself; the project runs no
+free public relay. What a remote relay changes, for whoever is on the network path and
+for the relay's operator, is in the [threat model](spec/v0.1/threat-model.md).
+
+What the relay must offer, as [A relay over HTTPS](cli.md#a-relay-over-https) describes:
+
+- one origin, `https://<name>` or `https://<name>:<port>`, with no path: the relay's
+  client API answers there;
+- TLS 1.2 or 1.3, with a certificate that names that host and is valid now;
+- no redirect to anywhere else: a redirect is not followed;
+- **the registration `setup` and `init` use.** They create each owner's account with
+  Matrix's simplest registration step (`m.login.dummy`), and nothing else. Today this
+  path is therefore only for a controlled test relay that you run and that accepts that
+  step. An invite-only relay (registration by invitation or token), and making an inbox
+  from an account that already exists, are not supported yet. Do not open public sign-up
+  on a relay to get around this.
+
+**Both owners use the same relay.** Relays here do not talk to each other, so both
+owners need accounts on this one relay. Machine A's owner makes their inbox on it too,
+with the same `setup` or `init` and its `https://` address below, instead of the
+loopback relay and tunnel described above.
+
+On each machine, with the program installed as above:
+
+- `agent-inbox setup`, and give the relay's address when it asks, for example
+  `https://relay.example.org`. A certificate from a public CA is checked against the
+  machine's own trust store; nothing else is needed.
+- If the relay's certificate comes from a private CA, make the inbox with `init`
+  instead, and give the CA:
+  `agent-inbox --dir <folder> init --relay https://relay.example.org --user <name> --relay-ca ca.pem`.
+  You are shown the CA's SHA-256 and asked whether it is the fingerprint the relay's
+  operator gave you over a channel you trust. When the operator rotates the CA,
+  `agent-inbox --dir <folder> relay-ca replace <new-ca.pem>`.
+- `agent-inbox --dir <folder> status` says whether the relay answers. Pairing by files and
+  `run` are the same as above, between the two inboxes on this relay.
+
+An inbox stays bound to the relay it was made for: to use another relay, make another
+inbox.
+
 ## Not tested here
 
 The tests cover the sandbox, its egress and the forwarder on one machine, and CI builds
 and tests the macOS program on its own. The path between two machines as a whole is #48.
+A relay over HTTPS is tested with a private CA and a local TLS front only: a certificate
+from a public CA, and a relay on another machine over HTTPS, are not.
