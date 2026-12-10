@@ -32,7 +32,7 @@ export const DOC_GROUPS: DocGroup[] = [
       { file: 'docs/guide/agent-quickstart.md', id: 'agent-quickstart', label: 'Quickstart for an AI agent',
         description: 'An AI agent asks through the MCP bridge: templates, grants, the bridge command, the JSON-RPC messages, an automatic answer and one the owner decides on.' },
       { file: 'docs/install.md', id: 'install', label: 'Install from a release',
-        description: 'Download a release, check its checksum and its build provenance attestation, and run it. The current release is TODO(release): the tag.' },
+        description: 'Download a release, check its checksum and its build provenance attestation, and run it. The current release is v0.1.0.' },
     ],
   },
   {

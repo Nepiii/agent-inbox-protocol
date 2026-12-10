@@ -1,6 +1,6 @@
 # Install from a release
 
-> **The current release is TODO(release): the tag**, the 0.1 draft for a local pilot,
+> **The current release is [v0.1.0](https://github.com/Nepiii/agent-inbox-protocol/releases/tag/v0.1.0)**, the 0.1 draft for a local pilot,
 > not for real data. To build from source instead, follow the
 > [quickstart](guide/quickstart.md).
 
