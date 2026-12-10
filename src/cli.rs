@@ -1213,7 +1213,9 @@ fn read_challenge(body: &Value) -> Option<Challenge> {
         .as_str()
         .filter(|c| c.len() <= 64 && c.bytes().all(|b| b.is_ascii_uppercase() || b == b'_'))
         .map(str::to_owned);
-    let has_error = !body["errcode"].is_null() || !body["error"].is_null();
+    // By the key's presence: indexing gives Null both for an absent key and for an
+    // explicit null, and an explicit null is still an error field the answer carried.
+    let has_error = body.get("errcode").is_some() || body.get("error").is_some();
     Some(Challenge {
         session,
         flows,
@@ -7945,6 +7947,22 @@ approve 1
                 1,
             ),
             (
+                "token completed beside an explicit null error code, before the dummy stage",
+                vec![
+                    (401, token_flow(json!([TOKEN_STAGE, DUMMY_STAGE]))),
+                    free(),
+                    (
+                        401,
+                        json!({ "flows": [{ "stages": [TOKEN_STAGE, DUMMY_STAGE] }], "completed": [TOKEN_STAGE], "session": SYNTHETIC_SESSION, "errcode": null }),
+                    ),
+                    made(),
+                ],
+                Some(SYNTHETIC_TOKEN),
+                "other",
+                3,
+                1,
+            ),
+            (
                 "token completed beside an error with no code, before the dummy stage",
                 vec![
                     (401, token_flow(json!([TOKEN_STAGE, DUMMY_STAGE]))),
@@ -8066,6 +8084,7 @@ approve 1
                         "token completed beside an error, before the dummy stage",
                         "token completed beside a discarded error code, before the dummy stage",
                         "token completed beside an error with no code, before the dummy stage",
+                        "token completed beside an explicit null error code, before the dummy stage",
                     ]
                     .contains(&case)
                     {
