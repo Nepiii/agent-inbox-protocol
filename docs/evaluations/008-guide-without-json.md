@@ -69,8 +69,8 @@ person reported.
 
 **The program** (to build-protocol, Decision 007's owner):
 6. After `pair accept` and `pair confirm`, the "Next" lines could name `fact add` and `rule add`
-   before `run`, so that the screen and the page agree (`src/cli.rs`, the two "Next, open a
-   second terminal" messages).
+   before `run`, so that the screen and the page agree. Done in #195: they now do, and step 4
+   of the page quotes them.
 
 ## Still to show
 

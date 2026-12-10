@@ -356,12 +356,14 @@ fn rules_and_facts_are_written_by_answering_and_run_loads_them() {
         let files = ["rules.json", "facts.json", "templates.json"]
             .map(|f| std::fs::read(bob.dir.join(f)).unwrap());
         let screen = at_terminal(&bob.dir, args, &[]);
-        // With run --agent, the store check meets the agent's socket before the lock is
-        // tried: refused either way, nothing asked or written.
+        // With run --agent, its socket in the inbox is told apart from other contents
+        // (#189): the person hears that run is using the inbox, never about the socket;
+        // nothing is asked or written.
         assert!(
-            screen.contains("run is using this inbox") || screen.contains("inbox.sock"),
+            screen.contains("run is using this inbox"),
             "{args:?}: {screen}"
         );
+        assert!(!screen.contains("inbox.sock"), "{args:?}: {screen}");
         assert!(!screen.contains("EXIT 0"), "{args:?}: {screen}");
         assert_eq!(
             ["rules.json", "facts.json", "templates.json"]

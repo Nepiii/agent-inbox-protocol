@@ -65,18 +65,38 @@ pub const MAX_SOCKET_PATH: usize = 103;
 /// before the store is opened or any secret is asked for or used, so that an endpoint
 /// that could never be served costs nothing. The error never repeats the path: it may
 /// hold anything, line breaks and terminal controls included.
-pub fn socket_path(dir: &Path) -> Result<PathBuf, String> {
-    let absolute = std::path::absolute(dir)
-        .map_err(|e| format!("its directory cannot be made absolute ({})", e.kind()))?;
+pub fn socket_path(dir: &Path) -> Result<PathBuf, SocketPathError> {
+    let absolute = std::path::absolute(dir).map_err(|e| SocketPathError::NotAbsolute(e.kind()))?;
     let socket = absolute.join(SOCKET_NAME);
     let length = socket.as_os_str().len();
     if length > MAX_SOCKET_PATH {
-        return Err(format!(
-            "its socket path would be {length} bytes, and at most {MAX_SOCKET_PATH} fit. \
-             Choose a shorter directory."
-        ));
+        return Err(SocketPathError::TooLong(length));
     }
     Ok(socket)
+}
+
+/// Why an endpoint directory cannot hold the socket. The text never repeats the path.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SocketPathError {
+    NotAbsolute(std::io::ErrorKind),
+    /// The socket path would be this many bytes, more than [`MAX_SOCKET_PATH`] (error code
+    /// `agent-endpoint-path-too-long`).
+    TooLong(usize),
+}
+
+impl std::fmt::Display for SocketPathError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SocketPathError::NotAbsolute(kind) => {
+                write!(f, "its directory cannot be made absolute ({kind})")
+            }
+            // The way out depends on the command (run or connect): each caller says it.
+            SocketPathError::TooLong(length) => write!(
+                f,
+                "its socket path would be {length} bytes, and at most {MAX_SOCKET_PATH} fit."
+            ),
+        }
+    }
 }
 /// The longest line accepted from a bridge.
 pub const MAX_LINE: usize = 64 * 1024;
@@ -823,10 +843,11 @@ mod tests {
         assert_eq!(socket.as_os_str().len(), MAX_SOCKET_PATH);
         let over = format!("{fits}b");
         let refused = socket_path(Path::new(&over)).unwrap_err();
+        assert_eq!(refused, SocketPathError::TooLong(MAX_SOCKET_PATH + 1));
         assert_eq!(
-            refused,
+            refused.to_string(),
             format!(
-                "its socket path would be {} bytes, and at most {MAX_SOCKET_PATH} fit. Choose a shorter directory.",
+                "its socket path would be {} bytes, and at most {MAX_SOCKET_PATH} fit.",
                 MAX_SOCKET_PATH + 1
             )
         );
@@ -852,7 +873,7 @@ mod tests {
             "/tmp/synthetic\nforged line\u{1b}[2J{}",
             "x".repeat(MAX_SOCKET_PATH)
         );
-        let refused = socket_path(Path::new(&hostile)).unwrap_err();
+        let refused = socket_path(Path::new(&hostile)).unwrap_err().to_string();
         assert!(
             !refused.contains("synthetic") && !refused.contains("forged"),
             "{refused}"
