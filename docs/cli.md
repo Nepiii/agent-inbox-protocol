@@ -13,6 +13,8 @@ Spec references: [protocol](spec/v0.1/protocol.md), [threat model](spec/v0.1/thr
 scripts/dev-relay.sh [--port <n>]                           # the local relay (see below)
 agent-inbox setup                                           # a new inbox, asking one question at a time
 agent-inbox --dir <directory> init --relay http://127.0.0.1:<port> --user <name> [--device <ID>]
+agent-inbox --dir <directory> init --relay https://<relay> --user <name> [--relay-ca <file> [--relay-ca-sha256 <64 hex digits>]]  # over HTTPS (below)
+agent-inbox --dir <directory> relay-ca replace <file> [--relay-ca-sha256 <64 hex digits>]  # a rotated pinned CA (below)
 agent-inbox --dir <directory> pair invite [--minutes <n>] [--out <file>]  # an invite and its code
 agent-inbox --dir <directory> pair accept [<file>] [--out <file>]           # after comparing its code
 agent-inbox --dir <directory> pair confirm [<file>]                         # after comparing its code
@@ -22,6 +24,9 @@ agent-inbox --dir <directory> --non-interactive pair confirm [<file>] --code <25
 agent-inbox --dir <directory> --non-interactive pair confirm [<file>] --trust-channel     # scripts (below)
 agent-inbox --dir <directory> status                       # the inbox, its relay, its pairings
 agent-inbox --dir <directory> run [--agent-endpoint <dir>]  # the live agent
+agent-inbox --dir <directory> run --agent                   # with the agent endpoint in the inbox folder (below)
+agent-inbox --dir <directory> connect claude                # the line that connects Claude Code (below)
+agent-inbox --dir <directory> connect codex --user-wide     # the lines that connect Codex, user-wide (below)
 agent-inbox bridge --socket <dir>/inbox.sock --owner-uid <n>  # for an AI agent (below)
 ```
 
@@ -200,7 +205,8 @@ stop it.
   Neither is accepted at a terminal, where the code is always compared aloud. Without
   one, the command is refused.
 - **`--json`** prints the result as one JSON object on standard output and nothing else
-  there: `init` gives `userId`, `deviceId` and `relay`; `pair invite` gives `invite`,
+  there: `init` gives `userId`, `deviceId` and `relay`;
+  `relay-ca replace` gives `relayCaSha256`; `pair invite` gives `invite`,
   `text`, `code` and `file`; `pair accept` gives `pairing`, `acceptance`, `text`, `code`,
   `file` and `basis`; `pair confirm` gives `pairing` and `basis`. A failure is one JSON
   object on standard error, `{"error": …, "exit": …}`, and never contains a secret.
@@ -416,6 +422,51 @@ supported yet (#48), and a harness account other than yours is refused.
   `run` on that directory replaces a stale one. A question already encrypted is delivered until its
   deadline, which is never later than its grant's end, unless you revoke the pairing.
 
+### Connecting Claude Code or Codex
+
+(Decision 003, in `docs/decisions/`.) Two commands replace choosing a
+directory and writing the harness's configuration by hand:
+
+- `run --agent` serves the endpoint in the inbox folder itself, at
+  `<inbox>/agent/inbox.sock` by the folder's resolved path, with every check of
+  `--agent-endpoint`. If that path does not fit a socket address, it is refused before the
+  store is opened: use `--agent-endpoint` with a short directory then. Give one or the
+  other, not both.
+- `connect claude` and `connect codex --user-wide` (Linux and macOS) write no harness
+  configuration and run no harness. They print the harness's own command, for the person
+  to run. First they check two things:
+  - **the program's own path**, which the harness will keep and run. Fully resolved, it
+    must be a regular file its owner can run, owned by you or root, that nobody else may
+    write (mode bits and access-control entries), in directories owned by you or root
+    that nobody else may write in (so `/tmp` and other shared directories are refused).
+    It is checked from `/` down, each directory opened through the one above it and never
+    through a link, so the file checked is the one in the directories checked.
+    Otherwise `connect` prints nothing to run, says which part failed, and shows how to
+    install a private copy. This is a check at that moment: whoever can replace the file
+    later changes what the harness runs.
+  - **the endpoint**: one grants listing through `<inbox>/agent/inbox.sock`, as the bridge
+    asks it, with the process behind the socket checked to run as you, 5 seconds in all
+    (connecting included),
+    and the answer checked to be a grants listing (an empty one counts). The listing
+    changes nothing and is not printed. The first line says
+    `connect: your inbox's agent endpoint answers.` (it shows that a process running as you answered a grants listing on that socket, not which program it is), or
+    `connect: your inbox's agent endpoint did not answer: <reason>.`. In the second case
+    the lines that follow are marked as instructions, not a verified connection, and it
+    exits 1.
+- Before the line to run, it says what registering gives: the harness decides where the
+  bridge is loaded, not who may use your grants (any program running as you that reaches
+  the socket can, and can see each grant's peer, project, purpose and templates). It also
+  says that what your agent asks, and the answers it gets, pass through the harness, which
+  may send them to its model provider, and how to undo it.
+- Claude Code: `claude mcp add --scope local agent-inbox -- <program> bridge --socket
+  <socket> --owner-uid <UID>`, run in the project folder. Claude refuses a name it already
+  has.
+- Codex: only with `--user-wide`, because `codex mcp add` (0.167) writes the user
+  configuration, which every Codex session of yours loads, and replaces a server of the
+  same name. `connect` prints the lookup (`codex mcp get agent-inbox`) and the add as two
+  separate commands, the add with that warning. Without `--user-wide` it prints nothing to
+  run, and exits 1.
+
 ## Secrets
 
 Two secrets belong to each owner: the **store passphrase** (asked as the passphrase for
@@ -487,6 +538,49 @@ of this local pilot relay, not a recommendation for any other relay. Using it fr
 second machine is described in [Two machines](two-machines.md).
 `tests/cli_binary.rs` starts the relay this way and drives the built program through
 the pilot path; the acceptance run does so with the release build.
+
+## A relay over HTTPS
+
+(Decision 004, in `docs/decisions/`.) A relay address is an origin: a scheme, a host and a
+port, nothing else.
+
+- `http://127.0.0.1:<port>` and `http://[::1]:<port>`, exactly as written: plain HTTP is
+  for a relay on this machine only.
+- `https://<name>[:<port>]`, with a DNS name of ASCII letters, digits, `-` and `.` (no
+  `xn--` names, no other characters), or `https://<IPv4>` / `https://[<IPv6>]`, which the
+  certificate must name exactly. The port defaults to 443.
+- Refused, with the reason: a path (even `/`), a query, a fragment, `@`, `%`, `\`, a
+  trailing dot, a numeric host that is not four plain numbers, an IPv6 zone, any other
+  scheme, and plain HTTP to anything but the two forms above. It is stored, and printed,
+  in one canonical form, such as `https://relay.example:443`.
+
+**Trust.** An `https://` relay's certificate is checked against the operating system's
+trust store, or, with `init --relay-ca <file>`, against that one CA only, kept in the
+inbox as `relay-ca.pem`. Either way the certificate must name the host and be valid now,
+over TLS 1.2 or 1.3. There is no way to skip the check.
+- `--relay-ca` takes the CA only once you confirm its SHA-256: at your terminal you are
+  asked whether it is the fingerprint the relay's operator gave you over a channel you
+  trust; without a terminal, `--relay-ca-sha256 <64 hex digits>` must match it.
+- The CA is never taken from the relay.
+- A CA with plain HTTP is refused.
+
+**Binding.** The store, encrypted with your passphrase, records the relay's origin and
+how it is trusted, from the `init` that made the account. Every command that uses the
+account checks that `config.json` and `relay-ca.pem` still agree with that record before
+anything is sent; if they do not, it refuses with `…; nothing was sent`. An inbox made
+before this check, on one of the two loopback forms, has its record written from
+`config.json` the first time it is opened, without contacting the relay. To use another
+relay, make another inbox. `status` asks no secret, so it cannot read the record: it
+checks only that the relay in `config.json` answers.
+
+**`relay-ca replace <file>`** replaces the pinned CA when the relay's operator rotates
+it: the same confirmation as `--relay-ca`, then the passphrase, and nothing is sent. It
+writes the new CA beside the old one, changes the record, changes `config.json`, then
+puts the new CA in place. Interrupted, every command refuses until you run it again with
+the new CA.
+
+What a remote relay changes, for whoever is on the network path and for the relay's
+operator, is in the threat model.
 
 ## The relay account and its login
 

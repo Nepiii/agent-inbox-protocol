@@ -149,8 +149,27 @@ async fn command(args: &[String], secrets: EnvOrTerminal) -> Result<(), Failure>
             relay,
             user,
             device,
+            relay_ca,
+            relay_ca_sha256,
         } => {
-            let config = cli::init(&dir, &relay, &user, &device, &mut secrets).await?;
+            let config = match relay_ca {
+                None => cli::init(&dir, &relay, &user, &device, &mut secrets).await?,
+                Some(file) => {
+                    // The address first: a CA with plain HTTP is refused before the CA is read.
+                    let origin = agent_inbox::relay::Origin::parse(&relay).map_err(|why| {
+                        Failure::refused(format!("the relay address is not accepted: {why}"))
+                    })?;
+                    let trust = cli::confirmed_ca(
+                        &file,
+                        relay_ca_sha256.as_deref(),
+                        mode,
+                        &mut cli::ask_on_terminal,
+                    )?;
+                    let relay =
+                        agent_inbox::relay::Relay::new(origin, trust).map_err(Failure::refused)?;
+                    cli::init_relay(&dir, &relay, &user, &device, &mut secrets).await?
+                }
+            };
             if mode.json {
                 json(serde_json::json!({
                     "userId": config.user_id,
@@ -162,6 +181,23 @@ async fn command(args: &[String], secrets: EnvOrTerminal) -> Result<(), Failure>
                 println!(
                     "Its rules are in rules.json and its facts in facts.json, in that directory."
                 );
+            }
+        }
+        Invocation::RelayCaReplace {
+            file,
+            relay_ca_sha256,
+        } => {
+            let trust = cli::confirmed_ca(
+                &file,
+                relay_ca_sha256.as_deref(),
+                mode,
+                &mut cli::ask_on_terminal,
+            )?;
+            let sha256 = cli::replace_relay_ca(&dir, trust, &mut secrets).await?;
+            if mode.json {
+                json(serde_json::json!({ "relayCaSha256": sha256 }));
+            } else {
+                println!("relay-ca: replaced; this inbox now trusts the CA with SHA-256 {sha256}");
             }
         }
         Invocation::PairInvite { minutes, out } => {
@@ -380,7 +416,32 @@ async fn command(args: &[String], secrets: EnvOrTerminal) -> Result<(), Failure>
                 }
             }
         }
-        Invocation::Run { agent_endpoint } => {
+        Invocation::Connect { harness, user_wide } => {
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            {
+                let program = std::env::current_exe()?;
+                // SAFETY: getuid cannot fail and has no preconditions.
+                let me = unsafe { libc::getuid() };
+                let (lines, answered) = cli::connect(&dir, &harness, user_wide, &program, me)?;
+                for line in lines {
+                    println!("{line}");
+                }
+                if !answered {
+                    return Err(Failure::refused(
+                        "the agent endpoint did not answer: start run --agent, then connect again",
+                    ));
+                }
+            }
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            {
+                let _ = (harness, user_wide);
+                return Err(Failure::refused("connect exists on Linux and macOS only"));
+            }
+        }
+        Invocation::Run {
+            agent_endpoint,
+            agent,
+        } => {
             // Owner decisions, and every other command, are read from the controlling
             // terminal only (#71). Standard input, when it is not a terminal, is read for
             // listings only: as words, or with --json as one JSON request per line, each
@@ -394,7 +455,20 @@ async fn command(args: &[String], secrets: EnvOrTerminal) -> Result<(), Failure>
                 ));
             }
             let stop = stop_on_signal();
-            let endpoint = agent_endpoint.as_deref();
+            // --agent: the endpoint in the inbox folder itself, by its resolved path, which
+            // is the path connect prints for the bridge.
+            let in_inbox = if agent {
+                let inbox = std::fs::canonicalize(&dir).map_err(|e| {
+                    Failure::refused(format!(
+                        "the inbox folder cannot be resolved ({})",
+                        e.kind()
+                    ))
+                })?;
+                Some(inbox.join(cli::AGENT_DIR))
+            } else {
+                None
+            };
+            let endpoint = in_inbox.as_deref().or(agent_endpoint.as_deref());
             let terminal = if mode.non_interactive {
                 None
             } else {

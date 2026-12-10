@@ -439,6 +439,46 @@ fn the_built_program_pairs_asks_holds_and_releases_only_what_was_approved() {
 /// bridge expecting another owner gets nothing through; a second bridge (a new session,
 /// legacy MCP) gets nothing of the first's handles; and with Alice's `run` gone, every
 /// tool fails closed.
+/// `run --agent` (Decision 003) serves the agent endpoint in the inbox folder itself, at
+/// `<inbox>/agent/inbox.sock` by the folder's resolved path, which is the socket `connect`
+/// names; `connect`'s probe gets a grants listing (empty) from it as the bridge would, and
+/// once `run` has quit, the probe reports that nothing serves it.
+#[test]
+fn run_agent_serves_the_endpoint_that_connect_probes() {
+    use agent_inbox::connect::{probe, Probe, PROBE_BUDGET};
+    assert!(program().is_file(), "no program at {}", program().display());
+    let root = scratch("ra");
+    let relay = DevRelay::start(&format!("t-{}-runagent", std::process::id()));
+    // One letter: CI checkouts are deep, and the socket's path has at most 107 bytes.
+    let alice = Owner::new(&root, "a");
+    alice.once(&["init", "--relay", &relay.url, "--user", "alice"], "");
+    let socket = alice
+        .dir
+        .canonicalize()
+        .unwrap()
+        .join("agent")
+        .join("inbox.sock");
+    // SAFETY: getuid cannot fail and has no preconditions.
+    let me = unsafe { libc::getuid() };
+    assert_eq!(
+        probe(&socket, me, PROBE_BUDGET),
+        Probe::DidNotAnswer("there is no endpoint socket: run --agent is not running")
+    );
+    let mut a = Running::start_on_terminal(alice.command(&["run", "--agent"]));
+    let at = a.wait_for(0, "agent-inbox is running.").1;
+    a.wait_for(
+        at,
+        "no isolation: the agent runs as you and can read everything you can",
+    );
+    assert!(socket.exists(), "no socket at {}", socket.display());
+    assert_eq!(probe(&socket, me, PROBE_BUDGET), Probe::Answers);
+    a.type_line("quit");
+    let status = wait_exit(&mut a.child, "alice's run");
+    assert!(status.success(), "alice's run ended with {status}");
+    assert_ne!(probe(&socket, me, PROBE_BUDGET), Probe::Answers);
+    relay.stop();
+}
+
 #[test]
 fn an_agent_asks_a_peer_through_a_grant_with_the_built_program() {
     assert!(program().is_file(), "no program at {}", program().display());
