@@ -54,7 +54,107 @@ const CS: &str = "/_matrix/client/v3";
 /// program's exit code. Never contains reply, fact or question text, a passphrase, a
 /// password or a token.
 #[derive(Debug)]
-pub struct Failure(pub String, pub Exit);
+pub struct Failure(pub String, pub Exit, pub &'static str);
+
+/// The fixed error codes (Decision 005, 3b): one per refusal a person can meet, printed
+/// with it and counted (if the person agreed to count) under it. `other` is every refusal
+/// without a code of its own. The list is also `--help --json`'s `usage.errors`, and
+/// `docs/spec/v0.1/usage-codes.json`, which `scripts/cli-docs-check.sh` compares.
+pub const ERROR_CODES: &[(&str, &str)] = &[
+    (
+        "relay-unreachable",
+        "the relay did not answer in time, or could not be connected to",
+    ),
+    (
+        "relay-not-a-relay",
+        "something answered, but not as a relay does",
+    ),
+    (
+        "relay-address-refused",
+        "the relay address is not one the program accepts",
+    ),
+    (
+        "relay-certificate-refused",
+        "the relay's certificate was not accepted",
+    ),
+    (
+        "relay-ca-refused",
+        "the pinned relay CA is missing, changed, or not a usable certificate",
+    ),
+    (
+        "relay-binding-mismatch",
+        "config.json names another relay than the account's; nothing was sent",
+    ),
+    ("name-taken", "the user name is already taken on the relay"),
+    (
+        "store-passphrase-wrong",
+        "the passphrase does not open the inbox's store",
+    ),
+    ("secret-missing", "a secret was not given, or was empty"),
+    ("store-in-use", "another process has the inbox open"),
+    (
+        "store-unsafe",
+        "the inbox's folder can be entered or changed by others",
+    ),
+    ("no-inbox-here", "this folder holds no inbox"),
+    ("inbox-exists", "this folder already holds an inbox"),
+    (
+        "code-mismatch",
+        "the pairing code was not confirmed, or --code did not match",
+    ),
+    (
+        "pairing-file-invalid",
+        "the invite or acceptance is not valid, or not of the expected kind",
+    ),
+    ("invite-expired", "the invite has expired"),
+    ("invite-used", "the invite is unknown here, or already used"),
+    (
+        "pairing-not-active",
+        "the pairing is not active (awaiting its room, suspended or revoked)",
+    ),
+    (
+        "endpoint-not-answering",
+        "the inbox's agent endpoint did not answer (run --agent)",
+    ),
+    (
+        "program-path-refused",
+        "a harness should not keep this program's path",
+    ),
+    ("other", "any other refusal"),
+];
+
+/// The steps a usage report may say were reached (Decision 005, 3b), each defined.
+pub const USAGE_STEPS: &[(&str, &str)] = &[
+    ("setup", "an inbox was made (setup or init)"),
+    ("paired", "pair accept or pair confirm succeeded"),
+    ("run", "run started its owner loop"),
+    (
+        "answered",
+        "this inbox received an answer to a question it asked",
+    ),
+    (
+        "agent-connected",
+        "connect's probe of the agent endpoint answered",
+    ),
+];
+
+/// The platforms a usage report may name, and its count buckets (Decision 005, 3b).
+pub const USAGE_PLATFORMS: &[&str] = &["linux-x86_64", "linux-aarch64", "macos-arm64"];
+pub const USAGE_BUCKETS: &[&str] = &["1", "2-5", "6+"];
+/// The usage report's format, as `usage-codes.json` names it.
+pub const USAGE_FORMAT: &str = "agent-inbox-usage-1";
+
+/// The usage codes as one object: `--help --json`'s `usage`, and exactly the content of
+/// `docs/spec/v0.1/usage-codes.json`.
+pub fn usage_codes() -> Value {
+    json!({
+        "format": USAGE_FORMAT,
+        "errors": ERROR_CODES.iter().map(|(code, meaning)| json!({"code": code, "meaning": meaning})).collect::<Vec<_>>(),
+        "steps": USAGE_STEPS.iter().map(|(step, meaning)| json!({"step": step, "meaning": meaning})).collect::<Vec<_>>(),
+        "platforms": USAGE_PLATFORMS,
+        "buckets": USAGE_BUCKETS,
+    })
+}
 
 /// The class of a failure: the program's exit code (0 is success). Stable for scripts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -71,10 +171,48 @@ pub enum Exit {
 
 impl Failure {
     pub fn refused(text: impl Into<String>) -> Self {
-        Self(text.into(), Exit::Refused)
+        Self(text.into(), Exit::Refused, "other")
     }
     pub fn secret(text: impl Into<String>) -> Self {
-        Self(text.into(), Exit::Secret)
+        Self(text.into(), Exit::Secret, "secret-missing")
+    }
+    /// The same failure, with its error code from [`ERROR_CODES`].
+    pub fn code(mut self, code: &'static str) -> Self {
+        debug_assert!(ERROR_CODES.iter().any(|(c, _)| *c == code), "{code}");
+        self.2 = code;
+        self
+    }
+}
+
+/// The error code of an agent error (Decision 005): the typed ones map directly; the
+/// store directory's checks report in words, and are matched by their fixed wording.
+fn agent_error_code(e: &AgentError) -> &'static str {
+    match e {
+        AgentError::StorePassphrase => "store-passphrase-wrong",
+        AgentError::StoreBusy => "store-in-use",
+        AgentError::UnknownInvite => "invite-used",
+        AgentError::InviteExpired => "invite-expired",
+        AgentError::InvalidPairingInput(_) => "pairing-file-invalid",
+        AgentError::PairingNotActive => "pairing-not-active",
+        AgentError::Transport(t) => transport_error_code(t),
+        AgentError::State(why)
+            if why.contains("must be mode 700")
+                || why.contains("accessible to group or others") =>
+        {
+            "store-unsafe"
+        }
+        AgentError::State(why) if why.contains("there is no agent in this directory") => {
+            "no-inbox-here"
+        }
+        _ => "other",
+    }
+}
+
+fn transport_error_code(e: &TransportError) -> &'static str {
+    match e {
+        TransportError::Unreachable(_) => "relay-unreachable",
+        TransportError::NotJson => "relay-not-a-relay",
+        _ => "other",
     }
 }
 
@@ -90,7 +228,15 @@ impl<E: std::error::Error + 'static> From<E> for Failure {
                 _ => Exit::Refused,
             },
         };
-        Self(e.to_string(), exit)
+        let code = match (
+            any.downcast_ref::<AgentError>(),
+            any.downcast_ref::<TransportError>(),
+        ) {
+            (Some(agent), _) => agent_error_code(agent),
+            (_, Some(transport)) => transport_error_code(transport),
+            _ => "other",
+        };
+        Self(e.to_string(), exit, code)
     }
 }
 
@@ -210,7 +356,7 @@ impl Secrets for EnvOrTerminal {
             .injected
             .iter()
             .find_map(|(kind, injected)| match injected {
-                Some(Err(Failure(why, _))) if *kind == secret => Some(why.clone()),
+                Some(Err(Failure(why, ..))) if *kind == secret => Some(why.clone()),
                 _ => None,
             });
         if let Some(why) = malformed {
@@ -557,7 +703,7 @@ async fn init_with(
         return changed();
     }
     if dir.join("config.json").exists() {
-        return fail("this directory already holds an agent");
+        return Err(Failure::refused("this directory already holds an agent").code("inbox-exists"));
     }
     let passphrase = secrets.get(Secret::StorePassphrase)?;
     let password = secrets.get(Secret::AccountPassword)?;
@@ -670,6 +816,7 @@ fn registration_failure(e: TransportError) -> Failure {
     match &e {
         TransportError::Status { status: 400, body } if body["errcode"] == "M_USER_IN_USE" => {
             Failure::refused("this user name is already taken on this relay: choose another --user")
+                .code("name-taken")
         }
         _ => e.into(),
     }
@@ -704,10 +851,11 @@ pub struct StatusReport {
 /// while `run` does.
 pub async fn status(dir: &Path) -> Result<StatusReport, Failure> {
     if !dir.join("config.json").is_file() {
-        return fail(format!(
+        return Err(Failure::refused(format!(
             "no inbox at {}: create one with init",
             inert(&dir.to_string_lossy())
-        ));
+        ))
+        .code("no-inbox-here"));
     }
     let config: Config = read_json(&dir.join("config.json"))?;
     let pairings = crate::agent::read_pairings(dir)
@@ -915,7 +1063,7 @@ pub async fn setup_questions(
                     " To see it, run these two lines:\n  cd {word}\n  agent-inbox --dir . status\nTo start another one, run setup again and give a new folder."
                 ));
             }
-            return fail(text);
+            return Err(Failure::refused(text).code("inbox-exists"));
         }
         match std::fs::symlink_metadata(&path) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -1179,10 +1327,11 @@ pub fn connect(
         );
     }
     if !dir.join("config.json").is_file() {
-        return fail(format!(
+        return Err(Failure::refused(format!(
             "no inbox in this folder ({}): cd to your inbox's folder, or create one with setup",
             inert(&dir.to_string_lossy())
-        ));
+        ))
+        .code("no-inbox-here"));
     }
     let inbox = std::fs::canonicalize(dir).map_err(|e| {
         Failure::refused(format!(
@@ -1246,7 +1395,7 @@ pub fn connect(
             text.push('\n');
             text.push_str(&advice);
         }
-        return fail(text);
+        return Err(Failure::refused(text).code("program-path-refused"));
     }
     let program_word = shell_word(&program).ok_or_else(|| {
         Failure::refused("the program's path cannot be printed as a command safely")
@@ -1356,8 +1505,10 @@ pub fn read_pairing_file(
 ) -> Result<Vec<u8>, Failure> {
     let full = absolute(path, cwd);
     match std::fs::File::open(&full) {
-        Ok(file) => crate::pairfile::read_bounded(file)
-            .map_err(|why| Failure::refused(format!("that is not an {}: {why}", kind.word()))),
+        Ok(file) => crate::pairfile::read_bounded(file).map_err(|why| {
+            Failure::refused(format!("that is not an {}: {why}", kind.word()))
+                .code("pairing-file-invalid")
+        }),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             let folder = full.parent().unwrap_or(cwd);
             let name = full.file_name().map(Path::new).unwrap_or(path);
@@ -1414,10 +1565,11 @@ pub fn check_pairing(
             if matches!(answer.trim(), "y" | "yes") {
                 Ok(PairBasis::CodeMatched)
             } else {
-                fail(format!(
+                Err(Failure::refused(format!(
                     "pair: the codes were not confirmed, so nothing was done with this {}.",
                     kind.word()
                 ))
+                .code("code-mismatch"))
             }
         }
         (true, _) => fail(
@@ -1428,10 +1580,11 @@ pub fn check_pairing(
             kind.word()
         )),
         (false, PairCheck::Code(expected)) if expected == code => Ok(PairBasis::CodeMatched),
-        (false, PairCheck::Code(_)) => fail(format!(
+        (false, PairCheck::Code(_)) => Err(Failure::refused(format!(
             "pair: --code does not match this {}, so nothing was done with it.",
             kind.word()
-        )),
+        ))
+        .code("code-mismatch")),
         (false, PairCheck::TrustChannel) => Ok(PairBasis::TrustedChannel),
     }
 }
@@ -3488,7 +3641,7 @@ pub fn help_json() -> Value {
             "options": c.options.iter().filter(|o| here(o.endpoint_only)).map(option).collect::<Vec<_>>(),
             "modes": c.modes,
             "stdin": c.stdin,
-            "json": if c.modes { json!({ "ok": c.json, "error": ["error", "exit"] }) } else { Value::Null },
+            "json": if c.modes { json!({ "ok": c.json, "error": ["error", "exit", "code"] }) } else { Value::Null },
             "about": c.about,
         })
     };
@@ -3542,6 +3695,7 @@ pub fn help_json() -> Value {
             .map(|(code, about)| json!({ "code": code, "about": about }))
             .collect::<Vec<_>>(),
         "environment": [STORE_PASSPHRASE, ACCOUNT_PASSWORD],
+        "usage": usage_codes(),
     })
 }
 
@@ -4005,6 +4159,75 @@ mod tests {
             Spot::Unsafe("it is not a regular file")
         );
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// The usage codes (Decision 005): the committed `docs/spec/v0.1/usage-codes.json` is
+    /// exactly what the program says; codes are unique kebab-case, `other` is last; the
+    /// typed agent errors map to their codes, and the store directory's refusals by their
+    /// fixed wording.
+    #[test]
+    fn the_usage_codes_are_one_list() {
+        let file: Value =
+            serde_json::from_str(include_str!("../docs/spec/v0.1/usage-codes.json")).unwrap();
+        assert_eq!(file, usage_codes());
+        let codes: Vec<&str> = ERROR_CODES.iter().map(|(c, _)| *c).collect();
+        let mut unique = codes.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(unique.len(), codes.len());
+        assert_eq!(codes.last(), Some(&"other"));
+        for code in &codes {
+            assert!(
+                code.bytes().all(|b| b.is_ascii_lowercase() || b == b'-'),
+                "{code}"
+            );
+        }
+        for (e, code) in [
+            (AgentError::StorePassphrase, "store-passphrase-wrong"),
+            (AgentError::StoreBusy, "store-in-use"),
+            (AgentError::UnknownInvite, "invite-used"),
+            (AgentError::InviteExpired, "invite-expired"),
+            (AgentError::InvalidPairingInput("x"), "pairing-file-invalid"),
+            (AgentError::PairingNotActive, "pairing-not-active"),
+            (
+                AgentError::Transport(TransportError::Unreachable("x".into())),
+                "relay-unreachable",
+            ),
+            (
+                AgentError::Transport(TransportError::NotJson),
+                "relay-not-a-relay",
+            ),
+            (
+                AgentError::State("there is no agent in this directory".into()),
+                "no-inbox-here",
+            ),
+            (AgentError::Halted, "other"),
+        ] {
+            let failure: Failure = e.into();
+            assert_eq!(failure.2, code, "{}", failure.0);
+            assert!(codes.contains(&failure.2));
+        }
+        // The store directory's own refusal, as Claimed::new words it.
+        let dir = std::env::temp_dir().join(format!("aip-codes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o770)).unwrap();
+        }
+        let refused: Failure = crate::agent::Claimed::new(&dir, false)
+            .err()
+            .unwrap()
+            .into();
+        assert_eq!(refused.2, "store-unsafe", "{}", refused.0);
+        std::fs::remove_dir_all(&dir).unwrap();
+        let missing: Failure = crate::agent::Claimed::new(&dir, false)
+            .err()
+            .unwrap()
+            .into();
+        assert_eq!(missing.2, "no-inbox-here", "{}", missing.0);
+        assert_eq!(Failure::refused("x").2, "other");
+        assert_eq!(Failure::secret("x").2, "secret-missing");
     }
 
     /// A machine-channel request with a repeated key is malformed (5.1 L4; the typed
@@ -6028,7 +6251,7 @@ approve 1
             secrets.get(Secret::StorePassphrase).unwrap(),
             "synthetic-passphrase"
         );
-        let Failure(why, _) = secrets.get(Secret::AccountPassword).unwrap_err();
+        let Failure(why, ..) = secrets.get(Secret::AccountPassword).unwrap_err();
         assert!(
             why.contains(ACCOUNT_PASSWORD) && !why.contains("synthetic"),
             "{why}"
@@ -6077,7 +6300,7 @@ approve 1
             "--owner-uid 1000",
             "--socket s --owner-uid root",
         ] {
-            let Err(Failure(why, _)) = parse_bridge(&args(refused)) else {
+            let Err(Failure(why, ..)) = parse_bridge(&args(refused)) else {
                 panic!("{refused} was accepted");
             };
             assert!(!why.contains("SYNTHETIC-SECRET"), "{why}");
@@ -6099,7 +6322,7 @@ approve 1
             "--dir a pair invite --minutes --json",
             "--dir a run --agent-endpoint --json",
         ] {
-            let Failure(message, exit) = parse(&args(line)).unwrap_err();
+            let Failure(message, exit, ..) = parse(&args(line)).unwrap_err();
             assert_eq!(exit, Exit::Refused, "{line}");
             assert!(message.contains("needs a value"), "{line}: {message}");
         }
@@ -6178,7 +6401,7 @@ approve 1
             "--dir a --password synthetic-value run",
             "--dir a run -p",
         ] {
-            let Failure(message, _) = parse(&args(line)).unwrap_err();
+            let Failure(message, ..) = parse(&args(line)).unwrap_err();
             assert!(
                 message.contains("secrets are never given as options"),
                 "{line}"
@@ -6267,7 +6490,7 @@ approve 1
             let _ = std::fs::remove_dir_all(&dir);
             let relay = one_answer_relay(answer);
             let refused = init(&dir, &relay, "alice", "DEV", &mut TwoSecrets).await;
-            let Err(Failure(text, _)) = refused else {
+            let Err(Failure(text, ..)) = refused else {
                 panic!("{what}: registered")
             };
             assert!(
@@ -6342,7 +6565,7 @@ approve 1
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("facts.json");
         std::fs::write(&path, br#"[{"statement": "Invoice 7 is 120 euros" oops}]"#).unwrap();
-        let Failure(message, _) = read_json::<Value>(&path).unwrap_err();
+        let Failure(message, ..) = read_json::<Value>(&path).unwrap_err();
         std::fs::remove_dir_all(&dir).unwrap();
         assert!(message.contains("facts.json") && message.contains("line 1"));
         assert!(!message.contains("Invoice"), "{message}");

@@ -48,14 +48,18 @@ fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         // A `Failure` never carries reply, fact or question text, or a secret. Its class
         // is the exit code (cli::Exit); with --json it is also printed as one JSON object.
-        Err(Failure(message, exit)) => {
+        // Its error code (cli::ERROR_CODES) is printed with it: in brackets after the text,
+        // unless it is `other`, and as `code` in the JSON object.
+        Err(Failure(message, exit, code)) => {
             if cli::requested_mode(&args).json {
                 eprintln!(
                     "{}",
-                    serde_json::json!({ "error": message, "exit": exit as u8 })
+                    serde_json::json!({ "error": message, "exit": exit as u8, "code": code })
                 );
-            } else {
+            } else if code == "other" {
                 eprintln!("agent-inbox: {message}");
+            } else {
+                eprintln!("agent-inbox: {message} [{code}]");
             }
             ExitCode::from(exit as u8)
         }
@@ -66,7 +70,7 @@ fn main() -> ExitCode {
 fn bridge(args: &[String]) -> ExitCode {
     let (socket, owner_uid) = match cli::parse_bridge(args) {
         Ok(parsed) => parsed,
-        Err(Failure(message, _)) => {
+        Err(Failure(message, ..)) => {
             eprintln!("agent-inbox bridge: {message}");
             return ExitCode::FAILURE;
         }
@@ -176,11 +180,12 @@ async fn command(args: &[String], secrets: EnvOrTerminal) -> Result<(), Failure>
                 .transpose()?;
             let invite = match cli::pair_invite(&dir, minutes, &mut secrets).await {
                 Ok(invite) => invite,
-                Err(Failure(why, exit)) => {
+                Err(Failure(why, exit, code)) => {
                     let left = reserved.as_ref().map(cli::ReservedFile::left_behind);
                     return Err(Failure(
                         left.map_or(why.clone(), |left| format!("{why}; {left}")),
                         exit,
+                        code,
                     ));
                 }
             };
@@ -238,11 +243,12 @@ async fn command(args: &[String], secrets: EnvOrTerminal) -> Result<(), Failure>
                 .transpose()?;
             let (pairing, acceptance) = match cli::pair_accept(&dir, &invite, &mut secrets).await {
                 Ok(accepted) => accepted,
-                Err(Failure(why, exit)) => {
+                Err(Failure(why, exit, code)) => {
                     let left = reserved.as_ref().map(cli::ReservedFile::left_behind);
                     return Err(Failure(
                         left.map_or(why.clone(), |left| format!("{why}; {left}")),
                         exit,
+                        code,
                     ));
                 }
             };
@@ -344,12 +350,13 @@ async fn command(args: &[String], secrets: EnvOrTerminal) -> Result<(), Failure>
             eprintln!("  Creating your account and your keys ...");
             cli::init_fresh(&dir, &relay, &user, "AGENTINBOX", &mut answers)
                 .await
-                .map_err(|Failure(why, exit)| {
+                .map_err(|Failure(why, exit, code)| {
                     Failure(
                         format!(
                             "{why}. If the relay registered the name before this stopped, that name stays taken: run setup again with a new folder and another name."
                         ),
                         exit,
+                        code,
                     )
                 })?;
             for line in cli::setup_done_lines(&dir) {
@@ -393,7 +400,8 @@ async fn command(args: &[String], secrets: EnvOrTerminal) -> Result<(), Failure>
                 if !answered {
                     return Err(Failure::refused(
                         "the agent endpoint did not answer: start run --agent, then connect again",
-                    ));
+                    )
+                    .code("endpoint-not-answering"));
                 }
             }
             #[cfg(not(any(target_os = "linux", target_os = "macos")))]
