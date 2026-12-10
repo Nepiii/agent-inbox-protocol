@@ -1066,12 +1066,28 @@ async fn init_with(
         ));
     }
     let anonymous = HttpTransport::for_relay(relay, "")?;
-    let registered = register_account(&anonymous, user, &password, device_id, secrets).await?;
+    let Registered {
+        answer: registered,
+        invitation_sent,
+    } = register_account(&anonymous, user, &password, device_id, secrets).await?;
+    // A refusal of the answer below, after the invitation went out, still says that it
+    // may have been used; the answer's credentials are never used or saved either way.
+    let refuse = |why: &str| -> Failure {
+        if invitation_sent {
+            Failure::refused(format!(
+                "{why}; the invitation may have been used (its operator's list of invitations shows its uses)"
+            ))
+        } else {
+            Failure::refused(why)
+        }
+    };
     let (Some(user_id), Some(token)) = (
         registered["user_id"].as_str(),
         registered["access_token"].as_str(),
     ) else {
-        return fail("the relay's answer to the registration is incomplete");
+        return Err(refuse(
+            "the relay's answer to the registration is incomplete",
+        ));
     };
     // The account registered must be the one asked for, on this device, before its token
     // is used or anything about it is saved: the answer must name a user ID whose localpart
@@ -1082,7 +1098,9 @@ async fn init_with(
         .ok()
         .is_some_and(|id| id.localpart() == user);
     if !asked || registered["device_id"].as_str() != Some(device_id) {
-        return fail("the relay registered an account or device other than the one asked for");
+        return Err(refuse(
+            "the relay registered an account or device other than the one asked for",
+        ));
     }
     let config = Config {
         relay: relay.origin.base(),
@@ -1223,21 +1241,23 @@ fn choose_flow(c: &Challenge) -> Option<Plan> {
     }
 }
 
-/// A stage's type name as it may be shown: a plain, bounded name, or a placeholder.
-fn stage_name(stage: &str) -> &str {
-    if (1..=64).contains(&stage.len())
-        && stage
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"._-".contains(&b))
-    {
-        stage
-    } else {
-        "(an unnamed stage)"
+/// A stage as it may be shown: fixed text for the stages the Matrix specification names,
+/// and one placeholder for anything else. Nothing the relay sent is ever printed.
+fn stage_name(stage: &str) -> &'static str {
+    match stage {
+        DUMMY_STAGE => "no step (m.login.dummy)",
+        TOKEN_STAGE => "an invitation (m.login.registration_token)",
+        "m.login.recaptcha" => "a captcha",
+        "m.login.email.identity" => "an email address",
+        "m.login.msisdn" => "a phone number",
+        "m.login.terms" => "accepting terms",
+        "m.login.sso" => "single sign-on",
+        _ => "a step the program does not know",
     }
 }
 
 fn registration_closed(c: Option<&Challenge>) -> Failure {
-    let mut asked: Vec<&str> = c
+    let mut asked: Vec<&'static str> = c
         .map(|c| c.flows.iter().flatten().map(|s| stage_name(s)).collect())
         .unwrap_or_default();
     asked.sort_unstable();
@@ -1281,22 +1301,35 @@ fn access_refused() -> Failure {
     .code("relay-access-refused")
 }
 
+/// What a registration answered, and whether a request carrying the invitation was sent
+/// (then a refusal of that answer must still say the invitation may have been used).
+#[derive(Debug)]
+struct Registered {
+    answer: Value,
+    invitation_sent: bool,
+}
+
 /// `register`, with the dummy stage first, and an invitation only when the relay asks
-/// for one in a flow the program can complete (Decision 009, 2a): the session, the user
-/// name, the origin and the trust stay fixed; the name is checked before the invitation
-/// is used; the invitation is sent once, and never again after an unclear answer.
+/// for one in a flow the program can complete (Decision 009, 2a): the session, the flows,
+/// the user name, the origin and the trust stay fixed; the name is checked before the
+/// invitation is used; the invitation is sent once, and never again after an unclear
+/// answer.
 async fn register_account(
     anonymous: &HttpTransport,
     user: &str,
     password: &str,
     device_id: &str,
     secrets: &mut impl Secrets,
-) -> Result<Value, Failure> {
+) -> Result<Registered, Failure> {
     let path = format!("{CS}/register");
     let body = |auth: Value| {
         json!({
             "username": user, "password": password, "device_id": device_id, "auth": auth,
         })
+    };
+    let without = |answer: Value| Registered {
+        answer,
+        invitation_sent: false,
     };
     let challenge = match anonymous
         .call(
@@ -1306,7 +1339,7 @@ async fn register_account(
         )
         .await
     {
-        Ok(answer) => return Ok(answer),
+        Ok(answer) => return Ok(without(answer)),
         Err(TransportError::Status { status: 403, .. }) => {
             return Err(closed_or_access_refused(anonymous).await)
         }
@@ -1331,14 +1364,20 @@ async fn register_account(
                 Some(body(json!({ "type": DUMMY_STAGE, "session": session }))),
             )
             .await
+            .map(without)
             .map_err(registration_failure),
         Some(Plan::Token { then_dummy }) => {
-            // The name first, so that a taken name does not use the invitation. This is
-            // advice, not a reservation.
+            // The state the relay starts from: only the dummy stage, which was sent, may
+            // already be completed.
+            if challenge.completed.iter().any(|s| s != DUMMY_STAGE) {
+                return Err(registration_uncertain_before());
+            }
+            // The name first, so that a name the relay says is taken does not use the
+            // invitation. This is advice, not a reservation.
             match anonymous
                 .call(
                     Method::Get,
-                    &format!("{CS}/register/available?username={user}"),
+                    &format!("{CS}/register/available?username={}", query_value(user)),
                     None,
                 )
                 .await
@@ -1370,8 +1409,12 @@ async fn register_account(
                 )
                 .await;
             drop(token);
+            let sent_ok = |answer: Value| Registered {
+                answer,
+                invitation_sent: true,
+            };
             let next = match sent {
-                Ok(answer) => return Ok(answer),
+                Ok(answer) => return Ok(sent_ok(answer)),
                 Err(TransportError::Status {
                     status: 401,
                     body: answer,
@@ -1386,7 +1429,10 @@ async fn register_account(
                 }
                 Err(_) => return Err(registration_uncertain()),
             };
+            // The same session and the same flows, and nothing completed but what was
+            // sent.
             if next.session != session
+                || next.flows != challenge.flows
                 || next
                     .completed
                     .iter()
@@ -1395,9 +1441,14 @@ async fn register_account(
                 return Err(registration_uncertain());
             }
             if !next.completed.iter().any(|s| s == TOKEN_STAGE) {
-                // Refused only when the answer ties an error to the invitation's stage:
-                // the stage left incomplete, with an error given for it.
-                return Err(if next.errcode.is_some() {
+                // Refused only when the answer refuses the invitation itself: its stage
+                // left incomplete, with an error that means refusal. A rate limit or any
+                // other error is not.
+                let refusal = matches!(
+                    next.errcode.as_deref(),
+                    Some("M_FORBIDDEN" | "M_UNAUTHORIZED")
+                );
+                return Err(if refusal {
                     Failure::refused(
                         "the relay did not accept this invitation (it may be used, expired or revoked): ask its operator for a new one",
                     )
@@ -1416,9 +1467,32 @@ async fn register_account(
                     Some(body(json!({ "type": DUMMY_STAGE, "session": session }))),
                 )
                 .await
+                .map(sent_ok)
                 .map_err(|_| registration_uncertain())
         }
     }
+}
+
+/// The relay's challenge was not in a state the program starts from: nothing carrying the
+/// invitation was asked for or sent.
+fn registration_uncertain_before() -> Failure {
+    Failure::refused(
+        "the relay's registration challenge was not in the state this program starts from, so the invitation was not asked for or sent: nothing was registered",
+    )
+}
+
+/// `text` as a URL query value: unreserved characters as they are, every other byte
+/// percent-encoded, so that the name checked is exactly the name registered.
+fn query_value(text: &str) -> String {
+    text.bytes()
+        .map(|b| {
+            if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
+                (b as char).to_string()
+            } else {
+                format!("%{b:02X}")
+            }
+        })
+        .collect()
 }
 
 /// A failed registration, as the owner sees it. A user name the relay already has
@@ -7808,6 +7882,61 @@ approve 1
                 1,
             ),
             (
+                "a stage completed before anything was sent",
+                vec![(
+                    401,
+                    json!({ "flows": [{ "stages": [TOKEN_STAGE] }], "completed": [TOKEN_STAGE], "session": SYNTHETIC_SESSION }),
+                )],
+                Some(SYNTHETIC_TOKEN),
+                "other",
+                1,
+                0,
+            ),
+            (
+                "a changed flow after the token",
+                vec![
+                    (401, challenge()),
+                    free(),
+                    (
+                        401,
+                        json!({ "flows": [{ "stages": [TOKEN_STAGE, "m.login.terms"] }], "session": SYNTHETIC_SESSION, "errcode": "M_FORBIDDEN" }),
+                    ),
+                ],
+                Some(SYNTHETIC_TOKEN),
+                "other",
+                3,
+                1,
+            ),
+            (
+                "a rate limit on the token's stage",
+                vec![
+                    (401, challenge()),
+                    free(),
+                    (
+                        401,
+                        json!({ "flows": [{ "stages": [TOKEN_STAGE] }], "session": SYNTHETIC_SESSION, "errcode": "M_LIMIT_EXCEEDED" }),
+                    ),
+                ],
+                Some(SYNTHETIC_TOKEN),
+                "other",
+                3,
+                1,
+            ),
+            (
+                "an opaque stage",
+                vec![(
+                    401,
+                    token_flow(json!([
+                        TOKEN_STAGE,
+                        "opaqueSyntheticSessionShapedValue0001"
+                    ])),
+                )],
+                Some(SYNTHETIC_TOKEN),
+                "registration-closed",
+                1,
+                0,
+            ),
+            (
                 "dropped after the token",
                 vec![(401, challenge()), free(), (0, json!(null))],
                 Some(SYNTHETIC_TOKEN),
@@ -7849,7 +7978,18 @@ approve 1
                         !text.contains(SYNTHETIC_TOKEN) && !text.contains(SYNTHETIC_SESSION),
                         "{case}: {text}"
                     );
-                    if case == "dropped after the token" || case == "changed session" {
+                    assert!(
+                        !text.contains("opaqueSyntheticSessionShapedValue0001"),
+                        "{case}: {text}"
+                    );
+                    if [
+                        "dropped after the token",
+                        "changed session",
+                        "a changed flow after the token",
+                        "a rate limit on the token's stage",
+                    ]
+                    .contains(&case)
+                    {
                         assert!(text.contains("may have been used"), "{case}: {text}");
                     }
                 }
@@ -7880,6 +8020,55 @@ approve 1
                 );
             }
         }
+    }
+
+    /// Decision 009: an answer refused after the invitation went out (another account,
+    /// or no device) still says that the invitation may have been used, and its token is
+    /// never used: no configuration is made.
+    #[tokio::test]
+    async fn a_refused_answer_after_an_invitation_says_it_may_be_used() {
+        struct TokenAndTwo;
+        impl Secrets for TokenAndTwo {
+            fn get(&mut self, secret: Secret) -> Result<String, Failure> {
+                Ok(match secret {
+                    Secret::RegistrationToken => SYNTHETIC_TOKEN.into(),
+                    _ => "synthetic-secret".into(),
+                })
+            }
+        }
+        for (answer, what) in [
+            (
+                json!({ "user_id": "@mallory:relay.test", "access_token": "t", "device_id": "DEV" }),
+                "another-user",
+            ),
+            (
+                json!({ "user_id": "@alice:relay.test", "access_token": "t" }),
+                "no-device",
+            ),
+        ] {
+            let dir = std::env::temp_dir()
+                .canonicalize()
+                .unwrap()
+                .join(format!("reg-inv-{what}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let (url, _) = scripted_relay(vec![
+                (
+                    401,
+                    json!({ "flows": [{ "stages": [TOKEN_STAGE] }], "session": SYNTHETIC_SESSION }),
+                ),
+                (200, json!({ "available": true })),
+                (200, answer),
+            ]);
+            let Err(Failure(text, ..)) = init(&dir, &url, "alice", "DEV", &mut TokenAndTwo).await
+            else {
+                panic!("{what}: registered")
+            };
+            assert!(text.contains("may have been used"), "{what}: {text}");
+            assert!(!dir.join("config.json").exists(), "{what}");
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+        assert_eq!(query_value("a b/c?d&e"), "a%20b%2Fc%3Fd%26e");
+        assert_eq!(query_value("alice.bob_1-x~"), "alice.bob_1-x~");
     }
 
     struct TwoSecrets;

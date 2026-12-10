@@ -593,13 +593,14 @@ open the store is reported as such, without repeating it.
 relay that registers by invitation, such as one run with Decision 008's script. Its
 operator gives it to you; it is single-use and expires.
 
-- `setup` and `init` ask for it only when the relay asks for one: hidden, at the
-  terminal (`Invitation from the relay's operator (not shown):`), or from
-  `AGENT_INBOX_REGISTRATION_TOKEN`, taken out of the environment with the other two.
-  With `--non-interactive` and no such variable, the program stops before sending
-  anything that carries an invitation.
-- Your name is checked first, so a taken name does not use it up. The invitation is
-  sent once. If the relay refuses it, the refusal says so (`invitation-refused`): ask
+- `setup` and `init` ask for it only when the relay asks for one. `setup` asks at its
+  terminal, hidden (`Invitation from the relay's operator (not shown):`). `init` asks
+  the same way, or takes it from `AGENT_INBOX_REGISTRATION_TOKEN`, taken out of the
+  environment with the other two; with `--non-interactive` and no such variable, `init`
+  stops before sending anything that carries an invitation.
+- Your name is checked first: if the relay says it is taken, no invitation is sent.
+  That check does not reserve the name, so another registration can still take it in
+  between. The invitation is sent once. If the relay refuses it, the refusal says so (`invitation-refused`): ask
   the operator for a new one. If the answer does not say whether the account was made
   (a dropped connection, for example), nothing more is sent, and the invitation may
   have been used: the operator's list of invitations shows it.
