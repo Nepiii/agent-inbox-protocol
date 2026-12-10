@@ -1,7 +1,8 @@
 # Decision 008: your own relay in one command
 
-Status: **proposed design**, for review by review-security before anything is built. Issue
-#198, roadmap 0.2. Synthetic data only.
+Status: **accepted**, 2026-12-10, with Decision 006 (the owner chose B). Built in #203, and
+rehearsed on a real server the same day: the record and its findings are below. Issue #198,
+roadmap 0.2. Synthetic data only.
 
 The free path must not depend on the project. Anyone who can rent a small Linux server and
 point a DNS name at it should be able to run their own relay in under 15 minutes, with one
@@ -413,6 +414,75 @@ receipts reviewed by review-security:
 
 If the pinned relay or Caddy cannot do one of these, this card changes and comes back for
 review.
+
+## The rehearsal, 2026-12-10
+
+Run on a throwaway Debian 12 server (x86_64, systemd 252) in the owner's Google Cloud project,
+named `34-90-212-195.sslip.io` (a public name service that maps the address into the name),
+with synthetic data only. Each step was cleared by review-security at an exact commit, from
+`baaba39` to `2b6f6c2`, and its receipts recorded. Credentials never appeared in them. The
+server was then torn down by `teardown` and deleted at the provider, with a read-back.
+
+**Shown**, by the list above:
+
+- 1: a restricted `install` reached `status: ok` in 22 seconds. The certificate came later:
+  see finding 8.
+- 2: an unlisted address got 403 at the front, with or without a forged `X-Forwarded-For` or
+  `Forwarded`; the restriction held after reinstalls, a failed install, restarts and reboots.
+- 3: a Let's Encrypt certificate issued by TLS-ALPN while restricted, port 80 never open; only
+  22 and 443 reachable.
+- 4: SSH from new sessions after install and reboots; an unconfirmed firewall change rolled
+  back by itself.
+- 5: `restrict` took effect at once and held across a reboot.
+- 6: two inboxes made with invitations, paired and answered a question over HTTPS.
+- 7: registration off with no invitation; a single-use invitation made one account and was
+  refused the second time; a revoked one was refused; token-less and guest registration
+  refused while one was open; `uninvite` of the last turned registration off across a
+  restart; no token in either journal.
+- 8: the first account was not an admin.
+- 9: `disable` ended the account's existing access tokens (401) and its sign-in (403).
+- 10: federation, key, admin and media paths 404; a body over 1 MB 413.
+- 11: after three wrong passwords, 429, whatever forged address each request carried.
+- 12: the namespace configured for 7 days and 200 MB at most (read back; its expiry was not
+  waited for).
+- 13: `stop` ended an established connection and refused new ones, and held across a reboot,
+  an `install`, an admin command and a direct `systemctl start`.
+- 14: SIGKILL during an activation, an admin operation and staging, with and without a reboot:
+  the relay stayed down, and `install` or `rollback` alone recovered it, with owners and modes
+  intact.
+- 16: `teardown` after an interrupted install removed everything it listed, and left a
+  planted sibling file alone.
+
+**Not shown:** IPv6 (the server had none); `open`, kept for the pilot's own reviewed step; an
+expired invitation; an interruption exactly at the commit boundary. The pilot's launch
+(Decision 006) shows what it needs of these on its own server.
+
+**Findings, each fixed and re-run before the next step:**
+
+1. A missing program (`nft`) was not reported as a failed command. Prerequisites (`git`,
+   `nft`, `zstd`, `curl`) are now checked first; the command installs no package.
+2. A failed first install said "nothing changed" although it had written its state.
+3. A console child could outlive a failed admin operation.
+4. The relay's `token list` showed the static registration token in the operator's output.
+   It is redacted, and the token was rotated.
+5. Sign-in sent straight to the relay, bypassing the front, fails (500) without the
+   forwarded-address header; this is by design, since only the front talks to the relay.
+6. `rollback` restored a file without its group.
+7. An orphaned console held the relay's database lock, so recovery failed.
+8. Let's Encrypt allows 5 failed validations per name per hour: while 443 was closed, Caddy's
+   retries used them up. Open 443 as soon as the closed checks pass.
+9. The relay's console prints its prompt before its admin module is loaded. Each console now
+   waits for a known answer to a harmless command.
+10. After an upgrade, an orphaned console's executable reads `<path> (deleted)` and was no
+    longer recognised. Leftover consoles are now stopped before any binary is replaced, and
+    the deleted form of the exact path is accepted.
+11. `teardown` removed a planted file inside its own configuration folder with the folder.
+    It now removes its own entries one by one and keeps, and reports, anything else.
+
+**Open:** from an unlisted address, the program reported "not a relay", not that access was
+refused: the front's 403 had an empty body. The front now sends a Matrix-style JSON body
+(`M_FORBIDDEN`), and the program will read any 403 as a refusal (build-protocol). Neither has
+been shown on a server yet.
 
 ## Not in this card
 
