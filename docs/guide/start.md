@@ -43,8 +43,8 @@ xcode-select -p
 It prints a folder. If it says they are missing, run `xcode-select --install` and follow
 Apple's installer, then go on.
 
-Then the project's files and the program, in one block that stops at the first step that
-fails. Put the commit the operator gave you on the first line, then run it:
+Then the project's files, in a fresh copy at the release's commit. Put the commit the operator
+gave you on the first line, then run the block; it stops at the first step that fails:
 
 ```
 C=REPLACE-with-the-commit-from-the-operator
@@ -53,26 +53,23 @@ cd ~ &&
 git clone "$R" aip-pilot &&
 cd ~/aip-pilot &&
 git checkout --quiet "$C" &&
+git rev-parse HEAD
+```
+
+It worked when the last line prints the operator's commit again. `git clone` makes a new
+`~/aip-pilot`: if one exists already, it stops there; move the old one away yourself, and run
+the block again. If any line fails, stop and ask the operator.
+
+Then the program, in the same terminal, with the project's install script. **With the GitHub
+CLI**, signed in:
+
+```
+cd ~/aip-pilot &&
 python3 -I scripts/install-release.py v0.1.0 "$C"
 ```
 
-`git clone` makes a new `~/aip-pilot`. If one exists already, it stops there: move the old
-one away yourself, and run the block again. The install script checks each stage before the
-next, and stops at the first that fails:
-1. this copy is at that commit, the release's tag points at it, and nothing in it is changed,
-   the script itself included;
-2. a release build exists for your computer;
-3. `~/aip` does not exist yet, and nobody but you can change any folder above it;
-4. the download matches its checksum;
-5. GitHub's record shows the archive was built by the project's release workflow from that
-   commit (the GitHub CLI's check). If that check fails, it stops: do not look for another way
-   round it, ask the operator;
-6. the archive holds just the program and its licence notices;
-7. the program, still in a temporary folder of its own, answers when run.
-
-Only then does it move the program into a new `~/aip` that only you can read. Without the
-GitHub CLI, run the install line again in the same terminal, with the archive's SHA-256 the
-operator gave you (see "Before you start") on the first line:
+**Without it**, with the archive's SHA-256 the operator gave you (see "Before you start") on
+the first line:
 
 ```
 D=REPLACE-with-the-sha256-from-the-operator
@@ -80,18 +77,36 @@ cd ~/aip-pilot &&
 python3 -I scripts/install-release.py v0.1.0 "$C" --digest "$D"
 ```
 
-It worked when it prints `install: done:`. Check the program by its exact path first, then
-make it the one your terminal runs:
+Choose one before you start: the second is not a way round the first. The script checks each
+stage before the next, and stops at the first that fails:
+1. this copy is at that commit, the release's tag points at it, and nothing in it is changed,
+   the script itself included;
+2. a release build exists for your computer;
+3. `~/aip` does not exist yet, and nobody but you can change any folder above it;
+4. the download matches its checksum;
+5. GitHub's record shows the archive was built by the project's release workflow from that
+   commit, or the archive matches the operator's SHA-256. If this fails, stop and ask the
+   operator;
+6. the archive holds just the program and its licence notices;
+7. the program, still in a temporary folder of its own, answers when run.
+
+Only then does it place the program in a new `~/aip` that only you can read, and prints
+`install: done:`. Check it by its exact path:
 
 ```
 "$HOME/aip/agent-inbox" --help | head -1
+```
+
+**Only if** that prints `Usage: agent-inbox setup`, make it the one your terminal runs. Every
+terminal where you use the program starts with this line (it changes nothing else, and ends
+when you close that terminal):
+
+```
 export PATH=~/aip:$PATH
 ```
 
-The first line prints `Usage: agent-inbox setup`. Every terminal where you use the program
-starts with that `export PATH=~/aip:$PATH` line (it changes nothing else, and ends when you
-close that terminal). The program is not signed or notarized by Apple; the provenance check
-above is what shows where it came from.
+The program is not signed or notarized by Apple; the provenance check above is what shows
+where it came from.
 
 On Linux with an older system (Alpine, or one that says a `GLIBC_` version is not found), on
 x86_64 only, add `--musl` to the install line for the static build (and, with `--digest`,
