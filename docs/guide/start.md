@@ -70,11 +70,11 @@ xcode-select -p
 It prints a folder. If it says they are missing, run `xcode-select --install` and follow
 Apple's installer, then go on.
 
-Then, on a Mac or on Linux, paste the block from the operator's message: it is this one, with
-their commit already in place. Use it only as it came to you through the channel you trust,
-never with a commit from anywhere else. Each line runs only if the one before it worked, so the
-block stops at the first failure, and a commit that is not 40 characters stops it before
-anything is downloaded.
+Then, on your own computer, in its Terminal, as yourself (no `ssh`, no `sudo`), paste the block
+from the operator's message: it is this one, with their commit already in place. Use it only as
+it came to you through the channel you trust, never with a commit from anywhere else. Each line
+runs only if the one before it worked, so the block stops at the first failure, and a commit
+that is not 40 characters stops it before anything is downloaded.
 
 ```
 (
@@ -509,8 +509,8 @@ fingerprint (`ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub`). Send nothing e
 same message.
 
 ````
-We're trying Agent Inbox, with made-up names and content only. First, only this: open
-Terminal, paste this whole block, and tell me its last line when it ends (it takes a while).
+We're trying Agent Inbox, with made-up data. First, only this, on your own computer as yourself
+(no ssh, no sudo): open Terminal, paste this whole block, tell me its last line (takes a while).
 
 ```
 (
