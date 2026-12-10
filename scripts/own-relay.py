@@ -85,7 +85,7 @@ MANIFEST = f"{STATE}/owned.json"
 ACCESS = f"{STATE}/access.json"
 INVITES = f"{STATE}/invites.json"       # handles, expiry and uses as last seen: never tokens
 STATIC_TOKEN = f"{STATE}/static-token"  # meets the relay's startup check only; never shown
-LOCK = f"{STATE}/lock"
+LOCK = "/run/lock/aip-relay.lock"  # root's, outside STATE, never removed: one inode for every caller
 MAX_REQUEST = "10 MiB"  # the relay refuses less; the front enforces 1 MB (render_caddyfile)
 CONFIRM_SECONDS = 120
 
@@ -434,8 +434,8 @@ def marker(path: str, present: bool) -> None:
 
 class Lock:
     def __enter__(self):
-        at(STATE).mkdir(parents=True, exist_ok=True)
-        self.fd = os.open(at(LOCK), os.O_RDWR | os.O_CREAT, 0o600)
+        at(LOCK).parent.mkdir(parents=True, exist_ok=True)
+        self.fd = os.open(at(LOCK), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
         try:
             fcntl.flock(self.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
@@ -607,7 +607,11 @@ def status(host: Host, quiet: bool = False) -> bool:
     except Stop as exc:
         live = f"unreadable ({exc})"
     want = nft_fingerprint(at(f"{ETC}/firewall.nft").read_text()) if at(f"{ETC}/firewall.nft").exists() else "?"
-    check(live == want, f"firewall rules in force: {'the committed ones' if live == want else f'{live}, not {want}'}")
+    check(live == want, "firewall table: " + ("loaded from the committed file (by its load marker; "
+                                              "the rules themselves are read at the rehearsal)"
+                                              if live == want else f"load marker {live}, not {want}"))
+    if at(f"{STATE}/firewall-pending").exists():
+        check(False, "an unconfirmed firewall change is pending: run install again")
     arch = os.uname().machine
     for path, pin in ((f"{LIB}/tuwunel", RELAY_PINS[arch][2]), (f"{LIB}/caddy", CADDY_PINS[arch][2])):
         got = sha256_file(at(path)) if at(path).exists() else "missing"
@@ -933,6 +937,38 @@ def validate_relay(host: Host, stage: Path, relay_conf: Path) -> None:
         raise Stop("the relay's configuration did not pass the relay's own check")
 
 
+def fence_rollback(host: Host, unit: str) -> bool:
+    """Stop the rollback's timer and its service, and show both inactive: after this, the
+    rollback cannot still be about to run, or running."""
+    host.systemctl("stop", f"{unit}.timer", f"{unit}.service", check=False)
+    states = [host.systemctl("is-active", f"{unit}.{k}", check=False).stdout.strip()
+              for k in ("timer", "service")]
+    return all(st in ("inactive", "failed") for st in states)
+
+
+def reconcile_pending_firewall(host: Host) -> None:
+    """A change left unconfirmed by an earlier, interrupted run: fence its rollback, load the
+    previous rules it kept, show them in force, and only then forget it. A matching live table
+    never counts as confirmed."""
+    pending = read_json(f"{STATE}/firewall-pending", None)
+    if not pending:
+        return
+    if not fence_rollback(host, pending["unit"]):
+        raise Stop(f"an earlier firewall change is unconfirmed and its rollback could not be "
+                   f"fenced; recovery records kept: {STATE}/firewall-pending")
+    nft = shutil.which("nft") or "/usr/sbin/nft"
+    keep = pending["rollback_file"]
+    if not at(keep).exists() or host.run([nft, "-f", str(at(keep))], check=False).returncode != 0:
+        raise Stop(f"an earlier firewall change is unconfirmed and its previous rules could not be "
+                   f"loaded; recovery records kept: {STATE}/firewall-pending")
+    if live_fingerprint(host) != pending["previous"]:
+        raise Stop("an earlier firewall change is unconfirmed and the previous rules are not shown "
+                   f"in force after loading them; recovery records kept: {STATE}/firewall-pending")
+    for f in (at(keep), at(f"{STATE}/firewall-pending"), at(f"{STATE}/firewall-confirm")):
+        f.unlink(missing_ok=True)
+    say("an earlier unconfirmed firewall change was rolled back; this run starts from the previous rules")
+
+
 def validate_front(host: Host, caddy: Path, caddyfile: Path) -> None:
     """caddy validate, as the front's own user, so nothing it touches becomes root's."""
     r = host.run(["/usr/sbin/runuser", "-u", "aip-relay-front", "--", str(caddy), "validate",
@@ -949,6 +985,7 @@ def apply_firewall(host: Host, files: dict, stage: Path) -> None:
     path = f"{ETC}/firewall.nft"
     new = files[path][0]
     want = nft_fingerprint(new)
+    reconcile_pending_firewall(host)
     if live_fingerprint(host) == want:
         return
     nft = shutil.which("nft") or "/usr/sbin/nft"
@@ -981,10 +1018,10 @@ def apply_firewall(host: Host, files: dict, stage: Path) -> None:
     end = time.time() + CONFIRM_SECONDS - 5
     while time.time() < end:
         if confirm.exists() and confirm.read_text().strip() == nonce:
-            host.systemctl("stop", f"{unit}.timer", check=False)
-            timer = host.systemctl("is-active", f"{unit}.timer", check=False).stdout.strip()
+            fenced = fence_rollback(host, unit)
             live = live_fingerprint(host)
-            if timer in ("inactive", "failed") and live == want:
+            timer = "fenced" if fenced else "not fenced"
+            if fenced and live == want:
                 for f in (confirm, at(keep), at(pending)):
                     f.unlink(missing_ok=True)
                 say("firewall confirmed from a distinct SSH connection; the new rules are in force")
@@ -1372,31 +1409,23 @@ def cmd_disable(host: Host, account: str) -> None:
 
 # ---------------------------------------------------------------- teardown
 
-STATE_FILES = (MANIFEST, ACCESS, INVITES, STATIC_TOKEN, LOCK, MARK_STOPPED, MARK_INCOMPLETE,
+STATE_FILES = (MANIFEST, ACCESS, INVITES, STATIC_TOKEN, MARK_STOPPED, MARK_INCOMPLETE,
                f"{STATE}/firewall-pending", f"{STATE}/firewall-confirm")
 
 
 def teardown(host: Host, confirm=input) -> bool:
-    """Remove what the manifest lists, nothing else. On any failure, keep a manifest of what is
-    left, say so, and return False."""
-    manifest = Manifest()
-    if not at(MANIFEST).exists():
-        raise Stop("nothing to tear down: no manifest")
-    a = read_json(ACCESS, {"name": "?"})
-    typed = confirm(f"This deletes the relay at {a['name']} and all its data. Type its name: ")
-    if typed.strip() != a["name"]:
-        raise Stop("not torn down: the name typed did not match")
-    lock = Lock().__enter__()
-    try:
-        return _teardown_locked(host, manifest)
-    finally:
-        lock.__exit__(None, None, None)
+    """Remove what the manifest lists, nothing else. The lock is taken first, and the inventory
+    and the name are read under it. On any failure, keep a manifest of what is left, say so,
+    and return False."""
+    with Lock():
         if not at(MANIFEST).exists():
-            at(LOCK).unlink(missing_ok=True)
-            try:
-                at(STATE).rmdir()
-            except OSError:
-                pass
+            raise Stop("nothing to tear down: no manifest")
+        manifest = Manifest()
+        a = read_json(ACCESS, {"name": "?"})
+        typed = confirm(f"This deletes the relay at {a['name']} and all its data. Type its name: ")
+        if typed.strip() != a["name"]:
+            raise Stop("not torn down: the name typed did not match")
+        return _teardown_locked(host, manifest)
 
 
 def _teardown_locked(host: Host, manifest: Manifest) -> bool:
@@ -1457,12 +1486,14 @@ def _teardown_locked(host: Host, manifest: Manifest) -> bool:
         say(f"teardown: partial; what is left is listed in {MANIFEST}: run teardown again")
         return False
     for path in STATE_FILES:
-        if path != LOCK:  # the lock's inode stays while it is held
-            at(path).unlink(missing_ok=True)
+        at(path).unlink(missing_ok=True)
     for f in at(STATE).glob("firewall-rollback-*.nft") if at(STATE).exists() else []:
         f.unlink()
-    leftovers = [f.name for f in at(STATE).iterdir() if f.name != "lock"] if at(STATE).exists() else []
-    if leftovers:
+    try:
+        if at(STATE).exists():
+            at(STATE).rmdir()
+            removed.append(STATE)
+    except OSError:
         say(f"teardown: {STATE} holds files this command did not make; they were left")
     say("teardown: not removed here, and yours to remove at the provider: the server, its disks, "
         "snapshots and backups, its reserved address, the DNS record, and the provider's own logs. "

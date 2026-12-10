@@ -372,6 +372,89 @@ class Faults(unittest.TestCase):
         self.assertIn("shown back in force", str(cm.exception))
         self.assertFalse(r.at(f"{r.STATE}/firewall-pending").exists())
 
+    def pending_rerun(self, rules):
+        new = r.render_nft(["192.0.2.0/24"])
+        prev = r.render_nft(["198.51.100.0/24"])
+        r.write_file(f"{r.ETC}/firewall.nft", prev, 0o600)
+        r.write_file(f"{r.STATE}/firewall-rollback-old.nft", prev, 0o600)
+        r.write_file(f"{r.STATE}/firewall-pending", json.dumps({
+            "nonce": "old", "unit": "aip-relay-fw-rollback-old", "session": "", "allowed": ["192.0.2.0/24"],
+            "new": r.nft_fingerprint(new), "previous": r.nft_fingerprint(prev),
+            "rollback_file": f"{r.STATE}/firewall-rollback-old.nft"}), 0o600)
+        stage = r.ROOT / "stage"
+        stage.mkdir()
+        (stage / "firewall.nft").write_text(new)
+        files = {f"{r.ETC}/firewall.nft": (new, 0o600, None, None), "_ssh_from": ["192.0.2.0/24"]}
+        return FakeHost(rules), files, stage, r.nft_fingerprint(new), r.nft_fingerprint(prev)
+
+    def test_an_interrupted_rerun_never_takes_a_matching_table_as_confirmed(self):
+        new_fp = r.nft_fingerprint(r.render_nft(["192.0.2.0/24"]))
+        live = lambda: (0, f'table inet aip_relay {{\n\tcomment "aip-relay {new_fp}"\n}}\n')
+        host, files, stage, _, _ = self.pending_rerun({
+            ("systemctl", "is-active"): (0, "active\n"),  # the old rollback cannot be fenced
+            ("nft", "list", "tables"): (0, "table inet aip_relay\n"), ("nft", "list", "table"): live})
+        with self.assertRaises(r.Stop) as cm:
+            r.apply_firewall(host, files, stage)
+        self.assertIn("could not be fenced", str(cm.exception))
+        self.assertTrue(r.at(f"{r.STATE}/firewall-pending").exists(), "recovery records kept")
+
+    def test_an_interrupted_rerun_rolls_back_first_then_starts_again(self):
+        new_fp = r.nft_fingerprint(r.render_nft(["192.0.2.0/24"]))
+        prev_fp = r.nft_fingerprint(r.render_nft(["198.51.100.0/24"]))
+        state = {"fp": new_fp}
+
+        def load(*_):
+            return 0, ""
+        live = lambda: (0, f'table inet aip_relay {{\n\tcomment "aip-relay {state["fp"]}"\n}}\n')
+        host, files, stage, _, _ = self.pending_rerun({
+            ("systemctl", "is-active"): (3, "inactive\n"),
+            ("nft", "list", "tables"): (0, "table inet aip_relay\n"), ("nft", "list", "table"): live,
+            ("systemd-run",): (1, "")})  # stops the run right after the reconciliation
+        orig = host.run
+
+        def run(cmd, check=True, **kw):
+            if cmd[1:2] == ["-f"] and cmd[-1].endswith("firewall-rollback-old.nft"):
+                state["fp"] = prev_fp
+            return orig(cmd, check, **kw)
+        host.run = run
+        with self.assertRaises(r.Stop):
+            r.apply_firewall(host, files, stage)
+        self.assertFalse(r.at(f"{r.STATE}/firewall-pending").exists(), "the old change was rolled back and forgotten")
+        self.assertTrue(any(c[:1] == ("systemd-run",) for c in host.calls), "then a fresh, armed attempt")
+
+    def test_a_rollback_service_still_running_blocks_the_confirmation(self):
+        new_fp = r.nft_fingerprint(r.render_nft(["192.0.2.0/24"]))
+        prev_fp = r.nft_fingerprint(r.render_nft(["198.51.100.0/24"]))
+        host, files, stage, _, _ = self.fw_case([prev_fp] + [new_fp] * 20, confirm=True)
+
+        def is_active():
+            last = host.calls[-1]
+            if last[-1].endswith(".service"):
+                return 0, "active\n"  # the rollback's service is running
+            return (3, "inactive\n") if self.timer_stopped else (0, "active\n")
+        host.rules[("systemctl", "is-active")] = is_active
+        with self.assertRaises(r.Stop) as cm:
+            r.apply_firewall(host, files, stage)
+        self.assertIn("may have run first", str(cm.exception))
+        self.assertTrue(r.at(f"{r.STATE}/firewall-pending").exists())
+
+    def test_teardown_holds_the_lock_while_it_reads_and_asks(self):
+        r.Manifest().own("paths", f"{r.ETC}/x")
+        r.write_file(r.ACCESS, json.dumps({"name": "relay.example.org", "mode": "open", "allow": []}), 0o600)
+        seen = {}
+
+        def confirm(_):
+            try:
+                r.Lock().__enter__()
+                seen["second"] = "acquired"
+            except r.Stop:
+                seen["second"] = "refused"
+            return "relay.example.org"
+        r.teardown(FakeHost({("systemctl", "is-active"): (3, "inactive\n")}), confirm=confirm)
+        self.assertEqual(seen["second"], "refused", "no other command can run between the inventory and the removal")
+        self.assertTrue(r.at(r.LOCK).exists(), "the lock's file stays: one inode for every caller")
+        self.assertFalse(str(r.at(r.LOCK)).startswith(str(r.at(r.STATE))))
+
     def test_a_failed_reinstall_leaves_the_recorded_policy_unchanged(self):
         old = {"name": "relay.example.org", "mode": "restricted", "allow": ["192.0.2.0/24"]}
         r.write_file(r.ACCESS, json.dumps(old), 0o600)
