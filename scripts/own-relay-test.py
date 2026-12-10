@@ -175,14 +175,16 @@ class Faults(unittest.TestCase):
         r.ROOT.mkdir(parents=True)
 
     def test_a_stop_that_fails_or_is_not_proven_raises(self):
-        for rules in ({("systemctl", "stop"): (1, "")},
+        for rules in ({("systemctl", "stop"): (1, ""), ("systemctl", "is-active"): (0, "deactivating\n")},
                       {("systemctl", "is-active", "aip-relay.service"): (0, "active\n")}):
             with self.subTest(rules), self.assertRaises(r.Stop):
                 r.stop_services(FakeHost(rules))
         r.stop_services(FakeHost({("systemctl", "is-active"): (3, "inactive\n")}))
+        # A first install: the units are not loaded, so 'stop' fails, yet they are inactive.
+        r.stop_services(FakeHost({("systemctl", "stop"): (5, ""), ("systemctl", "is-active"): (3, "inactive\n")}))
 
     def test_activation_never_swaps_after_a_failed_stop(self):
-        host = FakeHost({("systemctl", "stop"): (1, "")})
+        host = FakeHost({("systemctl", "stop"): (1, ""), ("systemctl", "is-active"): (0, "active\n")})
         m = r.Manifest()
         target = f"{r.ETC}/relay.toml"
         with self.assertRaises(r.Stop):
@@ -349,7 +351,7 @@ class Faults(unittest.TestCase):
         m.own("units", "aip-relay.service")
         m.own("nft", True)
         before = r.at(r.MANIFEST).read_text()
-        host = FakeHost({("systemctl", "stop"): (1, "")})
+        host = FakeHost({("systemctl", "stop"): (1, ""), ("systemctl", "is-active"): (0, "active\n")})
         with self.assertRaises(r.Stop):
             r.teardown(host, confirm=lambda _: "relay.example.org")
         self.assertEqual(r.at(data).read_text(), "the relay's data")
@@ -558,6 +560,65 @@ class Faults(unittest.TestCase):
         r.at(r.LOCK).chmod(0o600)
         lock = r.Lock().__enter__()
         lock.__exit__(None, None, None)
+
+    def fresh_install_fakes(self):
+        patches = {"check_clone": lambda: "0" * 40, "check_system": lambda h: "aarch64",
+                   "check_prerequisites": lambda: None, "check_name_resolves": lambda n: ["192.0.2.1"],
+                   "check_ssh_session": lambda ssh_from: None}
+
+        def staged(stage, arch):
+            raise r.Stop("stop after the folders (the test)")
+        patches["stage_binaries"] = staged
+        for name, fn in patches.items():
+            self.addCleanup(setattr, r, name, getattr(r, name))
+            setattr(r, name, fn)
+        users = set()
+
+        def useradd(*a):
+            return 0, ""
+        host = FakeHost({("id", "-u", "aip-relay"): lambda: (0 if "aip-relay" in users else 1, ""),
+                         ("id", "-u", "aip-relay-front"): lambda: (0 if "aip-relay-front" in users else 1, ""),
+                         ("nft",): (0, json.dumps({"nftables": []}))})
+        orig = host.run
+
+        def run(cmd, check=True, **kw):
+            if cmd[0] == "useradd":
+                users.add(cmd[-1])
+            return orig(cmd, check, **kw)
+        host.run = run
+        return host
+
+    def test_a_fresh_install_makes_its_state_folder_first_and_owns_it(self):
+        """The rehearsal's second finding: saving the manifest made STATE, then ensure_dirs refused it."""
+        host = self.fresh_install_fakes()
+        args = type("A", (), {"name": "relay.example.org", "ssh_from": ["192.0.2.0/24"],
+                              "allow_from": ["192.0.2.7/32"]})()
+        with self.assertRaises(r.Stop) as cm:
+            r.install(host, args)
+        self.assertIn("stop after the folders", str(cm.exception), "it got past the folders")
+        m = json.loads(r.at(r.MANIFEST).read_text())
+        self.assertIn(r.STATE, m["paths"])
+        self.assertEqual(sorted(m["users"]), ["aip-relay", "aip-relay-front"])
+        # A rerun after that partial run is recovery, not a refusal.
+        with self.assertRaises(r.Stop) as cm:
+            r.install(host, args)
+        self.assertIn("stop after the folders", str(cm.exception))
+
+    def test_a_partial_state_from_before_the_fix_is_recovered(self):
+        """As on the rehearsal server: owned.json with the two users, no STATE entry."""
+        host = self.fresh_install_fakes()
+        r.write_file(r.MANIFEST, json.dumps({"committed": {}, "nft": False, "packages": [], "paths": [],
+                                             "units": [], "users": ["aip-relay", "aip-relay-front"]}), 0o600)
+        args = type("A", (), {"name": "relay.example.org", "ssh_from": ["192.0.2.0/24"],
+                              "allow_from": ["192.0.2.7/32"]})()
+        with self.assertRaises(r.Stop) as cm:
+            r.install(host, args)
+        self.assertIn("stop after the folders", str(cm.exception))
+
+    def test_a_state_folder_without_a_manifest_is_refused_before_any_change(self):
+        r.at(r.STATE).mkdir(parents=True)
+        with self.assertRaises(r.Stop):
+            r.ensure_state(r.Manifest.__new__(r.Manifest))
 
     def test_a_failed_reinstall_leaves_the_recorded_policy_unchanged(self):
         old = {"name": "relay.example.org", "mode": "restricted", "allow": ["192.0.2.0/24"]}

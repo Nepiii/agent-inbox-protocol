@@ -380,10 +380,12 @@ SERVICES = ("aip-relay-front.service", "aip-relay.service")
 
 def stop_services(host: "Host", units: tuple = SERVICES) -> None:
     """Stop, then prove each is down. A failed or unproven stop raises: nothing may proceed."""
-    r = host.systemctl("stop", *units, check=False)
+    # The proof is each unit's own state: a unit not installed yet (a first install) makes
+    # 'stop' fail but is inactive; a unit that would not stop is still active, and refused.
+    host.systemctl("stop", *units, check=False)
     down = {u: host.systemctl("is-active", u, check=False).stdout.strip() for u in units}
     still = [u for u, st in down.items() if st not in ("inactive", "failed")]
-    if r.returncode != 0 or still:
+    if still:
         raise Stop("could not prove the relay stopped (" + ", ".join(f"{u}: {down[u]}" for u in units)
                    + "): nothing else was done")
 
@@ -391,7 +393,8 @@ def stop_services(host: "Host", units: tuple = SERVICES) -> None:
 def owned_or_absent(manifest: "Manifest", path: str) -> None:
     """A path this command may write: absent, or recorded as its own."""
     if (at(path).exists() or at(path).is_symlink()) and not manifest.owns("paths", path):
-        raise Stop(f"{path} exists and is not this command's: nothing was changed")
+        raise Stop(f"{path} exists and is not this command's: refused (anything this run made is "
+                   f"listed in {MANIFEST}, for teardown)")
 
 
 def write_file(path: str, content: str | bytes, mode: int, owner: str | None = None,
@@ -912,6 +915,19 @@ def ensure_users(host: Host, manifest: Manifest) -> None:
                       "--shell", "/usr/sbin/nologin", "--user-group", user])
 
 
+def ensure_state(manifest: Manifest) -> None:
+    """The command's own state folder, first of all: made and recorded here, or already ours
+    (it holds this command's manifest, as after an interrupted run)."""
+    p = at(STATE)
+    if p.is_symlink() or (p.exists() and not p.is_dir()):
+        raise Stop(f"{STATE} is not a plain folder: refused before any change")
+    if not p.exists():
+        p.mkdir(parents=True, mode=0o711)
+    elif not at(MANIFEST).exists():
+        raise Stop(f"{STATE} exists without this command's manifest: refused before any change")
+    manifest.own("paths", STATE)
+
+
 def ensure_dirs(manifest: Manifest) -> None:
     for path, mode, owner in ((STATE, 0o711, "root"), (DATA, 0o700, "aip-relay"),
                               (FRONT, 0o700, "aip-relay-front"), (LIB, 0o755, "root"),
@@ -919,12 +935,14 @@ def ensure_dirs(manifest: Manifest) -> None:
         p = at(path)
         if p.exists() or p.is_symlink():
             if not manifest.owns("paths", path):
-                raise Stop(f"{path} exists and is not this command's: nothing was changed")
+                raise Stop(f"{path} exists and is not this command's: refused (anything this run "
+                           f"made is listed in {MANIFEST}, for teardown)")
         else:
             manifest.own("paths", path)
             p.mkdir(parents=True)
         os.chmod(p, mode)
-        shutil.chown(p, owner, owner if owner != "root" else "root")
+        if os.geteuid() == 0:
+            shutil.chown(p, owner, owner if owner != "root" else "root")
 
 
 def files_for(name: str, access: dict, registration: bool, ssh_from: list[str], nft_bin: str) -> dict:
@@ -1136,7 +1154,10 @@ def activate(host: Host, manifest: Manifest, files: dict, stage: Path, binaries:
                 shutil.copy2(at(dest), at(dest + ".prev"))
             else:
                 manifest.own("paths", dest)
-            os.replace(stage / b, at(dest))
+            # Beside the destination first: the stage may be on another file system.
+            tmp = at(f"{dest}.new")
+            shutil.copy2(stage / b, tmp)
+            os.replace(tmp, at(dest))
     if access is not None:  # the recorded policy changes only here, after the swap, still marked
         if not manifest.owns("paths", ACCESS):
             manifest.own("paths", ACCESS)
@@ -1195,6 +1216,7 @@ def install(host: Host, args) -> None:
     check_ssh_session(ssh_from)
     say(f"installing at clone {head}: https://{name} ({', '.join(addresses)}), access {access['mode']}")
     with Lock():
+        ensure_state(manifest)
         ensure_users(host, manifest)
         ensure_dirs(manifest)
         stage = Path(tempfile.mkdtemp(prefix="aip-relay-stage-", dir=at(STATE)))
