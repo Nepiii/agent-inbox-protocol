@@ -113,6 +113,10 @@ pub const ERROR_CODES: &[(&str, &str)] = &[
         "the inbox's agent endpoint did not answer (run --agent)",
     ),
     (
+        "agent-endpoint-path-too-long",
+        "the agent endpoint's socket path would not fit a socket address (the message says the way out for run or connect)",
+    ),
+    (
         "program-path-refused",
         "a harness should not keep this program's path",
     ),
@@ -204,6 +208,37 @@ fn transport_error_code(e: &TransportError) -> &'static str {
         _ => "other",
     }
 }
+
+/// A refused endpoint path, with its code: `agent-endpoint-path-too-long` for a socket
+/// path that would not fit, by the error's type, and then `advice`: the way out, which
+/// differs between run and connect.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn endpoint_path_failure(
+    what: &str,
+    why: crate::endpoint::SocketPathError,
+    advice: &str,
+) -> Failure {
+    match why {
+        crate::endpoint::SocketPathError::TooLong(_) => {
+            Failure::refused(format!("{what}: {why} {advice}")).code("agent-endpoint-path-too-long")
+        }
+        crate::endpoint::SocketPathError::NotAbsolute(_) => {
+            Failure::refused(format!("{what}: {why}"))
+        }
+    }
+}
+
+/// run's way out of a socket path that would not fit.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const RUN_PATH_ADVICE: &str =
+    "Use a shorter folder, or run --agent-endpoint with a short private directory instead of --agent.";
+
+/// connect's: it always uses the inbox's own endpoint, so only a shorter inbox path helps,
+/// or the bridge added by hand for an endpoint elsewhere.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const CONNECT_PATH_ADVICE: &str = "connect uses the inbox's own endpoint (agent/inbox.sock in the inbox folder): \
+     move the inbox to a shorter path, or run --agent-endpoint with a short directory and add the bridge to your \
+     harness by hand (docs/cli.md, Connecting Claude Code or Codex).";
 
 impl<E: std::error::Error + 'static> From<E> for Failure {
     fn from(e: E) -> Self {
@@ -1222,6 +1257,11 @@ pub fn status_lines(inbox: &Path, report: &StatusReport) -> Vec<String> {
         ),
         if report.relay_answers {
             format!("status: relay at {} answers", inert(&report.relay))
+        } else if report.relay.starts_with("https://") {
+            format!(
+                "status: relay at {} does not answer: check that it is running and reachable, and that its certificate is valid for this address (with a pinned CA, that it chains to relay-ca.pem)",
+                inert(&report.relay)
+            )
         } else {
             format!(
                 "status: relay at {} does not answer: check that it is running (and, on another machine, your tunnel)",
@@ -1413,7 +1453,7 @@ pub async fn setup_questions(
     for _ in 0..SETUP_TRIES {
         let typed = io
             .ask(&format!(
-                "Relay address (the one your relay, or your tunnel to it, gives you) [{default}] "
+                "Relay address: https://… for a relay with a certificate, or your local relay's or tunnel's http://127.0.0.1 address [{default}] "
             ))
             .map_err(stopped)?;
         let typed = match typed.trim() {
@@ -1422,15 +1462,22 @@ pub async fn setup_questions(
         };
         if let Err(e) = HttpTransport::new(&typed, "") {
             io.say(&format!(
-                "That is not a relay address this inbox can use ({e}). It looks like {default}."
+                "That is not a relay address this inbox can use ({e}). It looks like https://relay.example.org or {default}."
             ));
             continue;
         }
         if !checks.relay_answers(&typed).await {
-            io.say(&format!(
-                "No relay answered at {} within 5 seconds: start it (or your tunnel), then try again.",
-                inert(&typed)
-            ));
+            if typed.starts_with("https://") {
+                io.say(&format!(
+                    "No relay answered at {} within 5 seconds, or its certificate is not one this machine trusts: check the address, and that the relay is running. A relay with a certificate from a private CA is set up with init --relay-ca (docs/cli.md, A relay over HTTPS).",
+                    inert(&typed)
+                ));
+            } else {
+                io.say(&format!(
+                    "No relay answered at {} within 5 seconds: start it (or your tunnel), then try again.",
+                    inert(&typed)
+                ));
+            }
             continue;
         }
         io.say("  A relay answered.");
@@ -1526,7 +1573,7 @@ pub async fn setup_questions(
 pub fn setup_done_lines(dir: &Path) -> Vec<String> {
     let mut lines = vec![
         format!("setup: done, inbox at {}", inert(&dir.to_string_lossy())),
-        "Its rules.json and facts.json start empty: until you add rules, every request is refused."
+        "Its rules.json and facts.json start empty: until you add rules (rule add), every request is refused."
             .to_owned(),
     ];
     if let Some(word) = shell_word(dir) {
@@ -1660,9 +1707,11 @@ pub fn connect(
         ))
     })?;
     let socket = crate::endpoint::socket_path(&inbox.join(AGENT_DIR)).map_err(|why| {
-        Failure::refused(format!(
-            "the agent endpoint in this inbox folder does not fit a socket address: {why}"
-        ))
+        endpoint_path_failure(
+            "the agent endpoint in this inbox folder does not fit a socket address",
+            why,
+            CONNECT_PATH_ADVICE,
+        )
     })?;
     let socket_word = shell_word(&socket).ok_or_else(|| {
         Failure::refused("the inbox folder's path cannot be printed as a command safely")
@@ -1934,18 +1983,26 @@ pub fn inert_path(path: &Path) -> String {
     inert(&path.to_string_lossy())
 }
 
-/// The block that tells a person how to start `run` for the inbox at `dir` (absolute):
-/// in a second terminal, with its own `cd` line, so that it does not depend on where an
-/// earlier command was typed. Empty when the path cannot be printed as a command.
+/// The steps after pairing, for the inbox at `dir` (absolute): a fact and a rule first
+/// (run has nothing to answer from without them, and reads them only when it starts;
+/// evaluation 008), then run in a second terminal. Each block has its own `cd` line, so
+/// that it does not depend on where an earlier command was typed. Without a path that can
+/// be printed as a command, the same steps in words.
 pub fn run_next(dir: &Path) -> Vec<String> {
     match shell_word(dir) {
         Some(dir) => vec![
-            "Next, open a second terminal, keep it open, and run there:".to_owned(),
+            "Next, to answer this peer's questions, write a fact and a rule; each asks its questions:"
+                .to_owned(),
+            format!("  cd {dir}"),
+            "  agent-inbox --dir . fact add".to_owned(),
+            "  agent-inbox --dir . rule add".to_owned(),
+            "Then open a second terminal, keep it open, and run there:".to_owned(),
             format!("  cd {dir}"),
             "  agent-inbox --dir . run".to_owned(),
         ],
         None => vec![
-            "Next, start run for this inbox in a second terminal, and keep it open.".to_owned(),
+            "Next, to answer this peer's questions, write a fact and a rule (fact add, rule add) for this inbox; then start run in a second terminal, and keep it open."
+                .to_owned(),
         ],
     }
 }
@@ -2166,8 +2223,9 @@ async fn run_with_extras<R: AsyncBufRead + Unpin, W: Write + Clone + 'static>(
     // opened or any secret is asked for.
     if let Some(endpoint) = endpoint {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        crate::endpoint::socket_path(endpoint)
-            .map_err(|e| Failure::refused(format!("the agent endpoint was not started: {e}")))?;
+        crate::endpoint::socket_path(endpoint).map_err(|e| {
+            endpoint_path_failure("the agent endpoint was not started", e, RUN_PATH_ADVICE)
+        })?;
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
             let _ = endpoint;
@@ -3663,6 +3721,17 @@ Usage: agent-inbox setup
   connect claude                  checks run --agent's endpoint and the program's path,
   connect codex --user-wide       then prints the harness's own command to add the
                                   bridge (Codex: user-wide); writes no configuration
+  rule add                        writes a rule (rules.json) by asking, at your
+  fact add                        terminal; a fact (facts.json) the same way. run
+                                  must be stopped; the old file is kept as .bak
+  rules                           the rules, numbered, in words
+  facts                           the facts, numbered: never their text
+  template add                    a template for your AI agent (templates.json), the
+                                  same way
+  templates                       the templates, numbered, each input marked
+  rule remove <n>                 removes rule, fact or template <n> of its listing,
+  fact remove <n>                 after showing it and asking
+  template remove <n>
 
 The passphrase for your inbox's keys and the relay account password are asked for on
 the terminal.
@@ -3904,6 +3973,105 @@ pub const COMMANDS: &[CliCommand] = &[
         json: &[],
         about: "checks that the inbox's agent endpoint (run --agent) answers, checks the program's path, and prints the harness's own command to add the bridge; writes no harness configuration",
     },
+    CliCommand {
+        path: &["rule", "add"],
+        operand: None,
+        dir: true,
+        endpoint_only: false,
+        options: &[],
+        modes: false,
+        stdin: None,
+        json: &[],
+        about: "writes a rule (rules.json) by asking, at your terminal, which peer may ask what about which project, and what happens to each question; run must be stopped",
+    },
+    CliCommand {
+        path: &["rule", "remove"],
+        operand: Some("<n>"),
+        dir: true,
+        endpoint_only: false,
+        options: &[],
+        modes: false,
+        stdin: None,
+        json: &[],
+        about: "removes rule <n> of the rules listing, after showing it and asking; run must be stopped",
+    },
+    CliCommand {
+        path: &["rules"],
+        operand: None,
+        dir: true,
+        endpoint_only: false,
+        options: &[],
+        modes: false,
+        stdin: None,
+        json: &[],
+        about: "lists rules.json's rules, one numbered line each, in words",
+    },
+    CliCommand {
+        path: &["fact", "add"],
+        operand: None,
+        dir: true,
+        endpoint_only: false,
+        options: &[],
+        modes: false,
+        stdin: None,
+        json: &[],
+        about: "writes a fact (facts.json) by asking, at your terminal, for its project, text, request types, source label and date; run must be stopped",
+    },
+    CliCommand {
+        path: &["fact", "remove"],
+        operand: Some("<n>"),
+        dir: true,
+        endpoint_only: false,
+        options: &[],
+        modes: false,
+        stdin: None,
+        json: &[],
+        about: "removes entry <n> of the facts listing, after showing it and asking; run must be stopped",
+    },
+    CliCommand {
+        path: &["facts"],
+        operand: None,
+        dir: true,
+        endpoint_only: false,
+        options: &[],
+        modes: false,
+        stdin: None,
+        json: &[],
+        about: "lists facts.json's entries, one numbered line each: project, request types, source label and whether checked, never the fact's text",
+    },
+    CliCommand {
+        path: &["template", "add"],
+        operand: None,
+        dir: true,
+        endpoint_only: false,
+        options: &[],
+        modes: false,
+        stdin: None,
+        json: &[],
+        about: "writes a template (templates.json) for your AI agent by asking, at your terminal, for its ID, request type, project, question and the kind of each input; run must be stopped",
+    },
+    CliCommand {
+        path: &["template", "remove"],
+        operand: Some("<n>"),
+        dir: true,
+        endpoint_only: false,
+        options: &[],
+        modes: false,
+        stdin: None,
+        json: &[],
+        about: "removes entry <n> of the templates listing, after showing it and asking; run must be stopped",
+    },
+    CliCommand {
+        path: &["templates"],
+        operand: None,
+        dir: true,
+        endpoint_only: false,
+        options: &[],
+        modes: false,
+        stdin: None,
+        json: &[],
+        about: "lists templates.json's entries, one numbered line each, the question with each input marked",
+    },
 ];
 
 /// `bridge`, the MCP bridge an agent harness starts: no `--dir`, no secret.
@@ -4092,6 +4260,18 @@ pub enum Invocation {
     },
     Status,
     Setup,
+    /// `rule add`, `rule remove <n>`, `rules`, `fact add`, `fact remove <n>`, `facts`
+    /// (Decision 007).
+    RuleAdd,
+    RuleRemove(String),
+    Rules,
+    FactAdd,
+    FactRemove(String),
+    Facts,
+    /// `template add`, `template remove <n>`, `templates` (Decision 007, PR 2).
+    TemplateAdd,
+    TemplateRemove(String),
+    Templates,
 }
 
 /// Parses the arguments after the program name. Anything that looks like a secret on
@@ -4290,6 +4470,26 @@ pub fn parse(args: &[String]) -> Result<(PathBuf, Invocation, Mode), Failure> {
                 user_wide: take("--user-wide").is_some(),
             }
         }
+        ["rule", "add"] => Invocation::RuleAdd,
+        ["fact", "add"] => Invocation::FactAdd,
+        ["rules"] => Invocation::Rules,
+        ["facts"] => Invocation::Facts,
+        ["template", "add"] => Invocation::TemplateAdd,
+        ["templates"] => Invocation::Templates,
+        [noun @ ("rule" | "fact" | "template"), "remove"] => {
+            let n = operand
+                .as_deref()
+                .and_then(Path::to_str)
+                .ok_or_else(|| {
+                    Failure::refused(format!("{noun} remove needs the number of a {noun}"))
+                })?
+                .to_owned();
+            match *noun {
+                "rule" => Invocation::RuleRemove(n),
+                "fact" => Invocation::FactRemove(n),
+                _ => Invocation::TemplateRemove(n),
+            }
+        }
         _ => return fail("unknown command"),
     };
     if !options.is_empty() {
@@ -4305,6 +4505,45 @@ mod tests {
     /// connect's advice for a refused program path (evaluation 007): install a private copy,
     /// made private first; once it is that copy, take group/other write off the part that
     /// failed; never an install of the copy onto itself; nothing for what chmod cannot fix.
+    /// connect in an inbox whose own endpoint path would not fit: the typed code, and
+    /// connect's way out (a shorter inbox path, or the bridge by hand), never run's.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn connect_says_its_own_way_out_of_a_long_path() {
+        let deep = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("connect-long-{}", std::process::id()))
+            .join("d".repeat(110));
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::write(deep.join("config.json"), b"{}").unwrap();
+        // SAFETY: getuid cannot fail and has no preconditions.
+        let me = unsafe { libc::getuid() };
+        let refused = connect(&deep, "claude", false, Path::new("/nonexistent"), me).unwrap_err();
+        assert_eq!(refused.2, "agent-endpoint-path-too-long", "{}", refused.0);
+        assert!(
+            refused.0.contains("move the inbox to a shorter path"),
+            "{}",
+            refused.0
+        );
+        assert!(
+            refused.0.contains("add the bridge to your harness by hand"),
+            "{}",
+            refused.0
+        );
+        assert!(
+            !refused.0.contains("instead of --agent"),
+            "run's advice: {}",
+            refused.0
+        );
+        assert!(
+            !refused.0.contains("dddddddd"),
+            "the path was repeated: {}",
+            refused.0
+        );
+        std::fs::remove_dir_all(deep.parent().unwrap()).unwrap();
+    }
+
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn connect_advice_never_loops() {
@@ -5399,7 +5638,11 @@ mod tests {
         assert_eq!(
             run_next(Path::new("/home/a/my inbox")),
             [
-                "Next, open a second terminal, keep it open, and run there:",
+                "Next, to answer this peer's questions, write a fact and a rule; each asks its questions:",
+                "  cd '/home/a/my inbox'",
+                "  agent-inbox --dir . fact add",
+                "  agent-inbox --dir . rule add",
+                "Then open a second terminal, keep it open, and run there:",
                 "  cd '/home/a/my inbox'",
                 "  agent-inbox --dir . run",
             ]
@@ -5522,6 +5765,19 @@ mod tests {
             "status: inbox at /home/a/inbox (user @alice:relay.test)"
         );
         assert!(lines[1].starts_with("status: relay at http://127.0.0.1:8008 does not answer"));
+        assert!(lines[1].contains("your tunnel"), "{}", lines[1]);
+        let over_https = StatusReport {
+            user_id: "@alice:relay.example".into(),
+            relay: "https://relay.example:443".into(),
+            relay_answers: false,
+            pairings: Vec::new(),
+        };
+        let https_line = &status_lines(Path::new("/home/a/inbox"), &over_https)[1];
+        assert!(
+            https_line.contains("its certificate is valid for this address"),
+            "{https_line}"
+        );
+        assert!(!https_line.contains("tunnel"), "{https_line}");
         assert_eq!(lines[2], "status: 1 pairing");
         assert!(lines[3].starts_with("  pairing-0002  @bob"));
         assert!(
@@ -5830,7 +6086,7 @@ mod tests {
             setup_done_lines(Path::new("/home/a/my inbox")),
             [
                 "setup: done, inbox at /home/a/my inbox",
-                "Its rules.json and facts.json start empty: until you add rules, every request is refused.",
+                "Its rules.json and facts.json start empty: until you add rules (rule add), every request is refused.",
                 "Next: invite someone to pair, or accept an invite you received.",
                 "To invite, run these two lines:",
                 "  cd '/home/a/my inbox'",
