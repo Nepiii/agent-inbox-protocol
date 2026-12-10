@@ -52,14 +52,22 @@ configuration, and its limits:
 - **Who can register:** only an invited person, with a single-use invitation the operator made
   for them (`invite`), valid 7 days at most. With no open invitation, registration is off.
   Open and guest registration are off, the first account is not an admin, and federation is
-  off, so it talks to no other server. Revoking or using up an invitation does not remove the
-  account made with it; `disable` does.
+  off, so it talks to no other server. Revoking or using up an invitation does not affect the
+  account made with it; `disable` deactivates it.
 - **What it keeps, and the maximum age:** accounts, devices, room state and the encrypted
   messages are kept as the relay's event history: delivery does not delete them, and the relay
   has no setting that would. So each pilot round runs on a fresh server, and that server is
   destroyed when the round ends, and at the latest **30 days after the server was created**,
   whether or not the round opened, so that an unopened or abandoned round leaves nothing
-  running. Destroyed means:
+  running.
+  - **Who owns the deadline:** the operator, the project's lead seat, keeps it with a dated row
+    in its queue from the day the server is made; the owner can destroy the server at any time.
+  - **The backstop:** the server is created with Compute Engine's run-time limit
+    (`--max-run-duration=30d --instance-termination-action=DELETE`), so Google deletes it 30 days
+    after creation even if nobody acts. That does not release the reserved address, or delete
+    anything else; the teardown receipt still checks every one.
+
+  Destroyed means:
   - the server, its disk and any volume are deleted at the provider;
   - no snapshots or provider backups are enabled at any time;
   - the server's logs go with it, and while it runs, the command keeps them 7 days at most.
@@ -73,9 +81,10 @@ configuration, and its limits:
   a size limit per request, and `status`'s disk warning. There is no limit on messages per
   account: the relay has none.
 - **The operator's actions**, all Decision 008's, each with its own receipt before launch:
-  - `disable <account>` deactivates an account. What it does to that account's existing
-    sessions is recorded on the rehearsal server (below), and this card will say it; until
-    then, it is not promised.
+  - `disable <account>` deactivates an account: it cannot sign in again, and its records stay
+    until teardown (it is not deleted). Before launch, the rehearsal shows whether an access
+    token issued before `disable` stops working; if it does not, `disable`'s containment step
+    (`restrict` or `stop`, Decision 008) is shown to cut that access, and this card says which.
   - `stop` is the emergency stop: established connections end and new ones are refused,
     shown separately. A firewall change is not the emergency stop.
   - `restrict` closes the relay to all but listed addresses at once.
@@ -87,8 +96,13 @@ configuration, and its limits:
 
 1. **A rehearsal, on a separate synthetic server.** Decision 008's real test runs on its own
    throwaway server, with synthetic data only, at the reviewed commit: every receipt of
-   Decision 008, including `disable`, `stop` and a full teardown that leaves no
-   project-controlled server, disk, snapshot or address at the provider. Those receipts carry
+   Decision 008, including:
+   - a disposable invitation making one real account;
+   - guest and token-less registration refused while an invitation is open;
+   - `disable`, with an access token issued before it tried again;
+   - `stop`, held across a reboot;
+   - a full teardown that leaves no project-controlled server, disk, snapshot or address at the
+     provider. Those receipts carry
    over to a launch only for the same procedure and the same revision of the command.
 2. **The launch server, live.** On the pilot round's own fresh server, the staged opening
    below, with its receipts: the restriction, the certificate, allowed and denied access,
@@ -157,13 +171,16 @@ gate.
      --boot-disk-size=10GB --subnet=relay-sub \
      --address=relay-ip --tags=relay \
      --no-service-account --no-scopes \
-     --metadata=block-project-ssh-keys=true
+     --metadata=block-project-ssh-keys=true \
+     --max-run-duration=30d \
+     --instance-termination-action=DELETE
    gcloud compute addresses describe relay-ip "${P[@]}" \
      --region=europe-west4 --format='value(address)'
    )
    ```
 
    It makes a network of its own, whose only rule lets SSH in from the operator's address.
+   The server deletes itself 30 days after creation (the backstop above).
    There is no HTTP or HTTPS rule, no service account, no snapshot schedule and no backup.
    If a value was not replaced, or the project ID is not that project's, it stops before
    creating anything. The last line prints the server's address. The operator's address is
