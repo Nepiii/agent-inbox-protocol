@@ -3668,8 +3668,12 @@ Usage: agent-inbox setup
                                   must be stopped; the old file is kept as .bak
   rules                           the rules, numbered, in words
   facts                           the facts, numbered: never their text
-  rule remove <n>                 removes rule or fact <n> of its listing, after
-  fact remove <n>                 showing it and asking
+  template add                    a template for your AI agent (templates.json), the
+                                  same way
+  templates                       the templates, numbered, each input marked
+  rule remove <n>                 removes rule, fact or template <n> of its listing,
+  fact remove <n>                 after showing it and asking
+  template remove <n>
 
 The passphrase for your inbox's keys and the relay account password are asked for on
 the terminal.
@@ -3977,6 +3981,39 @@ pub const COMMANDS: &[CliCommand] = &[
         json: &[],
         about: "lists facts.json's entries, one numbered line each: project, request types, source label and whether checked, never the fact's text",
     },
+    CliCommand {
+        path: &["template", "add"],
+        operand: None,
+        dir: true,
+        endpoint_only: false,
+        options: &[],
+        modes: false,
+        stdin: None,
+        json: &[],
+        about: "writes a template (templates.json) for your AI agent by asking, at your terminal, for its ID, request type, project, question and the kind of each input; run must be stopped",
+    },
+    CliCommand {
+        path: &["template", "remove"],
+        operand: Some("<n>"),
+        dir: true,
+        endpoint_only: false,
+        options: &[],
+        modes: false,
+        stdin: None,
+        json: &[],
+        about: "removes entry <n> of the templates listing, after showing it and asking; run must be stopped",
+    },
+    CliCommand {
+        path: &["templates"],
+        operand: None,
+        dir: true,
+        endpoint_only: false,
+        options: &[],
+        modes: false,
+        stdin: None,
+        json: &[],
+        about: "lists templates.json's entries, one numbered line each, the question with each input marked",
+    },
 ];
 
 /// `bridge`, the MCP bridge an agent harness starts: no `--dir`, no secret.
@@ -4173,6 +4210,10 @@ pub enum Invocation {
     FactAdd,
     FactRemove(String),
     Facts,
+    /// `template add`, `template remove <n>`, `templates` (Decision 007, PR 2).
+    TemplateAdd,
+    TemplateRemove(String),
+    Templates,
 }
 
 /// Parses the arguments after the program name. Anything that looks like a secret on
@@ -4375,7 +4416,9 @@ pub fn parse(args: &[String]) -> Result<(PathBuf, Invocation, Mode), Failure> {
         ["fact", "add"] => Invocation::FactAdd,
         ["rules"] => Invocation::Rules,
         ["facts"] => Invocation::Facts,
-        [noun @ ("rule" | "fact"), "remove"] => {
+        ["template", "add"] => Invocation::TemplateAdd,
+        ["templates"] => Invocation::Templates,
+        [noun @ ("rule" | "fact" | "template"), "remove"] => {
             let n = operand
                 .as_deref()
                 .and_then(Path::to_str)
@@ -4383,10 +4426,10 @@ pub fn parse(args: &[String]) -> Result<(PathBuf, Invocation, Mode), Failure> {
                     Failure::refused(format!("{noun} remove needs the number of a {noun}"))
                 })?
                 .to_owned();
-            if *noun == "rule" {
-                Invocation::RuleRemove(n)
-            } else {
-                Invocation::FactRemove(n)
+            match *noun {
+                "rule" => Invocation::RuleRemove(n),
+                "fact" => Invocation::FactRemove(n),
+                _ => Invocation::TemplateRemove(n),
             }
         }
         _ => return fail("unknown command"),
