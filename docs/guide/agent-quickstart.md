@@ -16,10 +16,25 @@ For the agent's endpoint on a Mac, see [On a Mac](#on-a-mac) at the end.
 Follow the [quickstart](quickstart.md) steps 1 to 5: build, the relay, both owners,
 pairing, and bob's rules and facts. bob runs `run` as in step 6. Alice's side differs:
 
-- **alice's templates.** Copy [the example templates](../spec/v0.1/examples/templates.json)
-  to `<dir-a>/templates.json`. They are her own words, with fixed-kind inputs:
-  `delivery-date` (a `fact.lookup`, which bob's example rules answer automatically) and
-  `invoice-status` (a `billing.question`, which needs bob's approval).
+- **alice's templates.** They are her own words; the agent fills in only their inputs, each
+  of a fixed kind. With her `run` stopped, she runs
+  `target/release/agent-inbox --dir <dir-a> template add` twice, with these answers:
+
+  | Question | Template 1 | Template 2 |
+  |---|---|---|
+  | Its ID | `delivery-date` | `invoice-status` |
+  | Which request type? | `1` (`fact.lookup`) | `2` (`billing.question`) |
+  | Which project? | `example-garden-app` | `example-garden-app` |
+  | Question | `What delivery date did we agree for the {item} order?` | `Has invoice {invoice} from {date} been paid?` |
+  | The first input | `{item}`: `1` (a choice), values `seed, soil, tool` | `{invoice}`: `4` (a reference), longest length `16` |
+  | The second input | | `{date}`: `2` (a date) |
+  | Minutes valid | `1440` | Enter (60) |
+  | Write this template? | `y` | `y` |
+
+  Each shows the question as bob will read it, with an example of each input, and ends with
+  `Template <n> written.` `delivery-date` is a `fact.lookup`, which bob's rules answer
+  automatically; `invoice-status` is a `billing.question`, which needs bob's approval. The
+  same templates as a file: [example templates](../spec/v0.1/examples/templates.json).
 - **alice's endpoint directory.** Its socket, `<endpoint>/inbox.sock`, must have a full
   path of at most 107 bytes (103 on macOS), and the directories above it must pass the program's
   ownership rule ([command reference](../cli.md#an-ai-agent-asking-through-the-inbox)).

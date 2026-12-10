@@ -30,6 +30,18 @@
       "meaning": "the user name is already taken on the relay"
     },
     {
+      "code": "registration-closed",
+      "meaning": "the relay does not let the program create an account now (ask its operator for an invitation)"
+    },
+    {
+      "code": "invitation-refused",
+      "meaning": "the relay did not accept the invitation (it may be used, expired or revoked)"
+    },
+    {
+      "code": "relay-access-refused",
+      "meaning": "the relay refused this address (it may not be open to it yet)"
+    },
+    {
       "code": "store-passphrase-wrong",
       "meaning": "the passphrase does not open the inbox's store"
     },
