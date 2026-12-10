@@ -37,12 +37,12 @@ use std::path::{Path, PathBuf};
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 
-/// A store directory that passed every check.
+/// A store directory that passed every check. Whether it has held keys is not said here:
+/// that is decided under the store's lock, by what the library's directory holds then
+/// (`agent::Claimed`).
 pub(crate) struct Prepared {
     /// The checked path. Every file of the store is opened under this path only.
     pub dir: PathBuf,
-    /// The library's directory was there before: the store has held keys.
-    pub had_keys: bool,
 }
 
 /// Why a store directory was refused.
@@ -89,11 +89,9 @@ pub(crate) fn prepare_noting(dir: &Path) -> Result<Prepared, Refusal> {
 #[cfg(not(unix))]
 pub(crate) fn prepare(dir: &Path) -> Result<Prepared, String> {
     // No ownership or mode to check on this platform. The pilot runs on Linux.
-    let had_keys = dir.join("crypto").exists();
     std::fs::create_dir_all(dir.join("crypto")).map_err(|e| e.to_string())?;
     Ok(Prepared {
         dir: dir.to_owned(),
-        had_keys,
     })
 }
 
@@ -171,19 +169,15 @@ fn prepare_steps(dir: &Path, me: u32, owner_of: OwnerOf<'_>) -> Result<Prepared,
         return Err(Refusal::EndpointSocket { dir: absolute, why });
     }
 
-    // 5. The library's directory, last.
+    // 5. The library's directory, last: made if it is not there.
     let crypto = absolute.join("crypto");
-    let had_keys = std::fs::symlink_metadata(&crypto).is_ok();
-    if !had_keys {
+    if std::fs::symlink_metadata(&crypto).is_err() {
         std::fs::DirBuilder::new()
             .mode(0o700)
             .create(&crypto)
             .map_err(|e| unsafe_(shown(&crypto, e)))?;
     }
-    Ok(Prepared {
-        dir: absolute,
-        had_keys,
-    })
+    Ok(Prepared { dir: absolute })
 }
 
 /// The directory of the agent endpoint's socket (agent requester AR2): made by this
@@ -649,23 +643,20 @@ mod tests {
 
     /// A new store is made for its owner only, whatever the process's default mode is,
     /// and is then accepted. Files in it with the default mode do not matter: nobody
-    /// else can enter the directory. The returned path is the one checked, and the
-    /// second preparation knows that the library's directory was there before.
+    /// else can enter the directory. The returned path is the one checked, and a second
+    /// preparation accepts the store as it then is.
     #[test]
     fn a_new_store_directory_is_for_its_owner_only() {
         let root = private("new");
         let store = root.join("a").join("store");
         let first = prepare(&store).unwrap();
-        assert_eq!(
-            (first.dir.as_path(), first.had_keys),
-            (store.as_path(), false)
-        );
+        assert_eq!(first.dir.as_path(), store.as_path());
         assert_eq!(mode(&store), 0o700);
         assert_eq!(mode(&store.join("crypto")), 0o700);
         assert_eq!(mode(&root.join("a")), 0o700);
         std::fs::write(store.join("state.json"), "{}").unwrap();
         chmod(&store.join("state.json"), 0o664);
-        assert!(prepare(&store).unwrap().had_keys);
+        assert_eq!(prepare(&store).unwrap().dir.as_path(), store.as_path());
     }
 
     /// An existing store directory that group or others can get into is refused, for
@@ -751,7 +742,7 @@ mod tests {
         if shielded {
             chmod(&root, 0o700);
             let made = prepare(&store).unwrap();
-            assert!(made.dir.join("crypto").exists() && !made.had_keys);
+            assert!(made.dir.join("crypto").exists());
         }
     }
 
