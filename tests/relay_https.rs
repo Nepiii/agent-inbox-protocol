@@ -156,15 +156,54 @@ fn mint_leaf(dir: &Path, ca: &str, name: &str, section: &str, subject: &str, day
     )
 }
 
-/// The TLS front: its process, its port and its log.
+/// The TLS front: its process, its port and its log. The process belongs to the test that
+/// holds this: it ends when this is dropped.
 struct Front {
-    _process: Running,
+    process: Running,
     port: u16,
     log: PathBuf,
 }
 
+/// Letting go of the front ends it. Its standard input is closed, which is what it waits
+/// for (`tls_front.py`), and it is then waited for, so that nothing of it is left; if it
+/// has not ended by itself it is stopped. A passing test's `Running` does none of this
+/// by itself: most of what tests start ends on its own, and the front never did.
+impl Drop for Front {
+    fn drop(&mut self) {
+        drop(self.process.stdin.take());
+        let end = std::time::Instant::now() + Duration::from_secs(5);
+        while matches!(self.process.child.try_wait(), Ok(None)) && std::time::Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        common::process::stop(&mut self.process.child, Duration::from_secs(5));
+    }
+}
+
 impl Front {
     fn start(dir: &Path, leaf: &str, mode: &str, target: &str) -> Self {
+        Self::start_with(dir, leaf, mode, target, None)
+    }
+
+    /// [`Front::start`] for the tests of the front's own ending: the front keeps `alive`
+    /// locked for as long as it lives, and ends by itself after `longest` at the latest.
+    fn start_watched(
+        dir: &Path,
+        leaf: &str,
+        mode: &str,
+        target: &str,
+        alive: &Path,
+        longest: Duration,
+    ) -> Self {
+        Self::start_with(dir, leaf, mode, target, Some((alive, longest)))
+    }
+
+    fn start_with(
+        dir: &Path,
+        leaf: &str,
+        mode: &str,
+        target: &str,
+        watched: Option<(&Path, Duration)>,
+    ) -> Self {
         let tag = format!("{leaf}-{mode}-{}", std::process::id());
         let port_file = dir.join(format!("{tag}.port"));
         let log = dir.join(format!("{tag}.log"));
@@ -180,6 +219,9 @@ impl Front {
             .arg(&log)
             .arg(mode)
             .arg(target);
+        if let Some((alive, longest)) = watched {
+            command.arg(alive).arg(longest.as_secs().to_string());
+        }
         let process = Running::start(command);
         let port = (0..200)
             .find_map(|_| {
@@ -191,11 +233,7 @@ impl Front {
                     .ok()
             })
             .expect("the TLS front did not start");
-        Front {
-            _process: process,
-            port,
-            log,
-        }
+        Front { process, port, log }
     }
 
     fn origin(&self) -> String {
@@ -478,4 +516,151 @@ async fn a_relay_over_https() {
         .is_err());
     std::thread::sleep(Duration::from_millis(300));
     assert_eq!(count.load(Ordering::SeqCst), 0);
+}
+
+/// Whether the front that keeps `alive` locked still lives. The lock is that process's
+/// own, and the system releases it when that very process ends: no process number is
+/// read, compared or trusted.
+fn lives(alive: &Path) -> bool {
+    let file = std::fs::File::open(alive).expect("the front made no alive file");
+    match common::spawn_guard::quietly(|| file.try_lock()) {
+        Ok(()) => {
+            let _ = file.unlock();
+            false
+        }
+        Err(std::fs::TryLockError::WouldBlock) => true,
+        Err(std::fs::TryLockError::Error(e)) => panic!("the alive file could not be tried: {e}"),
+    }
+}
+
+/// Waits until the front that keeps `alive` locked has ended, at most `within`; whether
+/// it ended.
+fn ends_within(alive: &Path, within: Duration) -> bool {
+    let end = std::time::Instant::now() + within;
+    while lives(alive) {
+        if std::time::Instant::now() >= end {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    true
+}
+
+/// The longest a front started for the two tests below may live. It ends by itself then,
+/// whatever else fails: nothing is left running, and nothing ever has to be signalled.
+const WATCHED_FRONT_LIFETIME: Duration = Duration::from_secs(60);
+
+/// A synthetic certificate in `root` for a front of its own.
+fn a_certificate(root: &Path) {
+    std::fs::write(root.join("openssl.cnf"), OPENSSL_CONFIG).unwrap();
+    mint_ca(root, "ca1");
+    assert!(mint_leaf(
+        root,
+        "ca1",
+        "ip",
+        "ip",
+        "/CN=synthetic relay",
+        "3"
+    ));
+}
+
+/// A front of its own in `root`, watched through `root/front.alive`: it answers every
+/// request with a redirect, so it needs no relay.
+fn a_watched_front(root: &Path) -> Front {
+    Front::start_watched(
+        root,
+        "ip",
+        "redirect",
+        "https://127.0.0.1:9/",
+        &root.join("front.alive"),
+        WATCHED_FRONT_LIFETIME,
+    )
+}
+
+/// The TLS front is a process of its test: when the test lets go of it, it is gone.
+/// (Every passing run used to leave its fronts running for good.)
+#[test]
+fn a_front_is_gone_when_its_test_lets_go_of_it() {
+    let root = scratch("https-front-let-go");
+    a_certificate(&root);
+    let front = a_watched_front(&root);
+    let alive = root.join("front.alive");
+    assert!(lives(&alive), "the front is not running");
+    drop(front);
+    // Letting go waits for the process: it has ended by now, not a moment later.
+    assert!(!lives(&alive), "the front outlived its test");
+}
+
+/// The folder with the certificate, for the process that the next test starts and kills.
+const FRONT_HOLDER: &str = "AIP_TEST_FRONT_HOLDER";
+
+/// A process a test starts in order to kill it: killed and waited for when this goes,
+/// whatever the test did before, so that a failing test leaves it neither running nor
+/// unwaited.
+struct Killed(std::process::Child);
+
+impl Drop for Killed {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// A test process that is killed lets go of nothing. Its front ends by itself all the
+/// same: it watches its standard input, whose other end only that test process held.
+/// The process killed here is this test binary again, running the helper below alone.
+#[test]
+fn a_front_does_not_outlive_a_test_process_that_is_killed() {
+    use std::io::BufRead as _;
+    let root = scratch("https-front-killed");
+    a_certificate(&root);
+    let alive = root.join("front.alive");
+    let mut holder = Killed(
+        common::spawn_guard::spawn(
+            Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "holds_a_front_until_it_is_killed", "--nocapture"])
+                .env(FRONT_HOLDER, &root)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null()),
+        )
+        .unwrap(),
+    );
+    // The helper says when its front is ready; that is waited for at most a minute.
+    let (said, heard) = std::sync::mpsc::channel();
+    let output = holder.0.stdout.take().unwrap();
+    std::thread::spawn(move || {
+        let ready = std::io::BufReader::new(output)
+            .lines()
+            .map_while(Result::ok)
+            .any(|line| line == "front ready");
+        let _ = said.send(ready);
+    });
+    assert_eq!(
+        heard.recv_timeout(Duration::from_secs(60)),
+        Ok(true),
+        "the helper did not start a front"
+    );
+    assert!(lives(&alive), "the front is not running");
+    // Killed outright: nothing in it runs again, no drop and no handler.
+    holder.0.kill().unwrap();
+    holder.0.wait().unwrap();
+    assert!(
+        ends_within(&alive, Duration::from_secs(20)),
+        "the front outlived the test process that started it (it ends by itself within a minute of its start)"
+    );
+}
+
+/// Not a test of its own: the process that the test above starts and kills. In any other
+/// run it has nothing to do. Started by that test, it starts a front with the certificate
+/// the test made, says so, and waits to be killed. If it never is, it ends by itself, as
+/// its front does.
+#[test]
+fn holds_a_front_until_it_is_killed() {
+    let Some(root) = std::env::var_os(FRONT_HOLDER) else {
+        return;
+    };
+    let _front = a_watched_front(Path::new(&root));
+    println!("front ready");
+    std::thread::sleep(WATCHED_FRONT_LIFETIME);
 }

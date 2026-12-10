@@ -1026,6 +1026,306 @@ fn an_invitation_makes_the_account_and_is_never_shown() {
     }
 }
 
+/// What `init` left in `folder`, by name.
+fn left_in(folder: &str) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(folder)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+/// #214: `init` run again in the folder that a failed `init` left. A first `init` that
+/// stops before its keys are made (no account password, nothing answering at the relay's
+/// address, a taken name) leaves the folder with its lock and an empty `crypto/`, and
+/// nothing on the relay. The next `init` there, with everything right, makes the inbox:
+/// the account it registers is the inbox's own, and the inbox can then be used.
+#[test]
+fn init_again_in_the_folder_a_failed_init_left_makes_the_inbox() {
+    let relay = &relay().base;
+    let id = std::process::id();
+    let s = secrets("again");
+    let full = env_of(&s);
+    let passphrase_only = vec![full[0]];
+    let init = |folder: &str, relay: &str, user: &str, env: &[(&str, &str)]| {
+        run(
+            &[
+                "--json",
+                "--non-interactive",
+                "--dir",
+                folder,
+                "init",
+                "--relay",
+                relay,
+                "--user",
+                user,
+            ],
+            env,
+            "",
+        )
+    };
+    // A name that is taken, for the third case.
+    let taken = format!("again-holder-{id}");
+    let r = init(&dir("again-holder"), relay, &taken, &full);
+    assert_eq!(r.code, 0, "{}", r.stderr);
+
+    let again = |label: &str, first: &dyn Fn(&str) -> Ran, exit: i32, code: &str| {
+        let folder = dir(&format!("again-{label}"));
+        let r = first(&folder);
+        assert_eq!(r.code, exit, "{label}: {}", r.stderr);
+        assert_eq!(json_error(&r)["code"], code, "{label}");
+        // What the first one left: its lock and an empty crypto/. No key, no inbox.
+        assert_eq!(left_in(&folder), ["agent.lock", "crypto"], "{label}");
+        assert_eq!(
+            std::fs::read_dir(Path::new(&folder).join("crypto"))
+                .unwrap()
+                .count(),
+            0,
+            "{label}: a key store was made"
+        );
+
+        let user = format!("again-{label}-{id}");
+        let r = init(&folder, relay, &user, &full);
+        assert_eq!(r.code, 0, "{label}: {}", r.stderr);
+        let made: Value = serde_json::from_str(r.stdout.trim()).unwrap();
+        assert_eq!(made["userId"], format!("@{user}:relay.test"), "{label}");
+        assert!(
+            Path::new(&folder).join("config.json").exists(),
+            "{label}: no config.json"
+        );
+        // The folder is an inbox that works: its store opens, it logs in, and it makes
+        // an invite.
+        let invite = Path::new(&folder).join("invite.aip");
+        let r = run(
+            &[
+                "--json",
+                "--non-interactive",
+                "--dir",
+                &folder,
+                "pair",
+                "invite",
+                "--out",
+                invite.to_str().unwrap(),
+            ],
+            &full,
+            "",
+        );
+        assert_eq!(r.code, 0, "{label}: {}", r.stderr);
+    };
+    again(
+        "no-password",
+        &|folder| {
+            init(
+                folder,
+                relay,
+                &format!("again-no-password-{id}"),
+                &passphrase_only,
+            )
+        },
+        3,
+        "secret-missing",
+    );
+    again(
+        "no-relay",
+        &|folder| {
+            init(
+                folder,
+                "http://127.0.0.1:9",
+                &format!("again-no-relay-{id}"),
+                &full,
+            )
+        },
+        2,
+        "relay-unreachable",
+    );
+    again(
+        "taken-name",
+        &|folder| init(folder, relay, &taken, &full),
+        1,
+        "name-taken",
+    );
+}
+
+/// #214, with the pinned relay registering by invitation only. A first `init` that stops
+/// before its keys are made (no invitation given; a taken name) leaves a folder in which
+/// the next `init`, with the invitation, makes the inbox.
+#[test]
+fn init_again_with_an_invitation_makes_the_inbox_in_the_same_folder() {
+    const TOKEN: &str = "synthetic-invitation-cm-0214";
+    let relay = common::start_relay_by_invitation("invitation-again-relay", TOKEN);
+    let id = std::process::id();
+    let s = secrets("invitation-again");
+    let base = env_of(&s);
+    let init = |folder: &str, user: &str, token: Option<&str>| {
+        let mut env = base.clone();
+        if let Some(token) = token {
+            env.push(("AGENT_INBOX_REGISTRATION_TOKEN", token));
+        }
+        run(
+            &[
+                "--json",
+                "--non-interactive",
+                "--dir",
+                folder,
+                "init",
+                "--relay",
+                &relay.base,
+                "--user",
+                user,
+            ],
+            &env,
+            "",
+        )
+    };
+    let made = |r: &Ran, user: &str, folder: &str| {
+        assert_eq!(r.code, 0, "{}", r.stderr);
+        let made: Value = serde_json::from_str(r.stdout.trim()).unwrap();
+        assert_eq!(made["userId"], format!("@{user}:relay.test"));
+        assert!(Path::new(folder).join("config.json").exists());
+    };
+
+    // No invitation given: nothing carrying one is sent, and no key is made.
+    let folder = dir("invitation-again-none");
+    let first = format!("invagain{id}");
+    let r = init(&folder, &first, None);
+    assert_eq!(r.code, 3, "{}", r.stderr);
+    assert_eq!(json_error(&r)["code"], "secret-missing");
+    assert_eq!(left_in(&folder), ["agent.lock", "crypto"]);
+    // Again in that folder, with the invitation.
+    made(&init(&folder, &first, Some(TOKEN)), &first, &folder);
+
+    // A taken name, then a free one, in one folder.
+    let folder = dir("invitation-again-taken");
+    let r = init(&folder, &first, Some(TOKEN));
+    assert_eq!(r.code, 1, "{}", r.stderr);
+    assert_eq!(json_error(&r)["code"], "name-taken");
+    assert_eq!(left_in(&folder), ["agent.lock", "crypto"]);
+    let second = format!("invagainb{id}");
+    made(&init(&folder, &second, Some(TOKEN)), &second, &folder);
+}
+
+/// A stand-in relay on 127.0.0.1 for one run of the program: it answers the requests it
+/// gets, each on its own connection, with these (status, body) pairs in turn, and then
+/// answers no more (the next connection is refused). It records the first line of each
+/// request that reached it.
+fn stand_in_relay(
+    answers: Vec<(u16, Value)>,
+) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+    use std::io::Read as _;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let log = seen.clone();
+    std::thread::spawn(move || {
+        for (status, body) in answers {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            let mut head = Vec::new();
+            let mut byte = [0u8; 1];
+            while !head.ends_with(b"\r\n\r\n") && stream.read(&mut byte).unwrap_or(0) == 1 {
+                head.push(byte[0]);
+            }
+            let text = String::from_utf8_lossy(&head).into_owned();
+            let length: usize = text
+                .to_lowercase()
+                .lines()
+                .find_map(|l| l.strip_prefix("content-length:").map(str::to_owned))
+                .and_then(|n| n.trim().parse().ok())
+                .unwrap_or(0);
+            let mut rest = vec![0u8; length];
+            let _ = stream.read_exact(&mut rest);
+            log.lock()
+                .unwrap()
+                .push(text.lines().next().unwrap_or_default().to_owned());
+            let reply = body.to_string();
+            let _ = write!(
+                stream,
+                "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                reply.len()
+            );
+        }
+    });
+    (base, seen)
+}
+
+/// #214, the other half: an `init` that stopped after its keys were made. Here the relay
+/// registers the account and then stops answering, so the first `init` ends with its key
+/// store made and no inbox. That folder cannot become a new inbox, and the next `init`
+/// there says so before it reads a secret (none is given here) and before it asks the
+/// relay anything (the stand-in, which would answer, gets no request): no second account
+/// is registered for an inbox that cannot be made. Nothing in the folder is changed.
+#[test]
+fn init_is_refused_over_the_keys_an_unfinished_init_left_before_anything_is_asked() {
+    let id = std::process::id();
+    let s = secrets("unfinished");
+    let folder = dir("unfinished");
+    let user = format!("unfinished{id}");
+    let registered = serde_json::json!({
+        "user_id": format!("@{user}:relay.test"),
+        "access_token": "synthetic-access-token",
+        "device_id": "AGENTINBOX",
+    });
+    let init = |relay: &str, env: &[(&str, &str)]| {
+        run(
+            &[
+                "--json",
+                "--non-interactive",
+                "--dir",
+                &folder,
+                "init",
+                "--relay",
+                relay,
+                "--user",
+                &user,
+            ],
+            env,
+            "",
+        )
+    };
+    let inside = |sub: &str| -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(Path::new(&folder).join(sub))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    };
+
+    // The first init: registered, then nothing answers.
+    let (relay, seen) = stand_in_relay(vec![(200, registered.clone())]);
+    let r = init(&relay, &env_of(&s));
+    assert_eq!(r.code, 2, "{}", r.stderr);
+    assert_eq!(json_error(&r)["code"], "relay-unreachable");
+    let first = seen.lock().unwrap().clone();
+    assert_eq!(first.len(), 1, "{first:?}");
+    assert!(
+        first[0].starts_with("POST /_matrix/client/v3/register "),
+        "{first:?}"
+    );
+    assert!(!Path::new(&folder).join("config.json").exists());
+    assert!(!inside("crypto").is_empty(), "no key store was made");
+    let (before, keys_before) = (inside(""), inside("crypto"));
+
+    // The next init in that folder, with no secret given, at a relay that would answer.
+    let (relay, seen) = stand_in_relay(vec![(200, registered.clone()), (200, registered)]);
+    let r = init(&relay, &[]);
+    assert_eq!(r.code, 1, "{}", r.stderr);
+    let error = json_error(&r);
+    assert_eq!(error["code"], "other", "{error}");
+    let why = error["error"].as_str().unwrap();
+    assert!(why.contains("already holds keys or state"), "{why}");
+    assert!(why.contains("use a new, empty folder"), "{why}");
+    assert!(why.ends_with("nothing was asked of the relay"), "{why}");
+    assert!(
+        seen.lock().unwrap().is_empty(),
+        "the relay was asked: {:?}",
+        seen.lock().unwrap()
+    );
+    assert_eq!((inside(""), inside("crypto")), (before, keys_before));
+}
+
 /// A front before the relay that refuses this address with HTTP 403 and no relay answer
 /// behind it (no body, or a page): the program says that the relay refused this address,
 /// with the code relay-access-refused, as for a relay's own refusal (Decision 009, 2c).
