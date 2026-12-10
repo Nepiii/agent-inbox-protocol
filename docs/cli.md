@@ -484,7 +484,9 @@ directory and writing the harness's configuration by hand:
   `<inbox>/agent/inbox.sock` by the folder's resolved path, with every check of
   `--agent-endpoint`. If that path does not fit a socket address, it is refused before the
   store is opened: use `--agent-endpoint` with a short directory then. Give one or the
-  other, not both.
+  other, not both. `connect` always uses the inbox's own endpoint, so for it the way out
+  is a shorter inbox path, or `--agent-endpoint` with the bridge added to the harness by
+  hand (below).
 - `connect claude` and `connect codex --user-wide` (Linux and macOS) write no harness
   configuration and run no harness. They print the harness's own command, for the person
   to run. First they check two things:
@@ -549,7 +551,7 @@ program's `--help --json` gives it as `usage`.
 | invite-used | the invite is unknown here, or already used |
 | pairing-not-active | the pairing is not active (awaiting its room, suspended or revoked) |
 | endpoint-not-answering | the inbox's agent endpoint did not answer (run --agent) |
-| agent-endpoint-path-too-long | the agent endpoint's socket path would not fit a socket address: a shorter folder, or --agent-endpoint <short dir> |
+| agent-endpoint-path-too-long | the agent endpoint's socket path would not fit a socket address (the message says the way out for run or connect) |
 | program-path-refused | a harness should not keep this program's path |
 | other | any other refusal |
 

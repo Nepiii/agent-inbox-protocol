@@ -754,7 +754,11 @@ fn an_endpoint_path_too_long_is_refused_before_the_store_or_a_secret_prompt() {
         );
         assert!(stderr.contains("at most 107 fit"), "{stderr}");
         // The way out, and its error code (Decision 005).
-        assert!(stderr.contains("--agent-endpoint"), "{stderr}");
+        assert!(
+            stderr
+                .contains("run --agent-endpoint with a short private directory instead of --agent"),
+            "{stderr}"
+        );
         assert!(
             stderr
                 .trim_end()

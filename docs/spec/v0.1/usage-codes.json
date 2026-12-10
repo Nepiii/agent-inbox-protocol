@@ -79,7 +79,7 @@
     },
     {
       "code": "agent-endpoint-path-too-long",
-      "meaning": "the agent endpoint's socket path would not fit a socket address: a shorter folder, or --agent-endpoint <short dir>"
+      "meaning": "the agent endpoint's socket path would not fit a socket address (the message says the way out for run or connect)"
     },
     {
       "code": "program-path-refused",

@@ -90,10 +90,10 @@ impl std::fmt::Display for SocketPathError {
             SocketPathError::NotAbsolute(kind) => {
                 write!(f, "its directory cannot be made absolute ({kind})")
             }
+            // The way out depends on the command (run or connect): each caller says it.
             SocketPathError::TooLong(length) => write!(
                 f,
-                "its socket path would be {length} bytes, and at most {MAX_SOCKET_PATH} fit. \
-                 Use a shorter folder, or give run --agent-endpoint a short directory of your own."
+                "its socket path would be {length} bytes, and at most {MAX_SOCKET_PATH} fit."
             ),
         }
     }
@@ -847,7 +847,7 @@ mod tests {
         assert_eq!(
             refused.to_string(),
             format!(
-                "its socket path would be {} bytes, and at most {MAX_SOCKET_PATH} fit. Use a shorter folder, or give run --agent-endpoint a short directory of your own.",
+                "its socket path would be {} bytes, and at most {MAX_SOCKET_PATH} fit.",
                 MAX_SOCKET_PATH + 1
             )
         );
