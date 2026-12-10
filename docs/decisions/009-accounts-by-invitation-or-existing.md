@@ -88,9 +88,10 @@ answer is not a reservation: another registration can take the name in between, 
 the relay refuses the token's request for that name.
 
 **What the person is told, from what the relay answered:**
-- the relay refused the token explicitly (`M_UNAUTHORIZED` or the stage left incomplete
-  with an error for it): `invitation-refused`, "the relay did not accept this invitation
-  (it may be used, expired or revoked): ask its operator for a new one";
+- the relay refused the token explicitly: `invitation-refused`, "the relay did not accept
+  this invitation (it may be used, expired or revoked): ask its operator for a new one".
+  Only an answer tied to the token stage counts (the stage left incomplete, with the
+  error given for it); a generic `M_UNAUTHORIZED` is not enough;
 - a rate limit, a transport failure, a generic challenge or an unknown answer: their own
   messages, as today's refusals, never `invitation-refused`.
 
@@ -128,21 +129,25 @@ and `docs/cli.md` say so, and the program says it once before logging in.
    the access token is not used for anything, and no logout is attempted, because a logout
    could remove another device. The refusal says the relay answered for another account
    or device.
-2. **The account must be unused.**
-   - `keys/query` for its own user ID must give a complete answer: no `failures`, the user
-     present, and every key well formed.
-   - The account must have no cross-signing keys (master, self-signing or user-signing) and
-     no device other than the one just made.
-   - Any existing identity material, any other device, or an incomplete or unclear answer
-     is refused as `account-in-use`.
+2. **The account must be unused.** Two answers, both required:
+   - **its devices:** the authenticated `GET /_matrix/client/v3/devices` must list exactly
+     one device, the one just made. This catches devices that never uploaded keys, which
+     `keys/query` cannot show;
+   - **its keys:** `keys/query` for its own user ID must give a complete answer, with no
+     `failures`, the user present and every key well formed, and no cross-signing keys
+     (master, self-signing or user-signing).
+
+   A missing or malformed answer from either, any other device, or any identity material
+   is refused as `account-in-use`.
 3. **Cleanup only of what it made.** On that refusal, the program logs out only the device it
    just verified as its own (step 1), with that device's token. If the logout fails, it
    says so, and names the device so the operator can remove it.
 4. **Then `init` as today:** device keys, its own cross-signing identity, the relay record and
    the files.
 5. **A second check just before publishing the identity.** Right before
-   `keys/device_signing/upload`, and again before its user-interactive auth retry,
-   `keys/query` is asked again. If identity material has appeared, the upload is not made.
+   `keys/device_signing/upload`, and again before its user-interactive auth retry, both
+   the device list and `keys/query` are asked again. If another device or identity material
+   has appeared, the upload is not made.
    The refusal then says that the device and its keys may already be on the account.
 
 **What it cannot promise.** These checks cannot stop another client from setting up the same
@@ -205,13 +210,16 @@ whose collector reads `docs/spec/v0.1/usage-codes.json`):
 - **Existing account:**
   - a dedicated account made by a test helper (registered, with no identity) gives a
     working inbox that pairs and answers;
-  - an account with cross-signing keys, and one with another device, are refused as
-    `account-in-use`; only the device just made is logged out, and nothing is uploaded;
+  - an account with cross-signing keys, one with another device, and one with another
+    device that never uploaded keys are refused as `account-in-use`; only the device just
+    made is logged out, and nothing is uploaded;
   - **identity appearing after the first check** (a stand-in relay that adds it between
     the checks) stops before `keys/device_signing/upload`, with the refusal saying what
     may already be on the account;
   - a login answer naming another user or device: refused, its token unused, no logout;
   - the device ID is 26 base32 characters after `AGENTINBOX-`, and differs between runs.
+- **The new endpoint:** `GET /_matrix/client/v3/devices` joins the calls the program needs
+  from a homeserver (evaluation 009's table, and the relay notes).
 - **Codes:** each new code from its real refusal, and in `usage-codes.json` and
   `docs/cli.md`'s table (the docs check).
 - **Synapse:** the same flows once in a run like evaluation 009 (sandboxed, synthetic), as
