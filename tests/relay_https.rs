@@ -46,6 +46,8 @@ impl Secrets for &Fixed {
         Ok(match secret {
             Secret::StorePassphrase => self.passphrase.clone(),
             Secret::AccountPassword => self.password.clone(),
+            // These relays register openly: an invitation is never asked for.
+            Secret::RegistrationToken => return Err(Failure::secret("no invitation in this test")),
         })
     }
 }
