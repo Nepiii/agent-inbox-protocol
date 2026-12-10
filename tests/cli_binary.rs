@@ -1647,7 +1647,11 @@ fn a_changed_pairing_file_is_refused_and_changes_nothing() {
         )),
         "{out}"
     );
-    assert!(out.contains("  agent-inbox --dir . run"), "{out}");
+    // After pairing: a fact and a rule first, then run (evaluation 008).
+    let fact = out.find("  agent-inbox --dir . fact add").expect(&out);
+    let rule = out.find("  agent-inbox --dir . rule add").expect(&out);
+    let run = out.find("  agent-inbox --dir . run").expect(&out);
+    assert!(fact < rule && rule < run, "{out}");
     let acceptance_code = printed_code(&out);
     let acceptance = std::fs::read_to_string(&acceptance_path).unwrap();
 
