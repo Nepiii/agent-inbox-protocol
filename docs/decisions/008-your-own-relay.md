@@ -166,6 +166,12 @@ console. If two tokens share a handle, it refuses, and says to revoke by a longe
 first 16 hex digits). If the pinned relay cannot be driven this way (shown on the rehearsal server), this
 card changes and comes back for review.
 
+The console shows its prompt before its admin module has loaded: a command typed at once can
+make the relay panic ("Admin module is not loaded", shown on the rehearsal server, about one
+time in three). So a console counts as ready only once a harmless probe (`users list-users`)
+answers; one that is not ready is ended and a fresh one started after a longer wait, up to five
+times, and any answer carrying that panic is refused, never parsed.
+
 `invite`, `uninvite`, `invites`, `accounts` and `disable` make the relay unavailable for a few
 seconds each.
 

@@ -778,15 +778,34 @@ class Faults(unittest.TestCase):
         self.fail(f"left running: {[l for l in out.splitlines() if str(marker) in l or fake in l]}")
 
     def test_a_command_timeout_ends_the_wrapper_and_its_child(self):
-        fake = self.synthetic_console("printf 'uwu> '; read line; sleep 600", 6011)
+        fake = self.synthetic_console("printf 'uwu> '; read line; printf 'Found 0 local user account(s):\\r\\nuwu> '; read line; sleep 600", 6011)
         c = r.Console("/dev/null", as_user=None, binary=fake, startup=10)
         with self.assertRaises(r.Stop):
             c.command("token list", limit=2)
         c.kill()  # idempotent: a second call changes nothing
         self.assert_group_gone(6011, fake)
 
+    def test_a_console_that_panics_before_it_is_ready_is_restarted(self):
+        """The rehearsal's finding 9: the relay's console prompts before its admin module loads."""
+        flag = r.ROOT / "started-once"
+        panic = "printf 'uwu> '; read line; printf '\\r\\nthread panicked: Admin module is not loaded\\r\\n'; sleep 600"
+        ok = "printf 'uwu> '; read line; printf 'Found 0 local user account(s):\\r\\nuwu> '; while read line; do printf 'done\\r\\nuwu> '; done"
+        fake = self.synthetic_console(f"if [ ! -e {flag} ]; then : > {flag}; {panic}; else {ok}; fi", 6013)
+        c = r.Console("/dev/null", as_user=None, binary=fake, startup=10)
+        self.assertIn("done", c.command("token list"))
+        c.kill()
+        self.assert_group_gone(6013, fake)
+
+    def test_a_console_that_is_never_ready_refuses(self):
+        panic = "printf 'uwu> '; read line; printf '\\r\\nthread panicked: Admin module is not loaded\\r\\n'; sleep 600"
+        fake = self.synthetic_console(panic, 6014)
+        with self.assertRaises(r.Stop) as cm:
+            r.Console("/dev/null", as_user=None, binary=fake, startup=10, attempts=2)
+        self.assertIn("never became ready", str(cm.exception))
+        self.assert_group_gone(6014, fake)
+
     def test_a_shutdown_timeout_ends_the_wrapper_and_its_child(self):
-        fake = self.synthetic_console("printf 'uwu> '; while read line; do :; done; sleep 600", 6012)
+        fake = self.synthetic_console("printf 'uwu> '; read line; printf 'Found 0 local user account(s):\\r\\nuwu> '; while read line; do :; done; sleep 600", 6012)
         c = r.Console("/dev/null", as_user=None, binary=fake, startup=10)
         with self.assertRaises(r.Stop):
             c.shutdown(limit=2)

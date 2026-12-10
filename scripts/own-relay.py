@@ -619,14 +619,40 @@ class Manifest:
 
 # ---------------------------------------------------------------- the console driver
 
+class NotReady(Stop):
+    """The relay's console answered before its admin module was loaded."""
+
+    def __init__(self):
+        super().__init__("the relay's console was not ready (its admin module was not loaded)")
+
+
 class Console:
     """The relay's console in a private maintenance process on a pseudo-terminal (no admin
     account, no token in any process argument, its output never in the journal)."""
 
     PROMPT = re.compile(r"uwu> $")
+    NOT_READY = "Admin module is not loaded"  # the relay's own panic, typed before it is ready
 
     def __init__(self, config: str, as_user: str = "aip-relay", binary: str | None = None,
-                 startup: float = 90):
+                 startup: float = 90, attempts: int = 5):
+        """The relay's console prints its prompt before its admin module is loaded (shown on the
+        rehearsal server: a command typed at once can panic). So a console counts as ready only
+        once a harmless probe answers; a console that is not is ended, and a fresh one started
+        after a longer wait, a few times, then the command refuses."""
+        for attempt in range(1, attempts + 1):
+            self._start(config, as_user, binary, startup)
+            time.sleep(0.5 * attempt)
+            try:
+                self.command(self.PROBE)
+                return
+            except NotReady:
+                self.kill()
+        raise Stop("the relay's console never became ready (its admin module did not load)")
+
+    PROBE = "users list-users"
+
+    def _start(self, config: str, as_user: str, binary: str | None, startup: float) -> None:
+        self._done = False
         self.binary = binary or str(at(f"{LIB}/tuwunel"))
         argv = [self.binary, "-c", config, "--maintenance", "--console"]
         if as_user and os.geteuid() == 0:
@@ -698,10 +724,15 @@ class Console:
                 last = time.time()
             elif "\n" in self.buf and self.PROMPT.search(self.buf) and time.time() - last >= quiet:
                 break
+            elif self.NOT_READY in self.buf and time.time() - last >= quiet:
+                self.kill()
+                raise NotReady()
         else:
             self.kill()
             raise Stop("the relay's console did not answer")
         out, self.buf = self.buf, ""
+        if self.NOT_READY in out:
+            raise NotReady()
         pieces = out.replace("\r", "").replace("uwu> ", "\n").split("\n")
         kept = [p for p in pieces if p.strip() and not line.startswith(p.strip())]
         return "\n".join(kept)
