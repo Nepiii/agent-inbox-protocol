@@ -64,8 +64,24 @@ pub const TYPE_MEANINGS: [(&str, &str); 3] = [
     ),
 ];
 
-/// The longest file read, in bytes.
+/// The longest file read or written, in bytes.
 const MAX_FILE: u64 = 16 * 1024 * 1024;
+
+#[cfg(not(test))]
+fn max_file() -> u64 {
+    MAX_FILE
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A smaller bound for one test (an oversized result).
+    static LIMIT: std::cell::Cell<u64> = const { std::cell::Cell::new(MAX_FILE) };
+}
+
+#[cfg(test)]
+fn max_file() -> u64 {
+    LIMIT.with(std::cell::Cell::get)
+}
 
 /// The line every change ends with: `run` reads the files only when it starts.
 pub const RESTART: &str =
@@ -133,11 +149,11 @@ fn read_snapshot(dir: &Path, name: &str) -> Result<Snapshot, Failure> {
         return refused(format!("{name} is not a regular file: nothing was written"));
     }
     let mut bytes = Vec::new();
-    file.take(MAX_FILE + 1)
+    file.take(max_file() + 1)
         .read_to_end(&mut bytes)
         .map_err(|e| Failure::refused(format!("{name} cannot be read ({})", e.kind())))?;
-    if bytes.len() as u64 > MAX_FILE {
-        return refused(format!("{name} is longer than {MAX_FILE} bytes"));
+    if bytes.len() as u64 > max_file() {
+        return refused(format!("{name} is longer than {} bytes", max_file()));
     }
     Ok(Snapshot(Some(bytes)))
 }
@@ -261,6 +277,18 @@ fn check_rules(items: &[Value]) -> Result<Vec<Rule>, Failure> {
     Ok(rules)
 }
 
+/// A file `run` needs beside the one being changed: it must be there, or `run` would not
+/// start after the change.
+fn companion(dir: &Path, name: &str) -> Result<Snapshot, Failure> {
+    let snapshot = read_snapshot(dir, name)?;
+    if snapshot.0.is_none() {
+        return refused(format!(
+            "{name} is missing, and run needs it to start: create it (an empty list, []) first; nothing was written"
+        ));
+    }
+    Ok(snapshot)
+}
+
 /// `facts.json`'s entries, and which `run` accepts (by position) and with which ID.
 struct FactFile {
     items: Vec<Value>,
@@ -331,6 +359,13 @@ fn put(dir: &Path, name: &str, bytes: &[u8]) -> Result<(), Failure> {
 fn commit(dir: &Path, name: &str, before: &Snapshot, items: &[Value]) -> Result<bool, Failure> {
     let mut bytes = serde_json::to_vec_pretty(&Value::Array(items.to_vec()))?;
     bytes.push(b'\n');
+    // The file written must be one these commands can read again.
+    if bytes.len() as u64 > max_file() {
+        return refused(format!(
+            "{name} would be longer than {} bytes once written; nothing was written",
+            max_file()
+        ));
+    }
     let backed_up = match &before.0 {
         Some(old) => {
             put(dir, &backup_name(name), old).map_err(|Failure(why, exit)| {
@@ -359,6 +394,21 @@ struct Locked {
 }
 
 fn open_locked(dir: &Path) -> Result<Locked, Failure> {
+    let locked = open_checked(dir)?;
+    for name in [RULES, FACTS] {
+        for leftover in [staging_name(name), staging_name(&backup_name(name))] {
+            let path = locked.dir.join(leftover);
+            if std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_file()) {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+    }
+    Ok(locked)
+}
+
+/// The inbox opened as [`open_locked`] opens it, without clearing anything: for the
+/// listings, which only read.
+fn open_checked(dir: &Path) -> Result<Locked, Failure> {
     let claimed = match Claimed::new(dir, false) {
         Ok(claimed) => claimed,
         Err(AgentError::StoreBusy) => {
@@ -369,14 +419,6 @@ fn open_locked(dir: &Path) -> Result<Locked, Failure> {
         Err(e) => return Err(e.into()),
     };
     let dir = claimed.dir().to_owned();
-    for name in [RULES, FACTS] {
-        for leftover in [staging_name(name), staging_name(&backup_name(name))] {
-            let path = dir.join(leftover);
-            if std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_file()) {
-                let _ = std::fs::remove_file(&path);
-            }
-        }
-    }
     Ok(Locked {
         _claimed: claimed,
         dir,
@@ -573,7 +615,7 @@ pub fn rule_add(dir: &Path, io: &mut dyn SetupIo, pairings: Pairings) -> Result<
     let dir = &locked.dir;
     let rules_before = read_snapshot(dir, RULES)?;
     let (mut items, rules) = load_rules(&rules_before)?;
-    let facts_before = read_snapshot(dir, FACTS)?;
+    let facts_before = companion(dir, FACTS)?;
     let facts = load_fact_file(&facts_before)?;
     let peers = offered(dir, pairings)?;
     if peers.is_empty() {
@@ -724,7 +766,7 @@ pub fn fact_add(dir: &Path, io: &mut dyn SetupIo, pairings: Pairings) -> Result<
     let dir = &locked.dir;
     let facts_before = read_snapshot(dir, FACTS)?;
     let facts = load_fact_file(&facts_before)?;
-    let rules_before = read_snapshot(dir, RULES)?;
+    let rules_before = companion(dir, RULES)?;
     let (_, rules) = load_rules(&rules_before)?;
     let peers = offered(dir, pairings)?;
 
@@ -938,8 +980,29 @@ fn next_fact_id(items: &[Value]) -> String {
 
 // ---- listings ---------------------------------------------------------------------------
 
-/// `rules`: one numbered line per rule, in words. Reads only; takes no lock.
+/// Refused unless standard output is a terminal: a listing is for the owner to read, not
+/// for redirected output (a gate for the person, not isolation).
+pub fn require_terminal_output(command: &str) -> Result<(), Failure> {
+    use std::io::IsTerminal;
+    let controlling = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/tty")
+        .is_ok();
+    if controlling && std::io::stdout().is_terminal() {
+        Ok(())
+    } else {
+        refused(format!(
+            "{command} prints only to your terminal, not to a file or a pipe"
+        ))
+    }
+}
+
+/// `rules`: one numbered line per rule, in words. Read from the checked store, under its
+/// lock, so not while `run` runs.
 pub fn list_rules(dir: &Path, pairings: Pairings) -> Result<Vec<String>, Failure> {
+    let locked = open_checked(dir)?;
+    let dir = &locked.dir;
     let (_, rules) = load_rules(&read_snapshot(dir, RULES)?)?;
     let peers = pairings(dir).unwrap_or_default();
     let mut lines = vec![format!(
@@ -953,10 +1016,11 @@ pub fn list_rules(dir: &Path, pairings: Pairings) -> Result<Vec<String>, Failure
     Ok(lines)
 }
 
-/// `facts`: one numbered line per entry, metadata only: never a statement. Reads only;
-/// takes no lock.
+/// `facts`: one numbered line per entry, metadata only: never a statement. Read as
+/// [`list_rules`] reads.
 pub fn list_facts(dir: &Path) -> Result<Vec<String>, Failure> {
-    let facts = load_fact_file(&read_snapshot(dir, FACTS)?)?;
+    let locked = open_checked(dir)?;
+    let facts = load_fact_file(&read_snapshot(&locked.dir, FACTS)?)?;
     let mut lines = vec![format!(
         "{FACTS}: {} entr{}, {} rejected by run",
         facts.items.len(),
@@ -1130,6 +1194,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        // As init leaves them.
+        std::fs::write(dir.join(RULES), b"[]\n").unwrap();
+        std::fs::write(dir.join(FACTS), b"[]\n").unwrap();
         dir
     }
 
@@ -1343,6 +1410,7 @@ mod tests {
         }
         let dir = inbox("refused-link");
         std::fs::write(dir.join("elsewhere.json"), b"[]").unwrap();
+        std::fs::remove_file(dir.join(RULES)).unwrap();
         std::os::unix::fs::symlink("elsewhere.json", dir.join(RULES)).unwrap();
         // The store directory's own check refuses a link in the inbox before anything is
         // read; read_snapshot's no-follow open is the second line.
@@ -1552,6 +1620,83 @@ mod tests {
         assert!(parse_date("2026-02-30").is_none());
         assert!(parse_date("2026-2-3").is_none());
         assert!(parse_date("2026-02-28").is_some());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// run needs both files to start: an add refuses when the other one is missing,
+    /// before asking anything. The file being written may be missing: it is made, with
+    /// no backup.
+    #[test]
+    fn a_missing_companion_is_refused_and_a_missing_target_is_made() {
+        let dir = inbox("companion");
+        std::fs::remove_file(dir.join(FACTS)).unwrap();
+        let mut io = Scripted::new(&[]);
+        let Failure(why, _) = rule_add(&dir, &mut io, &two_peers).unwrap_err();
+        assert!(why.contains("facts.json is missing"), "{why}");
+        assert!(io.asked.is_empty());
+        assert_eq!(std::fs::read(dir.join(RULES)).unwrap(), b"[]\n");
+
+        std::fs::write(dir.join(FACTS), b"[]").unwrap();
+        std::fs::remove_file(dir.join(RULES)).unwrap();
+        let Failure(why, _) = fact_add(&dir, &mut Scripted::new(&[]), &two_peers).unwrap_err();
+        assert!(why.contains("rules.json is missing"), "{why}");
+        assert!(!dir.join(RULES).exists());
+
+        let mut io = Scripted::new(&["1", "1", "garden", "", "y"]);
+        rule_add(&dir, &mut io, &two_peers).unwrap();
+        assert_eq!(read(&dir, RULES).as_array().unwrap().len(), 1);
+        assert!(!dir.join("rules.json.bak").exists());
+        assert!(!io.text().contains(".bak"), "{}", io.text());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A result longer than the commands can read again is not written: both files stay
+    /// byte for byte.
+    #[test]
+    fn an_oversized_result_writes_nothing() {
+        let dir = inbox("oversized");
+        let rules: Vec<Value> = (0..20)
+            .map(|n| {
+                serde_json::json!({"peer": "pairing-0001", "requestType": "fact.lookup",
+                    "project": format!("p{n}"), "decision": "refuse"})
+            })
+            .collect();
+        let compact = serde_json::to_vec(&rules).unwrap();
+        let pretty = serde_json::to_vec_pretty(&rules[1..]).unwrap();
+        assert!(
+            pretty.len() > compact.len(),
+            "the case does not reach the bound"
+        );
+        std::fs::write(dir.join(RULES), &compact).unwrap();
+        std::fs::write(dir.join("rules.json.bak"), b"earlier").unwrap();
+        // Read fits; the pretty-printed result of removing one rule does not.
+        LIMIT.with(|l| l.set(compact.len() as u64));
+        let result = rule_remove(&dir, "1", &mut Scripted::new(&["y"]), &two_peers);
+        LIMIT.with(|l| l.set(MAX_FILE));
+        let Failure(why, _) = result.unwrap_err();
+        assert!(why.contains("would be longer than"), "{why}");
+        assert_eq!(std::fs::read(dir.join(RULES)).unwrap(), compact);
+        assert_eq!(
+            std::fs::read(dir.join("rules.json.bak")).unwrap(),
+            b"earlier"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The listings read the checked store under its lock: not while run runs.
+    #[test]
+    fn listings_wait_for_run_to_stop() {
+        let dir = inbox("list-busy");
+        let held = Claimed::new(&dir, false).unwrap();
+        let Failure(why, _) = list_rules(&dir, &two_peers).unwrap_err();
+        assert!(why.contains("run is using this inbox"), "{why}");
+        let Failure(why, _) = list_facts(&dir).unwrap_err();
+        assert!(why.contains("run is using this inbox"), "{why}");
+        drop(held);
+        assert_eq!(
+            list_rules(&dir, &two_peers).unwrap()[0],
+            "rules.json: 0 rules"
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

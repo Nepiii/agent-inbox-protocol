@@ -423,12 +423,14 @@ async fn command(args: &[String], secrets: EnvOrTerminal) -> Result<(), Failure>
             agent_inbox::guided::fact_remove(&dir, &n, &mut cli::TerminalSetup)?;
         }
         Invocation::Rules => {
+            agent_inbox::guided::require_terminal_output("rules")?;
             for line in agent_inbox::guided::list_rules(&dir, &agent_inbox::guided::state_pairings)?
             {
                 println!("{line}");
             }
         }
         Invocation::Facts => {
+            agent_inbox::guided::require_terminal_output("facts")?;
             for line in agent_inbox::guided::list_facts(&dir)? {
                 println!("{line}");
             }

@@ -30,8 +30,13 @@ program = sys.argv[1]
 split = sys.argv.index("--")
 args, pairs = sys.argv[2:split], sys.argv[split + 1:]
 steps = [(pairs[i].encode(), pairs[i + 1].encode()) for i in range(0, len(pairs), 2)]
+out = os.environ.get("PTY_STDOUT")
 pid, fd = pty.fork()
 if pid == 0:
+    if out:
+        # Standard output redirected to a file; the terminal stays the controlling one.
+        f = os.open(out, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        os.dup2(f, 1)
     os.execv(program, [program] + args)
 seen = b""
 answered = 0
@@ -76,6 +81,11 @@ sys.stdout.write("\nEXIT %d\n" % code)
 "#;
 
 fn at_terminal(dir: &Path, args: &[&str], pairs: &[&str]) -> String {
+    at_terminal_to(dir, args, pairs, None)
+}
+
+/// [`at_terminal`], with standard output redirected to `out` when given.
+fn at_terminal_to(dir: &Path, args: &[&str], pairs: &[&str], out: Option<&Path>) -> String {
     let mut argv = vec![
         "-I".to_owned(),
         "-c".to_owned(),
@@ -87,13 +97,16 @@ fn at_terminal(dir: &Path, args: &[&str], pairs: &[&str]) -> String {
     argv.extend(args.iter().map(|a| (*a).to_owned()));
     argv.push("--".to_owned());
     argv.extend(pairs.iter().map(|p| (*p).to_owned()));
-    let out = Command::new("python3")
+    let mut command = Command::new("python3");
+    command
         .args(&argv)
         .env_clear()
-        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
-        .output()
-        .unwrap();
-    String::from_utf8_lossy(&out.stdout).into_owned()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default());
+    if let Some(out) = out {
+        command.env("PTY_STDOUT", out);
+    }
+    let ran = command.output().unwrap();
+    String::from_utf8_lossy(&ran.stdout).into_owned()
 }
 
 /// The program in a new session, so it has no controlling terminal; standard input is
@@ -154,6 +167,14 @@ fn rules_and_facts_are_written_by_answering_and_run_loads_them() {
         assert_ne!(code, 0, "{args:?}");
         assert!(
             err.contains("asks its questions at your terminal"),
+            "{args:?}: {err}"
+        );
+    }
+    for args in [&["rules"][..], &["facts"]] {
+        let (code, err) = without_terminal(&bob, args);
+        assert_ne!(code, 0, "{args:?}");
+        assert!(
+            err.contains("prints only to your terminal"),
             "{args:?}: {err}"
         );
     }
@@ -243,20 +264,37 @@ fn rules_and_facts_are_written_by_answering_and_run_loads_them() {
     assert_eq!(facts[0]["reviewed"], true);
     assert_eq!(facts[0]["provenance"]["recordedAt"], "2026-03-01T00:00:00Z");
 
-    // The listings: numbered, a fact's text never shown.
-    let (rules, _) = bob.once(&["rules"], "");
+    // The listings, at the terminal: numbered, a fact's text never shown. Redirected,
+    // they print nothing.
+    let rules = at_terminal(&bob.dir, &["rules"], &[]);
+    assert!(rules.contains("EXIT 0"), "{rules}");
     assert!(rules.contains("rules.json: 1 rule"), "{rules}");
     assert!(rules.contains("1. @alice:relay.test (pairing pairing-0001) may ask fact.lookup about project \"example-garden-app\": needs-approval"), "{rules}");
-    let (listed, _) = bob.once(&["facts"], "");
+    let listed = at_terminal(&bob.dir, &["facts"], &[]);
     assert!(listed.contains("fact 1: project \"example-garden-app\", answers fact.lookup, source \"synthetic-order-book\""), "{listed}");
     assert!(!listed.contains("seed order is due"), "{listed}");
+    let redirected = root.join("listing.txt");
+    for args in [&["rules"][..], &["facts"]] {
+        let screen = at_terminal_to(&bob.dir, args, &[], Some(&redirected));
+        assert!(
+            screen.contains("prints only to your terminal"),
+            "{args:?}: {screen}"
+        );
+        assert!(!screen.contains("EXIT 0"), "{args:?}: {screen}");
+        assert_eq!(std::fs::read(&redirected).unwrap(), b"", "{args:?}");
+    }
 
     // run loads exactly what was written; while it runs, the commands refuse.
     let mut b: Running = bob.run();
     b.wait_for(0, "1 rule(s), 1 fact(s) loaded, 0 fact record(s) rejected.");
-    let screen = at_terminal(&bob.dir, &["rule", "add"], &[]);
-    assert!(screen.contains("run is using this inbox"), "{screen}");
-    assert!(!screen.contains("EXIT 0"), "{screen}");
+    for args in [&["rule", "add"][..], &["rules"], &["facts"]] {
+        let screen = at_terminal(&bob.dir, args, &[]);
+        assert!(
+            screen.contains("run is using this inbox"),
+            "{args:?}: {screen}"
+        );
+        assert!(!screen.contains("EXIT 0"), "{args:?}: {screen}");
+    }
     b.type_line("quit");
     b.wait_for(0, "agent-inbox stopped.");
 }

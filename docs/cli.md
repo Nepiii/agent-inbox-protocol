@@ -142,12 +142,15 @@ agent-inbox bridge --socket <dir>/inbox.sock --owner-uid <n>  # for an AI agent 
     without you, it names the peer and asks you first.
   - `rules` and `facts` list the entries, numbered as in the file; `facts` shows a
     fact's project, request types, source label and whether it is checked, never its
-    text, and lists the entries `run` rejects with the reason. `rule remove <n>` and
-    `fact remove <n>` show that one entry (a fact's text included) and ask.
+    text, and lists the entries `run` rejects with the reason. They print to your
+    terminal only (not to a file or a pipe). `rule remove <n>` and `fact remove <n>`
+    show that one entry (a fact's text included) and ask.
   - They run at your terminal only: questions and answers go through it, nothing is
     read from standard input, and there is no `--json` or `--non-interactive`. That is
     a gate for you, not isolation: anything running as you can still write the files.
-  - `run` must be stopped: they take the inbox's lock. What you saw is what is
+  - `run` must be stopped: they take the inbox's lock, the listings too. `run` needs
+    both files to start, so `rule add` refuses while `facts.json` is missing, and
+    `fact add` while `rules.json` is. What you saw is what is
     written: just before the write, they read the files and your pairings again, and if
     anything changed meanwhile they write nothing. A file that is not JSON or repeats a
     key in one object is refused, never fixed. Every entry is kept as it was read
