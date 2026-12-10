@@ -18,10 +18,6 @@
       "meaning": "the relay address is not one the program accepts"
     },
     {
-      "code": "relay-certificate-refused",
-      "meaning": "the relay's certificate was not accepted"
-    },
-    {
       "code": "relay-ca-refused",
       "meaning": "the pinned relay CA is missing, changed, or not a usable certificate"
     },

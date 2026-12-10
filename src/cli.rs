@@ -74,10 +74,6 @@ pub const ERROR_CODES: &[(&str, &str)] = &[
         "the relay address is not one the program accepts",
     ),
     (
-        "relay-certificate-refused",
-        "the relay's certificate was not accepted",
-    ),
-    (
         "relay-ca-refused",
         "the pinned relay CA is missing, changed, or not a usable certificate",
     ),
@@ -184,8 +180,7 @@ impl Failure {
     }
 }
 
-/// The error code of an agent error (Decision 005): the typed ones map directly; the
-/// store directory's checks report in words, and are matched by their fixed wording.
+/// The error code of an agent error (Decision 005), by its type alone, never by its text.
 fn agent_error_code(e: &AgentError) -> &'static str {
     match e {
         AgentError::StorePassphrase => "store-passphrase-wrong",
@@ -195,15 +190,8 @@ fn agent_error_code(e: &AgentError) -> &'static str {
         AgentError::InvalidPairingInput(_) => "pairing-file-invalid",
         AgentError::PairingNotActive => "pairing-not-active",
         AgentError::Transport(t) => transport_error_code(t),
-        AgentError::State(why)
-            if why.contains("must be mode 700")
-                || why.contains("accessible to group or others") =>
-        {
-            "store-unsafe"
-        }
-        AgentError::State(why) if why.contains("there is no agent in this directory") => {
-            "no-inbox-here"
-        }
+        AgentError::StoreUnsafe(_) => "store-unsafe",
+        AgentError::NoStore => "no-inbox-here",
         _ => "other",
     }
 }
@@ -4197,9 +4185,12 @@ mod tests {
                 AgentError::Transport(TransportError::NotJson),
                 "relay-not-a-relay",
             ),
+            (AgentError::NoStore, "no-inbox-here"),
+            (AgentError::StoreUnsafe("synthetic".into()), "store-unsafe"),
+            // Local-state text that reads like a store refusal is still not one.
             (
-                AgentError::State("there is no agent in this directory".into()),
-                "no-inbox-here",
+                AgentError::State("there is no agent in this directory; must be mode 700".into()),
+                "other",
             ),
             (AgentError::Halted, "other"),
         ] {

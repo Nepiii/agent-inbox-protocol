@@ -76,6 +76,13 @@ pub enum AgentError {
     StoreBusy,
     #[error("local state: {0}")]
     State(String),
+    /// The directory named for the store holds no agent (error code `no-inbox-here`).
+    #[error("local state: there is no agent in this directory")]
+    NoStore,
+    /// The store directory failed its checks: its owner, its mode, a link on the way, an
+    /// access-control entry (error code `store-unsafe`). The text says which.
+    #[error("local state: {0}")]
+    StoreUnsafe(String),
     #[error("invite is unknown or already used")]
     UnknownInvite,
     #[error("invite has expired")]
@@ -501,12 +508,10 @@ impl Claimed {
             .symlink_metadata()
             .is_ok();
         if !create && !exists {
-            return Err(AgentError::State(
-                "there is no agent in this directory".into(),
-            ));
+            return Err(AgentError::NoStore);
         }
         let crate::storedir::Prepared { dir, had_keys } =
-            crate::storedir::prepare(dir).map_err(AgentError::State)?;
+            crate::storedir::prepare(dir).map_err(AgentError::StoreUnsafe)?;
         // One writer per store: a second agent on the same directory could admit a
         // message the first already admitted (T4), so it is refused outright.
         let lock = crate::ownerfile::lock(&dir.join("agent.lock")).map_err(state_err)?;

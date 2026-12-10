@@ -479,7 +479,6 @@ program's `--help --json` gives it as `usage`.
 | relay-unreachable | the relay did not answer in time, or could not be connected to |
 | relay-not-a-relay | something answered, but not as a relay does |
 | relay-address-refused | the relay address is not one the program accepts |
-| relay-certificate-refused | the relay's certificate was not accepted |
 | relay-ca-refused | the pinned relay CA is missing, changed, or not a usable certificate |
 | relay-binding-mismatch | config.json names another relay than the account's; nothing was sent |
 | name-taken | the user name is already taken on the relay |
