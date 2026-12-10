@@ -1,8 +1,8 @@
 # Decision 010: how someone says they would pay for a hosted relay
 
-Status: **proposed**. The Product Lead agreed to A (2026-12-10), subject to review-security's
-view; this revision takes in that view. Issue #216; roadmap "A hosted relay, later"; goes live
-with the v0.1.1 announcement (#215).
+Status: **accepted** (2026-12-10): the Product Lead chose A, and review-security's design review
+passed at `8d42014`. Built and reviewed for the v0.1.1 announcement (#215), not before. Issue
+#216; roadmap "A hosted relay, later".
 
 ## The question
 
