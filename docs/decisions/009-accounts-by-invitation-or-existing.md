@@ -17,15 +17,16 @@ project now cares about do not allow that:
   step and stops at the server's 401.
 - **A standard Matrix server (#199, evaluation 009):** Synapse's default is registration off
   (`init` gets HTTP 403); with registration by token it gets 401; public servers usually
-  require email or a captcha. A person may already have an account there, made by its
-  operator, and today cannot make an inbox from it.
+  require email or a captcha. An operator may make an account for the inbox, but today
+  the program cannot make an inbox from an account that already exists.
 
 In both cases the refusal is `relay returned HTTP 403` or `401`, error code `other`: it
 does not say what is wrong or what to do.
 
 **The goal:**
 1. An invited person makes their inbox with the operator's invitation token.
-2. A person whose account already exists makes an inbox from it, by logging in.
+2. A person whose relay's operator made a dedicated, unused account for the inbox makes the
+   inbox from it, by logging in.
 3. When a server does not let the program register, the person is told so, with the way
    forward, and an error code of its own.
 
@@ -44,13 +45,20 @@ does not say what is wrong or what to do.
 
 ### 2a. Registration by invitation token
 
-**When the token is asked for.** The program asks for a token only when the relay asks for
-one:
+**One supported flow, chosen before the token is asked for.**
 1. `register` is called as today, with the dummy step.
-2. If the answer is 401 and its `flows` include a flow with `m.login.registration_token`,
-   the relay wants a token. No other flow is attempted.
-3. If the answer is 403, the relay does not register anyone now: refused with
-   `registration-closed` (2c), nothing made.
+2. If the answer is a well-formed 401 (a `session` of bounded length and plain characters,
+   and `flows` that parse), the program looks for a flow it can complete entirely: its
+   stages are `m.login.registration_token`, optionally followed by `m.login.dummy`, and
+   nothing else. A flow that also needs email, a captcha, terms or any other stage is not
+   supported. If no flow is fully supported, the token is never asked for, and the refusal
+   is `registration-closed` (2c), naming the stage types it saw (fixed type names only).
+3. If the answer is 403, the relay registers no one now: `registration-closed`, nothing made.
+
+**Fixed for the whole registration:** the origin and trust (the binding's, Decision 004),
+the user name, and the `session` from that 401. A later answer with another session, a
+malformed one, or a completed stage the program did not submit stops the registration,
+with the token not sent again.
 
 **Where the token comes from.**
 - At the terminal (`setup`, and `init` without `--non-interactive`), hidden:
@@ -58,119 +66,152 @@ one:
   nothing made.
 - For scripts, the environment: `AGENT_INBOX_REGISTRATION_TOKEN`, read as the other two
   secrets are, and removed from the program's environment once read. With
-  `--non-interactive` and no such variable, refused before anything is sent.
-- Never an argument, never echoed, never in an error, a log or a usage report.
+  `--non-interactive` and no such variable, the program stops after the relay's first
+  answer, and **no request carrying a token is sent**. (Discovery and the first challenge
+  have been sent by then.)
+- Never an argument, never echoed, never in an error, a log, `--json` output or a usage
+  report.
 
-**Not spending it by mistake.** Tokens are single-use and expire (7 days by default on #198's
-relay). So:
-- The name is checked with `register/available` before the token is submitted. A name
-  that is taken is refused then, with the token unused.
-- Every other answer is checked first too: the relay must answer as a relay, over the
-  binding's origin and trust.
-- The token is submitted once, in the same `register` call, completing the
-  `m.login.registration_token` stage with the relay's `session`. If the flow needs a
-  further stage (`m.login.dummy` after the token, as Synapse does), that stage follows in
-  the same session.
+**The token is submitted once.**
+- In one `register` request, completing `m.login.registration_token` in the session; a
+  following `m.login.dummy`, if the chosen flow has one, in the same session.
+- Progress is bounded: at most the chosen flow's stages, each answer within the relay
+  deadline.
+- No automatic retry. After a timeout, a dropped connection or any answer that does not
+  say clearly whether the account was made, the program stops and says so: the
+  invitation **may have been used**, and the operator can tell (their `invites` listing
+  shows its uses). It never claims the token is still unused when it cannot know.
 
-**A refused token.** If the relay refuses the token (unknown, used, expired or revoked: the
-server does not say which, and the program does not guess), the person is told so:
-`the relay did not accept this invitation (it may be used, expired or revoked): ask its
-operator for a new one`, error code `invitation-refused`. Nothing is made, and the folder is
-left as a failed `init` leaves it today.
+**The name first, as advice.** `register/available` is asked before the token is
+submitted, so a name that is already taken is refused without spending the token. That
+answer is not a reservation: another registration can take the name in between, and then
+the relay refuses the token's request for that name.
 
-**`setup`.** The relay question, the name question and the secret questions stay as they
-are. The invitation is asked for, hidden, only after the name is checked free and only when
-the relay asked for a token: a person on an open test relay is never asked.
+**What the person is told, from what the relay answered:**
+- the relay refused the token explicitly (`M_UNAUTHORIZED` or the stage left incomplete
+  with an error for it): `invitation-refused`, "the relay did not accept this invitation
+  (it may be used, expired or revoked): ask its operator for a new one";
+- a rate limit, a transport failure, a generic challenge or an unknown answer: their own
+  messages, as today's refusals, never `invitation-refused`.
+
+Messages are fixed text with bounded, sanitized parts (stage type names, HTTP status, a
+Matrix error code). Raw relay text, session IDs and secrets are never shown.
+
+The response bound, the strict JSON reading, the receive checks and the local output
+rules stay as they are for every call of this flow. No open registration is needed or
+suggested.
+
+**`setup`.** The relay, name and secret questions stay. The invitation is asked for,
+hidden, only once the name is checked and the relay offered a fully supported token flow;
+a person on an open test relay is never asked.
 
 ### 2b. An inbox from an existing account (login only)
 
+**Only a dedicated, unused account.** This is for an account the relay's operator made for
+the inbox, not a person's own Matrix account that another app uses. Making the inbox adds
+a device to the account and publishes the account's cross-signing identity. The help text
+and `docs/cli.md` say so, and the program says it once before logging in.
+
 **How it is asked for.**
-- `init --existing-account`: the account given by `--user` already exists; its password
-  comes from `AGENT_INBOX_ACCOUNT_PASSWORD` or the terminal, as today. No registration is
-  attempted.
+- `init --existing-account`, with `--user` naming the account; its password from
+  `AGENT_INBOX_ACCOUNT_PASSWORD` or the terminal, as today. No registration is attempted.
+  Allowed with `--non-interactive`, with every check below.
 - `setup`: when `register/available` says the name is taken, setup asks
-  `That name is taken on this relay. Is it your account, with its password? [y/N]`;
-  only `y` continues, as a login. Anything else asks for another name.
+  `That name is taken on this relay. Is it an account made for this inbox, with its
+  password? [y/N]`; only `y` continues, as a login. Nothing is chosen automatically from a
+  taken name.
 
-**What the program then does, in order, before anything is uploaded:**
-1. Logs in with `m.login.password`, with a **new device ID** made for this inbox
-   (`AGENTINBOX-` and 8 random letters), never the fixed `AGENTINBOX` and never one the
-   account already has. If the login answers with another device, it is refused and
-   logged out.
-2. Asks the relay for the account's own cross-signing keys (`keys/query` for itself). If
-   the account **already has a cross-signing identity** (another Matrix app made one), it
-   is refused: `this account already has a cross-signing identity from another app; an
-   inbox needs an account of its own (ask the relay's operator for one)`, error code
-   `account-in-use`. The device just made is logged out, and nothing is uploaded. An inbox
-   never replaces another client's identity.
-3. Only then does it continue as `init` does today: device keys, its own cross-signing
-   identity (uploaded with the password's user-interactive auth), the relay record and
+**What the program does, in order, before anything is uploaded:**
+1. **A new device ID**, made from the operating system's random source: at least 128 bits,
+   as `AGENTINBOX-` and 26 base32 characters. It logs in with `m.login.password` and this
+   device ID, and the answer must name exactly the expected user and device. Otherwise
+   the access token is not used for anything, and no logout is attempted, because a logout
+   could remove another device. The refusal says the relay answered for another account
+   or device.
+2. **The account must be unused.**
+   - `keys/query` for its own user ID must give a complete answer: no `failures`, the user
+     present, and every key well formed.
+   - The account must have no cross-signing keys (master, self-signing or user-signing) and
+     no device other than the one just made.
+   - Any existing identity material, any other device, or an incomplete or unclear answer
+     is refused as `account-in-use`.
+3. **Cleanup only of what it made.** On that refusal, the program logs out only the device it
+   just verified as its own (step 1), with that device's token. If the logout fails, it
+   says so, and names the device so the operator can remove it.
+4. **Then `init` as today:** device keys, its own cross-signing identity, the relay record and
    the files.
+5. **A second check just before publishing the identity.** Right before
+   `keys/device_signing/upload`, and again before its user-interactive auth retry,
+   `keys/query` is asked again. If identity material has appeared, the upload is not made.
+   The refusal then says that the device and its keys may already be on the account.
 
-**What the person is told.** An existing account is the operator's: the operator can see
-it, reset its password, or remove it. The account's other sessions, if any, can see the
-inbox's device in their device list. This is said once, before the login, at the terminal.
+**What it cannot promise.** These checks cannot stop another client from setting up the same
+account at the same moment: the account must be used by the inbox alone (the exclusive-use
+assumption above). The program does not claim an atomic "never overwrite" on servers that
+do not refuse a second identity themselves. If the project needs that guarantee
+unconditionally, this path waits for servers that give it.
 
 ### 2c. Refusals that say what happened
 
-New error codes (Decision 005's fixed list, before `other`; agreed with build-web, whose
-collector reads `docs/spec/v0.1/usage-codes.json`):
+New error codes (Decision 005's fixed list, before `other`; names agreed with build-web,
+whose collector reads `docs/spec/v0.1/usage-codes.json`):
 
 | Code | When | The message says |
 | --- | --- | --- |
-| `registration-closed` | `register` answers 403 | this relay does not let the program create an account now: ask its operator for an invitation, or use an account you already have (`--existing-account`) |
-| `invitation-refused` | the relay refuses the token | as in 2a: ask the operator for a new invitation |
-| `account-in-use` | the existing account already has a cross-signing identity | as in 2b: ask the operator for an account of its own |
-| `relay-access-refused` | the relay's versions probe answers 403 (a relay that lets only listed addresses in, as #198's does while it opens) | the relay refused this computer's address: it may not be open to it yet; ask its operator |
-
-A 401 on `register` that asks for something the program cannot do (email, a captcha,
-terms) is refused as `registration-closed` as well, with the stages it asked for named
-(their type names only).
+| `registration-closed` | `register` answers 403, or offers no flow the program can complete | this relay does not let the program create an account now (with the stage types it asked for, if any): ask its operator for an invitation, or use an account made for the inbox (`--existing-account`) |
+| `invitation-refused` | the relay refuses the token explicitly | as in 2a: ask the operator for a new invitation |
+| `account-in-use` | the existing account has identity material or other devices, or the answer about it is unclear | as in 2b: an inbox needs an account of its own; ask the relay's operator for one |
+| `relay-access-refused` | the versions probe answers 403 | the relay refused this address (it may not be open to it yet): ask its operator. A 403 proves only that access was refused, not why. |
 
 ## 3. Trust: what changes and what does not
 
 - **The token is a secret.** Single-use and short-lived, but whoever has it can make one
   account. It is handled like the account password: hidden at the terminal or from the
-  environment, sent only in `register` over the binding's origin and trust (Decision 004),
-  never stored.
+  environment, sent once and only in `register` over the binding's origin and trust
+  (Decision 004), never stored, never shown.
 - **The password, as today.** At registration and at each login it goes to the relay,
-  which authenticates the account. With an existing account it is a password the person
-  already has on that server: the program does not store it, and asks it each time as it
-  does now.
-- **No change to an account the inbox did not make,** except adding its own device and
-  (only on an account with no identity) its own cross-signing identity. Refusing an
-  account with an existing identity is what keeps another app's verification intact.
+  which authenticates the account. With an existing account it is that account's password:
+  the program does not store it.
+- **An inbox changes only an unused account,** adding its own device and its own identity.
+  An account with any identity material or other devices is refused, with no override.
 - **The relay boundary and binding are unchanged.** A login uses the same origin and trust
   as registration; the relay record is written by `init` in either case.
-- **Questions for review-security:**
-  1. Is refusing every account with an existing cross-signing identity right, or should
-     the person be able to proceed with an explicit warning? (Proposed: refuse; an inbox
-     needs an account of its own.)
-  2. The new device ID: 8 random letters after `AGENTINBOX-`, checked against the
-     account's devices after login. Enough?
-  3. Should `--existing-account` be allowed with `--non-interactive` at all, or terminal
-     only, given what it does to an account? (Proposed: allowed, as `init` is today; the
-     refusals above do not depend on a terminal.)
+- **Answered by review-security (2026-12-10):**
+  1. An existing identity is refused, with no warning override; the account must be
+     dedicated and unused.
+  2. The device ID is OS-random, at least 128 bits, and the login must name exactly the
+     expected user and device. Only that verified device is ever cleaned up.
+  3. `--existing-account` with `--non-interactive` is allowed, with the same checks, no
+     automatic choice from a taken name, and the help text's disclosure.
 
 ## 4. Tests
 
 - **Token registration**, against the pinned test relay with a registration token (its own
   `registration_token` setting) in a test configuration:
-  - the name is checked before the token is sent; a taken name leaves the token unused
-    (the token then works for another name);
   - a good token makes the account and the inbox; the same token again is refused as
     `invitation-refused`;
-  - a 403 is `registration-closed`;
-  - the token never appears in standard output, standard error, `--json` output, the
-    store or the folder's files;
-  - `--non-interactive` without the variable is refused before anything is sent.
+  - a taken name is refused before the token is sent, and the same token then works for a
+    free name;
+  - a 403 gives `registration-closed`; a flow that pairs the token with an unsupported
+    stage gives `registration-closed`, and the token is never asked for;
+  - **a stand-in relay** (a test server) answers with a changed session, a malformed
+    session, a completed stage that was not submitted, and a dropped connection after the
+    token's request. Each stops with the token not sent again, and the last says the
+    invitation may have been used;
+  - `--non-interactive` without the variable sends no request carrying a token;
+  - with synthetic values, the token and the session ID never appear in standard output,
+    standard error, `--json` output, the store or the folder's files, including on every
+    refusal.
 - **Existing account:**
-  - an account made by registration, then a second inbox made from it with
-    `--existing-account` from a new folder, is refused as `account-in-use` (the first inbox
-    made an identity), with its device logged out and nothing uploaded;
-  - an account made by registration that never got an identity (a test helper that
-    registers only) gives a working inbox that pairs and answers;
-  - the device ID is new, and not `AGENTINBOX`.
+  - a dedicated account made by a test helper (registered, with no identity) gives a
+    working inbox that pairs and answers;
+  - an account with cross-signing keys, and one with another device, are refused as
+    `account-in-use`; only the device just made is logged out, and nothing is uploaded;
+  - **identity appearing after the first check** (a stand-in relay that adds it between
+    the checks) stops before `keys/device_signing/upload`, with the refusal saying what
+    may already be on the account;
+  - a login answer naming another user or device: refused, its token unused, no logout;
+  - the device ID is 26 base32 characters after `AGENTINBOX-`, and differs between runs.
 - **Codes:** each new code from its real refusal, and in `usage-codes.json` and
   `docs/cli.md`'s table (the docs check).
 - **Synapse:** the same flows once in a run like evaluation 009 (sandboxed, synthetic), as
