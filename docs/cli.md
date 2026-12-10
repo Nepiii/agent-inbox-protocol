@@ -14,6 +14,7 @@ scripts/dev-relay.sh [--port <n>]                           # the local relay (s
 agent-inbox setup                                           # a new inbox, asking one question at a time
 agent-inbox --dir <directory> init --relay http://127.0.0.1:<port> --user <name> [--device <ID>]
 agent-inbox --dir <directory> init --relay https://<relay> --user <name> [--relay-ca <file> [--relay-ca-sha256 <64 hex digits>]]  # over HTTPS (below)
+agent-inbox --dir <directory> init --relay <relay> --user <name> --existing-account  # an account made for this inbox (below)
 agent-inbox --dir <directory> relay-ca replace <file> [--relay-ca-sha256 <64 hex digits>]  # a rotated pinned CA (below)
 agent-inbox --dir <directory> pair invite [--minutes <n>] [--out <file>]  # an invite and its code
 agent-inbox --dir <directory> pair accept [<file>] [--out <file>]           # after comparing its code
@@ -48,6 +49,11 @@ agent-inbox bridge --socket <dir>/inbox.sock --owner-uid <n>  # for an AI agent 
   - your name on the relay: lowercase letters, digits, `.`, `_` and `-`, not taken (if
     the relay does not say, `setup` says it could not check, and a taken name is then
     refused when the account is made);
+    If the name is taken, `setup` asks `That name is taken on this relay. Is it an
+    account made for this inbox, with its password? [y/N]`. Only `y` makes the inbox log
+    in to it, as `init --existing-account` does (below), instead of registering; `setup`
+    then says what that means, and asks for that account's own password where it
+    would ask for a new one. Any other answer asks for another name.
   - the passphrase for your inbox's keys, twice, and the relay account's password,
     neither shown as you type.
 
@@ -60,6 +66,46 @@ agent-inbox bridge --socket <dir>/inbox.sock --owner-uid <n>  # for an AI agent 
   If it stops after the relay registered your name (the connection broke, for example),
   that name stays taken: run `setup` again with a new folder and another name. Scripts
   use `init`.
+- `init --existing-account` (Decision 009) makes the inbox from an account that already
+  exists on the relay, instead of registering one: for a relay whose operator made an
+  account for you, because you cannot register there. Use it only with an account **made
+  for this inbox alone**, never your own Matrix account that another app uses: making the
+  inbox logs in, adds a device to the account and publishes the account's cross-signing
+  identity. `init` says so once before it logs in (with `--json` it does not: this text
+  and `--help` say it).
+  - **A new device, checked.** The device is new each time: `AGENTINBOX-` and 26 random
+    characters (128 bits from the system's random source; `--device` is refused with
+    this flag). The relay's answer to the login must name the account asked for and
+    exactly this device. If it does not, the token is used for nothing and nothing is
+    logged out, since that could remove someone else's device. As for a new account, the
+    name is compared, not the homeserver part of the user ID. A login the relay refuses
+    is the name or the password, unless the relay refuses your address altogether
+    (`relay-access-refused`).
+  - **An unused account, or nothing.** Before anything is uploaded, two answers must
+    both show that the account holds nothing but this device. Its device list must show
+    exactly this device (this catches a device that never uploaded keys). Its keys must
+    be a complete answer about this account, with no cross-signing identity and no other
+    device's keys. Another device or an identity is refused as `account-in-use` ("is not
+    one made for this inbox alone"); so is an answer that is missing, partial or
+    malformed ("could not be shown to be this inbox's alone"). There is no option to go
+    on anyway.
+  - **Asked again before the identity is published.** Right before the identity is
+    uploaded, and again before that upload is retried with the account's password on a
+    relay that asks for it, both answers are asked for again. A device that appeared, or
+    an identity the relay shows for the account in any answer by then, is the same
+    refusal: the identity is not published.
+  - **Only its own device is ever logged out.** Whenever making the inbox stops after
+    the login was checked (the account is in use, or anything else fails), the program
+    logs out the one device it logged in, with that device's own token, and says so. A
+    Matrix server then removes that device and the keys it uploaded. If the logout fails,
+    the refusal names the device for the relay's operator to remove. Trying again will
+    say whether the account can still be used.
+  - **What this cannot promise.** These checks cannot stop another app from setting up
+    the same account at the very same moment: the account must be used by the inbox
+    alone. The program does not claim that it can never overwrite an identity on a
+    server that accepts a second one.
+  - **Tested so far** against the project's pinned relay only. It has not been run
+    against Synapse or another Matrix server yet.
 - `init` creates the account on the local relay, the Matrix crypto store with
   passphrase-protected values, and the
   agent's identity, and writes `config.json` (relay, user ID, device ID: nothing secret)
@@ -542,6 +588,7 @@ program's `--help --json` gives it as `usage`.
 | registration-closed | the relay does not let the program create an account now (ask its operator for an invitation) |
 | invitation-refused | the relay did not accept the invitation (it may be used, expired or revoked) |
 | relay-access-refused | the relay refused this address (it may not be open to it yet) |
+| account-in-use | the existing account is not one made for this inbox alone (another device, an identity, or an unclear answer) |
 | store-passphrase-wrong | the passphrase does not open the inbox's store |
 | secret-missing | a secret was not given, or was empty |
 | store-in-use | another process has the inbox open |
@@ -607,8 +654,10 @@ operator gives it to you; it is single-use and expires.
 - It is never an argument, never shown, never written to a file, and never in a
   `--json` answer or an error.
 - A relay that registers no one now (`registration-closed`) or refuses your address
-  (`relay-access-refused`) is said to be so; opening public sign-up on a relay is never
-  the way around it.
+  (`relay-access-refused`) is said to be so. The first names the two ways forward: an
+  invitation from the relay's operator, or an account its operator made for this inbox
+  (`init --existing-account`, above). Opening public sign-up on a relay is never the way
+  around it.
 
 ## The local relay
 

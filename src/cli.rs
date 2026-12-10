@@ -98,6 +98,10 @@ pub const ERROR_CODES: &[(&str, &str)] = &[
         "the relay refused this address (it may not be open to it yet)",
     ),
     (
+        "account-in-use",
+        "the existing account is not one made for this inbox alone (another device, an identity, or an unclear answer)",
+    ),
+    (
         "store-passphrase-wrong",
         "the passphrase does not open the inbox's store",
     ),
@@ -204,6 +208,7 @@ fn agent_error_code(e: &AgentError) -> &'static str {
     match e {
         AgentError::StorePassphrase => "store-passphrase-wrong",
         AgentError::StoreBusy => "store-in-use",
+        AgentError::AccountInUse(_) | AgentError::AccountUnclear(_) => "account-in-use",
         AgentError::UnknownInvite => "invite-used",
         AgentError::InviteExpired => "invite-expired",
         AgentError::InvalidPairingInput(_) => "pairing-file-invalid",
@@ -810,7 +815,15 @@ pub async fn init(
     secrets: &mut impl Secrets,
 ) -> Result<Config, Failure> {
     let relay = system_relay(relay)?;
-    init_with(dir, &relay, user, device_id, secrets, false).await
+    init_with(
+        dir,
+        &relay,
+        user,
+        AccountSource::Register { device_id },
+        secrets,
+        false,
+    )
+    .await
 }
 
 /// [`init`] with a relay already read, for a pinned CA (`init --relay-ca`).
@@ -821,7 +834,29 @@ pub async fn init_relay(
     device_id: &str,
     secrets: &mut impl Secrets,
 ) -> Result<Config, Failure> {
-    init_with(dir, relay, user, device_id, secrets, false).await
+    init_with(
+        dir,
+        relay,
+        user,
+        AccountSource::Register { device_id },
+        secrets,
+        false,
+    )
+    .await
+}
+
+/// `init --existing-account` (and `setup` on a taken name the person says is the
+/// inbox's): an inbox from an account that already exists on the relay, made for this
+/// inbox alone by its operator (Decision 009, 2b). No registration is attempted. `fresh`
+/// is `setup`'s promise of a new or empty folder.
+pub async fn init_existing_account(
+    dir: &Path,
+    relay: &crate::relay::Relay,
+    user: &str,
+    secrets: &mut impl Secrets,
+    fresh: bool,
+) -> Result<Config, Failure> {
+    init_with(dir, relay, user, AccountSource::Existing, secrets, fresh).await
 }
 
 /// A relay address read strictly, in the system trust mode.
@@ -998,7 +1033,15 @@ pub async fn init_fresh(
     secrets: &mut impl Secrets,
 ) -> Result<Config, Failure> {
     let relay = system_relay(relay)?;
-    init_with(dir, &relay, user, device_id, secrets, true).await
+    init_with(
+        dir,
+        &relay,
+        user,
+        AccountSource::Register { device_id },
+        secrets,
+        true,
+    )
+    .await
 }
 
 /// Whether `dir` is new (absent) or an empty folder. A folder that cannot be checked is
@@ -1029,11 +1072,119 @@ fn only_claimed(dir: &Path) -> bool {
     })
 }
 
+/// How `init` gets its account: a new one registered for this device, or one that already
+/// exists, made for this inbox by the relay's operator (Decision 009, 2b).
+enum AccountSource<'a> {
+    Register { device_id: &'a str },
+    Existing,
+}
+
+/// A new device ID for an existing account (Decision 009, 2b): `AGENTINBOX-` and 26 base32
+/// characters, from 128 bits of the operating system's random source: not the fixed
+/// `AGENTINBOX` of a new account, and not an ID the account can be expected to hold.
+pub fn new_device_id() -> String {
+    const ALPHABET: &[u8; 32] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+    let bytes = crate::requester::os_random_bytes();
+    let mut bits: u32 = 0;
+    let mut held = 0;
+    let mut out = String::from("AGENTINBOX-");
+    for b in bytes {
+        bits = (bits << 8) | u32::from(b);
+        held += 8;
+        while held >= 5 {
+            held -= 5;
+            out.push(ALPHABET[((bits >> held) & 31) as usize] as char);
+        }
+    }
+    if held > 0 {
+        out.push(ALPHABET[((bits << (5 - held)) & 31) as usize] as char);
+    }
+    out
+}
+
+/// What `init --existing-account` says once, before it logs in (Decision 009, 2b); `setup`
+/// says the same after its question.
+pub const EXISTING_ACCOUNT_NOTICE: &str = "This logs in to an account that already exists, adds a device to it and publishes its identity. Use only an account made for this inbox, never your own Matrix account that another app uses.";
+
+/// Logs out the device the program just made for an existing account, with that device's
+/// own token: the only device it ever removes (a Matrix server then deletes the device and
+/// its keys). Whether that worked.
+async fn log_out_own_device(transport: &HttpTransport) -> bool {
+    transport
+        .call(Method::Post, &format!("{CS}/logout"), Some(json!({})))
+        .await
+        .is_ok()
+}
+
+/// How far making an inbox from an existing account had come when it was refused or
+/// failed: what may be on the account, for the refusal's last sentence.
+#[derive(Clone, Copy)]
+enum Stopped {
+    /// The account was not this inbox's alone when first asked: nothing was uploaded.
+    BeforeAnyUpload,
+    /// The account stopped being this inbox's alone before its identity was published.
+    BeforeTheIdentity,
+    /// Something else failed after the login.
+    Elsewhere,
+}
+
+/// The refusal of an inbox from an existing account, after its own device was logged in
+/// and verified: `why`, what was and was not done, and what became of that device, which
+/// is logged out here (the only cleanup there ever is, and only of what this run made).
+async fn refused_after_login(
+    failure: Failure,
+    stopped: Stopped,
+    transport: &HttpTransport,
+    device_id: &str,
+) -> Failure {
+    let logged_out = log_out_own_device(transport).await;
+    let device = inert(device_id);
+    let Failure(why, exit, code) = failure;
+    let rest = match (stopped, logged_out) {
+        (Stopped::BeforeAnyUpload, true) => {
+            format!("nothing was uploaded, and the device this made ({device}) was logged out")
+        }
+        (Stopped::BeforeAnyUpload, false) => format!(
+            "nothing was uploaded, but logging out the device this made ({device}) failed: ask the relay's operator to remove it"
+        ),
+        (Stopped::BeforeTheIdentity, true) => format!(
+            "the identity was not published; the device this made ({device}) and its keys may have been on the account by then, and the device was logged out"
+        ),
+        (Stopped::BeforeTheIdentity, false) => format!(
+            "the identity was not published; the device this made ({device}) and its keys may still be on the account, because logging it out failed: ask the relay's operator to remove it"
+        ),
+        (Stopped::Elsewhere, true) => format!(
+            "the inbox was not made, and the device this made ({device}) was logged out"
+        ),
+        (Stopped::Elsewhere, false) => format!(
+            "the inbox was not made; the device this made ({device}), and any keys it uploaded, may still be on the account, because logging it out failed: ask the relay's operator to remove it"
+        ),
+    };
+    Failure(format!("{why}; {rest}"), exit, code)
+}
+
+/// A 403 to `login`: the name and password were refused, unless the relay refuses this
+/// address altogether (its versions answer is a 403 too).
+async fn login_refused(anonymous: &HttpTransport) -> Failure {
+    match anonymous
+        .call(Method::Get, "/_matrix/client/versions", None)
+        .await
+    {
+        Err(TransportError::Status { status: 403, .. }) => Failure::refused(
+            "the relay refused this address (it may not be open to it yet): ask its operator; nothing was changed",
+        )
+        .code("relay-access-refused"),
+        _ => Failure::refused(
+            "the relay did not accept this account's name and password: nothing was changed",
+        ),
+    }
+}
+
 async fn init_with(
     dir: &Path,
     relay: &crate::relay::Relay,
     user: &str,
-    device_id: &str,
+    source: AccountSource<'_>,
     secrets: &mut impl Secrets,
     fresh: bool,
 ) -> Result<Config, Failure> {
@@ -1066,57 +1217,141 @@ async fn init_with(
         ));
     }
     let anonymous = HttpTransport::for_relay(relay, "")?;
-    let Registered {
-        answer: registered,
-        invitation_sent,
-    } = register_account(&anonymous, user, &password, device_id, secrets).await?;
-    // A refusal of the answer below, after the invitation went out, still says that it
-    // may have been used; the answer's credentials are never used or saved either way.
-    let refuse = |why: &str| -> Failure {
-        if invitation_sent {
-            Failure::refused(format!(
-                "{why}; the invitation may have been used (its operator's list of invitations shows its uses)"
-            ))
-        } else {
-            Failure::refused(why)
+    let existing = matches!(source, AccountSource::Existing);
+    let (user_id, token, device_id) = match source {
+        AccountSource::Register { device_id } => {
+            let Registered {
+                answer: registered,
+                invitation_sent,
+            } = register_account(&anonymous, user, &password, device_id, secrets).await?;
+            // A refusal of the answer below, after the invitation went out, still says that
+            // it may have been used; the answer's credentials are never used or saved either
+            // way.
+            let refuse = |why: &str| -> Failure {
+                if invitation_sent {
+                    Failure::refused(format!(
+                        "{why}; the invitation may have been used (its operator's list of invitations shows its uses)"
+                    ))
+                } else {
+                    Failure::refused(why)
+                }
+            };
+            let (Some(user_id), Some(token)) = (
+                registered["user_id"].as_str(),
+                registered["access_token"].as_str(),
+            ) else {
+                return Err(refuse(
+                    "the relay's answer to the registration is incomplete",
+                ));
+            };
+            // The account registered must be the one asked for, on this device, before its
+            // token is used or anything about it is saved: the answer must name a user ID
+            // whose localpart is the user asked for, and exactly the device asked for (the
+            // Matrix registration answer carries the device when login is not inhibited). The
+            // homeserver part is not compared: registration is given no homeserver name to
+            // compare it with.
+            let asked = ruma::UserId::parse(user_id)
+                .ok()
+                .is_some_and(|id| id.localpart() == user);
+            if !asked || registered["device_id"].as_str() != Some(device_id) {
+                return Err(refuse(
+                    "the relay registered an account or device other than the one asked for",
+                ));
+            }
+            (user_id.to_owned(), token.to_owned(), device_id.to_owned())
+        }
+        AccountSource::Existing => {
+            // A new device, logged in with the account's password. The answer must name
+            // exactly this account and this device before its token is used for anything;
+            // otherwise nothing is logged out either, since that could remove another device.
+            let device_id = new_device_id();
+            let answer = anonymous
+                .call(
+                    Method::Post,
+                    &format!("{CS}/login"),
+                    Some(json!({
+                        "type": "m.login.password",
+                        "identifier": { "type": "m.id.user", "user": user },
+                        "password": password,
+                        "device_id": device_id,
+                    })),
+                )
+                .await;
+            let answer = match answer {
+                Ok(answer) => answer,
+                Err(TransportError::Status { status: 403, .. }) => {
+                    return Err(login_refused(&anonymous).await)
+                }
+                Err(e) => return Err(e.into()),
+            };
+            let (Some(user_id), Some(token)) =
+                (answer["user_id"].as_str(), answer["access_token"].as_str())
+            else {
+                return fail(
+                    "the relay's answer to the login is incomplete: its token was not used",
+                );
+            };
+            // As for a registration, the homeserver part is not compared: the program is
+            // given a name on this relay, not a homeserver name.
+            let asked = ruma::UserId::parse(user_id)
+                .ok()
+                .is_some_and(|id| id.localpart() == user);
+            if !asked || answer["device_id"].as_str() != Some(device_id.as_str()) {
+                return fail(
+                    "the relay logged in another account or device than the one asked for: its token was not used, and nothing was logged out",
+                );
+            }
+            // Before anything is uploaded: the account must be this inbox's alone.
+            let own = HttpTransport::for_relay(relay, token)?;
+            if let Err(e) = crate::agent::account_unused(&own, user_id, &device_id).await {
+                return Err(refused_after_login(
+                    e.into(),
+                    Stopped::BeforeAnyUpload,
+                    &own,
+                    &device_id,
+                )
+                .await);
+            }
+            (user_id.to_owned(), token.to_owned(), device_id)
         }
     };
-    let (Some(user_id), Some(token)) = (
-        registered["user_id"].as_str(),
-        registered["access_token"].as_str(),
-    ) else {
-        return Err(refuse(
-            "the relay's answer to the registration is incomplete",
-        ));
-    };
-    // The account registered must be the one asked for, on this device, before its token
-    // is used or anything about it is saved: the answer must name a user ID whose localpart
-    // is the user asked for, and exactly the device asked for (the Matrix registration
-    // answer carries the device when login is not inhibited). The homeserver part is not
-    // compared: registration is given no homeserver name to compare it with.
-    let asked = ruma::UserId::parse(user_id)
-        .ok()
-        .is_some_and(|id| id.localpart() == user);
-    if !asked || registered["device_id"].as_str() != Some(device_id) {
-        return Err(refuse(
-            "the relay registered an account or device other than the one asked for",
-        ));
-    }
     let config = Config {
         relay: relay.origin.base(),
-        user_id: user_id.to_owned(),
-        device_id: device_id.to_owned(),
+        user_id: user_id.clone(),
+        device_id: device_id.clone(),
         relay_ca_sha256: relay.trust.mode().1,
     };
-    let agent = Agent::open_claimed(
+    let loaded = Agent::load_claimed(
         claimed,
-        HttpTransport::for_relay(relay, token)?,
+        HttpTransport::for_relay(relay, &token)?,
         &config.user_id,
         &config.device_id,
         &passphrase,
-        Some(&password),
     )
-    .await?;
+    .await;
+    let opened = match loaded {
+        Ok(loaded) if existing => loaded.start_on_existing_account(Some(&password)).await,
+        Ok(loaded) => loaded.start(Some(&password)).await,
+        Err(e) => Err(e),
+    };
+    let agent = match opened {
+        Ok(agent) => agent,
+        // An inbox from an existing account that did not come to be: the device this run
+        // logged in is logged out again, whatever stopped it. If it was the account (it
+        // stopped being this inbox's alone while it was set up), the identity was not
+        // published.
+        Err(e) if existing => {
+            let stopped = match e {
+                AgentError::AccountInUse(_) | AgentError::AccountUnclear(_) => {
+                    Stopped::BeforeTheIdentity
+                }
+                _ => Stopped::Elsewhere,
+            };
+            let own = HttpTransport::for_relay(relay, &token)?;
+            return Err(refused_after_login(e.into(), stopped, &own, &device_id).await);
+        }
+        Err(e) => return Err(e.into()),
+    };
     // Still under the store's lock, held by the agent. The relay binding first: the
     // relay registered through is the one the account is on (Decision 004, 3c).
     agent
@@ -1276,7 +1511,7 @@ fn registration_closed(c: Option<&Challenge>) -> Failure {
         format!(" (it asks for: {})", asked.join(", "))
     };
     Failure::refused(format!(
-        "this relay does not let the program create an account now{said}: ask its operator for an invitation; nothing was registered"
+        "this relay does not let the program create an account now{said}: ask its operator for an invitation, or for an account made for this inbox (then: init --existing-account); nothing was registered"
     ))
     .code("registration-closed")
 }
@@ -1724,6 +1959,9 @@ pub struct SetupAnswers {
     pub dir: PathBuf,
     pub relay: String,
     pub user: String,
+    /// The name is taken, and the person said it is an account made for this inbox alone:
+    /// the inbox logs in to it instead of registering (Decision 009, 2b).
+    pub existing: bool,
     passphrase: String,
     password: String,
 }
@@ -1878,6 +2116,7 @@ pub async fn setup_questions(
     };
 
     // The name.
+    let mut existing = false;
     let mut user = None;
     for _ in 0..SETUP_TRIES {
         let typed = io
@@ -1891,8 +2130,16 @@ pub async fn setup_questions(
         match checks.name_free(&relay, &typed).await {
             Some(true) => {}
             Some(false) => {
-                io.say("That name is taken on this relay: choose another.");
-                continue;
+                // Nothing is chosen from a taken name by itself: only a yes makes it a login.
+                let answer = io
+                    .ask("That name is taken on this relay. Is it an account made for this inbox, with its password? [y/N] ")
+                    .map_err(stopped)?;
+                if !matches!(answer.trim(), "y" | "Y" | "yes" | "Yes" | "YES") {
+                    io.say("Then choose another name.");
+                    continue;
+                }
+                io.say(&format!("  {EXISTING_ACCOUNT_NOTICE}"));
+                existing = true;
             }
             // The relay did not say: an older relay, or no answer in time. Said as such,
             // not taken for free. A taken name is then refused at registration, with no
@@ -1933,10 +2180,13 @@ pub async fn setup_questions(
     };
     let mut password = None;
     for _ in 0..SETUP_TRIES {
+        // An account that exists has its password already: the one made with it.
         let typed = io
-            .ask_hidden(
-                "Password for your relay account (not shown; a new one, for this relay only): ",
-            )
+            .ask_hidden(if existing {
+                "Password of that account (not shown; the one you were given for it): "
+            } else {
+                "Password for your relay account (not shown; a new one, for this relay only): "
+            })
             .map_err(stopped)?;
         if typed.is_empty() {
             io.say("It cannot be empty.");
@@ -1952,6 +2202,7 @@ pub async fn setup_questions(
         dir,
         relay,
         user,
+        existing,
         passphrase,
         password,
     })
@@ -4128,6 +4379,9 @@ the terminal.
 For scripts and agent harnesses:
   init --relay <http://127.0.0.1:port> --user <name> [--device <ID>]
                                   makes an inbox without questions
+  init --relay <relay> --user <name> --existing-account
+                                  the same from an account made for this inbox alone
+                                  (logs in, adds a device, publishes its identity)
   init --relay <https://relay> --user <name> [--relay-ca <file> --relay-ca-sha256 <hex>]
                                   the same with a relay over HTTPS; --relay-ca pins its
                                   private CA, once its SHA-256 is confirmed
@@ -4248,6 +4502,7 @@ pub const COMMANDS: &[CliCommand] = &[
             CliOption { flag: "--relay", value: Some("<https://relay or http://127.0.0.1:port>"), required: true, endpoint_only: false },
             CliOption { flag: "--user", value: Some("<name>"), required: true, endpoint_only: false },
             CliOption { flag: "--device", value: Some("<ID>"), required: false, endpoint_only: false },
+            CliOption { flag: "--existing-account", value: None, required: false, endpoint_only: false },
             CliOption { flag: "--relay-ca", value: Some("<file>"), required: false, endpoint_only: false },
             CliOption { flag: "--relay-ca-sha256", value: Some("<64 hex digits>"), required: false, endpoint_only: false },
         ],
@@ -4616,6 +4871,9 @@ pub enum Invocation {
         relay: String,
         user: String,
         device: String,
+        /// `--existing-account`: log in to an account made for this inbox instead of
+        /// registering one (Decision 009, 2b); the device is then always a new random one.
+        existing_account: bool,
         /// `--relay-ca`: the private CA the relay's certificate chains to (Decision 004).
         relay_ca: Option<PathBuf>,
         relay_ca_sha256: Option<String>,
@@ -4803,10 +5061,18 @@ pub fn parse(args: &[String]) -> Result<(PathBuf, Invocation, Mode), Failure> {
             if relay_ca.is_none() && relay_ca_sha256.is_some() {
                 return fail("--relay-ca-sha256 goes with --relay-ca");
             }
+            let existing_account = take("--existing-account").is_some();
+            let device = take("--device");
+            if existing_account && device.is_some() {
+                return fail(
+                    "--existing-account makes a new device of its own; --device goes with a new account",
+                );
+            }
             Invocation::Init {
                 relay,
                 user,
-                device: take("--device").unwrap_or_else(|| "AGENTINBOX".into()),
+                device: device.unwrap_or_else(|| "AGENTINBOX".into()),
+                existing_account,
                 relay_ca,
                 relay_ca_sha256,
             }
@@ -6270,7 +6536,8 @@ mod tests {
             "http://example.org:8008", // not loopback: asked again
             "",                        // the default relay
             "Alice!",                  // not a name: asked again
-            "taken",                   // taken: asked again
+            "taken",                   // taken: is it the inbox's own account?
+            "",                        // no: asked again
             "alice",
             "", // an empty passphrase: asked again
             "one",
@@ -6305,7 +6572,7 @@ mod tests {
             "not a relay address this inbox can use",
             "A relay answered",
             "Use 1 to 64 lowercase letters",
-            "That name is taken",
+            "Then choose another name.",
             "It cannot be empty",
             "The two did not match",
         ] {
@@ -6316,6 +6583,10 @@ mod tests {
             );
         }
         assert!(person.asked[0].contains(&home.join("agent-inbox").display().to_string()));
+        assert!(person.asked.iter().any(|q| q.contains(
+            "That name is taken on this relay. Is it an account made for this inbox, with its password? [y/N]"
+        )));
+        assert!(!answers.existing, "a no made it an existing account");
         // Nothing was made: setup only asks; init makes the inbox.
         assert!(!home.join("agent-inbox").exists());
         std::fs::remove_dir_all(&home).unwrap();
@@ -6425,6 +6696,56 @@ mod tests {
         std::fs::remove_dir_all(&home).unwrap();
     }
 
+    /// Decision 009, 2b: a taken name the person says is an account made for this inbox
+    /// becomes a login to it, said with what it does; nothing is chosen without the yes.
+    #[tokio::test]
+    async fn setup_logs_in_to_a_taken_name_only_on_yes() {
+        let home = setup_home("existing");
+        // Anything but a yes asks for another name; the same name again asks again.
+        let mut person = Person::new(&[
+            "", "", "carol", "n", "carol", "maybe", "carol", "y", "p", "p", "w",
+        ]);
+        let mut relay = Relay {
+            answers: true,
+            refuses: false,
+            taken: &["carol"],
+            unknown: &[],
+        };
+        let answers = setup_questions(&mut person, &mut relay, Path::new("/"), Some(&home))
+            .await
+            .unwrap();
+        assert_eq!(answers.user, "carol");
+        assert!(answers.existing);
+        let question = "That name is taken on this relay. Is it an account made for this inbox, with its password? [y/N] ";
+        assert_eq!(
+            person.asked.iter().filter(|q| *q == question).count(),
+            3,
+            "{:?}",
+            person.asked
+        );
+        assert_eq!(
+            person
+                .said
+                .iter()
+                .filter(|l| l.contains(EXISTING_ACCOUNT_NOTICE))
+                .count(),
+            1,
+            "{:?}",
+            person.said
+        );
+        // The password asked for is that account's own, not a new one.
+        assert!(
+            person
+                .asked
+                .iter()
+                .any(|q| q.starts_with("Password of that account"))
+                && !person.asked.iter().any(|q| q.contains("a new one")),
+            "{:?}",
+            person.asked
+        );
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
     /// The folder setup chose is checked again at initialisation: one that gained a file
     /// during the questions is refused before anything is made in it or registered.
     /// Control: plain init does not make that check, and makes its lock file there.
@@ -6444,6 +6765,7 @@ mod tests {
             dir: dir.clone(),
             relay: "http://127.0.0.1:9".into(),
             user: "carol".into(),
+            existing: false,
             passphrase: "p".into(),
             password: "w".into(),
         };
@@ -6563,12 +6885,24 @@ mod tests {
             };
             let required: Vec<&CliOption> = c.options.iter().filter(|o| o.required).collect();
             // --code and --trust-channel exclude each other, as do --agent and
-            // --agent-endpoint: each is tried with the rest, and both together are refused.
+            // --agent-endpoint, and --existing-account and --device: each is tried with the
+            // rest, and both together are refused.
             let every: Vec<&CliOption> = c
                 .options
                 .iter()
-                .filter(|o| o.flag != "--trust-channel" && o.flag != "--agent")
+                .filter(|o| {
+                    o.flag != "--trust-channel"
+                        && o.flag != "--agent"
+                        && o.flag != "--existing-account"
+                })
                 .collect();
+            if c.options.iter().any(|o| o.flag == "--existing-account") {
+                let existing: Vec<&CliOption> =
+                    c.options.iter().filter(|o| o.flag != "--device").collect();
+                assert!(parse(&base(&existing, &[])).is_ok(), "{:?}", c.path);
+                let both: Vec<&CliOption> = c.options.iter().collect();
+                assert!(parse(&base(&both, &[])).is_err(), "{:?}", c.path);
+            }
             assert!(parse(&base(&required, &[])).is_ok(), "{:?}", c.path);
             assert!(parse(&base(&every, &[])).is_ok(), "{:?}", c.path);
             if c.options.iter().any(|o| o.flag == "--trust-channel") {
@@ -7662,7 +7996,8 @@ approve 1
     /// closes every connection after its answer, and stops answering when the list ends
     /// (the next request gets a dropped connection). Status 0 reads the request and closes
     /// the connection without an answer. It records each request as
-    /// "METHOD path body".
+    /// "METHOD path body". In an answer, `{{device}}` stands for the device ID that the
+    /// latest request with one asked for (a login names its device).
     fn scripted_relay(
         answers: Vec<(u16, serde_json::Value)>,
     ) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
@@ -7672,6 +8007,7 @@ approve 1
         let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let log = seen.clone();
         std::thread::spawn(move || {
+            let mut device = String::new();
             for (status, body) in answers {
                 let Ok((mut stream, _)) = listener.accept() else {
                     return;
@@ -7697,10 +8033,16 @@ approve 1
                     "{method} {path} {}",
                     String::from_utf8_lossy(&rest)
                 ));
+                if let Some(asked) = serde_json::from_slice::<serde_json::Value>(&rest)
+                    .ok()
+                    .and_then(|v| v["device_id"].as_str().map(str::to_owned))
+                {
+                    device = asked;
+                }
                 if status == 0 {
                     continue;
                 }
-                let reply = body.to_string();
+                let reply = body.to_string().replace("{{device}}", &device);
                 let _ = write!(
                     stream,
                     "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
@@ -8299,5 +8641,292 @@ approve 1
         std::fs::remove_dir_all(&dir).unwrap();
         assert!(message.contains("facts.json") && message.contains("line 1"));
         assert!(!message.contains("Invoice"), "{message}");
+    }
+
+    /// A folder for one existing-account case: the real path (the store refuses a linked
+    /// one, and macOS reaches its temporary directory through a link), not there yet.
+    fn existing_dir(case: &str) -> PathBuf {
+        let dir = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("existing-{case}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    /// The device ID a login request (as the stand-in recorded it) asked for.
+    fn login_device(request: &str) -> String {
+        let body = request
+            .strip_prefix("POST /_matrix/client/v3/login ")
+            .unwrap_or_else(|| panic!("not a login: {request}"));
+        let body: Value = serde_json::from_str(body).unwrap();
+        assert_eq!(body["type"], "m.login.password", "{body}");
+        assert_eq!(
+            body["identifier"],
+            json!({ "type": "m.id.user", "user": "alice" }),
+            "{body}"
+        );
+        body["device_id"].as_str().unwrap().to_owned()
+    }
+
+    /// Decision 009, 2b: a device ID for an existing account is `AGENTINBOX-` and 26 base32
+    /// characters (128 bits from the system's random source), new each time.
+    #[test]
+    fn a_device_for_an_existing_account_is_random() {
+        let ids: Vec<String> = (0..64).map(|_| new_device_id()).collect();
+        for id in &ids {
+            let rest = id
+                .strip_prefix("AGENTINBOX-")
+                .unwrap_or_else(|| panic!("{id}"));
+            assert_eq!(rest.len(), 26, "{id}");
+            assert!(
+                rest.bytes()
+                    .all(|b| b.is_ascii_uppercase() || (b'2'..=b'7').contains(&b)),
+                "{id}"
+            );
+            // 128 bits fill 25 characters and 3 bits of the last, which is then one of four.
+            assert!(
+                matches!(
+                    rest.as_bytes()[25],
+                    b'A' | b'E' | b'I' | b'M' | b'Q' | b'U' | b'Y' | b'4'
+                ),
+                "{id}"
+            );
+        }
+        let distinct: std::collections::BTreeSet<&String> = ids.iter().collect();
+        assert_eq!(distinct.len(), ids.len(), "a device ID came twice");
+    }
+
+    /// Decision 009, 2b, step 1: the login for an existing account must be answered for
+    /// exactly the account and the new device asked for, with a token. Anything else is
+    /// refused with that one request made: the token is used for nothing, and nothing is
+    /// logged out.
+    #[tokio::test]
+    async fn an_existing_account_login_is_checked_before_its_token_is_used() {
+        let cases = [
+            (
+                "user",
+                json!({ "user_id": "@mallory:relay.test", "access_token": "t", "device_id": "{{device}}" }),
+                "another account or device",
+            ),
+            (
+                "device",
+                json!({ "user_id": "@alice:relay.test", "access_token": "t", "device_id": "AGENTINBOX" }),
+                "another account or device",
+            ),
+            (
+                "no device",
+                json!({ "user_id": "@alice:relay.test", "access_token": "t" }),
+                "another account or device",
+            ),
+            (
+                "device null",
+                json!({ "user_id": "@alice:relay.test", "access_token": "t", "device_id": null }),
+                "another account or device",
+            ),
+            (
+                "malformed user",
+                json!({ "user_id": "alice", "access_token": "t", "device_id": "{{device}}" }),
+                "another account or device",
+            ),
+            (
+                "no token",
+                json!({ "user_id": "@alice:relay.test", "device_id": "{{device}}" }),
+                "incomplete",
+            ),
+            (
+                "no user",
+                json!({ "access_token": "t", "device_id": "{{device}}" }),
+                "incomplete",
+            ),
+        ];
+        for (case, answer, said) in cases {
+            let dir = existing_dir(case.replace(' ', "-").as_str());
+            // A second answer stands ready: a follow-up request would be recorded.
+            let (base, seen) = scripted_relay(vec![(200, answer), (200, json!({}))]);
+            let relay = system_relay(&base).unwrap();
+            let refused =
+                init_existing_account(&dir, &relay, "alice", &mut TwoSecrets, false).await;
+            let Err(Failure(text, exit, code)) = refused else {
+                panic!("{case}: an inbox was made")
+            };
+            assert!(text.contains(said), "{case}: {text}");
+            assert!(
+                matches!(exit, Exit::Refused) && code == "other",
+                "{case}: {code}"
+            );
+            let seen = seen.lock().unwrap().clone();
+            assert_eq!(seen.len(), 1, "{case}: {seen:?}");
+            let device = login_device(&seen[0]);
+            assert!(
+                device.starts_with("AGENTINBOX-") && device.len() == 37,
+                "{case}: {device}"
+            );
+            assert!(!text.contains("synthetic-secret"), "{case}: {text}");
+            assert!(!dir.join("config.json").exists(), "{case}");
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
+    /// A login the relay refuses with 403: the name and password, unless the relay refuses
+    /// this address altogether (its versions answer is a 403 too; Decision 009, 2c).
+    #[tokio::test]
+    async fn a_refused_login_says_which_refusal_it_was() {
+        let forbidden = || {
+            (
+                403,
+                json!({ "errcode": "M_FORBIDDEN", "error": "synthetic" }),
+            )
+        };
+        for (case, versions, said, expected) in [
+            (
+                "password",
+                (200, json!({ "versions": ["v1.11"] })),
+                "did not accept this account's name and password",
+                "other",
+            ),
+            (
+                "address",
+                forbidden(),
+                "the relay refused this address",
+                "relay-access-refused",
+            ),
+        ] {
+            let dir = existing_dir(case);
+            let (base, seen) = scripted_relay(vec![forbidden(), versions, (200, json!({}))]);
+            let relay = system_relay(&base).unwrap();
+            let refused =
+                init_existing_account(&dir, &relay, "alice", &mut TwoSecrets, false).await;
+            let Err(Failure(text, exit, code)) = refused else {
+                panic!("{case}: an inbox was made")
+            };
+            assert!(
+                text.contains(said) && text.contains("nothing was changed"),
+                "{case}: {text}"
+            );
+            assert!(
+                matches!(exit, Exit::Refused) && code == expected,
+                "{case}: {code}"
+            );
+            assert!(!text.contains("synthetic-secret"), "{case}: {text}");
+            let seen = seen.lock().unwrap().clone();
+            assert_eq!(seen.len(), 2, "{case}: {seen:?}");
+            assert!(
+                seen[1].starts_with("GET /_matrix/client/versions"),
+                "{case}: {seen:?}"
+            );
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
+    /// A case of the test below: its name, the stand-in's answers after the login, what the
+    /// refusal says, and whether the logout works.
+    type CleanupCase = (&'static str, Vec<(u16, Value)>, &'static str, bool);
+
+    /// Decision 009, 2b, steps 2 and 3, against a stand-in: an account that is in use, or
+    /// about which an answer is missing or partial, is refused as account-in-use before
+    /// anything is uploaded. Then only the device this run logged in is logged out, with
+    /// one request; if that fails, the refusal names the device for the operator.
+    #[tokio::test]
+    async fn an_existing_account_that_is_not_clearly_unused_is_refused_and_cleaned_up() {
+        let login = || {
+            (
+                200,
+                json!({ "user_id": "@alice:relay.test", "access_token": "synthetic-token-0001", "device_id": "{{device}}" }),
+            )
+        };
+        let mine = || (200, json!({ "devices": [{ "device_id": "{{device}}" }] }));
+        let failed = || (500, json!({ "errcode": "M_UNKNOWN", "error": "synthetic" }));
+        let cases: Vec<CleanupCase> = vec![
+            (
+                "other-device",
+                vec![(200, json!({ "devices": [{ "device_id": "{{device}}" }, { "device_id": "PHONE" }] })), (200, json!({}))],
+                "is not one made for this inbox alone (it has another device)",
+                true,
+            ),
+            (
+                "identity",
+                vec![
+                    mine(),
+                    (200, json!({ "device_keys": { "@alice:relay.test": {} }, "master_keys": { "@alice:relay.test": {} } })),
+                    failed(),
+                ],
+                "is not one made for this inbox alone (it already has a cross-signing identity)",
+                false,
+            ),
+            (
+                "devices-fail",
+                vec![failed(), (200, json!({}))],
+                "could not be shown to be this inbox's alone (its devices could not be listed)",
+                true,
+            ),
+            (
+                "user-absent",
+                // The connection for the logout is dropped without an answer.
+                vec![mine(), (200, json!({ "device_keys": {} })), (0, json!({}))],
+                "could not be shown to be this inbox's alone (the answer about its keys is incomplete)",
+                false,
+            ),
+            (
+                "keys-fail",
+                vec![mine(), failed(), (200, json!({}))],
+                "could not be shown to be this inbox's alone (its keys could not be read)",
+                true,
+            ),
+        ];
+        for (case, after_login, said, logout_works) in cases {
+            let dir = existing_dir(case);
+            let mut answers = vec![login()];
+            let expected = 1 + after_login.len();
+            answers.extend(after_login);
+            // One more answer stands ready: a request after the logout would be recorded.
+            answers.push((200, json!({})));
+            let (base, seen) = scripted_relay(answers);
+            let relay = system_relay(&base).unwrap();
+            let refused =
+                init_existing_account(&dir, &relay, "alice", &mut TwoSecrets, false).await;
+            let Err(Failure(text, exit, code)) = refused else {
+                panic!("{case}: an inbox was made")
+            };
+            assert!(
+                matches!(exit, Exit::Refused) && code == "account-in-use",
+                "{case}: {code}"
+            );
+            assert!(
+                text.contains(said) && text.contains("nothing was uploaded"),
+                "{case}: {text}"
+            );
+            assert!(
+                text.contains("an inbox needs an account of its own"),
+                "{case}: {text}"
+            );
+            let seen = seen.lock().unwrap().clone();
+            assert_eq!(seen.len(), expected, "{case}: {seen:?}");
+            let device = login_device(&seen[0]);
+            // The last request is the logout, and nothing else changed anything: after the
+            // login only the device list and the keys were read.
+            assert!(
+                seen[expected - 1].starts_with("POST /_matrix/client/v3/logout "),
+                "{case}: {seen:?}"
+            );
+            for request in &seen[1..expected - 1] {
+                assert!(
+                    request.starts_with("GET /_matrix/client/v3/devices")
+                        || request.starts_with("POST /_matrix/client/v3/keys/query "),
+                    "{case}: {seen:?}"
+                );
+            }
+            let outcome = if logout_works {
+                format!("and the device this made ({device}) was logged out")
+            } else {
+                format!("but logging out the device this made ({device}) failed: ask the relay's operator to remove it")
+            };
+            assert!(text.ends_with(&outcome), "{case}: {text}");
+            for secret in ["synthetic-secret", "synthetic-token-0001"] {
+                assert!(!text.contains(secret), "{case}: {text}");
+            }
+            assert!(!dir.join("config.json").exists(), "{case}");
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
     }
 }

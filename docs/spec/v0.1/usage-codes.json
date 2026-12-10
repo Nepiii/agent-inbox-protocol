@@ -42,6 +42,10 @@
       "meaning": "the relay refused this address (it may not be open to it yet)"
     },
     {
+      "code": "account-in-use",
+      "meaning": "the existing account is not one made for this inbox alone (another device, an identity, or an unclear answer)"
+    },
+    {
       "code": "store-passphrase-wrong",
       "meaning": "the passphrase does not open the inbox's store"
     },

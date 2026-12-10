@@ -838,3 +838,93 @@ async fn a_taken_user_name_is_refused_in_words() {
     .await
     .unwrap();
 }
+
+/// Decision 009, 2b: an inbox made from an account that already existed, registered for it
+/// by the relay's operator (here a test helper) with no device and no identity, works as
+/// any other. It is made on a new random device, pairs with an inbox whose account the
+/// program registered, and its rule answers that inbox's question with the fact's source.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_inbox_from_an_existing_account_pairs_and_answers() {
+    let relay = &relay().base;
+    let root = scratch("cli-existing");
+    let (dir_a, dir_b) = (root.join("alice"), root.join("bob"));
+    let user = |name: &str| format!("cli-existing-{name}-{}", std::process::id());
+    let (alice, bob) = (Fixed::new("existing-alice"), Fixed::new("existing-bob"));
+
+    cli::init(&dir_a, relay, &user("alice"), "ALICEDEVICE", &mut &alice)
+        .await
+        .unwrap();
+    // Bob's account exists before his inbox does.
+    let bob_id = register_without_device(relay, &user("bob"), &bob.password).await;
+    let made = cli::init_existing_account(
+        &dir_b,
+        &cli::system_relay(relay).unwrap(),
+        &user("bob"),
+        &mut &bob,
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(made.user_id, bob_id);
+    assert!(
+        made.device_id.starts_with("AGENTINBOX-") && made.device_id.len() == 37,
+        "{}",
+        made.device_id
+    );
+    // The inbox's files are those of any inbox, and hold no token and no password.
+    let config = std::fs::read_to_string(dir_b.join("config.json")).unwrap();
+    assert!(
+        config.contains(&made.device_id)
+            && !config.contains("token")
+            && !config.contains(&bob.password),
+        "{config}"
+    );
+
+    let invite = cli::pair_invite(&dir_a, 10, &mut &alice).await.unwrap();
+    let (pb, acceptance) = cli::pair_accept(&dir_b, &invite, &mut &bob).await.unwrap();
+    let pa = cli::pair_confirm(&dir_a, &acceptance, &mut &alice)
+        .await
+        .unwrap();
+    bob_records(&dir_b, &pb);
+
+    let (screen_a, screen_b) = (Screen::default(), Screen::default());
+    let (mut keys_a, input_a) = tokio::io::duplex(4096);
+    let (mut keys_b, input_b) = tokio::io::duplex(4096);
+    let (mut alice_secrets, mut bob_secrets) = (&alice, &bob);
+    let run_a = cli::run(
+        &dir_a,
+        &mut alice_secrets,
+        tokio::io::BufReader::new(input_a),
+        screen_a.clone(),
+    );
+    let run_b = cli::run(
+        &dir_b,
+        &mut bob_secrets,
+        tokio::io::BufReader::new(input_b),
+        screen_b.clone(),
+    );
+    let script = async {
+        screen_a.wait_for("Type: help", 30).await;
+        screen_b.wait_for("Type: help", 30).await;
+        // Alice's agent joins the pairing room on its first rounds with the relay.
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let lines = format!(
+            "ask {pa} fact.lookup example-garden-app 30\nWhat deadline did we agree for the seed order?\n"
+        );
+        keys_a.write_all(lines.as_bytes()).await.unwrap();
+        let asked = screen_a.asked(0, 30).await;
+        let shown = screen_a
+            .wait_for(&format!("* Reply to {asked} from {pa}: answer"), 30)
+            .await;
+        assert!(shown.contains(DEADLINE) && shown.contains("source note:example-001"));
+        keys_a.write_all(b"quit\n").await.unwrap();
+        keys_b.write_all(b"quit\n").await.unwrap();
+    };
+    let (a, b, ()) = tokio::time::timeout(Duration::from_secs(120), async {
+        tokio::join!(run_a, run_b, script)
+    })
+    .await
+    .expect("the run did not finish");
+    a.unwrap();
+    b.unwrap();
+}

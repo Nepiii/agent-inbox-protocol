@@ -4264,3 +4264,122 @@ async fn a_retire_failing_before_its_write_leaves_the_revoked_pairing() {
     assert_eq!(bob.agent.pairing_state(&pb), Some(&PairingState::Revoked));
     assert_eq!(stored(&bob), before);
 }
+
+/// Decision 009, 2b: a store being made on an account that existed before publishes its
+/// first identity only while the account is still the inbox's alone. Two ways it stops
+/// being so after the store was loaded, each played by the relay's answers:
+/// - another device appears (only the device list shows it): refused by the check that is
+///   asked again right before the upload;
+/// - an identity appears (keys/query shows it): refused as soon as an answer shows it.
+///
+/// Each is AccountInUse, and the identity is not uploaded. Control: a store started the
+/// usual way, on a newly registered account, never asks for the device list and publishes
+/// its identity against the same device answers; and an identity it does not hold is the
+/// refusal it always was.
+#[tokio::test]
+async fn on_an_existing_account_a_first_identity_waits_for_an_unused_account() {
+    fn late_device(path: &str, answer: &mut Value) {
+        if path.ends_with("/devices") {
+            if let Some(list) = answer["devices"].as_array_mut() {
+                list.push(json!({ "device_id": "APPEARED" }));
+            }
+        }
+    }
+    fn late_identity(user: String) -> impl FnMut(&str, &mut Value) + Send + 'static {
+        // A well-formed key that is nobody's (the curve's base point).
+        const KEY: &str = "WGZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmY";
+        move |path, answer| {
+            if path.ends_with("/keys/query") {
+                for (section, usage) in [
+                    ("master_keys", "master"),
+                    ("self_signing_keys", "self_signing"),
+                    ("user_signing_keys", "user_signing"),
+                ] {
+                    answer[section] = json!({ user.as_str(): {
+                        "user_id": user, "usage": [usage],
+                        "keys": { format!("ed25519:{KEY}"): KEY },
+                    } });
+                }
+            }
+        }
+    }
+    async fn start(
+        tap: &Tap,
+        account: &Account,
+        name: &str,
+        existing: bool,
+    ) -> Result<Agent<Tap>, AgentError> {
+        let claimed = agent_inbox::agent::Claimed::new(&scratch(name), true).unwrap();
+        let loaded = Agent::load_claimed(
+            claimed,
+            tap.clone(),
+            &account.user_id,
+            &account.device_id,
+            &common::passphrase(),
+        )
+        .await?;
+        if existing {
+            loaded
+                .start_on_existing_account(Some(&account.password))
+                .await
+        } else {
+            loaded.start(Some(&account.password)).await
+        }
+    }
+    let uploaded = |tap: &Tap| {
+        tap.calls()
+            .iter()
+            .any(|c| c.path.contains("device_signing/upload"))
+    };
+    let listed = |tap: &Tap| tap.calls().iter().any(|c| c.path.ends_with("/devices"));
+
+    // Another device appears.
+    let account = register(relay(), "late-device", "FIRSTDEVICE").await;
+    let tap = Tap::new(&account);
+    tap.rewrite(late_device);
+    let opened =
+        common::spawn_guard::quietly_async(start(&tap, &account, "late-device", true)).await;
+    assert!(
+        matches!(&opened, Err(AgentError::AccountInUse(why)) if why.contains("another device")),
+        "published, or refused for another reason"
+    );
+    assert!(listed(&tap), "the device list was not asked for");
+    assert!(!uploaded(&tap), "the identity was uploaded");
+
+    // An identity appears.
+    let account = register(relay(), "late-identity", "FIRSTDEVICE").await;
+    let tap = Tap::new(&account);
+    tap.rewrite(late_identity(account.user_id.clone()));
+    let opened =
+        common::spawn_guard::quietly_async(start(&tap, &account, "late-identity", true)).await;
+    assert!(
+        matches!(&opened, Err(AgentError::AccountInUse(why)) if why.contains("identity")),
+        "published, or refused for another reason"
+    );
+    assert!(!uploaded(&tap), "the identity was uploaded");
+
+    // Control: the usual start does not ask for the device list, and publishes.
+    let account = register(relay(), "late-device-control", "FIRSTDEVICE").await;
+    let tap = Tap::new(&account);
+    tap.rewrite(late_device);
+    let opened =
+        common::spawn_guard::quietly_async(start(&tap, &account, "late-device-control", false))
+            .await;
+    assert!(opened.is_ok(), "the usual start was refused");
+    assert!(!listed(&tap), "the usual start asked for the device list");
+    assert!(uploaded(&tap), "the usual start did not publish");
+
+    // Control: in the usual start, an identity the store does not hold is refused as it
+    // always was, and nothing is uploaded either.
+    let account = register(relay(), "late-identity-control", "FIRSTDEVICE").await;
+    let tap = Tap::new(&account);
+    tap.rewrite(late_identity(account.user_id.clone()));
+    let opened =
+        common::spawn_guard::quietly_async(start(&tap, &account, "late-identity-control", false))
+            .await;
+    assert!(
+        matches!(&opened, Err(AgentError::State(_))),
+        "the usual start changed its refusal"
+    );
+    assert!(!uploaded(&tap), "the identity was uploaded");
+}
