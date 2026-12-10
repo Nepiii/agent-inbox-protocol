@@ -15,8 +15,8 @@ This card says:
 - what the relay cannot do.
 
 The relay's facts were checked against the pinned relay itself, Tuwunel 2.1.0: its
-configuration reference (`tuwunel-example.toml` at tag `v2.1.0`), and its own admin commands,
-run on a throwaway database in maintenance mode.
+configuration reference (`tuwunel-example.toml` at tag `v2.1.0`), and its own admin commands
+and console, run on a throwaway database in maintenance mode.
 
 ## Who sees what
 
@@ -44,9 +44,9 @@ clone). Debian 12 only, until Ubuntu 24.04 has its own run of the checks at the 
 | `open` | The explicit, separate step that lets any address reach the relay. It asks for the name, typed back. |
 | `restrict --allow-from <address>…` | Back to restricted, at once. |
 | `invite [--days <n>]` | One single-use invitation (a registration token), valid 7 days unless said otherwise. |
-| `invites`, `uninvite <token>` | Lists invitations and their uses (as the relay reports them), or revokes one. |
+| `invites`, `uninvite <handle>` | Lists invitations by a short handle (never the token), with their uses and expiry; or revokes one by its handle. |
 | `accounts`, `disable <account>` | Lists accounts, or deactivates one (below). |
-| `stop`, `start` | The emergency stop, and starting again. |
+| `stop`, `start` | The emergency stop, which lasts until `start`; and `start`. |
 | `status` | Every check below, read-only, one line each. |
 | `teardown` | Removes everything the command made, data included, then lists what is left at the provider. |
 
@@ -132,31 +132,79 @@ the previous, checked configuration in place.
 
 ### How the command reaches the relay's admin commands
 
-The relay takes admin commands only from its admin room, or as `--execute` when it starts.
-The command uses the second, so no admin account exists:
-1. stop the relay;
-2. run it once in maintenance mode, which refuses all connections, with the command and then
-   `server shutdown`;
-3. start it again, and check `status`.
+The relay takes admin commands only from its admin room, from `--execute` when it starts, or
+from its console when it runs on a terminal (`--console`). The command uses the console, so
+that no admin account exists and **no token is ever a process argument**:
+1. take the lock (one admin operation at a time);
+2. stop the relay (its unit; if the relay is in the stopped state, it stays stopped after);
+3. run it once in maintenance mode, which refuses all connections, with `--console`, on a
+   private pseudo-terminal that only the command holds; type the admin command, read its
+   output, then type `server shutdown`;
+4. start it again, unless the relay is in the stopped state, and check `status`.
 
-`invite`, `uninvite`, `invites`, `accounts` and `disable` therefore make the relay unavailable
-for a few seconds. Two runs never overlap: each takes a root-only lock.
+The console echoes what is typed, the token included, to that pseudo-terminal only; its output
+never reaches the journal. This was tried on the pinned binary with a throwaway database: a
+token issued, listed and revoked (`Token revoked successfully.`) through the console, never
+present in the process's arguments, then `server shutdown`. The command
+reads tokens from it and never prints them, except the one-time display of a new
+invitation. The handle shown for an invitation is the first 8 hex digits of the token's
+SHA-256. To revoke, the command finds the token whose handle matches, and types it into the
+console. If the pinned relay cannot be driven this way (shown on the rehearsal server), this
+card changes and comes back for review.
+
+`invite`, `uninvite`, `invites`, `accounts` and `disable` make the relay unavailable for a few
+seconds each.
 
 ## Invitations and accounts
 
 - `invite` prints the token once, to the terminal only (refused if standard output is not a
-  terminal), never in a log, a file or a command line. It then checks, through the client
-  API, that registration now asks for a token and accepts this one's format, before saying
-  it worked.
+  terminal), never in a log, a file or a command line.
 - A token is single-use and expires; it is not bound to a person. Whoever has it can make one
   account until it is used or expires. Give it as you would a password.
-- With no open invitation, `registration.enable` is `false`: the relay starts and runs with
-  registration off.
 - Using, revoking or letting a token expire does **not** remove the account made with it, or
   its sessions. That is `disable`.
-- `disable <account>` deactivates the account (`users deactivate`) and leaves its rooms. What
-  that does to its existing sessions is shown on a real server before publication (below);
-  until then it is not promised.
+
+### Registration's states
+
+There is no background process. Registration's state changes only when the operator runs a
+command, and `status` says which of these holds:
+
+| State | `registration.enable` | What `status` says |
+|---|---|---|
+| No invitation was ever made, or the last open one was revoked by `uninvite` | `false` | `registration: off` |
+| At least one invitation is unused and unexpired | `true` | `registration: on, N usable invitation(s)` |
+| Invitations exist, but every one is used or expired | `true` | `registration: on, no usable invitation; run uninvite or invites to turn it off` |
+
+In the third state, no account can be made: a used or expired token is refused, and the static
+token that only meets the relay's startup check is never shown. `invites` and `uninvite` turn
+registration off whenever they find no usable invitation.
+
+### `disable`
+
+`disable <account>` deactivates the account (`users deactivate`) and leaves its rooms. A
+deactivated account cannot sign in again; its records stay on the relay until `teardown`.
+Whether an access token issued before `disable` still works is shown on the rehearsal server
+(below). If it does, `disable` also runs `restrict` or `stop`, as the operator chooses, and
+this card says so.
+
+## Stopped, and what each failure leaves
+
+`stop` writes the stopped state (`/var/lib/aip-relay/stopped`), stops both services, and
+disables their units, so they do not start at boot. While stopped:
+- `install` and the admin commands keep both services stopped;
+- a reboot keeps them stopped;
+- only `start` removes the stopped state and starts them.
+
+What each failure leaves:
+
+| Failure | What is left |
+|---|---|
+| A check, download, checksum or staged validation fails | The previous configuration, running as it was (or stopped, if it was). Nothing was moved. |
+| The firewall change is not confirmed from a new SSH session | The previous firewall rules, restored automatically; the rest as before. |
+| Anything fails after activation starts (a swap, a start, `status`), or the command is interrupted then | **Both services stopped and their units disabled.** The previous files are kept beside the new ones; `install` again restores a checked state. |
+| An admin command fails or is interrupted | The relay stopped, and the lock released at the next run, which says so. |
+
+In every case the stored access mode is unchanged, and a restricted relay is never left open.
 
 ## Logs, data and teardown
 
@@ -222,23 +270,32 @@ receipts reviewed by review-security:
    question through it.
 7. **Invitations:**
    - with none open, registration is refused and the relay starts with registration off;
-   - an invitation works once, and a second use is refused;
+   - a disposable invitation makes one real account, and a second registration with it is
+     refused;
    - expired and revoked ones are refused;
-   - removing the last one turns registration off, across a reload and a restart, while
-     existing accounts still sign in;
-   - the token appears in no log.
+   - while an invitation is open, registration without a token, and guest registration, are
+     refused;
+   - `uninvite` of the last one turns registration off, across a restart, while existing
+     accounts still sign in;
+   - `status` reports each of the three states correctly;
+   - no token appears anywhere but the one-time display: not in other output, process
+     arguments (checked while each command runs), the journal or the relay's logs.
 8. The first account registered is **not** an admin.
-9. **`disable`:** the account cannot sign in again. What happens to its existing access
-   tokens is recorded, and the card says it.
+9. **`disable`:** the account cannot sign in again, and an access token issued before
+   `disable` is tried again. If it still works, `disable`'s containment step (`restrict` or
+   `stop`) is shown to cut it.
 10. **Refused from outside:** the federation and key endpoints, every admin path, and every
     media path (under `/_matrix/media/` and `/_matrix/client/v1/media/`) answer 404 or 403. A
     request over the size limit is refused.
 11. **Sign-in limits:** wrong passwords are limited per address.
 12. **Logs:** the namespace keeps 7 days and 200 MB at most, nothing else's logging changed, and
     there is no access log.
-13. **`stop`:** an established connection ends and a new one is refused; `start` brings it
-    back.
-14. **Teardown:**
+13. **`stop`:** an established connection ends and a new one is refused. The stop holds across
+    a reboot, an `install` and an admin command; only `start` brings it back.
+14. **Failures:** an `install` interrupted after activation starts, and one whose new
+    configuration fails `status`, each leave both services stopped and the access mode
+    unchanged; `install` again restores a checked state.
+15. **Teardown:**
     - after a partial install (stopped on purpose), `teardown` or a new `install` clears
       exactly what the manifest lists;
     - a full `teardown` leaves no service, user, unit, file, table, certificate or journal file
