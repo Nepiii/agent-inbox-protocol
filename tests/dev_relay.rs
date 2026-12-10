@@ -473,10 +473,8 @@ fn a_database_path_that_is_a_link_is_refused() {
         !status.success() && text.contains("already in use"),
         "{text}"
     );
-    drop(squatter);
-    // The released number can be taken by any other process on the machine before the
-    // next start; stand in for one, so that this test never depends on it staying free.
-    let _taken = TcpListener::bind(("127.0.0.1", port.parse::<u16>().unwrap()));
+    // The squatter stays bound: the old number is reliably occupied for the rest of the
+    // test, and nothing below depends on it.
     let dir = leaf(&n);
     assert!(
         dir.join(".dev-relay").is_file(),
@@ -487,7 +485,8 @@ fn a_database_path_that_is_a_link_is_refused() {
     std::fs::write(target.join("sentinel"), b"synthetic owner data").unwrap();
     let before = contents(&target);
     std::os::unix::fs::symlink(&target, dir.join("db")).unwrap();
-    // --port 0: no number to have been taken meanwhile; the link is what is refused.
+    // --port 0 (the forwarder binds a free port): with the old number still occupied,
+    // the link is what is refused.
     let (status, text) = dev_relay_once(&["--name", &n, "--port", "0"]);
     assert!(!status.success(), "started with a linked database: {text}");
     assert!(text.contains("db is a link"), "{text}");
@@ -1129,8 +1128,9 @@ fn an_abruptly_ended_launcher_leaves_nothing_running() {
     eprintln!("dev-relay.sh: relay gone after {r:?}, forwarder after {f:?}");
     // The port is no longer held by either of them. Whether it can be bound again says
     // nothing about them: another process on the machine may take the released number at
-    // once (stood in for here), so what is checked is who listens on it, if anyone.
-    let _taken = TcpListener::bind(("127.0.0.1", port));
+    // once. So what is checked is who listens on it, if anyone. A best-effort bind of our
+    // own stands in for such a process when it succeeds; the check holds either way.
+    let _maybe_taken = TcpListener::bind(("127.0.0.1", port));
     let holder = listener_pid(port);
     assert!(
         holder != Some(rpid) && holder != Some(fpid),
