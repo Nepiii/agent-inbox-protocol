@@ -1,19 +1,15 @@
-"""The guide's step-1 block (docs/guide/start.md), run as pasted, against stand-ins.
+"""The operator's message in the guide (docs/guide/start.md) carries step 1's own blocks.
 
-The page has the block twice: in step 1, and inside the operator's message. Both copies must be
-the same apart from the commit's placeholder. Each case pastes the block into an interactive
-shell with a fresh home folder, where `git`, the toolchain, the build and the program are
-stand-ins (nothing is downloaded or built), and checks how it ends:
-- an unfilled or malformed commit stops before any `git` call, even with a stale COMMIT set
-  in the shell beforehand;
-- a commit the project does not have, or a checkout that lands elsewhere, stops before any
-  project script runs;
-- the program printing its usage line and then failing, or printing another line, is not
-  success;
-- only a built program that answers its usage line gives `step 1: done`.
-Runs under bash, and zsh too where it is installed (a Mac's default shell).
+The message is copied by the operator and pasted by the person; the lesson behind it is that a
+message written by hand drifts from the page. So:
+- the message's first block is step 1's clone block, the same line for line apart from the
+  commit's value line, and its second block is step 1's GitHub CLI install block, the same;
+- the commit's placeholder is quoted, so a message sent unfilled is still valid shell: it stops
+  at `git checkout` (no such commit) instead of failing to parse and leaving the next lines to
+  run on their own; this is run, in bash and zsh where installed, against a stand-in git;
+- the page's own `--digest` block, which the operator puts in place of the second block for a
+  person without the GitHub CLI, differs from the CLI block only by its value line and the flag.
 """
-import os
 import re
 import shutil
 import subprocess
@@ -23,126 +19,72 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 PAGE = (ROOT / "docs/guide/start.md").read_text()
-GOOD = "0123456789abcdef0123456789abcdef01234567"
-UNKNOWN = "fedcba9876543210fedcba9876543210fedcba98"
 
 
-def blocks():
-    """(step 1's copy, the message's copy): each a block that opens with '(' and 'COMMIT='."""
-    found = re.findall(r"^```\n(\(\nCOMMIT=.*?\n\)\n)```$", PAGE, re.M | re.S)
-    assert len(found) == 2, f"expected the block twice on the page, found {len(found)}"
-    return found[0], found[1]
+def step1():
+    body = PAGE[PAGE.index("## 1. The program"):PAGE.index("## 2. The tunnel to the relay")]
+    return re.findall(r"^```\n(.*?)```$", body, re.M | re.S)
 
 
-def with_commit(block, value):
-    return re.sub(r"^COMMIT=.*$", f"COMMIT='{value}'", block, count=1, flags=re.M)
+def cli_block(blocks):
+    return next(b for b in blocks if "install-release.py" in b and "--digest" not in b)
 
 
-# The stand-in git: clone makes the folder with stand-in scripts; checkout knows one commit.
+def message():
+    m = re.search(r"^````\n(.*?)^````$", PAGE, re.M | re.S)
+    assert m, "the operator's message (a ```` block) is missing"
+    return re.findall(r"^```\n(.*?)```$", m.group(1), re.M | re.S)
+
+
+def without_value(block, name):
+    return re.sub(rf"^{name}=.*$", f"{name}=…", block, count=1, flags=re.M)
+
+
 FAKE_GIT = r"""#!/bin/sh
 echo "git $*" >> "$HOME/git-calls"
-case "$1" in -c) shift 2 ;; esac
 case "$1" in
-  clone)
-    d="$3"; mkdir -p "$d/scripts" "$d/target/release"
-    printf '#!/bin/sh\nexit 0\n' > "$d/scripts/dev-toolchain.sh"
-    printf '#!/bin/sh\necho build >> "$HOME/build-calls"\nexit 0\n' > "$d/scripts/cargo.sh"
-    cp "$HOME/program" "$d/target/release/agent-inbox"
-    chmod +x "$d/scripts/dev-toolchain.sh" "$d/scripts/cargo.sh" "$d/target/release/agent-inbox"
-    ;;
-  checkout)
-    [ "$3" = "__GOOD__" ] || { echo "fatal: reference is not a tree: $3" >&2; exit 128; }
-    echo "$3" > .head ;;
-  rev-parse) if [ -e "$HOME/lands-elsewhere" ]; then echo "__UNKNOWN__"; else cat .head; fi ;;
+  clone) mkdir -p "$3" ;;
+  checkout) echo "error: pathspec '$3' did not match any file(s) known to git" >&2; exit 1 ;;
 esac
 """
-PROGRAMS = {
-    "ok": '#!/bin/sh\necho "Usage: agent-inbox setup"\necho "       agent-inbox init"\nexit 0\n',
-    "prints-then-fails": '#!/bin/sh\necho "Usage: agent-inbox setup"\nexit 1\n',
-    "other-line": '#!/bin/sh\necho "something else"\nexit 0\n',
-}
 
 
-def shells():
-    return [sh for sh in ("bash", "zsh") if shutil.which(sh)]
+class Message(unittest.TestCase):
+    def test_its_blocks_are_step_1s(self):
+        page = step1()
+        clone = next(b for b in page if b.startswith("C="))
+        blocks = message()
+        self.assertEqual(len(blocks), 2)
+        self.assertEqual(without_value(blocks[0], "C"), without_value(clone, "C"))
+        self.assertEqual(blocks[1], cli_block(page))
 
+    def test_the_digest_block_is_the_cli_block_with_its_value(self):
+        page = step1()
+        digest = next(b for b in page if b.startswith("D="))
+        self.assertEqual(digest.split("\n", 1)[1], cli_block(page).replace('"$C"\n', '"$C" --digest "$D"\n'))
 
-def paste(shell, block, program="ok", stale=GOOD, lands_elsewhere=False):
-    """Paste the block into an interactive shell in a fresh home; (what it printed, its errors,
-    git calls, builds). The shell echoes the pasted text to standard error, so the block's own
-    outcome lines are matched on standard output only."""
-    with tempfile.TemporaryDirectory() as home:
-        h = Path(home)
-        (h / "bin").mkdir()
-        (h / "bin/git").write_text(FAKE_GIT.replace("__GOOD__", GOOD).replace("__UNKNOWN__", UNKNOWN))
-        if lands_elsewhere:
-            (h / "lands-elsewhere").write_text("")
-        (h / "bin/git").chmod(0o755)
-        (h / "program").write_text(PROGRAMS[program])
-        env = {"HOME": home, "PATH": f"{home}/bin:/usr/bin:/bin", "TERM": "dumb", "COMMIT": stale}
-        # A stale COMMIT in the shell itself, too, as from an earlier paste.
-        script = f"COMMIT='{stale}'\n{block}echo \"after: $?\"\nexit\n"
-        args = [shell, "-i"] if shell == "bash" else [shell, "-f", "-i"]
-        r = subprocess.run(args, input=script, capture_output=True, text=True, env=env, cwd=home, timeout=60)
-        calls = (h / "git-calls").read_text() if (h / "git-calls").exists() else ""
-        builds = (h / "build-calls").read_text() if (h / "build-calls").exists() else ""
-        return r.stdout, r.stderr, calls, builds
+    def test_its_placeholder_is_quoted(self):
+        self.assertTrue(message()[0].startswith("C='<the 40-character commit>'\n"))
 
-
-class Step1(unittest.TestCase):
-    def test_both_copies_are_the_same_but_the_commit(self):
-        page, message = blocks()
-        self.assertEqual(with_commit(page, GOOD), with_commit(message, GOOD))
-        self.assertIn("COMMIT='<the 40-character commit>'", message)
-
-    def test_an_unfilled_or_malformed_commit_stops_before_git(self):
-        page, message = blocks()
-        for shell in shells():
-            for block in (page, message, with_commit(page, GOOD[:39]), with_commit(page, GOOD.upper()),
-                          with_commit(page, GOOD + "0"), with_commit(page, "")):
-                with self.subTest(shell=shell, commit=block.splitlines()[1]):
-                    out, err, calls, builds = paste(shell, block, stale=GOOD)
-                    self.assertIn("step 1: stopped: COMMIT is not a 40-character commit", out)
-                    self.assertNotIn("step 1: done", out)
-                    self.assertEqual(calls, "", "git must not run")
-
-    def test_a_commit_the_project_does_not_have_stops_before_its_scripts(self):
-        page, _ = blocks()
-        for shell in shells():
-            with self.subTest(shell=shell):
-                out, err, calls, builds = paste(shell, with_commit(page, UNKNOWN))
-                self.assertIn("reference is not a tree", err)
-                self.assertIn("step 1: stopped (the lines above say where)", out)
-                self.assertEqual(builds, "", "no project script may run")
-
-    def test_a_checkout_that_lands_on_another_commit_stops_before_its_scripts(self):
-        page, _ = blocks()
-        for shell in shells():
-            with self.subTest(shell=shell):
-                out, err, calls, builds = paste(shell, with_commit(page, GOOD), lands_elsewhere=True)
-                self.assertIn("step 1: stopped (the lines above say where)", out)
-                self.assertEqual(builds, "", "no project script may run")
-
-    def test_success_needs_the_program_to_exit_0_with_its_usage_line(self):
-        page, _ = blocks()
-        for shell in shells():
-            for program in ("prints-then-fails", "other-line"):
-                with self.subTest(shell=shell, program=program):
-                    out, err, _, builds = paste(shell, with_commit(page, GOOD), program=program)
-                    self.assertEqual(builds, "build\n")
-                    self.assertNotIn("step 1: done", out)
-                    self.assertIn("step 1: stopped (the lines above say where)", out)
-
-    def test_a_built_program_that_answers_is_done(self):
-        page, message = blocks()
-        for shell in shells():
-            for block in (page, message):
-                with self.subTest(shell=shell):
-                    out, err, calls, builds = paste(shell, with_commit(block, GOOD))
-                    self.assertIn("step 1: done", out)
-                    self.assertNotIn("stopped", out)
-                    self.assertIn("after: 0", out)
-                    self.assertIn(f"checkout --detach {GOOD}", calls)
+    def test_an_unfilled_message_stops_at_checkout(self):
+        first = message()[0]
+        shells = [sh for sh in ("bash", "zsh") if shutil.which(sh)]
+        self.assertIn("bash", shells)
+        for shell in shells:
+            with self.subTest(shell=shell), tempfile.TemporaryDirectory() as home:
+                h = Path(home)
+                (h / "bin").mkdir()
+                (h / "bin/git").write_text(FAKE_GIT)
+                (h / "bin/git").chmod(0o755)
+                args = [shell, "-i"] if shell == "bash" else [shell, "-f", "-i"]
+                r = subprocess.run(args, input=first + 'echo "after: $?"\nexit\n', capture_output=True,
+                                   text=True, timeout=60, cwd=home,
+                                   env={"HOME": home, "PATH": f"{home}/bin:/usr/bin:/bin", "TERM": "dumb"})
+                calls = (h / "git-calls").read_text()
+                self.assertIn("checkout --quiet <the 40-character commit>", calls)
+                self.assertNotIn("rev-parse", calls, "nothing after the failed checkout runs")
+                self.assertIn("after: 1", r.stdout)
+                self.assertNotIn("syntax error", r.stderr)
 
 
 if __name__ == "__main__":

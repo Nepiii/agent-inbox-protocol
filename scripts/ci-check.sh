@@ -49,7 +49,7 @@ quiet aip-gh-review-service-test.py python3 -I "$here/aip-gh-review-service-test
 quiet relay-tunnel-test.py python3 -I "$here/relay-tunnel-test.py"
 # Installing from a release: one exact archive, its provenance, a fresh private folder.
 quiet install-release-test.py python3 -I "$here/install-release-test.py"
-# The guide's step-1 block, pasted as a person would, against stand-ins (no download or build).
+# The operator's message in the guide carries step 1's own blocks; unfilled, it stops at checkout.
 quiet guide-step1-test.py python3 -I "$here/guide-step1-test.py"
 
 # Static analysis (actionlint + shellcheck).
