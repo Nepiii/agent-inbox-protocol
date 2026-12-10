@@ -57,10 +57,17 @@ agent-inbox --dir . rule remove <n>   (and fact remove, template remove)
   only `y` or `yes` writes.
 - **The whole file must still load.** The new file is checked with the same loader `run`
   uses, before writing. A command never writes a file `run` would reject.
-- **Written atomically:** to a new file of the owner's only (0600), then renamed over the
-  old one. An existing entry is kept as it was read; the file is rewritten pretty-printed.
-  **Question for the lead:** rewriting pretty-printed changes the layout of a hand-edited
-  file (its entries are kept). Acceptable?
+- **Written atomically, and the old file kept** (the Product Lead, 2026-12-10):
+  - The file is rewritten pretty-printed. Every existing entry, and every field in it
+    (including fields this version does not know), is kept as it was read: the entries
+    are carried as JSON values, not re-built.
+  - A file that does not parse as JSON is refused, with nothing written: it is never
+    "fixed".
+  - The new file is written to a new file of the owner's only (0600), then renamed over
+    the old one.
+  - The previous file is kept as `<name>.bak` (0600, replaced each time), and the command
+    says so in one line.
+  - Layout can be lost; data cannot.
 - **Duplicates:** a rule for the same (peer, request type, project) already exists: say
   so, show it, and ask whether to replace it, defaulting to no. A template with the same
   ID: the same.
