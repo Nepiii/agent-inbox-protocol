@@ -1,7 +1,7 @@
 # Decision 007: writing rules, facts and templates without editing JSON
 
-Status: **proposed**. Design before code, for review by review-security (these files are
-the owner's consent) and the Product Lead. Follows Decision 003. Synthetic data only.
+Status: **accepted** (2026-12-10): review-security's design GO at 05bc734d, and the
+Product Lead's agreement. Follows Decision 003. Synthetic data only.
 
 ## 1. The problem
 
@@ -219,6 +219,21 @@ agent-inbox --dir . rule remove <n>   (and fact remove, template remove)
   2. Typing is not checking: `reviewed` is its own default-no question (2c, 6).
   3. Listings show fact metadata only (2e).
 
+- **For the implementation** (review-security, with the design GO):
+  - Consent covers every input of what was shown, not only the file being changed. Under
+    the lock, just before the write, the command checks again:
+    - for `rule add`: the pairings in `state.json` and `facts.json`;
+    - for `fact add`: `rules.json`.
+
+    If any of them changed while a question was open, the command stops, writes nothing,
+    and asks again from the start.
+  - The line about facts added later appears only when such facts would be answered
+    automatically. With `requireReviewed` on, that means only facts marked checked.
+  - A replace or a `remove` asks about the entries it changes, and no others.
+  - Cleanup after a crash removes only temporary files that are unambiguously the
+    command's own.
+  - The source label and the date are shown exactly as they will be written and sent.
+
 ## 4. Tests
 
 - Each command driven at a pseudo-terminal:
@@ -242,6 +257,8 @@ agent-inbox --dir . rule remove <n>   (and fact remove, template remove)
   - unchecked facts need their own `y`;
   - a fact an existing `auto` rule would answer is named, and needs its `y`, including
     under an `auto` rule without `requireReviewed`.
+- **A changed dependency:** a pairing, fact or rule changes while a question is open, and
+  the command writes nothing and asks again.
 - Statements never appear in `facts` or in a validation message. Stored text with control
   characters is printed inert.
 - The F5 warning and the T3 line (with its sensitive-meaning clause) appear when they
