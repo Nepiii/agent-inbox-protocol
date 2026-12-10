@@ -371,6 +371,8 @@ class Faults(unittest.TestCase):
             r.apply_firewall(host, files, stage)
         self.assertIn("shown back in force", str(cm.exception))
         self.assertFalse(r.at(f"{r.STATE}/firewall-pending").exists())
+        self.assertTrue(any(c[:2] == ("systemctl", "stop") and c[-1].endswith(".service") for c in host.calls),
+                        "the rollback was fenced before the claim")
 
     def pending_rerun(self, rules):
         new = r.render_nft(["192.0.2.0/24"])
@@ -454,6 +456,55 @@ class Faults(unittest.TestCase):
         self.assertEqual(seen["second"], "refused", "no other command can run between the inventory and the removal")
         self.assertTrue(r.at(r.LOCK).exists(), "the lock's file stays: one inode for every caller")
         self.assertFalse(str(r.at(r.LOCK)).startswith(str(r.at(r.STATE))))
+
+    def test_teardown_fences_a_pending_rollback_first(self):
+        m = r.Manifest()
+        r.write_file(r.ACCESS, json.dumps({"name": "relay.example.org", "mode": "open", "allow": []}), 0o600)
+        r.write_file(f"{r.DATA}/db", "data", 0o600)
+        m.own("paths", r.DATA)
+        m.own("nft", True)
+        r.write_file(f"{r.STATE}/firewall-pending", json.dumps({"unit": "aip-relay-fw-rollback-x"}), 0o600)
+
+        def is_active():
+            return (0, "active\n") if host.calls[-1][-1].startswith("aip-relay-fw-rollback") else (3, "inactive\n")
+        host = FakeHost({("systemctl", "is-active"): is_active})
+        with self.assertRaises(r.Stop) as cm:
+            r.teardown(host, confirm=lambda _: "relay.example.org")
+        self.assertIn("could not be fenced", str(cm.exception))
+        self.assertTrue(r.at(f"{r.DATA}/db").exists(), "nothing removed")
+        self.assertTrue(r.at(f"{r.STATE}/firewall-pending").exists(), "records kept")
+        self.assertFalse([c for c in host.calls if c[:1] == ("nft",)], "the firewall untouched")
+
+    def test_teardown_claims_the_table_gone_only_when_shown(self):
+        m = r.Manifest()
+        r.write_file(r.ACCESS, json.dumps({"name": "relay.example.org", "mode": "open", "allow": []}), 0o600)
+        m.own("nft", True)
+        host = FakeHost({("systemctl", "is-active"): (3, "inactive\n"),
+                         ("nft", "list", "tables"): (0, "table inet aip_relay\n"),
+                         ("nft", "list", "table"): (0, 'table inet aip_relay {\n\tcomment "aip-relay x"\n}\n')})
+        self.assertFalse(r.teardown(host, confirm=lambda _: "relay.example.org"))
+        self.assertTrue(r.at(r.MANIFEST).exists(), "partial: the manifest is kept to run again")
+
+    def test_a_record_whose_rollback_already_took_effect_is_retired_not_refused(self):
+        host, files, stage, new_fp, prev_fp = self.pending_rerun({
+            ("systemctl", "is-active"): (3, "inactive\n"),
+            ("nft", "list", "tables"): (0, "table inet aip_relay\n"),
+            ("systemd-run",): (1, "")})
+        host.rules[("nft", "list", "table")] = (0, f'table inet aip_relay {{\n\tcomment "aip-relay {prev_fp}"\n}}\n')
+        r.at(f"{r.STATE}/firewall-rollback-old.nft").unlink()  # interrupted after the payload went
+        with self.assertRaises(r.Stop):
+            r.apply_firewall(host, files, stage)  # stops at the fresh attempt's systemd-run
+        self.assertFalse(r.at(f"{r.STATE}/firewall-pending").exists(), "retired, recovery restartable")
+
+    def test_a_lock_file_that_is_not_private_is_refused(self):
+        r.at(r.LOCK).parent.mkdir(parents=True, exist_ok=True)
+        r.at(r.LOCK).write_text("")
+        r.at(r.LOCK).chmod(0o644)
+        with self.assertRaises(r.Stop):
+            r.Lock().__enter__()
+        r.at(r.LOCK).chmod(0o600)
+        lock = r.Lock().__enter__()
+        lock.__exit__(None, None, None)
 
     def test_a_failed_reinstall_leaves_the_recorded_policy_unchanged(self):
         old = {"name": "relay.example.org", "mode": "restricted", "allow": ["192.0.2.0/24"]}

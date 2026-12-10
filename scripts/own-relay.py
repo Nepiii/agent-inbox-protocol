@@ -85,7 +85,7 @@ MANIFEST = f"{STATE}/owned.json"
 ACCESS = f"{STATE}/access.json"
 INVITES = f"{STATE}/invites.json"       # handles, expiry and uses as last seen: never tokens
 STATIC_TOKEN = f"{STATE}/static-token"  # meets the relay's startup check only; never shown
-LOCK = "/run/lock/aip-relay.lock"  # root's, outside STATE, never removed: one inode for every caller
+LOCK = "/run/aip-relay.lock"  # in /run (root's, not world-writable), outside STATE, never removed
 MAX_REQUEST = "10 MiB"  # the relay refuses less; the front enforces 1 MB (render_caddyfile)
 CONFIRM_SECONDS = 120
 
@@ -432,10 +432,19 @@ def marker(path: str, present: bool) -> None:
             pass
 
 
+def stat_is_reg(mode: int) -> bool:
+    import stat as _stat
+    return _stat.S_ISREG(mode)
+
+
 class Lock:
     def __enter__(self):
         at(LOCK).parent.mkdir(parents=True, exist_ok=True)
         self.fd = os.open(at(LOCK), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        st = os.fstat(self.fd)
+        if not stat_is_reg(st.st_mode) or st.st_uid != os.geteuid() or st.st_nlink != 1 or st.st_mode & 0o077:
+            os.close(self.fd)
+            raise Stop(f"{LOCK} is not this command's own private lock file: remove it, then run again")
         try:
             fcntl.flock(self.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
@@ -937,6 +946,14 @@ def validate_relay(host: Host, stage: Path, relay_conf: Path) -> None:
         raise Stop("the relay's configuration did not pass the relay's own check")
 
 
+def retire_pending(keep: str) -> None:
+    """After an outcome is proven and the rollback fenced: the record first (so an interruption
+    never leaves a record without its file), then the payload and the confirmation."""
+    at(f"{STATE}/firewall-pending").unlink(missing_ok=True)
+    for f in (at(keep), at(f"{STATE}/firewall-confirm")):
+        f.unlink(missing_ok=True)
+
+
 def fence_rollback(host: Host, unit: str) -> bool:
     """Stop the rollback's timer and its service, and show both inactive: after this, the
     rollback cannot still be about to run, or running."""
@@ -958,14 +975,17 @@ def reconcile_pending_firewall(host: Host) -> None:
                    f"fenced; recovery records kept: {STATE}/firewall-pending")
     nft = shutil.which("nft") or "/usr/sbin/nft"
     keep = pending["rollback_file"]
+    if live_fingerprint(host) == pending["previous"]:
+        retire_pending(keep)  # already proven: the previous rules are in force, the rollback fenced
+        say("an earlier unconfirmed firewall change had already been rolled back; its record is retired")
+        return
     if not at(keep).exists() or host.run([nft, "-f", str(at(keep))], check=False).returncode != 0:
         raise Stop(f"an earlier firewall change is unconfirmed and its previous rules could not be "
                    f"loaded; recovery records kept: {STATE}/firewall-pending")
     if live_fingerprint(host) != pending["previous"]:
         raise Stop("an earlier firewall change is unconfirmed and the previous rules are not shown "
                    f"in force after loading them; recovery records kept: {STATE}/firewall-pending")
-    for f in (at(keep), at(f"{STATE}/firewall-pending"), at(f"{STATE}/firewall-confirm")):
-        f.unlink(missing_ok=True)
+    retire_pending(keep)
     say("an earlier unconfirmed firewall change was rolled back; this run starts from the previous rules")
 
 
@@ -1022,23 +1042,22 @@ def apply_firewall(host: Host, files: dict, stage: Path) -> None:
             live = live_fingerprint(host)
             timer = "fenced" if fenced else "not fenced"
             if fenced and live == want:
-                for f in (confirm, at(keep), at(pending)):
-                    f.unlink(missing_ok=True)
+                retire_pending(keep)
                 say("firewall confirmed from a distinct SSH connection; the new rules are in force")
                 return
             raise Stop(f"confirmed, but the new rules are not shown in force (timer {timer}, live "
                        f"{live}, expected {want}): the rollback may have run first. Recovery records "
                        f"kept: {pending}; run install again")
         time.sleep(1)
-    # Not confirmed: wait for the rollback to finish, then show which rules are in force.
+    # Not confirmed: wait for the rollback to finish, fence it, then show which rules are in force.
     for _ in range(min(30, CONFIRM_SECONDS)):
         if live_fingerprint(host) == previous:
             break
         time.sleep(1)
+    fenced = fence_rollback(host, unit)
     live = live_fingerprint(host)
-    if live == previous:
-        for f in (confirm, at(keep), at(pending)):
-            f.unlink(missing_ok=True)
+    if fenced and live == previous:
+        retire_pending(keep)
         raise Stop("the firewall was not confirmed: the previous rules are shown back in force, "
                    "nothing else changed")
     raise Stop(f"the firewall was not confirmed, and the previous rules are NOT shown in force (live "
@@ -1431,15 +1450,21 @@ def teardown(host: Host, confirm=input) -> bool:
 def _teardown_locked(host: Host, manifest: Manifest) -> bool:
     removed, failed = [], []
     stop_services(host)  # raises before anything is destroyed: manifest and firewall untouched
+    pending = read_json(f"{STATE}/firewall-pending", None)
+    if pending and not fence_rollback(host, pending["unit"]):
+        raise Stop("a firewall rollback from an interrupted install could not be fenced: nothing "
+                   f"was removed; its records are kept ({STATE}/firewall-pending)")
     for unit in manifest.data["units"]:
         host.systemctl("disable", unit, check=False)
     if manifest.data["nft"] or manifest.owns("units", "aip-relay-firewall.service"):
         host.systemctl("stop", "aip-relay-firewall.service", check=False)
-        nft = host.run(["nft", "delete", "table", "inet", NFT_TABLE], check=False)
-        if nft.returncode == 0:
-            removed.append(f"nftables table inet {NFT_TABLE}")
-        elif host.run(["nft", "list", "table", "inet", NFT_TABLE], check=False).returncode == 0:
-            failed.append(f"nftables table inet {NFT_TABLE}")
+        host.run(["nft", "delete", "table", "inet", NFT_TABLE], check=False)
+        try:
+            gone = live_fingerprint(host) is None
+        except Stop:
+            gone = False
+        (removed if gone else failed).append(f"nftables table inet {NFT_TABLE}"
+                                             + ("" if gone else " (not shown absent)"))
     host.systemctl("stop", "systemd-journald@aip-relay.service", check=False)
     journal = at("/var/log/journal")
     for d in sorted(journal.glob("*.aip-relay")) if journal.exists() else []:
