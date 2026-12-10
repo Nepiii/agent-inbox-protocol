@@ -111,13 +111,61 @@ test('sharp and its @img packages are not installed: nothing in the build can lo
   assert.equal(control.status, 0, control.stderr);
 });
 
-test('the sharp guard, a second line, refuses the name by require and by import', async () => {
+test('the build guard refuses by resolved identity, before the module runs', async () => {
+  const { spawnSync } = await import('node:child_process');
+  const { mkdtempSync, mkdirSync, writeFileSync, symlinkSync, existsSync, rmSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const guard = new URL('./forbid-sharp.mjs', import.meta.url).pathname;
+  const root = mkdtempSync(join(tmpdir(), 'aip-guard-'));
+  try {
+    // Inert fixture packages: each writes a marker file if it is ever run.
+    const pkg = (dir, name) => {
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, 'package.json'), JSON.stringify({ name, version: '1.0.0', main: 'index.js' }));
+      writeFileSync(join(dir, 'index.js'), `require('node:fs').writeFileSync(${JSON.stringify(join(root, 'ran-'))} + ${JSON.stringify(name.replace('/', '_'))}, 'x');\n`);
+    };
+    pkg(join(root, 'node_modules', 'aliased'), 'css-what');                 // an alias: another folder name
+    pkg(join(root, 'node_modules', 'svgo'), 'innocent');                    // the folder, by a relative path
+    pkg(join(root, 'vendor', 'css-select'), 'css-select');                  // reached through a link
+    symlinkSync(join(root, 'vendor', 'css-select'), join(root, 'node_modules', 'linked'));
+    pkg(join(root, 'node_modules', '@img', 'sharp-x'), 'innocent-too');     // a scoped folder
+    pkg(join(root, 'node_modules', 'harmless'), 'harmless');                // the control
+    const cases = [['aliased', 'css-what'], ['./node_modules/svgo/index.js', 'svgo'], ['linked', 'css-select'],
+                   ['./node_modules/@img/sharp-x/index.js', '@img/sharp-x']];
+    for (const [request, identity] of cases) {
+      for (const code of [`require(${JSON.stringify(request)})`,
+                          `import(${JSON.stringify(request)}).then(() => process.exit(0), e => { console.error(e.message); process.exit(1); })`]) {
+        const run = spawnSync(process.execPath, ['--import', guard, '-e', code], { cwd: root, encoding: 'utf8' });
+        assert.notEqual(run.status, 0, code);
+        assert.match(run.stderr, new RegExp(`forbid-sharp: the build tried to load "${request.replace(/[./]/g, '\\$&')}", which is ${identity.replace('/', '\\/')}`), code);
+      }
+    }
+    assert.deepEqual(['css-what', 'innocent', 'css-select', 'innocent-too'].filter(n => existsSync(join(root, `ran-${n}`))), [],
+      'a refused fixture ran');
+    // control: an ordinary package still loads, by require and by import, under the guard
+    for (const code of ["require('harmless')", "import('harmless').then(() => process.exit(0), e => { console.error(e.message); process.exit(1); })"]) {
+      rmSync(join(root, 'ran-harmless'), { force: true });
+      const ok = spawnSync(process.execPath, ['--import', guard, '-e', code], { cwd: root, encoding: 'utf8' });
+      assert.equal(ok.status, 0, ok.stderr);
+      assert.ok(existsSync(join(root, 'ran-harmless')), code);
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('the build guard, a second line, refuses sharp and svgo\'s chain by require and by import', async () => {
   const { spawnSync } = await import('node:child_process');
   const guard = new URL('./forbid-sharp.mjs', import.meta.url).pathname;
-  for (const code of ["require('sharp')", "import('sharp').then(() => process.exit(0), e => { console.error(e.message); process.exit(1); })"]) {
-    const run = spawnSync(process.execPath, ['--import', guard, '-e', code], { cwd: new URL('..', import.meta.url).pathname, encoding: 'utf8' });
-    assert.notEqual(run.status, 0, code);
-    assert.match(run.stderr, /forbid-sharp: the build tried to load "sharp"/, code);
+  // svgo, css-select and css-what are in the lock (astro depends on svgo) but never loaded:
+  // the site configures no SVG optimiser.
+  for (const name of ['sharp', 'svgo', 'css-select', 'css-what', 'css-what/package.json']) {
+    for (const code of [`require('${name}')`, `import('${name}').then(() => process.exit(0), e => { console.error(e.message); process.exit(1); })`]) {
+      const run = spawnSync(process.execPath, ['--import', guard, '-e', code], { cwd: new URL('..', import.meta.url).pathname, encoding: 'utf8' });
+      assert.notEqual(run.status, 0, code);
+      assert.match(run.stderr, new RegExp(`forbid-sharp: the build tried to load "${name}"`), code);
+    }
   }
   // control: the guard lets an installed package load
   const ok = spawnSync(process.execPath, ['--import', guard, '-e', "require('three')"], { cwd: new URL('..', import.meta.url).pathname, encoding: 'utf8' });
