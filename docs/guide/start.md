@@ -2,7 +2,8 @@
 
 At the end of this page you have your own inbox, paired with one other person's, through the
 project's pilot relay. Each step has one block of commands and the line that tells you it
-worked. Type or paste each command as it is: none has anything to fill in.
+worked. Type or paste each command as it is. Only step 1 asks you to put in what the operator
+gave you: the release's commit, and, without the GitHub CLI, the archive's SHA-256.
 
 This is the **0.1 pilot**: use made-up names and content only, never real data
 ([limits](limits.md)). The relay runs on a Linux machine of the project; you reach it through
@@ -17,18 +18,24 @@ SSH access you already have.
   - the relay machine's address, your account on it and its SSH port: SSH access you already
     have, with your own key file (for example `~/.ssh/id_ed25519`);
   - the fingerprint of the relay machine's host key, which starts with `SHA256:`;
-  - the project commit to build, 40 characters.
+  - the release's commit, 40 characters;
+  - if you do not use the GitHub CLI: the SHA-256 of the release's archive for your computer,
+    named with its tag, its commit and its file (for example
+    `agent-inbox-v0.1.0-macos-arm64.tar`, or the `-musl` one), not of the program inside it,
+    and not copied from the release page.
 - **The person you will pair with**, and a way to call them that is not the way you send them
   files.
-- **The tools:** git, Python 3 and OpenSSH. On a Mac they come with Apple's command line tools
-  (step 1); on Linux they are usually installed, with `ss`.
+- **The tools:** git, Python 3, curl and OpenSSH. On a Mac they come with Apple's command line
+  tools (step 1); on Linux they are usually installed, with `ss`. To check where the program
+  was built, the [GitHub CLI](https://cli.github.com/), signed in (`gh auth login`); without
+  it, the SHA-256 from the operator does instead.
 
-The first build downloads the toolchain and compiles the program. How long that takes depends on
-your machine and connection; the steps after it take a few minutes.
+Step 1 downloads the program, with no build; the steps after it take a few minutes.
 
 ## 1. The program
 
-**On a Mac**, check that Apple's command line tools are there:
+**On a Mac**, check that Apple's command line tools are there (they give `git` and Python,
+which later steps use):
 
 ```
 xcode-select -p
@@ -37,40 +44,81 @@ xcode-select -p
 It prints a folder. If it says they are missing, run `xcode-select --install` and follow
 Apple's installer, then go on.
 
-Then, on a Mac or on Linux, get the project into a new folder and build the program:
+Then the project's files, in a fresh copy at the release's commit. Put the commit the operator
+gave you on the first line, then run the block; it stops at the first step that fails:
 
 ```
-cd ~
-git clone https://github.com/Nepiii/agent-inbox-protocol.git aip-pilot
-cd ~/aip-pilot
+C=REPLACE-with-the-commit-from-the-operator
+R=https://github.com/Nepiii/agent-inbox-protocol.git
+cd ~ &&
+git clone "$R" aip-pilot &&
+cd ~/aip-pilot &&
+git checkout --quiet "$C" &&
 git rev-parse HEAD
 ```
 
-The last line prints a commit. It must be the one the operator gave you; if it is not, stop and
-ask them. If `git` says `aip-pilot` already exists, you have an earlier copy: stop, and move that
-folder away yourself before you go on. Then:
+It worked when the last line prints the operator's commit again. `git clone` makes a new
+`~/aip-pilot`: if one exists already, it stops there; move the old one away yourself, and run
+the block again. If any line fails, stop and ask the operator.
+
+Then the program, in the same terminal, with the project's install script. **With the GitHub
+CLI**, signed in:
 
 ```
-cd ~/aip-pilot
-scripts/dev-toolchain.sh
-scripts/cargo.sh build --locked --release --bin agent-inbox
+cd ~/aip-pilot &&
+python3 -I scripts/install-release.py v0.1.0 "$C"
 ```
 
-The first command installs the project's own Rust toolchain inside `~/aip-pilot` (nothing in
-your home folder or shell profile). The last one ends with a line that starts with
-`Finished`. The program is now in `~/aip-pilot/target/release`; nothing is installed anywhere
-else. Every terminal where you use it starts with one line that lets you type just
-`agent-inbox` there (it changes nothing else, and ends when you close that terminal):
+**Without it**, with the archive's SHA-256 the operator gave you (see "Before you start") on
+the first line:
 
 ```
-export PATH=~/aip-pilot/target/release:$PATH
-agent-inbox --help | head -1
+D=REPLACE-with-the-sha256-from-the-operator
+cd ~/aip-pilot &&
+python3 -I scripts/install-release.py v0.1.0 "$C" --digest "$D"
 ```
 
-It worked if the last command prints `Usage: agent-inbox setup`.
+Choose one before you start: the second is not a way round the first. The script checks each
+stage before the next, and stops at the first that fails:
+1. this copy is at that commit, the release's tag points at it, and nothing in it is changed,
+   the script itself included;
+2. a release build exists for your computer;
+3. `~/aip` does not exist yet, and nobody but you can change any folder above it;
+4. the download matches its checksum;
+5. GitHub's record shows the archive was built by the project's release workflow from that
+   commit, or the archive matches the operator's SHA-256. If this fails, stop and ask the
+   operator;
+6. the archive holds just the program and its licence notices;
+7. the program, still in a temporary folder of its own, answers when run.
 
-Once version 0.1 is released, this step becomes a download with its checks
-([install from a release](../install.md)).
+Only then does it place the program in a new `~/aip` that only you can read, and prints
+`install: done:`. Check it by its exact path:
+
+```
+"$HOME/aip/agent-inbox" --help | head -1
+```
+
+**Only if** that prints `Usage: agent-inbox setup`, make it the one your terminal runs. Every
+terminal where you use the program starts with this line (it changes nothing else, and ends
+when you close that terminal):
+
+```
+export PATH=~/aip:$PATH
+```
+
+The program is not signed or notarized by Apple; the provenance check above is what shows
+where it came from.
+
+On Linux with an older system (Alpine, or one that says a `GLIBC_` version is not found), on
+x86_64 only, add `--musl` to the install line for the static build (and, with `--digest`,
+use the operator's SHA-256 for the `-musl` archive). To build from source
+instead, for another commit, follow [the quickstart](quickstart.md)'s build step.
+
+This install was run from the published v0.1.0 release on 2026-12-10. On a Mac with Apple
+silicon, with the GitHub CLI signed in, it ran to its end and the installed program answered
+`Usage: agent-inbox setup`. On Linux (aarch64), with `--digest`, the archive matched the digest
+and the program answered the same. Without `--digest`, the script itself stops unless the
+archive's attestation check passes.
 
 ## 2. The tunnel to the relay
 
@@ -107,7 +155,7 @@ too; with this pilot's made-up data, that is accepted.
 In another new terminal (you will use this one for steps 3 and 4):
 
 ```
-export PATH=~/aip-pilot/target/release:$PATH
+export PATH=~/aip:$PATH
 agent-inbox setup
 ```
 
@@ -229,7 +277,7 @@ starts again. `agent-inbox --dir . facts` and `agent-inbox --dir . rules` list w
 Each of you, in another new terminal that stays open while your inbox runs:
 
 ```
-export PATH=~/aip-pilot/target/release:$PATH
+export PATH=~/aip:$PATH
 cd ~/agent-inbox
 agent-inbox --dir . run
 ```
@@ -463,9 +511,9 @@ tunnel (Ctrl-C in its terminal). If you connected your agent, undo that as step 
 Apart from a private copy at `~/.local/bin/agent-inbox`, if `connect` asked you to make one,
 this page installed nothing outside the folders you made, and never changed your SSH
 configuration or keys. To remove what you made, delete those yourself, only the ones you
-made in this run: the project folder (`~/aip-pilot`), your inbox (the folder `setup`
-printed), the practice inbox if you made one, and that private copy. Deleting a file is not
-secure erasure.
+made in this run: the project folder (`~/aip-pilot`), the program's folder (`~/aip`), your
+inbox (the folder `setup` printed), the practice inbox if you made one, and that private
+copy. Deleting a file is not secure erasure.
 
 ## For the relay's operator
 
