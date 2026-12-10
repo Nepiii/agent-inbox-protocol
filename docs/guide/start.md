@@ -172,8 +172,10 @@ agent-inbox --dir . pair confirm ~/Downloads/acceptance.aip
 Compare its code the same way. It worked when it prints
 `pair: paired with @…:… as pairing-0001 (code matched)`.
 
-`pair accept` and `pair confirm` then print lines that start your inbox (`run`). Leave them
-for now: do step 5 first, with your inbox not running, and start it in step 6.
+`pair accept` and `pair confirm` then print what comes next:
+`Next, to answer this peer's questions, write a fact and a rule; each asks its questions:`,
+with the `fact add` and `rule add` lines of step 5, then the lines that start your inbox, which
+are step 6.
 
 ## 5. What your inbox may answer
 

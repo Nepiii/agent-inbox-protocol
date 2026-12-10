@@ -128,6 +128,30 @@ pub fn start_relay(name: &str) -> Relay {
 /// [`start_relay`], with these variables given to the relay's launcher only (not to the
 /// test process): for the check that the relay itself inherits none of them.
 pub fn start_relay_with_env(name: &str, env: &[(&str, &str)]) -> Relay {
+    start_relay_full(name, env, OPEN_REGISTRATION)
+}
+
+/// Open registration, as the pilot's local relay has it (scripts/dev-relay.sh).
+const OPEN_REGISTRATION: &str = "allow_registration = true
+yes_i_am_very_very_sure_i_want_an_open_registration_server_prone_to_abuse = true";
+
+/// [`start_relay`], registering only with this invitation (a registration token), as a
+/// relay run by Decision 008's script does (Decision 009). Tuwunel only; synthetic tokens.
+pub fn start_relay_by_invitation(name: &str, token: &str) -> Relay {
+    assert!(
+        token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-'),
+        "a plain synthetic token"
+    );
+    start_relay_full(
+        name,
+        &[],
+        &format!("allow_registration = true\nregistration_token = \"{token}\""),
+    )
+}
+
+fn start_relay_full(name: &str, env: &[(&str, &str)], registration: &str) -> Relay {
     let dir = scratch(name);
     // Tuwunel's forwarder binds a free port itself and writes it to forward.port, so no
     // port is picked here and released for another process to take first. Synapse, a
@@ -143,7 +167,7 @@ pub fn start_relay_with_env(name: &str, env: &[(&str, &str)]) -> Relay {
             synapse_port = Some(port);
             synapse_command(&dir, port)
         }
-        Ok("tuwunel") | Err(_) => tuwunel_command(&dir),
+        Ok("tuwunel") | Err(_) => tuwunel_command(&dir, registration),
         Ok(other) => panic!("unknown AGENT_INBOX_TEST_RELAY {other:?}"),
     };
     // The command starts the homeserver (and its forwarder, if any) in the background as
@@ -216,7 +240,7 @@ pub fn start_relay_with_env(name: &str, env: &[(&str, &str)]) -> Relay {
 /// switched off so that the "relay never sees plaintext" test can search what is stored;
 /// that test proves the search works with a deliberately unencrypted message. The
 /// release binary logs at info level at most (debug is compiled out).
-fn tuwunel_command(dir: &Path) -> String {
+fn tuwunel_command(dir: &Path, registration: &str) -> String {
     let binary = repo().join(".relay/tuwunel/tuwunel");
     assert!(
         binary.exists(),
@@ -229,8 +253,7 @@ fn tuwunel_command(dir: &Path) -> String {
             r#"[global]
 server_name = "relay.test"
 database_path = "{d}/db"
-allow_registration = true
-yes_i_am_very_very_sure_i_want_an_open_registration_server_prone_to_abuse = true
+{registration}
 allow_federation = false
 trusted_servers = []
 grant_admin_to_first_user = false
