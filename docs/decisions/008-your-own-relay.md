@@ -1,7 +1,8 @@
 # Decision 008: your own relay in one command
 
-Status: **proposed design**, for review by review-security before anything is built. Issue
-#198, roadmap 0.2. Synthetic data only.
+Status: **accepted**, 2026-12-10, with Decision 006 (the owner chose B). Built in #203; this
+card takes in the rehearsal's findings before it merges. Issue #198, roadmap 0.2. Synthetic
+data only.
 
 The free path must not depend on the project. Anyone who can rent a small Linux server and
 point a DNS name at it should be able to run their own relay in under 15 minutes, with one
