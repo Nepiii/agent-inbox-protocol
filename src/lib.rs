@@ -47,6 +47,7 @@ pub mod digest;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod endpoint;
 pub mod envelope;
+pub mod guided;
 pub mod inbox;
 pub mod lines;
 /// The seeded mutation generator of the parser tests (#49), shared with tests/.

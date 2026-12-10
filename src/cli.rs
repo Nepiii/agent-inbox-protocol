@@ -3663,6 +3663,13 @@ Usage: agent-inbox setup
   connect claude                  checks run --agent's endpoint and the program's path,
   connect codex --user-wide       then prints the harness's own command to add the
                                   bridge (Codex: user-wide); writes no configuration
+  rule add                        writes a rule (rules.json) by asking, at your
+  fact add                        terminal; a fact (facts.json) the same way. run
+                                  must be stopped; the old file is kept as .bak
+  rules                           the rules, numbered, in words
+  facts                           the facts, numbered: never their text
+  rule remove <n>                 removes rule or fact <n> of its listing, after
+  fact remove <n>                 showing it and asking
 
 The passphrase for your inbox's keys and the relay account password are asked for on
 the terminal.
@@ -3904,6 +3911,72 @@ pub const COMMANDS: &[CliCommand] = &[
         json: &[],
         about: "checks that the inbox's agent endpoint (run --agent) answers, checks the program's path, and prints the harness's own command to add the bridge; writes no harness configuration",
     },
+    CliCommand {
+        path: &["rule", "add"],
+        operand: None,
+        dir: true,
+        endpoint_only: false,
+        options: &[],
+        modes: false,
+        stdin: None,
+        json: &[],
+        about: "writes a rule (rules.json) by asking, at your terminal, which peer may ask what about which project, and what happens to each question; run must be stopped",
+    },
+    CliCommand {
+        path: &["rule", "remove"],
+        operand: Some("<n>"),
+        dir: true,
+        endpoint_only: false,
+        options: &[],
+        modes: false,
+        stdin: None,
+        json: &[],
+        about: "removes rule <n> of the rules listing, after showing it and asking; run must be stopped",
+    },
+    CliCommand {
+        path: &["rules"],
+        operand: None,
+        dir: true,
+        endpoint_only: false,
+        options: &[],
+        modes: false,
+        stdin: None,
+        json: &[],
+        about: "lists rules.json's rules, one numbered line each, in words",
+    },
+    CliCommand {
+        path: &["fact", "add"],
+        operand: None,
+        dir: true,
+        endpoint_only: false,
+        options: &[],
+        modes: false,
+        stdin: None,
+        json: &[],
+        about: "writes a fact (facts.json) by asking, at your terminal, for its project, text, request types, source label and date; run must be stopped",
+    },
+    CliCommand {
+        path: &["fact", "remove"],
+        operand: Some("<n>"),
+        dir: true,
+        endpoint_only: false,
+        options: &[],
+        modes: false,
+        stdin: None,
+        json: &[],
+        about: "removes entry <n> of the facts listing, after showing it and asking; run must be stopped",
+    },
+    CliCommand {
+        path: &["facts"],
+        operand: None,
+        dir: true,
+        endpoint_only: false,
+        options: &[],
+        modes: false,
+        stdin: None,
+        json: &[],
+        about: "lists facts.json's entries, one numbered line each: project, request types, source label and whether checked, never the fact's text",
+    },
 ];
 
 /// `bridge`, the MCP bridge an agent harness starts: no `--dir`, no secret.
@@ -4092,6 +4165,14 @@ pub enum Invocation {
     },
     Status,
     Setup,
+    /// `rule add`, `rule remove <n>`, `rules`, `fact add`, `fact remove <n>`, `facts`
+    /// (Decision 007).
+    RuleAdd,
+    RuleRemove(String),
+    Rules,
+    FactAdd,
+    FactRemove(String),
+    Facts,
 }
 
 /// Parses the arguments after the program name. Anything that looks like a secret on
@@ -4288,6 +4369,24 @@ pub fn parse(args: &[String]) -> Result<(PathBuf, Invocation, Mode), Failure> {
             Invocation::Connect {
                 harness,
                 user_wide: take("--user-wide").is_some(),
+            }
+        }
+        ["rule", "add"] => Invocation::RuleAdd,
+        ["fact", "add"] => Invocation::FactAdd,
+        ["rules"] => Invocation::Rules,
+        ["facts"] => Invocation::Facts,
+        [noun @ ("rule" | "fact"), "remove"] => {
+            let n = operand
+                .as_deref()
+                .and_then(Path::to_str)
+                .ok_or_else(|| {
+                    Failure::refused(format!("{noun} remove needs the number of a {noun}"))
+                })?
+                .to_owned();
+            if *noun == "rule" {
+                Invocation::RuleRemove(n)
+            } else {
+                Invocation::FactRemove(n)
             }
         }
         _ => return fail("unknown command"),
