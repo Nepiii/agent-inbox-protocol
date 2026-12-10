@@ -72,7 +72,8 @@ pub enum AgentError {
     #[error("the store does not open with this passphrase: it is not the store's passphrase, or the store is damaged")]
     StorePassphrase,
     /// Another process holds this store (one writer per store).
-    #[error("this agent's store is already open elsewhere")]
+    /// Another process holds the inbox's lock: `run`, or another command (#189).
+    #[error("run is using this inbox (or another command is): stop it, or use the agent")]
     StoreBusy,
     #[error("local state: {0}")]
     State(String),
@@ -499,6 +500,35 @@ pub struct Claimed {
     lock: std::fs::File,
 }
 
+/// Whether another process holds the lock of the inbox at `dir`, which has just failed
+/// the store directory's check. Used only to choose the reason for refusing, never to go
+/// on: the lock file is opened read-only, without following a link and without blocking,
+/// and counts only as a regular file of the current user's; the lock is tried, and
+/// released at once if it was free.
+#[cfg(unix)]
+fn held_elsewhere(dir: &Path) -> bool {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let Ok(file) = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(dir.join("agent.lock"))
+    else {
+        return false;
+    };
+    // SAFETY: getuid has no preconditions and cannot fail.
+    let me = unsafe { libc::getuid() };
+    match file.metadata() {
+        Ok(meta) if meta.is_file() && meta.uid() == me => {}
+        _ => return false,
+    }
+    matches!(file.try_lock(), Err(std::fs::TryLockError::WouldBlock))
+}
+
+#[cfg(not(unix))]
+fn held_elsewhere(_dir: &Path) -> bool {
+    false
+}
+
 impl Claimed {
     /// Checks and locks the store directory `dir`. With `create`, a directory that does
     /// not exist yet is made for its owner only; without, it must exist.
@@ -513,8 +543,14 @@ impl Claimed {
         if !create && !exists {
             return Err(AgentError::NoStore);
         }
-        let crate::storedir::Prepared { dir, had_keys } =
-            crate::storedir::prepare(dir).map_err(AgentError::StoreUnsafe)?;
+        let crate::storedir::Prepared { dir, had_keys } = match crate::storedir::prepare(dir) {
+            Ok(prepared) => prepared,
+            // Refused either way. Only the reason given changes: while another process
+            // holds the inbox's lock, what it put there (run --agent's socket) is not
+            // what the person needs to hear about (#189).
+            Err(_) if held_elsewhere(dir) => return Err(AgentError::StoreBusy),
+            Err(why) => return Err(AgentError::StoreUnsafe(why)),
+        };
         // One writer per store: a second agent on the same directory could admit a
         // message the first already admitted (T4), so it is refused outright.
         let lock = crate::ownerfile::lock(&dir.join("agent.lock")).map_err(state_err)?;
@@ -3019,6 +3055,62 @@ fn state_err(e: impl std::fmt::Display) -> AgentError {
 
 #[cfg(test)]
 mod tests {
+    /// #189: an inbox that fails the store check only because of what run put in it (its
+    /// agent socket) is reported as in use while its lock is held, and as before once the
+    /// lock is free. A lock file that is a link is never followed.
+    #[cfg(unix)]
+    #[test]
+    fn a_held_inbox_is_reported_as_in_use() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target/tmp")
+            .join(format!("held-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("agent")).unwrap();
+        for d in [dir.clone(), dir.join("agent")] {
+            std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let _socket = std::os::unix::net::UnixListener::bind(dir.join("agent/inbox.sock")).unwrap();
+        std::fs::write(dir.join("agent.lock"), b"").unwrap();
+        std::fs::set_permissions(
+            dir.join("agent.lock"),
+            std::fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+
+        // Free: the store check's own refusal, as before.
+        assert!(matches!(
+            super::Claimed::new(&dir, false),
+            Err(super::AgentError::StoreUnsafe(why)) if why.contains("inbox.sock")
+        ));
+        // Held by another open file (as run holds it): in use.
+        let run = std::fs::File::open(dir.join("agent.lock")).unwrap();
+        run.try_lock().unwrap();
+        let busy = super::Claimed::new(&dir, false).err().unwrap();
+        assert!(matches!(busy, super::AgentError::StoreBusy));
+        assert!(
+            busy.to_string().contains("run is using this inbox"),
+            "{busy}"
+        );
+
+        // A link in the lock's place, to a held lock elsewhere: not followed.
+        let elsewhere = dir.with_extension("lock");
+        std::fs::write(&elsewhere, b"").unwrap();
+        let other = std::fs::File::open(&elsewhere).unwrap();
+        other.try_lock().unwrap();
+        drop(run);
+        std::fs::remove_file(dir.join("agent.lock")).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, dir.join("agent.lock")).unwrap();
+        assert!(!super::held_elsewhere(&dir));
+        assert!(matches!(
+            super::Claimed::new(&dir, false),
+            Err(super::AgentError::StoreUnsafe(_))
+        ));
+        drop(other);
+        std::fs::remove_file(&elsewhere).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// Staging of `unsupported` answers is bounded where it starts, and each keeps the
     /// deadline it got when its request was seen: taken late, an expired one is gone,
     /// not given a new deadline.

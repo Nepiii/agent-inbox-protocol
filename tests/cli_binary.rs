@@ -472,6 +472,24 @@ fn run_agent_serves_the_endpoint_that_connect_probes() {
     );
     assert!(socket.exists(), "no socket at {}", socket.display());
     assert_eq!(probe(&socket, me, PROBE_BUDGET), Probe::Answers);
+    // #189: while run --agent holds the inbox, another command says so (with its code),
+    // not that the agent's socket is out of place.
+    let out = alice
+        .command(&["--json", "--non-interactive", "pair", "invite"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    let failure: serde_json::Value = serde_json::from_str(err.trim()).unwrap();
+    assert_eq!(failure["code"], "store-in-use", "{err}");
+    assert!(
+        failure["error"]
+            .as_str()
+            .unwrap()
+            .contains("run is using this inbox"),
+        "{err}"
+    );
+    assert!(!err.contains("inbox.sock"), "{err}");
     a.type_line("quit");
     let status = wait_exit(&mut a.child, "alice's run");
     assert!(status.success(), "alice's run ended with {status}");
