@@ -168,9 +168,11 @@ card changes and comes back for review.
 
 The console shows its prompt before its admin module has loaded: a command typed at once can
 make the relay panic ("Admin module is not loaded", shown on the rehearsal server, about one
-time in three). So a console counts as ready only once a harmless probe (`users list-users`)
-answers; one that is not ready is ended and a fresh one started after a longer wait, up to five
-times, and any answer carrying that panic is refused, never parsed.
+time in three). So a console counts as ready only once a harmless, read-only probe (`users list-users`)
+answers with the relay's own success line (`Found N local user account(s):`). A console that
+panics is ended and a fresh one started after a longer wait, up to five times; any other answer
+(an error, nothing, anything unrecognized) refuses before any change, and no admin change is
+ever retried. Every failed attempt ends its console and everything it started.
 
 `invite`, `uninvite`, `invites`, `accounts` and `disable` make the relay unavailable for a few
 seconds each.

@@ -640,16 +640,26 @@ class Console:
         once a harmless probe answers; a console that is not is ended, and a fresh one started
         after a longer wait, a few times, then the command refuses."""
         for attempt in range(1, attempts + 1):
-            self._start(config, as_user, binary, startup)
-            time.sleep(0.5 * attempt)
             try:
-                self.command(self.PROBE)
-                return
+                self._start(config, as_user, binary, startup)
+                time.sleep(0.5 * attempt)
+                answer = self.command(self.PROBE)
             except NotReady:
+                self.kill()  # only the read-only probe is ever retried
+                continue
+            except BaseException:
+                self.kill()  # any other failure, an interruption included: nothing left behind
+                raise
+            if not self.PROBE_OK.search(answer):
                 self.kill()
+                raise Stop("the relay's console did not answer its read-only probe as expected: "
+                           "refused before any change")
+            return
         raise Stop("the relay's console never became ready (its admin module did not load)")
 
     PROBE = "users list-users"
+    # The pinned relay's own answer to the probe, zero accounts included.
+    PROBE_OK = re.compile(r"^Found \d+ local user account\(s\):", re.M)
 
     def _start(self, config: str, as_user: str, binary: str | None, startup: float) -> None:
         self._done = False

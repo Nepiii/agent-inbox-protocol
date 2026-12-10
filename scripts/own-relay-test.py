@@ -796,6 +796,44 @@ class Faults(unittest.TestCase):
         c.kill()
         self.assert_group_gone(6013, fake)
 
+    def test_a_console_that_answers_the_probe_wrongly_is_refused(self):
+        for label, answer in (("unknown command", "unknown command"), ("empty", ""), ("other text", "Usage: admin")):
+            with self.subTest(label):
+                marker = 6020 + len(label)
+                fake = self.synthetic_console(
+                    f"printf 'uwu> '; read line; printf '{answer}\\r\\nuwu> '; while read line; do printf 'MUTATED\\r\\nuwu> '; done", marker)
+                with self.assertRaises(r.Stop) as cm:
+                    r.Console("/dev/null", as_user=None, binary=fake, startup=10)
+                self.assertIn("read-only probe", str(cm.exception))
+                self.assert_group_gone(marker, fake)
+
+    def test_a_failure_during_the_probe_leaves_nothing(self):
+        fake = self.synthetic_console("printf 'uwu> '; read line; sleep 600", 6030)
+        orig_write = r.os.write
+        fds = []
+
+        def failing_write(fd, data):
+            fds.append(fd)
+            raise OSError(5, "injected write error")
+        r.os.write = failing_write
+        self.addCleanup(setattr, r.os, "write", orig_write)
+        with self.assertRaises(OSError):
+            r.Console("/dev/null", as_user=None, binary=fake, startup=10)
+        r.os.write = orig_write
+        with self.assertRaises(OSError):
+            os.fstat(fds[0])  # the console's terminal was closed
+        self.assert_group_gone(6030, fake)
+
+    def test_an_interruption_during_the_wait_leaves_nothing(self):
+        fake = self.synthetic_console("printf 'uwu> '; read line; sleep 600", 6031)
+        orig = r.time.sleep
+        r.time.sleep = lambda n: (_ for _ in ()).throw(KeyboardInterrupt())
+        self.addCleanup(setattr, r.time, "sleep", orig)
+        with self.assertRaises(KeyboardInterrupt):
+            r.Console("/dev/null", as_user=None, binary=fake, startup=10)
+        r.time.sleep = orig
+        self.assert_group_gone(6031, fake)
+
     def test_a_console_that_is_never_ready_refuses(self):
         panic = "printf 'uwu> '; read line; printf '\\r\\nthread panicked: Admin module is not loaded\\r\\n'; sleep 600"
         fake = self.synthetic_console(panic, 6014)
