@@ -1180,6 +1180,9 @@ struct Challenge {
     completed: Vec<String>,
     /// A Matrix error code given with the challenge, if it is one.
     errcode: Option<String>,
+    /// Whether the answer carried any error at all (`errcode` or `error`, whatever their
+    /// form): a challenge with an error is never clean, even if its code was not kept.
+    has_error: bool,
 }
 
 fn read_challenge(body: &Value) -> Option<Challenge> {
@@ -1210,11 +1213,13 @@ fn read_challenge(body: &Value) -> Option<Challenge> {
         .as_str()
         .filter(|c| c.len() <= 64 && c.bytes().all(|b| b.is_ascii_uppercase() || b == b'_'))
         .map(str::to_owned);
+    let has_error = !body["errcode"].is_null() || !body["error"].is_null();
     Some(Challenge {
         session,
         flows,
         completed,
         errcode,
+        has_error,
     })
 }
 
@@ -1457,10 +1462,7 @@ async fn register_account(
             }
             // The invitation's stage completed: the dummy stage follows only on a clean
             // challenge. An error beside the completed stage contradicts it.
-            if !then_dummy
-                || next.errcode.is_some()
-                || next.completed.iter().any(|s| s == DUMMY_STAGE)
-            {
+            if !then_dummy || next.has_error || next.completed.iter().any(|s| s == DUMMY_STAGE) {
                 return Err(registration_uncertain());
             }
             anonymous
@@ -7926,6 +7928,39 @@ approve 1
                 1,
             ),
             (
+                "token completed beside a discarded error code, before the dummy stage",
+                vec![
+                    (401, token_flow(json!([TOKEN_STAGE, DUMMY_STAGE]))),
+                    free(),
+                    (
+                        401,
+                        json!({ "flows": [{ "stages": [TOKEN_STAGE, DUMMY_STAGE] }], "completed": [TOKEN_STAGE], "session": SYNTHETIC_SESSION, "errcode": "com.example.synthetic_error" }),
+                    ),
+                    // Answered if a dummy request were sent: it must not be.
+                    made(),
+                ],
+                Some(SYNTHETIC_TOKEN),
+                "other",
+                3,
+                1,
+            ),
+            (
+                "token completed beside an error with no code, before the dummy stage",
+                vec![
+                    (401, token_flow(json!([TOKEN_STAGE, DUMMY_STAGE]))),
+                    free(),
+                    (
+                        401,
+                        json!({ "flows": [{ "stages": [TOKEN_STAGE, DUMMY_STAGE] }], "completed": [TOKEN_STAGE], "session": SYNTHETIC_SESSION, "error": "synthetic text that is never shown" }),
+                    ),
+                    made(),
+                ],
+                Some(SYNTHETIC_TOKEN),
+                "other",
+                3,
+                1,
+            ),
+            (
                 "token completed beside an error, before the dummy stage",
                 vec![
                     (401, token_flow(json!([TOKEN_STAGE, DUMMY_STAGE]))),
@@ -8017,6 +8052,11 @@ approve 1
                         !text.contains("opaqueSyntheticSessionShapedValue0001"),
                         "{case}: {text}"
                     );
+                    assert!(
+                        !text.contains("synthetic text that is never shown")
+                            && !text.contains("com.example.synthetic_error"),
+                        "{case}: {text}"
+                    );
                     if [
                         "dropped after the token",
                         "changed session",
@@ -8024,6 +8064,8 @@ approve 1
                         "a rate limit on the token's stage",
                         "a generic M_UNAUTHORIZED on the token's stage",
                         "token completed beside an error, before the dummy stage",
+                        "token completed beside a discarded error code, before the dummy stage",
+                        "token completed beside an error with no code, before the dummy stage",
                     ]
                     .contains(&case)
                     {
