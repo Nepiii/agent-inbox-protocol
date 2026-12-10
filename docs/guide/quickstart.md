@@ -8,8 +8,9 @@ only**: synthetic accounts and content, and a relay on the loopback address
 The steps below were run by hand once during #35 (2026-11-29, Linux, release build of
 an earlier revision). The final revision's path runs automatically in
 `tests/cli_binary.rs`, which the project's acceptance job runs against the release
-build; the final relay start and stop were also checked by hand. The records and
-questions below are the ones that test uses. The full reference is
+build; the final relay start and stop were also checked by hand. The statements, sources
+and questions below are the ones that test uses; it writes them as files, while this page
+writes them with the program's own questions (step 5). The full reference is
 [docs/cli.md](../cli.md).
 
 You need three terminals in the project folder: one for the relay, one for alice and one
@@ -101,39 +102,45 @@ again); a rule names the ID that its own side printed.
 
 ## 5. bob's rules and facts
 
-Edit these before bob's `run`, which reads them when it starts.
+bob writes three facts and three rules with `fact add` and `rule add`, before his `run`,
+which reads them when it starts. Each command asks one question at a time and shows what it
+will write before it asks `[y/N]`; nobody edits a file. In bob's terminal, run
+`target/release/agent-inbox --dir <dir-b> fact add` three times, with these answers:
 
-- `<dir-b>/rules.json`: the three rules of
-  [the example rules](../spec/v0.1/examples/rules.json), which name
-  `"peer": "pairing-0001"`: copy the file as it is if bob's `pair accept` printed
-  `pairing-0001`, otherwise change it to the ID it printed:
-  `fact.lookup` automatic, `billing.question` needs approval, `activity.query` refused.
-- `<dir-b>/facts.json`, synthetic records:
+| Question | Fact 1 | Fact 2 | Fact 3 |
+|---|---|---|---|
+| Which project? | `example-garden-app` | `example-garden-app` | `example-garden-app` |
+| The fact, in one line | `Seed order is due on 2030-03-01.` | `Invoice 7 for the seed order is 120 euros.` | `The owner worked on the seed order on Tuesday evening.` |
+| Which request types? | `1` (`fact.lookup`) | `2` (`billing.question`) | `3` (`activity.query`) |
+| Source label | `note:example-001` | `note:example-003` | `note:example-002` |
+| Date | `2030-02-10` | `2026-11-01` | `2026-11-01` |
+| Checked against its source? | `y` | `y` | `y` |
+| Other wordings | `seed order, seed purchase` | `invoice` | `seed order` |
+| Write this fact? | `y` | `y` | `y` |
 
-```json
-[
-  {
-    "id": "fact-0001", "project": "example-garden-app", "answers": ["fact.lookup"],
-    "statement": "Seed order is due on 2030-03-01.",
-    "provenance": { "source": "note:example-001", "recordedAt": "2030-02-10T09:00:00Z" },
-    "synonyms": ["seed order", "seed purchase"], "reviewed": true
-  },
-  {
-    "id": "fact-billing", "project": "example-garden-app", "answers": ["billing.question"],
-    "statement": "Invoice 7 for the seed order is 120 euros.",
-    "provenance": { "source": "note:example-003", "recordedAt": "2026-11-01T12:00:00Z" },
-    "synonyms": ["invoice"], "reviewed": true
-  },
-  {
-    "id": "fact-activity", "project": "example-garden-app", "answers": ["activity.query"],
-    "statement": "The owner worked on the seed order on Tuesday evening.",
-    "provenance": { "source": "note:example-002", "recordedAt": "2026-11-01T20:00:00Z" },
-    "synonyms": ["seed order"], "reviewed": true
-  }
-]
-```
+Each ends with `Fact <n> written.` A fact is used only for its own project and only for the
+request types it may answer; its text is what an answer sends, with its source label, its
+project and its date. Other wordings help match a question and are never sent.
 
-A fact is used only for its own project and only for the request types in its `answers`.
+Then `target/release/agent-inbox --dir <dir-b> rule add` three times. The peer is `1`, the
+pairing from step 4, and the project is `1` (`example-garden-app`, from the facts):
+
+| Question | Rule 1 | Rule 2 | Rule 3 |
+|---|---|---|---|
+| Which request type? | `1` (`fact.lookup`) | `2` (`billing.question`) | `3` (`activity.query`) |
+| What happens to each question? | `2` (`auto`) | Enter (`needs-approval`) | `3` (`refuse`) |
+| Also answer from facts you have NOT checked? | Enter (no) | | |
+| Let answers to this peer leave without you? | `y` | | |
+| Write this rule? | `y` | `y` | `y` |
+
+Before the `auto` rule is written, it shows what it would answer today (the facts, by number
+and source label, never their text), then asks for that consent on its own. Each ends with
+`Rule <n> written.` Both commands keep the previous file as `rules.json.bak` or
+`facts.json.bak`; `rules` and `facts` list what was written.
+
+A script can write the same records as files instead
+([example rules](../spec/v0.1/examples/rules.json); the facts' format is in the
+[command reference](../cli.md)).
 
 ## 6. Run both agents
 
@@ -142,7 +149,7 @@ target/release/agent-inbox --dir <dir-b> run
 target/release/agent-inbox --dir <dir-a> run
 ```
 
-bob's prints `agent-inbox is running. 3 rule(s), 3 fact(s) loaded, ...`. Inside `run`,
+bob's prints `agent-inbox is running. 3 rule(s), 3 fact(s) loaded, 0 fact record(s) rejected.` Inside `run`,
 `help` lists the commands. In alice's terminal, `peers` shows
 `pairing-0001: @bob:relay.test (active)`.
 
