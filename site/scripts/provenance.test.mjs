@@ -111,13 +111,17 @@ test('sharp and its @img packages are not installed: nothing in the build can lo
   assert.equal(control.status, 0, control.stderr);
 });
 
-test('the sharp guard, a second line, refuses the name by require and by import', async () => {
+test('the build guard, a second line, refuses sharp and svgo\'s chain by require and by import', async () => {
   const { spawnSync } = await import('node:child_process');
   const guard = new URL('./forbid-sharp.mjs', import.meta.url).pathname;
-  for (const code of ["require('sharp')", "import('sharp').then(() => process.exit(0), e => { console.error(e.message); process.exit(1); })"]) {
-    const run = spawnSync(process.execPath, ['--import', guard, '-e', code], { cwd: new URL('..', import.meta.url).pathname, encoding: 'utf8' });
-    assert.notEqual(run.status, 0, code);
-    assert.match(run.stderr, /forbid-sharp: the build tried to load "sharp"/, code);
+  // svgo, css-select and css-what are in the lock (astro depends on svgo) but never loaded:
+  // the site configures no SVG optimiser.
+  for (const name of ['sharp', 'svgo', 'css-select', 'css-what', 'css-what/package.json']) {
+    for (const code of [`require('${name}')`, `import('${name}').then(() => process.exit(0), e => { console.error(e.message); process.exit(1); })`]) {
+      const run = spawnSync(process.execPath, ['--import', guard, '-e', code], { cwd: new URL('..', import.meta.url).pathname, encoding: 'utf8' });
+      assert.notEqual(run.status, 0, code);
+      assert.match(run.stderr, new RegExp(`forbid-sharp: the build tried to load "${name}"`), code);
+    }
   }
   // control: the guard lets an installed package load
   const ok = spawnSync(process.execPath, ['--import', guard, '-e', "require('three')"], { cwd: new URL('..', import.meta.url).pathname, encoding: 'utf8' });

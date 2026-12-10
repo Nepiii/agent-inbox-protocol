@@ -82,11 +82,14 @@ class ToolFailure(Exception):
 
 
 class Options:
-    def __init__(self, root, tools_dir, osv_offline_db=None, allowed_licences=None, npm_registry=None):
+    def __init__(self, root, tools_dir, osv_offline_db=None, allowed_licences=None, npm_registry=None,
+                 advisory_exceptions=None, today=None):
         self.root = Path(root).resolve()
         self.tools_dir = Path(tools_dir).resolve()
         self.osv_offline_db = Path(osv_offline_db).resolve() if osv_offline_db else None
         self.allowed_licences = allowed_licences  # test override; None = read policy file
+        self.advisory_exceptions = advisory_exceptions  # test override; None = read policy file
+        self.today = today or dt.datetime.now(dt.timezone.utc).date()  # test override
         # Tests only: a local registry on 127.0.0.1 serving synthetic tarballs.
         self.npm_registry = npm_registry or NPM_REGISTRY
         self.npm_keep_dir = None  # set by install_npm: where verified tarball bytes are kept
@@ -166,6 +169,8 @@ def load_policy(opts):
         overrides = policy["python_licence_overrides"]
         npm_build_only = policy["npm_build_only_packages"]
         npm_not_installed = policy["npm_not_installed"]
+        advisory_exceptions = check_advisory_exceptions(
+            policy["advisory_exceptions"] if opts.advisory_exceptions is None else opts.advisory_exceptions)
         for group in (allowed, unmodified_only, recognised, exceptions):
             assert isinstance(group, list) and all(isinstance(x, str) for x in group)
         assert allowed and isinstance(overrides, dict)
@@ -207,7 +212,47 @@ def load_policy(opts):
     return {"allowed": general, "recognised": known | crates_only,
             "crates_allowed": general | crates_only, "crates_recognised": known,
             "unmodified_only": crates_only, "exceptions": set(exceptions), "overrides": overrides,
-            "npm_build_only": npm_extra, "npm_not_installed": frozenset(npm_not_installed)}
+            "npm_build_only": npm_extra, "npm_not_installed": frozenset(npm_not_installed),
+            "advisory_exceptions": advisory_exceptions}
+
+
+ADVISORY_ID_RE = re.compile(r"GHSA(-[23456789cfghjmpqrvwx]{4}){3}")
+EXCEPTION_KEYS = {"ecosystem", "name", "version", "ids", "granted", "expires", "reason", "tracking",
+                  "upstream_unchanged"}
+EXCEPTION_MAX_DAYS = 31
+
+
+def check_advisory_exceptions(entries):
+    """Reviewed, expiring advisory exceptions: each names one npm package at one exact
+    version, exact advisory identifiers, a grant date and an expiry at most 31 days later,
+    and the upstream dependency ranges whose change ends it. Anything else fails."""
+    assert isinstance(entries, list), "advisory_exceptions must be a list"
+    out, seen = [], set()
+    for e in entries:
+        assert isinstance(e, dict) and set(e) == EXCEPTION_KEYS, "an advisory exception has exactly its keys"
+        assert e["ecosystem"] == "npm", "advisory exceptions are for npm packages only"
+        assert isinstance(e["name"], str) and NPM_NAME_RE.fullmatch(e["name"]), "not an exact npm name"
+        assert isinstance(e["version"], str) and re.fullmatch(r"\d+\.\d+\.\d+", e["version"]), "not an exact version"
+        ids = e["ids"]
+        assert isinstance(ids, list) and ids and len(set(ids)) == len(ids), "ids: a non-empty list, no repeats"
+        assert all(isinstance(i, str) and ADVISORY_ID_RE.fullmatch(i) for i in ids), "ids must be GHSA identifiers"
+        granted = dt.date.fromisoformat(e["granted"])
+        expires = dt.date.fromisoformat(e["expires"])
+        assert 0 < (expires - granted).days <= EXCEPTION_MAX_DAYS, f"an exception lasts at most {EXCEPTION_MAX_DAYS} days"
+        assert isinstance(e["reason"], str) and e["reason"].strip(), "a reason is required"
+        assert isinstance(e["tracking"], str) and e["tracking"].startswith(
+            "https://github.com/Nepiii/agent-inbox-protocol/issues/"), "a tracking issue is required"
+        watch = e["upstream_unchanged"]
+        assert isinstance(watch, list) and watch, "upstream_unchanged: a non-empty list"
+        for w in watch:
+            assert isinstance(w, dict) and set(w) == {"package", "dependency", "range"}
+            assert NPM_NAME_RE.fullmatch(w["package"]) and NPM_NAME_RE.fullmatch(w["dependency"])
+            assert isinstance(w["range"], str) and w["range"]
+        key = (e["ecosystem"], e["name"], e["version"])
+        assert key not in seen, "one exception per package version"
+        seen.add(key)
+        out.append({**e, "ids": frozenset(ids), "granted": granted, "expires": expires})
+    return out
 
 
 def npm_licence_allowed(name, licence, policy):
@@ -1153,6 +1198,64 @@ def verify_scan(output, expected, returncode):
     return advisories
 
 
+def scan_matches(output):
+    """The scanner's matches, as (ecosystem, name, version, advisory ids), after verify_scan."""
+    found = []
+    for result in output.get("results", []):
+        for entry in result.get("packages", []):
+            pkg = entry.get("package", {})
+            ids = {v.get("id", "?") for v in entry.get("vulnerabilities", [])}
+            if ids:
+                found.append((pkg.get("ecosystem", ""), pkg.get("name", ""), pkg.get("version", ""), ids))
+    return found
+
+
+def upstream_moved(opts, watch):
+    """True if any watched package's latest release now declares another range for the
+    dependency (read from the registry; a failed read is a tool failure, never a pass)."""
+    for w in watch:
+        url = f"{opts.npm_registry}{urllib.parse.quote(w['package'], safe='@')}/latest"
+        try:
+            meta = json.loads(npm_get(opts, url))
+            declared = meta.get("dependencies", {}).get(w["dependency"])
+        except (ValueError, AttributeError) as exc:
+            raise ToolFailure(f"unreadable registry metadata for {w['package']}") from exc
+        if declared != w["range"]:
+            return w
+    return None
+
+
+def apply_exceptions(opts, matches, inventory):
+    """Advisories left after the policy's exceptions. An exception covers only its exact
+    package version and identifiers. It fails once expired, once its package is locked at
+    another version (the lock moved: remove it), and once a watched upstream range changes
+    (a fix can now be locked: do that and remove it)."""
+    policy = load_policy(opts)
+    remaining = []
+    for e in policy["advisory_exceptions"]:
+        locked = {v for eco, n, v in inventory if eco == e["ecosystem"] and n == e["name"]}
+        if locked and e["version"] not in locked:
+            raise Finding(f"the advisory exception for {e['name']} {e['version']} no longer matches the lock: remove it")
+    for eco, name, version, ids in matches:
+        e = next((x for x in policy["advisory_exceptions"]
+                  if (x["ecosystem"], x["name"], x["version"]) == (eco, name, version)), None)
+        covered = ids & e["ids"] if e else set()
+        if covered:
+            if opts.today > e["expires"]:
+                raise Finding(f"the advisory exception for {name} {version} expired on {e['expires']}: "
+                              f"{', '.join(sorted(ids))}")
+            moved = upstream_moved(opts, e["upstream_unchanged"])
+            if moved:
+                raise Finding(f"the advisory exception for {name} {version} has ended: {moved['package']}'s latest "
+                              f"release changed its {moved['dependency']} range; lock the fix and remove the exception")
+            print(f"dependency audit: {name} {version}: {', '.join(sorted(covered))} accepted by the reviewed "
+                  f"exception until {e['expires']} ({e['tracking']})")
+        left = sorted(ids - covered)
+        if left:
+            remaining.append(f"{name} {version}: {', '.join(left)}")
+    return remaining
+
+
 def osv_scan(opts, rust_inventory, python_inventory, npm_inventory=None):
     ensure_tool(opts, "osv_scanner")
     config = SCRIPTS.parent / NO_EXCEPTIONS_CONFIG
@@ -1193,10 +1296,12 @@ def osv_scan(opts, rust_inventory, python_inventory, npm_inventory=None):
         except (OSError, ValueError) as exc:
             raise ToolFailure(f"unreadable OSV-Scanner report: {exc}") from exc
     advisories = verify_scan(output, expected, res.returncode)
-    if advisories:
-        raise Finding("known advisories match locked dependencies: " + "; ".join(advisories))
+    remaining = apply_exceptions(opts, scan_matches(output) if advisories else [], set().union(*expected.values()))
+    if remaining:
+        raise Finding("known advisories match locked dependencies: " + "; ".join(remaining))
     total = sum(len(p) for p in expected.values())
-    print(f"dependency audit: OSV scan of {total} package(s) in {len(expected)} lockfile(s): no advisories")
+    print(f"dependency audit: OSV scan of {total} package(s) in {len(expected)} lockfile(s): "
+          + ("no advisories outside the reviewed exceptions" if advisories else "no advisories"))
 
 
 # ---------------------------------------------------------------------- main

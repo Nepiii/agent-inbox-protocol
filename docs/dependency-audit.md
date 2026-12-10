@@ -191,11 +191,36 @@ Apache-2.0. `BSD-1-Clause` on its own is refused.
 
 ## Exceptions
 
-There are none: no ignored advisories and no scanner configuration.
-`scripts/osv-scanner-no-exceptions.toml` is deliberately empty and any other
-scanner or source-override configuration in the tree fails the gate. An exception
-needs its own reviewed policy change with an exact advisory, package and version
-scope, a rationale, an owner and an expiry.
+The scanner has no configuration: `scripts/osv-scanner-no-exceptions.toml` is
+deliberately empty and any other scanner or source-override configuration in the
+tree fails the gate, so the scanner always reports every match. An exception is a
+reviewed entry in `advisory_exceptions` in `scripts/dependency-policy.json`, applied
+by the audit to the scanner's report. Each entry has:
+- one npm package at one exact version, and exact GHSA identifiers;
+- a grant date, and an expiry at most 31 days later;
+- a reason and a tracking issue;
+- the upstream dependency ranges whose change ends it (`upstream_unchanged`).
+
+Only those identifiers for that package version are accepted; every other match
+still fails. The audit fails again:
+- once the expiry has passed;
+- once the package is locked at another version (the entry must then be removed);
+- once the latest release of a watched upstream package declares another range,
+  read from the registry while the exception is in use (a failed read fails the
+  gate). A fix can then be locked.
+
+The run names each accepted advisory, its expiry and its tracking issue.
+
+### css-what 7.0.0 (until 2027-01-09)
+
+GHSA-2xp8-p559-r942, GHSA-4x64-245j-54h4 and GHSA-9j36-46c5-8qff match css-what
+7.0.0, fixed in 8.1.0. It is locked only through astro → svgo 4.1.0 (svgo's
+newest release), which requires css-what ^7.0.0 and css-select ^6.0.0, so the lock
+cannot move. The site's build never loads it: astro imports svgo only for its
+opt-in SVG optimiser, which the site does not configure, and the site's SVGs are
+read raw. `site/scripts/forbid-sharp.mjs` fails the build if svgo, css-select or
+css-what is loaded, by `require` or by `import`. Tracking:
+[#185](https://github.com/Nepiii/agent-inbox-protocol/issues/185).
 
 ## Tools
 

@@ -742,6 +742,7 @@ import base64  # noqa: E402
 import hashlib  # noqa: E402
 import http.server  # noqa: E402
 import io  # noqa: E402
+import contextlib  # noqa: E402
 import tarfile  # noqa: E402
 import socket  # noqa: E402
 import struct  # noqa: E402
@@ -768,6 +769,19 @@ def npm_tarball(name, version, licence="MIT", extra=None, members=None):
 
 def sri(data):
     return "sha512-" + base64.b64encode(hashlib.sha512(data).digest()).decode()
+
+
+GHSA_1, GHSA_2 = "GHSA-2222-3333-4444", "GHSA-5555-6666-7777"
+
+
+def exception(**changes):
+    """A synthetic advisory exception for aip-c 1.2.3, as dependency-policy.json holds them."""
+    entry = {"ecosystem": "npm", "name": "aip-c", "version": "1.2.3", "ids": [GHSA_1, GHSA_2],
+             "granted": "2026-12-10", "expires": "2027-01-09", "reason": "synthetic",
+             "tracking": "https://github.com/Nepiii/agent-inbox-protocol/issues/1",
+             "upstream_unchanged": [{"package": "aip-a", "dependency": "aip-c", "range": "^1.0.0"}]}
+    entry.update(changes)
+    return entry
 
 
 class _Registry(http.server.BaseHTTPRequestHandler):
@@ -828,6 +842,7 @@ class NpmGateTest(unittest.TestCase):
         cls.registry = f"http://127.0.0.1:{cls.server.server_address[1]}/"
         cls.db_clean = cls.npm_db("clean", "aip-synthetic-unrelated")
         cls.db_match = cls.npm_db("match", "aip-c")
+        cls.db_ghsa = cls.npm_db("ghsa", "aip-c", ids=(GHSA_1, GHSA_2))
 
     @classmethod
     def tearDownClass(cls):
@@ -836,13 +851,14 @@ class NpmGateTest(unittest.TestCase):
         shutil.rmtree(cls.base, ignore_errors=True)
 
     @classmethod
-    def npm_db(cls, label, name):
+    def npm_db(cls, label, name, ids=("AIP-SYNTHETIC-0003",)):
         root = cls.base / f"db-{label}"
         (root / "osv-scalibr" / "npm").mkdir(parents=True)
         with zipfile.ZipFile(root / "osv-scalibr" / "npm" / "all.zip", "w") as archive:
-            record = advisory("AIP-SYNTHETIC-0003", "npm", name)
-            record["affected"][0]["ranges"][0]["type"] = "SEMVER"
-            archive.writestr("AIP-SYNTHETIC-0003.json", json.dumps(record))
+            for ident in ids:
+                record = advisory(ident, "npm", name)
+                record["affected"][0]["ranges"][0]["type"] = "SEMVER"
+                archive.writestr(f"{ident}.json", json.dumps(record))
         return root
 
     def publish(self, name, version, data):
@@ -1150,6 +1166,93 @@ class NpmGateTest(unittest.TestCase):
                     da.load_policy(da.Options(self.base, self.tools))
         finally:
             path.write_text(original)
+
+    # --- reviewed, expiring advisory exceptions
+    def gate_ex(self, exceptions, db=None, today=dt.date(2026, 12, 10), latest=None, lock_version=None):
+        manifest, lock = self.graph()
+        if lock_version:
+            data = npm_tarball("aip-c", lock_version)
+            lock["packages"]["node_modules/aip-c"].update(
+                version=lock_version, resolved=self.publish("aip-c", lock_version, data), integrity=sri(data))
+        _Registry.files.pop("/aip-a/latest", None)
+        if latest is not None:
+            _Registry.files["/aip-a/latest"] = json.dumps({"dependencies": {"aip-c": latest}}).encode()
+        root = GateTest.repo(self, self.files(manifest, lock))
+        opts = da.Options(root, self.tools, osv_offline_db=db or self.db_ghsa, npm_registry=self.registry,
+                          advisory_exceptions=exceptions, today=today)
+        out = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(out):
+                da.audit(opts)
+        except da.Finding as exc:
+            return 1, str(exc), out.getvalue()
+        except da.ToolFailure as exc:
+            return 2, str(exc), out.getvalue()
+        return 0, "", out.getvalue()
+
+    def test_an_exception_accepts_exactly_its_identifiers(self):
+        code, message, out = self.gate_ex([exception()], latest="^1.0.0")
+        self.assertEqual(code, 0, message)
+        self.assertIn(f"aip-c 1.2.3: {GHSA_1}, {GHSA_2} accepted by the reviewed exception until 2027-01-09", out)
+        code, message, _ = self.gate_ex([exception(ids=[GHSA_1])], latest="^1.0.0")
+        self.assertEqual(code, 1, message)
+        self.assertIn(f"aip-c 1.2.3: {GHSA_2}", message)
+        self.assertNotIn(GHSA_1, message)
+        # Without the exception both fail, as before.
+        code, message, _ = self.gate_ex([])
+        self.assertEqual(code, 1, message)
+        self.assertIn(f"aip-c 1.2.3: {GHSA_1}, {GHSA_2}", message)
+
+    def test_an_exception_for_another_package_or_version_covers_nothing(self):
+        code, message, _ = self.gate_ex([exception(name="aip-a", version="1.0.0")], latest="^1.0.0")
+        self.assertEqual(code, 1, message)
+        self.assertIn(f"aip-c 1.2.3: {GHSA_1}, {GHSA_2}", message)
+
+    def test_an_expired_exception_fails(self):
+        code, message, _ = self.gate_ex([exception()], latest="^1.0.0", today=dt.date(2027, 1, 10))
+        self.assertEqual(code, 1, message)
+        self.assertIn("expired on 2027-01-09", message)
+        code, message, _ = self.gate_ex([exception()], latest="^1.0.0", today=dt.date(2027, 1, 9))
+        self.assertEqual(code, 0, message)
+
+    def test_an_upstream_range_change_ends_the_exception(self):
+        code, message, _ = self.gate_ex([exception()], latest="^2.0.0")
+        self.assertEqual(code, 1, message)
+        self.assertIn("has ended: aip-a's latest release changed its aip-c range", message)
+        self.assertNotIn("^2.0.0", message)
+        code, message, _ = self.gate_ex([exception()], latest=None)  # unreadable: never a pass
+        self.assertEqual(code, 2, message)
+
+    def test_an_exception_for_a_version_no_longer_locked_fails(self):
+        code, message, _ = self.gate_ex([exception()], db=self.db_clean, lock_version="1.2.4")
+        self.assertEqual(code, 1, message)
+        self.assertIn("no longer matches the lock: remove it", message)
+
+    def test_exception_entries_are_checked(self):
+        bad = {
+            "a long expiry": exception(expires="2027-01-12"),
+            "an expiry before the grant": exception(expires="2026-12-01"),
+            "another identifier form": exception(ids=["AIP-SYNTHETIC-0003"]),
+            "no identifiers": exception(ids=[]),
+            "a repeated identifier": exception(ids=[GHSA_1, GHSA_1]),
+            "another ecosystem": exception(ecosystem="PyPI"),
+            "a version range": exception(version="^1.2.3"),
+            "an extra key": {**exception(), "owner": "x"},
+            "no reason": exception(reason=" "),
+            "no tracking issue": exception(tracking="https://example.com/1"),
+            "no upstream watch": exception(upstream_unchanged=[]),
+        }
+        for label, entry in bad.items():
+            with self.subTest(label):
+                with self.assertRaises(da.ToolFailure):
+                    da.load_policy(da.Options(self.base, self.tools, advisory_exceptions=[entry]))
+        with self.assertRaises(da.ToolFailure):
+            da.load_policy(da.Options(self.base, self.tools, advisory_exceptions=[exception(), exception()]))
+
+    def test_the_reviewed_policy_exceptions_are_well_formed(self):
+        policy = da.load_policy(da.Options(self.base, self.tools))
+        for e in policy["advisory_exceptions"]:
+            self.assertLessEqual((e["expires"] - e["granted"]).days, 31)
 
     def test_advisory_match_and_inventory(self):
         self.expect(1, "aip-c 1.2.3: AIP-SYNTHETIC-0003", self.files(*self.graph()), db=self.db_match)
