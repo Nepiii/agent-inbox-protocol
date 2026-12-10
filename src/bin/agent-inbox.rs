@@ -435,6 +435,20 @@ async fn command(args: &[String], secrets: EnvOrTerminal) -> Result<(), Failure>
                 println!("{line}");
             }
         }
+        Invocation::TemplateAdd => {
+            agent_inbox::guided::require_terminal("template add")?;
+            agent_inbox::guided::template_add(&dir, &mut cli::TerminalSetup)?;
+        }
+        Invocation::TemplateRemove(n) => {
+            agent_inbox::guided::require_terminal("template remove")?;
+            agent_inbox::guided::template_remove(&dir, &n, &mut cli::TerminalSetup)?;
+        }
+        Invocation::Templates => {
+            agent_inbox::guided::require_terminal_output("templates")?;
+            for line in agent_inbox::guided::list_templates(&dir)? {
+                println!("{line}");
+            }
+        }
         Invocation::Status => {
             let cwd = std::env::current_dir()?;
             let inbox = cli::printed_folder(&dir, &cwd);

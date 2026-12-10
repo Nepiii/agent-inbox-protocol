@@ -1,4 +1,4 @@
-//! Decision 007 with the built program: `rule add` and `fact add` at a real pseudo-terminal
+//! Decision 007 with the built program: `rule add`, `fact add` and `template add` at a real pseudo-terminal
 //! on a paired inbox, the listings, `run` loading what was written, and the refusals
 //! (no terminal, `--json`, `--non-interactive`, `run` holding the inbox). Synthetic data
 //! only.
@@ -285,15 +285,66 @@ fn rules_and_facts_are_written_by_answering_and_run_loads_them() {
     }
 
     // run loads exactly what was written; while it runs, the commands refuse.
-    let mut b: Running = bob.run();
+    // A template for Bob's agent, at the terminal.
+    let screen = at_terminal(
+        &bob.dir,
+        &["template", "add"],
+        &[
+            "Its ID",
+            "order-due",
+            "Number: ",
+            "1",
+            "Which project?",
+            "1",
+            "Question: ",
+            "When is order {order_ref} due?",
+            "Number: ",
+            "4",
+            "longest length",
+            "12",
+            "stay valid",
+            "",
+            "Write this template?",
+            "y",
+        ],
+    );
+    assert!(screen.contains("EXIT 0"), "{screen}");
+    assert!(
+        screen.contains("The peer reads, for example: When is order REF-0042 due?"),
+        "{screen}"
+    );
+    let listed = at_terminal(&bob.dir, &["templates"], &[]);
+    assert!(
+        listed.contains("template 1: order-due, fact.lookup about project \"example-garden-app\": When is order <order_ref> due?"),
+        "{listed}"
+    );
+
+    let mut b = Running::start_on_terminal(bob.command(&["run", "--agent"]));
+    b.wait_for(0, "(1 template(s), 0 template record(s) rejected)");
     b.wait_for(0, "1 rule(s), 1 fact(s) loaded, 0 fact record(s) rejected.");
-    for args in [&["rule", "add"][..], &["rules"], &["facts"]] {
+    for args in [
+        &["rule", "add"][..],
+        &["rules"],
+        &["facts"],
+        &["template", "add"],
+        &["templates"],
+    ] {
+        let files = ["rules.json", "facts.json", "templates.json"]
+            .map(|f| std::fs::read(bob.dir.join(f)).unwrap());
         let screen = at_terminal(&bob.dir, args, &[]);
+        // With run --agent, the store check meets the agent's socket before the lock is
+        // tried: refused either way, nothing asked or written.
         assert!(
-            screen.contains("run is using this inbox"),
+            screen.contains("run is using this inbox") || screen.contains("inbox.sock"),
             "{args:?}: {screen}"
         );
         assert!(!screen.contains("EXIT 0"), "{args:?}: {screen}");
+        assert_eq!(
+            ["rules.json", "facts.json", "templates.json"]
+                .map(|f| std::fs::read(bob.dir.join(f)).unwrap()),
+            files,
+            "{args:?}"
+        );
     }
     b.type_line("quit");
     b.wait_for(0, "agent-inbox stopped.");
