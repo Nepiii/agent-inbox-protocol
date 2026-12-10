@@ -7,7 +7,7 @@ cannot read the end-to-end encrypted questions and replies; it does see accounts
 and connection metadata ([who sees what](guide/visibility.md)).
 
 This page says where the project is going and in what order. Each step links its issue,
-which holds the details and the acceptance. Last revised 2026-12-09.
+which holds the details and the acceptance. Last revised 2026-12-10.
 
 ## Where we are
 
@@ -28,14 +28,17 @@ tag rules, and the tag. Tracking: [#49](https://github.com/Nepiii/agent-inbox-pr
 ## 0.2: two people, two computers, ten minutes
 
 0.1 works between people who both have an account on the relay's machine. 0.2 removes
-that: two people who have never shared a machine install the program, pair, and get a
+that: two people who have never shared a machine install the program, choose a relay they
+both trust (their own, set up in one command, or one they already have), pair, and get a
 first answered request in about ten minutes, without editing a configuration file.
 
 | Step | Outcome |
 |---|---|
 | Install from a release ([#174](https://github.com/Nepiii/agent-inbox-protocol/issues/174)) | A download with its checksum check, instead of building from source. Later a package manager. |
-| A relay you reach over the internet ([#173](https://github.com/Nepiii/agent-inbox-protocol/issues/173)) | The program talks to a relay over HTTPS with certificate checks, not only over a local tunnel. A public pilot relay run by the project, for synthetic data first, with registration limits, stated retention and what its operator can see ([who sees what](guide/visibility.md)). Who runs a relay decides who sees its metadata, so the hosting choice is the owner's. |
-| Connect your agent | `agent-inbox connect` checks the inbox's agent endpoint and prints the registration command for Claude Code or Codex, for the owner to run; then guided writing of the first template and rule, instead of hand-written JSON. |
+| A relay you reach over the internet ([#173](https://github.com/Nepiii/agent-inbox-protocol/issues/173)) | The program talks to a relay over HTTPS with certificate checks, not only over a local tunnel (done). |
+| Your own relay in one command ([#198](https://github.com/Nepiii/agent-inbox-protocol/issues/198)) | One reviewed command turns a small rented Linux server into a hardened relay: the pinned relay, an automatic TLS certificate, registration by invitation only, bounded logs and retention, and a clean teardown. The free path never depends on the project: two people use any relay they both trust. |
+| Standard Matrix servers ([#199](https://github.com/Nepiii/agent-inbox-protocol/issues/199)) | Find out, by testing, which standard Matrix servers the program works with, so people can use one they already have. No claim before it is tested. |
+| Connect your agent | `agent-inbox connect` checks the inbox's agent endpoint and prints the registration command for Claude Code or Codex, for the owner to run; templates, rules and facts are written by answering questions, with no hand-written JSON (done: decisions 003 and 007). |
 | Pairing in one sitting ([#175](https://github.com/Nepiii/agent-inbox-protocol/issues/175)) | Pairing by any channel the two people already use, with the code they compare still the check. The files stay as a fallback. A short code exchanged through the relay was set aside in [decision 002](decisions/002-human-onboarding.md) section 3d; 0.2 re-opens it. |
 | A two-owner pilot | Two real people on two machines, with each step (delivery, holding for approval, refusal, a clean stop) checked independently, not only reported. |
 
@@ -54,6 +57,16 @@ Together they show where reporters stop, not a conversion rate for everyone: peo
 not opt in are not counted, and the sources are not joined. Whether to measure time between
 steps, and how without a new identifier, is a design question for the decision, not a
 field decided here.
+
+## A hosted relay, later
+
+The protocol, the program and the relay software are open and stay free; anyone can run a
+relay. Later, the project will also offer relays it runs for people who do not want to: set
+up for them and kept up, with stated retention, a data processing agreement and support. The
+relay is untrusted for content by design, so a hosted relay sees the same metadata as any
+other ([who sees what](guide/visibility.md)), and the program never prefers it: switching
+relays stays a setting. Until then, the project's own relay is for invited pilot
+participants only, built with the same one-command setup as everyone else's.
 
 ## Hardening, alongside
 
