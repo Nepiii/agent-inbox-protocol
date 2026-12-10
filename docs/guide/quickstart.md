@@ -118,7 +118,9 @@ will write before it asks `[y/N]`; nobody edits a file. In bob's terminal, run
 | Other wordings | `seed order, seed purchase` | `invoice` | `seed order` |
 | Write this fact? | `y` | `y` | `y` |
 
-Each ends with `Fact <n> written.` A fact is used only for its own project and only for the
+`y` to "Checked against its source?" is right here only because these facts are made up for
+this page. For any other fact it states that you verified it against its source. Each ends
+with `Fact <n> written.` A fact is used only for its own project and only for the
 request types it may answer; its text is what an answer sends, with its source label, its
 project and its date. Other wordings help match a question and are never sent.
 
@@ -134,13 +136,20 @@ pairing from step 4, and the project is `1` (`example-garden-app`, from the fact
 | Write this rule? | `y` | `y` | `y` |
 
 Before the `auto` rule is written, it shows what it would answer today (the facts, by number
-and source label, never their text), then asks for that consent on its own. Each ends with
+and source label, never their text), then asks for that consent on its own. The consent also
+covers any fact you add later for this project and type, once marked checked: it is answered
+automatically too, without you. Enter at "NOT checked" keeps unchecked facts out of automatic
+answers. Each ends with
 `Rule <n> written.` Both commands keep the previous file as `rules.json.bak` or
 `facts.json.bak`; `rules` and `facts` list what was written.
 
-A script can write the same records as files instead
-([example rules](../spec/v0.1/examples/rules.json); the facts' format is in the
-[command reference](../cli.md)).
+A script can write the files instead; the facts' format is in the
+[command reference](../cli.md). The commands store each date as midnight UTC, so their
+records are equivalent to a script's, not byte for byte the same. The
+[example rules](../spec/v0.1/examples/rules.json) file is illustrative and is not the same
+policy: its `auto` rule has no `"requireReviewed": true`, so it would also answer from facts
+nobody checked. A script that wants the rules above must set `"requireReviewed": true` on the
+`auto` rule, as `rule add` does when you press Enter at "NOT checked".
 
 ## 6. Run both agents
 
