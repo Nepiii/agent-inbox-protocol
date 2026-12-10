@@ -12,12 +12,13 @@
 // - Retention: prune() deletes counters 24 months after their period ends.
 //
 // There is no logging anywhere in this file: no console call, no request field kept. The
-// Worker reads no IP address and no header other than Content-Length. Whatever Cloudflare
+// Worker reads no IP address and no header. Whatever Cloudflare
 // itself processes or logs is outside this code: see the gate (docs/usage-collector-gate.md).
 
 export const FORMAT = "agent-inbox-usage-1";
 export const MAX_BODY = 2048;
-export const VERSION_RE = /^(?:(?:0|[1-9][0-9]{0,3})\.(?:0|[1-9][0-9]{0,3})\.(?:0|[1-9][0-9]{0,3})|dev)$/;
+export const VERSION_RE = /^(?:(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)|dev)$/;
+export const MAX_VERSION = 16;
 const KEYS = ["format", "version", "platform", "reached", "errors"];
 
 export class Refused extends Error {}
@@ -95,7 +96,7 @@ export function countersFor(report, allow) {
   if (keys.length !== KEYS.length || !KEYS.every((k) => keys.includes(k))) throw new Refused("keys");
   const { format, version, platform, reached, errors } = report;
   if (format !== FORMAT) throw new Refused("format");
-  if (typeof version !== "string" || version.length > 16 || !VERSION_RE.test(version)) throw new Refused("version");
+  if (typeof version !== "string" || version.length > MAX_VERSION || !VERSION_RE.test(version)) throw new Refused("version");
   if (typeof platform !== "string" || !allow.platforms.includes(platform)) throw new Refused("platform");
   if (!Array.isArray(reached) || reached.length > allow.steps.length
       || !reached.every((s) => typeof s === "string" && allow.steps.includes(s))
@@ -128,9 +129,9 @@ export async function increment(db, source, per, keys) {
   await db.batch(keys.map((k) => db.prepare(UPSERT).bind(source, per, k)));
 }
 
+// The body is read as a stream and cut at MAX_BODY + 1 bytes. No header is read, Content-Length
+// included: Decision 005 3d says the Worker reads none.
 async function readBounded(request) {
-  const declared = request.headers.get("content-length");
-  if (declared !== null && !(Number(declared) <= MAX_BODY)) throw new Refused("too large");
   if (!request.body) throw new Refused("empty");
   const reader = request.body.getReader();
   const chunks = [];
@@ -150,9 +151,12 @@ async function readBounded(request) {
 
 const text = (status, body) => new Response(body, { status, headers: { "content-type": "text/plain; charset=utf-8" } });
 
-/** The reports endpoint. */
+/** The reports endpoint. It answers only on the host it is configured for (env.REPORTS_HOST,
+ *  read from the request's URL, not from a header): with none configured, or on any other host
+ *  (workers.dev, a preview URL, another route), it answers 404 and writes nothing. */
 export async function handleReport(request, env, allow, now = new Date()) {
   const url = new URL(request.url);
+  if (!env.REPORTS_HOST || url.hostname !== env.REPORTS_HOST) return text(404, "not found\n");
   if (url.pathname !== "/v1") return text(404, "not found\n");
   if (request.method !== "POST") return text(405, "POST only\n");
   let keys;

@@ -50,13 +50,15 @@ const GOOD = {
   reached: ["setup", "paired"], errors: { "relay-unreachable": "1", "code-mismatch": "2-5" },
 };
 
-function post(body, { headers = {}, method = "POST", path = "/v1" } = {}) {
-  return new Request(`https://reports.example${path}`, { method, body: method === "POST" ? body : undefined, headers });
+const ENV = (db) => ({ DB: db, REPORTS_HOST: "reports.example" });
+
+function post(body, { headers = {}, method = "POST", path = "/v1", host = "reports.example" } = {}) {
+  return new Request(`https://${host}${path}`, { method, body: method === "POST" ? body : undefined, headers });
 }
 
 test("a valid report counts once per allowed value, in one batch", async () => {
   const db = new FakeD1();
-  const res = await handleReport(post(JSON.stringify(GOOD)), { DB: db }, allow, NOW);
+  const res = await handleReport(post(JSON.stringify(GOOD)), ENV(db), allow, NOW);
   assert.equal(res.status, 204);
   assert.equal(db.batches, 1);
   assert.deepEqual([...db.rows.keys()].sort(), [
@@ -69,7 +71,7 @@ test("a valid report counts once per allowed value, in one batch", async () => {
 test("a failed write leaves no partial count", async () => {
   const db = new FakeD1();
   db.failAt = 3;
-  const res = await handleReport(post(JSON.stringify(GOOD)), { DB: db }, allow, NOW);
+  const res = await handleReport(post(JSON.stringify(GOOD)), ENV(db), allow, NOW);
   assert.equal(res.status, 503);
   assert.equal(db.rows.size, 0);
 });
@@ -88,41 +90,62 @@ test("refused bodies write nothing and echo nothing", async () => {
     "an unknown error code": JSON.stringify({ ...GOOD, errors: { "made-up": "1" } }),
     "an unknown bucket": JSON.stringify({ ...GOOD, errors: { other: "7" } }),
     "a malformed version": JSON.stringify({ ...GOOD, version: "1.2.3-ana" }),
-    "a long version": JSON.stringify({ ...GOOD, version: "1111.2222.33333" }),
+    "a 17-character version": JSON.stringify({ ...GOOD, version: "1234567.123456.12" }),
+    "a leading zero": JSON.stringify({ ...GOOD, version: "01.2.3" }),
     "trailing data": JSON.stringify(GOOD) + " {}",
     "true": "true",
   };
   for (const [name, body] of Object.entries(cases)) {
     const db = new FakeD1();
-    const res = await handleReport(post(body), { DB: db }, allow, NOW);
+    const res = await handleReport(post(body), ENV(db), allow, NOW);
     assert.equal(res.status, 400, name);
     assert.equal(db.rows.size, 0, name);
     assert.doesNotMatch(await res.text(), /ana|hacked|made-up/, name);
   }
 });
 
-test("a body over the limit is refused, declared or not", async () => {
-  const big = JSON.stringify({ ...GOOD, version: "x".repeat(MAX_BODY) });
-  for (const headers of [{}, { "content-length": String(big.length) }]) {
+test("the streamed limit: exactly MAX_BODY bytes is read, one more is refused", async () => {
+  const body = JSON.stringify(GOOD);
+  const exact = body + " ".repeat(MAX_BODY - Buffer.byteLength(body));
+  assert.equal(Buffer.byteLength(exact), MAX_BODY);
+  let db = new FakeD1();
+  assert.equal((await handleReport(post(exact), ENV(db), allow, NOW)).status, 204);
+  db = new FakeD1();
+  assert.equal((await handleReport(post(exact + " "), ENV(db), allow, NOW)).status, 400);
+  assert.equal(db.rows.size, 0);
+  // A false, small Content-Length changes nothing: no header is read.
+  db = new FakeD1();
+  const big = post(exact + " ".repeat(5000), { headers: { "content-length": "10" } });
+  assert.equal((await handleReport(big, ENV(db), allow, NOW)).status, 400);
+  assert.equal(db.rows.size, 0);
+});
+
+test("only the configured host: none, workers.dev or another route answers 404 and writes nothing", async () => {
+  for (const [env, host] of [[{}, "reports.example"], [{ REPORTS_HOST: "reports.example" }, "aip-usage.example.workers.dev"],
+                             [{ REPORTS_HOST: "reports.example" }, "abc123.aip-usage.example.workers.dev"]]) {
     const db = new FakeD1();
-    const res = await handleReport(post(big, { headers }), { DB: db }, allow, NOW);
-    assert.equal(res.status, 400);
-    assert.equal(db.rows.size, 0);
+    const res = await handleReport(post(JSON.stringify(GOOD), { host }), { ...env, DB: db }, allow, NOW);
+    assert.equal(res.status, 404, host);
+    assert.equal(db.rows.size, 0, host);
   }
 });
 
 test("only POST /v1", async () => {
   const db = new FakeD1();
-  assert.equal((await handleReport(post("", { method: "GET" }), { DB: db }, allow, NOW)).status, 405);
-  assert.equal((await handleReport(post(JSON.stringify(GOOD), { path: "/v2" }), { DB: db }, allow, NOW)).status, 404);
+  assert.equal((await handleReport(post("", { method: "GET" }), ENV(db), allow, NOW)).status, 405);
+  assert.equal((await handleReport(post(JSON.stringify(GOOD), { path: "/v2" }), ENV(db), allow, NOW)).status, 404);
   assert.equal(db.rows.size, 0);
 });
 
 test("a version outside the release list is counted as other, and not stored", async () => {
   const db = new FakeD1();
-  await handleReport(post(JSON.stringify({ ...GOOD, version: "9.9.9" })), { DB: db }, allow, NOW);
+  await handleReport(post(JSON.stringify({ ...GOOD, version: "9.9.9" })), ENV(db), allow, NOW);
   assert.ok(db.rows.has("reports|2026-12|version:other"));
   assert.ok(![...db.rows.keys()].some((k) => k.includes("9.9.9")));
+  for (const v of ["10000.0.0", "1234567.12345.12"]) {
+    assert.equal(v.length <= 16, true);
+    assert.ok(countersFor({ ...GOOD, version: v }, allow).includes("version:other"), v);
+  }
   const dev = countersFor({ ...GOOD, version: "dev" }, allow);
   assert.ok(dev.includes("version:dev"));
 });
@@ -148,7 +171,7 @@ test("the parser refuses what JSON.parse would accept loosely", () => {
   assert.equal(Object.getPrototypeOf(parseStrict('{"__proto__":"x"}')), null);
 });
 
-test("the collector reads no header but Content-Length", async () => {
+test("the collector reads no header at all", async () => {
   const seen = [];
   const req = post(JSON.stringify(GOOD), { headers: { "x-forwarded-for": "192.0.2.1", "cf-connecting-ip": "192.0.2.1" } });
   const headers = req.headers;
@@ -160,8 +183,8 @@ test("the collector reads no header but Content-Length", async () => {
     },
   });
   const db = new FakeD1();
-  assert.equal((await handleReport(spy, { DB: db }, allow, NOW)).status, 204);
-  assert.deepEqual([...new Set(seen)], ["content-length"]);
+  assert.equal((await handleReport(spy, ENV(db), allow, NOW)).status, 204);
+  assert.deepEqual(seen, []);
 });
 
 test("the code writes no log", () => {
