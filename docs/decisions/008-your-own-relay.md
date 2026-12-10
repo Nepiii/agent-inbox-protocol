@@ -47,6 +47,7 @@ clone). Debian 12 only, until Ubuntu 24.04 has its own run of the checks at the 
 | `invites`, `uninvite <handle>` | Lists invitations by a short handle (never the token), with their uses and expiry; or revokes one by its handle. |
 | `accounts`, `disable <account>` | Lists accounts, or deactivates one (below). |
 | `stop`, `start` | The emergency stop, which lasts until `start`; and `start`. |
+| `rollback` | After a failed activation: the previous files back, checked, then committed. |
 | `status` | Every check below, read-only, one line each. |
 | `teardown` | Removes everything the command made, data included, then lists what is left at the provider. |
 
@@ -149,7 +150,8 @@ present in the process's arguments, then `server shutdown`. The command
 reads tokens from it and never prints them, except the one-time display of a new
 invitation. The handle shown for an invitation is the first 8 hex digits of the token's
 SHA-256. To revoke, the command finds the token whose handle matches, and types it into the
-console. If the pinned relay cannot be driven this way (shown on the rehearsal server), this
+console. If two tokens share a handle, it refuses, and says to revoke by a longer handle (the
+first 16 hex digits). If the pinned relay cannot be driven this way (shown on the rehearsal server), this
 card changes and comes back for review.
 
 `invite`, `uninvite`, `invites`, `accounts` and `disable` make the relay unavailable for a few
@@ -189,20 +191,53 @@ this card says so.
 
 ## Stopped, and what each failure leaves
 
-`stop` writes the stopped state (`/var/lib/aip-relay/stopped`), stops both services, and
-disables their units, so they do not start at boot. While stopped:
-- `install` and the admin commands keep both services stopped;
-- a reboot keeps them stopped;
-- only `start` removes the stopped state and starts them.
+### The interlock, enforced by systemd
 
-What each failure leaves:
+Two markers in `/var/lib/aip-relay/`, root-only:
+- `stopped`: written by `stop`; removed only by `start`.
+- `incomplete`: written, and synced to disk, before an activation or an admin operation
+  changes anything; removed only when that change has been checked (the commit, below).
+
+Both production units carry `ConditionPathExists=!/var/lib/aip-relay/stopped` and
+`ConditionPathExists=!/var/lib/aip-relay/incomplete`. systemd checks these conditions at
+**every** start, at boot too, and does not start either service while a marker exists. So
+the guarantee does not depend on the command running its own cleanup: a command killed at any
+point, a crash or a power cut leaves the marker, and the marker keeps both services down until
+it is resolved. The units are also disabled while stopped, as a second line.
+
+### Activation, commit and recovery
+
+1. **Mark:** write `incomplete`, then stop both services.
+2. **Swap:** the staged files replace the old ones (a rename each); the previous files are
+   kept beside them.
+3. **Check, still down:** the new relay configuration is checked by the relay itself in a
+   private maintenance run, which refuses all connections, and the new front by
+   `caddy validate`. If either fails, `incomplete` stays and nothing starts.
+4. **Commit:** remove `incomplete`, start both through their units, and run `status`. If it
+   fails, write `incomplete` again and stop both. For those few seconds a configuration that
+   passed step 3 runs before `status` confirms it, with the stored access mode, which is
+   part of what step 3 checked.
+
+**Recovery:** `install` again, from the stored manifest and access mode, repeats the steps and
+commits a checked state; or `rollback` restores the previous files and commits them after the
+same check. Neither removes `stopped`.
+
+### Admin operations
+
+An admin operation writes `incomplete` before stopping the relay, runs the relay's console in
+a **separate, private** maintenance process, never through the production unit, and removes
+`incomplete` only after the relay is back and `status` passes. A failed or interrupted admin
+operation therefore leaves the relay stopped, by the same interlock.
+
+### What each failure leaves
 
 | Failure | What is left |
 |---|---|
-| A check, download, checksum or staged validation fails | The previous configuration, running as it was (or stopped, if it was). Nothing was moved. |
+| A check, download, checksum or staged validation fails | The previous configuration, running as it was (or stopped, if it was). Nothing was moved, and no marker was written. |
 | The firewall change is not confirmed from a new SSH session | The previous firewall rules, restored automatically; the rest as before. |
-| Anything fails after activation starts (a swap, a start, `status`), or the command is interrupted then | **Both services stopped and their units disabled.** The previous files are kept beside the new ones; `install` again restores a checked state. |
-| An admin command fails or is interrupted | The relay stopped, and the lock released at the next run, which says so. |
+| Anything fails after `incomplete` is written, or the command is killed then | **Both services down, and systemd will not start them** (`incomplete`). `install` or `rollback` recovers. |
+| An admin operation fails or is interrupted | The same: the relay down until `install`, `rollback` or a successful admin rerun. |
+| A reboot at any of these points | The same state as before the reboot: the markers persist. |
 
 In every case the stored access mode is unchanged, and a restricted relay is never left open.
 
@@ -291,10 +326,12 @@ receipts reviewed by review-security:
 12. **Logs:** the namespace keeps 7 days and 200 MB at most, nothing else's logging changed, and
     there is no access log.
 13. **`stop`:** an established connection ends and a new one is refused. The stop holds across
-    a reboot, an `install` and an admin command; only `start` brings it back.
-14. **Failures:** an `install` interrupted after activation starts, and one whose new
-    configuration fails `status`, each leave both services stopped and the access mode
-    unchanged; `install` again restores a checked state.
+    a reboot, an `install`, an admin command and a direct `systemctl start` of either unit;
+    only `start` brings it back.
+14. **Failures:** the command killed (SIGKILL) after `incomplete` is written, during an
+    activation and during an admin operation, then the server rebooted: neither service runs,
+    a direct `systemctl start` is refused by the condition, the access mode is unchanged, and
+    `install` (or `rollback`) recovers to a checked, committed state.
 15. **Teardown:**
     - after a partial install (stopped on purpose), `teardown` or a new `install` clears
       exactly what the manifest lists;
