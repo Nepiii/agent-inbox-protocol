@@ -197,7 +197,8 @@ tree fails the gate, so the scanner always reports every match. An exception is 
 reviewed entry in `advisory_exceptions` in `scripts/dependency-policy.json`, applied
 by the audit to the scanner's report. Each entry has:
 - one npm package at one exact version, and exact GHSA identifiers;
-- a grant date, and an expiry at most 31 days later;
+- a grant date, and an expiry at most 31 days later (it applies from the one to the other,
+  both days included);
 - a reason and a tracking issue;
 - the upstream dependency ranges whose change ends it (`upstream_unchanged`).
 
@@ -218,8 +219,11 @@ GHSA-2xp8-p559-r942, GHSA-4x64-245j-54h4 and GHSA-9j36-46c5-8qff match css-what
 newest release), which requires css-what ^7.0.0 and css-select ^6.0.0, so the lock
 cannot move. The site's build never loads it: astro imports svgo only for its
 opt-in SVG optimiser, which the site does not configure, and the site's SVGs are
-read raw. `site/scripts/forbid-sharp.mjs` fails the build if svgo, css-select or
-css-what is loaded, by `require` or by `import`. Tracking:
+read raw. `site/scripts/forbid-sharp.mjs` fails the build before any module of svgo,
+css-select or css-what runs, through `require` or `import`: one asked for by that name, or
+one whose resolved file belongs to them (by its real path's `node_modules` folders, or its
+nearest `package.json`'s name), so a link or an alias is refused too. Its tests use inert
+fixture packages. Tracking:
 [#185](https://github.com/Nepiii/agent-inbox-protocol/issues/185).
 
 ## Tools

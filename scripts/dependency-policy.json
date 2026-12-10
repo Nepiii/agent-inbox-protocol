@@ -17,7 +17,7 @@
       "ids": ["GHSA-2xp8-p559-r942", "GHSA-4x64-245j-54h4", "GHSA-9j36-46c5-8qff"],
       "granted": "2026-12-10",
       "expires": "2027-01-09",
-      "reason": "Locked only through astro -> svgo 4.1.0, whose newest release requires css-what ^7.0.0; the fix is in 8.1.0. The site's build never loads svgo (astro uses it only for its opt-in SVG optimiser, which the site does not configure), and site/scripts/forbid-sharp.mjs fails the build if svgo, css-select or css-what is loaded.",
+      "reason": "Locked only through astro -> svgo 4.1.0, whose newest release requires css-what ^7.0.0; the fix is in 8.1.0. The site's build never loads svgo (astro uses it only for its opt-in SVG optimiser, which the site does not configure), and site/scripts/forbid-sharp.mjs fails the build before any module of svgo, css-select or css-what runs, whether asked for by name or resolved to (real path or package.json name).",
       "tracking": "https://github.com/Nepiii/agent-inbox-protocol/issues/185",
       "upstream_unchanged": [
         {"package": "astro", "dependency": "svgo", "range": "^4.1.0"},

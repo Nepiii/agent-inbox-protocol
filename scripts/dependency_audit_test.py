@@ -1215,6 +1215,13 @@ class NpmGateTest(unittest.TestCase):
         code, message, _ = self.gate_ex([exception()], latest="^1.0.0", today=dt.date(2027, 1, 9))
         self.assertEqual(code, 0, message)
 
+    def test_an_exception_before_its_grant_date_fails(self):
+        code, message, _ = self.gate_ex([exception()], latest="^1.0.0", today=dt.date(2026, 12, 9))
+        self.assertEqual(code, 1, message)
+        self.assertIn("applies only from 2026-12-10", message)
+        code, message, _ = self.gate_ex([exception()], latest="^1.0.0", today=dt.date(2026, 12, 10))
+        self.assertEqual(code, 0, message)
+
     def test_an_upstream_range_change_ends_the_exception(self):
         code, message, _ = self.gate_ex([exception()], latest="^2.0.0")
         self.assertEqual(code, 1, message)

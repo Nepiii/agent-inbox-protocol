@@ -8,20 +8,22 @@
 // svgo (with css-select and css-what) is in the lock because astro depends on it, but astro
 // loads it only for the opt-in SVG optimiser (svgoOptimizer), which this site never
 // configures: the SVGs are read raw. The same guard fails the build if anything loads them.
+//
+// Each module is checked twice before it runs: by the name asked for, and by what that name
+// resolved to on disk (its real path's node_modules folders and its nearest package.json's
+// name), so a link or an alias under another name is refused too (forbid-identity.mjs).
 import { register, createRequire } from 'node:module';
-
-const FORBIDDEN = request =>
-  request === 'sharp' || request.startsWith('sharp/') || request.startsWith('@img/sharp') ||
-  ['svgo', 'css-select', 'css-what'].some(n => request === n || request.startsWith(`${n}/`));
+import { forbiddenRequest, forbiddenTarget, refusal } from './forbid-identity.mjs';
 
 register(new URL('./forbid-sharp-hooks.mjs', import.meta.url));
 
-// CommonJS path: require('sharp') goes through Module._resolveFilename.
+// CommonJS path: require() resolves through Module._resolveFilename before loading.
 const Module = createRequire(import.meta.url)('module');
 const original = Module._resolveFilename;
 Module._resolveFilename = function (request, ...rest) {
-  if (FORBIDDEN(request)) {
-    throw new Error(`forbid-sharp: the build tried to load "${request}"; this site must not run it`);
-  }
-  return original.call(this, request, ...rest);
+  if (forbiddenRequest(request)) throw refusal(request);
+  const filename = original.call(this, request, ...rest);
+  const pkg = forbiddenTarget(filename);
+  if (pkg) throw refusal(request, pkg);
+  return filename;
 };

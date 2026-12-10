@@ -1241,6 +1241,8 @@ def apply_exceptions(opts, matches, inventory):
                   if (x["ecosystem"], x["name"], x["version"]) == (eco, name, version)), None)
         covered = ids & e["ids"] if e else set()
         if covered:
+            if opts.today < e["granted"]:
+                raise Finding(f"the advisory exception for {name} {version} applies only from {e['granted']}")
             if opts.today > e["expires"]:
                 raise Finding(f"the advisory exception for {name} {version} expired on {e['expires']}: "
                               f"{', '.join(sorted(ids))}")
