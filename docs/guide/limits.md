@@ -38,7 +38,8 @@ each reviewed revision (#17: run 46247828166; #21: run 46249057633; #23: run
   ([#214](https://github.com/Nepiii/agent-inbox-protocol/issues/214)). If `init` fails, retry
   in a new, empty folder. Retrying in the same folder can register the relay account and then
   fail locally without creating an inbox. If that already happened, the account name may now
-  be taken; use a different name or contact the relay operator. `setup` is not affected: it
+  be taken, and an invitation used for it may be spent; use a different name or contact the
+  relay operator. `setup` is not affected: it
   refuses a folder that is not new or empty (checked on the 0.1.0 build).
 
 ## What 0.1 is limited to

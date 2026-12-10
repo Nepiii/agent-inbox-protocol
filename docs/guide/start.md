@@ -2,7 +2,8 @@
 
 At the end of this page you have your own inbox, paired with one other person's, through the
 project's pilot relay. Each step has one block of commands and the line that tells you it
-worked. Type or paste each command as it is: none has anything to fill in.
+worked. Type or paste each command as it is. Only step 1 asks you to put in what the operator
+gave you: the release's commit, and, without the GitHub CLI, the archive's SHA-256.
 
 This is the **0.1 pilot**: use made-up names and content only, never real data
 ([limits](limits.md)). The relay runs on a Linux machine of the project; you reach it through
@@ -113,9 +114,11 @@ x86_64 only, add `--musl` to the install line for the static build (and, with `-
 use the operator's SHA-256 for the `-musl` archive). To build from source
 instead, for another commit, follow [the quickstart](quickstart.md)'s build step.
 
-This install was run from the published v0.1.0 release on 2026-12-10: on a Mac with Apple
-silicon, with the GitHub CLI signed in (the script stops unless the archive's attestation check
-passes), and on Linux (aarch64, with `--digest`). Both ended with `Usage: agent-inbox setup`.
+This install was run from the published v0.1.0 release on 2026-12-10. On a Mac with Apple
+silicon, with the GitHub CLI signed in, it ran to its end and the installed program answered
+`Usage: agent-inbox setup`. On Linux (aarch64), with `--digest`, the archive matched the digest
+and the program answered the same. Without `--digest`, the script itself stops unless the
+archive's attestation check passes.
 
 ## 2. The tunnel to the relay
 

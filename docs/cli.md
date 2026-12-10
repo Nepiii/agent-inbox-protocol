@@ -259,7 +259,7 @@ stop it.
   path written with `--out` (or `acceptance.aip`), or `null`; `basis` is `code` or
   `trusted-channel`.
 - **A failed `init`** can leave a partial owner directory behind: start again in a new,
-  empty one. **Known issue in 0.1.0** ([#214](https://github.com/Nepiii/agent-inbox-protocol/issues/214)): If `init` fails, retry in a new, empty folder. Retrying in the same folder can register the relay account and then fail locally without creating an inbox. If that already happened, the account name may now be taken; use a different name or contact the relay operator. A user name the relay already has (from an earlier attempt, for example)
+  empty one. **Known issue in 0.1.0** ([#214](https://github.com/Nepiii/agent-inbox-protocol/issues/214)): If `init` fails, retry in a new, empty folder. Retrying in the same folder can register the relay account and then fail locally without creating an inbox. If that already happened, the account name may now be taken, and an invitation used for it may be spent; use a different name or contact the relay operator. A user name the relay already has (from an earlier attempt, for example)
   is refused as `this user name is already taken on this relay: choose another --user`;
   any other refusal of the registration gives the relay's HTTP status.
 - **Exit codes:** 0 done; 1 refused (usage, input, a rule); 2 the relay cannot be
