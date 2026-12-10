@@ -442,7 +442,10 @@ def is_managed_console(ident: tuple | None) -> bool:
     if ident is None:
         return False
     argv, exe = ident
-    return managed_consoles().get(tuple(argv)) == exe
+    expected = managed_consoles().get(tuple(argv))
+    # A console started before its binary was replaced (an upgrade) reads '<path> (deleted)':
+    # still the program that was at this command's own path.
+    return expected is not None and exe in (expected, f"{expected} (deleted)")
 
 
 def stray_consoles(host: "Host") -> list[int] | None:
@@ -1358,6 +1361,7 @@ def activate(host: Host, manifest: Manifest, files: dict, stage: Path, binaries:
         owned_or_absent(manifest, path)
     marker(MARK_INCOMPLETE, True)
     stop_services(host)
+    stop_stray_consoles(host)  # before any binary is replaced, while they still read as they are
     for path, (content, mode, owner, group) in files.items():
         if not at(path).exists():
             manifest.own("paths", path)

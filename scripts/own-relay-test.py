@@ -741,6 +741,27 @@ class Faults(unittest.TestCase):
         self.assertEqual(ident[0], (os.fsdecode(b"\xff\xfe-weird"), "--arg"))
         self.assertFalse(r.is_managed_console(ident))
 
+    def test_a_console_whose_binary_was_replaced_is_still_matched(self):
+        """Rehearsal finding 10: after an upgrade a running console's exe reads '<path> (deleted)'."""
+        own = tuple(r.console_argv())
+        exe = str(r.at(f"{r.LIB}/tuwunel"))
+        self.assertTrue(r.is_managed_console((own, exe + " (deleted)")))
+        self.assertFalse(r.is_managed_console((own, "/usr/bin/other (deleted)")))
+        self.assertFalse(r.is_managed_console((own, exe + "x (deleted)")))
+        wrapped = ("/usr/sbin/runuser", "-u", "aip-relay", "--", *own)
+        self.assertTrue(r.is_managed_console((wrapped, "/usr/sbin/runuser")))
+
+    def test_activation_sweeps_consoles_before_it_replaces_anything(self):
+        host = FakeHost({("systemctl", "is-active"): (3, "inactive\n")})
+        orig = r.commit_and_start
+        r.commit_and_start = lambda h: None
+        self.addCleanup(setattr, r, "commit_and_start", orig)
+        target = f"{r.ETC}/relay.toml"
+        r.activate(host, r.Manifest(), {target: ("new", 0o640, None, None)}, r.ROOT, binaries=False)
+        order = [c[0] if c[0] != "systemctl" else c[1] for c in host.calls]
+        self.assertLess(order.index("inventory"), order.index("daemon-reload"),
+                        "the sweep runs before files and binaries are swapped")
+
     def test_stray_consoles_are_stopped_and_shown_gone(self):
         host = FakeHost()
         host.inventory = [[101], []]
