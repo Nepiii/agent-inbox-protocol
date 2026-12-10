@@ -33,6 +33,7 @@ commit (checked the way [install-release](../../scripts/install-release.py) chec
 | Subcommand | What it does |
 |---|---|
 | `install <name>` | Turns a fresh Debian 12 server into the relay at `https://<name>`. Run again, it rewrites only the files it owns, back to the reviewed content, and keeps the data and the tokens. |
+| `install <name> --allow-from <address>…` | The same, but the relay answers only those addresses: everyone else gets 403 at the front. This is for a staged opening (Decision 006); `install` again without it opens the relay. |
 | `token add <label>` | Makes a registration token for one person, prints it once, and has the running relay reload. |
 | `token list` | Lists the labels, never the tokens. |
 | `token remove <label>` | Removes that person's token, then reloads. Do it once they have registered. |
@@ -65,6 +66,8 @@ Each step is checked before the next, and a failure stops it with the reason:
      paths (`/_matrix/client/v1/media/…`). It answers 404 to everything else: the federation
      API, every admin path, and media under any prefix.
    - It limits a request's body size, and keeps no access log.
+   - With `--allow-from`, it answers the client API only to those addresses. The certificate
+     is still issued, since the TLS-ALPN challenge is answered before any request is.
 4. **The configuration** (next section), owned by root, readable by the relay's user only.
 5. **Logs:** a journald drop-in keeps every log at most **7 days** and at most 200 MB. Both
    services log to the journal only.
@@ -143,7 +146,8 @@ first on a fresh install, then after a second `install`:
 7. A request over the size limit is refused.
 8. Wrong passwords are limited per address, and the address seen is the client's, not Caddy's.
 9. The journal keeps 7 days and 200 MB at most, and there is no access log.
-10. A second `install` changes nothing and keeps the tokens and the data.
+10. A second `install` changes nothing and keeps the tokens and the data. With `--allow-from`,
+    every other address gets 403 at the front, and the certificate is still issued and renewed.
 11. `teardown` leaves no service, user, unit, file, firewall table or certificate it made, and
     lists what is left at the provider.
 
