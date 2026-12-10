@@ -10,6 +10,7 @@ Run: python3 -I scripts/install-release-test.py
 import hashlib
 import io
 import os
+import shlex
 import shutil
 import stat
 import subprocess
@@ -22,6 +23,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 TAG = "v9.8.7"
 PROGRAM = "#!/bin/sh\necho run >> \"$RAN\"\necho 'Usage: agent-inbox setup'\n"
+CASES = []
 RUNNER = """
 import os, runpy, sys
 real = os.uname()
@@ -60,8 +62,10 @@ def write_exec(path, text):
 
 class Case:
     def __init__(self, platform=("Linux", "x86_64")):
-        # The resolved temp root: on macOS the default lies under /var, a link the installer refuses.
-        self.root = Path(tempfile.mkdtemp(dir=os.path.realpath(tempfile.gettempdir())))
+        # A private base under the home folder: the installer refuses shared folders such as /tmp
+        # (as connect does), and the tests do not widen that rule.
+        self.root = Path(tempfile.mkdtemp(prefix=".aip-install-tests-", dir=os.path.realpath(os.path.expanduser("~"))))
+        CASES.append(self.root)
         self.root.chmod(0o700)
         self.repo, self.fix, self.bin, self.home = (self.root / n for n in ("repo", "fixtures", "bin", "home"))
         for d in (self.repo / "scripts", self.fix, self.bin, self.home):
@@ -116,6 +120,22 @@ class Case:
         return list((where or self.home).glob(".aip-install-*"))
 
 
+def tearDownModule():
+    for root in CASES:
+        for d in root.rglob("*"):
+            if d.is_dir() and not d.is_symlink():
+                d.chmod(0o700)
+        shutil.rmtree(root, ignore_errors=True)
+
+
+loader = __import__("importlib.machinery", fromlist=["SourceFileLoader"])
+spec = __import__("importlib.util", fromlist=["spec_from_loader"])
+_l = loader.SourceFileLoader("install_release", str(HERE / "install-release.py"))
+_s = spec.spec_from_loader("install_release", _l)
+ir = spec.module_from_spec(_s)
+_l.exec_module(ir)
+
+
 class Installs(unittest.TestCase):
     def test_with_the_attestation(self):
         c = Case()
@@ -132,7 +152,7 @@ class Installs(unittest.TestCase):
         for part in (f"--source-digest {c.commit}", f"--source-ref refs/tags/{TAG}", "--deny-self-hosted-runners",
                      f"release.yml@refs/tags/{TAG}"):
             self.assertIn(part, args)
-        self.assertIn(f'"{c.dest}/agent-inbox" --help', r.stdout)
+        self.assertIn(f"{shlex.quote(str(c.dest / 'agent-inbox'))} --help", r.stdout)
 
     def test_with_the_operators_digest_and_no_github_cli(self):
         c = Case()
@@ -195,13 +215,23 @@ class Refusals(unittest.TestCase):
         self.assertIn("exists already", r.stderr)
 
     def test_an_unsafe_ancestor(self):
+        for label, mode in (("writable by others", 0o777), ("sticky and shared, as /tmp", 0o1777)):
+            with self.subTest(label):
+                c = Case()
+                c.release()
+                c.root.chmod(mode)
+                try:
+                    self.refused(c, (TAG, c.commit), "others can write", gh_auth=0, gh_attest=0, downloaded=0)
+                finally:
+                    c.root.chmod(0o700)
+
+    @unittest.skipUnless(shutil.which("setfacl") and sys.platform.startswith("linux"), "setfacl is not installed")
+    def test_a_private_mode_with_an_acl_that_lets_someone_write(self):
         c = Case()
         c.release()
-        c.root.chmod(0o777)   # an ancestor others can write to, not sticky
-        try:
-            self.refused(c, (TAG, c.commit), "others can write", gh_auth=0, gh_attest=0, downloaded=0)
-        finally:
-            c.root.chmod(0o700)
+        subprocess.run(["setfacl", "-m", "u:65534:rwx", str(c.root)], check=True)
+        c.root.chmod(0o700)   # a private-looking mode; the entry still grants write
+        self.refused(c, (TAG, c.commit), "access-control entry", gh_auth=0, gh_attest=0, downloaded=0)
 
     def test_an_ancestor_through_a_link(self):
         c = Case()
@@ -212,7 +242,7 @@ class Refusals(unittest.TestCase):
 
     def test_a_relative_or_unnormalised_destination(self):
         c = Case()
-        for dest in ("aip", f"{c.home}/../home/aip", f"{c.home}//aip"):
+        for dest in ("aip", f"{c.home}/../home/aip", f"{c.home}//aip", f"/{c.home}/aip", f"{c.home}/a\nb"):
             with self.subTest(dest):
                 self.refused(c, (TAG, c.commit), "plain absolute path", downloaded=0, dest=dest)
 
@@ -269,6 +299,18 @@ class Refusals(unittest.TestCase):
                 c.release(archive=good_tar(program))
                 self.refused(c, (TAG, c.commit), "did not answer as expected", gh_auth=0, gh_attest=0, ran=True)
 
+    def test_a_destination_made_meanwhile_is_not_replaced(self):
+        c = Case()
+        # The staged program, run for its smoke check, makes the destination: the moment between
+        # the first check and publication.
+        program = "#!/bin/sh\necho run >> \"$RAN\"\nmkdir \"$HOME/aip\" && echo theirs > \"$HOME/aip/keep\"\necho 'Usage: agent-inbox setup'\n"
+        c.release(archive=good_tar(program))
+        r = c.run(TAG, c.commit, gh_auth=0, gh_attest=0)
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("nothing was replaced", r.stderr)
+        self.assertEqual(sorted(p.name for p in c.dest.iterdir()), ["keep"])
+        self.assertEqual(c.stages(), [])
+
     def test_the_clone_at_another_commit_or_tag(self):
         c = Case()
         c.release()
@@ -291,3 +333,26 @@ class Refusals(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main(verbosity=1)
+
+
+class AclReading(unittest.TestCase):
+    """The two readers, with synthetic data (both platforms' formats, on any host)."""
+
+    def entry(self, tag, perm, ident):
+        return tag.to_bytes(2, "little") + perm.to_bytes(2, "little") + ident.to_bytes(4, "little")
+
+    def test_linux_attribute(self):
+        v2 = (2).to_bytes(4, "little")
+        owner = self.entry(0x01, 7, 0xFFFFFFFF)
+        self.assertFalse(ir.posix_acl_lets_others_write(v2 + owner, 1000))
+        self.assertTrue(ir.posix_acl_lets_others_write(v2 + owner + self.entry(0x02, 2, 1001), 1000))
+        self.assertFalse(ir.posix_acl_lets_others_write(v2 + owner + self.entry(0x02, 4, 1001), 1000))
+        self.assertTrue(ir.posix_acl_lets_others_write(v2 + self.entry(0x08, 2, 50), 1000))
+        self.assertTrue(ir.posix_acl_lets_others_write(b"\x01\x00\x00\x00", 1000), "another version")
+        self.assertTrue(ir.posix_acl_lets_others_write(v2 + b"\x00", 1000), "malformed")
+
+    def test_mac_listing(self):
+        head = "drwx------+ 4 ana staff 128 Dec 10 00:00 /Users/ana\n"
+        self.assertFalse(ir.mac_acl_lets_others_write("drwx------  4 ana staff 128 Dec 10 00:00 /Users/ana\n"))
+        self.assertFalse(ir.mac_acl_lets_others_write(head + " 0: group:everyone deny delete\n"))
+        self.assertTrue(ir.mac_acl_lets_others_write(head + " 0: user:bob allow add_file,add_subdirectory\n"))

@@ -12,8 +12,9 @@ the commit the operator gave you:
    build, Linux x86_64 only). Anything else stops before any download.
 3. The destination (~/aip, or AIP_INSTALL_DIR, which must be absolute) must not exist, and
    every folder above it, from / down, must be a real folder (not a link), owned by you or by
-   root, that neither your group nor others can write to (a root-owned sticky folder such as
-   /tmp is accepted). Checked before any download.
+   root, that neither your group nor others can write to, by its mode or by an access-control
+   entry, as `agent-inbox connect` checks a program's path (so a shared folder such as /tmp is
+   refused). Whatever cannot be checked counts as unsafe. Checked before any download.
 4. A staging folder of its own (700), made inside that checked parent. The archive and
    SHA256SUMS are downloaded into it with curl, over HTTPS only.
 5. SHA256SUMS must hold exactly one well-formed record for the archive, and the archive must
@@ -31,13 +32,16 @@ the commit the operator gave you:
    the staging folder, the program 700 and the notices 600.
 8. The staged program is run once by its exact path, and must exit 0 and answer
    "Usage: agent-inbox setup".
-9. Only then is the staged folder moved, by one rename, to the destination, which must still
-   not exist. The staging folder is removed in every case.
+9. Only then is the destination made (mkdir, which never replaces anything), and the two
+   staged files hard-linked into it (a link never replaces a name either). If anything fails
+   there, only what this run made is removed. The staging folder is removed in every case.
 """
+import errno
 import hashlib
 import io
 import os
 import re
+import shlex
 import shutil
 import stat
 import subprocess
@@ -119,11 +123,51 @@ def platform(uname, musl):
     return p
 
 
+def posix_acl_lets_others_write(data, me):
+    """Linux's system.posix_acl_access attribute: version 2, then 8-byte entries (tag,
+    permissions, ID; little-endian). A write entry for another user or any group, or anything
+    malformed, lets others write. As src/connect.rs reads it."""
+    user, group, write = 0x02, 0x08, 0x02
+    if len(data) < 4 or (len(data) - 4) % 8 or int.from_bytes(data[:4], "little") != 2:
+        return True
+    for i in range(4, len(data), 8):
+        tag = int.from_bytes(data[i:i + 2], "little")
+        perm = int.from_bytes(data[i + 2:i + 4], "little")
+        ident = int.from_bytes(data[i + 4:i + 8], "little")
+        if perm & write and ((tag == user and ident not in (me, 0)) or tag == group):
+            return True
+    return False
+
+
+def mac_acl_lets_others_write(listing):
+    """macOS: `ls -led` lists a folder's access-control entries under its first line; any entry
+    other than a deny lets someone do something, as connect refuses it."""
+    for line in listing.splitlines()[1:]:
+        if re.match(r"\s*\d+:", line) and not re.search(r"\sdeny\s", line):
+            return True
+    return False
+
+
+def others_may_write(path, me):
+    if sys.platform.startswith("linux"):
+        try:
+            data = os.getxattr(path, "system.posix_acl_access", follow_symlinks=False)
+        except OSError as exc:
+            return exc.errno not in (errno.ENODATA, errno.EOPNOTSUPP)
+        return posix_acl_lets_others_write(data, me)
+    if sys.platform == "darwin":
+        r = run(["/bin/ls", "-led", path])
+        return r.returncode != 0 or mac_acl_lets_others_write(r.stdout)
+    return True  # a platform whose access-control lists this cannot read: unsafe
+
+
 def trusted_parent(dest, uid):
-    """Every folder from / down to dest's parent: a real folder, owned by uid or root, not
-    writable by group or others. dest itself must not exist."""
-    if not os.path.isabs(dest) or os.path.normpath(dest) != dest or dest == "/":
-        raise Stop(f"the destination must be a plain absolute path: {dest}")
+    """Every folder from / down to dest's parent: a real folder, owned by uid or root, that
+    neither group nor others can write to (mode or access-control entry; a sticky shared
+    folder is refused too). dest itself must not exist."""
+    if (not os.path.isabs(dest) or os.path.normpath(dest) != dest or dest == "/" or dest.startswith("//")
+            or any(ord(ch) < 32 or ord(ch) == 127 for ch in dest)):
+        raise Stop(f"the destination must be a plain absolute path: {dest!r}")
     try:
         os.lstat(dest)
         raise Stop(f"{dest} exists already: move it away yourself, then run this again")
@@ -143,10 +187,10 @@ def trusted_parent(dest, uid):
             raise Stop(f"{path} is not a plain folder")
         if st.st_uid not in (0, uid):
             raise Stop(f"{path} belongs to someone else")
-        # A root-owned sticky folder (such as /tmp) is accepted, as the program's own path rule
-        # accepts it: nobody else can rename or remove what is yours inside it.
-        if st.st_mode & 0o022 and not (st.st_uid == 0 and st.st_mode & stat.S_ISVTX):
+        if st.st_mode & 0o022:
             raise Stop(f"others can write to {path}: install somewhere only you can write")
+        if others_may_write(path, uid):
+            raise Stop(f"an access-control entry lets someone else write to {path}")
     return parent
 
 
@@ -209,6 +253,30 @@ def smoke(program):
         raise Stop("the program did not answer as expected")
 
 
+def publish(staged, dest):
+    """mkdir never replaces anything, and neither does a hard link: an existing destination,
+    even one made a moment ago, stops it. Only what this run made is removed on failure."""
+    try:
+        os.mkdir(dest, 0o700)
+    except FileExistsError:
+        raise Stop(f"{dest} appeared while installing: nothing was replaced") from None
+    except OSError as exc:
+        raise Stop(f"{dest} could not be made ({exc.__class__.__name__})") from None
+    made = []
+    try:
+        for name in MEMBERS:
+            os.link(os.path.join(staged, name), os.path.join(dest, name))
+            made.append(name)
+    except OSError as exc:
+        for name in made:
+            os.unlink(os.path.join(dest, name))
+        try:
+            os.rmdir(dest)
+        except OSError:
+            pass
+        raise Stop(f"the program could not be placed in {dest} ({exc.__class__.__name__})") from None
+
+
 def main(argv):
     try:
         tag, commit, musl, digest = parse(argv)
@@ -235,21 +303,18 @@ def main(argv):
             staged = os.path.join(stage, "aip")
             write_members(archive, staged)
             smoke(os.path.join(staged, "agent-inbox"))
-            try:
-                os.lstat(dest)
-                raise Stop(f"{dest} appeared while installing: nothing was replaced")
-            except FileNotFoundError:
-                pass
-            os.rename(staged, dest)
+            publish(staged, dest)
         finally:
             shutil.rmtree(stage, ignore_errors=True)
     except Stop as exc:
         print(f"install: stopped: {exc}", file=sys.stderr)
         return 1
-    print(f"install: done: {dest}/agent-inbox")
-    print("Check it by its exact path, then use it in each terminal:")
-    print(f'  "{dest}/agent-inbox" --help')
-    print(f"  export PATH={dest}:$PATH")
+    program = shlex.quote(os.path.join(dest, "agent-inbox"))
+    print(f"install: done: {os.path.join(dest, 'agent-inbox')}")
+    print("Check it by its exact path:")
+    print(f"  {program} --help")
+    print("Then, in each terminal where you use it:")
+    print(f"  export PATH={shlex.quote(dest)}:\"$PATH\"")
     return 0
 
 
