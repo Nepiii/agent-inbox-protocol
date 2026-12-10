@@ -311,6 +311,19 @@ class Refusals(unittest.TestCase):
         self.assertEqual(sorted(p.name for p in c.dest.iterdir()), ["keep"])
         self.assertEqual(c.stages(), [])
 
+    def test_a_failed_publish_leaves_no_destination(self):
+        c = Case()
+        # The staged program, during its smoke check, makes the parent read-only: the rename fails.
+        program = "#!/bin/sh\necho run >> \"$RAN\"\nchmod 500 \"$HOME\"\necho 'Usage: agent-inbox setup'\n"
+        c.release(archive=good_tar(program))
+        try:
+            r = c.run(TAG, c.commit, gh_auth=0, gh_attest=0)
+        finally:
+            c.home.chmod(0o700)
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("could not be placed", r.stderr)
+        self.assertFalse(c.dest.exists(), "a final destination was left")
+
     def test_the_clone_at_another_commit_or_tag(self):
         c = Case()
         c.release()
@@ -331,9 +344,6 @@ class Refusals(unittest.TestCase):
         self.refused(c, (TAG, c.commit, "--digest", "xyz"), "64 lowercase", downloaded=0)
 
 
-if __name__ == "__main__":
-    unittest.main(verbosity=1)
-
 
 class AclReading(unittest.TestCase):
     """The two readers, with synthetic data (both platforms' formats, on any host)."""
@@ -351,8 +361,24 @@ class AclReading(unittest.TestCase):
         self.assertTrue(ir.posix_acl_lets_others_write(b"\x01\x00\x00\x00", 1000), "another version")
         self.assertTrue(ir.posix_acl_lets_others_write(v2 + b"\x00", 1000), "malformed")
 
-    def test_mac_listing(self):
-        head = "drwx------+ 4 ana staff 128 Dec 10 00:00 /Users/ana\n"
-        self.assertFalse(ir.mac_acl_lets_others_write("drwx------  4 ana staff 128 Dec 10 00:00 /Users/ana\n"))
-        self.assertFalse(ir.mac_acl_lets_others_write(head + " 0: group:everyone deny delete\n"))
-        self.assertTrue(ir.mac_acl_lets_others_write(head + " 0: user:bob allow add_file,add_subdirectory\n"))
+    @unittest.skipUnless(sys.platform == "darwin", "macOS access-control lists")
+    def test_mac_lists_read_through_the_descriptor(self):
+        base = Path(tempfile.mkdtemp(prefix=".aip-acl-", dir=os.path.realpath(os.path.expanduser("~"))))
+        CASES.append(base)
+        self.assertTrue(ir.mac_only_denies(str(base)), "a folder without a list")
+        subprocess.run(["/bin/chmod", "+a", "group:everyone deny delete", str(base)], check=True)
+        self.assertTrue(ir.mac_only_denies(str(base)), "a deny-only list")
+        subprocess.run(["/bin/chmod", "+a", "user:nobody allow add_file", str(base)], check=True)
+        self.assertFalse(ir.mac_only_denies(str(base)), "an allow entry")
+        self.assertFalse(ir.mac_only_denies(str(base / "missing")), "an unreadable folder")
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS access-control lists")
+    def test_mac_install_refuses_an_allow_entry_above_it(self):
+        c = Case(platform=("Darwin", "arm64"))
+        c.release()
+        subprocess.run(["/bin/chmod", "+a", "user:nobody allow add_file", str(c.root)], check=True)
+        Refusals.refused(self, c, (TAG, c.commit), "access-control entry", gh_auth=0, gh_attest=0, downloaded=0)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=1)

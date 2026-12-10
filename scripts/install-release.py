@@ -32,10 +32,11 @@ the commit the operator gave you:
    the staging folder, the program 700 and the notices 600.
 8. The staged program is run once by its exact path, and must exit 0 and answer
    "Usage: agent-inbox setup".
-9. Only then is the destination made (mkdir, which never replaces anything), and the two
-   staged files hard-linked into it (a link never replaces a name either). If anything fails
-   there, only what this run made is removed. The staging folder is removed in every case.
+9. Only then does the finished staging folder become the destination, in one exclusive and
+   atomic rename that fails if the destination exists, even one made a moment ago. There is
+   never an empty or partial destination. The staging folder is removed in every case.
 """
+import ctypes
 import errno
 import hashlib
 import io
@@ -139,13 +140,56 @@ def posix_acl_lets_others_write(data, me):
     return False
 
 
-def mac_acl_lets_others_write(listing):
-    """macOS: `ls -led` lists a folder's access-control entries under its first line; any entry
-    other than a deny lets someone do something, as connect refuses it."""
-    for line in listing.splitlines()[1:]:
-        if re.match(r"\s*\d+:", line) and not re.search(r"\sdeny\s", line):
-            return True
-    return False
+def mac_only_denies(path):
+    """macOS: the folder's extended access-control list read through its descriptor, as
+    src/storedir.rs (only_denies) reads it: no list is fine; otherwise every entry must be a
+    deny, read to its last entry. Anything that cannot be read, or reads inconsistently, is
+    not fine."""
+    acl_type_extended, first, nxt, last_entry, deny = 0x100, 0, -1, -2, 2
+    try:
+        lib = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+        lib.acl_get_fd_np.restype, lib.acl_get_fd_np.argtypes = ctypes.c_void_p, [ctypes.c_int, ctypes.c_int]
+        lib.acl_get_entry.restype = ctypes.c_int
+        lib.acl_get_entry.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(ctypes.c_void_p)]
+        lib.acl_get_tag_type.restype = ctypes.c_int
+        lib.acl_get_tag_type.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int)]
+        lib.acl_free.restype, lib.acl_free.argtypes = ctypes.c_int, [ctypes.c_void_p]
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY)
+    except (OSError, AttributeError):
+        return False
+    try:
+        ctypes.set_errno(0)
+        acl = lib.acl_get_fd_np(fd, acl_type_extended)
+        if not acl:
+            return ctypes.get_errno() == errno.ENOENT
+        try:
+            def get(which):
+                entry = ctypes.c_void_p()
+                ctypes.set_errno(0)
+                r = lib.acl_get_entry(acl, which, ctypes.byref(entry))
+                if r == 0 and entry.value:
+                    return entry.value
+                if r == -1 and ctypes.get_errno() == errno.EINVAL:
+                    return None
+                raise OSError("unreadable")
+            last = get(last_entry)
+            current = get(first)
+            reached_last = last is None and current is None
+            while current is not None:
+                tag = ctypes.c_int(-1)
+                if lib.acl_get_tag_type(ctypes.c_void_p(current), ctypes.byref(tag)) != 0 or tag.value != deny:
+                    return False
+                reached_last = current == last
+                current = get(nxt)
+                if reached_last and current is not None:
+                    return False
+            return reached_last
+        except OSError:
+            return False
+        finally:
+            lib.acl_free(ctypes.c_void_p(acl))
+    finally:
+        os.close(fd)
 
 
 def others_may_write(path, me):
@@ -156,8 +200,7 @@ def others_may_write(path, me):
             return exc.errno not in (errno.ENODATA, errno.EOPNOTSUPP)
         return posix_acl_lets_others_write(data, me)
     if sys.platform == "darwin":
-        r = run(["/bin/ls", "-led", path])
-        return r.returncode != 0 or mac_acl_lets_others_write(r.stdout)
+        return not mac_only_denies(path)
     return True  # a platform whose access-control lists this cannot read: unsafe
 
 
@@ -253,28 +296,32 @@ def smoke(program):
         raise Stop("the program did not answer as expected")
 
 
+def rename_noreplace(src, dst):
+    """One exclusive, atomic rename: it fails if dst exists (Linux renameat2 with
+    RENAME_NOREPLACE, macOS renamex_np with RENAME_EXCL). If neither call is there, it refuses
+    rather than rename in a way that could replace something."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    s_, d_ = os.fsencode(src), os.fsencode(dst)
+    ctypes.set_errno(0)
+    if sys.platform.startswith("linux") and hasattr(libc, "renameat2"):
+        libc.renameat2.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+        r = libc.renameat2(-100, s_, -100, d_, 1)          # AT_FDCWD, RENAME_NOREPLACE
+    elif sys.platform == "darwin" and hasattr(libc, "renamex_np"):
+        libc.renamex_np.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint]
+        r = libc.renamex_np(s_, d_, 0x4)                   # RENAME_EXCL
+    else:
+        raise Stop("this system offers no rename that cannot replace: nothing was installed")
+    if r != 0:
+        e = ctypes.get_errno()
+        if e in (errno.EEXIST, errno.ENOTEMPTY):
+            raise Stop(f"{dst} appeared while installing: nothing was replaced")
+        raise Stop(f"the program could not be placed at {dst} ({errno.errorcode.get(e, e)})")
+
+
 def publish(staged, dest):
-    """mkdir never replaces anything, and neither does a hard link: an existing destination,
-    even one made a moment ago, stops it. Only what this run made is removed on failure."""
-    try:
-        os.mkdir(dest, 0o700)
-    except FileExistsError:
-        raise Stop(f"{dest} appeared while installing: nothing was replaced") from None
-    except OSError as exc:
-        raise Stop(f"{dest} could not be made ({exc.__class__.__name__})") from None
-    made = []
-    try:
-        for name in MEMBERS:
-            os.link(os.path.join(staged, name), os.path.join(dest, name))
-            made.append(name)
-    except OSError as exc:
-        for name in made:
-            os.unlink(os.path.join(dest, name))
-        try:
-            os.rmdir(dest)
-        except OSError:
-            pass
-        raise Stop(f"the program could not be placed in {dest} ({exc.__class__.__name__})") from None
+    """The finished staging folder becomes the destination in one exclusive rename: there is
+    never an empty or partial destination, and an existing one is never replaced."""
+    rename_noreplace(staged, dest)
 
 
 def main(argv):
