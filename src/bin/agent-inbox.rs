@@ -392,6 +392,47 @@ async fn command(args: &[String], secrets: EnvOrTerminal) -> Result<(), Failure>
                 println!("{line}");
             }
         }
+        // Decision 007: at the owner's terminal only; the listings read only.
+        Invocation::RuleAdd => {
+            agent_inbox::guided::require_terminal("rule add")?;
+            agent_inbox::guided::rule_add(
+                &dir,
+                &mut cli::TerminalSetup,
+                &agent_inbox::guided::state_pairings,
+            )?;
+        }
+        Invocation::FactAdd => {
+            agent_inbox::guided::require_terminal("fact add")?;
+            agent_inbox::guided::fact_add(
+                &dir,
+                &mut cli::TerminalSetup,
+                &agent_inbox::guided::state_pairings,
+            )?;
+        }
+        Invocation::RuleRemove(n) => {
+            agent_inbox::guided::require_terminal("rule remove")?;
+            agent_inbox::guided::rule_remove(
+                &dir,
+                &n,
+                &mut cli::TerminalSetup,
+                &agent_inbox::guided::state_pairings,
+            )?;
+        }
+        Invocation::FactRemove(n) => {
+            agent_inbox::guided::require_terminal("fact remove")?;
+            agent_inbox::guided::fact_remove(&dir, &n, &mut cli::TerminalSetup)?;
+        }
+        Invocation::Rules => {
+            for line in agent_inbox::guided::list_rules(&dir, &agent_inbox::guided::state_pairings)?
+            {
+                println!("{line}");
+            }
+        }
+        Invocation::Facts => {
+            for line in agent_inbox::guided::list_facts(&dir)? {
+                println!("{line}");
+            }
+        }
         Invocation::Status => {
             let cwd = std::env::current_dir()?;
             let inbox = cli::printed_folder(&dir, &cwd);

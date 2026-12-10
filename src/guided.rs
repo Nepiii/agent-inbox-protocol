@@ -1,0 +1,1557 @@
+//! Decision 007: rules and facts written by answering questions at the owner's terminal,
+//! instead of by editing `rules.json` and `facts.json` (PR 1: `rule add`, `fact add`, the
+//! listings `rules` and `facts`, and `rule remove` / `fact remove`).
+//!
+//! The file formats and `run`'s loaders do not change. What these commands add is a
+//! guided path to them, with the owner's consent made explicit:
+//!
+//! - **The owner's terminal only.** Questions are asked and answered on `/dev/tty`;
+//!   standard input is never read, and there is no `--json` or `--non-interactive`. The
+//!   terminal is a gate for the person, not isolation: any process running as the owner
+//!   can still write the files directly.
+//! - **`run` stopped.** The inbox is opened as every command opens it ([`Claimed`]: the
+//!   checked private store directory and its lock), and the lock is held from the first
+//!   read to the end of the write. While `run` holds it, the command refuses.
+//! - **What was shown is what is written.** Every input of the preview (the file being
+//!   changed, the other file and the pairings) is read again under the lock just before
+//!   the write; if any changed, nothing is written.
+//! - **No loss.** A file is read without following a link, and refused if it is not JSON
+//!   or repeats a key in one object (checked on the bytes, before a round trip could keep
+//!   only one). Entries are carried as the JSON values read; the new file must load with
+//!   `run`'s own loaders, with every entry accepted before still accepted and nothing
+//!   newly accepted but the entry added. The previous file's exact bytes are kept as
+//!   `<name>.bak`, written first; then the new file. Both are private (0600), made new
+//!   under a name only this command uses, synced, and renamed into place.
+//! - **Automatic disclosure has its own consent**, after the exact disclosure is shown:
+//!   for a new `auto` rule, and for a new fact an existing `auto` rule would answer.
+//!
+//! Stored text (labels, projects, statements, IDs) is printed inert.
+
+use std::{
+    collections::BTreeSet,
+    fs::File,
+    io::{Read as _, Write as _},
+    path::{Path, PathBuf},
+};
+
+use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
+use serde_json::{Map, Value};
+use time::{format_description::well_known::Rfc3339, Date, Month, OffsetDateTime};
+
+use crate::agent::{AgentError, Claimed, PairingRecord};
+use crate::cli::{inert_text, Failure, SetupIo};
+use crate::envelope::{MAX_PROJECT_BYTES, MAX_SOURCE_CHARS, MAX_TEXT_CHARS};
+use crate::inbox::{
+    load_facts, Decision, Fact, Provenance, Rule, RuleTable, ValidFact, REQUEST_TYPES,
+};
+
+pub const RULES: &str = "rules.json";
+pub const FACTS: &str = "facts.json";
+
+/// The registered request types, with their meaning (protocol 6).
+pub const TYPE_MEANINGS: [(&str, &str); 3] = [
+    (
+        "fact.lookup",
+        "a question answered from the project's recorded facts",
+    ),
+    (
+        "billing.question",
+        "a question about amounts, invoices or payment for the project",
+    ),
+    (
+        "activity.query",
+        "a question about what the owner or their agent has been doing",
+    ),
+];
+
+/// The longest file read, in bytes.
+const MAX_FILE: u64 = 16 * 1024 * 1024;
+
+/// The line every change ends with: `run` reads the files only when it starts.
+pub const RESTART: &str =
+    "run reads this when it starts: start run again (agent-inbox --dir . run) to use it.";
+
+/// Where the pairings come from: the inbox's `state.json`, as `status` reads it. A
+/// parameter so that tests can change them while a question is open.
+pub type Pairings<'a> = &'a dyn Fn(&Path) -> Result<Vec<PairingRecord>, Failure>;
+
+/// The pairings of the inbox at `dir`, read from its state file.
+pub fn state_pairings(dir: &Path) -> Result<Vec<PairingRecord>, Failure> {
+    crate::agent::read_pairings(dir)
+        .map_err(|e| Failure::refused(format!("the inbox's state cannot be read: {e}")))
+}
+
+fn refused<T>(text: impl Into<String>) -> Result<T, Failure> {
+    Err(Failure::refused(text))
+}
+
+/// Refused unless the process has a controlling terminal to ask on.
+pub fn require_terminal(command: &str) -> Result<(), Failure> {
+    std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/tty")
+        .map(drop)
+        .map_err(|_| {
+            Failure::refused(format!(
+                "{command} asks its questions at your terminal: run it there (it reads no answers from standard input)"
+            ))
+        })
+}
+
+// ---- the files --------------------------------------------------------------------------
+
+/// A file's exact bytes as read, or `None` when it does not exist.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Snapshot(Option<Vec<u8>>);
+
+/// Reads `name` in `dir` without following a link, as a regular file of at most
+/// [`MAX_FILE`] bytes.
+fn read_snapshot(dir: &Path, name: &str) -> Result<Snapshot, Failure> {
+    let path = dir.join(name);
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
+    }
+    let file = match options.open(&path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Snapshot(None)),
+        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
+            return refused(format!(
+                "{name} is a link: nothing was read or written (keep the file itself in the inbox)"
+            ))
+        }
+        Err(e) => return refused(format!("{name} cannot be read ({})", e.kind())),
+    };
+    let meta = file
+        .metadata()
+        .map_err(|e| Failure::refused(format!("{name} cannot be read ({})", e.kind())))?;
+    if !meta.is_file() {
+        return refused(format!("{name} is not a regular file: nothing was written"));
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_FILE + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| Failure::refused(format!("{name} cannot be read ({})", e.kind())))?;
+    if bytes.len() as u64 > MAX_FILE {
+        return refused(format!("{name} is longer than {MAX_FILE} bytes"));
+    }
+    Ok(Snapshot(Some(bytes)))
+}
+
+/// A JSON value read strictly: a key repeated in one object is an error, where a plain
+/// parse would keep one of the two silently.
+struct Strict(Value);
+
+impl<'de> Deserialize<'de> for Strict {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        d.deserialize_any(StrictVisitor).map(Strict)
+    }
+}
+
+struct StrictVisitor;
+
+/// The error a repeated key gives; matched to word the refusal.
+const REPEATED_KEY: &str = "a key is repeated in one object";
+
+impl<'de> Visitor<'de> for StrictVisitor {
+    type Value = Value;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("JSON")
+    }
+    fn visit_bool<E>(self, v: bool) -> Result<Value, E> {
+        Ok(Value::Bool(v))
+    }
+    fn visit_i64<E>(self, v: i64) -> Result<Value, E> {
+        Ok(Value::from(v))
+    }
+    fn visit_u64<E>(self, v: u64) -> Result<Value, E> {
+        Ok(Value::from(v))
+    }
+    fn visit_f64<E: de::Error>(self, v: f64) -> Result<Value, E> {
+        serde_json::Number::from_f64(v)
+            .map(Value::Number)
+            .ok_or_else(|| E::custom("a number is not finite"))
+    }
+    fn visit_str<E>(self, v: &str) -> Result<Value, E> {
+        Ok(Value::String(v.to_owned()))
+    }
+    fn visit_string<E>(self, v: String) -> Result<Value, E> {
+        Ok(Value::String(v))
+    }
+    fn visit_unit<E>(self) -> Result<Value, E> {
+        Ok(Value::Null)
+    }
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Value, A::Error> {
+        let mut items = Vec::new();
+        while let Some(Strict(item)) = seq.next_element()? {
+            items.push(item);
+        }
+        Ok(Value::Array(items))
+    }
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
+        let mut object = Map::new();
+        while let Some(key) = map.next_key::<String>()? {
+            if object.contains_key(&key) {
+                return Err(de::Error::custom(REPEATED_KEY));
+            }
+            let Strict(value) = map.next_value()?;
+            object.insert(key, value);
+        }
+        Ok(Value::Object(object))
+    }
+}
+
+/// The list in a file: an absent file is an empty list. A file that is not JSON, repeats
+/// a key, or is not a list is refused: it is never "fixed". The reason names a line, never
+/// the file's content.
+fn read_list(name: &str, snapshot: &Snapshot) -> Result<Vec<Value>, Failure> {
+    let Some(bytes) = &snapshot.0 else {
+        return Ok(Vec::new());
+    };
+    let mut parser = serde_json::Deserializer::from_slice(bytes);
+    let parsed = Strict::deserialize(&mut parser).and_then(|Strict(v)| {
+        parser.end()?;
+        Ok(v)
+    });
+    match parsed {
+        Ok(Value::Array(items)) => Ok(items),
+        Ok(_) => refused(format!("{name} is not a list: nothing was written")),
+        Err(e) => {
+            let what = if e.to_string().starts_with(REPEATED_KEY) {
+                REPEATED_KEY
+            } else {
+                "it is not valid JSON"
+            };
+            refused(format!(
+                "{name} cannot be used: {what} (line {}); nothing was written, and the file is never changed to fix it",
+                e.line()
+            ))
+        }
+    }
+}
+
+/// `rules.json`'s entries, as `run` reads them: every entry a rule, no rule twice.
+fn load_rules(snapshot: &Snapshot) -> Result<(Vec<Value>, Vec<Rule>), Failure> {
+    let items = read_list(RULES, snapshot)?;
+    let rules = check_rules(&items)?;
+    Ok((items, rules))
+}
+
+fn check_rules(items: &[Value]) -> Result<Vec<Rule>, Failure> {
+    let mut rules = Vec::with_capacity(items.len());
+    for (n, item) in items.iter().enumerate() {
+        let rule: Rule = serde_json::from_value(item.clone()).map_err(|_| {
+            Failure::refused(format!(
+                "{RULES} is not a file run accepts: rule {} is malformed; nothing was written",
+                n + 1
+            ))
+        })?;
+        rules.push(rule);
+    }
+    RuleTable::new(rules.clone()).map_err(|_| {
+        Failure::refused(format!(
+            "{RULES} is not a file run accepts: it has a rule twice; nothing was written"
+        ))
+    })?;
+    Ok(rules)
+}
+
+/// `facts.json`'s entries, and which `run` accepts (by position) and with which ID.
+struct FactFile {
+    items: Vec<Value>,
+    /// The accepted facts, with their position in `items`.
+    accepted: Vec<(usize, ValidFact)>,
+    /// The rejected entries: position and reason.
+    rejected: Vec<(usize, &'static str)>,
+}
+
+fn load_fact_file(snapshot: &Snapshot) -> Result<FactFile, Failure> {
+    let items = read_list(FACTS, snapshot)?;
+    Ok(classify_facts(items))
+}
+
+fn classify_facts(items: Vec<Value>) -> FactFile {
+    let (valid, rejected) = load_facts(&Value::Array(items.clone()));
+    // load_facts keeps the accepted facts in file order; their positions are the ones
+    // not rejected.
+    let rejected_at: BTreeSet<usize> = rejected.iter().map(|r| r.index).collect();
+    let positions = (0..items.len()).filter(|i| !rejected_at.contains(i));
+    let accepted = positions.zip(valid).collect();
+    FactFile {
+        items,
+        accepted,
+        rejected: rejected.iter().map(|r| (r.index, r.reason)).collect(),
+    }
+}
+
+impl FactFile {
+    fn accepted_ids(&self) -> BTreeSet<String> {
+        self.accepted.iter().map(|(_, f)| f.id.clone()).collect()
+    }
+
+    fn accepted_at(&self, index: usize) -> Option<&ValidFact> {
+        self.accepted
+            .iter()
+            .find(|(i, _)| *i == index)
+            .map(|(_, f)| f)
+    }
+}
+
+/// The names this command alone writes, for a file and its backup's staging.
+fn staging_name(name: &str) -> String {
+    format!(".{name}.guided-staging")
+}
+
+fn backup_name(name: &str) -> String {
+    format!("{name}.bak")
+}
+
+/// Writes `bytes` to a new private file at the staging name for `name`, synced, and renames
+/// it over `name`.
+fn put(dir: &Path, name: &str, bytes: &[u8]) -> Result<(), Failure> {
+    let staging = dir.join(staging_name(name));
+    let failed =
+        |e: std::io::Error| Failure::refused(format!("{name} cannot be written ({})", e.kind()));
+    let mut file = crate::ownerfile::staging(&staging).map_err(failed)?;
+    file.write_all(bytes).map_err(failed)?;
+    file.sync_all().map_err(failed)?;
+    drop(file);
+    std::fs::rename(&staging, dir.join(name)).map_err(failed)?;
+    Ok(())
+}
+
+/// The write: the previous file's exact bytes to `<name>.bak` first (if there was one),
+/// then the new file; then the directory is synced. If the backup cannot be written,
+/// nothing else is. Returns whether a backup was kept.
+fn commit(dir: &Path, name: &str, before: &Snapshot, items: &[Value]) -> Result<bool, Failure> {
+    let mut bytes = serde_json::to_vec_pretty(&Value::Array(items.to_vec()))?;
+    bytes.push(b'\n');
+    let backed_up = match &before.0 {
+        Some(old) => {
+            put(dir, &backup_name(name), old).map_err(|Failure(why, exit)| {
+                Failure(
+                    format!("{why}: the backup was not made, so nothing was written"),
+                    exit,
+                )
+            })?;
+            true
+        }
+        None => false,
+    };
+    put(dir, name, &bytes)?;
+    if let Ok(d) = File::open(dir) {
+        let _ = d.sync_all();
+    }
+    Ok(backed_up)
+}
+
+/// The inbox, opened for a change: its checked directory, locked against `run` and every
+/// other command until this is dropped. A staging file an interrupted change left behind
+/// is removed (only those names, and only regular files).
+struct Locked {
+    _claimed: Claimed,
+    dir: PathBuf,
+}
+
+fn open_locked(dir: &Path) -> Result<Locked, Failure> {
+    let claimed = match Claimed::new(dir, false) {
+        Ok(claimed) => claimed,
+        Err(AgentError::StoreBusy) => {
+            return refused(
+                "run is using this inbox (or another command is): quit it first, then run this command again",
+            )
+        }
+        Err(e) => return Err(e.into()),
+    };
+    let dir = claimed.dir().to_owned();
+    for name in [RULES, FACTS] {
+        for leftover in [staging_name(name), staging_name(&backup_name(name))] {
+            let path = dir.join(leftover);
+            if std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_file()) {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+    }
+    Ok(Locked {
+        _claimed: claimed,
+        dir,
+    })
+}
+
+/// The pairings a rule can be written for: every one but a revoked one, in a fixed order.
+fn offered(dir: &Path, pairings: Pairings) -> Result<Vec<PairingRecord>, Failure> {
+    let mut list: Vec<PairingRecord> = pairings(dir)?
+        .into_iter()
+        .filter(|p| p.state != "revoked")
+        .collect();
+    list.sort_by(|a, b| a.pairing_id.cmp(&b.pairing_id));
+    Ok(list)
+}
+
+const CHANGED: &str =
+    "changed while you were answering, so nothing was written: run the command again to see it as it is now";
+
+// ---- asking -----------------------------------------------------------------------------
+
+fn ask(io: &mut dyn SetupIo, prompt: &str) -> Result<String, Failure> {
+    io.ask(prompt)
+        .map_err(|_| Failure::refused("no answer: nothing was written"))
+}
+
+fn yes(io: &mut dyn SetupIo, prompt: &str) -> Result<bool, Failure> {
+    Ok(matches!(
+        ask(io, prompt)?.trim(),
+        "y" | "Y" | "yes" | "Yes" | "YES"
+    ))
+}
+
+/// One of `lines` by its number; an empty answer is `default`, when there is one.
+fn choose(
+    io: &mut dyn SetupIo,
+    lines: &[String],
+    prompt: &str,
+    default: Option<usize>,
+) -> Result<usize, Failure> {
+    for (n, line) in lines.iter().enumerate() {
+        io.say(&format!("  {}. {line}", n + 1));
+    }
+    loop {
+        let answer = ask(io, prompt)?;
+        let answer = answer.trim();
+        if answer.is_empty() {
+            if let Some(d) = default {
+                return Ok(d);
+            }
+        }
+        match answer.parse::<usize>() {
+            Ok(n) if (1..=lines.len()).contains(&n) => return Ok(n - 1),
+            _ => io.say(&format!("Answer with a number from 1 to {}.", lines.len())),
+        }
+    }
+}
+
+fn has_control(text: &str) -> bool {
+    text.chars().any(char::is_control)
+}
+
+fn check_project(project: &str) -> Result<(), &'static str> {
+    if project.is_empty() {
+        Err("a project name is needed")
+    } else if project.len() > MAX_PROJECT_BYTES {
+        Err("a project is at most 128 bytes")
+    } else if has_control(project) {
+        Err("a project has no control characters")
+    } else {
+        Ok(())
+    }
+}
+
+/// A project: typed, or one of `known` by its number.
+fn ask_project(io: &mut dyn SetupIo, known: &[String]) -> Result<String, Failure> {
+    if !known.is_empty() {
+        io.say("Projects already named in your rules and facts:");
+        for (n, p) in known.iter().enumerate() {
+            io.say(&format!("  {}. {}", n + 1, inert_text(p)));
+        }
+    }
+    let prompt = if known.is_empty() {
+        "Which project? Its name: "
+    } else {
+        "Which project? Its name, or the number of one above: "
+    };
+    loop {
+        let answer = ask(io, prompt)?;
+        let answer = answer.trim();
+        if let Ok(n) = answer.parse::<usize>() {
+            if (1..=known.len()).contains(&n) {
+                return Ok(known[n - 1].clone());
+            }
+        }
+        match check_project(answer) {
+            Ok(()) => return Ok(answer.to_owned()),
+            Err(why) => io.say(&format!("{why}.")),
+        }
+    }
+}
+
+fn type_lines() -> Vec<String> {
+    TYPE_MEANINGS
+        .iter()
+        .map(|(t, meaning)| format!("{t}: {meaning}"))
+        .collect()
+}
+
+fn known_projects(facts: &FactFile, rules: &[Rule]) -> Vec<String> {
+    let mut set = BTreeSet::new();
+    for (_, f) in &facts.accepted {
+        set.insert(f.project.clone());
+    }
+    for r in rules {
+        set.insert(r.project.clone());
+    }
+    set.into_iter().collect()
+}
+
+fn peer_name(peer: &str, pairings: &[PairingRecord]) -> String {
+    match pairings.iter().find(|p| p.pairing_id == peer) {
+        Some(p) => format!(
+            "{} (pairing {})",
+            inert_text(&p.user_id),
+            inert_text(&p.pairing_id)
+        ),
+        None => format!("pairing {} (not a pairing of this inbox)", inert_text(peer)),
+    }
+}
+
+fn decision_words(rule: &Rule) -> &'static str {
+    match (rule.decision, rule.require_reviewed) {
+        (Decision::Auto, true) => "auto, from checked facts only",
+        (Decision::Auto, false) => "auto, from any fact, checked or not",
+        (Decision::NeedsApproval, _) => "needs-approval",
+        (Decision::Refuse, _) => "refuse",
+    }
+}
+
+fn describe_rule(rule: &Rule, pairings: &[PairingRecord]) -> String {
+    format!(
+        "{} may ask {} about project \"{}\": {}",
+        peer_name(&rule.peer, pairings),
+        inert_text(&rule.request_type),
+        inert_text(&rule.project),
+        decision_words(rule)
+    )
+}
+
+fn recorded(fact: &Fact) -> String {
+    fact.provenance
+        .recorded_at
+        .format(&Rfc3339)
+        .unwrap_or_else(|_| "(a time that cannot be shown)".into())
+}
+
+/// A fact's metadata, never its statement.
+fn describe_fact(n: usize, fact: &Fact) -> String {
+    format!(
+        "fact {n}: project \"{}\", answers {}, source \"{}\", recorded {}, {}",
+        inert_text(&fact.project),
+        inert_text(&fact.answers.join(", ")),
+        inert_text(&fact.provenance.source),
+        recorded(fact),
+        if fact.reviewed {
+            "checked"
+        } else {
+            "not checked"
+        }
+    )
+}
+
+fn done(io: &mut dyn SetupIo, name: &str, backed_up: bool) {
+    if backed_up {
+        io.say(&format!(
+            "The previous {name} is kept as {}.",
+            backup_name(name)
+        ));
+    }
+    io.say(RESTART);
+}
+
+fn nothing(io: &mut dyn SetupIo) -> Result<(), Failure> {
+    io.say("Nothing was written.");
+    Ok(())
+}
+
+// ---- rule add ---------------------------------------------------------------------------
+
+/// `rule add` (Decision 007, 2b).
+pub fn rule_add(dir: &Path, io: &mut dyn SetupIo, pairings: Pairings) -> Result<(), Failure> {
+    let locked = open_locked(dir)?;
+    let dir = &locked.dir;
+    let rules_before = read_snapshot(dir, RULES)?;
+    let (mut items, rules) = load_rules(&rules_before)?;
+    let facts_before = read_snapshot(dir, FACTS)?;
+    let facts = load_fact_file(&facts_before)?;
+    let peers = offered(dir, pairings)?;
+    if peers.is_empty() {
+        return refused(
+            "this inbox has no pairing to write a rule for: pair with someone first (pair invite or pair accept)",
+        );
+    }
+
+    io.say("A rule says what one paired peer may ask about one project, and what happens to each question.");
+    io.say("Which peer?");
+    let lines: Vec<String> = peers
+        .iter()
+        .map(|p| {
+            format!(
+                "{} (pairing {}, {})",
+                inert_text(&p.user_id),
+                inert_text(&p.pairing_id),
+                p.state
+            )
+        })
+        .collect();
+    let peer = &peers[choose(io, &lines, "Number: ", None)?];
+    io.say("Which request type?");
+    let request_type = REQUEST_TYPES[choose(io, &type_lines(), "Number: ", None)?];
+    let project = ask_project(io, &known_projects(&facts, &rules))?;
+    io.say("What happens to each question?");
+    let decisions = [
+        "needs-approval: each answer waits for you to approve it in run".to_owned(),
+        "auto: answers go out without you, from your facts".to_owned(),
+        "refuse: every question is refused (the same as no rule; useful to state it)".to_owned(),
+    ];
+    let decision = [Decision::NeedsApproval, Decision::Auto, Decision::Refuse]
+        [choose(io, &decisions, "Number [1]: ", Some(0))?];
+    let mut rule = Rule {
+        peer: peer.pairing_id.clone(),
+        request_type: request_type.to_owned(),
+        project,
+        decision,
+        require_reviewed: false,
+    };
+
+    let same = |r: &Rule| {
+        r.peer == rule.peer && r.request_type == rule.request_type && r.project == rule.project
+    };
+    let existing = rules.iter().position(same);
+    if let Some(n) = existing {
+        io.say(&format!(
+            "Rule {} already covers this peer, type and project: {}",
+            n + 1,
+            describe_rule(&rules[n], &peers)
+        ));
+        if !yes(io, "Replace it? [y/N] ")? {
+            return nothing(io);
+        }
+    }
+
+    if decision == Decision::Auto {
+        rule.require_reviewed = true;
+        if yes(
+            io,
+            "Also answer automatically from facts you have NOT checked against their source? [y/N] ",
+        )? {
+            rule.require_reviewed = false;
+        }
+        show_disclosure(io, &rule, &peers, &facts);
+        if !yes(io, "Let answers to this peer leave without you? [y/N] ")? {
+            if !yes(io, "Write it as needs-approval instead? [y/N] ")? {
+                return nothing(io);
+            }
+            rule.decision = Decision::NeedsApproval;
+            rule.require_reviewed = false;
+        }
+    }
+
+    io.say(&format!("The rule: {}.", describe_rule(&rule, &peers)));
+    if !yes(io, "Write this rule? [y/N] ")? {
+        return nothing(io);
+    }
+
+    // Every input of what was shown, again, under the lock.
+    if read_snapshot(dir, RULES)? != rules_before
+        || read_snapshot(dir, FACTS)? != facts_before
+        || offered(dir, pairings)? != peers
+    {
+        return refused(format!(
+            "{RULES}, {FACTS} or this inbox's pairings {CHANGED}"
+        ));
+    }
+    let value = serde_json::to_value(&rule)?;
+    match existing {
+        Some(n) => items[n] = value,
+        None => items.push(value),
+    }
+    check_rules(&items)?;
+    let backed_up = commit(dir, RULES, &rules_before, &items)?;
+    io.say(&format!(
+        "Rule {} written.",
+        existing.unwrap_or(items.len() - 1) + 1
+    ));
+    done(io, RULES, backed_up);
+    Ok(())
+}
+
+/// What an `auto` rule discloses, shown before its own consent.
+fn show_disclosure(io: &mut dyn SetupIo, rule: &Rule, peers: &[PairingRecord], facts: &FactFile) {
+    io.say(&format!(
+        "With this rule, {} asking {} about project \"{}\" is answered without you:",
+        peer_name(&rule.peer, peers),
+        inert_text(&rule.request_type),
+        inert_text(&rule.project)
+    ));
+    let in_scope: Vec<(usize, &ValidFact)> = facts
+        .accepted
+        .iter()
+        .filter(|(_, f)| f.project == rule.project && f.answers.contains(&rule.request_type))
+        .map(|(i, f)| (*i + 1, f))
+        .collect();
+    let (eligible, not): (Vec<_>, Vec<_>) = in_scope
+        .iter()
+        .partition(|(_, f)| f.reviewed || !rule.require_reviewed);
+    if eligible.is_empty() {
+        io.say("  Answered automatically today: no fact yet.");
+    } else {
+        io.say("  Answered automatically today, from:");
+        for (n, f) in &eligible {
+            io.say(&format!("    {}", describe_fact(*n, f)));
+        }
+    }
+    if !not.is_empty() {
+        io.say("  In scope, but not answered automatically (not checked against their source):");
+        for (n, f) in &not {
+            io.say(&format!("    {}", describe_fact(*n, f)));
+        }
+    }
+    io.say("  Each answer also tells the peer the project, the fact's source label and when the source recorded it.");
+    if rule.require_reviewed {
+        io.say("  Any fact you add later for this project and type, once marked checked, is answered automatically too.");
+    } else {
+        io.say("  Any fact you add later for this project and type is answered automatically too, checked or not.");
+    }
+}
+
+// ---- fact add ---------------------------------------------------------------------------
+
+/// `fact add` (Decision 007, 2c).
+pub fn fact_add(dir: &Path, io: &mut dyn SetupIo, pairings: Pairings) -> Result<(), Failure> {
+    let locked = open_locked(dir)?;
+    let dir = &locked.dir;
+    let facts_before = read_snapshot(dir, FACTS)?;
+    let facts = load_fact_file(&facts_before)?;
+    let rules_before = read_snapshot(dir, RULES)?;
+    let (_, rules) = load_rules(&rules_before)?;
+    let peers = offered(dir, pairings)?;
+
+    io.say("A fact is something a peer's question can be answered from, for one project.");
+    let project = ask_project(io, &known_projects(&facts, &rules))?;
+    let statement = loop {
+        let answer = ask(
+            io,
+            "The fact, in one line (it is sent as an answer's text): ",
+        )?;
+        let answer = answer.trim();
+        if answer.is_empty() {
+            io.say("The fact is needed.");
+        } else if answer.chars().count() > MAX_TEXT_CHARS {
+            io.say("A fact is at most 4000 characters.");
+        } else if has_control(answer) {
+            io.say("A fact has no control characters.");
+        } else {
+            break answer.to_owned();
+        }
+    };
+    io.say("Which request types may it answer?");
+    for (n, line) in type_lines().iter().enumerate() {
+        io.say(&format!("  {}. {line}", n + 1));
+    }
+    let answers: Vec<String> = loop {
+        let answer = ask(io, "Numbers, separated by commas: ")?;
+        let picked: Option<BTreeSet<usize>> = answer
+            .split(',')
+            .map(|n| {
+                n.trim()
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|n| (1..=REQUEST_TYPES.len()).contains(n))
+            })
+            .collect();
+        match picked {
+            Some(set) if !set.is_empty() => {
+                break set
+                    .into_iter()
+                    .map(|n| REQUEST_TYPES[n - 1].to_owned())
+                    .collect()
+            }
+            _ => io.say(&format!(
+                "Answer with numbers from 1 to {}, separated by commas.",
+                REQUEST_TYPES.len()
+            )),
+        }
+    };
+    if answers.len() > 1 {
+        io.say("A peer can reach this fact through whichever of these types has your most permissive rule.");
+    }
+    io.say("Its source label is sent with every answer: a label, never content; choose one you are happy to disclose.");
+    let source = loop {
+        let answer = ask(io, "Source label: ")?;
+        let answer = answer.trim();
+        if answer.is_empty() {
+            io.say("A source label is needed.");
+        } else if answer.chars().count() > MAX_SOURCE_CHARS {
+            io.say("A source label is at most 128 characters.");
+        } else if has_control(answer) {
+            io.say("A source label has no control characters.");
+        } else {
+            break answer.to_owned();
+        }
+    };
+    io.say("When did the source record it? The source's own date, not today's; it is sent with every answer.");
+    let recorded_at = loop {
+        let answer = ask(io, "Date (YYYY-MM-DD): ")?;
+        match parse_date(answer.trim()) {
+            Some(at) => break at,
+            None => io.say("Answer with a date such as 2026-03-01."),
+        }
+    };
+    let reviewed = yes(
+        io,
+        "Have you checked this statement against its source? [y/N] ",
+    )?;
+    let synonyms: Vec<String> = loop {
+        let answer = ask(
+            io,
+            "Other wordings a question may use for it (optional, separated by commas; never sent): ",
+        )?;
+        let words: Vec<String> = answer
+            .split(',')
+            .map(str::trim)
+            .filter(|w| !w.is_empty())
+            .map(str::to_owned)
+            .collect();
+        if words.iter().any(|w| has_control(w)) {
+            io.say("Wordings have no control characters.");
+        } else {
+            break words;
+        }
+    };
+
+    let fact = Fact {
+        id: next_fact_id(&facts.items),
+        project,
+        answers,
+        statement,
+        provenance: Provenance {
+            source,
+            recorded_at,
+        },
+        synonyms,
+        reviewed,
+    };
+    ValidFact::new(fact.clone())
+        .map_err(|why| Failure::refused(format!("this fact cannot be used: {why}")))?;
+
+    io.say(&format!(
+        "The fact, for project \"{}\": {}",
+        inert_text(&fact.project),
+        inert_text(&fact.statement)
+    ));
+    io.say(&format!(
+        "  It may answer: {}. Checked against its source: {}.",
+        fact.answers.join(", "),
+        if fact.reviewed { "yes" } else { "no" }
+    ));
+    io.say(&format!(
+        "  Sent with each answer from it: the fact as the text, the project, the source label \"{}\" and the time {}.",
+        inert_text(&fact.provenance.source),
+        recorded(&fact)
+    ));
+    if !fact.synonyms.is_empty() {
+        io.say(&format!(
+            "  Other wordings (never sent): {}.",
+            inert_text(&fact.synonyms.join(", "))
+        ));
+    }
+    let reaching: Vec<(usize, &Rule)> = rules
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| r.project == fact.project && fact.answers.contains(&r.request_type))
+        .map(|(n, r)| (n + 1, r))
+        .collect();
+    if reaching.is_empty() {
+        io.say("  No rule reaches it yet: every question about it is refused until one does.");
+    } else {
+        io.say("  Your rules for this project and these types:");
+        for (n, r) in &reaching {
+            io.say(&format!("    rule {n}: {}", describe_rule(r, &peers)));
+        }
+    }
+    let automatic: Vec<&(usize, &Rule)> = reaching
+        .iter()
+        .filter(|(_, r)| r.decision == Decision::Auto && (fact.reviewed || !r.require_reviewed))
+        .collect();
+    for (n, r) in &automatic {
+        io.say(&format!(
+            "After run next starts, this fact is answered to {} without you (rule {n}).",
+            peer_name(&r.peer, &peers)
+        ));
+    }
+    if !automatic.is_empty() && !yes(io, "Continue? [y/N] ")? {
+        return nothing(io);
+    }
+    if !yes(io, "Write this fact? [y/N] ")? {
+        return nothing(io);
+    }
+
+    if read_snapshot(dir, FACTS)? != facts_before
+        || read_snapshot(dir, RULES)? != rules_before
+        || offered(dir, pairings)? != peers
+    {
+        return refused(format!(
+            "{FACTS}, {RULES} or this inbox's pairings {CHANGED}"
+        ));
+    }
+    let mut items = facts.items.clone();
+    items.push(serde_json::to_value(&fact)?);
+    let after = classify_facts(items);
+    let mut wanted = facts.accepted_ids();
+    wanted.insert(fact.id.clone());
+    if after.accepted_ids() != wanted || after.rejected != facts.rejected {
+        return refused(format!(
+            "{FACTS} would not load as it does now with this fact added; nothing was written"
+        ));
+    }
+    let backed_up = commit(dir, FACTS, &facts_before, &after.items)?;
+    io.say(&format!("Fact {} written.", after.items.len()));
+    done(io, FACTS, backed_up);
+    Ok(())
+}
+
+/// `YYYY-MM-DD`, as midnight UTC.
+fn parse_date(text: &str) -> Option<OffsetDateTime> {
+    let mut parts = text.split('-');
+    let (y, m, d) = (parts.next()?, parts.next()?, parts.next()?);
+    if parts.next().is_some() || y.len() != 4 || m.len() != 2 || d.len() != 2 {
+        return None;
+    }
+    let month = Month::try_from(m.parse::<u8>().ok()?).ok()?;
+    let date = Date::from_calendar_date(y.parse().ok()?, month, d.parse().ok()?).ok()?;
+    Some(date.midnight().assume_utc())
+}
+
+/// The first `fact-<n>` no entry uses as its `id` (local, never sent: protocol 7).
+fn next_fact_id(items: &[Value]) -> String {
+    let used: BTreeSet<&str> = items
+        .iter()
+        .filter_map(|i| i.get("id").and_then(Value::as_str))
+        .collect();
+    (1..)
+        .map(|n| format!("fact-{n}"))
+        .find(|id| !used.contains(id.as_str()))
+        .unwrap_or_default()
+}
+
+// ---- listings ---------------------------------------------------------------------------
+
+/// `rules`: one numbered line per rule, in words. Reads only; takes no lock.
+pub fn list_rules(dir: &Path, pairings: Pairings) -> Result<Vec<String>, Failure> {
+    let (_, rules) = load_rules(&read_snapshot(dir, RULES)?)?;
+    let peers = pairings(dir).unwrap_or_default();
+    let mut lines = vec![format!(
+        "{RULES}: {} rule{}",
+        rules.len(),
+        if rules.len() == 1 { "" } else { "s" }
+    )];
+    for (n, rule) in rules.iter().enumerate() {
+        lines.push(format!("  {}. {}", n + 1, describe_rule(rule, &peers)));
+    }
+    Ok(lines)
+}
+
+/// `facts`: one numbered line per entry, metadata only: never a statement. Reads only;
+/// takes no lock.
+pub fn list_facts(dir: &Path) -> Result<Vec<String>, Failure> {
+    let facts = load_fact_file(&read_snapshot(dir, FACTS)?)?;
+    let mut lines = vec![format!(
+        "{FACTS}: {} entr{}, {} rejected by run",
+        facts.items.len(),
+        if facts.items.len() == 1 { "y" } else { "ies" },
+        facts.rejected.len()
+    )];
+    for index in 0..facts.items.len() {
+        let line = match facts.accepted_at(index) {
+            Some(f) => describe_fact(index + 1, f),
+            None => {
+                let reason = facts
+                    .rejected
+                    .iter()
+                    .find(|(i, _)| *i == index)
+                    .map_or("rejected", |(_, r)| r);
+                format!("entry {}: rejected by run: {reason}", index + 1)
+            }
+        };
+        lines.push(format!("  {line}"));
+    }
+    Ok(lines)
+}
+
+// ---- remove -----------------------------------------------------------------------------
+
+fn entry_number(n: &str, count: usize, what: &str) -> Result<usize, Failure> {
+    match n.parse::<usize>() {
+        Ok(n) if (1..=count).contains(&n) => Ok(n - 1),
+        _ if count == 0 => refused(format!("there is no {what} to remove")),
+        _ => refused(format!(
+            "give the number of a {what}, from 1 to {count} (see the listing)"
+        )),
+    }
+}
+
+/// `rule remove <n>`.
+pub fn rule_remove(
+    dir: &Path,
+    n: &str,
+    io: &mut dyn SetupIo,
+    pairings: Pairings,
+) -> Result<(), Failure> {
+    let locked = open_locked(dir)?;
+    let dir = &locked.dir;
+    let before = read_snapshot(dir, RULES)?;
+    let (mut items, rules) = load_rules(&before)?;
+    let index = entry_number(n, rules.len(), "rule")?;
+    let peers = pairings(dir).unwrap_or_default();
+    io.say(&format!(
+        "Rule {}: {}.",
+        index + 1,
+        describe_rule(&rules[index], &peers)
+    ));
+    if !yes(io, &format!("Remove rule {}? [y/N] ", index + 1))? {
+        return nothing(io);
+    }
+    if read_snapshot(dir, RULES)? != before {
+        return refused(format!("{RULES} {CHANGED}"));
+    }
+    items.remove(index);
+    check_rules(&items)?;
+    let backed_up = commit(dir, RULES, &before, &items)?;
+    io.say(&format!("Rule {} removed.", index + 1));
+    done(io, RULES, backed_up);
+    Ok(())
+}
+
+/// `fact remove <n>`: the one entry is shown, its statement included, for this
+/// confirmation only.
+pub fn fact_remove(dir: &Path, n: &str, io: &mut dyn SetupIo) -> Result<(), Failure> {
+    let locked = open_locked(dir)?;
+    let dir = &locked.dir;
+    let before = read_snapshot(dir, FACTS)?;
+    let facts = load_fact_file(&before)?;
+    let index = entry_number(n, facts.items.len(), "fact")?;
+    match facts.accepted_at(index) {
+        Some(f) => {
+            io.say(&format!("{}.", describe_fact(index + 1, f)));
+            io.say(&format!("  The fact: {}", inert_text(&f.statement)));
+        }
+        None => io.say(&format!(
+            "Entry {} is one run rejects; removing it changes no answer.",
+            index + 1
+        )),
+    }
+    if !yes(io, &format!("Remove entry {}? [y/N] ", index + 1))? {
+        return nothing(io);
+    }
+    if read_snapshot(dir, FACTS)? != before {
+        return refused(format!("{FACTS} {CHANGED}"));
+    }
+    let mut items = facts.items.clone();
+    items.remove(index);
+    let after = classify_facts(items);
+    let mut wanted = facts.accepted_ids();
+    if let Some(f) = facts.accepted_at(index) {
+        wanted.remove(&f.id);
+    }
+    // Nothing else may change: in particular, removing an entry must not make a rejected
+    // one (a repeated ID) accepted.
+    if after.accepted_ids() != wanted {
+        return refused(format!(
+            "removing entry {} would change which other facts run accepts; nothing was written (edit {FACTS} to settle the repeated ID)",
+            index + 1
+        ));
+    }
+    let backed_up = commit(dir, FACTS, &before, &after.items)?;
+    io.say(&format!("Entry {} removed.", index + 1));
+    done(io, FACTS, backed_up);
+    Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::cell::Cell;
+    use std::collections::VecDeque;
+    use std::os::unix::fs::PermissionsExt;
+
+    use super::*;
+
+    /// Something done when a prompt containing the text is asked.
+    type Hook = Option<(&'static str, Box<dyn FnMut()>)>;
+
+    /// Answers given in order; `hook` runs when a prompt containing its text is asked.
+    struct Scripted {
+        answers: VecDeque<&'static str>,
+        said: Vec<String>,
+        asked: Vec<String>,
+        hook: Hook,
+    }
+
+    impl Scripted {
+        fn new(answers: &[&'static str]) -> Self {
+            Self {
+                answers: answers.iter().copied().collect(),
+                said: Vec::new(),
+                asked: Vec::new(),
+                hook: None,
+            }
+        }
+        fn text(&self) -> String {
+            self.said.join("\n")
+        }
+    }
+
+    impl SetupIo for Scripted {
+        fn ask(&mut self, prompt: &str) -> std::io::Result<String> {
+            self.asked.push(prompt.to_owned());
+            if let Some((at, hook)) = &mut self.hook {
+                if prompt.contains(*at) {
+                    hook();
+                }
+            }
+            self.answers
+                .pop_front()
+                .map(str::to_owned)
+                .ok_or_else(|| std::io::ErrorKind::UnexpectedEof.into())
+        }
+        fn ask_hidden(&mut self, prompt: &str) -> std::io::Result<String> {
+            self.ask(prompt)
+        }
+        fn say(&mut self, line: &str) {
+            self.said.push(line.to_owned());
+        }
+    }
+
+    fn inbox(name: &str) -> PathBuf {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target/tmp")
+            .join(format!("guided-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        dir
+    }
+
+    fn pairing(id: &str, user: &str, state: &'static str) -> PairingRecord {
+        PairingRecord {
+            pairing_id: id.into(),
+            user_id: user.into(),
+            state,
+            reason: None,
+        }
+    }
+
+    fn two_peers(_: &Path) -> Result<Vec<PairingRecord>, Failure> {
+        Ok(vec![
+            pairing("pairing-0002", "@carol:relay.example", "active"),
+            pairing("pairing-0001", "@bob:relay.example", "active"),
+            pairing("pairing-0003", "@dan:relay.example", "revoked"),
+        ])
+    }
+
+    fn fact_json(id: &str, project: &str, answers: &[&str], reviewed: bool) -> Value {
+        serde_json::json!({
+            "id": id, "project": project, "answers": answers,
+            "statement": format!("synthetic statement {id}"),
+            "provenance": {"source": format!("label-{id}"), "recordedAt": "2026-01-02T00:00:00Z"},
+            "reviewed": reviewed,
+        })
+    }
+
+    fn write(dir: &Path, name: &str, value: &Value) -> Vec<u8> {
+        let bytes = serde_json::to_vec(value).unwrap();
+        std::fs::write(dir.join(name), &bytes).unwrap();
+        bytes
+    }
+
+    fn read(dir: &Path, name: &str) -> Value {
+        serde_json::from_slice(&std::fs::read(dir.join(name)).unwrap()).unwrap()
+    }
+
+    fn mode(path: &Path) -> u32 {
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    /// A needs-approval rule, written for the peer chosen by number (revoked ones are not
+    /// offered), with the old file's exact bytes kept as rules.json.bak, both 0600.
+    #[test]
+    fn rule_add_writes_one_rule_and_keeps_the_old_file() {
+        let dir = inbox("rule-add");
+        let old = b"[\n\n]\n".to_vec();
+        std::fs::write(dir.join(RULES), &old).unwrap();
+        let mut io = Scripted::new(&["1", "1", "garden", "", "y"]);
+        rule_add(&dir, &mut io, &two_peers).unwrap();
+        assert!(!io.text().contains("@dan"), "a revoked pairing was offered");
+        let rules = read(&dir, RULES);
+        assert_eq!(
+            rules,
+            serde_json::json!([{"peer": "pairing-0001", "requestType": "fact.lookup",
+                "project": "garden", "decision": "needs-approval", "requireReviewed": false}])
+        );
+        check_rules(rules.as_array().unwrap()).unwrap();
+        assert_eq!(std::fs::read(dir.join("rules.json.bak")).unwrap(), old);
+        assert_eq!(mode(&dir.join(RULES)), 0o600);
+        assert_eq!(mode(&dir.join("rules.json.bak")), 0o600);
+        assert!(io.text().contains(RESTART));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// `auto` shows the exact disclosure (facts by number and label, never their text),
+    /// needs its own consent, and requireReviewed is on unless unchecked facts are asked
+    /// for separately. Declined, it is written as needs-approval only when asked to be.
+    #[test]
+    fn auto_has_its_own_consent() {
+        let dir = inbox("auto");
+        write(&dir, RULES, &serde_json::json!([]));
+        write(
+            &dir,
+            FACTS,
+            &serde_json::json!([
+                fact_json("a", "garden", &["fact.lookup"], true),
+                fact_json("b", "garden", &["fact.lookup"], false),
+                fact_json("c", "other", &["fact.lookup"], true),
+            ]),
+        );
+        // Consent given: auto, checked facts only.
+        let mut io = Scripted::new(&["1", "1", "garden", "2", "n", "y", "y"]);
+        rule_add(&dir, &mut io, &two_peers).unwrap();
+        let text = io.text();
+        assert!(
+            text.contains("Answered automatically today, from:"),
+            "{text}"
+        );
+        assert!(text.contains("fact 1: project \"garden\""), "{text}");
+        assert!(
+            text.contains("In scope, but not answered automatically"),
+            "{text}"
+        );
+        assert!(text.contains("fact 2: project \"garden\""), "{text}");
+        assert!(
+            !text.contains("fact 3:"),
+            "another project's fact was listed: {text}"
+        );
+        assert!(
+            !text.contains("synthetic statement"),
+            "a statement was shown: {text}"
+        );
+        assert!(text.contains("once marked checked"), "{text}");
+        assert_eq!(read(&dir, RULES)[0]["decision"], "auto");
+        assert_eq!(read(&dir, RULES)[0]["requireReviewed"], true);
+
+        // Unchecked facts asked for: both are eligible, and the future line says so.
+        let mut io = Scripted::new(&["2", "1", "garden", "2", "y", "y", "y"]);
+        rule_add(&dir, &mut io, &two_peers).unwrap();
+        assert!(io.text().contains("checked or not"), "{}", io.text());
+        assert_eq!(read(&dir, RULES)[1]["requireReviewed"], false);
+
+        // Consent declined, then needs-approval declined: nothing written.
+        let before = std::fs::read(dir.join(RULES)).unwrap();
+        let mut io = Scripted::new(&["1", "2", "garden", "2", "n", "n", "n"]);
+        rule_add(&dir, &mut io, &two_peers).unwrap();
+        assert_eq!(std::fs::read(dir.join(RULES)).unwrap(), before);
+        // Declined, then needs-approval accepted.
+        let mut io = Scripted::new(&["1", "2", "garden", "2", "n", "n", "y", "y"]);
+        rule_add(&dir, &mut io, &two_peers).unwrap();
+        assert_eq!(read(&dir, RULES)[2]["decision"], "needs-approval");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A rule for the same peer, type and project is replaced only when the owner says so,
+    /// and only that entry changes.
+    #[test]
+    fn a_duplicate_is_replaced_only_on_yes() {
+        let dir = inbox("duplicate");
+        let first = serde_json::json!({"peer": "pairing-0001", "requestType": "fact.lookup",
+            "project": "garden", "decision": "refuse"});
+        let second = serde_json::json!({"peer": "pairing-0002", "requestType": "fact.lookup",
+            "project": "garden", "decision": "refuse"});
+        write(&dir, RULES, &serde_json::json!([first, second]));
+        let mut io = Scripted::new(&["1", "1", "garden", "", "n"]);
+        rule_add(&dir, &mut io, &two_peers).unwrap();
+        assert_eq!(read(&dir, RULES), serde_json::json!([first, second]));
+        let mut io = Scripted::new(&["1", "1", "garden", "", "y", "y"]);
+        rule_add(&dir, &mut io, &two_peers).unwrap();
+        let rules = read(&dir, RULES);
+        assert_eq!(rules[0]["decision"], "needs-approval");
+        assert_eq!(rules[1], second);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Consent covers every input of what was shown: the file changed, the other file
+    /// changed, or the pairings changed while a question was open, and nothing is written.
+    #[test]
+    fn a_changed_input_while_asking_writes_nothing() {
+        for changed in [RULES, FACTS, "pairings"] {
+            let dir = inbox(&format!("stale-{}", changed.replace('.', "-")));
+            let rules = write(&dir, RULES, &serde_json::json!([]));
+            write(&dir, FACTS, &serde_json::json!([]));
+            let calls = Cell::new(0);
+            let pairings = |d: &Path| {
+                calls.set(calls.get() + 1);
+                let mut list = two_peers(d)?;
+                if changed == "pairings" && calls.get() > 1 {
+                    list[0].state = "suspended";
+                }
+                Ok(list)
+            };
+            let mut io = Scripted::new(&["1", "1", "garden", "", "y"]);
+            if changed != "pairings" {
+                let path = dir.join(changed);
+                io.hook = Some((
+                    "Write this rule?",
+                    Box::new(move || std::fs::write(&path, b"[ ]").unwrap()),
+                ));
+            }
+            let Failure(why, _) = rule_add(&dir, &mut io, &pairings).unwrap_err();
+            assert!(
+                why.contains("changed while you were answering"),
+                "{changed}: {why}"
+            );
+            if changed != RULES {
+                assert_eq!(std::fs::read(dir.join(RULES)).unwrap(), rules, "{changed}");
+            }
+            assert!(!dir.join("rules.json.bak").exists(), "{changed}");
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
+    /// A file is never fixed: not JSON, a repeated key, not a list, a link, or not a file
+    /// run accepts are each refused with nothing written, and the reason quotes no content.
+    #[test]
+    fn a_file_run_would_not_read_is_refused() {
+        let cases: [(&str, &[u8], &str); 4] = [
+            ("broken", b"[{\"peer\": \"secret-ish\" oops}]", "not valid JSON"),
+            (
+                "repeated",
+                b"[{\"peer\":\"a\",\"peer\":\"b\",\"requestType\":\"fact.lookup\",\"project\":\"p\",\"decision\":\"refuse\"}]",
+                REPEATED_KEY,
+            ),
+            ("object", b"{}", "not a list"),
+            ("unknown", b"[{\"peer\":\"a\",\"requestType\":\"fact.lookup\",\"project\":\"p\",\"decision\":\"refuse\",\"x\":1}]", "rule 1 is malformed"),
+        ];
+        for (name, bytes, reason) in cases {
+            let dir = inbox(&format!("refused-{name}"));
+            std::fs::write(dir.join(RULES), bytes).unwrap();
+            let mut io = Scripted::new(&[]);
+            let Failure(why, _) = rule_add(&dir, &mut io, &two_peers).unwrap_err();
+            assert!(why.contains(reason), "{name}: {why}");
+            assert!(!why.contains("secret-ish"), "{name}: {why}");
+            assert!(io.asked.is_empty(), "{name}: a question was asked");
+            assert_eq!(std::fs::read(dir.join(RULES)).unwrap(), bytes, "{name}");
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+        let dir = inbox("refused-link");
+        std::fs::write(dir.join("elsewhere.json"), b"[]").unwrap();
+        std::os::unix::fs::symlink("elsewhere.json", dir.join(RULES)).unwrap();
+        // The store directory's own check refuses a link in the inbox before anything is
+        // read; read_snapshot's no-follow open is the second line.
+        let Failure(why, _) = rule_add(&dir, &mut Scripted::new(&[]), &two_peers).unwrap_err();
+        assert!(why.contains("not a plain file"), "{why}");
+        assert!(
+            matches!(read_snapshot(&dir, RULES), Err(Failure(why, _)) if why.contains("is a link"))
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// While run (or any command) holds the inbox's lock, nothing is asked or written.
+    #[test]
+    fn a_running_inbox_is_refused() {
+        let dir = inbox("busy");
+        write(&dir, RULES, &serde_json::json!([]));
+        let held = Claimed::new(&dir, false).unwrap();
+        let mut io = Scripted::new(&[]);
+        let Failure(why, _) = rule_add(&dir, &mut io, &two_peers).unwrap_err();
+        assert!(why.contains("run is using this inbox"), "{why}");
+        let Failure(why, _) = fact_add(&dir, &mut io, &two_peers).unwrap_err();
+        assert!(why.contains("run is using this inbox"), "{why}");
+        assert!(io.asked.is_empty());
+        drop(held);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A fact is written with a fresh local ID, unchecked unless the owner says otherwise,
+    /// with the source's date; entries run rejects (an unknown field) are kept exactly as
+    /// they were read.
+    #[test]
+    fn fact_add_keeps_every_entry_and_asks_about_checking() {
+        let dir = inbox("fact-add");
+        let mut odd = fact_json("fact-1", "garden", &["fact.lookup"], true);
+        odd["futureField"] = serde_json::json!({"kept": [1, 2.5, "x"]});
+        let kept = fact_json("fact-2", "garden", &["fact.lookup"], true);
+        write(&dir, FACTS, &serde_json::json!([odd, kept]));
+        write(&dir, RULES, &serde_json::json!([]));
+        let mut io = Scripted::new(&[
+            "garden",
+            "The synthetic gate code is 1234",
+            "1, 3",
+            "synthetic-notebook",
+            "2026-03-01",
+            "",
+            "gate, entry code",
+            "y",
+        ]);
+        fact_add(&dir, &mut io, &two_peers).unwrap();
+        let facts = read(&dir, FACTS);
+        assert_eq!(facts[0], odd);
+        assert_eq!(facts[1], kept);
+        let added = &facts[2];
+        assert_eq!(added["id"], "fact-3");
+        assert_eq!(added["reviewed"], false);
+        assert_eq!(
+            added["answers"],
+            serde_json::json!(["fact.lookup", "activity.query"])
+        );
+        assert_eq!(added["provenance"]["recordedAt"], "2026-03-01T00:00:00Z");
+        assert_eq!(added["synonyms"], serde_json::json!(["gate", "entry code"]));
+        let text = io.text();
+        assert!(text.contains("most permissive rule"), "{text}");
+        assert!(text.contains("the time 2026-03-01T00:00:00Z"), "{text}");
+        assert!(text.contains("No rule reaches it yet"), "{text}");
+        let after = classify_facts(facts.as_array().unwrap().clone());
+        assert_eq!(after.rejected.len(), 1);
+        assert_eq!(after.accepted.len(), 2);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A new fact an existing auto rule would answer is named, and needs its own yes: also
+    /// under an auto rule without requireReviewed, for an unchecked fact.
+    #[test]
+    fn a_fact_an_auto_rule_would_answer_needs_its_own_yes() {
+        let dir = inbox("fact-auto");
+        write(&dir, FACTS, &serde_json::json!([]));
+        write(
+            &dir,
+            RULES,
+            &serde_json::json!([
+                {"peer": "pairing-0001", "requestType": "fact.lookup", "project": "garden",
+                 "decision": "auto", "requireReviewed": false},
+                {"peer": "pairing-0002", "requestType": "fact.lookup", "project": "garden",
+                 "decision": "auto", "requireReviewed": true},
+            ]),
+        );
+        let answers = [
+            "garden",
+            "Synthetic fact",
+            "1",
+            "label",
+            "2026-03-01",
+            "n",
+            "",
+        ];
+        // Declined: nothing written.
+        let mut script = answers.to_vec();
+        script.push("n");
+        let mut io = Scripted::new(&script);
+        fact_add(&dir, &mut io, &two_peers).unwrap();
+        let text = io.text();
+        assert!(
+            text.contains("answered to @bob:relay.example (pairing pairing-0001) without you"),
+            "{text}"
+        );
+        assert!(
+            !text.contains("@carol:relay.example (pairing pairing-0002) without you"),
+            "an unchecked fact was named for a checked-only rule: {text}"
+        );
+        assert_eq!(read(&dir, FACTS), serde_json::json!([]));
+        // Accepted, then written.
+        let mut script = answers.to_vec();
+        script.extend(["y", "y"]);
+        fact_add(&dir, &mut Scripted::new(&script), &two_peers).unwrap();
+        assert_eq!(read(&dir, FACTS).as_array().unwrap().len(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The facts listing gives metadata only; a statement appears only in the one-entry
+    /// remove confirmation. Removing an entry that would make a rejected one (a repeated
+    /// ID) accepted is refused.
+    #[test]
+    fn listing_and_removing_facts() {
+        let dir = inbox("facts-list");
+        let a = fact_json("same", "garden", &["fact.lookup"], true);
+        let b = fact_json("same", "garden", &["billing.question"], true);
+        let c = fact_json("other", "garden", &["fact.lookup"], false);
+        write(&dir, FACTS, &serde_json::json!([a, b, c]));
+        let lines = list_facts(&dir).unwrap().join("\n");
+        assert!(!lines.contains("synthetic statement"), "{lines}");
+        assert!(
+            lines.contains("entry 2: rejected by run: duplicate fact id"),
+            "{lines}"
+        );
+        assert!(lines.contains("fact 3: project \"garden\""), "{lines}");
+
+        let Failure(why, _) = fact_remove(&dir, "1", &mut Scripted::new(&["y"])).unwrap_err();
+        assert!(
+            why.contains("would change which other facts run accepts"),
+            "{why}"
+        );
+        let mut io = Scripted::new(&["y"]);
+        fact_remove(&dir, "3", &mut io).unwrap();
+        assert!(
+            io.text().contains("The fact: synthetic statement other"),
+            "{}",
+            io.text()
+        );
+        assert_eq!(read(&dir, FACTS), serde_json::json!([a, b]));
+        let Failure(why, _) = fact_remove(&dir, "9", &mut Scripted::new(&[])).unwrap_err();
+        assert!(why.contains("from 1 to 2"), "{why}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// If the backup cannot be written, the file is left as it was. A staging file an
+    /// interrupted change left is removed; a link of that name is not followed.
+    #[test]
+    fn a_failed_backup_writes_nothing_and_leftovers_are_cleared() {
+        let dir = inbox("backup");
+        let before = write(
+            &dir,
+            RULES,
+            &serde_json::json!([{"peer": "pairing-0001", "requestType": "fact.lookup",
+                "project": "garden", "decision": "refuse"}]),
+        );
+        std::fs::create_dir(dir.join("rules.json.bak")).unwrap();
+        let Failure(why, _) =
+            rule_remove(&dir, "1", &mut Scripted::new(&["y"]), &two_peers).unwrap_err();
+        assert!(why.contains("the backup was not made"), "{why}");
+        assert_eq!(std::fs::read(dir.join(RULES)).unwrap(), before);
+        std::fs::remove_dir(dir.join("rules.json.bak")).unwrap();
+
+        // A link at a staging name: the inbox is refused as a whole, nothing followed.
+        std::fs::write(dir.join("target.txt"), b"keep").unwrap();
+        let link = dir.join(staging_name(FACTS));
+        std::os::unix::fs::symlink("target.txt", &link).unwrap();
+        let Failure(why, _) =
+            rule_remove(&dir, "1", &mut Scripted::new(&["y"]), &two_peers).unwrap_err();
+        assert!(why.contains("not a plain file"), "{why}");
+        assert_eq!(std::fs::read(dir.join("target.txt")).unwrap(), b"keep");
+        assert_eq!(std::fs::read(dir.join(RULES)).unwrap(), before);
+        std::fs::remove_file(&link).unwrap();
+
+        let leftover = dir.join(staging_name(RULES));
+        std::fs::write(&leftover, b"partial").unwrap();
+        rule_remove(&dir, "1", &mut Scripted::new(&["y"]), &two_peers).unwrap();
+        assert!(!leftover.exists());
+        assert_eq!(read(&dir, RULES), serde_json::json!([]));
+        assert_eq!(std::fs::read(dir.join("rules.json.bak")).unwrap(), before);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// An answer that is refused is asked again with its reason; the end of input writes
+    /// nothing.
+    #[test]
+    fn answers_are_checked_and_the_end_of_input_writes_nothing() {
+        let dir = inbox("answers");
+        write(&dir, RULES, &serde_json::json!([]));
+        let mut io = Scripted::new(&["0", "x", "1", "1", "", "1", ""]);
+        let Failure(why, _) = rule_add(&dir, &mut io, &two_peers).unwrap_err();
+        assert!(why.contains("no answer"), "{why}");
+        let text = io.text();
+        assert!(text.contains("Answer with a number from 1 to 2."), "{text}");
+        assert!(text.contains("a project name is needed."), "{text}");
+        assert_eq!(read(&dir, RULES), serde_json::json!([]));
+        assert!(parse_date("2026-02-30").is_none());
+        assert!(parse_date("2026-2-3").is_none());
+        assert!(parse_date("2026-02-28").is_some());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
