@@ -908,20 +908,6 @@ fn staging_name(path: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
-/// `content`, written and synced to `staged`, a file made new for it
-/// ([`crate::ownerfile::create_or_nothing`]). `Err` means that nothing of this call is
-/// at `staged`: a file that was there is left as it is, and a file this call made and
-/// could not finish is removed again.
-fn stage_new(staged: &Path, content: &[u8]) -> std::io::Result<()> {
-    let mut file = crate::ownerfile::create_or_nothing(staged)?;
-    let written = file.write_all(content).and_then(|()| file.sync_all());
-    drop(file);
-    if written.is_err() {
-        let _ = std::fs::remove_file(staged);
-    }
-    written
-}
-
 /// The steps of `relay-ca replace` that change something, in their order
 /// ([`replace_relay_ca`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -938,12 +924,28 @@ pub enum ReplaceStep {
     Ca,
 }
 
-/// What a `relay-ca replace` that stops before its last step leaves, as the refusal says
-/// it after its reason.
+/// For tests: a failure made at one step of `relay-ca replace`
+/// ([`replace_relay_ca_with_fault`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReplaceFault {
+    /// The step that fails.
+    pub step: ReplaceStep,
+    /// For the two staging steps: the failure comes after the staging file was made (while
+    /// it is written), not before. Only `false` makes a failure at the other steps.
+    pub after_creating: bool,
+    /// Removing this run's staging files fails as well.
+    pub cleanup_fails: bool,
+}
+
+/// What a `relay-ca replace` that stops before its last step did and did not do, as the
+/// refusal says it after its reason. Only what is known is said: the steps that were
+/// done and the files that were not replaced. Whether the record, `config.json` and
+/// `relay-ca.pem` then disagree depends on what they held before (the same CA again, or
+/// an earlier replacement that stopped), and is not claimed.
 const REPLACE_LEFT_NOTHING: &str = "nothing was changed";
-const REPLACE_LEFT_RECORD_MAYBE: &str = "config.json and relay-ca.pem were not changed, and the store's relay record may or may not name the new CA already: run relay-ca replace again with this CA (until then, a command may refuse, sending nothing)";
-const REPLACE_LEFT_RECORD: &str = "the store's relay record names the new CA, but config.json and relay-ca.pem do not yet: every command refuses, sending nothing, until relay-ca replace is run again with this CA";
-const REPLACE_LEFT_RECORD_AND_CONFIG: &str = "the store's relay record and config.json name the new CA, but relay-ca.pem is still the old one: every command refuses, sending nothing, until relay-ca replace is run again with this CA";
+const REPLACE_LEFT_RECORD_MAYBE: &str = "config.json and relay-ca.pem were not replaced, and the store's relay record may or may not have been changed to this CA: run relay-ca replace again with this CA. While the record, config.json and relay-ca.pem disagree, commands that log in to the relay refuse, sending nothing";
+const REPLACE_LEFT_RECORD: &str = "the store's relay record was changed to this CA; config.json and relay-ca.pem were not replaced: run relay-ca replace again with this CA. While they disagree with the record, commands that log in to the relay refuse, sending nothing";
+const REPLACE_LEFT_RECORD_AND_CONFIG: &str = "the store's relay record and config.json were changed to this CA; relay-ca.pem was not replaced: run relay-ca replace again with this CA. While it is not the CA config.json pins, commands that log in to the relay refuse, sending nothing";
 
 /// `relay-ca replace <file>` (Decision 004, 3c): the pinned CA of this inbox's `https://`
 /// relay, replaced by a confirmed one, without sending anything. The store is opened with
@@ -954,21 +956,25 @@ const REPLACE_LEFT_RECORD_AND_CONFIG: &str = "the store's relay record and confi
 /// The steps, in order ([`ReplaceStep`]): the new CA and the new `config.json` are each
 /// written under a staging name of this run's own ([`staging_name`]), made new; the
 /// record is changed; the staged `config.json` takes the old one's place; the staged CA
-/// takes the old one's place. Nothing in the folder is removed but a staging file this
-/// run made. Where it stops, and what that leaves:
+/// takes the old one's place. A staging file is this run's from the moment it is made
+/// (exclusively, [`crate::ownerfile::create_exclusive`]); nothing in the folder is
+/// removed but such a file, and one that cannot be removed is named in the refusal.
+/// Where it stops, and what was done:
 ///
-/// - before the record changes: the inbox is as it was, and works with the old CA;
-/// - at the record: `config.json` and `relay-ca.pem` are as they were, and the record may
-///   or may not name the new CA (a store write that fails is not known to be undone);
-/// - after the record, before `config.json`: the record disagrees with `config.json`,
-///   and every command refuses with `relay-binding-mismatch`, sending nothing;
-/// - after `config.json`, before the CA: `relay-ca.pem` is not the CA `config.json`
-///   pins, and every command refuses with `relay-ca-refused`, sending nothing.
+/// - before the record: nothing was changed;
+/// - at the record: `config.json` and `relay-ca.pem` were not replaced, and the record may
+///   or may not have been changed (a store write that fails is not known to be undone);
+/// - after the record, before `config.json`: the record was changed, the two files not;
+/// - after `config.json`, before the CA: the record and `config.json` were changed,
+///   `relay-ca.pem` not.
 ///
-/// Running the replacement again with the new CA, which reads only `config.json`'s
-/// origin and the record's, makes the three agree from each of these. A run that is
-/// killed between steps leaves the same states, and may leave its staging files, which
-/// nothing reads.
+/// Whether the three then disagree depends on what they held before: replacing a CA by
+/// itself, or after an earlier replacement that stopped, can leave them agreeing. While
+/// they disagree, opening the inbox to log in refuses before anything is sent
+/// (`relay-binding-mismatch`, or `relay-ca-refused` for the file). Running the
+/// replacement again with the new CA, which reads only `config.json`'s origin and the
+/// record's, makes them agree from each of these. A run that is killed between steps
+/// leaves the same, and may leave its staging files, which nothing reads.
 pub async fn replace_relay_ca(
     dir: &Path,
     trust: crate::relay::Trust,
@@ -987,22 +993,45 @@ pub async fn replace_relay_ca_failing_at(
     secrets: &mut impl Secrets,
     step: ReplaceStep,
 ) -> Result<String, Failure> {
-    replace_relay_ca_with(dir, trust, secrets, Some(step)).await
+    let fault = ReplaceFault {
+        step,
+        after_creating: false,
+        cleanup_fails: false,
+    };
+    replace_relay_ca_with(dir, trust, secrets, Some(fault)).await
 }
 
-/// A step's own failure, when a test asks for one there.
-fn failing_at(fail_at: Option<ReplaceStep>, step: ReplaceStep) -> std::io::Result<()> {
-    if fail_at == Some(step) {
-        return Err(std::io::Error::other("a failure made by a test"));
+/// For tests: [`replace_relay_ca`] with the failure `fault` describes.
+#[cfg(feature = "test-support")]
+pub async fn replace_relay_ca_with_fault(
+    dir: &Path,
+    trust: crate::relay::Trust,
+    secrets: &mut impl Secrets,
+    fault: ReplaceFault,
+) -> Result<String, Failure> {
+    replace_relay_ca_with(dir, trust, secrets, Some(fault)).await
+}
+
+/// A test's failure, where `fault` puts one: at `step`, `before` or after its staging
+/// file is made.
+fn faulted(
+    fault: Option<ReplaceFault>,
+    step: ReplaceStep,
+    after_creating: bool,
+) -> std::io::Result<()> {
+    match fault {
+        Some(f) if f.step == step && f.after_creating == after_creating => {
+            Err(std::io::Error::other("a failure made by a test"))
+        }
+        _ => Ok(()),
     }
-    Ok(())
 }
 
 async fn replace_relay_ca_with(
     dir: &Path,
     trust: crate::relay::Trust,
     secrets: &mut impl Secrets,
-    fail_at: Option<ReplaceStep>,
+    fault: Option<ReplaceFault>,
 ) -> Result<String, Failure> {
     let claimed = Claimed::new(dir, false)?;
     let dir = claimed.dir().to_owned();
@@ -1048,15 +1077,24 @@ async fn replace_relay_ca_with(
     let staged_config = staging_name(&live_config);
 
     // The staging files this run made and that are still under their staging names: the
-    // only files it ever removes. Whatever stops it, they go first; then the refusal says
-    // why, what the inbox is left with, and any of them that could not be removed.
+    // only files it ever removes. A file is listed the moment it is made, exclusively, so
+    // whatever fails after that, it is removed or named. Whatever stops the run, they go
+    // first; then the refusal says why, what was done, and any that could not be removed.
     let mut made: Vec<PathBuf> = Vec::new();
     let stop = |made: &mut Vec<PathBuf>, why: String, left: &str| -> Failure {
+        let cleanup_fails = fault.is_some_and(|f| f.cleanup_fails);
         let kept: Vec<String> = made
             .drain(..)
-            .filter(|path| match std::fs::remove_file(path) {
-                Ok(()) => false,
-                Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+            .filter(|path| {
+                let removed = if cleanup_fails {
+                    Err(std::io::Error::other("a failure made by a test"))
+                } else {
+                    std::fs::remove_file(path)
+                };
+                match removed {
+                    Ok(()) => false,
+                    Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+                }
             })
             .map(|path| inert_path(&path))
             .collect();
@@ -1071,24 +1109,45 @@ async fn replace_relay_ca_with(
     };
 
     // Both new files first: until the record changes, a failure leaves the inbox as it
-    // was.
-    let staged = failing_at(fail_at, ReplaceStep::StageCa)
-        .and_then(|()| stage_new(&staged_ca, pem_of(der).as_bytes()));
-    if let Err(e) = staged {
-        let why = format!("the new CA could not be written ({})", e.kind());
-        return Err(stop(&mut made, why, REPLACE_LEFT_NOTHING));
+    // was. Each is made exclusively (a file that is there is never taken over, and is not
+    // this run's), listed as this run's at once, then set owner-only, written and synced.
+    for (step, staged, content, what) in [
+        (
+            ReplaceStep::StageCa,
+            &staged_ca,
+            pem_of(der).into_bytes(),
+            "the new CA",
+        ),
+        (
+            ReplaceStep::StageConfig,
+            &staged_config,
+            new_config.clone(),
+            "the new config.json",
+        ),
+    ] {
+        let created =
+            faulted(fault, step, false).and_then(|()| crate::ownerfile::create_exclusive(staged));
+        let mut file = match created {
+            Ok(file) => file,
+            Err(e) => {
+                let why = format!("{what} could not be written ({})", e.kind());
+                return Err(stop(&mut made, why, REPLACE_LEFT_NOTHING));
+            }
+        };
+        made.push(staged.clone());
+        let written = faulted(fault, step, true)
+            .and_then(|()| crate::ownerfile::owner_only(&file))
+            .and_then(|()| file.write_all(&content))
+            .and_then(|()| file.sync_all());
+        drop(file);
+        if let Err(e) = written {
+            let why = format!("{what} could not be written ({})", e.kind());
+            return Err(stop(&mut made, why, REPLACE_LEFT_NOTHING));
+        }
     }
-    made.push(staged_ca.clone());
-    let staged = failing_at(fail_at, ReplaceStep::StageConfig)
-        .and_then(|()| stage_new(&staged_config, &new_config));
-    if let Err(e) = staged {
-        let why = format!("the new config.json could not be written ({})", e.kind());
-        return Err(stop(&mut made, why, REPLACE_LEFT_NOTHING));
-    }
-    made.push(staged_config.clone());
 
-    // The record. From here until the last step, the three disagree.
-    let recorded = match failing_at(fail_at, ReplaceStep::Record) {
+    // The record.
+    let recorded = match faulted(fault, ReplaceStep::Record, false) {
         Err(e) => Err(e.to_string()),
         Ok(()) => loaded
             .set_relay_binding(record)
@@ -1100,7 +1159,7 @@ async fn replace_relay_ca_with(
         return Err(stop(&mut made, why, REPLACE_LEFT_RECORD_MAYBE));
     }
 
-    let renamed = failing_at(fail_at, ReplaceStep::Config)
+    let renamed = faulted(fault, ReplaceStep::Config, false)
         .and_then(|()| std::fs::rename(&staged_config, &live_config));
     if let Err(e) = renamed {
         let why = format!("config.json could not be replaced ({})", e.kind());
@@ -1109,7 +1168,7 @@ async fn replace_relay_ca_with(
     made.retain(|path| *path != staged_config);
 
     let renamed =
-        failing_at(fail_at, ReplaceStep::Ca).and_then(|()| std::fs::rename(&staged_ca, &live_ca));
+        faulted(fault, ReplaceStep::Ca, false).and_then(|()| std::fs::rename(&staged_ca, &live_ca));
     if let Err(e) = renamed {
         let why = format!("{RELAY_CA_FILE} could not be replaced ({})", e.kind());
         return Err(stop(&mut made, why, REPLACE_LEFT_RECORD_AND_CONFIG));

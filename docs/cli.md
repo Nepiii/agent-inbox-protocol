@@ -690,10 +690,12 @@ it: the same confirmation as `--relay-ca`, then the passphrase, and nothing is s
 writes the new CA and the new `config.json` beside the old ones, each under a name of
 its own (`relay-ca.pem.new-…` and `config.json.new-…`), changes the record, then puts
 the new `config.json` and the new CA in place. It removes nothing in the folder but
-those two files of its own. If it stops before the record changes, nothing was changed.
-If it stops later, it says what is left: every command then refuses, sending nothing,
-until you run it again with the new CA. A replacement that was killed can also leave its
-two files, which nothing reads.
+those two files of its own, and names any of them it could not remove. If it stops
+before the record changes, nothing was changed. If it stops later, it says which steps
+were done and which files were not replaced: run it again with the new CA. While the
+record, `config.json` and `relay-ca.pem` disagree, commands that log in to the relay
+refuse, sending nothing. A replacement that was killed can also leave its two files,
+which nothing reads.
 
 What a remote relay changes, for whoever is on the network path and for the relay's
 operator, is in the threat model.

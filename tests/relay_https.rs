@@ -552,19 +552,19 @@ async fn a_relay_over_https() {
         (ReplaceStep::StageConfig, "; nothing was changed", false, None),
         (
             ReplaceStep::Record,
-            "may or may not name the new CA already",
+            "may or may not have been changed to this CA",
             false,
             None,
         ),
         (
             ReplaceStep::Config,
-            "the store's relay record names the new CA, but config.json and relay-ca.pem do not yet",
+            "the store's relay record was changed to this CA; config.json and relay-ca.pem were not replaced",
             false,
             Some("relay-binding-mismatch"),
         ),
         (
             ReplaceStep::Ca,
-            "the store's relay record and config.json name the new CA, but relay-ca.pem is still the old one",
+            "the store's relay record and config.json were changed to this CA; relay-ca.pem was not replaced",
             true,
             Some("relay-ca-refused"),
         ),
@@ -619,4 +619,89 @@ async fn a_relay_over_https() {
     }
     let still: Vec<_> = theirs.iter().map(|p| as_found(p)).collect();
     assert_eq!(still, found, "a file at an old staging name was touched");
+
+    // A failure after a staging file was made (while it is written): the file is this
+    // run's from the moment it exists. Removed when it stops; and when removing it fails
+    // too, named in the refusal, which still says that nothing was changed.
+    use cli::ReplaceFault;
+    for step in [ReplaceStep::StageCa, ReplaceStep::StageConfig] {
+        let fault = ReplaceFault {
+            step,
+            after_creating: true,
+            cleanup_fails: false,
+        };
+        let e = cli::replace_relay_ca_with_fault(
+            &dir_a,
+            pinned(&front.origin(), &ca2).trust,
+            &mut &alice,
+            fault,
+        )
+        .await
+        .err()
+        .unwrap_or_else(|| panic!("{step:?}: the replacement did not stop"));
+        assert!(e.0.ends_with("; nothing was changed"), "{step:?}: {}", e.0);
+        assert_eq!(staging_files(&dir_a), Vec::<String>::new(), "{step:?}");
+        let fault = ReplaceFault {
+            cleanup_fails: true,
+            ..fault
+        };
+        let e = cli::replace_relay_ca_with_fault(
+            &dir_a,
+            pinned(&front.origin(), &ca2).trust,
+            &mut &alice,
+            fault,
+        )
+        .await
+        .err()
+        .unwrap_or_else(|| panic!("{step:?}: the replacement did not stop"));
+        let left = staging_files(&dir_a);
+        // The CA's staging file is made first, then the config's (at its own step).
+        let expected = if step == ReplaceStep::StageCa { 1 } else { 2 };
+        assert_eq!(left.len(), expected, "{step:?}: {left:?}");
+        assert!(
+            e.0.contains("; nothing was changed; this run's staging file(s) "),
+            "{step:?}: {}",
+            e.0
+        );
+        for name in &left {
+            assert!(
+                e.0.contains(name.as_str()),
+                "{step:?}: {name} not named: {}",
+                e.0
+            );
+        }
+        assert!(!e.0.contains("was changed to this CA"), "{step:?}: {}", e.0);
+        assert_eq!(
+            std::fs::read(dir_a.join("config.json")).unwrap(),
+            config_ca1
+        );
+        assert_eq!(std::fs::read(dir_a.join("relay-ca.pem")).unwrap(), pem_ca1);
+        passes_its_own_checks(&dir_a, &alice, &format!("{step:?} after creating")).await;
+        for name in left {
+            std::fs::remove_file(dir_a.join(name)).unwrap();
+        }
+    }
+
+    // A late stop does not always leave them disagreeing: the same CA again, stopped
+    // after the record and after config.json, says what was done and was not, and the
+    // inbox still passes its own checks.
+    for step in [ReplaceStep::Config, ReplaceStep::Ca] {
+        let e = cli::replace_relay_ca_failing_at(
+            &dir_a,
+            pinned(&front.origin(), &ca1).trust,
+            &mut &alice,
+            step,
+        )
+        .await
+        .err()
+        .unwrap_or_else(|| panic!("{step:?}: the replacement did not stop"));
+        assert!(e.0.contains("changed to this CA"), "{step:?}: {}", e.0);
+        assert!(
+            e.0.contains("were not replaced") || e.0.contains("was not replaced"),
+            "{step:?}: {}",
+            e.0
+        );
+        assert_eq!(staging_files(&dir_a), Vec::<String>::new(), "{step:?}");
+        passes_its_own_checks(&dir_a, &alice, &format!("{step:?}, same CA")).await;
+    }
 }
