@@ -653,7 +653,7 @@ class Console:
             if not self.PROBE_OK.search(answer):
                 self.kill()
                 raise Stop("the relay's console did not answer its read-only probe as expected: "
-                           "refused before any change")
+                           "refused before an admin command ran")
             return
         raise Stop("the relay's console never became ready (its admin module did not load)")
 
@@ -662,14 +662,17 @@ class Console:
     PROBE_OK = re.compile(r"^Found \d+ local user account\(s\):", re.M)
 
     def _start(self, config: str, as_user: str, binary: str | None, startup: float) -> None:
-        self._done = False
+        # Until the fork succeeds this attempt owns no live process or terminal: a failed fork
+        # leaves nothing for kill() to touch, and never an earlier attempt's released handles.
+        self.pid, self.fd, self._done = None, None, True
         self.binary = binary or str(at(f"{LIB}/tuwunel"))
         argv = [self.binary, "-c", config, "--maintenance", "--console"]
         if as_user and os.geteuid() == 0:
             argv = ["/usr/sbin/runuser", "-u", as_user, "--", *argv]
-        self.pid, self.fd = pty.fork()
-        if self.pid == 0:
+        pid, fd = pty.fork()
+        if pid == 0:
             os.execv(argv[0], argv)
+        self.pid, self.fd, self._done = pid, fd, False
         self.buf = ""
         try:
             self.wait_prompt(startup)
@@ -680,19 +683,20 @@ class Console:
     def kill(self) -> None:
         """End the console and everything it started (its process group), reap it, close its
         terminal. Safe to call more than once."""
-        if getattr(self, "_done", False):
+        if getattr(self, "_done", True) or getattr(self, "pid", None) is None:
             return
-        self._done = True
+        pid, fd = self.pid, self.fd
+        self.pid, self.fd, self._done = None, None, True  # consumed: never used again
         try:
-            os.killpg(self.pid, 9)
+            os.killpg(pid, 9)
         except (ProcessLookupError, PermissionError):
             pass
         try:
-            os.waitpid(self.pid, 0)
+            os.waitpid(pid, 0)
         except ChildProcessError:
             pass
         try:
-            os.close(self.fd)
+            os.close(fd)
         except OSError:
             pass
 

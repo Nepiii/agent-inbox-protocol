@@ -804,7 +804,7 @@ class Faults(unittest.TestCase):
                     f"printf 'uwu> '; read line; printf '{answer}\\r\\nuwu> '; while read line; do printf 'MUTATED\\r\\nuwu> '; done", marker)
                 with self.assertRaises(r.Stop) as cm:
                     r.Console("/dev/null", as_user=None, binary=fake, startup=10)
-                self.assertIn("read-only probe", str(cm.exception))
+                self.assertIn("before an admin command ran", str(cm.exception))
                 self.assert_group_gone(marker, fake)
 
     def test_a_failure_during_the_probe_leaves_nothing(self):
@@ -833,6 +833,34 @@ class Faults(unittest.TestCase):
             r.Console("/dev/null", as_user=None, binary=fake, startup=10)
         r.time.sleep = orig
         self.assert_group_gone(6031, fake)
+
+    def test_a_failed_fork_reports_itself_and_touches_no_earlier_handles(self):
+        signals, closes, waits = [], [], []
+        first_fd = os.open("/dev/null", os.O_RDONLY)
+        self.addCleanup(os.close, first_fd)  # registered first, so it runs last, with the real close
+        calls = {"n": 0}
+
+        def fork():
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return 4242, first_fd
+            raise OSError(11, "fork failed (the test)")
+        patches = {(r.pty, "fork"): fork,
+                   (r.os, "killpg"): lambda pid, sig: signals.append(pid),
+                   (r.os, "waitpid"): lambda pid, flags: waits.append(pid) or (pid, 0),
+                   (r.os, "close"): lambda fd: closes.append(fd),
+                   (r.time, "sleep"): lambda n: None,
+                   (r.Console, "wait_prompt"): lambda self, limit: "",
+                   (r.Console, "command"): lambda self, line, **kw: (_ for _ in ()).throw(r.NotReady())}
+        for (obj, name), fn in patches.items():
+            self.addCleanup(setattr, obj, name, getattr(obj, name))
+            setattr(obj, name, fn)
+        with self.assertRaises(OSError) as cm:
+            r.Console("/dev/null", as_user=None, binary="/bin/true", startup=1)
+        self.assertIn("fork failed (the test)", str(cm.exception), "the original error, not a masked one")
+        self.assertEqual(signals, [4242], "the first attempt's group signalled once, the failed fork's never")
+        self.assertEqual(closes, [first_fd], "the first attempt's terminal closed once")
+        self.assertEqual(waits, [4242])
 
     def test_a_console_that_is_never_ready_refuses(self):
         panic = "printf 'uwu> '; read line; printf '\\r\\nthread panicked: Admin module is not loaded\\r\\n'; sleep 600"
