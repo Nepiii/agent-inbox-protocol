@@ -1257,6 +1257,11 @@ pub fn status_lines(inbox: &Path, report: &StatusReport) -> Vec<String> {
         ),
         if report.relay_answers {
             format!("status: relay at {} answers", inert(&report.relay))
+        } else if report.relay.starts_with("https://") {
+            format!(
+                "status: relay at {} does not answer: check that it is running and reachable, and that its certificate is valid for this address (with a pinned CA, that it chains to relay-ca.pem)",
+                inert(&report.relay)
+            )
         } else {
             format!(
                 "status: relay at {} does not answer: check that it is running (and, on another machine, your tunnel)",
@@ -1448,7 +1453,7 @@ pub async fn setup_questions(
     for _ in 0..SETUP_TRIES {
         let typed = io
             .ask(&format!(
-                "Relay address (the one your relay, or your tunnel to it, gives you) [{default}] "
+                "Relay address: https://… for a relay with a certificate, or your local relay's or tunnel's http://127.0.0.1 address [{default}] "
             ))
             .map_err(stopped)?;
         let typed = match typed.trim() {
@@ -1457,15 +1462,22 @@ pub async fn setup_questions(
         };
         if let Err(e) = HttpTransport::new(&typed, "") {
             io.say(&format!(
-                "That is not a relay address this inbox can use ({e}). It looks like {default}."
+                "That is not a relay address this inbox can use ({e}). It looks like https://relay.example.org or {default}."
             ));
             continue;
         }
         if !checks.relay_answers(&typed).await {
-            io.say(&format!(
-                "No relay answered at {} within 5 seconds: start it (or your tunnel), then try again.",
-                inert(&typed)
-            ));
+            if typed.starts_with("https://") {
+                io.say(&format!(
+                    "No relay answered at {} within 5 seconds, or its certificate is not one this machine trusts: check the address, and that the relay is running. A relay with a certificate from a private CA is set up with init --relay-ca (docs/cli.md, A relay over HTTPS).",
+                    inert(&typed)
+                ));
+            } else {
+                io.say(&format!(
+                    "No relay answered at {} within 5 seconds: start it (or your tunnel), then try again.",
+                    inert(&typed)
+                ));
+            }
             continue;
         }
         io.say("  A relay answered.");
@@ -5753,6 +5765,19 @@ mod tests {
             "status: inbox at /home/a/inbox (user @alice:relay.test)"
         );
         assert!(lines[1].starts_with("status: relay at http://127.0.0.1:8008 does not answer"));
+        assert!(lines[1].contains("your tunnel"), "{}", lines[1]);
+        let over_https = StatusReport {
+            user_id: "@alice:relay.example".into(),
+            relay: "https://relay.example:443".into(),
+            relay_answers: false,
+            pairings: Vec::new(),
+        };
+        let https_line = &status_lines(Path::new("/home/a/inbox"), &over_https)[1];
+        assert!(
+            https_line.contains("its certificate is valid for this address"),
+            "{https_line}"
+        );
+        assert!(!https_line.contains("tunnel"), "{https_line}");
         assert_eq!(lines[2], "status: 1 pairing");
         assert!(lines[3].starts_with("  pairing-0002  @bob"));
         assert!(
