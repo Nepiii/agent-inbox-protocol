@@ -378,15 +378,16 @@ class Host:
     def _identity(pid: int) -> tuple[tuple, str] | None:
         """(argv, executable) of a running process, from /proc; None if it is gone."""
         try:
-            argv = tuple(Path(f"/proc/{pid}/cmdline").read_bytes().decode().split("\0")[:-1])
+            # os.fsdecode keeps any bytes (surrogateescape): a non-UTF-8 argv never crashes the scan
+            argv = tuple(os.fsdecode(a) for a in Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")[:-1])
             exe = os.readlink(f"/proc/{pid}/exe")
         except (FileNotFoundError, ProcessLookupError):
             return None
         return argv, exe
 
-    def process_inventory(self, wanted: dict) -> list[int] | None:
-        """PIDs whose exact argv is a key of wanted and whose executable is its value; None if
-        /proc cannot be listed."""
+    def process_inventory(self) -> list[int] | None:
+        """PIDs of this command's leftover consoles (is_managed_console); None if /proc cannot be
+        listed or a process cannot be inspected."""
         try:
             entries = [e for e in os.listdir("/proc") if e.isdigit()]
         except OSError:
@@ -397,7 +398,7 @@ class Host:
                 ident = self._identity(int(e))
             except OSError:
                 return None  # a process that cannot be inspected is not 'absent'
-            if ident and ident[0] in wanted and ident[1] == wanted[ident[0]]:
+            if is_managed_console(ident):
                 found.append(int(e))
         return found
 
@@ -410,10 +411,10 @@ class Host:
         except ProcessLookupError:
             return  # gone already
         try:
-            ident = self._identity(pid)
-            own = console_argv()
-            if ident is None or ident[0] not in (tuple(own), ("/usr/sbin/runuser", "-u", "aip-relay", "--", *own)):
-                return  # no longer the console: nothing to signal
+            # The same full identity as the inventory, read after the pidfd exists: if this PID is
+            # now another process, or the console's executable changed, nothing is signalled.
+            if not is_managed_console(self._identity(pid)):
+                return
             _signal.pidfd_send_signal(fd, getattr(_signal, f"SIG{sig}"))
         except ProcessLookupError:
             pass
@@ -428,15 +429,28 @@ def console_argv() -> list[str]:
     return [str(at(f"{LIB}/tuwunel")), "-c", str(at(f"{ETC}/relay.toml")), "--maintenance", "--console"]
 
 
+def managed_consoles() -> dict:
+    """The exact argv of this command's console (bare, or wrapped by runuser) -> its executable."""
+    own = console_argv()
+    return {tuple(own): str(at(f"{LIB}/tuwunel")),
+            ("/usr/sbin/runuser", "-u", "aip-relay", "--", *own): "/usr/sbin/runuser"}
+
+
+def is_managed_console(ident: tuple | None) -> bool:
+    """The one identity test, used both to find a leftover console and again, through the pidfd,
+    just before signalling it: exact argv AND the expected executable."""
+    if ident is None:
+        return False
+    argv, exe = ident
+    return managed_consoles().get(tuple(argv)) == exe
+
+
 def stray_consoles(host: "Host") -> list[int] | None:
     """This command's own maintenance consoles still running (a parent killed outright cannot
     clean up after itself): each process whose exact argv is the console's (bare, or wrapped by
     runuser) and whose executable is the expected one. None if the inventory cannot be read:
     an unreadable list never counts as 'none left'."""
-    own = console_argv()
-    wanted = {tuple(own): str(at(f"{LIB}/tuwunel")),
-              ("/usr/sbin/runuser", "-u", "aip-relay", "--", *own): "/usr/sbin/runuser"}
-    return host.process_inventory(wanted)
+    return host.process_inventory()
 
 
 def stop_stray_consoles(host: "Host") -> None:

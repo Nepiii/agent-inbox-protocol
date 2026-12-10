@@ -164,7 +164,7 @@ class FakeHost:
 
     inventory = []  # sequence of process_inventory answers; [] when empty means "none left"
 
-    def process_inventory(self, wanted):
+    def process_inventory(self):
         self.calls.append(("inventory",))
         return self.inventory.pop(0) if self.inventory else []
 
@@ -701,6 +701,45 @@ class Faults(unittest.TestCase):
         self.assertEqual(r.stray_consoles(host), [101, 102])
         r.os.listdir = lambda p: (_ for _ in ()).throw(PermissionError()) if p == "/proc" else orig_list(p)
         self.assertIsNone(r.stray_consoles(host), "an unreadable /proc is not 'none left'")
+
+    def test_the_signal_checks_the_same_identity_through_the_pidfd(self):
+        import signal as sigmod
+        own = tuple(r.console_argv())
+        exe = str(r.at(f"{r.LIB}/tuwunel"))
+        sent, fds = [], []
+        orig_open, orig_send, orig_id = r.os.pidfd_open, sigmod.pidfd_send_signal, r.Host._identity
+        self.addCleanup(setattr, r.os, "pidfd_open", orig_open)
+        self.addCleanup(setattr, sigmod, "pidfd_send_signal", orig_send)
+        self.addCleanup(setattr, r.Host, "_identity", orig_id)
+
+        def fake_open(pid):
+            fd = os.open("/dev/null", os.O_RDONLY)
+            fds.append(fd)
+            return fd
+        r.os.pidfd_open = fake_open
+        sigmod.pidfd_send_signal = lambda fd, sig: sent.append((fd, sig))
+        for label, ident in (("same argv, another executable", (own, "/usr/bin/python3")),
+                             ("another argv", (("sleep", "600"), exe)),
+                             ("gone", None)):
+            with self.subTest(label):
+                r.Host._identity = staticmethod(lambda pid, ident=ident: ident)
+                r.Host().signal_managed(4242, "TERM")
+                self.assertEqual(sent, [], "no signal")
+                with self.assertRaises(OSError):
+                    os.fstat(fds[-1])  # the descriptor was closed
+        r.Host._identity = staticmethod(lambda pid: (own, exe))
+        r.Host().signal_managed(4242, "TERM")
+        self.assertEqual(len(sent), 1, "the real console is signalled")
+
+    def test_a_non_utf8_argv_does_not_crash_the_inventory(self):
+        proc = r.ROOT / "proc-like"
+        proc.mkdir()
+        orig = r.Path.read_bytes
+        self.addCleanup(setattr, r.Path, "read_bytes", orig)
+        r.Path.read_bytes = lambda self: b"\xff\xfe-weird\x00--arg\x00" if str(self).endswith("/cmdline") else orig(self)
+        ident = r.Host._identity(os.getpid())
+        self.assertEqual(ident[0], (os.fsdecode(b"\xff\xfe-weird"), "--arg"))
+        self.assertFalse(r.is_managed_console(ident))
 
     def test_stray_consoles_are_stopped_and_shown_gone(self):
         host = FakeHost()
