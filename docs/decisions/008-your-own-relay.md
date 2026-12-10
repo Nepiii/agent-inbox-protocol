@@ -1,8 +1,8 @@
 # Decision 008: your own relay in one command
 
-Status: **accepted**, 2026-12-10, with Decision 006 (the owner chose B). Built in #203; this
-card takes in the rehearsal's findings before it merges. Issue #198, roadmap 0.2. Synthetic
-data only.
+Status: **accepted**, 2026-12-10, with Decision 006 (the owner chose B). Built in #203, and
+rehearsed on a real server the same day: the record and its findings are below. Issue #198,
+roadmap 0.2. Synthetic data only.
 
 The free path must not depend on the project. Anyone who can rent a small Linux server and
 point a DNS name at it should be able to run their own relay in under 15 minutes, with one
@@ -71,8 +71,20 @@ certificate store. It records each one before making it.
 Nothing is started or reloaded until everything has been staged and checked. A failure at any
 point leaves the running state as it was, and says what failed.
 
-1. **Checks:** the system (Debian 12, x86_64 or aarch64, systemd, nftables); `<name>` resolves
-   to this server's public addresses; ports 443 and 80 are free; the ownership checks above;
+1. **Prerequisites,** installed by the operator before anything else, never by the command:
+   `git` (for the clone), `nftables`, `zstd` and `curl`. Debian 12's cloud images lack `git` and
+   `nftables`. Without them the command stops at once, naming the `apt-get install` line, and
+   changes nothing, so the firewall's first state can be recorded before anything changes.
+   **The live firewall, read authoritatively:** the nftables rule set must be readable and
+   valid, and hold no chain attached to the network but this command's own (any policy,
+   with or without rules); the kernel's legacy iptables table lists
+   (`/proc/net/ip_tables_names`, `ip6_tables_names`) must be empty or absent. An inspection
+   that fails, or cannot be parsed, refuses: a tool that cannot look never counts as "nothing
+   there". It is read again just before the firewall is changed.
+   **Checks:** the system (Debian 12, x86_64 or aarch64, systemd); `<name>`
+   resolves, and its addresses are printed (behind a provider's address translation the server
+   cannot see its own public address: the certificate's issuance is what shows the name points
+   here); ports 443 and 80 are free; the ownership checks above;
    and that SSH from `--ssh-from` (default: the address of the current SSH session) will
    still be allowed.
 2. **Stage:** into a new staging directory, owned by root:
@@ -116,7 +128,7 @@ the previous, checked configuration in place.
 | Setting | Value | Why |
 |---|---|---|
 | `registration.enable` | `true` while an invitation is open, `false` otherwise | No account can be made when nobody is invited. Changed by `invite` and `uninvite`, and when the last invitation is used up or expires (checked by `status`). |
-| `registration.token` | a random 32-byte value, root-only, **never shown** | The relay refuses to start with registration on unless a static token is set. This one only meets that check, and is never given to anyone. |
+| `registration.token` | a random 32-byte value, in the root-owned configuration (readable by the relay's user) | The relay refuses to start with registration on unless a static token is set. The command never prints it or gives it to anyone. It is nonetheless a valid, reusable registration token whenever registration is on, and the relay's own `token list` shows it to whoever runs its console (root): so the console and the configuration are root's alone. |
 | `registration.token_file` | not used | |
 | invitations | the relay's own tokens, `token issue --once --max-age <n>d` | Single-use, expiring, revocable (`token revoke`), listed with their uses (`token list`). |
 | `registration.yes_i_am_very_very_sure_i_want_an_open_registration_server_prone_to_abuse` | `false` | Never open registration. |
@@ -127,7 +139,7 @@ the previous, checked configuration in place.
 | `http.ip_source` | `"rightmost_x_forwarded_for"` | Behind Caddy (which sets it from the direct peer), the sign-in limits count each client's address. |
 | `rate_limiting.login.*` | the defaults | Wrong passwords and sign-ins are limited per account and per address. |
 | `save_unredacted_events` | `false` | It keeps no copy of what a redaction removed. |
-| `max_request_size` | set from the program's largest request, with room to spare | A size limit per request, also enforced at the front. |
+| `max_request_size` | `"10 MiB"`, the lowest the relay accepts (it refuses to start below 10 MB) | The real limit is the front's: 1 MB per request. |
 | `media.url_preview.domain_contains_allowlist`, `domain_explicit_allowlist`, `url_contains_allowlist` | `[]` (their defaults) | No URL preview is ever fetched. |
 | `presence.allow_local`, `allow_incoming`, `allow_outgoing` | `false` | No presence. |
 | `logging.filter` | `"warn"` | Fewer log lines. |
@@ -155,6 +167,14 @@ console. If two tokens share a handle, it refuses, and says to revoke by a longe
 first 16 hex digits). If the pinned relay cannot be driven this way (shown on the rehearsal server), this
 card changes and comes back for review.
 
+The console shows its prompt before its admin module has loaded: a command typed at once can
+make the relay panic ("Admin module is not loaded", shown on the rehearsal server, about one
+time in three). So a console counts as ready only once a harmless, read-only probe (`users list-users`)
+answers with the relay's own success line (`Found N local user account(s):`). A console that
+panics is ended and a fresh one started after a longer wait, up to five times; any other answer
+(an error, nothing, anything unrecognized) refuses before any change, and no admin change is
+ever retried. Every failed attempt ends its console and everything it started.
+
 `invite`, `uninvite`, `invites`, `accounts` and `disable` make the relay unavailable for a few
 seconds each.
 
@@ -176,19 +196,31 @@ command, and `status` says which of these holds:
 |---|---|---|
 | No invitation was ever made, or the last open one was revoked by `uninvite` | `false` | `registration: off` |
 | At least one invitation is unused and unexpired | `true` | `registration: on, N usable invitation(s)` |
-| Invitations exist, but every one is used or expired | `true` | `registration: on, no usable invitation; run uninvite or invites to turn it off` |
+| Invitations exist, but every one is used or expired | `true` | `registration: on, no usable invitation, but the static token still permits registration until it is turned off: run invites or uninvite` |
 
-In the third state, no account can be made: a used or expired token is refused, and the static
-token that only meets the relay's startup check is never shown. `invites` and `uninvite` turn
-registration off whenever they find no usable invitation.
+In the third state, a used or expired invitation is refused, but registration is still on, so
+the static token would still let someone make an account until registration is turned off.
+`invites` and `uninvite` turn it off whenever they find no usable invitation; run one of them
+once the last invitation is used. This command never prints the static token, but it is in the
+configuration, which the relay's own user can read (`root:aip-relay`, mode 640), and the relay's
+`token list` shows it to whoever runs its console (root).
+
+**If the static token may have been exposed,** rotate it: remove
+`/var/lib/aip-relay/static-token` and run `install` again, which writes a new one into the
+configuration; keep registration off until then. (This happened on the rehearsal server, where a
+receipt printed the console's `token list`: the value was removed from the record and rotated,
+with registration off and the relay restricted to the operator's address at the time.)
 
 ### `disable`
 
-`disable <account>` deactivates the account (`users deactivate`) and leaves its rooms. A
-deactivated account cannot sign in again; its records stay on the relay until `teardown`.
-Whether an access token issued before `disable` still works is shown on the rehearsal server
-(below). If it does, `disable` also runs `restrict` or `stop`, as the operator chooses, and
-this card says so.
+`disable <account>` deactivates the account (`users deactivate`) and leaves its rooms. Shown on
+the rehearsal server: every access token the account held stops working at once
+(`401 M_UNKNOWN_TOKEN`), and signing in again is refused (`403 M_USER_DEACTIVATED`), so no
+containment step is needed. Its records stay on the relay until `teardown`.
+
+Password sign-in reaches the relay only through the front: with `ip_source` set to the
+forwarded header, the relay refuses a sign-in that lacks it (shown: HTTP 500, "Can't extract
+authentication rate-limit IP"), so nothing can bypass the per-address sign-in limits.
 
 ## Stopped, and what each failure leaves
 
@@ -222,6 +254,15 @@ it is resolved. The units are also disabled while stopped, as a second line.
 **Recovery:** `install` again, from the stored manifest and access mode, repeats the steps and
 commits a checked state; or `rollback` restores the previous files and commits them after the
 same check. Neither removes `stopped`.
+
+### Leftover consoles
+
+A command killed outright (SIGKILL, a power cut) cannot clean up after itself: a maintenance
+console it started can outlive it and hold the relay's database (shown on the rehearsal
+server). So before the relay is started, before an admin operation starts its own console, and
+in `rollback` and `teardown`, the command finds its own leftover consoles by their exact
+command line, stops them, and refuses to go on if one survives. A console that fails is ended
+with everything it started.
 
 ### Admin operations
 
@@ -265,7 +306,13 @@ In every case the stored access mode is unchanged, and a restricted relay is nev
   setting that deletes old messages (`retention_seconds` concerns the copies kept of redacted
   events only).
 - **Teardown** stops both services, then removes, from the manifest only, the units, users,
-  data, configuration, certificates, nftables table and the namespace's journal files. It
+  configuration, binaries, nftables table and the namespace's journal files: each of its own
+  files one by one, then each folder it made only if that leaves it empty. Only the two folders
+  the services themselves write, the relay's data and the front's certificates, are removed
+  with everything in them. Anything else found in its folders was put there by someone else:
+  it is kept, with its folder, and reported; it is never counted as a failure. A failure to
+  remove one of its own entries keeps the manifest for a rerun. The lock file
+  (`/run/aip-relay.lock`) stays; it is empty and goes at the next reboot. It
   lists what it removed, and what it cannot remove:
   - the provider's snapshots, backups, disks and logs;
   - the DNS record;
@@ -285,7 +332,8 @@ The operator watches `status`; the command does not do it for them.
 ## The emergency stop
 
 `stop` stops both services. Every established connection ends, because the processes holding
-them exit, and new connections are refused, because nothing listens on 443. `start` undoes it.
+them exit (shown: a pending long-poll was answered and closed at once, the relay answering it
+as it shut down), and new connections are refused, because nothing listens on 443. `start` undoes it.
 Both are shown on a real server, for new and established connections separately. The
 firewall is not the emergency stop.
 
@@ -297,6 +345,14 @@ firewall is not the emergency stop.
 - **Admin changes without a short pause:** see "How the command reaches the relay's admin
   commands".
 - **Protecting against the provider,** which can reach the server's disk and memory.
+
+## The certificate and Let's Encrypt's limits
+
+Let's Encrypt allows only a few failed validations per name per hour (shown: after five, it
+refused new attempts for that name for an hour). A restricted install with port 443 still closed
+at the provider fails a validation each time Caddy retries. So open 443 at the provider right
+after the closed checks, or before installing: the front keeps the relay restricted either way,
+since the certificate is issued in the TLS handshake, before any request is read.
 
 ## What must be shown before it is published
 
@@ -358,6 +414,75 @@ receipts reviewed by review-security:
 
 If the pinned relay or Caddy cannot do one of these, this card changes and comes back for
 review.
+
+## The rehearsal, 2026-12-10
+
+Run on a throwaway Debian 12 server (x86_64, systemd 252) in the owner's Google Cloud project,
+named `34-90-212-195.sslip.io` (a public name service that maps the address into the name),
+with synthetic data only. Each step was cleared by review-security at an exact commit, from
+`baaba39` to `2b6f6c2`, and its receipts recorded. Credentials never appeared in them. The
+server was then torn down by `teardown` and deleted at the provider, with a read-back.
+
+**Shown**, by the list above:
+
+- 1: a restricted `install` reached `status: ok` in 22 seconds. The certificate came later:
+  see finding 8.
+- 2: an unlisted address got 403 at the front, with or without a forged `X-Forwarded-For` or
+  `Forwarded`; the restriction held after reinstalls, a failed install, restarts and reboots.
+- 3: a Let's Encrypt certificate issued by TLS-ALPN while restricted, port 80 never open; only
+  22 and 443 reachable.
+- 4: SSH from new sessions after install and reboots; an unconfirmed firewall change rolled
+  back by itself.
+- 5: `restrict` took effect at once and held across a reboot.
+- 6: two inboxes made with invitations, paired and answered a question over HTTPS.
+- 7: registration off with no invitation; a single-use invitation made one account and was
+  refused the second time; a revoked one was refused; token-less and guest registration
+  refused while one was open; `uninvite` of the last turned registration off across a
+  restart; no token in either journal.
+- 8: the first account was not an admin.
+- 9: `disable` ended the account's existing access tokens (401) and its sign-in (403).
+- 10: federation, key, admin and media paths 404; a body over 1 MB 413.
+- 11: after three wrong passwords, 429, whatever forged address each request carried.
+- 12: the namespace configured for 7 days and 200 MB at most (read back; its expiry was not
+  waited for).
+- 13: `stop` ended an established connection and refused new ones, and held across a reboot,
+  an `install`, an admin command and a direct `systemctl start`.
+- 14: SIGKILL during an activation, an admin operation and staging, with and without a reboot:
+  the relay stayed down, and `install` or `rollback` alone recovered it, with owners and modes
+  intact.
+- 16: `teardown` after an interrupted install removed everything it listed, and left a
+  planted sibling file alone.
+
+**Not shown:** IPv6 (the server had none); `open`, kept for the pilot's own reviewed step; an
+expired invitation; an interruption exactly at the commit boundary. The pilot's launch
+(Decision 006) shows what it needs of these on its own server.
+
+**Findings, each fixed and re-run before the next step:**
+
+1. A missing program (`nft`) was not reported as a failed command. Prerequisites (`git`,
+   `nft`, `zstd`, `curl`) are now checked first; the command installs no package.
+2. A failed first install said "nothing changed" although it had written its state.
+3. A console child could outlive a failed admin operation.
+4. The relay's `token list` showed the static registration token in the operator's output.
+   It is redacted, and the token was rotated.
+5. Sign-in sent straight to the relay, bypassing the front, fails (500) without the
+   forwarded-address header; this is by design, since only the front talks to the relay.
+6. `rollback` restored a file without its group.
+7. An orphaned console held the relay's database lock, so recovery failed.
+8. Let's Encrypt allows 5 failed validations per name per hour: while 443 was closed, Caddy's
+   retries used them up. Open 443 as soon as the closed checks pass.
+9. The relay's console prints its prompt before its admin module is loaded. Each console now
+   waits for a known answer to a harmless command.
+10. After an upgrade, an orphaned console's executable reads `<path> (deleted)` and was no
+    longer recognised. Leftover consoles are now stopped before any binary is replaced, and
+    the deleted form of the exact path is accepted.
+11. `teardown` removed a planted file inside its own configuration folder with the folder.
+    It now removes its own entries one by one and keeps, and reports, anything else.
+
+**Open:** from an unlisted address, the program reported "not a relay", not that access was
+refused: the front's 403 had an empty body. The front now sends a Matrix-style JSON body
+(`M_FORBIDDEN`), and the program will read any 403 as a refusal (build-protocol). Neither has
+been shown on a server yet.
 
 ## Not in this card
 
