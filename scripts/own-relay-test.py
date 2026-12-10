@@ -620,6 +620,42 @@ class Faults(unittest.TestCase):
         with self.assertRaises(r.Stop):
             r.ensure_state(r.Manifest.__new__(r.Manifest))
 
+    def test_a_binary_is_placed_through_a_fresh_private_temporary_file(self):
+        lib = r.at(r.LIB)
+        lib.mkdir(parents=True)
+        src = r.ROOT / "staged-tuwunel"
+        src.write_bytes(b"new program")
+        victim = r.ROOT / "victim"
+        victim.write_text("must stay")
+        (lib / "tuwunel.new").symlink_to(victim)  # the old fixed name, planted: never written through
+        (lib / "tuwunel").write_bytes(b"old program")
+        r.install_binary(src, lib / "tuwunel")
+        self.assertEqual((lib / "tuwunel").read_bytes(), b"new program")
+        self.assertEqual((lib / "tuwunel").stat().st_mode & 0o777, 0o755)
+        self.assertEqual(victim.read_text(), "must stay")
+        self.assertEqual(sorted(x.name for x in lib.iterdir()), ["tuwunel", "tuwunel.new"], "no temporary left")
+
+    def test_a_failed_binary_copy_leaves_the_old_one_and_no_temporary(self):
+        lib = r.at(r.LIB)
+        lib.mkdir(parents=True)
+        (lib / "caddy").write_bytes(b"old program")
+        with self.assertRaises(OSError):
+            r.install_binary(r.ROOT / "missing-staged-caddy", lib / "caddy")
+        self.assertEqual((lib / "caddy").read_bytes(), b"old program")
+        self.assertEqual([x.name for x in lib.iterdir()], ["caddy"])
+        orig = r.os.fsync
+
+        def failing(fd):
+            raise OSError("disk full (the test)")
+        r.os.fsync = failing
+        self.addCleanup(setattr, r.os, "fsync", orig)
+        src = r.ROOT / "staged-caddy"
+        src.write_bytes(b"new program")
+        with self.assertRaises(OSError):
+            r.install_binary(src, lib / "caddy")
+        self.assertEqual((lib / "caddy").read_bytes(), b"old program")
+        self.assertEqual([x.name for x in lib.iterdir()], ["caddy"], "the temporary was removed")
+
     def test_a_failed_reinstall_leaves_the_recorded_policy_unchanged(self):
         old = {"name": "relay.example.org", "mode": "restricted", "allow": ["192.0.2.0/24"]}
         r.write_file(r.ACCESS, json.dumps(old), 0o600)

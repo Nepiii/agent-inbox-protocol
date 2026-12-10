@@ -397,6 +397,35 @@ def owned_or_absent(manifest: "Manifest", path: str) -> None:
                    f"listed in {MANIFEST}, for teardown)")
 
 
+def install_binary(src: Path, dest: Path) -> None:
+    """Copy a staged binary into place: a fresh, exclusively created temporary file in the
+    destination's own folder (so no existing path is written through, and the final rename
+    stays on one file system), the program mode, synced, then one rename. On failure the
+    temporary file is removed; a crash can leave only a random-named file inside the command's
+    own folder, which teardown removes with it."""
+    fd, tmp = tempfile.mkstemp(dir=dest.parent, prefix=f".{dest.name}.")
+    try:
+        with open(src, "rb") as source:
+            while True:
+                chunk = source.read(1 << 20)
+                if not chunk:
+                    break
+                os.write(fd, chunk)
+        os.fchmod(fd, 0o755)
+        os.fsync(fd)
+        os.close(fd)
+        fd = -1
+        os.replace(tmp, dest)
+    except BaseException:
+        if fd >= 0:
+            os.close(fd)
+        try:
+            os.unlink(tmp)
+        except FileNotFoundError:
+            pass
+        raise
+
+
 def write_file(path: str, content: str | bytes, mode: int, owner: str | None = None,
                group: str | None = None) -> None:
     """Atomic: a temporary file beside it, synced, then one rename."""
@@ -1154,10 +1183,7 @@ def activate(host: Host, manifest: Manifest, files: dict, stage: Path, binaries:
                 shutil.copy2(at(dest), at(dest + ".prev"))
             else:
                 manifest.own("paths", dest)
-            # Beside the destination first: the stage may be on another file system.
-            tmp = at(f"{dest}.new")
-            shutil.copy2(stage / b, tmp)
-            os.replace(tmp, at(dest))
+            install_binary(stage / b, at(dest))
     if access is not None:  # the recorded policy changes only here, after the swap, still marked
         if not manifest.owns("paths", ACCESS):
             manifest.own("paths", ACCESS)
