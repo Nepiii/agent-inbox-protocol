@@ -753,6 +753,18 @@ fn an_endpoint_path_too_long_is_refused_before_the_store_or_a_secret_prompt() {
             "{stderr}"
         );
         assert!(stderr.contains("at most 107 fit"), "{stderr}");
+        // The way out, and its error code (Decision 005).
+        assert!(
+            stderr
+                .contains("run --agent-endpoint with a short private directory instead of --agent"),
+            "{stderr}"
+        );
+        assert!(
+            stderr
+                .trim_end()
+                .ends_with("[agent-endpoint-path-too-long]"),
+            "{stderr}"
+        );
         assert_eq!(stderr.lines().count(), 1, "{stderr}");
         assert!(
             !stderr.contains("forged"),
@@ -765,6 +777,22 @@ fn an_endpoint_path_too_long_is_refused_before_the_store_or_a_secret_prompt() {
         assert!(!long.exists(), "the endpoint directory was created");
     }
     assert!(!missing.exists(), "the missing store was created");
+    // With --json, the same refusal carries its code in the failure object.
+    let r = run(
+        &[
+            "--json",
+            "--non-interactive",
+            "--dir",
+            &d,
+            "run",
+            "--agent-endpoint",
+            long.to_str().unwrap(),
+        ],
+        &[],
+        "",
+    );
+    assert_eq!(r.code, 1, "{}", r.stderr);
+    assert_eq!(json_error(&r)["code"], "agent-endpoint-path-too-long");
 
     let short = root.join("ep");
     let (code, stderr) = run_on(&d, &short);
