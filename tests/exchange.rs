@@ -1663,7 +1663,7 @@ async fn a_store_directory_open_to_others_is_not_opened() {
         ))
         .await;
         assert!(
-            matches!(&refused, Err(AgentError::State(why)) if why.contains("must be mode 700")),
+            matches!(&refused, Err(AgentError::StoreUnsafe(why)) if why.contains("must be mode 700")),
             "{loose:o}: opened, or refused for another reason"
         );
         assert_eq!(tap.calls().len(), asked, "{loose:o}: the relay was asked");
@@ -1693,7 +1693,7 @@ async fn a_store_directory_open_to_others_is_not_opened() {
         ))
         .await;
         assert!(
-            matches!(&refused, Err(AgentError::State(why)) if why.contains("link")),
+            matches!(&refused, Err(AgentError::StoreUnsafe(why)) if why.contains("link")),
             "{}: opened, or refused for another reason",
             alias.display()
         );
@@ -1721,7 +1721,7 @@ async fn a_store_directory_open_to_others_is_not_opened() {
     ))
     .await;
     assert!(
-        matches!(&refused, Err(AgentError::State(why)) if why.contains("another name")),
+        matches!(&refused, Err(AgentError::StoreUnsafe(why)) if why.contains("another name")),
         "opened, or refused for another reason"
     );
     assert_eq!(tap.calls().len(), asked, "the relay was asked");

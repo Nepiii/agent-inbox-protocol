@@ -370,10 +370,11 @@ fn commit(dir: &Path, name: &str, before: &Snapshot, items: &[Value]) -> Result<
     }
     let backed_up = match &before.0 {
         Some(old) => {
-            put(dir, &backup_name(name), old).map_err(|Failure(why, exit)| {
+            put(dir, &backup_name(name), old).map_err(|Failure(why, exit, code)| {
                 Failure(
                     format!("{why}: the backup was not made, so nothing was written"),
                     exit,
+                    code,
                 )
             })?;
             true
@@ -414,9 +415,10 @@ fn open_checked(dir: &Path) -> Result<Locked, Failure> {
     let claimed = match Claimed::new(dir, false) {
         Ok(claimed) => claimed,
         Err(AgentError::StoreBusy) => {
-            return refused(
+            return Err(Failure::refused(
                 "run is using this inbox (or another command is): quit it first, then run this command again",
             )
+            .code("store-in-use"))
         }
         Err(e) => return Err(e.into()),
     };
@@ -1735,7 +1737,7 @@ mod tests {
                     Box::new(move || std::fs::write(&path, b"[ ]").unwrap()),
                 ));
             }
-            let Failure(why, _) = rule_add(&dir, &mut io, &pairings).unwrap_err();
+            let Failure(why, ..) = rule_add(&dir, &mut io, &pairings).unwrap_err();
             assert!(
                 why.contains("changed while you were answering"),
                 "{changed}: {why}"
@@ -1766,7 +1768,7 @@ mod tests {
             let dir = inbox(&format!("refused-{name}"));
             std::fs::write(dir.join(RULES), bytes).unwrap();
             let mut io = Scripted::new(&[]);
-            let Failure(why, _) = rule_add(&dir, &mut io, &two_peers).unwrap_err();
+            let Failure(why, ..) = rule_add(&dir, &mut io, &two_peers).unwrap_err();
             assert!(why.contains(reason), "{name}: {why}");
             assert!(!why.contains("secret-ish"), "{name}: {why}");
             assert!(io.asked.is_empty(), "{name}: a question was asked");
@@ -1779,10 +1781,10 @@ mod tests {
         std::os::unix::fs::symlink("elsewhere.json", dir.join(RULES)).unwrap();
         // The store directory's own check refuses a link in the inbox before anything is
         // read; read_snapshot's no-follow open is the second line.
-        let Failure(why, _) = rule_add(&dir, &mut Scripted::new(&[]), &two_peers).unwrap_err();
+        let Failure(why, ..) = rule_add(&dir, &mut Scripted::new(&[]), &two_peers).unwrap_err();
         assert!(why.contains("not a plain file"), "{why}");
         assert!(
-            matches!(read_snapshot(&dir, RULES), Err(Failure(why, _)) if why.contains("is a link"))
+            matches!(read_snapshot(&dir, RULES), Err(Failure(why, ..)) if why.contains("is a link"))
         );
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -1794,9 +1796,10 @@ mod tests {
         write(&dir, RULES, &serde_json::json!([]));
         let held = Claimed::new(&dir, false).unwrap();
         let mut io = Scripted::new(&[]);
-        let Failure(why, _) = rule_add(&dir, &mut io, &two_peers).unwrap_err();
+        let Failure(why, _, code) = rule_add(&dir, &mut io, &two_peers).unwrap_err();
         assert!(why.contains("run is using this inbox"), "{why}");
-        let Failure(why, _) = fact_add(&dir, &mut io, &two_peers).unwrap_err();
+        assert_eq!(code, "store-in-use");
+        let Failure(why, ..) = fact_add(&dir, &mut io, &two_peers).unwrap_err();
         assert!(why.contains("run is using this inbox"), "{why}");
         assert!(io.asked.is_empty());
         drop(held);
@@ -1913,7 +1916,7 @@ mod tests {
         );
         assert!(lines.contains("fact 3: project \"garden\""), "{lines}");
 
-        let Failure(why, _) = fact_remove(&dir, "1", &mut Scripted::new(&["y"])).unwrap_err();
+        let Failure(why, ..) = fact_remove(&dir, "1", &mut Scripted::new(&["y"])).unwrap_err();
         assert!(
             why.contains("would change which other facts run accepts"),
             "{why}"
@@ -1926,7 +1929,7 @@ mod tests {
             io.text()
         );
         assert_eq!(read(&dir, FACTS), serde_json::json!([a, b]));
-        let Failure(why, _) = fact_remove(&dir, "9", &mut Scripted::new(&[])).unwrap_err();
+        let Failure(why, ..) = fact_remove(&dir, "9", &mut Scripted::new(&[])).unwrap_err();
         assert!(why.contains("from 1 to 2"), "{why}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -1943,7 +1946,7 @@ mod tests {
                 "project": "garden", "decision": "refuse"}]),
         );
         std::fs::create_dir(dir.join("rules.json.bak")).unwrap();
-        let Failure(why, _) =
+        let Failure(why, ..) =
             rule_remove(&dir, "1", &mut Scripted::new(&["y"]), &two_peers).unwrap_err();
         assert!(why.contains("the backup was not made"), "{why}");
         assert_eq!(std::fs::read(dir.join(RULES)).unwrap(), before);
@@ -1953,7 +1956,7 @@ mod tests {
         std::fs::write(dir.join("target.txt"), b"keep").unwrap();
         let link = dir.join(staging_name(FACTS));
         std::os::unix::fs::symlink("target.txt", &link).unwrap();
-        let Failure(why, _) =
+        let Failure(why, ..) =
             rule_remove(&dir, "1", &mut Scripted::new(&["y"]), &two_peers).unwrap_err();
         assert!(why.contains("not a plain file"), "{why}");
         assert_eq!(std::fs::read(dir.join("target.txt")).unwrap(), b"keep");
@@ -1976,7 +1979,7 @@ mod tests {
         let dir = inbox("answers");
         write(&dir, RULES, &serde_json::json!([]));
         let mut io = Scripted::new(&["0", "x", "1", "1", "", "1", ""]);
-        let Failure(why, _) = rule_add(&dir, &mut io, &two_peers).unwrap_err();
+        let Failure(why, ..) = rule_add(&dir, &mut io, &two_peers).unwrap_err();
         assert!(why.contains("no answer"), "{why}");
         let text = io.text();
         assert!(text.contains("Answer with a number from 1 to 2."), "{text}");
@@ -1996,14 +1999,14 @@ mod tests {
         let dir = inbox("companion");
         std::fs::remove_file(dir.join(FACTS)).unwrap();
         let mut io = Scripted::new(&[]);
-        let Failure(why, _) = rule_add(&dir, &mut io, &two_peers).unwrap_err();
+        let Failure(why, ..) = rule_add(&dir, &mut io, &two_peers).unwrap_err();
         assert!(why.contains("facts.json is missing"), "{why}");
         assert!(io.asked.is_empty());
         assert_eq!(std::fs::read(dir.join(RULES)).unwrap(), b"[]\n");
 
         std::fs::write(dir.join(FACTS), b"[]").unwrap();
         std::fs::remove_file(dir.join(RULES)).unwrap();
-        let Failure(why, _) = fact_add(&dir, &mut Scripted::new(&[]), &two_peers).unwrap_err();
+        let Failure(why, ..) = fact_add(&dir, &mut Scripted::new(&[]), &two_peers).unwrap_err();
         assert!(why.contains("rules.json is missing"), "{why}");
         assert!(!dir.join(RULES).exists());
 
@@ -2038,7 +2041,7 @@ mod tests {
         LIMIT.with(|l| l.set(compact.len() as u64));
         let result = rule_remove(&dir, "1", &mut Scripted::new(&["y"]), &two_peers);
         LIMIT.with(|l| l.set(MAX_FILE));
-        let Failure(why, _) = result.unwrap_err();
+        let Failure(why, ..) = result.unwrap_err();
         assert!(why.contains("would be longer than"), "{why}");
         assert_eq!(std::fs::read(dir.join(RULES)).unwrap(), compact);
         assert_eq!(
@@ -2053,9 +2056,9 @@ mod tests {
     fn listings_wait_for_run_to_stop() {
         let dir = inbox("list-busy");
         let held = Claimed::new(&dir, false).unwrap();
-        let Failure(why, _) = list_rules(&dir, &two_peers).unwrap_err();
+        let Failure(why, ..) = list_rules(&dir, &two_peers).unwrap_err();
         assert!(why.contains("run is using this inbox"), "{why}");
-        let Failure(why, _) = list_facts(&dir).unwrap_err();
+        let Failure(why, ..) = list_facts(&dir).unwrap_err();
         assert!(why.contains("run is using this inbox"), "{why}");
         drop(held);
         assert_eq!(
@@ -2174,7 +2177,7 @@ mod tests {
             "Write this template?",
             Box::new(move || std::fs::write(&path, b"[]").unwrap()),
         ));
-        let Failure(why, _) = template_add(&dir, &mut io).unwrap_err();
+        let Failure(why, ..) = template_add(&dir, &mut io).unwrap_err();
         assert!(why.contains("changed while you were answering"), "{why}");
 
         write(&dir, TEMPLATES, &serde_json::json!([first, rejected]));
@@ -2204,7 +2207,7 @@ mod tests {
         };
         let (a, b) = (record("A?"), record("B?"));
         write(&dir, TEMPLATES, &serde_json::json!([a, b]));
-        let Failure(why, _) = template_remove(&dir, "1", &mut Scripted::new(&["y"])).unwrap_err();
+        let Failure(why, ..) = template_remove(&dir, "1", &mut Scripted::new(&["y"])).unwrap_err();
         assert!(why.contains("would change which other templates"), "{why}");
         template_remove(&dir, "2", &mut Scripted::new(&["y"])).unwrap();
         assert_eq!(read(&dir, TEMPLATES), serde_json::json!([a]));
