@@ -133,7 +133,8 @@ send a code in the same message as its file: whoever could change the file there
 the code too.
 
 Each `pair` command asks for the passphrase for your inbox's keys and your relay account
-password, like `setup`. The commands below use `~/agent-inbox`, the folder `setup` suggests;
+password, like `setup`; `pair accept` and `pair confirm` first show the code and ask you to
+compare it, then ask for them. The commands below use `~/agent-inbox`, the folder `setup` suggests;
 if you chose another, use the `cd` line `setup` printed.
 
 **One of you invites.** Run the two lines `setup` printed to invite:
@@ -159,8 +160,7 @@ It shows the code of the file you received and asks `Same digits? [y/N]`. Answer
 every digit matches the code read to you; anything else changes nothing. It worked when it
 prints `pair: accepted the invite of @…:… as pairing-0001 (code matched)`, with the other
 person's name (names show as `@name:` and the relay's name). It then writes `acceptance.aip`,
-prints its code, and the next lines to run. Send `acceptance.aip` back, and
-read its code on the same call.
+prints its code. Send `acceptance.aip` back, and read its code on the same call.
 
 **The one who invited confirms.** Save the file in Downloads, then:
 
@@ -172,10 +172,13 @@ agent-inbox --dir . pair confirm ~/Downloads/acceptance.aip
 Compare its code the same way. It worked when it prints
 `pair: paired with @…:… as pairing-0001 (code matched)`.
 
+`pair accept` and `pair confirm` then print lines that start your inbox (`run`). Leave them
+for now: do step 5 first, with your inbox not running, and start it in step 6.
+
 ## 5. What your inbox may answer
 
-Your inbox answers nothing until you say what it may answer: a **fact**, and a **rule** that
-lets the other person ask about it. Two commands ask you for each, one question at a time; you
+Your inbox won't share a fact until you add a **fact** and a **rule** that lets the other
+person ask about it; until then, it refuses their questions. Two commands ask you for each, one question at a time; you
 never edit a file. Each of you does this, in the terminal of steps 3 and 4, with your inbox
 not running yet. Use made-up content only.
 
@@ -210,8 +213,8 @@ agent-inbox --dir . rule add
 - **Which peer?** `1`, the person you paired with.
 - **Which request type?** `1` (`fact.lookup`).
 - **Which project?** `1` (`garden-app`, from your fact).
-- **What happens to each question?** Press Enter for `needs-approval`: every answer waits for
-  you to read and approve it, and nothing leaves without you.
+- **What happens to each question?** Press Enter for `needs-approval`: with this rule, a reply
+  containing your fact waits for you to review and approve it.
 
 It shows the rule and asks `Write this rule? [y/N]`. Answer `y`. It worked when it prints
 `Rule 1 written.`
@@ -252,7 +255,8 @@ status: 1 pairing
   pairing-0001  @…  active
 ```
 
-Right after pairing, before your inbox has started, it shows `awaiting-room`. `status` shows
+For the one who invited, right after pairing and before their inbox has started, it shows
+`awaiting-room`; the one who accepted sees `active` at once. `status` shows
 the pairing, not whether the other person's inbox is running: to know that, ask them.
 
 ## 7. Your first question
@@ -293,7 +297,8 @@ It asks `Approve reply 1, revision 1, as shown above? [y/N]`. Answer `y`. It say
    source order email, project garden-app, recorded 2029-12-01T00:00:00Z
 ```
 
-To refuse instead, `refuse 1`: the person who asked then gets a refusal that does not say why.
+To refuse instead, type `refuse 1`. It asks `Refuse reply 1, revision 1, as shown above? [y/N]`;
+answer `y`. The person who asked then gets a refusal that does not say why.
 Then swap: the other one asks, the same way.
 
 ## 8. Connect your AI agent
@@ -409,7 +414,9 @@ end to end, has not been shown yet.
 ## Trying it alone first
 
 To practise without a second person, make two inboxes on your own computer and pair them.
-Run `setup` twice: press Enter for the folder the first time, and give `~/agent-inbox-2` the
+Use one terminal for each inbox's commands (each starting with the `export PATH=…` line of
+step 3), and later one more for each inbox's `run`: four in all. Run `setup` once in each
+command terminal: press Enter for the folder the first time, and give `~/agent-inbox-2` the
 second time, with another name. Invite from the first. Accept with the second, as its
 `setup` showed, but with the file where it is:
 
@@ -419,8 +426,9 @@ agent-inbox --dir . pair accept ~/agent-inbox/invite.aip
 ```
 
 Then confirm with the first (`~/agent-inbox-2/acceptance.aip`), comparing each code between your
-own two screens. Do steps 5 to 7 with both, the second in `~/agent-inbox-2` instead of
-`~/agent-inbox`, each in its own terminals, and ask from one to the other. This is practice
+own two screens. Do steps 5 to 7 with both, using `~/agent-inbox-2` instead of
+`~/agent-inbox` in every `cd` line for the second (`status` included), and ask from one to
+the other. This is practice
 only: it shows the steps, and checks nobody else's file.
 
 ## If something goes wrong
