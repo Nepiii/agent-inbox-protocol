@@ -5,12 +5,16 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
+import { buildAllowlist } from "./allowlist.mjs";
 import {
   parseStrict, countersFor, allReportKeys, handleReport, countPage, canonicalPath, prune, period, Refused, MAX_BODY,
 } from "./collector.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
-const allow = JSON.parse(readFileSync(join(here, "allowlist.json"), "utf8"));
+const spec = JSON.parse(readFileSync(join(here, "../../docs/spec/v0.1/usage-codes.json"), "utf8"));
+const releases = JSON.parse(readFileSync(join(here, "versions.json"), "utf8"));
+// The tests count a synthetic published release, 0.1.0; versions.json lists only real ones.
+const allow = buildAllowlist(spec, { versions: ["0.1.0"] });
 const NOW = new Date("2026-12-09T12:00:00Z");
 
 class FakeD1 {
@@ -212,4 +216,33 @@ test("counters are pruned 24 months after their period", async () => {
   await prune(db, NOW);
   assert.deepEqual([...db.rows.keys()].sort(), ["reports|2024-12|submissions", "site|2026-12|page:/"]);
   assert.equal(period(NOW), "2026-12");
+});
+
+test("the allowlist is build-protocol's list itself, with nothing added or dropped", () => {
+  const real = buildAllowlist(spec, releases);
+  assert.deepEqual(real.errors, spec.errors.map((e) => e.code));
+  assert.deepEqual(real.steps, spec.steps.map((e) => e.step));
+  assert.deepEqual(real.platforms, spec.platforms);
+  assert.deepEqual(real.buckets, spec.buckets);
+  assert.equal(real.format, spec.format);
+  // versions.json: published releases only, each a plain x.y.z.
+  for (const v of real.versions) assert.match(v, /^\d+\.\d+\.\d+$/);
+});
+
+test("a malformed or mismatched source stops the Worker loading", () => {
+  const bad = {
+    "another format": { ...spec, format: "agent-inbox-usage-2" },
+    "an extra key": { ...spec, extra: [] },
+    "a repeated code": { ...spec, errors: [...spec.errors, spec.errors[0]] },
+    "a code with odd characters": { ...spec, errors: [{ code: "Relay Down", meaning: "x" }] },
+    "a code without a meaning": { ...spec, errors: [{ code: "relay-down" }] },
+    "no steps": { ...spec, steps: [] },
+    "another bucket": { ...spec, buckets: ["1", "2-9"] },
+  };
+  for (const [name, s] of Object.entries(bad)) {
+    assert.throws(() => buildAllowlist(s, releases), /usage codes/, name);
+  }
+  for (const versions of [["0.1"], ["v0.1.0"], ["0.1.0", "0.1.0"], [1], ["0.1.0-rc.1"]]) {
+    assert.throws(() => buildAllowlist(spec, { versions }), /versions\.json/, JSON.stringify(versions));
+  }
 });

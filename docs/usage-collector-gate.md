@@ -11,10 +11,12 @@ records.
 
 ## 1. Before anything is deployed
 
-- [ ] The allowlist is generated from `docs/spec/v0.1/usage-codes.json` (build-protocol's
-      error codes, steps, platforms and buckets), not the provisional `allowlist.json`, and a
-      test checks that the two match.
-- [ ] The release-version list holds only published releases.
+- [ ] The allowlist is `docs/spec/v0.1/usage-codes.json` itself (build-protocol's error
+      codes, steps, platforms and buckets). The Worker imports it and builds the list when it
+      loads (`workers/usage/allowlist.mjs`); a malformed source, or another format, stops it
+      loading. There is no copy, and a test checks the built list against the file.
+- [ ] The release-version list, `workers/usage/versions.json`, holds only published
+      releases (it is empty until v0.1.0 is published).
 - [ ] Review-security has reviewed the code at an exact commit.
 
 ## 2. The configuration, set before the first request of any kind
