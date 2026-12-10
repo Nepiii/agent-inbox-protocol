@@ -608,7 +608,10 @@ operator gives it to you; it is single-use and expires.
   `--json` answer or an error.
 - A relay that registers no one now (`registration-closed`) or refuses your address
   (`relay-access-refused`) is said to be so; opening public sign-up on a relay is never
-  the way around it.
+  the way around it. A refusal of your address is an HTTP 403 to the relay's versions
+  question, whatever comes with it: the relay's own answer, or, from a front before the
+  relay that does not serve your address, no body at all or a page. Nothing of such a
+  body is kept or shown.
 
 ## The local relay
 

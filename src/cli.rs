@@ -7738,6 +7738,146 @@ approve 1
     );
     const SYNTHETIC_SESSION: &str = "synthsessionAAAA";
 
+    /// A stand-in for a front before a relay: it answers each request in turn with the next
+    /// (status, content type, body), the body as it is given, which need not be JSON, and
+    /// closes the connection. It records each request as "METHOD path".
+    fn front_answering(
+        answers: Vec<(u16, &'static str, &'static str)>,
+    ) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        use std::io::{Read as _, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = seen.clone();
+        std::thread::spawn(move || {
+            for (status, kind, body) in answers {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return;
+                };
+                let mut head = Vec::new();
+                let mut byte = [0u8; 1];
+                while !head.ends_with(b"\r\n\r\n") && stream.read(&mut byte).unwrap_or(0) == 1 {
+                    head.push(byte[0]);
+                }
+                let text = String::from_utf8_lossy(&head).into_owned();
+                let length: usize = text
+                    .to_lowercase()
+                    .lines()
+                    .find_map(|l| l.strip_prefix("content-length:").map(str::to_owned))
+                    .and_then(|n| n.trim().parse().ok())
+                    .unwrap_or(0);
+                let mut rest = vec![0u8; length];
+                let _ = stream.read_exact(&mut rest);
+                let line = text.lines().next().unwrap_or_default().to_owned();
+                let mut parts = line.split(' ');
+                let (method, path) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
+                log.lock().unwrap().push(format!("{method} {path}"));
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status} X\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        (format!("http://127.0.0.1:{port}"), seen)
+    }
+
+    /// A front before the relay that refuses this address answers 403 with no relay answer
+    /// behind it: no body, or a page. That is the refusal of access all the same (Decision
+    /// 009, 2c): registration says so, and so does setup's check of the relay, each by the
+    /// relay's versions answer. Closed registration behind a front that lets the address
+    /// through stays what it was.
+    #[tokio::test]
+    async fn a_front_that_refuses_this_address_is_a_refusal_of_access() {
+        const PAGE: &str = "<html><body><h1>403 Forbidden</h1></body></html>";
+        const VERSIONS: &str = r#"{"versions":["v1.11"]}"#;
+        let json = "application/json";
+        // Registration: the refusal, then the versions answer that says which it is.
+        for (case, register, versions, expected, said) in [
+            (
+                "no body",
+                (403, "text/plain", ""),
+                (403, "text/plain", ""),
+                "relay-access-refused",
+                "the relay refused this address",
+            ),
+            (
+                "a page",
+                (403, "text/html", PAGE),
+                (403, "text/html", PAGE),
+                "relay-access-refused",
+                "the relay refused this address",
+            ),
+            (
+                "a page, then the relay",
+                (403, "text/html", PAGE),
+                (200, json, VERSIONS),
+                "registration-closed",
+                "does not let the program create an account now",
+            ),
+            (
+                "no body, then the relay",
+                (403, "text/plain", ""),
+                (200, json, VERSIONS),
+                "registration-closed",
+                "does not let the program create an account now",
+            ),
+        ] {
+            let (url, seen) = front_answering(vec![register, versions]);
+            let relay = HttpTransport::new(&url, "").unwrap();
+            let got = register_account(
+                &relay,
+                "alice",
+                "synthetic-pw",
+                "DEV",
+                &mut Invitation(None, 0),
+            )
+            .await;
+            let Err(Failure(text, exit, code)) = got else {
+                panic!("{case}: registered")
+            };
+            assert_eq!(code, expected, "{case}: {text}");
+            assert!(
+                matches!(exit, Exit::Refused) && text.contains(said),
+                "{case}: {text}"
+            );
+            assert!(
+                text.contains("nothing was registered") && !text.contains("Forbidden"),
+                "{case}: {text}"
+            );
+            assert_eq!(
+                *seen.lock().unwrap(),
+                [
+                    "POST /_matrix/client/v3/register",
+                    "GET /_matrix/client/versions"
+                ],
+                "{case}"
+            );
+        }
+        // setup's check of the relay it was given.
+        for (case, answer, refuses) in [
+            ("no body", (403, "text/plain", ""), true),
+            ("a page", (403, "text/html", PAGE), true),
+            (
+                "the relay's own refusal",
+                (403, json, r#"{"errcode":"M_FORBIDDEN"}"#),
+                true,
+            ),
+            ("a page that is not there", (404, "text/html", PAGE), false),
+            ("the relay", (200, json, VERSIONS), false),
+        ] {
+            let (url, _) = front_answering(vec![answer]);
+            assert_eq!(
+                LiveChecks.relay_refuses_access(&url).await,
+                refuses,
+                "{case}"
+            );
+            // Either way it did not answer as a relay to someone who may use it does.
+            let (url, _) = front_answering(vec![answer]);
+            assert_eq!(relay_answers(&url).await, case == "the relay", "{case}");
+        }
+    }
+
     /// Decision 009, 2a: how register_account meets each answer a relay can give.
     #[tokio::test]
     async fn registration_by_invitation_meets_every_answer() {
