@@ -687,9 +687,13 @@ checks only that the relay in `config.json` answers.
 
 **`relay-ca replace <file>`** replaces the pinned CA when the relay's operator rotates
 it: the same confirmation as `--relay-ca`, then the passphrase, and nothing is sent. It
-writes the new CA beside the old one, changes the record, changes `config.json`, then
-puts the new CA in place. Interrupted, every command refuses until you run it again with
-the new CA.
+writes the new CA and the new `config.json` beside the old ones, each under a name of
+its own (`relay-ca.pem.new-…` and `config.json.new-…`), changes the record, then puts
+the new `config.json` and the new CA in place. It removes nothing in the folder but
+those two files of its own. If it stops before the record changes, nothing was changed.
+If it stops later, it says what is left: every command then refuses, sending nothing,
+until you run it again with the new CA. A replacement that was killed can also leave its
+two files, which nothing reads.
 
 What a remote relay changes, for whoever is on the network path and for the relay's
 operator, is in the threat model.

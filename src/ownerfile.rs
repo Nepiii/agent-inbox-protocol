@@ -8,6 +8,8 @@
 //! made with mode 0600 and then set to exactly 0600.
 //!
 //! - [`create`]: a new file, refused if anything is at the path already.
+//! - [`create_or_nothing`]: the same, for a caller that removes the file again if it
+//!   cannot finish: an error always means that nothing of the call is at the path.
 //! - [`staging`]: the staging file of an atomic replacement. Whatever an earlier write
 //!   left at its path is removed first, so a loose leftover is never reused: the file
 //!   is always new, and the file it replaces becomes owner-only with the rename.
@@ -32,6 +34,30 @@ pub(crate) fn create(path: &Path) -> io::Result<File> {
         let file = options.open(path)?;
         // The umask can only have taken bits away; this sets exactly 0600 either way.
         file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        Ok(file)
+    }
+    #[cfg(not(unix))]
+    options.open(path)
+}
+
+/// [`create`], for a caller that cleans up after itself: an error always means that
+/// nothing of this call is at `path`. If anything was there already, nothing is made and
+/// it is left as it is. If the file was made and its mode then cannot be set, it is
+/// removed again before the error is returned (it is this call's: it was made new).
+pub(crate) fn create_or_nothing(path: &Path) -> io::Result<File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        options.mode(0o600);
+        // An error here: nothing was made.
+        let file = options.open(path)?;
+        if let Err(e) = file.set_permissions(std::fs::Permissions::from_mode(0o600)) {
+            drop(file);
+            let _ = std::fs::remove_file(path);
+            return Err(e);
+        }
         Ok(file)
     }
     #[cfg(not(unix))]
@@ -101,6 +127,20 @@ mod tests {
             create(&made).unwrap_err().kind(),
             io::ErrorKind::AlreadyExists
         );
+
+        // The same for a caller that cleans up after itself: a new file is owner-only,
+        // and a file that is there is neither taken over nor changed.
+        let staged = root.join("config.json.new-synthetic");
+        drop(create_or_nothing(&staged).unwrap());
+        assert_eq!(mode(&staged), 0o600, "new staging file");
+        std::fs::write(&staged, b"synthetic").unwrap();
+        std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o640)).unwrap();
+        assert_eq!(
+            create_or_nothing(&staged).unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(std::fs::read(&staged).unwrap(), b"synthetic");
+        assert_eq!(mode(&staged), 0o640, "a file that was there");
 
         // Staging over a loose leftover of an earlier write, then the replacement.
         let target = root.join("state.json");

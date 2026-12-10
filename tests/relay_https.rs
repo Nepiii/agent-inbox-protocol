@@ -247,6 +247,45 @@ fn pinned(origin: &str, ca: &Path) -> Relay {
     .unwrap()
 }
 
+/// The staging files of `relay-ca replace` in an inbox's folder, by name: the run's own
+/// names, `relay-ca.pem.new-…` and `config.json.new-…`.
+fn staging_files(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with("relay-ca.pem.new-") || n.starts_with("config.json.new-"))
+        .collect();
+    names.sort();
+    names
+}
+
+/// Opens the inbox at `dir` and closes it, and fails only if the inbox's own checks
+/// refused it (their refusals end "nothing was sent"). Past them, the relay may log it in
+/// or refuse (the test relay limits how often one address logs in); either way the binding
+/// and the pinned CA agreed.
+async fn passes_its_own_checks(dir: &Path, secrets: &Fixed, what: &str) {
+    match cli::Session::open(dir, &mut &*secrets).await {
+        Ok(session) => session.close().await,
+        Err(e) => assert!(
+            !e.0.contains("nothing was sent"),
+            "{what}: refused by its own checks: {}",
+            e.0
+        ),
+    }
+}
+
+/// A file as found: its inode, its modification time and its bytes.
+fn as_found(path: &Path) -> (u64, i64, i64, Vec<u8>) {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::symlink_metadata(path).unwrap();
+    (
+        meta.ino(),
+        meta.mtime(),
+        meta.mtime_nsec(),
+        std::fs::read(path).unwrap(),
+    )
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_relay_over_https() {
     let root = scratch("https");
@@ -455,7 +494,7 @@ async fn a_relay_over_https() {
             std::fs::read(dir_a.join("relay-ca.pem")).unwrap(),
         )
     );
-    assert!(!dir_a.join("relay-ca.pem.new").exists());
+    assert_eq!(staging_files(&dir_a), Vec::<String>::new());
     let session = cli::Session::open(&dir_a, &mut &alice).await.unwrap();
     session.close().await;
 
@@ -478,4 +517,106 @@ async fn a_relay_over_https() {
         .is_err());
     std::thread::sleep(Duration::from_millis(300));
     assert_eq!(count.load(Ordering::SeqCst), 0);
+
+    // Files at the names an earlier version staged under are the owner's: a replacement
+    // neither reads, replaces nor removes them, and leaves no staging file of its own.
+    let theirs = [
+        dir_a.join("relay-ca.pem.new"),
+        dir_a.join("config.json.new"),
+    ];
+    for (n, path) in theirs.iter().enumerate() {
+        std::fs::write(path, format!("synthetic owner's file {n}")).unwrap();
+    }
+    let found: Vec<_> = theirs.iter().map(|p| as_found(p)).collect();
+    for ca in [&ca2, &ca1] {
+        cli::replace_relay_ca(&dir_a, pinned(&front.origin(), ca).trust, &mut &alice)
+            .await
+            .unwrap_or_else(|e| panic!("replace beside the owner's files: {}", e.0));
+        assert_eq!(staging_files(&dir_a), Vec::<String>::new());
+    }
+    let still: Vec<_> = theirs.iter().map(|p| as_found(p)).collect();
+    assert_eq!(still, found, "a file at an old staging name was touched");
+    passes_its_own_checks(&dir_a, &alice, "beside the owner's files").await;
+
+    // Stopped at each step, as a failure of that step stops it: the refusal says why and
+    // what the inbox is left with; no staging file of the run is left; config.json and
+    // relay-ca.pem are as that step leaves them; and the inbox opens (before the record
+    // changes) or refuses, sending nothing, until the replacement is run again with the
+    // new CA. (At the record, the failure made here is before the store is written: the
+    // record is unchanged, which the refusal allows for.)
+    use cli::ReplaceStep;
+    let config_ca1 = std::fs::read(dir_a.join("config.json")).unwrap();
+    let pem_ca1 = std::fs::read(dir_a.join("relay-ca.pem")).unwrap();
+    for (step, left, config_changed, refused_code) in [
+        (ReplaceStep::StageCa, "; nothing was changed", false, None),
+        (ReplaceStep::StageConfig, "; nothing was changed", false, None),
+        (
+            ReplaceStep::Record,
+            "may or may not name the new CA already",
+            false,
+            None,
+        ),
+        (
+            ReplaceStep::Config,
+            "the store's relay record names the new CA, but config.json and relay-ca.pem do not yet",
+            false,
+            Some("relay-binding-mismatch"),
+        ),
+        (
+            ReplaceStep::Ca,
+            "the store's relay record and config.json name the new CA, but relay-ca.pem is still the old one",
+            true,
+            Some("relay-ca-refused"),
+        ),
+    ] {
+        let e = cli::replace_relay_ca_failing_at(
+            &dir_a,
+            pinned(&front.origin(), &ca2).trust,
+            &mut &alice,
+            step,
+        )
+        .await
+        .err()
+        .unwrap_or_else(|| panic!("{step:?}: the replacement did not stop"));
+        assert!(e.0.contains(left), "{step:?}: {}", e.0);
+        assert_eq!(staging_files(&dir_a), Vec::<String>::new(), "{step:?}");
+        assert_eq!(
+            std::fs::read(dir_a.join("config.json")).unwrap() != config_ca1,
+            config_changed,
+            "{step:?}: config.json"
+        );
+        assert_eq!(
+            std::fs::read(dir_a.join("relay-ca.pem")).unwrap(),
+            pem_ca1,
+            "{step:?}: relay-ca.pem"
+        );
+        match refused_code {
+            None => passes_its_own_checks(&dir_a, &alice, &format!("{step:?}")).await,
+            Some(code) => {
+                let e = cli::Session::open(&dir_a, &mut &alice)
+                    .await
+                    .err()
+                    .unwrap_or_else(|| panic!("{step:?}: opened half-replaced"));
+                assert!(e.0.contains("nothing was sent"), "{step:?}: {}", e.0);
+                assert_eq!(e.2, code, "{step:?}: {}", e.0);
+                // The owner's recovery: the replacement again, with the new CA. Then the
+                // three agree (the old front's leaf is refused at the TLS layer, not by
+                // the binding), and back to CA 1 for the next step.
+                cli::replace_relay_ca(&dir_a, pinned(&front.origin(), &ca2).trust, &mut &alice)
+                    .await
+                    .unwrap_or_else(|e| panic!("{step:?}: replace again: {}", e.0));
+                let e = cli::Session::open(&dir_a, &mut &alice)
+                    .await
+                    .err()
+                    .unwrap_or_else(|| panic!("{step:?}: opened with the wrong CA"));
+                assert!(!e.0.contains("nothing was sent"), "{step:?}: {}", e.0);
+                cli::replace_relay_ca(&dir_a, pinned(&front.origin(), &ca1).trust, &mut &alice)
+                    .await
+                    .unwrap_or_else(|e| panic!("{step:?}: back to CA 1: {}", e.0));
+                passes_its_own_checks(&dir_a, &alice, &format!("{step:?}: back to CA 1")).await;
+            }
+        }
+    }
+    let still: Vec<_> = theirs.iter().map(|p| as_found(p)).collect();
+    assert_eq!(still, found, "a file at an old staging name was touched");
 }
