@@ -50,7 +50,9 @@ rules below, to another company.
 It is installed with `scripts/own-relay.py` (Decision 008), unchanged. So it has that command's
 configuration, and its limits:
 - **Who can register:** only an invited person, with a single-use invitation the operator made
-  for them (`invite`), valid 7 days at most. With no open invitation, registration is off.
+  for them (`invite`), valid 7 days at most. Once the last invitation is used or has expired,
+  no usable invitation remains; the next `invites` or `uninvite` switches registration off
+  (Decision 008's three states).
   Open and guest registration are off, the first account is not an admin, and federation is
   off, so it talks to no other server. Revoking or using up an invitation does not affect the
   account made with it; `disable` deactivates it.
@@ -62,10 +64,12 @@ configuration, and its limits:
   running.
   - **Who owns the deadline:** the operator, the project's lead seat, keeps it with a dated row
     in its queue from the day the server is made; the owner can destroy the server at any time.
-  - **The backstop:** the server is created with Compute Engine's run-time limit
-    (`--max-run-duration=30d --instance-termination-action=DELETE`), so Google deletes it 30 days
-    after creation even if nobody acts. That does not release the reserved address, or delete
-    anything else; the teardown receipt still checks every one.
+  - **The backstop:** the server is created with an absolute deletion time, 30 days after
+    creation (`--termination-time=<that time> --instance-termination-action=DELETE`). Unlike a
+    run-time limit, which starts again after a stop or a resume, a termination time stays
+    fixed. The block reads the stored time back and stops if it is not the one set. It does
+    not release the reserved address, or remove the disk, the DNS record or anything else; the
+    operator's row and the teardown receipt still check every one.
 
   Destroyed means:
   - the server, its disk and any volume are deleted at the provider;
@@ -83,8 +87,10 @@ configuration, and its limits:
 - **The operator's actions**, all Decision 008's, each with its own receipt before launch:
   - `disable <account>` deactivates an account: it cannot sign in again, and its records stay
     until teardown (it is not deleted). Before launch, the rehearsal shows whether an access
-    token issued before `disable` stops working; if it does not, `disable`'s containment step
-    (`restrict` or `stop`, Decision 008) is shown to cut that access, and this card says which.
+    token issued before `disable` stops working. If it does not, `restrict` counts as
+    containment only if it is shown to cut both old and new access with that token; otherwise
+    the containment is the durable `stop`, and the relay is not reopened while that token can
+    still be used.
   - `stop` is the emergency stop: established connections end and new ones are refused,
     shown separately. A firewall change is not the emergency stop.
   - `restrict` closes the relay to all but listed addresses at once.
@@ -155,6 +161,7 @@ gate.
    N=$(gcloud projects describe "$PROJECT" --format='value(name)')
    [[ "$N" == aip-pilot-relay ]]
    P=(--project="$PROJECT")
+   DEADLINE=$(date -u -d '+30 days' +%Y-%m-%dT%H:%M:%SZ)
    gcloud compute networks create relay-net "${P[@]}" \
      --subnet-mode=custom
    gcloud compute networks subnets create relay-sub "${P[@]}" \
@@ -172,15 +179,21 @@ gate.
      --address=relay-ip --tags=relay \
      --no-service-account --no-scopes \
      --metadata=block-project-ssh-keys=true \
-     --max-run-duration=30d \
+     --termination-time="$DEADLINE" \
      --instance-termination-action=DELETE
+   T=$(gcloud compute instances describe aip-relay-1 "${P[@]}" \
+     --zone=europe-west4-a \
+     --format='value(scheduling.terminationTime)')
+   [[ "$(date -u -d "$T" +%s)" == "$(date -u -d "$DEADLINE" +%s)" ]]
+   echo "deleted by Google at $DEADLINE"
    gcloud compute addresses describe relay-ip "${P[@]}" \
      --region=europe-west4 --format='value(address)'
    )
    ```
 
    It makes a network of its own, whose only rule lets SSH in from the operator's address.
-   The server deletes itself 30 days after creation (the backstop above).
+   Google deletes the server at the printed time, 30 days after creation (the backstop
+   above); the block stops if the stored time differs.
    There is no HTTP or HTTPS rule, no service account, no snapshot schedule and no backup.
    If a value was not replaced, or the project ID is not that project's, it stops before
    creating anything. The last line prints the server's address. The operator's address is
