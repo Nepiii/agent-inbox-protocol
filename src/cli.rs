@@ -1442,12 +1442,10 @@ async fn register_account(
             }
             if !next.completed.iter().any(|s| s == TOKEN_STAGE) {
                 // Refused only when the answer refuses the invitation itself: its stage
-                // left incomplete, with an error that means refusal. A rate limit or any
-                // other error is not.
-                let refusal = matches!(
-                    next.errcode.as_deref(),
-                    Some("M_FORBIDDEN" | "M_UNAUTHORIZED")
-                );
+                // left incomplete, with M_FORBIDDEN, which is what the pinned relay gives an
+                // invalid invitation. M_UNAUTHORIZED is a generic authorization error, and a
+                // rate limit or any other error is not a refusal of the invitation either.
+                let refusal = next.errcode.as_deref() == Some("M_FORBIDDEN");
                 return Err(if refusal {
                     Failure::refused(
                         "the relay did not accept this invitation (it may be used, expired or revoked): ask its operator for a new one",
@@ -1457,7 +1455,12 @@ async fn register_account(
                     registration_uncertain()
                 });
             }
-            if !then_dummy || next.completed.iter().any(|s| s == DUMMY_STAGE) {
+            // The invitation's stage completed: the dummy stage follows only on a clean
+            // challenge. An error beside the completed stage contradicts it.
+            if !then_dummy
+                || next.errcode.is_some()
+                || next.completed.iter().any(|s| s == DUMMY_STAGE)
+            {
                 return Err(registration_uncertain());
             }
             anonymous
@@ -7908,6 +7911,38 @@ approve 1
                 1,
             ),
             (
+                "a generic M_UNAUTHORIZED on the token's stage",
+                vec![
+                    (401, challenge()),
+                    free(),
+                    (
+                        401,
+                        json!({ "flows": [{ "stages": [TOKEN_STAGE] }], "session": SYNTHETIC_SESSION, "errcode": "M_UNAUTHORIZED" }),
+                    ),
+                ],
+                Some(SYNTHETIC_TOKEN),
+                "other",
+                3,
+                1,
+            ),
+            (
+                "token completed beside an error, before the dummy stage",
+                vec![
+                    (401, token_flow(json!([TOKEN_STAGE, DUMMY_STAGE]))),
+                    free(),
+                    (
+                        401,
+                        json!({ "flows": [{ "stages": [TOKEN_STAGE, DUMMY_STAGE] }], "completed": [TOKEN_STAGE], "session": SYNTHETIC_SESSION, "errcode": "M_FORBIDDEN" }),
+                    ),
+                    // Answered if a dummy request were sent: it must not be.
+                    made(),
+                ],
+                Some(SYNTHETIC_TOKEN),
+                "other",
+                3,
+                1,
+            ),
+            (
                 "a rate limit on the token's stage",
                 vec![
                     (401, challenge()),
@@ -7987,6 +8022,8 @@ approve 1
                         "changed session",
                         "a changed flow after the token",
                         "a rate limit on the token's stage",
+                        "a generic M_UNAUTHORIZED on the token's stage",
+                        "token completed beside an error, before the dummy stage",
                     ]
                     .contains(&case)
                     {
