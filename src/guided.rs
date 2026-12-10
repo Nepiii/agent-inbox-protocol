@@ -1,6 +1,7 @@
-//! Decision 007: rules and facts written by answering questions at the owner's terminal,
-//! instead of by editing `rules.json` and `facts.json` (PR 1: `rule add`, `fact add`, the
-//! listings `rules` and `facts`, and `rule remove` / `fact remove`).
+//! Decision 007: rules, facts and templates written by answering questions at the
+//! owner's terminal, instead of by editing `rules.json`, `facts.json` and
+//! `templates.json`: `rule add`, `fact add`, `template add`, the listings `rules`,
+//! `facts` and `templates`, and `remove` for each.
 //!
 //! The file formats and `run`'s loaders do not change. What these commands add is a
 //! guided path to them, with the owner's consent made explicit:
@@ -47,6 +48,7 @@ use crate::inbox::{
 
 pub const RULES: &str = "rules.json";
 pub const FACTS: &str = "facts.json";
+pub const TEMPLATES: &str = "templates.json";
 
 /// The registered request types, with their meaning (protocol 6).
 pub const TYPE_MEANINGS: [(&str, &str); 3] = [
@@ -396,7 +398,7 @@ struct Locked {
 
 fn open_locked(dir: &Path) -> Result<Locked, Failure> {
     let locked = open_checked(dir)?;
-    for name in [RULES, FACTS] {
+    for name in [RULES, FACTS, TEMPLATES] {
         for leftover in [staging_name(name), staging_name(&backup_name(name))] {
             let path = locked.dir.join(leftover);
             if std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_file()) {
@@ -980,6 +982,338 @@ fn next_fact_id(items: &[Value]) -> String {
         .unwrap_or_default()
 }
 
+// ---- template add -----------------------------------------------------------------------
+
+/// The longest a question may stay valid, in minutes (seven days, protocol R3).
+const MAX_VALID: i64 = crate::requester::MAX_VALID_MINUTES;
+
+/// `templates.json`'s entries, which `run` accepts (by position) and with which ID.
+struct TemplateFile {
+    items: Vec<Value>,
+    accepted: BTreeSet<String>,
+    rejected: Vec<(usize, &'static str)>,
+}
+
+fn classify_templates(items: Vec<Value>) -> TemplateFile {
+    let (templates, rejected) = crate::requester::Templates::load(&Value::Array(items.clone()));
+    TemplateFile {
+        items,
+        accepted: templates.all().map(|t| t.id.clone()).collect(),
+        rejected: rejected.iter().map(|r| (r.index, r.reason)).collect(),
+    }
+}
+
+impl TemplateFile {
+    /// The template at `index`, if `run` accepts that entry.
+    fn accepted_at(&self, index: usize) -> Option<crate::requester::Template> {
+        if self.rejected.iter().any(|(i, _)| *i == index) {
+            return None;
+        }
+        one_template(&self.items[index]).ok()
+    }
+
+    fn rejected_at(&self, index: usize) -> Option<&'static str> {
+        self.rejected
+            .iter()
+            .find(|(i, _)| *i == index)
+            .map(|(_, r)| *r)
+    }
+}
+
+/// A template as the owner is shown it before a replace or a remove: its scope and its
+/// question, every stored value inert.
+fn describe_template(n: usize, t: &crate::requester::Template) -> Vec<String> {
+    let mut lines = vec![
+        format!(
+            "Template {n}: {}, {} about project \"{}\", valid {} minutes.",
+            inert_text(&t.id),
+            t.request_type,
+            inert_text(&t.project),
+            t.valid_minutes
+        ),
+        format!("  Its question: {}", inert_text(&t.marked_text())),
+    ];
+    for (name, kind) in &t.inputs {
+        lines.push(format!(
+            "  <{}>: {}",
+            inert_text(name),
+            inert_text(&kind.describe())
+        ));
+    }
+    lines
+}
+
+/// One template record, as `run`'s loader reads it, or why it rejects it.
+fn one_template(record: &Value) -> Result<crate::requester::Template, &'static str> {
+    let (templates, rejected) =
+        crate::requester::Templates::load(&Value::Array(vec![record.clone()]));
+    let first = templates.all().next().cloned();
+    match (first, rejected.first()) {
+        (Some(t), None) => Ok(t),
+        (_, Some(r)) => Err(r.reason),
+        (None, None) => Err("it was not read"),
+    }
+}
+
+/// The placeholders of `text`, in order, or why the text cannot be a template's (T2, T4).
+fn placeholders(text: &str) -> Result<Vec<String>, &'static str> {
+    if text.is_empty() {
+        return Err("the question is needed");
+    }
+    if has_control(text) {
+        return Err("the question has no control characters");
+    }
+    let mut names = Vec::new();
+    let mut rest = text;
+    while let Some(open) = rest.find(['{', '}']) {
+        if rest.as_bytes()[open] == b'}' {
+            return Err("a } has no { before it");
+        }
+        let after = &rest[open + 1..];
+        let close = after.find('}').ok_or("a { has no } after it")?;
+        let name = &after[..close];
+        if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            return Err("a placeholder's name is letters, digits and _ only, as in {order_ref}");
+        }
+        if names.iter().any(|n| n == name) {
+            return Err("each placeholder is named once");
+        }
+        names.push(name.to_owned());
+        rest = &after[close + 1..];
+    }
+    if text.chars().count() + 64 * names.len() > MAX_TEXT_CHARS {
+        return Err(
+            "the question, with its inputs filled in, could be longer than 4000 characters",
+        );
+    }
+    Ok(names)
+}
+
+/// What one placeholder accepts, asked for (T1: there is no free text).
+fn ask_input(io: &mut dyn SetupIo, name: &str) -> Result<Value, Failure> {
+    io.say(&format!("What may {{{name}}} be?"));
+    let kinds = [
+        "a choice: one of values you list".to_owned(),
+        "a date (YYYY-MM-DD)".to_owned(),
+        "a whole number between a minimum and a maximum".to_owned(),
+        "a reference: letters, digits, - _ . up to a length you set".to_owned(),
+    ];
+    match choose(io, &kinds, "Number: ", None)? {
+        0 => loop {
+            let answer = ask(io, "Its values, separated by commas: ")?;
+            let values: Vec<String> = answer
+                .split(',')
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(str::to_owned)
+                .collect();
+            let usable = |v: &String| {
+                v.chars().count() <= 64
+                    && !v.chars().any(|c| c.is_control() || c == '{' || c == '}')
+            };
+            if values.is_empty() {
+                io.say("At least one value is needed.");
+            } else if !values.iter().all(usable) {
+                io.say("A value is at most 64 characters, with no braces or control characters.");
+            } else {
+                break Ok(serde_json::json!({"kind": "choice", "values": values}));
+            }
+        },
+        1 => Ok(serde_json::json!({"kind": "date"})),
+        2 => loop {
+            let min = ask(io, "Minimum: ")?.trim().parse::<i64>();
+            let max = ask(io, "Maximum: ")?.trim().parse::<i64>();
+            match (min, max) {
+                (Ok(min), Ok(max)) if min <= max => {
+                    break Ok(serde_json::json!({"kind": "integer", "min": min, "max": max}))
+                }
+                _ => io.say("Answer with two whole numbers, the minimum not above the maximum."),
+            }
+        },
+        _ => loop {
+            match ask(io, "Its longest length, 1 to 64 characters: ")?
+                .trim()
+                .parse::<u64>()
+            {
+                Ok(n) if (1..=64).contains(&n) => {
+                    break Ok(serde_json::json!({"kind": "reference", "maxLength": n}))
+                }
+                _ => io.say("Answer with a number from 1 to 64."),
+            }
+        },
+    }
+}
+
+/// An example value of each input, to show the question as the peer will read it.
+fn example(kind: &crate::requester::InputKind) -> Value {
+    use crate::requester::InputKind;
+    match kind {
+        InputKind::Choice(values) => Value::String(values[0].clone()),
+        InputKind::Date => Value::String("2026-03-01".into()),
+        InputKind::Integer { min, .. } => Value::from(*min),
+        InputKind::Reference { max_length } => {
+            Value::String("REF-0042".chars().take(*max_length).collect())
+        }
+    }
+}
+
+/// `template add` (Decision 007, 2d).
+pub fn template_add(dir: &Path, io: &mut dyn SetupIo) -> Result<(), Failure> {
+    let locked = open_locked(dir)?;
+    let dir = &locked.dir;
+    let before = read_snapshot(dir, TEMPLATES)?;
+    let file = classify_templates(read_list(TEMPLATES, &before)?);
+
+    io.say("A template is a question your AI agent may send in your words, filling in only its inputs.");
+    let id = loop {
+        let answer = ask(io, "Its ID (letters, digits, - and _, up to 64): ")?;
+        let answer = answer.trim();
+        if crate::envelope::usable_id(answer) {
+            break answer.to_owned();
+        }
+        io.say("An ID is 1 to 64 of A-Z a-z 0-9 - _.");
+    };
+    // Only a template run accepts is replaced. An entry run rejects is never repaired
+    // by an add (Decision 007, 2a): an ID held only by rejected entries is refused.
+    let same_id = |i: &Value| i.get("id").and_then(Value::as_str) == Some(id.as_str());
+    let existing =
+        (0..file.items.len()).find(|&n| same_id(&file.items[n]) && file.accepted_at(n).is_some());
+    let held_by_rejected: Vec<String> = (0..file.items.len())
+        .filter(|&n| same_id(&file.items[n]))
+        .filter_map(|n| {
+            file.rejected_at(n)
+                .map(|r| format!("entry {} ({r})", n + 1))
+        })
+        .collect();
+    if existing.is_none() && !held_by_rejected.is_empty() {
+        return refused(format!(
+            "this ID is held by an entry run rejects: {}; nothing was written (fix or remove that entry first)",
+            held_by_rejected.join(", ")
+        ));
+    }
+    if let Some(n) = existing {
+        let current = file.accepted_at(n).expect("accepted");
+        io.say("A template with this ID exists:");
+        for line in describe_template(n + 1, &current) {
+            io.say(&line);
+        }
+        if !yes(io, "Replace it? [y/N] ")? {
+            return nothing(io);
+        }
+    }
+    io.say("Which request type?");
+    let request_type = REQUEST_TYPES[choose(io, &type_lines(), "Number: ", None)?];
+    // The projects named in any of the three files, offered to save typing: only a
+    // suggestion (the summary shows the project written), so the other two files are read
+    // leniently and are not part of what is checked again before the write.
+    let mut named: BTreeSet<String> = BTreeSet::new();
+    for name in [TEMPLATES, RULES, FACTS] {
+        let items = read_snapshot(dir, name)
+            .and_then(|snapshot| read_list(name, &snapshot))
+            .unwrap_or_default();
+        named.extend(
+            items
+                .iter()
+                .filter_map(|i| i.get("project").and_then(Value::as_str))
+                .map(str::to_owned),
+        );
+    }
+    let known: Vec<String> = named
+        .into_iter()
+        .filter(|p| check_project(p).is_ok())
+        .collect();
+    let project = ask_project(io, &known)?;
+    io.say("The question, in your words. Put each part your agent fills in as a {name}, for example: When is order {order_ref} due?");
+    let (text, names) = loop {
+        let answer = ask(io, "Question: ")?;
+        let answer = answer.trim();
+        match placeholders(answer) {
+            Ok(names) => break (answer.to_owned(), names),
+            Err(why) => io.say(&format!("{why}.")),
+        }
+    };
+    let mut inputs = Map::new();
+    for name in &names {
+        inputs.insert(name.clone(), ask_input(io, name)?);
+    }
+    let valid_minutes = loop {
+        let answer = ask(
+            io,
+            &format!("How many minutes does a question stay valid? 1 to {MAX_VALID} [60]: "),
+        )?;
+        let answer = answer.trim();
+        if answer.is_empty() {
+            break 60;
+        }
+        match answer.parse::<i64>() {
+            Ok(m) if (1..=MAX_VALID).contains(&m) => break m,
+            _ => io.say(&format!("Answer with a number from 1 to {MAX_VALID}.")),
+        }
+    };
+    let record = serde_json::json!({
+        "id": id, "type": request_type, "project": project, "text": text,
+        "inputs": inputs, "validMinutes": valid_minutes,
+    });
+    let template = one_template(&record)
+        .map_err(|why| Failure::refused(format!("this template cannot be used: {why}")))?;
+
+    let examples: Map<String, Value> = template
+        .inputs
+        .iter()
+        .map(|(name, kind)| (name.clone(), example(kind)))
+        .collect();
+    io.say(&format!(
+        "Template {}: {} about project \"{}\", valid {valid_minutes} minutes.",
+        inert_text(&template.id),
+        template.request_type,
+        inert_text(&template.project)
+    ));
+    for (name, kind) in &template.inputs {
+        io.say(&format!("  {{{name}}}: {}", inert_text(&kind.describe())));
+    }
+    if let Ok(shown) = template.render(&examples) {
+        io.say(&format!(
+            "  The peer reads, for example: {}",
+            inert_text(&shown)
+        ));
+    }
+    io.say("This text is sent to the peer in your words; inputs limit the format, not the meaning: a choice, a reference or a number can still carry something sensitive.");
+    if !yes(io, "Write this template? [y/N] ")? {
+        return nothing(io);
+    }
+
+    if read_snapshot(dir, TEMPLATES)? != before {
+        return refused(format!("{TEMPLATES} {CHANGED}"));
+    }
+    let mut items = file.items.clone();
+    match existing {
+        Some(n) => items[n] = record,
+        None => items.push(record),
+    }
+    let after = classify_templates(items);
+    let mut wanted = file.accepted.clone();
+    wanted.insert(id.clone());
+    // Every rejected entry stays exactly as it was: same place, same reason.
+    if after.accepted != wanted || after.rejected != file.rejected {
+        return refused(format!(
+            "{TEMPLATES} would not load as it does now with this template; nothing was written"
+        ));
+    }
+    let backed_up = commit(dir, TEMPLATES, &before, &after.items)?;
+    io.say(&format!(
+        "Template {} written.",
+        existing.unwrap_or(after.items.len() - 1) + 1
+    ));
+    if backed_up {
+        io.say(&format!(
+            "The previous {TEMPLATES} is kept as {}.",
+            backup_name(TEMPLATES)
+        ));
+    }
+    io.say("It sends nothing and grants nothing. run reads it when it starts (agent-inbox --dir . run --agent): then give your agent a grant with it (grant, in run).");
+    Ok(())
+}
+
 // ---- listings ---------------------------------------------------------------------------
 
 /// Refused unless standard output is a terminal: a listing is for the owner to read, not
@@ -1040,6 +1374,40 @@ pub fn list_facts(dir: &Path) -> Result<Vec<String>, Failure> {
                     .map_or("rejected", |(_, r)| r);
                 format!("entry {}: rejected by run: {reason}", index + 1)
             }
+        };
+        lines.push(format!("  {line}"));
+    }
+    Ok(lines)
+}
+
+/// `templates`: one numbered line per entry, its question with each input marked. Read
+/// as [`list_rules`] reads.
+pub fn list_templates(dir: &Path) -> Result<Vec<String>, Failure> {
+    let locked = open_checked(dir)?;
+    let file = classify_templates(read_list(
+        TEMPLATES,
+        &read_snapshot(&locked.dir, TEMPLATES)?,
+    )?);
+    let mut lines = vec![format!(
+        "{TEMPLATES}: {} entr{}, {} rejected by run",
+        file.items.len(),
+        if file.items.len() == 1 { "y" } else { "ies" },
+        file.rejected.len()
+    )];
+    for (index, item) in file.items.iter().enumerate() {
+        let line = match file.rejected.iter().find(|(i, _)| *i == index) {
+            Some((_, reason)) => format!("entry {}: rejected by run: {reason}", index + 1),
+            None => match one_template(item) {
+                Ok(t) => format!(
+                    "template {}: {}, {} about project \"{}\": {}",
+                    index + 1,
+                    inert_text(&t.id),
+                    t.request_type,
+                    inert_text(&t.project),
+                    inert_text(&t.marked_text())
+                ),
+                Err(reason) => format!("entry {}: rejected by run: {reason}", index + 1),
+            },
         };
         lines.push(format!("  {line}"));
     }
@@ -1132,6 +1500,54 @@ pub fn fact_remove(dir: &Path, n: &str, io: &mut dyn SetupIo) -> Result<(), Fail
     let backed_up = commit(dir, FACTS, &before, &after.items)?;
     io.say(&format!("Entry {} removed.", index + 1));
     done(io, FACTS, backed_up);
+    Ok(())
+}
+
+/// `template remove <n>`.
+pub fn template_remove(dir: &Path, n: &str, io: &mut dyn SetupIo) -> Result<(), Failure> {
+    let locked = open_locked(dir)?;
+    let dir = &locked.dir;
+    let before = read_snapshot(dir, TEMPLATES)?;
+    let file = classify_templates(read_list(TEMPLATES, &before)?);
+    let index = entry_number(n, file.items.len(), "template")?;
+    let removed = match file.accepted_at(index) {
+        Some(t) => {
+            for line in describe_template(index + 1, &t) {
+                io.say(&line);
+            }
+            Some(t.id)
+        }
+        None => {
+            io.say(&format!(
+                "Entry {} is one run rejects: {}.",
+                index + 1,
+                file.rejected_at(index).unwrap_or("it cannot be read")
+            ));
+            None
+        }
+    };
+    if !yes(io, &format!("Remove entry {}? [y/N] ", index + 1))? {
+        return nothing(io);
+    }
+    if read_snapshot(dir, TEMPLATES)? != before {
+        return refused(format!("{TEMPLATES} {CHANGED}"));
+    }
+    let mut items = file.items.clone();
+    items.remove(index);
+    let after = classify_templates(items);
+    let mut wanted = file.accepted.clone();
+    if let Some(id) = &removed {
+        wanted.remove(id);
+    }
+    if after.accepted != wanted {
+        return refused(format!(
+            "removing entry {} would change which other templates run accepts; nothing was written (edit {TEMPLATES} to settle the repeated ID)",
+            index + 1
+        ));
+    }
+    let backed_up = commit(dir, TEMPLATES, &before, &after.items)?;
+    io.say(&format!("Entry {} removed.", index + 1));
+    done(io, TEMPLATES, backed_up);
     Ok(())
 }
 
@@ -1700,6 +2116,236 @@ mod tests {
             list_rules(&dir, &two_peers).unwrap()[0],
             "rules.json: 0 rules"
         );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A template written by answering: its record is exactly what run's loader accepts,
+    /// the question is shown as the peer reads it with an example of each input, with the
+    /// T3 line; templates.json may be missing (run treats it as empty), and is made.
+    #[test]
+    fn template_add_writes_what_run_loads() {
+        let dir = inbox("template-add");
+        let mut io = Scripted::new(&[
+            "order-due",
+            "1",
+            "garden",
+            "When is order {order_ref} due, counting from {day}, for {count} boxes in {size}?",
+            "4",
+            "12",
+            "2",
+            "3",
+            "0",
+            "x",
+            "5",
+            "1",
+            "1",
+            "50",
+            "1",
+            "small, large",
+            "",
+            "y",
+        ]);
+        template_add(&dir, &mut io).unwrap();
+        let text = io.text();
+        assert!(
+            text.contains("The peer reads, for example: When is order REF-0042 due, counting from 2026-03-01, for 1 boxes in small?"),
+            "{text}"
+        );
+        assert!(
+            text.contains("can still carry something sensitive"),
+            "{text}"
+        );
+        assert!(text.contains("sends nothing and grants nothing"), "{text}");
+        assert!(text.contains("Answer with two whole numbers"), "{text}");
+        let written = read(&dir, TEMPLATES);
+        assert_eq!(
+            written,
+            serde_json::json!([{
+                "id": "order-due", "type": "fact.lookup", "project": "garden",
+                "text": "When is order {order_ref} due, counting from {day}, for {count} boxes in {size}?",
+                "inputs": {
+                    "order_ref": {"kind": "reference", "maxLength": 12},
+                    "day": {"kind": "date"},
+                    "count": {"kind": "integer", "min": 1, "max": 50},
+                    "size": {"kind": "choice", "values": ["small", "large"]},
+                },
+                "validMinutes": 60,
+            }])
+        );
+        let (loaded, rejected) = crate::requester::Templates::load(&written);
+        assert_eq!((loaded.len(), rejected.len()), (1, 0));
+        assert!(!dir.join("templates.json.bak").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A question that breaks T2 or T4 is asked again with the reason.
+    #[test]
+    fn a_question_is_checked_as_the_loader_checks_it() {
+        for (text, reason) in [
+            ("Due {a} or {a}?", "each placeholder is named once"),
+            ("Due {bad name}?", "a placeholder's name is letters"),
+            ("Due } now?", "a } has no { before it"),
+            ("Due { now?", "a { has no } after it"),
+        ] {
+            assert!(
+                placeholders(text).unwrap_err().starts_with(reason),
+                "{text}"
+            );
+        }
+        let long = "x".repeat(4000 - 64 + 1) + "{a}";
+        assert!(placeholders(&long).unwrap_err().contains("4000"));
+        assert_eq!(
+            placeholders("No inputs at all.").unwrap(),
+            Vec::<String>::new()
+        );
+    }
+
+    /// A template with the same ID is replaced only on yes; entries run rejects are kept,
+    /// and a change while asking writes nothing.
+    #[test]
+    fn a_template_id_is_replaced_only_on_yes() {
+        let dir = inbox("template-dup");
+        let record = |id: &str, text: &str| {
+            serde_json::json!({"id": id, "type": "fact.lookup", "project": "garden",
+                "text": text, "inputs": {}, "validMinutes": 30})
+        };
+        let rejected = serde_json::json!({"id": "broken", "unknown": true});
+        let first = record("same", "First question?");
+        write(&dir, TEMPLATES, &serde_json::json!([first, rejected]));
+        let answers = ["same", "y", "2", "garden", "Second question?", "", "y"];
+        let mut io = Scripted::new(&["same", "n"]);
+        template_add(&dir, &mut io).unwrap();
+        assert!(
+            io.text().contains("Its question: First question?"),
+            "{}",
+            io.text()
+        );
+        assert_eq!(read(&dir, TEMPLATES), serde_json::json!([first, rejected]));
+
+        let path = dir.join(TEMPLATES);
+        let mut io = Scripted::new(&answers);
+        io.hook = Some((
+            "Write this template?",
+            Box::new(move || std::fs::write(&path, b"[]").unwrap()),
+        ));
+        let Failure(why, ..) = template_add(&dir, &mut io).unwrap_err();
+        assert!(why.contains("changed while you were answering"), "{why}");
+
+        write(&dir, TEMPLATES, &serde_json::json!([first, rejected]));
+        template_add(&dir, &mut Scripted::new(&answers)).unwrap();
+        let after = read(&dir, TEMPLATES);
+        assert_eq!(after[0]["text"], "Second question?");
+        assert_eq!(after[0]["type"], "billing.question");
+        assert_eq!(after[1], rejected);
+        let lines = list_templates(&dir).unwrap().join("\n");
+        assert!(
+            lines.contains(
+                "template 1: same, billing.question about project \"garden\": Second question?"
+            ),
+            "{lines}"
+        );
+        assert!(lines.contains("entry 2: rejected by run:"), "{lines}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Removing a template that would make a repeated ID accepted is refused.
+    #[test]
+    fn template_remove_keeps_what_run_accepts() {
+        let dir = inbox("template-remove");
+        let record = |text: &str| {
+            serde_json::json!({"id": "same", "type": "fact.lookup", "project": "garden",
+                "text": text, "inputs": {}, "validMinutes": 30})
+        };
+        let (a, b) = (record("A?"), record("B?"));
+        write(&dir, TEMPLATES, &serde_json::json!([a, b]));
+        let Failure(why, ..) = template_remove(&dir, "1", &mut Scripted::new(&["y"])).unwrap_err();
+        assert!(why.contains("would change which other templates"), "{why}");
+        template_remove(&dir, "2", &mut Scripted::new(&["y"])).unwrap();
+        assert_eq!(read(&dir, TEMPLATES), serde_json::json!([a]));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// An add never repairs an entry run rejects: an ID held only by a malformed record is
+    /// refused with nothing written (the file and its backup byte for byte); where a
+    /// rejected record precedes an accepted one with the same ID, only the accepted one is
+    /// replaced, and the rejected one stays where and as it was.
+    #[test]
+    fn template_add_never_repairs_a_rejected_entry() {
+        let dir = inbox("template-rejected");
+        let malformed = serde_json::json!({"id": "same", "type": "fact.lookup", "project": "garden",
+            "text": "Old?", "inputs": {}});
+        let bytes = write(&dir, TEMPLATES, &serde_json::json!([malformed]));
+        std::fs::write(dir.join("templates.json.bak"), b"earlier").unwrap();
+        let mut io = Scripted::new(&["same", "1", "garden", "New?", "", "y"]);
+        let Failure(why, ..) = template_add(&dir, &mut io).unwrap_err();
+        assert!(
+            why.contains("held by an entry run rejects: entry 1"),
+            "{why}"
+        );
+        assert_eq!(io.asked.len(), 1, "asked past the ID: {:?}", io.asked);
+        assert_eq!(std::fs::read(dir.join(TEMPLATES)).unwrap(), bytes);
+        assert_eq!(
+            std::fs::read(dir.join("templates.json.bak")).unwrap(),
+            b"earlier"
+        );
+
+        let accepted = serde_json::json!({"id": "same", "type": "fact.lookup", "project": "garden",
+            "text": "Accepted?", "inputs": {}, "validMinutes": 30});
+        write(&dir, TEMPLATES, &serde_json::json!([malformed, accepted]));
+        let mut io = Scripted::new(&["same", "y", "1", "garden", "Newer?", "", "y"]);
+        template_add(&dir, &mut io).unwrap();
+        let text = io.text();
+        assert!(
+            text.contains(
+                "Template 2: same, fact.lookup about project \"garden\", valid 30 minutes."
+            ),
+            "{text}"
+        );
+        let after = read(&dir, TEMPLATES);
+        assert_eq!(after[0], malformed);
+        assert_eq!(after[1]["text"], "Newer?");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// remove shows the entry's scope (or a rejected entry's reason, not its record), and
+    /// writes nothing if the file changed before the confirmation.
+    #[test]
+    fn template_remove_shows_the_entry_and_checks_again() {
+        let dir = inbox("template-remove-stale");
+        let a = serde_json::json!({"id": "a", "type": "billing.question", "project": "garden",
+            "text": "Owed for {order}?", "inputs": {"order": {"kind": "reference", "maxLength": 8}},
+            "validMinutes": 15});
+        let broken = serde_json::json!({"id": "b", "secretish": "do not echo"});
+        write(&dir, TEMPLATES, &serde_json::json!([a, broken]));
+        let path = dir.join(TEMPLATES);
+        let mut io = Scripted::new(&["y"]);
+        io.hook = Some((
+            "Remove entry",
+            Box::new(move || std::fs::write(&path, b"[]").unwrap()),
+        ));
+        let Failure(why, ..) = template_remove(&dir, "1", &mut io).unwrap_err();
+        assert!(why.contains("changed while you were answering"), "{why}");
+        let text = io.text();
+        assert!(
+            text.contains(
+                "Template 1: a, billing.question about project \"garden\", valid 15 minutes."
+            ),
+            "{text}"
+        );
+        assert!(text.contains("<order>: 1 to 8 characters"), "{text}");
+        assert_eq!(std::fs::read(dir.join(TEMPLATES)).unwrap(), b"[]");
+
+        write(&dir, TEMPLATES, &serde_json::json!([a, broken]));
+        let mut io = Scripted::new(&["y"]);
+        template_remove(&dir, "2", &mut io).unwrap();
+        assert!(
+            io.text()
+                .contains("Entry 2 is one run rejects: it has missing or unexpected fields."),
+            "{}",
+            io.text()
+        );
+        assert!(!io.text().contains("do not echo"), "{}", io.text());
+        assert_eq!(read(&dir, TEMPLATES), serde_json::json!([a]));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -33,6 +33,9 @@ agent-inbox --dir <directory> rules                         # the rules, numbere
 agent-inbox --dir <directory> facts                         # the facts, numbered, without their text
 agent-inbox --dir <directory> rule remove <n>               # rule <n> of the listing
 agent-inbox --dir <directory> fact remove <n>               # entry <n> of the listing
+agent-inbox --dir <directory> template add                  # a template for your AI agent, by answering questions
+agent-inbox --dir <directory> templates                     # the templates, numbered
+agent-inbox --dir <directory> template remove <n>           # entry <n> of the listing
 agent-inbox bridge --socket <dir>/inbox.sock --owner-uid <n>  # for an AI agent (below)
 ```
 
@@ -423,7 +426,17 @@ supported yet (#48), and a harness account other than yours is refused.
   of templates it read from `templates.json` in your store directory
   ([example](spec/v0.1/examples/templates.json)). Templates are your own words; the agent
   only fills in their inputs, each of a fixed kind (a choice, a date, a whole number in
-  a range, or a short reference). There is no free text.
+  a range, or a short reference). There is no free text. Write one with
+  `template add`, with `run` stopped: it asks for the template's ID, request type and
+  project, the question with each input as a `{name}`, the kind of each input, and how
+  long a question stays valid (60 minutes unless you say otherwise, at most seven days).
+  The question is checked as `run` checks it, and you see it as the peer will read it,
+  with an example of each input. The text is sent to the peer in your words: inputs
+  limit the format, not the meaning, and a choice, a reference or a number can still
+  carry something sensitive. A template sends nothing and grants nothing: after `run`
+  starts again, give your agent a `grant` with it. `templates` lists them (at your
+  terminal, with `run` stopped) and `template remove <n>` removes one, as for rules and
+  facts.
 - **On macOS** (tested in CI on Apple silicon, with the relay leg in memory), the same,
   with these differences. The [agent quickstart](guide/agent-quickstart.md#on-a-mac) has
   the details.
