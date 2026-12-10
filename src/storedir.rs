@@ -37,9 +37,9 @@ use std::path::{Path, PathBuf};
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 
-/// A store directory that passed every check. Whether it has held keys is not said here:
-/// that is decided under the store's lock, by what the library's directory holds then
-/// (`agent::Claimed`).
+/// A store directory that passed every check. Whether its key store has entries is not
+/// said here: that is read under the store's lock, from what the library's directory
+/// holds then (`agent::Claimed`).
 pub(crate) struct Prepared {
     /// The checked path. Every file of the store is opened under this path only.
     pub dir: PathBuf,
@@ -711,8 +711,8 @@ mod tests {
     }
 
     /// A new store under a directory others can write is refused before anything is
-    /// made: no store directory and no crypto directory are left behind, so a later
-    /// start cannot take leftovers for a store that once held keys.
+    /// made: no store directory and no crypto directory are left behind for a later
+    /// start to find.
     #[test]
     fn a_refused_new_store_leaves_nothing_behind() {
         let root = private("refused-fresh");

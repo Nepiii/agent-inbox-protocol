@@ -496,8 +496,9 @@ struct OwnIdentity {
 /// configuration, rules and facts) are read only under a claim, from [`Claimed::dir`].
 pub struct Claimed {
     dir: PathBuf,
-    /// The store held keys when it was claimed: see [`Claimed::held_keys`].
-    had_keys: bool,
+    /// The store's `crypto/` folder held at least one entry when the store was claimed:
+    /// see [`Claimed::has_key_store_entries`].
+    key_store_entries: bool,
     lock: std::fs::File,
 }
 
@@ -582,18 +583,20 @@ impl Claimed {
                 AgentError::State(format!("the store's lock could not be taken: {e}"))
             }
         })?;
-        // Whether the store has held keys is decided here, under the lock, by what the
-        // library's directory holds now: nothing else writes to this store while the
-        // lock is held. An empty directory has never held keys. It is what the check
-        // above makes in a new store, and all that an `init` leaves that stopped before
-        // its keys were made, which can then be run again in the same folder (#214).
-        // Emptying that directory gains nothing over removing it, and a store without it
-        // has always been a new one. A directory that cannot be listed, or whose first
-        // entry cannot be read, is not an empty one: the claim is refused.
+        // Whether the store has key-store entries is read here, under the lock, from what
+        // the library's directory holds now: nothing else writes to this store while the
+        // lock is held. Any entry counts. A directory with no entry at all is what the
+        // check above makes in a new store, and all that an `init` leaves that stopped
+        // before its keys were made, which can then be run again in the same folder
+        // (#214). This says what the folder holds, not what it may once have held: a
+        // store with no `crypto/` folder has always been taken for a new one, and an
+        // emptied folder is no more than a removed one. A directory that cannot be
+        // listed, or whose first entry cannot be read, is not an empty one: the claim is
+        // refused.
         let unread = |e: std::io::Error| {
             AgentError::State(format!("the key store's folder cannot be read: {e}"))
         };
-        let had_keys = holds_something(
+        let key_store_entries = holds_something(
             std::fs::read_dir(dir.join("crypto"))
                 .map_err(unread)?
                 .next(),
@@ -601,7 +604,7 @@ impl Claimed {
         .map_err(unread)?;
         Ok(Self {
             dir,
-            had_keys,
+            key_store_entries,
             lock,
         })
     }
@@ -611,11 +614,11 @@ impl Claimed {
         &self.dir
     }
 
-    /// Whether the store held keys when it was claimed: its `crypto/` folder held
-    /// something. A new store does not, and neither does a folder in which an `init`
+    /// Whether the store's `crypto/` folder held any entry when the store was claimed.
+    /// A new store's holds none, and neither does that of a folder in which an `init`
     /// stopped before its keys were made.
-    pub fn held_keys(&self) -> bool {
-        self.had_keys
+    pub fn has_key_store_entries(&self) -> bool {
+        self.key_store_entries
     }
 }
 
@@ -753,7 +756,7 @@ impl<T: Transport> Agent<T> {
         let device_id: OwnedDeviceId = device_id.into();
         let Claimed {
             dir,
-            had_keys,
+            key_store_entries,
             lock,
         } = claimed;
         let dir = dir.as_path();
@@ -774,7 +777,9 @@ impl<T: Transport> Agent<T> {
         // old session keys are still usable. That must not look like a fresh agent.
         let state = match std::fs::read(dir.join("state.json")) {
             Ok(bytes) => serde_json::from_slice(&bytes).map_err(state_err)?,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound && !had_keys => State::default(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && !key_store_entries => {
+                State::default()
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 return Err(AgentError::State(
                     "the state file is missing although the key store exists".into(),
@@ -3190,17 +3195,16 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// #214: whether a store has held keys is what its `crypto/` folder holds when the
-    /// store is claimed, under its lock. A new store has not. Neither has a folder that
-    /// was only claimed before (an `init` that stopped before its keys were made leaves
-    /// exactly that: the lock and an empty `crypto/`), nor one whose `crypto/` was
-    /// emptied, which is no more than removing it. Anything in `crypto/` counts as keys.
+    /// #214: whether a store has key-store entries is what its `crypto/` folder holds when
+    /// the store is claimed, under its lock: any entry counts. A new store has none.
+    /// Neither has a folder that was only claimed before (an `init` that stopped before
+    /// its keys were made leaves exactly that: the lock and an empty `crypto/`).
     ///
     /// Each folder here is claimed once: this test never takes a lock a second time on a
     /// file that a child process started by another test could still hold open.
     #[cfg(unix)]
     #[test]
-    fn a_store_has_held_keys_only_if_its_crypto_folder_holds_something() {
+    fn a_store_has_key_store_entries_only_if_its_crypto_folder_holds_something() {
         use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("target/tmp")
@@ -3216,7 +3220,7 @@ mod tests {
 
         // A new store, and what claiming it makes.
         let new = super::Claimed::new(&root.join("new"), true).unwrap();
-        assert!(!new.held_keys(), "a new store");
+        assert!(!new.has_key_store_entries(), "a new store");
         let mut made: Vec<_> = std::fs::read_dir(new.dir())
             .unwrap()
             .map(|e| e.unwrap().file_name())
@@ -3234,14 +3238,20 @@ mod tests {
             .open(before.join("agent.lock"))
             .unwrap();
         let again = super::Claimed::new(&before, true).unwrap();
-        assert!(!again.held_keys(), "a folder that was only claimed before");
+        assert!(
+            !again.has_key_store_entries(),
+            "a folder that was only claimed before"
+        );
 
-        // Anything in the library's folder: the store has held keys.
+        // Anything in the library's folder: the store has key-store entries.
         let keys = root.join("with-keys");
         private(&keys.join("crypto"));
         std::fs::write(keys.join("crypto/synthetic.sqlite3"), b"synthetic").unwrap();
         let held = super::Claimed::new(&keys, false).unwrap();
-        assert!(held.held_keys(), "a store with something in crypto/");
+        assert!(
+            held.has_key_store_entries(),
+            "a store with something in crypto/"
+        );
 
         // A folder that cannot be listed is not an empty one: the claim is refused. (Not
         // shown for a superuser, whom the mode does not stop.)

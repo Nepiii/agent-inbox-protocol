@@ -1083,7 +1083,7 @@ async fn init_with(
             e.kind()
         ))
     })?;
-    if claimed.held_keys() || state_there {
+    if claimed.has_key_store_entries() || state_there {
         return fail(format!(
             "{} already holds keys or state, from an inbox or from an init that did not finish: use a new, empty folder; nothing was asked of the relay",
             inert(&dir.to_string_lossy())
