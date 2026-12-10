@@ -1503,7 +1503,9 @@ fn an_account_that_changes_while_its_inbox_is_made_is_left_alone() {
     //   published;
     // - the upload's answer is lost (the relay took it): it may have been published;
     // - after the upload (the relay fails the upload of its signatures): published;
-    // - in the last local step (a marker store that is already there): published.
+    // - in a last local step (a marker store that is already there): published;
+    // - at the very last step, before config.json is published (its staging name cannot
+    //   be made): published, and no config.json appears.
     const MAY_BE: &str = "; the inbox was not made; its identity may have been published on the account (no answer said), and stays there if it was";
     const PUBLISHED: &str =
         "; the inbox was not made; its identity was published on the account and stays there";
@@ -1536,18 +1538,27 @@ fn an_account_that_changes_while_its_inbox_is_made_is_left_alone() {
             true,
         ),
         ("local", Rule::default(), PUBLISHED, true),
+        ("config", Rule::default(), PUBLISHED, true),
     ];
     for (case, rule, said, on_the_relay) in failures {
         let (name, user_id) = account(case);
         let front = Front::start(relay, rule);
         let folder = dir(&format!("changing-{case}"));
-        if case == "local" {
-            // The folder as init makes it, with a marker store already in it: making the
-            // inbox's own then fails, after the identity is on the relay.
+        if case == "local" || case == "config" {
+            // The folder as init makes it, with something already in it that makes a last
+            // local step fail, after the identity is on the relay: a marker store, or a
+            // folder where config.json is staged before it is published.
             use std::os::unix::fs::PermissionsExt;
             std::fs::create_dir_all(&folder).unwrap();
             std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o700)).unwrap();
-            std::fs::write(Path::new(&folder).join("markers.json"), b"{}").unwrap();
+            if case == "local" {
+                std::fs::write(Path::new(&folder).join("markers.json"), b"{}").unwrap();
+            } else {
+                let staging = Path::new(&folder).join("config.json.new");
+                std::fs::create_dir(&staging).unwrap();
+                std::fs::set_permissions(&staging, std::fs::Permissions::from_mode(0o700)).unwrap();
+                std::fs::write(staging.join("kept"), b"synthetic").unwrap();
+            }
         }
         let r = init_existing(&folder, &front.base, &user_id, &env, &[]);
         assert_ne!(r.code, 0, "{case}: {}", r.stderr);
@@ -1557,6 +1568,16 @@ fn an_account_that_changes_while_its_inbox_is_made_is_left_alone() {
             text.contains(said) && text.ends_with(LOGGED_OUT),
             "{case}: {text}"
         );
+        if case == "config" {
+            // Every other local step was done; only config.json is missing.
+            for made in ["markers.json", "rules.json", "facts.json"] {
+                assert!(Path::new(&folder).join(made).is_file(), "{case}: no {made}");
+            }
+            assert!(
+                Path::new(&folder).join("config.json.new/kept").is_file(),
+                "{case}: the folder that was there was changed"
+            );
+        }
         if case == "local" {
             // The reason it failed is kept, before what is said of the account.
             assert!(

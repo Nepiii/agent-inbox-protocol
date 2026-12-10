@@ -1194,16 +1194,60 @@ async fn refused_after_login(
     Failure(format!("{why}; {done}; {device}"), exit, code)
 }
 
-/// [`write_new`] for the file that completes an inbox. If it cannot be written whole, the
-/// part that was written is removed again: nothing is left under its name. A file that
-/// was already there is never touched.
-fn write_new_whole(path: &Path, content: &[u8]) -> Result<(), Failure> {
-    let mut file = crate::ownerfile::create(path)?;
-    let written = file.write_all(content).and_then(|()| file.sync_all());
+/// The staging name beside `path` under which [`publish_new`] writes: `<name>.new`.
+fn staging_name(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".new");
+    PathBuf::from(name)
+}
+
+/// Publishes `content` as the new file `path`: whole, or not at all, and never over a
+/// file that is there. For the file that makes a folder an inbox.
+///
+/// The bytes are written and synced under a staging name beside `path` first, in a file
+/// made for the owner only. The file then gets its name by a hard link, which the file
+/// system makes in one step and refuses if the name is taken. So the name never shows an
+/// unfinished file, and a file that is there is left as it is.
+///
+/// `Err` means that this call published nothing under `path`. Once the link is made the
+/// file is published, and what remains (removing the staging name, syncing the folder)
+/// cannot undo that and is not this call's failure: it is done as well as it can be. A
+/// staging name that could not be removed would be a second name for the file, which
+/// the store's own check refuses, naming it, when the folder is next opened.
+fn publish_new(path: &Path, content: &[u8]) -> Result<(), Failure> {
+    let staged = staging_name(path);
+    let written = crate::ownerfile::staging(&staged).and_then(|mut file| {
+        file.write_all(content)?;
+        file.sync_all()
+    });
     if let Err(e) = written {
-        drop(file);
-        let _ = std::fs::remove_file(path);
+        // Nothing was published. What was staged, if anything, is not kept.
+        let _ = std::fs::remove_file(&staged);
         return Err(e.into());
+    }
+    let linked = std::fs::hard_link(&staged, path);
+    // Published or not, the staging name has done its work.
+    let _ = std::fs::remove_file(&staged);
+    match linked {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            return Err(Failure::refused(format!(
+                "{} appeared while the inbox was being made: it was left as it is",
+                inert_path(path)
+            ))
+            .code("inbox-exists"));
+        }
+        Err(e) => {
+            return fail(format!(
+                "{} could not be given its name in one step ({e}): the inbox's folder must be on a file system that can hard-link a file",
+                inert_path(path)
+            ));
+        }
+    }
+    if let Some(folder) = path.parent() {
+        if let Ok(folder) = std::fs::File::open(folder) {
+            let _ = folder.sync_all();
+        }
     }
     Ok(())
 }
@@ -1213,9 +1257,11 @@ fn write_new_whole(path: &Path, content: &[u8]) -> Result<(), Failure> {
 /// registered or logged in through is the one the account is on; Decision 004, 3c), the
 /// pinned CA, the marker store, empty rules and facts, and `config.json` last.
 ///
-/// `config.json` is the boundary: it is what makes the folder an inbox (every command
-/// reads it first, and `init` refuses a folder that has one). Until it is written whole
-/// the folder is not an inbox, and a failure here leaves none.
+/// Publishing `config.json` is the boundary ([`publish_new`]): it is what makes the folder
+/// an inbox (every command reads it first, and `init` refuses a folder that has one). The
+/// name appears in one step, with the whole file behind it, and that step is the last
+/// thing that can fail here. `Err` means the folder is not an inbox; after `Ok` it is
+/// one, and nothing of this `init` is undone.
 async fn complete_init(
     agent: &Agent<HttpTransport>,
     relay: &crate::relay::Relay,
@@ -1234,7 +1280,7 @@ async fn complete_init(
             write_new(&dir.join(file), b"[]\n")?;
         }
     }
-    write_new_whole(
+    publish_new(
         &dir.join("config.json"),
         &serde_json::to_vec_pretty(config)?,
     )
@@ -8951,6 +8997,101 @@ approve 1
             assert!(!dir.join("config.json").exists(), "{case}");
             std::fs::remove_dir_all(&dir).unwrap();
         }
+    }
+
+    /// The file that makes a folder an inbox (`config.json`) is published whole and in one
+    /// step, or not at all, and never over a file that is there (Decision 009, 2b).
+    #[cfg(unix)]
+    #[test]
+    fn the_file_that_makes_an_inbox_is_published_whole_or_not_at_all() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let folder = |case: &str| {
+            let dir = existing_dir(case);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+            dir
+        };
+        let names = |dir: &Path| {
+            let mut names: Vec<String> = std::fs::read_dir(dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            names
+        };
+
+        // Published: the content, for the owner only, under one name, and nothing else.
+        let dir = folder("publish");
+        let path = dir.join("config.json");
+        publish_new(&path, b"synthetic content").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"synthetic content");
+        let meta = std::fs::symlink_metadata(&path).unwrap();
+        assert!(meta.is_file() && meta.nlink() == 1, "{meta:?}");
+        assert_eq!(meta.permissions().mode() & 0o7777, 0o600);
+        assert_eq!(names(&dir), ["config.json"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        // What an earlier attempt left under the staging name is not used: only the new
+        // content is published.
+        let dir = folder("publish-leftover");
+        let path = dir.join("config.json");
+        std::fs::write(staging_name(&path), b"left by an earlier attempt").unwrap();
+        publish_new(&path, b"synthetic content").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"synthetic content");
+        assert_eq!(names(&dir), ["config.json"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        // A failure before the file is published (its staging name cannot be made: a
+        // folder is there): nothing appears under the name, and the folder is as it was.
+        let dir = folder("publish-unstaged");
+        let path = dir.join("config.json");
+        std::fs::create_dir(staging_name(&path)).unwrap();
+        std::fs::write(staging_name(&path).join("kept"), b"synthetic").unwrap();
+        let Err(Failure(_, _, code)) = publish_new(&path, b"synthetic content") else {
+            panic!("published without a staging file")
+        };
+        assert_eq!(code, "other");
+        assert_eq!(names(&dir), ["config.json.new"]);
+        assert_eq!(names(&staging_name(&path)), ["kept"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        // The name is taken meanwhile: what is there is left as it is, to the byte, and
+        // nothing else is left behind.
+        let dir = folder("publish-taken");
+        let path = dir.join("config.json");
+        std::fs::write(&path, b"an inbox that is already there").unwrap();
+        let before = std::fs::symlink_metadata(&path).unwrap();
+        let Err(Failure(text, exit, code)) = publish_new(&path, b"synthetic content") else {
+            panic!("published over a file")
+        };
+        assert!(
+            matches!(exit, Exit::Refused) && code == "inbox-exists",
+            "{code}: {text}"
+        );
+        assert!(
+            text.contains("appeared while the inbox was being made: it was left as it is"),
+            "{text}"
+        );
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            b"an inbox that is already there"
+        );
+        let after = std::fs::symlink_metadata(&path).unwrap();
+        assert!(
+            after.ino() == before.ino() && after.nlink() == 1 && after.mtime() == before.mtime(),
+            "the file that was there was touched"
+        );
+        assert_eq!(names(&dir), ["config.json"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        // The name is taken by a folder: left as it is, too.
+        let dir = folder("publish-taken-by-a-folder");
+        let path = dir.join("config.json");
+        std::fs::create_dir(&path).unwrap();
+        assert!(publish_new(&path, b"synthetic content").is_err());
+        assert!(path.is_dir());
+        assert_eq!(names(&dir), ["config.json"]);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// The account is named by its complete Matrix ID, from its owner. Anything else is

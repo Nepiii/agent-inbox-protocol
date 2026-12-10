@@ -110,8 +110,14 @@ agent-inbox bridge --socket <dir>/inbox.sock --owner-uid <n>  # for an AI agent 
     of the identity on the account: not published; perhaps published (no answer said
     whether the relay took it); or published. A published identity stays on the account,
     which can then hold no other inbox as it is: ask the relay's operator for a new one.
-  - **An inbox, or none.** `config.json` is written last, and only whole. Until then
-    the folder is not an inbox, whatever else is in it, and every command says so.
+  - **An inbox, or none.** `config.json` is what makes the folder an inbox, and it is
+    the last thing made, for a new account too. It is written and synced under another
+    name beside it (`config.json.new`) and then given its name in one step, by a hard
+    link, which is refused if a `config.json` is there: the name never shows an
+    unfinished file, and never replaces one. Until that step the folder is not an inbox,
+    whatever else is in it, and every command says so; after it, nothing of this `init`
+    is undone. The folder must be on a file system that can hard-link a file, as every
+    usual Linux and macOS disk can.
   - **What this cannot promise.** These checks cannot stop another app from setting up
     the same account at the very same moment: the account must be used by the inbox
     alone. The program does not claim that it can never overwrite an identity on a

@@ -162,8 +162,9 @@ and `docs/cli.md` say so, and the program says it once before logging in.
   this device holds, signed by it.
 - The device this run logged in is logged out whenever making the inbox stops after the
   login was checked, not only on the `account-in-use` refusal, and the refusal says
-  whether the identity is not, may be, or is on the account. `config.json` is written
-  last: until then the folder is not an inbox.
+  whether the identity is not, may be, or is on the account. `config.json` is published
+  last, from a staged copy and in one step that never replaces a file: until then the
+  folder is not an inbox, and after it nothing is undone.
 
 **What it cannot promise.** These checks cannot stop another client from setting up the same
 account at the same moment: the account must be used by the inbox alone (the exclusive-use
