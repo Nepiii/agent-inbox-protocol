@@ -410,7 +410,12 @@ def install_binary(src: Path, dest: Path) -> None:
                 chunk = source.read(1 << 20)
                 if not chunk:
                     break
-                os.write(fd, chunk)
+                view = memoryview(chunk)
+                while view:  # os.write may write less than asked: write until all is out
+                    written = os.write(fd, view)
+                    if written <= 0:
+                        raise OSError(errno.EIO, "no progress writing the binary")
+                    view = view[written:]
         os.fchmod(fd, 0o755)
         os.fsync(fd)
         os.close(fd)

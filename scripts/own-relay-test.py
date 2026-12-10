@@ -635,6 +635,26 @@ class Faults(unittest.TestCase):
         self.assertEqual(victim.read_text(), "must stay")
         self.assertEqual(sorted(x.name for x in lib.iterdir()), ["tuwunel", "tuwunel.new"], "no temporary left")
 
+    def test_short_writes_still_place_the_whole_binary(self):
+        lib = r.at(r.LIB)
+        lib.mkdir(parents=True)
+        src = r.ROOT / "staged"
+        payload = bytes(range(256)) * 4099  # not a multiple of the chunk or of the short write
+        src.write_bytes(payload)
+        orig = r.os.write
+        r.os.write = lambda fd, data: orig(fd, bytes(data[:3]))  # at most 3 bytes per call
+        self.addCleanup(setattr, r.os, "write", orig)
+        r.install_binary(src, lib / "tuwunel")
+        r.os.write = orig
+        self.assertEqual((lib / "tuwunel").read_bytes(), payload)
+        (lib / "caddy").write_bytes(b"old program")
+        r.os.write = lambda fd, data: 0  # no progress: an error, never a loop or a short file
+        with self.assertRaises(OSError):
+            r.install_binary(src, lib / "caddy")
+        r.os.write = orig
+        self.assertEqual((lib / "caddy").read_bytes(), b"old program")
+        self.assertEqual(sorted(x.name for x in lib.iterdir()), ["caddy", "tuwunel"], "no temporary left")
+
     def test_a_failed_binary_copy_leaves_the_old_one_and_no_temporary(self):
         lib = r.at(r.LIB)
         lib.mkdir(parents=True)
