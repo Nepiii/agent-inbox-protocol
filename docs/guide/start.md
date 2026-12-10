@@ -17,8 +17,11 @@ SSH access you already have.
   - the relay machine's address, your account on it and its SSH port: SSH access you already
     have, with your own key file (for example `~/.ssh/id_ed25519`);
   - the fingerprint of the relay machine's host key, which starts with `SHA256:`;
-  - the release's commit, 40 characters, and, if you do not use the GitHub CLI, the
-    program's SHA-256 for your computer.
+  - the release's commit, 40 characters;
+  - if you do not use the GitHub CLI: the SHA-256 of the release's archive for your computer,
+    named with its tag, its commit and its file (for example
+    `agent-inbox-v0.1.0-macos-arm64.tar`, or the `-musl` one), not of the program inside it,
+    and not copied from the release page.
 - **The person you will pair with**, and a way to call them that is not the way you send them
   files.
 - **The tools:** git, Python 3, curl and OpenSSH. On a Mac they come with Apple's command line
@@ -40,57 +43,64 @@ xcode-select -p
 It prints a folder. If it says they are missing, run `xcode-select --install` and follow
 Apple's installer, then go on.
 
-Then the project's files, for the scripts and examples later steps use, at the release's
-commit. Put the commit the operator gave you on the first line, then run the block:
+Then the project's files and the program, in one block that stops at the first step that
+fails. Put the commit the operator gave you on the first line, then run it:
 
 ```
 C=REPLACE-with-the-commit-from-the-operator
-cd ~
-git clone https://github.com/Nepiii/agent-inbox-protocol.git aip-pilot
-cd ~/aip-pilot
-git checkout --quiet "$C" && git rev-parse HEAD
+R=https://github.com/Nepiii/agent-inbox-protocol.git
+cd ~ &&
+git clone "$R" aip-pilot &&
+cd ~/aip-pilot &&
+git checkout --quiet "$C" &&
+python3 -I scripts/install-release.py v0.1.0 "$C"
 ```
 
-The last line prints the commit again. If `git` says `aip-pilot` already exists, you have an
-earlier copy: stop, and move that folder away yourself before you go on. If `checkout` fails,
-stop and ask the operator.
-
-Then the program, with the project's install script, in the same terminal:
-
-```
-cd ~/aip-pilot
-scripts/install-release.sh v0.1.0 "$C"
-```
-
-It checks each stage before the next, and stops at the first that fails:
-1. this copy is at that commit, and the release's tag points at it;
+`git clone` makes a new `~/aip-pilot`. If one exists already, it stops there: move the old
+one away yourself, and run the block again. The install script checks each stage before the
+next, and stops at the first that fails:
+1. this copy is at that commit, the release's tag points at it, and nothing in it is changed,
+   the script itself included;
 2. a release build exists for your computer;
-3. `~/aip` does not exist yet;
+3. `~/aip` does not exist yet, and nobody but you can change any folder above it;
 4. the download matches its checksum;
-5. GitHub's record shows the program was built by the project's release workflow from that
-   commit (the GitHub CLI's check), or it matches the SHA-256 the operator gave you, with
-   `--digest` and that value at the end of the line;
-6. the download holds just the program and its licence notices.
+5. GitHub's record shows the archive was built by the project's release workflow from that
+   commit (the GitHub CLI's check). If that check fails, it stops: do not look for another way
+   round it, ask the operator;
+6. the archive holds just the program and its licence notices;
+7. the program, still in a temporary folder of its own, answers when run.
 
-Then it installs them into a new `~/aip` that only you can read, and runs the program once. It
-worked when it prints `install: done:` and the line to use in each terminal:
+Only then does it move the program into a new `~/aip` that only you can read. Without the
+GitHub CLI, run the install line again in the same terminal, with the archive's SHA-256 the
+operator gave you (see "Before you start") on the first line:
 
 ```
+D=REPLACE-with-the-sha256-from-the-operator
+cd ~/aip-pilot &&
+python3 -I scripts/install-release.py v0.1.0 "$C" --digest "$D"
+```
+
+It worked when it prints `install: done:`. Check the program by its exact path first, then
+make it the one your terminal runs:
+
+```
+"$HOME/aip/agent-inbox" --help | head -1
 export PATH=~/aip:$PATH
-agent-inbox --help | head -1
 ```
 
-That prints `Usage: agent-inbox setup`. Every terminal where you use the program starts with
-that `export PATH=~/aip:$PATH` line (it changes nothing else, and ends when you close that
-terminal). The program is not signed or notarized by Apple; the provenance check above is what
-shows where it came from.
+The first line prints `Usage: agent-inbox setup`. Every terminal where you use the program
+starts with that `export PATH=~/aip:$PATH` line (it changes nothing else, and ends when you
+close that terminal). The program is not signed or notarized by Apple; the provenance check
+above is what shows where it came from.
 
 On Linux with an older system (Alpine, or one that says a `GLIBC_` version is not found), on
-x86_64 only, add `--musl` to the install line for the static build. To build from source
+x86_64 only, add `--musl` to the install line for the static build (and, with `--digest`,
+use the operator's SHA-256 for the `-musl` archive). To build from source
 instead, for another commit, follow [the quickstart](quickstart.md)'s build step.
 
-TODO(release): confirm the release's file names, its commit and the checks above against the
-published release, then remove this line.
+TODO(release): before removing this line, prove that the tagged commit holds the reviewed
+`scripts/install-release.py`, and record a real install on macOS and on Linux from the
+published archives, with their checksums and attestations.
 
 ## 2. The tunnel to the relay
 
