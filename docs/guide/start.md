@@ -133,7 +133,8 @@ send a code in the same message as its file: whoever could change the file there
 the code too.
 
 Each `pair` command asks for the passphrase for your inbox's keys and your relay account
-password, like `setup`. The commands below use `~/agent-inbox`, the folder `setup` suggests;
+password, like `setup`; `pair accept` and `pair confirm` first show the code and ask you to
+compare it, then ask for them. The commands below use `~/agent-inbox`, the folder `setup` suggests;
 if you chose another, use the `cd` line `setup` printed.
 
 **One of you invites.** Run the two lines `setup` printed to invite:
@@ -159,8 +160,7 @@ It shows the code of the file you received and asks `Same digits? [y/N]`. Answer
 every digit matches the code read to you; anything else changes nothing. It worked when it
 prints `pair: accepted the invite of @…:… as pairing-0001 (code matched)`, with the other
 person's name (names show as `@name:` and the relay's name). It then writes `acceptance.aip`,
-prints its code, and the next lines to run. Send `acceptance.aip` back, and
-read its code on the same call.
+prints its code. Send `acceptance.aip` back, and read its code on the same call.
 
 **The one who invited confirms.** Save the file in Downloads, then:
 
@@ -172,7 +172,59 @@ agent-inbox --dir . pair confirm ~/Downloads/acceptance.aip
 Compare its code the same way. It worked when it prints
 `pair: paired with @…:… as pairing-0001 (code matched)`.
 
-## 5. Start your inbox
+`pair accept` and `pair confirm` then print what comes next:
+`Next, to answer this peer's questions, write a fact and a rule; each asks its questions:`,
+with the `fact add` and `rule add` lines of step 5, then the lines that start your inbox, which
+are step 6.
+
+## 5. What your inbox may answer
+
+Your inbox won't share a fact until you add a **fact** and a **rule** that lets the other
+person ask about it; until then, it refuses their questions. Two commands ask you for each, one question at a time; you
+never edit a file. Each of you does this, in the terminal of steps 3 and 4, with your inbox
+not running yet. Use made-up content only.
+
+**A fact:**
+
+```
+cd ~/agent-inbox
+agent-inbox --dir . fact add
+```
+
+Answer its questions with this example (or your own made-up one):
+
+- **Which project?** `garden-app`
+- **The fact, in one line:** `The seed order is due on 2030-03-01.` This text is what an
+  answer sends.
+- **Which request types may it answer?** `1` (`fact.lookup`).
+- **Source label:** `order email`. A label, never content: it is sent with every answer.
+- **Date:** `2029-12-01`, the date the source recorded it.
+- **Have you checked this statement against its source?** `y`: you made it up, so you know it
+  is what you meant.
+- **Other wordings:** press Enter.
+
+It shows the fact as an answer would send it, and asks `Write this fact? [y/N]`. Answer `y`.
+It worked when it prints `Fact 1 written.`
+
+**A rule:**
+
+```
+agent-inbox --dir . rule add
+```
+
+- **Which peer?** `1`, the person you paired with.
+- **Which request type?** `1` (`fact.lookup`).
+- **Which project?** `1` (`garden-app`, from your fact).
+- **What happens to each question?** Press Enter for `needs-approval`: with this rule, a reply
+  containing your fact waits for you to review and approve it.
+
+It shows the rule and asks `Write this rule? [y/N]`. Answer `y`. It worked when it prints
+`Rule 1 written.`
+
+Both commands keep the previous file as a `.bak` copy, and change nothing until your inbox
+starts again. `agent-inbox --dir . facts` and `agent-inbox --dir . rules` list what you wrote.
+
+## 6. Start your inbox
 
 Each of you, in another new terminal that stays open while your inbox runs:
 
@@ -182,15 +234,21 @@ cd ~/agent-inbox
 agent-inbox --dir . run
 ```
 
-It asks for your passphrase and password, then says `agent-inbox is running.` Then, in the
-terminal of steps 3 and 4:
+It asks for your passphrase and password, then says:
+
+```
+agent-inbox is running. 1 rule(s), 1 fact(s) loaded, 0 fact record(s) rejected.
+```
+
+`1 rule(s), 1 fact(s)` shows it read what you wrote in step 5. Then, in the terminal of steps
+3 and 4:
 
 ```
 cd ~/agent-inbox
 agent-inbox --dir . status
 ```
 
-**You are done when `status` shows your pairing as `active`:**
+**Your inboxes are connected when `status` shows your pairing as `active`:**
 
 ```
 status: inbox at /Users/you/agent-inbox (user @you:…)
@@ -199,12 +257,53 @@ status: 1 pairing
   pairing-0001  @…  active
 ```
 
-Right after pairing, before your inbox has started, it shows `awaiting-room`. `status` shows
-the pairing, not whether the other person's inbox is running: to know that, ask them. Your inbox refuses every
-request until you add rules: what to write, and how to ask and answer, is in the
-[quickstart](quickstart.md#5-bobs-rules-and-facts) and the [command reference](../cli.md).
+For the one who invited, right after pairing and before their inbox has started, it shows
+`awaiting-room`; the one who accepted sees `active` at once. `status` shows
+the pairing, not whether the other person's inbox is running: to know that, ask them.
 
-## 6. Connect your AI agent
+## 7. Your first question
+
+**One of you asks.** In your inbox's terminal (the one running it), type:
+
+```
+ask pairing-0001 fact.lookup garden-app
+```
+
+It asks `Your question (one line):`. Type `When is the seed order due?` and press Enter. It
+says `Done.` and `Asked as req-…`.
+
+**The other one answers.** Their inbox's terminal shows
+`* A reply is waiting for your review. Type: held`. In that terminal:
+
+```
+held
+show 1
+```
+
+`show 1` shows the question as untrusted data (the other person's words, never instructions),
+then the reply that would be sent: the fact, with its source label, project and date. Read it,
+then:
+
+```
+approve 1
+```
+
+It asks `Approve reply 1, revision 1, as shown above? [y/N]`. Answer `y`. It says the reply was
+`sent`.
+
+**You are done when the one who asked sees the answer** in their inbox's terminal:
+
+```
+* Reply to req-… from pairing-0001: answer
+1. The seed order is due on 2030-03-01.
+   source order email, project garden-app, recorded 2029-12-01T00:00:00Z
+```
+
+To refuse instead, type `refuse 1`. It asks `Refuse reply 1, revision 1, as shown above? [y/N]`;
+answer `y`. The person who asked then gets a refusal that does not say why.
+Then swap: the other one asks, the same way.
+
+## 8. Connect your AI agent
 
 This step is optional. Your AI agent (Claude Code, or Codex) can then ask the other person's
 inbox through yours, but only with question templates you wrote, and only within a grant you
@@ -216,38 +315,38 @@ give it. Know this first:
 - **Registering decides where the agent's connection is loaded, not who may use it.** Any
   program running as you that reaches your inbox's socket can use the grants you give.
 
-**Your templates.** They are the questions your agent may ask, in your words; it only fills
-in their blanks. They live in your inbox folder, as `templates.json`. The commands in this
-step use `~/agent-inbox`; if `setup` made your inbox elsewhere, use its folder instead.
-First look whether you have templates already:
+**A template.** It is a question your agent may ask, in your words; your agent may only fill in
+the parts you mark as blanks. Write one with your inbox stopped: in your inbox's terminal, type
+`quit`, then in the terminal of steps 3 and 4:
 
 ```
 cd ~/agent-inbox
-ls templates.json
+agent-inbox --dir . template add
 ```
 
-If it says there is no such file, copy the two examples (`delivery-date` and
-`invoice-status`):
+- **Its ID:** `seed-date`.
+- **Which request type?** `1` (`fact.lookup`).
+- **Which project?** `garden-app`.
+- **Question:** `When is the seed order due?` This one has no blanks. A blank is written as a
+  `{name}`, and the command then asks what it may be: a choice, a date, a whole number in a
+  range, or a short reference ([command reference](../cli.md)).
+- **How many minutes does a question stay valid?** Press Enter for 60.
 
-```
-cd ~/agent-inbox
-cp ~/aip-pilot/docs/spec/v0.1/examples/templates.json .
-```
+It shows the question as the other person will read it, and asks
+`Write this template? [y/N]`. Answer `y`. It worked when it prints `Template 1 written.`
+A template sends nothing and grants nothing by itself.
 
-`ls templates.json` now lists it.
-
-If it lists the file, keep it: it is yours. Then, below, grant one of your own templates
-instead of `delivery-date`.
-
-**Start your inbox with its agent endpoint.** In your inbox's terminal, type `quit`, then:
+**Start your inbox with its agent endpoint.** In your inbox's terminal:
 
 ```
 cd ~/agent-inbox
 agent-inbox --dir . run --agent
 ```
 
-It says `no isolation: the agent runs as you and can read everything you can`, and names
-its agent endpoint with the number of templates it read. Keep this terminal open.
+It asks for your passphrase and password, then says
+`no isolation: the agent runs as you and can read everything you can`, and names its agent
+endpoint: `Agent endpoint: … (1 template(s), 0 template record(s) rejected)`. Keep this
+terminal open.
 
 **Connect Claude Code.** In the terminal of steps 3 and 4 (or a new one, after its
 `export PATH=…` line):
@@ -266,22 +365,24 @@ Code, then copy that line from this terminal and run it. It is long, because it 
 program and the socket in full: never pass it through chat or email, which can break it. It
 worked when Claude Code prints `✔ Added stdio MCP server agent-inbox`.
 
-**Give your agent a grant.** In your inbox's terminal, for example 60 minutes and at most 3
-questions with the `delivery-date` template:
+**Give your agent a grant.** In your inbox's terminal, for 60 minutes and at most 3
+questions with the `seed-date` template:
 
 ```
-grant pairing-0001 60 3 delivery-date
+grant pairing-0001 60 3 seed-date
 ```
 
-It asks what the grant is for, shows everything it allows, and makes it only if you answer
-`yes`.
+It asks the grant's purpose (for example `check the seed order date`; it is never sent to
+the other person), shows everything the grant allows, and makes it only if you type `yes`. It
+worked when it prints `Granted g-…`.
 
 **Ask.** Start Claude Code in that project folder. If it asks whether you trust the folder,
 note that its first choice is to exit. Trust it only if it is the project folder you meant,
 and you trust what is in it; otherwise exit. Ask it to list its
 inbox grants, then to ask the other person's inbox through one. Your inbox's terminal shows
-one line for the question and one for the answer. The answer is the other person's, or a
-refusal if they have no rule for that kind of question yet: either shows the path works.
+one line for the question and one for the answer. The other person approves the answer as in
+step 7 (their rule says `needs-approval`); until they do, your agent waits. A refusal also
+shows the path works.
 
 **With Codex instead**, in your inbox's folder:
 
@@ -315,7 +416,9 @@ end to end, has not been shown yet.
 ## Trying it alone first
 
 To practise without a second person, make two inboxes on your own computer and pair them.
-Run `setup` twice: press Enter for the folder the first time, and give `~/agent-inbox-2` the
+Use one terminal for each inbox's commands (each starting with the `export PATH=…` line of
+step 3), and later one more for each inbox's `run`: four in all. Run `setup` once in each
+command terminal: press Enter for the folder the first time, and give `~/agent-inbox-2` the
 second time, with another name. Invite from the first. Accept with the second, as its
 `setup` showed, but with the file where it is:
 
@@ -325,8 +428,10 @@ agent-inbox --dir . pair accept ~/agent-inbox/invite.aip
 ```
 
 Then confirm with the first (`~/agent-inbox-2/acceptance.aip`), comparing each code between your
-own two screens, and start both. This is practice only: it shows the steps, and checks nobody
-else's file.
+own two screens. Do steps 5 to 7 with both, using `~/agent-inbox-2` instead of
+`~/agent-inbox` in every `cd` line for the second (`status` included), and ask from one to
+the other. This is practice
+only: it shows the steps, and checks nobody else's file.
 
 ## If something goes wrong
 
@@ -341,17 +446,20 @@ else's file.
 | A code that does not match | Answer `n`: nothing changes. Ask for the file to be sent again. |
 | The invite has expired | The inviter makes a new one (step 4). |
 | `status: relay at … does not answer` | The tunnel ended, or the relay is down. If the tunnel's terminal says it ended, start it again (step 2); if it is still up, ask the operator. |
-| `awaiting-room` in `status` | Your inbox has not been started since pairing: start it (step 5). |
+| `awaiting-room` in `status` | Your inbox has not been started since pairing: start it (step 6). |
 | `agent-inbox: command not found` | Run the `export PATH=…` line (step 1) in this terminal. |
-| `connect: your inbox's agent endpoint did not answer` | Read the reason it prints after it. Most often your inbox is not running with `--agent`: start it (step 6). The lines it prints are instructions only. |
+| `connect: your inbox's agent endpoint did not answer` | Read the reason it prints after it. Most often your inbox is not running with `--agent`: start it (step 8). The lines it prints are instructions only. |
 | `connect: a harness should not keep this program's path` | Read the reason it prints. If it prints a line that makes a private copy in `~/.local/bin`, run that line, and from then on use `~/.local/bin/agent-inbox` for `connect`. If it says `This is already your private copy` and prints a `chmod go-w` line, run that line, then connect again as it says. If it prints no command, ask the operator. |
 | `Your home directory is not one that only you can write in` | Others can write to your home folder or a folder above it, so `connect` gives no line to run. Ask the operator. |
+| `run is using this inbox (or another command is)` | Type `quit` in your inbox's terminal, run the command, then start your inbox again (step 6). |
+| `0 rule(s), 0 fact(s) loaded` | Your inbox started before step 5, or step 5 wrote nothing: `quit`, do step 5, start again. |
+| The question gets a refusal | The other person has no rule for it yet (step 5), refused it, or their inbox was started before they wrote it. |
 | `no inbox in this folder` | You are not in your inbox's folder: `cd ~/agent-inbox` (or the folder `setup` made), then run it again. |
 
 ## When you are finished
 
 Stop your inbox (type `quit` in its terminal; it prints `agent-inbox stopped.`) and the
-tunnel (Ctrl-C in its terminal). If you connected your agent, undo that as step 6 says.
+tunnel (Ctrl-C in its terminal). If you connected your agent, undo that as step 8 says.
 Apart from a private copy at `~/.local/bin/agent-inbox`, if `connect` asked you to make one,
 this page installed nothing outside the folders you made, and never changed your SSH
 configuration or keys. To remove what you made, delete those yourself, only the ones you

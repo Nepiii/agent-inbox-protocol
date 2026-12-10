@@ -472,6 +472,74 @@ fn run_agent_serves_the_endpoint_that_connect_probes() {
     );
     assert!(socket.exists(), "no socket at {}", socket.display());
     assert_eq!(probe(&socket, me, PROBE_BUDGET), Probe::Answers);
+    // #189: while run --agent holds the inbox, another command says so (with its code),
+    // not that the agent's socket is out of place.
+    let out = alice
+        .command(&["--json", "--non-interactive", "pair", "invite"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    let failure: serde_json::Value = serde_json::from_str(err.trim()).unwrap();
+    assert_eq!(failure["code"], "store-in-use", "{err}");
+    assert!(
+        failure["error"]
+            .as_str()
+            .unwrap()
+            .contains("run is using this inbox"),
+        "{err}"
+    );
+    assert!(!err.contains("inbox.sock"), "{err}");
+    // The same for a guided command at the owner's terminal (Decision 007's listings
+    // open the store under its lock).
+    let at_terminal = r#"
+import os, pty, select, sys, time
+pid, fd = pty.fork()
+if pid == 0:
+    os.execv(sys.argv[1], sys.argv[1:])
+seen = b""
+end = time.monotonic() + 30
+status = None
+while time.monotonic() < end:
+    r, _, _ = select.select([fd], [], [], 0.2)
+    if r:
+        try:
+            chunk = os.read(fd, 4096)
+        except OSError:
+            chunk = b""
+        seen += chunk
+    done, st = os.waitpid(pid, os.WNOHANG)
+    if done:
+        status = st
+        break
+try:
+    while True:
+        r, _, _ = select.select([fd], [], [], 0.3)
+        if not r:
+            break
+        chunk = os.read(fd, 4096)
+        if not chunk:
+            break
+        seen += chunk
+except OSError:
+    pass
+sys.stdout.write(seen.decode("utf-8", "replace"))
+sys.stdout.write("\nEXIT %s\n" % (os.waitstatus_to_exitcode(status) if status is not None else "none"))
+"#;
+    let listing = Command::new("python3")
+        .args(["-I", "-c", at_terminal])
+        .arg(program())
+        .arg("--dir")
+        .arg(&alice.dir)
+        .arg("rules")
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .output()
+        .unwrap();
+    let screen = String::from_utf8_lossy(&listing.stdout);
+    assert!(screen.contains("run is using this inbox"), "{screen}");
+    assert!(!screen.contains("inbox.sock"), "{screen}");
+    assert!(!screen.contains("EXIT 0"), "{screen}");
     a.type_line("quit");
     let status = wait_exit(&mut a.child, "alice's run");
     assert!(status.success(), "alice's run ended with {status}");
@@ -1647,7 +1715,11 @@ fn a_changed_pairing_file_is_refused_and_changes_nothing() {
         )),
         "{out}"
     );
-    assert!(out.contains("  agent-inbox --dir . run"), "{out}");
+    // After pairing: a fact and a rule first, then run (evaluation 008).
+    let fact = out.find("  agent-inbox --dir . fact add").expect(&out);
+    let rule = out.find("  agent-inbox --dir . rule add").expect(&out);
+    let run = out.find("  agent-inbox --dir . run").expect(&out);
+    assert!(fact < rule && rule < run, "{out}");
     let acceptance_code = printed_code(&out);
     let acceptance = std::fs::read_to_string(&acceptance_path).unwrap();
 

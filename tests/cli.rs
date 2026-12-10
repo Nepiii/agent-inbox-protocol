@@ -46,6 +46,8 @@ impl Secrets for &Fixed {
         Ok(match secret {
             Secret::StorePassphrase => self.passphrase.clone(),
             Secret::AccountPassword => self.password.clone(),
+            // These relays register openly: an invitation is never asked for.
+            Secret::RegistrationToken => return Err(Failure::secret("no invitation in this test")),
         })
     }
 }
@@ -622,7 +624,7 @@ async fn nothing_is_asked_of_the_relay_before_the_store_is_checked_locked_and_cl
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o770)).unwrap();
         let refused = cli::pair_invite(&dir, 10, &mut &owner).await;
-        assert!(matches!(&refused, Err(Failure(why, _)) if why.contains("must be mode 700")));
+        assert!(matches!(&refused, Err(Failure(why, ..)) if why.contains("must be mode 700")));
         assert!(!front.contacted(), "an unsafe store led to a relay call");
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
@@ -633,7 +635,9 @@ async fn nothing_is_asked_of_the_relay_before_the_store_is_checked_locked_and_cl
         cli::pair_invite(&dir, 10, &mut &owner).await.map(drop),
         cli::run(&dir, &mut &owner, &b""[..], Screen::default()).await,
     ] {
-        assert!(matches!(&refused, Err(Failure(why, _)) if why.contains("already open")));
+        assert!(
+            matches!(&refused, Err(Failure(why, _, "store-in-use")) if why.contains("run is using this inbox"))
+        );
     }
     assert!(!front.contacted(), "a store in use led to a relay call");
     drop(holder);
@@ -716,6 +720,7 @@ impl Secrets for &PassphraseOnly {
         match secret {
             Secret::StorePassphrase => Ok(self.0.clone()),
             Secret::AccountPassword => Err(Failure::secret("no relay password available")),
+            Secret::RegistrationToken => Err(Failure::secret("no invitation in this test")),
         }
     }
 }
@@ -791,7 +796,7 @@ async fn a_taken_user_name_is_refused_in_words() {
     let refused = cli::init(&second, relay, &name, "TAKENDEVICE2", &mut &owner)
         .await
         .expect_err("a taken name was registered again");
-    let Failure(why, exit) = refused;
+    let Failure(why, exit, ..) = refused;
     assert!(why.contains("already taken on this relay"), "{why}");
     assert!(why.ends_with("choose another --user"), "{why}");
     assert!(!why.contains("reset"), "a reset is suggested: {why}");

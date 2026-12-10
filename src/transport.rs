@@ -19,6 +19,9 @@ pub enum TransportError {
     TooLarge,
     #[error("relay address is not approved: {0}")]
     NotApproved(&'static str),
+    /// The relay address itself is refused by the origin grammar (Decision 004).
+    #[error("the relay address is not accepted: {0}")]
+    AddressRefused(&'static str),
 }
 
 /// Response bodies can carry session identifiers and other relay data, so they are
@@ -33,6 +36,7 @@ impl std::fmt::Debug for TransportError {
             Self::NotJson => f.write_str("NotJson"),
             Self::TooLarge => f.write_str("TooLarge"),
             Self::NotApproved(why) => write!(f, "NotApproved({why:?})"),
+            Self::AddressRefused(why) => write!(f, "AddressRefused({why:?})"),
         }
     }
 }
@@ -98,7 +102,7 @@ impl HttpTransport {
         access_token: impl Into<String>,
     ) -> Result<Self, TransportError> {
         let origin =
-            crate::relay::Origin::parse(&base.into()).map_err(TransportError::NotApproved)?;
+            crate::relay::Origin::parse(&base.into()).map_err(TransportError::AddressRefused)?;
         let relay = crate::relay::Relay::new(origin, crate::relay::Trust::System)
             .map_err(TransportError::NotApproved)?;
         Self::for_relay(&relay, access_token)
@@ -438,7 +442,7 @@ mod tests {
             assert!(
                 matches!(
                     HttpTransport::new(bad, "t"),
-                    Err(TransportError::NotApproved(_))
+                    Err(TransportError::AddressRefused(_))
                 ),
                 "{bad}"
             );
