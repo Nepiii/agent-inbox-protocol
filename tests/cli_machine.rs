@@ -935,3 +935,93 @@ fn pairing_at_a_terminal_compares_the_code_before_anything_else() {
     assert!(screen.contains("for scripts"), "{screen}");
     assert!(!screen.contains("[y/N]"), "{screen}");
 }
+
+/// Decision 009, 2a, with the pinned relay registering by invitation only: without the
+/// invitation nothing carrying one is sent (secret-missing); a wrong one is refused as
+/// invitation-refused; the right one makes the inbox. The invitation is never shown, and
+/// never written into the inbox's folder.
+#[test]
+fn an_invitation_makes_the_account_and_is_never_shown() {
+    const TOKEN: &str = "synthetic-invitation-cm-0001";
+    let relay = common::start_relay_by_invitation("invitation-relay", TOKEN);
+    let id = std::process::id();
+    let s = secrets("invitation");
+    let base = env_of(&s);
+    let init = |name: &str, token: Option<&str>| {
+        let mut env = base.clone();
+        if let Some(token) = token {
+            env.push(("AGENT_INBOX_REGISTRATION_TOKEN", token));
+        }
+        let folder = dir(&format!("invitation-{name}"));
+        let r = run(
+            &[
+                "--json",
+                "--non-interactive",
+                "--dir",
+                &folder,
+                "init",
+                "--relay",
+                &relay.base,
+                "--user",
+                &format!("inv{name}{id}"),
+            ],
+            &env,
+            "",
+        );
+        (r, folder)
+    };
+    let mut outputs = Vec::new();
+
+    let (r, _) = init("none", None);
+    assert_eq!(r.code, 3, "{}", r.stderr);
+    let error = json_error(&r);
+    assert_eq!(error["code"], "secret-missing", "{error}");
+    assert!(
+        error["error"]
+            .as_str()
+            .unwrap()
+            .contains("AGENT_INBOX_REGISTRATION_TOKEN"),
+        "{error}"
+    );
+    outputs.push(r);
+
+    let (r, _) = init("wrong", Some("synthetic-not-the-invitation"));
+    assert_eq!(r.code, 1, "{}", r.stderr);
+    assert_eq!(json_error(&r)["code"], "invitation-refused");
+    assert!(
+        !r.stderr.contains("synthetic-not-the-invitation"),
+        "{}",
+        r.stderr
+    );
+    outputs.push(r);
+
+    let (r, folder) = init("right", Some(TOKEN));
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    let made: serde_json::Value = serde_json::from_str(r.stdout.trim()).unwrap();
+    assert_eq!(made["userId"], format!("@invright{id}:relay.test"));
+    outputs.push(r);
+
+    for r in &outputs {
+        assert!(
+            !r.stdout.contains(TOKEN) && !r.stderr.contains(TOKEN),
+            "{} {}",
+            r.stdout,
+            r.stderr
+        );
+    }
+    let mut stack = vec![std::path::PathBuf::from(&folder)];
+    while let Some(path) = stack.pop() {
+        for entry in std::fs::read_dir(&path).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if let Ok(bytes) = std::fs::read(&path) {
+                assert!(
+                    !bytes.windows(TOKEN.len()).any(|w| w == TOKEN.as_bytes()),
+                    "the invitation is in {}",
+                    path.display()
+                );
+            }
+        }
+    }
+}
