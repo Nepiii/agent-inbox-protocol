@@ -60,13 +60,16 @@ field decided here.
 
 ## A hosted relay, later
 
-The protocol, the program and the relay software are open and stay free; anyone can run a
-relay. Later, the project will also offer relays it runs for people who do not want to: set
-up for them and kept up, with stated retention, a data processing agreement and support. The
-relay is untrusted for content by design, so a hosted relay sees the same metadata as any
-other ([who sees what](guide/visibility.md)), and the program never prefers it: switching
-relays stays a setting. Until then, the project's own relay is for invited pilot
-participants only, built with the same one-command setup as everyone else's.
+The protocol, the program and the relay software stay free; anyone can run a relay. The
+project plans an optional **paid** managed relay later, for people who do not want to run
+one: set up and kept up for them, with stated retention, a data processing agreement and
+support. The relay is untrusted for content by design, so a managed relay sees the same
+metadata as any other ([who sees what](guide/visibility.md)), and the program never prefers
+it: switching relays stays a setting.
+
+There is no free public relay. Any pilot the project runs before then would be by invitation
+only, with no public sign-up, built with the same one-command setup as everyone else's, and
+subject to its own launch review.
 
 ## Hardening, alongside
 
