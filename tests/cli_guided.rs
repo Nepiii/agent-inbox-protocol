@@ -53,7 +53,13 @@ while time.monotonic() < end:
             seen += chunk
     if answered < len(steps) and seen.count(steps[answered][0]) > [s[0] for s in steps[:answered]].count(steps[answered][0]):
         time.sleep(0.05)
-        os.write(fd, steps[answered][1] + b"\n")
+        answer = steps[answered][1]
+        if answer == b"MODIFY+y":
+            # The file changes while the question is open, then the owner says yes.
+            with open(os.environ["PTY_MODIFY"], "ab") as f:
+                f.write(b" ")
+            answer = b"y"
+        os.write(fd, answer + b"\n")
         answered += 1
     done, st = os.waitpid(pid, os.WNOHANG)
     if done:
@@ -86,6 +92,17 @@ fn at_terminal(dir: &Path, args: &[&str], pairs: &[&str]) -> String {
 
 /// [`at_terminal`], with standard output redirected to `out` when given.
 fn at_terminal_to(dir: &Path, args: &[&str], pairs: &[&str], out: Option<&Path>) -> String {
+    at_terminal_with(dir, args, pairs, out, None)
+}
+
+/// [`at_terminal_to`]; an answer `MODIFY+y` first appends a byte to `modify`, then says y.
+fn at_terminal_with(
+    dir: &Path,
+    args: &[&str],
+    pairs: &[&str],
+    out: Option<&Path>,
+    modify: Option<&Path>,
+) -> String {
     let mut argv = vec![
         "-I".to_owned(),
         "-c".to_owned(),
@@ -104,6 +121,9 @@ fn at_terminal_to(dir: &Path, args: &[&str], pairs: &[&str], out: Option<&Path>)
         .env("PATH", std::env::var_os("PATH").unwrap_or_default());
     if let Some(out) = out {
         command.env("PTY_STDOUT", out);
+    }
+    if let Some(modify) = modify {
+        command.env("PTY_MODIFY", modify);
     }
     let ran = command.output().unwrap();
     String::from_utf8_lossy(&ran.stdout).into_owned()
@@ -146,9 +166,11 @@ fn file(dir: &Path, name: &str) -> serde_json::Value {
 
 #[test]
 fn rules_and_facts_are_written_by_answering_and_run_loads_them() {
-    let root = scratch("cli-guided");
+    // Short names: run --agent's socket path (in bob's folder) has at most 107 bytes,
+    // and CI checkouts are deep.
+    let root = scratch("gd");
     let relay = DevRelay::start(&format!("t-{}-guided", std::process::id()));
-    let (alice, bob) = (Owner::new(&root, "alice"), Owner::new(&root, "bob"));
+    let (alice, bob) = (Owner::new(&root, "a"), Owner::new(&root, "b"));
     for (owner, name) in [(&alice, "alice"), (&bob, "bob")] {
         owner.once(&["init", "--relay", &relay.url, "--user", name], "");
     }
@@ -162,6 +184,8 @@ fn rules_and_facts_are_written_by_answering_and_run_loads_them() {
         &["fact", "add"],
         &["rule", "remove", "1"],
         &["fact", "remove", "1"],
+        &["template", "add"],
+        &["template", "remove", "1"],
     ] {
         let (code, err) = without_terminal(&bob, args);
         assert_ne!(code, 0, "{args:?}");
@@ -348,4 +372,33 @@ fn rules_and_facts_are_written_by_answering_and_run_loads_them() {
     }
     b.type_line("quit");
     b.wait_for(0, "agent-inbox stopped.");
+
+    // template remove at the terminal: the entry's scope shown; a change to the file
+    // while the question is open writes nothing; then a remove that goes through.
+    let templates = bob.dir.join("templates.json");
+    let screen = at_terminal_with(
+        &bob.dir,
+        &["template", "remove", "1"],
+        &["Remove entry 1?", "MODIFY+y"],
+        None,
+        Some(&templates),
+    );
+    assert!(screen.contains("Template 1: order-due, fact.lookup about project \"example-garden-app\", valid 60 minutes."), "{screen}");
+    assert!(
+        screen.contains("changed while you were answering"),
+        "{screen}"
+    );
+    let changed = std::fs::read(&templates).unwrap();
+    assert_eq!(changed.last(), Some(&b' '), "the test's change is kept");
+    let screen = at_terminal(
+        &bob.dir,
+        &["template", "remove", "1"],
+        &["Remove entry 1?", "y"],
+    );
+    assert!(screen.contains("Entry 1 removed."), "{screen}");
+    assert_eq!(file(&bob.dir, "templates.json"), serde_json::json!([]));
+    assert_eq!(
+        std::fs::read(bob.dir.join("templates.json.bak")).unwrap(),
+        changed
+    );
 }
