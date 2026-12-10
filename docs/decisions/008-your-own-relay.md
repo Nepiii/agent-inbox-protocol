@@ -127,7 +127,7 @@ the previous, checked configuration in place.
 | Setting | Value | Why |
 |---|---|---|
 | `registration.enable` | `true` while an invitation is open, `false` otherwise | No account can be made when nobody is invited. Changed by `invite` and `uninvite`, and when the last invitation is used up or expires (checked by `status`). |
-| `registration.token` | a random 32-byte value, root-only, **never shown** | The relay refuses to start with registration on unless a static token is set. This one only meets that check, and is never given to anyone. |
+| `registration.token` | a random 32-byte value, in the root-owned configuration (readable by the relay's user) | The relay refuses to start with registration on unless a static token is set. The command never prints it or gives it to anyone. It is nonetheless a valid, reusable registration token whenever registration is on, and the relay's own `token list` shows it to whoever runs its console (root): so the console and the configuration are root's alone. |
 | `registration.token_file` | not used | |
 | invitations | the relay's own tokens, `token issue --once --max-age <n>d` | Single-use, expiring, revocable (`token revoke`), listed with their uses (`token list`). |
 | `registration.yes_i_am_very_very_sure_i_want_an_open_registration_server_prone_to_abuse` | `false` | Never open registration. |
@@ -190,16 +190,19 @@ command, and `status` says which of these holds:
 | Invitations exist, but every one is used or expired | `true` | `registration: on, no usable invitation; run uninvite or invites to turn it off` |
 
 In the third state, no account can be made: a used or expired token is refused, and the static
-token that only meets the relay's startup check is never shown. `invites` and `uninvite` turn
+token that meets the relay's startup check is never printed by this command (see the table). `invites` and `uninvite` turn
 registration off whenever they find no usable invitation.
 
 ### `disable`
 
-`disable <account>` deactivates the account (`users deactivate`) and leaves its rooms. A
-deactivated account cannot sign in again; its records stay on the relay until `teardown`.
-Whether an access token issued before `disable` still works is shown on the rehearsal server
-(below). If it does, `disable` also runs `restrict` or `stop`, as the operator chooses, and
-this card says so.
+`disable <account>` deactivates the account (`users deactivate`) and leaves its rooms. Shown on
+the rehearsal server: every access token the account held stops working at once
+(`401 M_UNKNOWN_TOKEN`), and signing in again is refused (`403 M_USER_DEACTIVATED`), so no
+containment step is needed. Its records stay on the relay until `teardown`.
+
+Password sign-in reaches the relay only through the front: with `ip_source` set to the
+forwarded header, the relay refuses a sign-in that lacks it (shown: HTTP 500, "Can't extract
+authentication rate-limit IP"), so nothing can bypass the per-address sign-in limits.
 
 ## Stopped, and what each failure leaves
 
@@ -233,6 +236,15 @@ it is resolved. The units are also disabled while stopped, as a second line.
 **Recovery:** `install` again, from the stored manifest and access mode, repeats the steps and
 commits a checked state; or `rollback` restores the previous files and commits them after the
 same check. Neither removes `stopped`.
+
+### Leftover consoles
+
+A command killed outright (SIGKILL, a power cut) cannot clean up after itself: a maintenance
+console it started can outlive it and hold the relay's database (shown on the rehearsal
+server). So before the relay is started, before an admin operation starts its own console, and
+in `rollback` and `teardown`, the command finds its own leftover consoles by their exact
+command line, stops them, and refuses to go on if one survives. A console that fails is ended
+with everything it started.
 
 ### Admin operations
 
@@ -296,7 +308,8 @@ The operator watches `status`; the command does not do it for them.
 ## The emergency stop
 
 `stop` stops both services. Every established connection ends, because the processes holding
-them exit, and new connections are refused, because nothing listens on 443. `start` undoes it.
+them exit (shown: a pending long-poll was answered and closed at once, the relay answering it
+as it shut down), and new connections are refused, because nothing listens on 443. `start` undoes it.
 Both are shown on a real server, for new and established connections separately. The
 firewall is not the emergency stop.
 
@@ -308,6 +321,14 @@ firewall is not the emergency stop.
 - **Admin changes without a short pause:** see "How the command reaches the relay's admin
   commands".
 - **Protecting against the provider,** which can reach the server's disk and memory.
+
+## The certificate and Let's Encrypt's limits
+
+Let's Encrypt allows only a few failed validations per name per hour (shown: after five, it
+refused new attempts for that name for an hour). A restricted install with port 443 still closed
+at the provider fails a validation each time Caddy retries. So open 443 at the provider right
+after the closed checks, or before installing: the front keeps the relay restricted either way,
+since the certificate is issued in the TLS handshake, before any request is read.
 
 ## What must be shown before it is published
 

@@ -676,6 +676,74 @@ class Faults(unittest.TestCase):
         self.assertEqual((lib / "caddy").read_bytes(), b"old program")
         self.assertEqual([x.name for x in lib.iterdir()], ["caddy"], "the temporary was removed")
 
+    def test_stray_consoles_are_found_by_their_exact_command_line(self):
+        own = " ".join(r.console_argv())
+        ps = (f"  101 /usr/sbin/runuser -u aip-relay -- {own}\n  102 {own}\n"
+              f"  103 {own} --extra\n  104 /usr/local/bin/tuwunel -c /etc/aip-relay/relay.toml --maintenance --console\n"
+              f"  105 vim {own}\n")
+        self.assertEqual(r.stray_consoles(FakeHost({("ps",): (0, ps)})), [101, 102], "only its own, exactly")
+
+    def test_stray_consoles_are_stopped_and_shown_gone(self):
+        own = " ".join(r.console_argv())
+        state = {"alive": True}
+        host = FakeHost({("ps",): lambda: (0, f"  101 {own}\n" if state["alive"] else ""),
+                         ("kill",): lambda: (state.update(alive=False) or (0, ""))})
+        r.stop_stray_consoles(host)
+        self.assertIn(("kill", "-TERM", "101"), host.calls)
+        stubborn = FakeHost({("ps",): (0, f"  101 {own}\n")})
+        orig = r.time.sleep
+        r.time.sleep = lambda n: None
+        self.addCleanup(setattr, r.time, "sleep", orig)
+        with self.assertRaises(r.Stop):
+            r.stop_stray_consoles(stubborn)
+        self.assertIn(("kill", "-KILL", "101"), stubborn.calls)
+
+    def test_a_console_that_never_answers_is_killed_and_reaped(self):
+        fake = r.ROOT / "fake-tuwunel"
+        fake.write_text("#!/bin/sh\nexec sleep 600\n")
+        fake.chmod(0o755)
+        start = time.time()
+        with self.assertRaises(r.Stop):
+            r.Console("/dev/null", as_user=None, binary=str(fake), startup=1)
+        self.assertLess(time.time() - start, 10)
+        out = subprocess.run(["ps", "-eo", "args="], capture_output=True, text=True).stdout
+        self.assertNotIn(f"{fake} -c /dev/null", out, "its process is gone")
+
+    def test_rollback_restores_each_file_with_its_own_mode(self):
+        cfg = f"{r.ETC}/relay.toml"
+        r.write_file(cfg, "new", 0o640)
+        r.write_file(cfg + ".prev", "old", 0o600)  # as a copy that lost its owner and mode
+        r.write_file(r.ACCESS, json.dumps({"name": "relay.example.org", "mode": "restricted",
+                                           "allow": ["192.0.2.7/32"]}), 0o600)
+        m = r.Manifest()
+        m.data["committed"][cfg] = "x"
+        m.save()
+        r.marker(r.MARK_INCOMPLETE, True)
+        for name in ("validate_front", "validate_relay", "commit_and_start", "stop_stray_consoles"):
+            self.addCleanup(setattr, r, name, getattr(r, name))
+        r.validate_front = lambda *a: None
+        r.validate_relay = lambda *a: None
+        r.commit_and_start = lambda h: None
+        r.stop_stray_consoles = lambda h: None
+        r.at(f"{r.LIB}").mkdir(parents=True, exist_ok=True)
+        r.at(f"{r.ETC}/firewall.nft").write_text("x")
+        r.cmd_rollback(FakeHost({("systemctl", "is-active"): (3, "inactive\n")}))
+        self.assertEqual(r.at(cfg).read_text(), "old")
+        self.assertEqual(r.at(cfg).stat().st_mode & 0o777, 0o640, "its mode re-applied")
+
+    def test_install_clears_a_stale_staging_folder(self):
+        host = self.fresh_install_fakes()
+        r.write_file(r.MANIFEST, json.dumps({"committed": {}, "nft": False, "packages": [], "paths": [],
+                                             "units": [], "users": []}), 0o600)
+        stale = r.at(f"{r.STATE}/aip-relay-stage-old1")
+        (stale / "x").parent.mkdir(parents=True)
+        (stale / "x").write_text("left by a killed run")
+        args = type("A", (), {"name": "relay.example.org", "ssh_from": ["192.0.2.0/24"],
+                              "allow_from": ["192.0.2.7/32"]})()
+        with self.assertRaises(r.Stop):
+            r.install(host, args)
+        self.assertFalse(stale.exists())
+
     def test_a_failed_reinstall_leaves_the_recorded_policy_unchanged(self):
         old = {"name": "relay.example.org", "mode": "restricted", "allow": ["192.0.2.0/24"]}
         r.write_file(r.ACCESS, json.dumps(old), 0o600)

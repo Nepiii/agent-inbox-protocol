@@ -378,6 +378,40 @@ class Host:
 SERVICES = ("aip-relay-front.service", "aip-relay.service")
 
 
+def console_argv() -> list[str]:
+    return [str(at(f"{LIB}/tuwunel")), "-c", str(at(f"{ETC}/relay.toml")), "--maintenance", "--console"]
+
+
+def stray_consoles(host: "Host") -> list[int]:
+    """This command's own maintenance consoles still running (a parent killed with SIGKILL cannot
+    clean up after itself): matched by their exact command line, with or without runuser."""
+    own = console_argv()
+    wrapped = ["/usr/sbin/runuser", "-u", "aip-relay", "--", *own]
+    out = host.run(["ps", "-eo", "pid=,args="], check=False).stdout
+    pids = []
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) > 1 and parts[1:] in (own, wrapped) and parts[0].isdigit():
+            pids.append(int(parts[0]))
+    return pids
+
+
+def stop_stray_consoles(host: "Host") -> None:
+    """Stop them (TERM, then KILL) and show none is left, so the database lock is free."""
+    for sig in ("TERM", "KILL"):
+        pids = stray_consoles(host)
+        if not pids:
+            return
+        say(f"stopping {len(pids)} leftover maintenance console process(es) of this command: "
+            + " ".join(map(str, pids)))
+        host.run(["kill", f"-{sig}", *map(str, pids)], check=False)
+        for _ in range(20):
+            if not stray_consoles(host):
+                return
+            time.sleep(0.5)
+    raise Stop("a leftover maintenance console of this command would not stop: the relay stays down")
+
+
 def stop_services(host: "Host", units: tuple = SERVICES) -> None:
     """Stop, then prove each is down. A failed or unproven stop raises: nothing may proceed."""
     # The proof is each unit's own state: a unit not installed yet (a first install) makes
@@ -440,7 +474,7 @@ def write_file(path: str, content: str | bytes, mode: int, owner: str | None = N
     fd, tmp = tempfile.mkstemp(dir=target.parent, prefix=f".{target.name}.")
     try:
         os.fchmod(fd, mode)
-        if owner or group:
+        if (owner or group) and os.geteuid() == 0:  # main() refuses non-root; tests run unprivileged
             shutil.chown(tmp, owner, group)
         os.write(fd, data)
         os.fsync(fd)
@@ -526,7 +560,8 @@ class Console:
 
     PROMPT = re.compile(r"uwu> $")
 
-    def __init__(self, config: str, as_user: str = "aip-relay", binary: str | None = None):
+    def __init__(self, config: str, as_user: str = "aip-relay", binary: str | None = None,
+                 startup: float = 90):
         self.binary = binary or str(at(f"{LIB}/tuwunel"))
         argv = [self.binary, "-c", config, "--maintenance", "--console"]
         if as_user and os.geteuid() == 0:
@@ -535,7 +570,26 @@ class Console:
         if self.pid == 0:
             os.execv(argv[0], argv)
         self.buf = ""
-        self.wait_prompt(90)
+        try:
+            self.wait_prompt(startup)
+        except BaseException:
+            self.kill()
+            raise
+
+    def kill(self) -> None:
+        """End the console and everything it started (its process group), and reap it."""
+        try:
+            os.killpg(self.pid, 9)
+        except (ProcessLookupError, PermissionError):
+            pass
+        try:
+            os.waitpid(self.pid, 0)
+        except ChildProcessError:
+            pass
+        try:
+            os.close(self.fd)
+        except OSError:
+            pass
 
     def _read(self, timeout: float) -> bool:
         r, _, _ = select.select([self.fd], [], [], timeout)
@@ -576,6 +630,7 @@ class Console:
             elif "\n" in self.buf and self.PROMPT.search(self.buf) and time.time() - last >= quiet:
                 break
         else:
+            self.kill()
             raise Stop("the relay's console did not answer")
         out, self.buf = self.buf, ""
         pieces = out.replace("\r", "").replace("uwu> ", "\n").split("\n")
@@ -979,6 +1034,15 @@ def ensure_dirs(manifest: Manifest) -> None:
             shutil.chown(p, owner, owner if owner != "root" else "root")
 
 
+FILE_MODES = {  # path -> (mode, owner, group): what install writes, and what rollback restores
+    f"{ETC}/relay.toml": (0o640, "root", "aip-relay"),
+    f"{ETC}/Caddyfile": (0o644, "root", "root"),
+    f"{ETC}/firewall.nft": (0o600, "root", "root"),
+    JOURNAL_CONF: (0o644, "root", "root"),
+    **{path: (0o644, "root", "root") for path in UNITS.values()},
+}
+
+
 def files_for(name: str, access: dict, registration: bool, ssh_from: list[str], nft_bin: str) -> dict:
     """Every configuration file the command owns: path -> (content, mode, owner, group)."""
     files = {
@@ -1178,6 +1242,9 @@ def activate(host: Host, manifest: Manifest, files: dict, stage: Path, binaries:
         elif at(path).read_bytes() != content.encode():
             manifest.own("paths", path + ".prev")
             shutil.copy2(at(path), at(path + ".prev"))
+            st = os.stat(at(path))
+            if os.geteuid() == 0:
+                os.chown(at(path + ".prev"), st.st_uid, st.st_gid)
         write_file(path, content, mode, owner, group)
     if binaries:
         for b in ("tuwunel", "caddy"):
@@ -1204,6 +1271,7 @@ def activate(host: Host, manifest: Manifest, files: dict, stage: Path, binaries:
 
 
 def commit_and_start(host: Host) -> None:
+    stop_stray_consoles(host)  # before the commit: nothing may hold the database
     marker(MARK_INCOMPLETE, False)
     if stopped():
         say("the change is committed; the relay stays stopped (run start to start it)")
@@ -1248,6 +1316,9 @@ def install(host: Host, args) -> None:
     say(f"installing at clone {head}: https://{name} ({', '.join(addresses)}), access {access['mode']}")
     with Lock():
         ensure_state(manifest)
+        for old in at(STATE).glob("aip-relay-stage-*"):  # left by a run killed mid-way
+            if old.is_dir() and not old.is_symlink():
+                shutil.rmtree(old)
         ensure_users(host, manifest)
         ensure_dirs(manifest)
         stage = Path(tempfile.mkdtemp(prefix="aip-relay-stage-", dir=at(STATE)))
@@ -1342,6 +1413,7 @@ def cmd_rollback(host: Host) -> None:
         if not incomplete():
             raise Stop("nothing to roll back: no unfinished change")
         stop_services(host)
+        stop_stray_consoles(host)
         a = access_state()
         restored = []
         for path in list(manifest.data["committed"]):
@@ -1349,6 +1421,11 @@ def cmd_rollback(host: Host) -> None:
             if prev.exists() and path != f"{ETC}/Caddyfile":
                 os.replace(prev, at(path))
                 restored.append(path)
+            if path in FILE_MODES and at(path).exists():  # the owner a .prev copy may have lost
+                mode, owner, group = FILE_MODES[path]
+                os.chmod(at(path), mode)
+                if os.geteuid() == 0:
+                    shutil.chown(at(path), owner, group)
         for b in ("tuwunel", "caddy"):
             prev = at(f"{LIB}/{b}.prev")
             if prev.exists():
@@ -1393,6 +1470,7 @@ class AdminOp:
         try:
             marker(MARK_INCOMPLETE, True)
             stop_services(self.host)
+            stop_stray_consoles(self.host)
         except BaseException:
             self.lock.__exit__(None, None, None)
             raise
@@ -1400,7 +1478,11 @@ class AdminOp:
 
     def console(self, commands: list[str]) -> list[str]:
         console = Console(str(at(f"{ETC}/relay.toml")))
-        outputs = [console.command(c) for c in commands]
+        try:
+            outputs = [console.command(c) for c in commands]
+        except BaseException:
+            console.kill()
+            raise
         if console.shutdown() != 0:
             raise Stop("the relay's console did not shut down cleanly: the relay stays down "
                        "until install, rollback or a successful rerun")
@@ -1536,6 +1618,7 @@ def teardown(host: Host, confirm=input) -> bool:
 def _teardown_locked(host: Host, manifest: Manifest) -> bool:
     removed, failed = [], []
     stop_services(host)  # raises before anything is destroyed: manifest and firewall untouched
+    stop_stray_consoles(host)
     pending = read_json(f"{STATE}/firewall-pending", None)
     if pending and not fence_rollback(host, pending["unit"]):
         raise Stop("a firewall rollback from an interrupted install could not be fenced: nothing "
