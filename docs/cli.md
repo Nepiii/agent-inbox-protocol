@@ -111,13 +111,23 @@ agent-inbox bridge --socket <dir>/inbox.sock --owner-uid <n>  # for an AI agent 
     whether the relay took it); or published. A published identity stays on the account,
     which can then hold no other inbox as it is: ask the relay's operator for a new one.
   - **An inbox, or none.** `config.json` is what makes the folder an inbox, and it is
-    the last thing made, for a new account too. It is written and synced under another
-    name beside it (`config.json.new`) and then given its name in one step, by a hard
-    link, which is refused if a `config.json` is there: the name never shows an
-    unfinished file, and never replaces one. Until that step the folder is not an inbox,
-    whatever else is in it, and every command says so; after it, nothing of this `init`
-    is undone. The folder must be on a file system that can hard-link a file, as every
-    usual Linux and macOS disk can.
+    the last thing made, for a new account too. It is written and synced under a name of
+    this run's own beside it (`config.json.new-` and 32 random hexadecimal digits, made
+    new), and then given its name in one step, by a hard link, which is refused if a
+    `config.json` is there. So the name never shows an unfinished file and never
+    replaces one, and nothing that was in the folder already is replaced or removed,
+    whatever it is called. Until that step the folder is not an inbox, whatever else is
+    in it, and every command says so; after it, nothing of this `init` is undone. The
+    folder must be on a file system that can hard-link a file, as every usual Linux and
+    macOS disk can.
+  - **If `init` is cut off at that very step** (the machine stops between its two
+    halves), `config.json` can be left with a second name, the staging name of that run.
+    The inbox was made, but the next command refuses the folder, because a file in it
+    has another name, and names it. Put it right by removing only that leftover name:
+    the `config.json.new-...` file that is the same file as `config.json` (`ls -li`
+    shows the same number before both). `config.json` and the inbox's device stay as
+    they are. The program does not remove it by itself, and its check for second names
+    makes no exception for it.
   - **What this cannot promise.** These checks cannot stop another app from setting up
     the same account at the very same moment: the account must be used by the inbox
     alone. The program does not claim that it can never overwrite an identity on a
