@@ -19,6 +19,9 @@ pub enum TransportError {
     TooLarge,
     #[error("relay address is not approved: {0}")]
     NotApproved(&'static str),
+    /// The relay address itself is refused by the origin grammar (Decision 004).
+    #[error("the relay address is not accepted: {0}")]
+    AddressRefused(&'static str),
 }
 
 /// Response bodies can carry session identifiers and other relay data, so they are
@@ -33,6 +36,7 @@ impl std::fmt::Debug for TransportError {
             Self::NotJson => f.write_str("NotJson"),
             Self::TooLarge => f.write_str("TooLarge"),
             Self::NotApproved(why) => write!(f, "NotApproved({why:?})"),
+            Self::AddressRefused(why) => write!(f, "AddressRefused({why:?})"),
         }
     }
 }
@@ -76,12 +80,13 @@ pub trait Transport: Send + Sync {
     ) -> impl Future<Output = Result<Value, TransportError>> + Send;
 }
 
-/// Client-server API transport with a bearer access token.
+/// Client-server API transport with a bearer access token, to one relay origin.
 ///
-/// For the pilot the only approved relay is one on this machine: plain HTTP to a loopback
-/// address. Anything else is refused when the transport is created. Redirects are not
-/// followed and no proxy is used, so a request, which may carry the access token or (once,
-/// at setup) the account password, cannot be sent anywhere else.
+/// The relay is an origin and a trust mode ([`crate::relay`], Decision 004): plain HTTP to
+/// a literal loopback address, or HTTPS verified against the system's trust store or a
+/// pinned CA. Requests are built from the parsed origin alone. Redirects are not followed
+/// and no proxy is used, so a request, which may carry the access token or (once, at
+/// login) the account password, cannot be sent anywhere else.
 pub struct HttpTransport {
     base: String,
     access_token: String,
@@ -90,44 +95,27 @@ pub struct HttpTransport {
 }
 
 impl HttpTransport {
-    /// `base` must be `http://127.0.0.1:<port>` or `http://[::1]:<port>`, with nothing
-    /// after the port. The host is a literal loopback address, never a name: a name would
-    /// be resolved by the system when connecting, and its answer is not checked here, so
-    /// the address a request (with the account password or the access token) is sent to
-    /// would not be fixed by this check. With a literal address no name is resolved.
+    /// A transport to the relay at `base`, read by [`crate::relay::Origin::parse`], in the
+    /// system trust mode. A relay with a pinned CA is reached with [`HttpTransport::for_relay`].
     pub fn new(
         base: impl Into<String>,
         access_token: impl Into<String>,
     ) -> Result<Self, TransportError> {
-        let base = base.into();
-        let authority = base
-            .strip_prefix("http://")
-            .ok_or(TransportError::NotApproved("only plain HTTP to loopback"))?;
-        let (host, port) = authority
-            .rsplit_once(':')
-            .ok_or(TransportError::NotApproved("a port is required"))?;
-        if !matches!(host, "127.0.0.1" | "[::1]") {
-            return Err(TransportError::NotApproved(
-                "the host is not 127.0.0.1 or [::1] (a loopback address, written as such)",
-            ));
-        }
-        if port.is_empty()
-            || !port.bytes().all(|b| b.is_ascii_digit())
-            || port.parse::<u16>().is_err()
-        {
-            return Err(TransportError::NotApproved("the port is not a number"));
-        }
-        let client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .no_proxy()
-            // A relay that stops answering must not hold the agent for ever. The read
-            // limit is longer than the longest wait the agent asks the relay for.
-            .connect_timeout(std::time::Duration::from_secs(10))
-            .read_timeout(std::time::Duration::from_secs(90))
-            .build()
-            .map_err(|e| TransportError::Unreachable(e.to_string()))?;
+        let origin =
+            crate::relay::Origin::parse(&base.into()).map_err(TransportError::AddressRefused)?;
+        let relay = crate::relay::Relay::new(origin, crate::relay::Trust::System)
+            .map_err(TransportError::NotApproved)?;
+        Self::for_relay(&relay, access_token)
+    }
+
+    /// A transport to `relay`, with its origin and its trust.
+    pub fn for_relay(
+        relay: &crate::relay::Relay,
+        access_token: impl Into<String>,
+    ) -> Result<Self, TransportError> {
+        let client = relay.client().map_err(TransportError::Unreachable)?;
         Ok(Self {
-            base,
+            base: relay.origin.base(),
             access_token: access_token.into(),
             client,
             deadline: REQUEST_DEADLINE,
@@ -410,13 +398,19 @@ mod tests {
         }
     }
 
+    /// Plain HTTP only to the two literal loopback forms; HTTPS to a parsed origin
+    /// (Decision 004; the full grammar is tested in `relay`).
     #[test]
-    fn only_a_loopback_relay_over_plain_http_is_approved() {
-        for ok in ["http://127.0.0.1:8008", "http://[::1]:8008"] {
+    fn plain_http_only_to_loopback_and_https_to_an_origin() {
+        for ok in [
+            "http://127.0.0.1:8008",
+            "http://[::1]:8008",
+            "https://127.0.0.1:8008",
+            "https://relay.example",
+        ] {
             assert!(HttpTransport::new(ok, "t").is_ok(), "{ok}");
         }
         for bad in [
-            "https://127.0.0.1:8008",
             "http://relay.example:8008",
             "http://127.0.0.1",
             "http://127.0.0.1:8008/",
@@ -448,7 +442,7 @@ mod tests {
             assert!(
                 matches!(
                     HttpTransport::new(bad, "t"),
-                    Err(TransportError::NotApproved(_))
+                    Err(TransportError::AddressRefused(_))
                 ),
                 "{bad}"
             );

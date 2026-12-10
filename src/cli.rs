@@ -200,6 +200,7 @@ fn transport_error_code(e: &TransportError) -> &'static str {
     match e {
         TransportError::Unreachable(_) => "relay-unreachable",
         TransportError::NotJson => "relay-not-a-relay",
+        TransportError::AddressRefused(_) => "relay-address-refused",
         _ => "other",
     }
 }
@@ -443,6 +444,134 @@ pub struct Config {
     pub relay: String,
     pub user_id: String,
     pub device_id: String,
+    /// The SHA-256 of the relay's pinned CA (`relay-ca.pem` beside this file), when the
+    /// inbox trusts that CA only (Decision 004). Absent: the system's trust store.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_ca_sha256: Option<String>,
+}
+
+/// The pinned CA's file in the inbox directory (Decision 004).
+pub const RELAY_CA_FILE: &str = "relay-ca.pem";
+
+/// The relay `config.json` names, with its trust: the system's store, or the CA in
+/// `relay-ca.pem`, which must be there, readable, exactly one certificate, and hash to the
+/// fingerprint `config.json` gives. Anything else is refused, never system trust instead.
+pub fn config_relay(dir: &Path, config: &Config) -> Result<crate::relay::Relay, Failure> {
+    use crate::relay::{Origin, Relay, Trust};
+    let origin = Origin::parse(&config.relay).map_err(|why| {
+        Failure::refused(format!("config.json's relay is not accepted: {why}"))
+            .code("relay-address-refused")
+    })?;
+    let ca_refused = |text: String| Failure::refused(text).code("relay-ca-refused");
+    let trust = match &config.relay_ca_sha256 {
+        None => Trust::System,
+        Some(text) => {
+            let expected = crate::relay::parse_sha256(text)
+                .ok_or_else(|| ca_refused("config.json's relayCaSha256 is not a SHA-256".into()))?;
+            let pem = std::fs::read(dir.join(RELAY_CA_FILE)).map_err(|e| {
+                ca_refused(format!(
+                    "the pinned relay CA ({RELAY_CA_FILE}) cannot be read ({}); nothing was sent",
+                    e.kind()
+                ))
+            })?;
+            let (der, sha256) = crate::relay::read_ca(&pem)
+                .map_err(|why| ca_refused(format!("{RELAY_CA_FILE}: {why}; nothing was sent")))?;
+            if sha256 != expected {
+                return Err(ca_refused(format!(
+                    "{RELAY_CA_FILE} is not the CA config.json pins (SHA-256 {}); nothing was sent",
+                    crate::relay::hex(&expected)
+                )));
+            }
+            Trust::Pinned { sha256, der }
+        }
+    };
+    Relay::new(origin, trust).map_err(Failure::refused)
+}
+
+/// The relay binding as the store records it (Decision 004, 3c): the canonical origin and
+/// the trust mode, `system` or `pinned` with the CA's SHA-256.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RelayBinding {
+    version: u32,
+    origin: String,
+    trust: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ca_sha256: Option<String>,
+}
+
+impl RelayBinding {
+    fn of(relay: &crate::relay::Relay) -> Self {
+        let (trust, ca_sha256) = relay.trust.mode();
+        Self {
+            version: 1,
+            origin: relay.origin.base(),
+            trust: trust.to_owned(),
+            ca_sha256,
+        }
+    }
+
+    fn describe(&self) -> String {
+        match &self.ca_sha256 {
+            Some(sha) => format!("{} (pinned CA, SHA-256 {sha})", self.origin),
+            None => format!("{} ({} trust)", self.origin, self.trust),
+        }
+    }
+}
+
+/// Before the account is used: the relay `config.json` names (its origin, trust, and the
+/// pinned CA as loaded) must be the one the store's record binds this inbox to. Without a
+/// record, an inbox whose relay is one of the two literal loopback forms in system trust
+/// adopts it, from local state only: that records what the local configuration says, not
+/// where the account was made. Any other inbox without a record is refused. Nothing is
+/// sent to any relay here.
+async fn check_relay_binding<T: crate::transport::Transport>(
+    loaded: &crate::agent::Loaded<T>,
+    relay: &crate::relay::Relay,
+) -> Result<(), Failure> {
+    let recorded = loaded.relay_binding().await?;
+    if let Some(record) = binding_decision(recorded.as_deref(), relay)? {
+        loaded.set_relay_binding(record).await?;
+    }
+    Ok(())
+}
+
+/// The decision of [`check_relay_binding`], from the record as read (`None`: there is
+/// none): an error to refuse with, `Ok(None)` when the record and `relay` agree, or
+/// `Ok(Some(record))` for a legacy loopback inbox, the record to write. It sends nothing.
+fn binding_decision(
+    recorded: Option<&[u8]>,
+    relay: &crate::relay::Relay,
+) -> Result<Option<Vec<u8>>, Failure> {
+    let wanted = RelayBinding::of(relay);
+    match recorded {
+        Some(bytes) => {
+            let recorded: RelayBinding = serde_json::from_slice(bytes).map_err(|_| {
+                Failure::refused("this inbox's relay record cannot be read; nothing was sent")
+            })?;
+            if recorded != wanted {
+                return Err(Failure::refused(format!(
+                    "config.json names {}, but this inbox's account is on {}; nothing was sent",
+                    inert(&wanted.describe()),
+                    inert(&recorded.describe())
+                ))
+                .code("relay-binding-mismatch"));
+            }
+            Ok(None)
+        }
+        None => {
+            // Plain HTTP is only ever one of the two literal loopback forms (the parser
+            // accepts no other), and it has no trust to choose but the system's.
+            let loopback = !relay.origin.https && relay.trust == crate::relay::Trust::System;
+            if !loopback {
+                return Err(Failure::refused(
+                    "this inbox has no relay record, and its relay is not this machine's; nothing was sent",
+                )
+                .code("relay-binding-mismatch"));
+            }
+            Ok(Some(serde_json::to_vec(&wanted)?))
+        }
+    }
 }
 
 fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T, Failure> {
@@ -492,7 +621,7 @@ pub struct Session {
 /// locked and cleaned up (see [`Agent::open_claimed`]) before the first relay call, so
 /// none of that waits for, or depends on, the login. The token is kept in memory only.
 pub struct LoginOnUse {
-    relay: String,
+    relay: crate::relay::Relay,
     user_id: String,
     device_id: String,
     /// Filled when the password is known, which is after the local start-up.
@@ -506,10 +635,10 @@ type PasswordSlot = std::sync::Arc<std::sync::Mutex<Option<String>>>;
 impl LoginOnUse {
     /// The transport, and the slot to put the account password into before the agent
     /// first needs the relay.
-    fn new(config: &Config) -> (Self, PasswordSlot) {
+    fn new(config: &Config, relay: crate::relay::Relay) -> (Self, PasswordSlot) {
         let slot = PasswordSlot::default();
         let transport = Self {
-            relay: config.relay.clone(),
+            relay,
             user_id: config.user_id.clone(),
             device_id: config.device_id.clone(),
             password: slot.clone(),
@@ -527,7 +656,7 @@ impl LoginOnUse {
             .ok_or(TransportError::NotApproved(
                 "no account password for the relay",
             ))?;
-        let anonymous = HttpTransport::new(self.relay.clone(), "")?;
+        let anonymous = HttpTransport::for_relay(&self.relay, "")?;
         let body = json!({
             "type": "m.login.password",
             "identifier": { "type": "m.id.user", "user": self.user_id },
@@ -551,7 +680,7 @@ impl LoginOnUse {
                 "the relay logged in another account or device",
             ));
         }
-        HttpTransport::new(self.relay.clone(), token)
+        HttpTransport::for_relay(&self.relay, token)
     }
 }
 
@@ -586,8 +715,11 @@ impl Session {
     /// yet: deleting local data does not wait for a relay credential.
     async fn load(claimed: Claimed, secrets: &mut impl Secrets) -> Result<Local, Failure> {
         let config: Config = read_json(&claimed.dir().join("config.json"))?;
+        // The relay and its trust, from config.json and the pinned CA, refused before
+        // anything else if either is not as it must be.
+        let relay = config_relay(claimed.dir(), &config)?;
         let passphrase = secrets.get(Secret::StorePassphrase)?;
-        let (transport, password) = LoginOnUse::new(&config);
+        let (transport, password) = LoginOnUse::new(&config, relay.clone());
         let loaded = Agent::load_claimed(
             claimed,
             transport,
@@ -596,6 +728,9 @@ impl Session {
             &passphrase,
         )
         .await?;
+        // The store open, and before the account password is asked for: the relay must be
+        // the one this inbox's account is bound to.
+        check_relay_binding(&loaded, &relay).await?;
         Ok(Local { loaded, password })
     }
 
@@ -619,7 +754,181 @@ pub async fn init(
     device_id: &str,
     secrets: &mut impl Secrets,
 ) -> Result<Config, Failure> {
+    let relay = system_relay(relay)?;
+    init_with(dir, &relay, user, device_id, secrets, false).await
+}
+
+/// [`init`] with a relay already read, for a pinned CA (`init --relay-ca`).
+pub async fn init_relay(
+    dir: &Path,
+    relay: &crate::relay::Relay,
+    user: &str,
+    device_id: &str,
+    secrets: &mut impl Secrets,
+) -> Result<Config, Failure> {
     init_with(dir, relay, user, device_id, secrets, false).await
+}
+
+/// A relay address read strictly, in the system trust mode.
+pub fn system_relay(text: &str) -> Result<crate::relay::Relay, Failure> {
+    let origin = crate::relay::Origin::parse(text).map_err(|why| {
+        Failure::refused(format!("the relay address is not accepted: {why}"))
+            .code("relay-address-refused")
+    })?;
+    crate::relay::Relay::new(origin, crate::relay::Trust::System).map_err(Failure::refused)
+}
+
+/// The longest CA file read, in bytes.
+const MAX_CA_FILE: u64 = 64 * 1024;
+
+/// A private CA for an `https://` relay, read from `file` and accepted only once its SHA-256
+/// is confirmed: it must equal `expected` when given; otherwise, at the owner's terminal
+/// (not with --json or --non-interactive), the owner must answer yes to the fingerprint
+/// shown. It is never taken from the relay (Decision 004, 3b).
+pub fn confirmed_ca(
+    file: &Path,
+    expected: Option<&str>,
+    mode: Mode,
+    ask: &mut dyn FnMut(&str) -> std::io::Result<String>,
+) -> Result<crate::relay::Trust, Failure> {
+    use std::io::Read as _;
+    let mut pem = Vec::new();
+    std::fs::File::open(file)
+        .and_then(|f| f.take(MAX_CA_FILE + 1).read_to_end(&mut pem))
+        .map_err(|e| {
+            Failure::refused(format!("the CA file cannot be read ({})", e.kind()))
+                .code("relay-ca-refused")
+        })?;
+    if pem.len() as u64 > MAX_CA_FILE {
+        return Err(
+            Failure::refused("the CA file is longer than one certificate can be")
+                .code("relay-ca-refused"),
+        );
+    }
+    let (der, sha256) = crate::relay::read_ca(&pem)
+        .map_err(|why| Failure::refused(why).code("relay-ca-refused"))?;
+    // Validated as the pinned root it is to be, before it is confirmed or recorded.
+    crate::relay::check_anchor(&der).map_err(|why| {
+        Failure::refused(format!("{why}; nothing was changed")).code("relay-ca-refused")
+    })?;
+    let shown = crate::relay::hex(&sha256);
+    match expected {
+        Some(text) => {
+            let wanted = crate::relay::parse_sha256(text).ok_or_else(|| {
+                Failure::refused("--relay-ca-sha256 is 64 hex digits (colons allowed)")
+            })?;
+            if wanted != sha256 {
+                return Err(Failure::refused(format!(
+                    "the CA file's SHA-256 is {shown}, not the one given; nothing was changed"
+                ))
+                .code("relay-ca-refused"));
+            }
+        }
+        None if mode.json || mode.non_interactive => {
+            return fail("without a terminal, give the CA's SHA-256 with --relay-ca-sha256");
+        }
+        None => {
+            let question = format!(
+                "The relay CA's SHA-256: {shown}\n\
+                 Is it the fingerprint the relay's operator gave you, over a channel you trust\n\
+                 (not the message that carried the file)? [y/N] "
+            );
+            let answer = ask(&question)
+                .map_err(|_| Failure::refused("no terminal to ask on: give --relay-ca-sha256"))?;
+            if !matches!(answer.trim(), "y" | "Y" | "yes" | "Yes" | "YES") {
+                return fail("the CA was not confirmed; nothing was changed");
+            }
+        }
+    }
+    Ok(crate::relay::Trust::Pinned { sha256, der })
+}
+
+/// `relay-ca replace <file>` (Decision 004, 3c): the pinned CA of this inbox's `https://`
+/// relay, replaced by a confirmed one, without sending anything. The store is opened with
+/// the passphrase (the account password is not asked for, and nothing logs in). Its
+/// record must bind this inbox to the origin `config.json` names, pinned; then, in order:
+/// the new CA is written beside the old one, the record is changed, `config.json` is
+/// changed, and the new CA takes the old one's place. Interrupted anywhere, the three
+/// disagree and every command refuses before sending anything; running the replacement
+/// again with the new CA makes them agree. Returns the new SHA-256.
+pub async fn replace_relay_ca(
+    dir: &Path,
+    trust: crate::relay::Trust,
+    secrets: &mut impl Secrets,
+) -> Result<String, Failure> {
+    let claimed = Claimed::new(dir, false)?;
+    let dir = claimed.dir().to_owned();
+    let mut config: Config = read_json(&dir.join("config.json"))?;
+    let origin = crate::relay::Origin::parse(&config.relay).map_err(|why| {
+        Failure::refused(format!("config.json's relay is not accepted: {why}"))
+            .code("relay-address-refused")
+    })?;
+    let new = crate::relay::Relay::new(origin, trust).map_err(Failure::refused)?;
+    let crate::relay::Trust::Pinned { der, .. } = &new.trust else {
+        return fail("relay-ca replace needs a CA");
+    };
+    let passphrase = secrets.get(Secret::StorePassphrase)?;
+    // A transport that can never log in: nothing is sent by this command.
+    let (transport, _never) = LoginOnUse::new(&config, new.clone());
+    let loaded = Agent::load_claimed(
+        claimed,
+        transport,
+        &config.user_id,
+        &config.device_id,
+        &passphrase,
+    )
+    .await?;
+    let recorded: RelayBinding = match loaded.relay_binding().await? {
+        Some(bytes) => serde_json::from_slice(&bytes).map_err(|_| {
+            Failure::refused("this inbox's relay record cannot be read; nothing was changed")
+        })?,
+        None => return fail("this inbox has no relay record; nothing was changed"),
+    };
+    let wanted = RelayBinding::of(&new);
+    if recorded.origin != wanted.origin || recorded.trust != "pinned" {
+        return fail(format!(
+            "this inbox's account is on {}: only a pinned CA of that relay can be replaced; nothing was changed",
+            inert(&recorded.describe())
+        ));
+    }
+    let staged = dir.join(format!("{RELAY_CA_FILE}.new"));
+    let _ = std::fs::remove_file(&staged);
+    write_new(&staged, pem_of(der).as_bytes())?;
+    loaded
+        .set_relay_binding(serde_json::to_vec(&wanted)?)
+        .await?;
+    config.relay_ca_sha256 = wanted.ca_sha256.clone();
+    let staged_config = dir.join("config.json.new");
+    let _ = std::fs::remove_file(&staged_config);
+    write_new(&staged_config, &serde_json::to_vec_pretty(&config)?)?;
+    std::fs::rename(&staged_config, dir.join("config.json"))?;
+    std::fs::rename(&staged, dir.join(RELAY_CA_FILE))?;
+    Ok(wanted.ca_sha256.unwrap_or_default())
+}
+
+/// A certificate's DER as one PEM block, 64 characters a line.
+fn pem_of(der: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut b64 = String::new();
+    for chunk in der.chunks(3) {
+        let n = (u32::from(chunk[0]) << 16)
+            | (u32::from(*chunk.get(1).unwrap_or(&0)) << 8)
+            | u32::from(*chunk.get(2).unwrap_or(&0));
+        for i in 0..4 {
+            if i <= chunk.len() {
+                b64.push(TABLE[(n >> (18 - 6 * i)) as usize & 63] as char);
+            } else {
+                b64.push('=');
+            }
+        }
+    }
+    let mut pem = String::from("-----BEGIN CERTIFICATE-----\n");
+    for line in b64.as_bytes().chunks(64) {
+        pem.push_str(std::str::from_utf8(line).unwrap_or_default());
+        pem.push('\n');
+    }
+    pem.push_str("-----END CERTIFICATE-----\n");
+    pem
 }
 
 /// `init` for `setup`, which promised a new or empty folder: that is checked again here,
@@ -633,7 +942,8 @@ pub async fn init_fresh(
     device_id: &str,
     secrets: &mut impl Secrets,
 ) -> Result<Config, Failure> {
-    init_with(dir, relay, user, device_id, secrets, true).await
+    let relay = system_relay(relay)?;
+    init_with(dir, &relay, user, device_id, secrets, true).await
 }
 
 /// Whether `dir` is new (absent) or an empty folder. A folder that cannot be checked is
@@ -666,7 +976,7 @@ fn only_claimed(dir: &Path) -> bool {
 
 async fn init_with(
     dir: &Path,
-    relay: &str,
+    relay: &crate::relay::Relay,
     user: &str,
     device_id: &str,
     secrets: &mut impl Secrets,
@@ -700,7 +1010,7 @@ async fn init_with(
             "the passphrase and the password must not be empty",
         ));
     }
-    let anonymous = HttpTransport::new(relay, "")?;
+    let anonymous = HttpTransport::for_relay(relay, "")?;
     let path = format!("{CS}/register");
     let mut body = json!({
         "username": user, "password": password, "device_id": device_id,
@@ -742,20 +1052,28 @@ async fn init_with(
         return fail("the relay registered an account or device other than the one asked for");
     }
     let config = Config {
-        relay: relay.to_owned(),
+        relay: relay.origin.base(),
         user_id: user_id.to_owned(),
         device_id: device_id.to_owned(),
+        relay_ca_sha256: relay.trust.mode().1,
     };
     let agent = Agent::open_claimed(
         claimed,
-        HttpTransport::new(relay, token)?,
+        HttpTransport::for_relay(relay, token)?,
         &config.user_id,
         &config.device_id,
         &passphrase,
         Some(&password),
     )
     .await?;
-    // Still under the store's lock, held by the agent.
+    // Still under the store's lock, held by the agent. The relay binding first: the
+    // relay registered through is the one the account is on (Decision 004, 3c).
+    agent
+        .set_relay_binding(serde_json::to_vec(&RelayBinding::of(relay))?)
+        .await?;
+    if let crate::relay::Trust::Pinned { der, .. } = &relay.trust {
+        write_new(&dir.join(RELAY_CA_FILE), pem_of(der).as_bytes())?;
+    }
     MarkerStore::create(&dir.join("markers.json"))?;
     write_new(
         &dir.join("config.json"),
@@ -848,7 +1166,13 @@ pub async fn status(dir: &Path) -> Result<StatusReport, Failure> {
     let config: Config = read_json(&dir.join("config.json"))?;
     let pairings = crate::agent::read_pairings(dir)
         .map_err(|e| Failure::refused(format!("the inbox's state cannot be read: {e}")))?;
-    let relay_answers = relay_answers(&config.relay).await;
+    // Anonymous: no secret is asked, so the store and its relay record are not read here.
+    // The probe uses config.json's origin and trust (a pinned CA must match), and sends no
+    // credential; the account's binding is checked by the commands that use the account.
+    let relay_answers = match config_relay(dir, &config) {
+        Ok(relay) => relay_answers_for(&relay).await,
+        Err(_) => false,
+    };
     Ok(StatusReport {
         user_id: config.user_id,
         relay: config.relay,
@@ -863,7 +1187,15 @@ pub async fn status(dir: &Path) -> Result<StatusReport, Failure> {
 /// is unauthenticated, under the transport's loopback, no-redirect, no-proxy policy, and
 /// says nothing about which relay it is.
 pub async fn relay_answers(relay: &str) -> bool {
-    let Ok(probe) = HttpTransport::new(relay, "") else {
+    match system_relay(relay) {
+        Ok(relay) => relay_answers_for(&relay).await,
+        Err(_) => false,
+    }
+}
+
+/// [`relay_answers`] for a relay already read, with its trust.
+pub async fn relay_answers_for(relay: &crate::relay::Relay) -> bool {
+    let Ok(probe) = HttpTransport::for_relay(relay, "") else {
         return false;
     };
     match tokio::time::timeout(
@@ -3338,6 +3670,11 @@ the terminal.
 For scripts and agent harnesses:
   init --relay <http://127.0.0.1:port> --user <name> [--device <ID>]
                                   makes an inbox without questions
+  init --relay <https://relay> --user <name> [--relay-ca <file> --relay-ca-sha256 <hex>]
+                                  the same with a relay over HTTPS; --relay-ca pins its
+                                  private CA, once its SHA-256 is confirmed
+  relay-ca replace <file> [--relay-ca-sha256 <hex>]
+                                  replaces that pinned CA (rotated); sends nothing
   bridge --socket <path> --owner-uid <n>
                                   the MCP bridge an agent harness starts (no --dir;
                                   synthetic data only, no isolation)
@@ -3449,9 +3786,11 @@ pub const COMMANDS: &[CliCommand] = &[
         dir: true,
         endpoint_only: false,
         options: &[
-            CliOption { flag: "--relay", value: Some("<http://127.0.0.1:port>"), required: true, endpoint_only: false },
+            CliOption { flag: "--relay", value: Some("<https://relay or http://127.0.0.1:port>"), required: true, endpoint_only: false },
             CliOption { flag: "--user", value: Some("<name>"), required: true, endpoint_only: false },
             CliOption { flag: "--device", value: Some("<ID>"), required: false, endpoint_only: false },
+            CliOption { flag: "--relay-ca", value: Some("<file>"), required: false, endpoint_only: false },
+            CliOption { flag: "--relay-ca-sha256", value: Some("<64 hex digits>"), required: false, endpoint_only: false },
         ],
         modes: true,
         stdin: None,
@@ -3515,6 +3854,17 @@ pub const COMMANDS: &[CliCommand] = &[
         stdin: None,
         json: &[],
         about: "sets up an inbox by asking one question at a time, each checked as it is answered",
+    },
+    CliCommand {
+        path: &["relay-ca", "replace"],
+        operand: Some("<file>"),
+        dir: true,
+        endpoint_only: false,
+        options: &[CliOption { flag: "--relay-ca-sha256", value: Some("<64 hex digits>"), required: false, endpoint_only: false }],
+        modes: true,
+        stdin: None,
+        json: &["relayCaSha256"],
+        about: "replaces the pinned CA of an https:// relay (its operator rotated it), once its SHA-256 is confirmed; asks the passphrase only, sends nothing",
     },
     CliCommand {
         path: &["status"],
@@ -3708,6 +4058,14 @@ pub enum Invocation {
         relay: String,
         user: String,
         device: String,
+        /// `--relay-ca`: the private CA the relay's certificate chains to (Decision 004).
+        relay_ca: Option<PathBuf>,
+        relay_ca_sha256: Option<String>,
+    },
+    /// `relay-ca replace <file>` (Decision 004, 3c).
+    RelayCaReplace {
+        file: PathBuf,
+        relay_ca_sha256: Option<String>,
     },
     PairInvite {
         minutes: u64,
@@ -3870,12 +4228,24 @@ pub fn parse(args: &[String]) -> Result<(PathBuf, Invocation, Mode), Failure> {
             let (Some(relay), Some(user)) = (take("--relay"), take("--user")) else {
                 return fail("init needs --relay and --user");
             };
+            let relay_ca = take("--relay-ca").map(PathBuf::from);
+            let relay_ca_sha256 = take("--relay-ca-sha256");
+            if relay_ca.is_none() && relay_ca_sha256.is_some() {
+                return fail("--relay-ca-sha256 goes with --relay-ca");
+            }
             Invocation::Init {
                 relay,
                 user,
                 device: take("--device").unwrap_or_else(|| "AGENTINBOX".into()),
+                relay_ca,
+                relay_ca_sha256,
             }
         }
+        ["relay-ca", "replace"] => Invocation::RelayCaReplace {
+            file: operand
+                .ok_or_else(|| Failure::refused("relay-ca replace needs the CA's file"))?,
+            relay_ca_sha256: take("--relay-ca-sha256"),
+        },
         ["pair", "invite"] => Invocation::PairInvite {
             minutes: match take("--minutes") {
                 Some(m) => m
@@ -4151,8 +4521,7 @@ mod tests {
 
     /// The usage codes (Decision 005): the committed `docs/spec/v0.1/usage-codes.json` is
     /// exactly what the program says; codes are unique kebab-case, `other` is last; the
-    /// typed agent errors map to their codes, and the store directory's refusals by their
-    /// fixed wording.
+    /// typed agent errors map to their codes, never by their text.
     #[test]
     fn the_usage_codes_are_one_list() {
         let file: Value =
@@ -4219,6 +4588,186 @@ mod tests {
         assert_eq!(missing.2, "no-inbox-here", "{}", missing.0);
         assert_eq!(Failure::refused("x").2, "other");
         assert_eq!(Failure::secret("x").2, "secret-missing");
+    }
+
+    /// The relay binding (Decision 004, 3c): a record and the configured relay must agree
+    /// in scheme, host, effective port and trust; a legacy inbox is adopted only on the two
+    /// literal loopback forms, from local state; anything else is refused.
+    #[test]
+    fn the_relay_binding_decides_before_anything_is_sent() {
+        use crate::relay::{Origin, Relay, Trust};
+        let relay =
+            |text: &str, trust: Trust| Relay::new(Origin::parse(text).unwrap(), trust).unwrap();
+        let pinned = |b: u8| Trust::Pinned {
+            sha256: [b; 32],
+            der: vec![b],
+        };
+        let record = |r: &Relay| serde_json::to_vec(&RelayBinding::of(r)).unwrap();
+        let here = relay("https://relay.example", Trust::System);
+        // Agreement, including the default port spelled out.
+        assert_eq!(
+            binding_decision(
+                Some(&record(&here)),
+                &relay("https://relay.example:443", Trust::System)
+            )
+            .unwrap(),
+            None
+        );
+        // Any difference: scheme, host, effective port, trust mode, pinned CA.
+        for other in [
+            relay("https://relay.example:8443", Trust::System),
+            relay("https://other.example", Trust::System),
+            relay("https://relay.example", pinned(1)),
+            relay("http://127.0.0.1:443", Trust::System),
+        ] {
+            let e = binding_decision(Some(&record(&here)), &other).unwrap_err();
+            assert!(e.0.contains("nothing was sent"), "{}", e.0);
+            assert_eq!(e.2, "relay-binding-mismatch", "{}", e.0);
+        }
+        let e = binding_decision(
+            Some(&record(&relay("https://relay.example", pinned(1)))),
+            &relay("https://relay.example", pinned(2)),
+        )
+        .unwrap_err();
+        assert!(e.0.contains("pinned CA, SHA-256"), "{}", e.0);
+        assert_eq!(e.2, "relay-binding-mismatch");
+        // A record that cannot be read.
+        assert!(binding_decision(Some(b"not json"), &here).is_err());
+        assert!(binding_decision(
+            Some(br#"{"version":1,"origin":"x","trust":"system","more":1}"#),
+            &here
+        )
+        .is_err());
+        // Legacy: only the two literal loopback forms are adopted, and only to be recorded.
+        for text in ["http://127.0.0.1:8008", "http://[::1]:8008"] {
+            let local = relay(text, Trust::System);
+            assert_eq!(
+                binding_decision(None, &local).unwrap(),
+                Some(record(&local)),
+                "{text}"
+            );
+        }
+        for remote in [
+            here.clone(),
+            relay("https://relay.example", pinned(1)),
+            relay("https://127.0.0.1:8448", Trust::System),
+        ] {
+            assert!(
+                binding_decision(None, &remote).is_err(),
+                "{:?}",
+                remote.origin
+            );
+        }
+    }
+
+    /// config.json's relay with a pinned CA: the file must be there, one certificate, and
+    /// hash to config.json's fingerprint; otherwise refused, never the system's trust.
+    #[test]
+    fn a_pinned_ca_that_is_not_as_pinned_fails_closed() {
+        let dir = std::env::temp_dir().join(format!("aip-pin-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let der = vec![7u8, 8, 9];
+        let pem = pem_of(&der);
+        let (_, sha) = crate::relay::read_ca(pem.as_bytes()).unwrap();
+        let config = |sha: Option<String>| Config {
+            relay: "https://relay.example".into(),
+            user_id: "@a:relay.example".into(),
+            device_id: "D".into(),
+            relay_ca_sha256: sha,
+        };
+        let good = config(Some(crate::relay::hex(&sha)));
+        // Each refusal of the pinned CA carries relay-ca-refused (Decision 005).
+        let ca_refused = |config: &Config| {
+            let e = config_relay(&dir, config).unwrap_err();
+            assert_eq!(e.2, "relay-ca-refused", "{}", e.0);
+            e.0
+        };
+        // Missing.
+        assert!(ca_refused(&good).contains("cannot be read"));
+        // Present and matching.
+        std::fs::write(dir.join(RELAY_CA_FILE), &pem).unwrap();
+        assert!(matches!(
+            config_relay(&dir, &good).unwrap().trust,
+            crate::relay::Trust::Pinned { .. }
+        ));
+        // Another certificate in its place.
+        std::fs::write(dir.join(RELAY_CA_FILE), pem_of(&[1, 2, 3])).unwrap();
+        assert!(ca_refused(&good).contains("is not the CA config.json pins"));
+        // Not PEM, and two certificates.
+        std::fs::write(dir.join(RELAY_CA_FILE), b"junk").unwrap();
+        ca_refused(&good);
+        std::fs::write(dir.join(RELAY_CA_FILE), format!("{pem}{pem}")).unwrap();
+        ca_refused(&good);
+        // A fingerprint that is not one; a pin with plain HTTP.
+        std::fs::write(dir.join(RELAY_CA_FILE), &pem).unwrap();
+        ca_refused(&config(Some("abc".into())));
+        // An address the grammar refuses: relay-address-refused, here and from the
+        // transport, which refuses it the same way.
+        let mut odd = good.clone();
+        odd.relay = "https://relay.example/path".into();
+        assert_eq!(
+            config_relay(&dir, &odd).unwrap_err().2,
+            "relay-address-refused"
+        );
+        assert_eq!(
+            system_relay("http://10.0.0.1:8008").unwrap_err().2,
+            "relay-address-refused"
+        );
+        let refused: Failure = crate::transport::HttpTransport::new("http://localhost:8008", "t")
+            .err()
+            .unwrap()
+            .into();
+        assert_eq!(refused.2, "relay-address-refused", "{}", refused.0);
+        // A CA file that is not one, or not the fingerprint given, when it is confirmed.
+        std::fs::write(dir.join("junk.pem"), b"junk").unwrap();
+        let mut never = |_: &str| -> std::io::Result<String> { panic!("asked") };
+        let confirm =
+            |file: &str, sha: &str, never: &mut dyn FnMut(&str) -> std::io::Result<String>| {
+                confirmed_ca(&dir.join(file), Some(sha), Mode::default(), never).unwrap_err()
+            };
+        let e = confirm("junk.pem", &crate::relay::hex(&sha), &mut never);
+        assert_eq!(e.2, "relay-ca-refused", "{}", e.0);
+        let e = confirm(RELAY_CA_FILE, &crate::relay::hex(&[0u8; 32]), &mut never);
+        assert_eq!(e.2, "relay-ca-refused", "{}", e.0);
+        let mut http = good.clone();
+        http.relay = "http://127.0.0.1:8008".into();
+        assert!(config_relay(&dir, &http).is_err());
+        // No pin: the system's trust, whatever file lies there.
+        assert_eq!(
+            config_relay(&dir, &config(None)).unwrap().trust,
+            crate::relay::Trust::System
+        );
+        // pem_of writes what read_ca reads back.
+        let long: Vec<u8> = (0..=255).collect();
+        assert_eq!(
+            crate::relay::read_ca(pem_of(&long).as_bytes()).unwrap().0,
+            long
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A CA file that is well-formed PEM but not a certificate the TLS library can take as
+    /// a trust anchor is refused before it is confirmed, even with its matching SHA-256.
+    #[test]
+    fn a_ca_that_is_not_a_trust_anchor_is_refused_before_anything() {
+        let dir = std::env::temp_dir().join(format!("aip-anchor-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("ca.pem");
+        let pem = pem_of(&[0x30, 0x03, 0x02, 0x01, 0x01]);
+        std::fs::write(&file, &pem).unwrap();
+        let (_, sha) = crate::relay::read_ca(pem.as_bytes()).unwrap();
+        let mut never = |_: &str| -> std::io::Result<String> { panic!("asked for a bad CA") };
+        let e = confirmed_ca(
+            &file,
+            Some(&crate::relay::hex(&sha)),
+            Mode::default(),
+            &mut never,
+        )
+        .unwrap_err();
+        assert!(e.0.contains("cannot be used as a trust anchor"), "{}", e.0);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// A machine-channel request with a repeated key is malformed (5.1 L4; the typed
@@ -6528,8 +7077,10 @@ approve 1
                 relay: one_answer_relay(answer),
                 user_id: "@alice:relay.test".into(),
                 device_id: "DEV".into(),
+                relay_ca_sha256: None,
             };
-            let (transport, slot) = LoginOnUse::new(&config);
+            let relay = system_relay(&config.relay).unwrap();
+            let (transport, slot) = LoginOnUse::new(&config, relay);
             *slot.lock().unwrap() = Some("synthetic-secret".into());
             assert!(
                 matches!(transport.login().await, Err(TransportError::NotApproved(_))),
@@ -6543,8 +7094,10 @@ approve 1
             ),
             user_id: "@alice:relay.test".into(),
             device_id: "DEV".into(),
+            relay_ca_sha256: None,
         };
-        let (transport, slot) = LoginOnUse::new(&config);
+        let relay = system_relay(&config.relay).unwrap();
+        let (transport, slot) = LoginOnUse::new(&config, relay);
         *slot.lock().unwrap() = Some("synthetic-secret".into());
         assert!(transport.login().await.is_ok());
     }
