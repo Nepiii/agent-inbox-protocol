@@ -3,15 +3,20 @@
 Status: **proposed design**, for review by review-security before anything is built. Issue
 #198, roadmap 0.2. Synthetic data only.
 
-The free path must not depend on the project. Anyone who can rent a small Linux server, and
-point a DNS name at it, should be able to run their own relay in under 15 minutes, with one
-reviewed command. The project's own pilot relay ([Decision 006](006-public-pilot-relay.md)) is
-built with exactly this command.
+The free path must not depend on the project. Anyone who can rent a small Linux server and
+point a DNS name at it should be able to run their own relay in under 15 minutes, with one
+reviewed command. The project's pilot relay, if the owner approves
+[Decision 006](https://github.com/Nepiii/agent-inbox-protocol/pull/178) (still under review,
+and nothing launched), would be built with exactly this command.
 
-This card says what the command does, what it pins, how the relay is configured, and what must
-be shown on a real server before the command is published. It also says what the relay cannot
-do. Every relay setting below was read in the pinned relay's own configuration reference
-(`tuwunel-example.toml` at tag `v2.1.0`), not assumed.
+This card says:
+- what the command does, what it pins and owns, and how the relay is configured;
+- what must be shown on a real server before the command is published;
+- what the relay cannot do.
+
+The relay's facts were checked against the pinned relay itself, Tuwunel 2.1.0: its
+configuration reference (`tuwunel-example.toml` at tag `v2.1.0`), and its own admin commands,
+run on a throwaway database in maintenance mode.
 
 ## Who sees what
 
@@ -23,138 +28,228 @@ Whoever runs the relay's server can see the rest:
   ([who sees what](../guide/visibility.md)).
 
 On your own relay, that is you, and your server's provider. The command changes nothing about
-that. It keeps the relay closed to everyone you did not invite, and keeps what it logs short.
+that. It keeps account creation to the people you invite, keeps its logs short, and lets you
+restrict who can reach the relay at all.
 
 ## The command
 
-`scripts/own-relay.py`, run on the server as root, from a clone of the project at a release's
-commit (checked the way [install-release](../../scripts/install-release.py) checks its clone):
+`scripts/own-relay.py`, run on the server as root from a clone of the project at a release's
+commit (checked the way [install-release](../../scripts/install-release.py) checks its
+clone). Debian 12 only, until Ubuntu 24.04 has its own run of the checks at the end.
 
 | Subcommand | What it does |
 |---|---|
-| `install <name>` | Turns a fresh Debian 12 server into the relay at `https://<name>`. Run again, it rewrites only the files it owns, back to the reviewed content, and keeps the data and the tokens. |
-| `install <name> --allow-from <address>…` | The same, but the relay answers only those addresses: everyone else gets 403 at the front. This is for a staged opening (Decision 006); `install` again without it opens the relay. |
-| `token add <label>` | Makes a registration token for one person, prints it once, and has the running relay reload. |
-| `token list` | Lists the labels, never the tokens. |
-| `token remove <label>` | Removes that person's token, then reloads. Do it once they have registered. |
-| `status` | Checks everything below, read-only, and prints one line per check. |
-| `teardown` | Stops the relay and removes everything `install` made, data included. Then it lists what the person still removes at their provider. |
+| `install <name> --allow-from <address>…` | Turns a fresh server into the relay at `https://<name>`, **restricted**: the relay answers only those addresses. A first install must be restricted. |
+| `install` (again) | Brings the files it owns back to the reviewed content, keeping the stored access mode, the data and the accounts. Leaving out `--allow-from` never opens the relay. |
+| `open` | The explicit, separate step that lets any address reach the relay. It asks for the name, typed back. |
+| `restrict --allow-from <address>…` | Back to restricted, at once. |
+| `invite [--days <n>]` | One single-use invitation (a registration token), valid 7 days unless said otherwise. |
+| `invites`, `uninvite <token>` | Lists invitations and their uses (as the relay reports them), or revokes one. |
+| `accounts`, `disable <account>` | Lists accounts, or deactivates one (below). |
+| `stop`, `start` | The emergency stop, and starting again. |
+| `status` | Every check below, read-only, one line each. |
+| `teardown` | Removes everything the command made, data included, then lists what is left at the provider. |
 
-It never reads or changes anything at the provider (no API keys, no DNS credentials), and
-never opens a port that the person's own provider firewall keeps closed.
+It never reads or changes anything at the provider (no API keys, no DNS credentials). It never
+widens what the provider's own firewall allows.
+
+### Ownership
+
+The command keeps a manifest, `/var/lib/aip-relay/owned.json`, root-only, of everything it
+made: the paths, the system users, the units, the nftables table, the journal namespace and the
+certificate store. It records each one before making it.
+- `install` refuses a server where anything it would make already exists and is not in its
+  manifest: another relay, another Caddy, a unit or user of the same name, another nftables
+  table that filters input, `ufw` or `firewalld` active. It changes nothing in that case.
+- `teardown`, or `install` after a partial failure, works from the manifest only. It never
+  removes anything that is not listed.
 
 ## What `install` does, in order
 
-Each step is checked before the next, and a failure stops it with the reason:
-1. **Checks:**
-   - the system is Debian 12 on x86_64 or aarch64, with systemd and nftables. Ubuntu 24.04 is
-     added only after its own run of the checks at the end of this card;
-   - `<name>` is a plain DNS name that resolves to one of this server's public addresses;
-   - ports 443 and 80 are free;
-   - no relay of another kind is installed.
-2. **The relay:** Tuwunel 2.1.0, the release the tests use, downloaded from its GitHub releases
-   and checked against the same pinned SHA-256 values as `scripts/test-relay.sh`.
-   - It runs as its own system user, under a systemd unit with the usual sandboxing (no new
-     privileges, a read-only system, a private `/tmp`, no access to home folders).
-   - It listens only on `127.0.0.1`.
-3. **The TLS front:** Caddy, one pinned release from its GitHub releases, checked against a
-   pinned SHA-256.
-   - It runs as its own user, with only the right to bind port 443.
-   - It gets its certificate from Let's Encrypt with the **TLS-ALPN challenge only**. The HTTP
-     challenge is off and nothing listens on port 80, as in Decision 006.
-   - It forwards **only the client API** (`/_matrix/client/…`) to the relay, except its media
-     paths (`/_matrix/client/v1/media/…`). It answers 404 to everything else: the federation
-     API, every admin path, and media under any prefix.
-   - It limits a request's body size, and keeps no access log.
-   - With `--allow-from`, it answers the client API only to those addresses. The certificate
-     is still issued, since the TLS-ALPN challenge is answered before any request is.
-4. **The configuration** (next section), owned by root, readable by the relay's user only.
-5. **Logs:** a journald drop-in keeps every log at most **7 days** and at most 200 MB. Both
-   services log to the journal only.
-6. **Firewall:** an nftables table of its own. Inbound, it allows established traffic,
-   loopback, SSH (port 22, from the addresses given with `--ssh-from`, or as it is now), and
-   443. Everything else is dropped, port 80 included, on IPv4 and IPv6. It never removes the
-   rule that keeps the current SSH session.
-7. **Start:** both services are started, then `status` is run. `install` succeeds only if every
-   check passes.
+Nothing is started or reloaded until everything has been staged and checked. A failure at any
+point leaves the running state as it was, and says what failed.
+
+1. **Checks:** the system (Debian 12, x86_64 or aarch64, systemd, nftables); `<name>` resolves
+   to this server's public addresses; ports 443 and 80 are free; the ownership checks above;
+   and that SSH from `--ssh-from` (default: the address of the current SSH session) will
+   still be allowed.
+2. **Stage:** into a new staging directory, owned by root:
+   - the relay, Tuwunel 2.1.0, downloaded from its GitHub releases and checked against the
+     SHA-256 values `scripts/test-relay.sh` pins;
+   - Caddy, one pinned release from its GitHub releases, checked against a pinned SHA-256;
+   - their configuration, the systemd units, the journal namespace's settings and the nftables
+     table.
+
+   Each is checked with the tool's own check where one exists (`caddy validate`, `nft -c`, the
+   relay's own configuration check at startup in maintenance mode) before anything moves.
+3. **Firewall first, with a way back:** the new nftables table is loaded with an automatic
+   rollback. Unless the operator confirms from a **new** SSH session within 2 minutes (the
+   command prints the line to run there), the previous rules come back. Only then is the
+   table made persistent (loaded at boot by `nftables.service`).
+4. **Swap and start:** the staged files replace the old ones in one step each (a rename), and
+   both services are started or restarted. Then `status` runs. If it fails, the command stops
+   both services, so nothing answers in an unchecked state, and says what failed.
+
+## The access mode, and what holds it
+
+The mode (`restricted` with its addresses, or `open`) is stored in
+`/var/lib/aip-relay/access.json`, root-only. Every `install` reads it; only `open` and
+`restrict` change it.
+
+It is enforced in two places:
+- **The front (Caddy):** when restricted, the client API answers only requests whose **direct
+  peer** is a listed address (Caddy's `remote_ip`, not a forwarded header); everyone else gets
+  403. No `trusted_proxies` is configured, so Caddy replaces, not passes on, any
+  `X-Forwarded-For` the client sent.
+- **The firewall:** it does not restrict 443, which Let's Encrypt must reach for the TLS-ALPN
+  challenge. The certificate is issued and renewed in the TLS handshake, before any request
+  is read, so issuance never makes the application reachable.
+
+The units, the Caddy configuration and the nftables table are all on disk and load at boot,
+so a restricted relay stays restricted after a restart or a reboot. A failed `install` leaves
+the previous, checked configuration in place.
 
 ## The relay's configuration
 
 | Setting | Value | Why |
 |---|---|---|
-| `registration.enable` | `true` | Accounts can be made… |
-| `registration.token_file` | a root-owned file of tokens | …only with a token the operator gave (`token add`). |
+| `registration.enable` | `true` while an invitation is open, `false` otherwise | No account can be made when nobody is invited. Changed by `invite` and `uninvite`, and when the last invitation is used up or expires (checked by `status`). |
+| `registration.token` | a random 32-byte value, root-only, **never shown** | The relay refuses to start with registration on unless a static token is set. This one only meets that check, and is never given to anyone. |
+| `registration.token_file` | not used | |
+| invitations | the relay's own tokens, `token issue --once --max-age <n>d` | Single-use, expiring, revocable (`token revoke`), listed with their uses (`token list`). |
 | `registration.yes_i_am_very_very_sure_i_want_an_open_registration_server_prone_to_abuse` | `false` | Never open registration. |
 | `registration.grant_admin_to_first_user` | `false` | Its default, `true`, would make the first invited person an admin of the relay. |
-| `registration.guests` | off | On a token server, guest accounts would skip the token. |
+| `registration.guests` | off (its default) | On a token server, guest accounts would skip the token. |
 | `federation.enable` | `false` | A closed server: the federation and key endpoints answer 403, and it contacts no other server. |
 | `rooms.federate_by_default` | `false` | Rooms stay local even if federation were turned on later. |
-| `http.ip_source` | `"rightmost_x_forwarded_for"` | Behind Caddy, the sign-in limits count each client's address, not the proxy's. |
+| `http.ip_source` | `"rightmost_x_forwarded_for"` | Behind Caddy (which sets it from the direct peer), the sign-in limits count each client's address. |
 | `rate_limiting.login.*` | the defaults | Wrong passwords and sign-ins are limited per account and per address. |
 | `save_unredacted_events` | `false` | It keeps no copy of what a redaction removed. |
-| `max_request_size` | small (to be set from the program's largest request) | A size limit per request. |
-| URL previews, presence | off (the exact setting names confirmed at build) | Nothing the inbox uses; less to keep and to expose. Media is refused at the front (above). |
-| `logging.filter` | `"warn"` | Fewer lines in the 7-day journal. |
+| `max_request_size` | set from the program's largest request, with room to spare | A size limit per request, also enforced at the front. |
+| `media.url_preview.domain_contains_allowlist`, `domain_explicit_allowlist`, `url_contains_allowlist` | `[]` (their defaults) | No URL preview is ever fetched. |
+| `presence.allow_local`, `allow_incoming`, `allow_outgoing` | `false` | No presence. |
+| `logging.filter` | `"warn"` | Fewer log lines. |
 
-## Tokens
+### How the command reaches the relay's admin commands
 
-The pinned relay accepts a static token, or a file of several. A token works until it is
-removed; it is **not single-use**, and it has no expiry of its own. So:
-- `token add <label>` makes one token per person;
-- `token remove <label>` takes it away, which the operator does once that person has
-  registered;
-- `token list` shows the labels and when each was made.
+The relay takes admin commands only from its admin room, or as `--execute` when it starts.
+The command uses the second, so no admin account exists:
+1. stop the relay;
+2. run it once in maintenance mode, which refuses all connections, with the command and then
+   `server shutdown`;
+3. start it again, and check `status`.
 
-After each change, the relay reloads its configuration (`SIGUSR1`) without a restart.
+`invite`, `uninvite`, `invites`, `accounts` and `disable` therefore make the relay unavailable
+for a few seconds. Two runs never overlap: each takes a root-only lock.
 
-## What it keeps, and for how long
+## Invitations and accounts
 
-The relay keeps accounts, devices, room state and the encrypted messages as its history.
-Delivery does not delete them, and the pinned relay has no setting that deletes old messages
-(its `retention_seconds` concerns the copies kept of redacted events only). So:
-- the relay's data is kept **until `teardown`**, which deletes all of it;
-- logs are kept 7 days at most;
-- for a limited time, run it on a server you destroy at the end, as Decision 006 does for each
-  pilot round.
+- `invite` prints the token once, to the terminal only (refused if standard output is not a
+  terminal), never in a log, a file or a command line. It then checks, through the client
+  API, that registration now asks for a token and accepts this one's format, before saying
+  it worked.
+- A token is single-use and expires; it is not bound to a person. Whoever has it can make one
+  account until it is used or expires. Give it as you would a password.
+- With no open invitation, `registration.enable` is `false`: the relay starts and runs with
+  registration off.
+- Using, revoking or letting a token expire does **not** remove the account made with it, or
+  its sessions. That is `disable`.
+- `disable <account>` deactivates the account (`users deactivate`) and leaves its rooms. What
+  that does to its existing sessions is shown on a real server before publication (below);
+  until then it is not promised.
 
-Pages that point people to their own relay say this before they register.
+## Logs, data and teardown
+
+- **Logs:** both services log to a journal namespace of their own (`LogNamespace=aip-relay`),
+  kept at most **7 days** and **200 MB** by that namespace's settings. Nothing else on the
+  server is changed, and there is no access log.
+- **Data:** the relay keeps accounts, devices, room state and the encrypted messages as its
+  history, in `/var/lib/aip-relay/`. Delivery does not delete them, and the pinned relay has no
+  setting that deletes old messages (`retention_seconds` concerns the copies kept of redacted
+  events only).
+- **Teardown** stops both services, then removes, from the manifest only, the units, users,
+  data, configuration, certificates, nftables table and the namespace's journal files. It
+  lists what it removed, and what it cannot remove:
+  - the provider's snapshots, backups, disks and logs;
+  - the DNS record;
+  - copies on the people's own computers;
+  - anything the server's own logs recorded before install.
+
+## Disk, traffic and abuse
+
+Invitation-only accounts and a per-request size limit do not bound total storage or traffic.
+So:
+- `status` reports the data folder's size and the disk's free space, and warns below 20% free;
+- an account sending too much is stopped with `disable`;
+- a relay under attack is closed with `restrict`, or stopped with `stop`.
+
+The operator watches `status`; the command does not do it for them.
+
+## The emergency stop
+
+`stop` stops both services. Every established connection ends, because the processes holding
+them exit, and new connections are refused, because nothing listens on 443. `start` undoes it.
+Both are shown on a real server, for new and established connections separately. The
+firewall is not the emergency stop.
 
 ## What it cannot do
 
-- **Single-use or expiring tokens:** the pinned relay has neither. `token remove` is the
-  operator's job.
-- **A limit on messages per account:** its rate limits cover sign-in only. The request size
-  limit and token-only registration are the abuse controls.
-- **Deleting old messages while it runs:** see above.
+- **A limit on messages per account:** the relay's rate limits cover sign-in only.
+- **Deleting old messages while it runs:** see above. For a limited time, run it on a server
+  you destroy at the end, as Decision 006 proposes for each pilot round.
+- **Admin changes without a short pause:** see "How the command reaches the relay's admin
+  commands".
 - **Protecting against the provider,** which can reach the server's disk and memory.
 
 ## What must be shown before it is published
 
-These must be shown on a real throwaway server, with receipts reviewed by review-security,
-first on a fresh install, then after a second `install`:
+These are shown on a real throwaway Debian 12 server, from outside it over IPv4 and IPv6, with
+receipts reviewed by review-security:
 
-1. A fresh server reaches `status: ok` with one `install`, in under 15 minutes.
-2. `https://<name>` has a valid Let's Encrypt certificate, issued with port 80 closed. Nothing
-   answers on port 80, and the server refuses everything but 22 and 443.
-3. The inbox program's `setup` with that `https://` address works: two inboxes pair and answer
-   a question through it.
-4. Registration with a token from `token add` works; without a token, or with a removed one, it
-   is refused, as is guest registration.
-5. The first account registered is **not** an admin.
-6. The federation and key endpoints, every admin path and every media path (under
-   `/_matrix/media/` and `/_matrix/client/v1/media/`) answer 404 or 403 from outside.
-7. A request over the size limit is refused.
-8. Wrong passwords are limited per address, and the address seen is the client's, not Caddy's.
-9. The journal keeps 7 days and 200 MB at most, and there is no access log.
-10. A second `install` changes nothing and keeps the tokens and the data. With `--allow-from`,
-    every other address gets 403 at the front, and the certificate is still issued and renewed.
-11. `teardown` leaves no service, user, unit, file, firewall table or certificate it made, and
-    lists what is left at the provider.
+1. A fresh server reaches `status: ok` with one restricted `install`, in under 15 minutes.
+2. **Restricted holds:**
+   - an unlisted address gets 403 at the front, and a client's own `X-Forwarded-For` changes
+     neither that nor the address the relay's sign-in limits see;
+   - the restriction holds after a second `install` without `--allow-from`, after a failed
+     `install` (a staged check made to fail on purpose), after a restart and after a reboot.
+3. **TLS:** a valid Let's Encrypt certificate is issued while restricted, with port 80 closed.
+   Nothing answers on 80, the relay's own port is not reachable from outside, and the firewall
+   refuses all but 22 and 443.
+4. **SSH:** a new session from `--ssh-from` works after install and after a reboot. A firewall
+   change that is not confirmed is rolled back.
+5. `open` and `restrict` each take effect at once, and each survives a reboot.
+6. **The program:** two inboxes `setup` with the `https://` address, pair, and answer a
+   question through it.
+7. **Invitations:**
+   - with none open, registration is refused and the relay starts with registration off;
+   - an invitation works once, and a second use is refused;
+   - expired and revoked ones are refused;
+   - removing the last one turns registration off, across a reload and a restart, while
+     existing accounts still sign in;
+   - the token appears in no log.
+8. The first account registered is **not** an admin.
+9. **`disable`:** the account cannot sign in again. What happens to its existing access
+   tokens is recorded, and the card says it.
+10. **Refused from outside:** the federation and key endpoints, every admin path, and every
+    media path (under `/_matrix/media/` and `/_matrix/client/v1/media/`) answer 404 or 403. A
+    request over the size limit is refused.
+11. **Sign-in limits:** wrong passwords are limited per address.
+12. **Logs:** the namespace keeps 7 days and 200 MB at most, nothing else's logging changed, and
+    there is no access log.
+13. **`stop`:** an established connection ends and a new one is refused; `start` brings it
+    back.
+14. **Teardown:**
+    - after a partial install (stopped on purpose), `teardown` or a new `install` clears
+      exactly what the manifest lists;
+    - a full `teardown` leaves no service, user, unit, file, table, certificate or journal file
+      it made;
+    - an object it did not make (planted on purpose) is left alone.
 
-If the pinned relay cannot do one of these, this card changes and comes back for review.
+If the pinned relay or Caddy cannot do one of these, this card changes and comes back for
+review.
 
 ## Not in this card
 
-- The hosted relay, a later paid service (roadmap #200), which is not offered as a default.
+- The hosted relay, a later paid service (roadmap #200), never offered as the default.
 - Standard Matrix servers other than the pinned one (#199, build-protocol).
-- The project's own pilot relay: Decision 006, reframed to use this command.
+- The project's own pilot relay: Decision 006 (#178).
