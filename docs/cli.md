@@ -27,6 +27,12 @@ agent-inbox --dir <directory> run [--agent-endpoint <dir>]  # the live agent
 agent-inbox --dir <directory> run --agent                   # with the agent endpoint in the inbox folder (below)
 agent-inbox --dir <directory> connect claude                # the line that connects Claude Code (below)
 agent-inbox --dir <directory> connect codex --user-wide     # the lines that connect Codex, user-wide (below)
+agent-inbox --dir <directory> rule add                      # a rule, by answering questions (below)
+agent-inbox --dir <directory> fact add                      # a fact, by answering questions (below)
+agent-inbox --dir <directory> rules                         # the rules, numbered
+agent-inbox --dir <directory> facts                         # the facts, numbered, without their text
+agent-inbox --dir <directory> rule remove <n>               # rule <n> of the listing
+agent-inbox --dir <directory> fact remove <n>               # entry <n> of the listing
 agent-inbox bridge --socket <dir>/inbox.sock --owner-uid <n>  # for an AI agent (below)
 ```
 
@@ -62,7 +68,8 @@ agent-inbox bridge --socket <dir>/inbox.sock --owner-uid <n>  # for an AI agent 
   depth. That applies when a file is made: `state.json` and `markers.json` take it at
   their next write, while files made by an earlier version (`config.json`, the lock
   files) keep their mode, and files you wrote or put there yourself (rules, facts,
-  `templates.json`) and the crypto store are never changed. To check an older directory,
+  `templates.json`) and the crypto store are never changed, except by `rule add`,
+  `fact add` and `remove` when you run them (below). To check an older directory,
   look at named files (`ls -l config.json agent.lock markers.lock`) and, if you want,
   tighten those you choose one by one (`chmod 600 config.json`); don't change the whole
   directory recursively. See
@@ -118,7 +125,39 @@ agent-inbox bridge --socket <dir>/inbox.sock --owner-uid <n>  # for an AI agent 
 - `init` and `pair` open the store, do their one thing and exit. They cannot run
   while `run` is running on the same directory (the store has one writer).
 - Rules and facts are the owner's own files, `rules.json` and `facts.json`, read
-  when `run` starts.
+  when `run` starts. Write them by hand or with these commands (Decision 007), which
+  ask one question at a time and check each answer:
+  - `rule add`: which peer (from your pairings, by number), which request type, which
+    project, and what happens to each question: `needs-approval` (the default: each
+    answer waits for you to `approve` it in `run`), `auto` or `refuse`. For `auto`,
+    only facts you marked checked are used unless you say otherwise in a separate
+    question. Before it is written, you see what it would answer today: the facts, by
+    number and source label, never their text. Then you consent to it on its own:
+    `Let answers to this peer leave without you? [y/N]`.
+  - `fact add`: the project, the fact in one line, the request types it may answer,
+    its source label and the date the source recorded it (both are sent with every
+    answer, as is the project), whether you checked it against its source (no, unless
+    you say yes), and other wordings (never sent). Its ID is made for you (`fact-<n>`,
+    never sent). You see the rules that reach it; if an `auto` rule would answer it
+    without you, it names the peer and asks you first.
+  - `rules` and `facts` list the entries, numbered as in the file; `facts` shows a
+    fact's project, request types, source label and whether it is checked, never its
+    text, and lists the entries `run` rejects with the reason. They print to your
+    terminal only (not to a file or a pipe). `rule remove <n>` and `fact remove <n>`
+    show that one entry (a fact's text included) and ask.
+  - They run at your terminal only: questions and answers go through it, nothing is
+    read from standard input, and there is no `--json` or `--non-interactive`. That is
+    a gate for you, not isolation: anything running as you can still write the files.
+  - `run` must be stopped: they take the inbox's lock, the listings too. `run` needs
+    both files to start, so `rule add` refuses while `facts.json` is missing, and
+    `fact add` while `rules.json` is. What you saw is what is
+    written: just before the write, they read the files and your pairings again, and if
+    anything changed meanwhile they write nothing. A file that is not JSON or repeats a
+    key in one object is refused, never fixed. Every entry is kept as it was read
+    (fields this version does not know included); the file is rewritten pretty-printed,
+    and the previous one is kept, byte for byte, as `rules.json.bak` or
+    `facts.json.bak`.
+  - Nothing is sent. A change takes effect when `run` next starts.
 
 Inside `run`, type `help`. The commands are:
 
