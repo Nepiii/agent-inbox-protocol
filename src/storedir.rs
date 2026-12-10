@@ -45,13 +45,44 @@ pub(crate) struct Prepared {
     pub had_keys: bool,
 }
 
+/// Why a store directory was refused.
+#[derive(Debug)]
+pub(crate) enum Refusal {
+    /// The directory, its contents or its ancestry failed a check.
+    Unsafe(String),
+    /// Everything passed but one entry: the agent endpoint's own socket in the inbox
+    /// (`agent/inbox.sock`, a socket of the current user's), which `run --agent` keeps
+    /// there while it runs. Refused all the same; `dir` is the checked path, so that the
+    /// caller can tell whether `run` holds the inbox before choosing what to say (#189).
+    EndpointSocket { dir: PathBuf, why: String },
+}
+
+impl Refusal {
+    pub(crate) fn text(self) -> String {
+        match self {
+            Refusal::Unsafe(why) | Refusal::EndpointSocket { why, .. } => why,
+        }
+    }
+}
+
 /// Makes sure `dir` may be used as a store and exists. The error text names paths and
 /// modes only.
 #[cfg(unix)]
 pub(crate) fn prepare(dir: &Path) -> Result<Prepared, String> {
+    prepare_noting(dir).map_err(Refusal::text)
+}
+
+/// [`prepare`], telling the agent endpoint's own socket apart from every other refusal.
+#[cfg(unix)]
+pub(crate) fn prepare_noting(dir: &Path) -> Result<Prepared, Refusal> {
     // SAFETY: `geteuid` has no preconditions and cannot fail.
     let me = unsafe { libc::geteuid() };
-    prepare_as(dir, me, &|_, meta| meta.uid())
+    prepare_as_noting(dir, me, &|_, meta| meta.uid())
+}
+
+#[cfg(not(unix))]
+pub(crate) fn prepare_noting(dir: &Path) -> Result<Prepared, Refusal> {
+    prepare(dir).map_err(Refusal::Unsafe)
 }
 
 #[cfg(not(unix))]
@@ -70,53 +101,72 @@ pub(crate) fn prepare(dir: &Path) -> Result<Prepared, String> {
 type OwnerOf<'a> = &'a dyn Fn(&Path, &std::fs::Metadata) -> u32;
 
 #[cfg(unix)]
+#[allow(dead_code)] // used by the tests
 fn prepare_as(dir: &Path, me: u32, owner_of: OwnerOf<'_>) -> Result<Prepared, String> {
+    prepare_as_noting(dir, me, owner_of).map_err(Refusal::text)
+}
+
+#[cfg(unix)]
+fn prepare_as_noting(dir: &Path, me: u32, owner_of: OwnerOf<'_>) -> Result<Prepared, Refusal> {
+    prepare_steps(dir, me, owner_of)
+}
+
+#[cfg(unix)]
+fn prepare_steps(dir: &Path, me: u32, owner_of: OwnerOf<'_>) -> Result<Prepared, Refusal> {
+    let unsafe_ = Refusal::Unsafe;
     let shown = |path: &Path, e: std::io::Error| format!("{}: {e}", path.display());
 
     // 1. No aliases.
-    let absolute = std::path::absolute(dir).map_err(|e| shown(dir, e))?;
+    let absolute = std::path::absolute(dir).map_err(|e| unsafe_(shown(dir, e)))?;
     if absolute
         .components()
         .any(|c| matches!(c, std::path::Component::ParentDir))
     {
-        return Err(format!(
+        return Err(unsafe_(format!(
             "{}: a store path must not contain ..",
             dir.display()
-        ));
+        )));
     }
     let existing = absolute
         .ancestors()
         .find(|p| std::fs::symlink_metadata(p).is_ok())
-        .ok_or_else(|| format!("{}: nothing of this path exists", dir.display()))?
+        .ok_or_else(|| unsafe_(format!("{}: nothing of this path exists", dir.display())))?
         .to_owned();
-    let resolved = existing.canonicalize().map_err(|e| shown(&existing, e))?;
+    let resolved = existing
+        .canonicalize()
+        .map_err(|e| unsafe_(shown(&existing, e)))?;
     if resolved != existing {
-        return Err(format!(
+        return Err(unsafe_(format!(
             "{} is reached through a link; give the store's real path",
             existing.display()
-        ));
+        )));
     }
 
     // 2. What exists of the path, and what is above it, before anything is created.
     if existing != absolute {
-        let meta = std::fs::symlink_metadata(&existing).map_err(|e| shown(&existing, e))?;
+        let meta = std::fs::symlink_metadata(&existing)
+            .map_err(|e| unsafe_(shown(&existing, e)))?;
         if !meta.is_dir() {
-            return Err(format!("{} is not a directory", existing.display()));
+            return Err(unsafe_(format!("{} is not a directory", existing.display())));
         }
         let mut chain = vec![(existing.clone(), owner_of(&existing, &meta), meta.mode())];
-        chain.extend(above(&existing, owner_of)?);
-        check_above(&chain, me)?;
+        chain.extend(above(&existing, owner_of).map_err(unsafe_)?);
+        check_above(&chain, me).map_err(unsafe_)?;
         // 3. Created for the owner only. Each new directory is the owner's, so the
         // chain stays safe as it grows.
         std::fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
             .create(&absolute)
-            .map_err(|e| shown(&absolute, e))?;
+            .map_err(|e| unsafe_(shown(&absolute, e)))?;
     }
 
-    // 4. The store directory and what is in it, and what is above it.
-    check(&absolute, me, owner_of)?;
+    // 4. The store directory and what is in it, and what is above it. The agent
+    // endpoint's own socket is the one entry reported apart, and only once everything
+    // else, the ancestry included, has passed.
+    if let Some(why) = check_noting(&absolute, me, owner_of).map_err(unsafe_)? {
+        return Err(Refusal::EndpointSocket { dir: absolute, why });
+    }
 
     // 5. The library's directory, last.
     let crypto = absolute.join("crypto");
@@ -125,7 +175,7 @@ fn prepare_as(dir: &Path, me: u32, owner_of: OwnerOf<'_>) -> Result<Prepared, St
         std::fs::DirBuilder::new()
             .mode(0o700)
             .create(&crypto)
-            .map_err(|e| shown(&crypto, e))?;
+            .map_err(|e| unsafe_(shown(&crypto, e)))?;
     }
     Ok(Prepared {
         dir: absolute,
@@ -411,8 +461,19 @@ fn above(path: &Path, owner_of: OwnerOf<'_>) -> Result<Vec<(PathBuf, u32, u32)>,
 
 /// `dir` must be an alias-free absolute path.
 #[cfg(unix)]
+#[allow(dead_code)] // used by the tests
 fn check(dir: &Path, me: u32, owner_of: OwnerOf<'_>) -> Result<(), String> {
-    check_listed(dir, me, owner_of, &|folder: &Path| {
+    match check_noting(dir, me, owner_of)? {
+        None => Ok(()),
+        Some(why) => Err(why),
+    }
+}
+
+/// [`check`], except that the agent endpoint's own socket is returned as `Ok(Some(why))`
+/// once everything else has passed, instead of as an error.
+#[cfg(unix)]
+fn check_noting(dir: &Path, me: u32, owner_of: OwnerOf<'_>) -> Result<Option<String>, String> {
+    check_listed_noting(dir, me, owner_of, &|folder: &Path| {
         std::fs::read_dir(folder)
             .map_err(|e| format!("{}: {e}", folder.display()))?
             .map(|entry| entry.map(|e| e.path()).map_err(|e| e.to_string()))
@@ -426,12 +487,32 @@ fn check(dir: &Path, me: u32, owner_of: OwnerOf<'_>) -> Result<(), String> {
 type Listing<'a> = &'a dyn Fn(&Path) -> Result<Vec<PathBuf>, String>;
 
 #[cfg(unix)]
+#[allow(dead_code)] // used by the tests
 fn check_listed(
     dir: &Path,
     me: u32,
     owner_of: OwnerOf<'_>,
     list: Listing<'_>,
 ) -> Result<(), String> {
+    match check_listed_noting(dir, me, owner_of, list)? {
+        None => Ok(()),
+        Some(why) => Err(why),
+    }
+}
+
+#[cfg(unix)]
+fn check_listed_noting(
+    dir: &Path,
+    me: u32,
+    owner_of: OwnerOf<'_>,
+    list: Listing<'_>,
+) -> Result<Option<String>, String> {
+    use std::os::unix::fs::FileTypeExt;
+    // run --agent's own socket, when its endpoint is in the inbox folder (#189).
+    let endpoint_socket = dir
+        .join(crate::cli::AGENT_DIR)
+        .join(crate::endpoint::SOCKET_NAME);
+    let mut endpoint_seen = None;
     let stat = |path: &Path| {
         std::fs::symlink_metadata(path).map_err(|e| format!("{}: {e}", path.display()))
     };
@@ -468,10 +549,19 @@ fn check_listed(
                 Ok(meta) => meta,
             };
             if owner_of(&path, &meta) != me || !(meta.is_file() || meta.is_dir()) {
-                return Err(format!(
+                let why = format!(
                     "{} was not made by the current user, or is not a plain file or directory",
                     path.display()
-                ));
+                );
+                if path == endpoint_socket
+                    && owner_of(&path, &meta) == me
+                    && meta.file_type().is_socket()
+                {
+                    // Noted, and refused only once everything else has passed.
+                    endpoint_seen = Some(why);
+                    continue;
+                }
+                return Err(why);
             }
             // A second name for a file can be anywhere on the same file system, outside
             // the checked tree, and whoever reaches it there can change the file. A
@@ -489,7 +579,8 @@ fn check_listed(
         }
     }
 
-    check_above(&above(dir, owner_of)?, me)
+    check_above(&above(dir, owner_of)?, me)?;
+    Ok(endpoint_seen)
 }
 
 /// `chain` lists directories nearest first, as (path, owner, mode).

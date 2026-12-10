@@ -500,11 +500,12 @@ pub struct Claimed {
     lock: std::fs::File,
 }
 
-/// Whether another process holds the lock of the inbox at `dir`, which has just failed
-/// the store directory's check. Used only to choose the reason for refusing, never to go
-/// on: the lock file is opened read-only, without following a link and without blocking,
-/// and counts only as a regular file of the current user's; the lock is tried, and
-/// released at once if it was free.
+/// Whether another process holds the lock of the inbox at `dir`: a path the store check
+/// passed in full except for run --agent's own socket. Used only to choose the reason for
+/// refusing, never to go on. The lock file was checked by that walk as a plain file of the
+/// current user's; it is still opened read-only, without following a link and without
+/// blocking, and counts only as such a file. The lock is tried, and released at once if it
+/// was free.
 #[cfg(unix)]
 fn held_elsewhere(dir: &Path) -> bool {
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
@@ -543,14 +544,24 @@ impl Claimed {
         if !create && !exists {
             return Err(AgentError::NoStore);
         }
-        let crate::storedir::Prepared { dir, had_keys } = match crate::storedir::prepare(dir) {
-            Ok(prepared) => prepared,
-            // Refused either way. Only the reason given changes: while another process
-            // holds the inbox's lock, what it put there (run --agent's socket) is not
-            // what the person needs to hear about (#189).
-            Err(_) if held_elsewhere(dir) => return Err(AgentError::StoreBusy),
-            Err(why) => return Err(AgentError::StoreUnsafe(why)),
-        };
+        let crate::storedir::Prepared { dir, had_keys } =
+            match crate::storedir::prepare_noting(dir) {
+                Ok(prepared) => prepared,
+                Err(crate::storedir::Refusal::Unsafe(why)) => {
+                    return Err(AgentError::StoreUnsafe(why))
+                }
+                // Refused either way. Everything but run --agent's own socket passed, the
+                // ancestry included, and `checked` is the checked path: while another
+                // process holds the inbox's lock there, that is what the person needs to
+                // hear (#189).
+                Err(crate::storedir::Refusal::EndpointSocket { dir: checked, why }) => {
+                    return Err(if held_elsewhere(&checked) {
+                        AgentError::StoreBusy
+                    } else {
+                        AgentError::StoreUnsafe(why)
+                    });
+                }
+            };
         // One writer per store: a second agent on the same directory could admit a
         // message the first already admitted (T4), so it is refused outright.
         let lock = crate::ownerfile::lock(&dir.join("agent.lock")).map_err(state_err)?;
@@ -3093,11 +3104,43 @@ mod tests {
             "{busy}"
         );
 
-        // A link in the lock's place, to a held lock elsewhere: not followed.
+        // Held, but the inbox reached through a directory alias: the link refusal, and no
+        // look at the lock through the alias.
+        let alias = dir.with_extension("alias");
+        let _ = std::fs::remove_file(&alias);
+        std::os::unix::fs::symlink(&dir, &alias).unwrap();
+        assert!(matches!(
+            super::Claimed::new(&alias, false),
+            Err(super::AgentError::StoreUnsafe(why)) if why.contains("through a link")
+        ));
+        std::fs::remove_file(&alias).unwrap();
+        // Held, with unrelated unsafe contents as well: their own refusal, not in use.
+        let other = std::os::unix::net::UnixListener::bind(dir.join("other.sock")).unwrap();
+        assert!(matches!(
+            super::Claimed::new(&dir, false),
+            Err(super::AgentError::StoreUnsafe(why)) if why.contains("other.sock")
+        ));
+        drop(other);
+        std::fs::remove_file(dir.join("other.sock")).unwrap();
+        // Held, with a socket of the endpoint's name in another folder: refused as before.
+        std::fs::create_dir(dir.join("elsewhere")).unwrap();
+        std::fs::set_permissions(dir.join("elsewhere"), std::fs::Permissions::from_mode(0o700))
+            .unwrap();
+        let misplaced =
+            std::os::unix::net::UnixListener::bind(dir.join("elsewhere/inbox.sock")).unwrap();
+        assert!(matches!(
+            super::Claimed::new(&dir, false),
+            Err(super::AgentError::StoreUnsafe(why)) if why.contains("elsewhere")
+        ));
+        drop(misplaced);
+        std::fs::remove_dir_all(dir.join("elsewhere")).unwrap();
+
+        // A link in the lock's place, to a held lock elsewhere: refused by the walk, not
+        // followed.
         let elsewhere = dir.with_extension("lock");
         std::fs::write(&elsewhere, b"").unwrap();
-        let other = std::fs::File::open(&elsewhere).unwrap();
-        other.try_lock().unwrap();
+        let other_lock = std::fs::File::open(&elsewhere).unwrap();
+        other_lock.try_lock().unwrap();
         drop(run);
         std::fs::remove_file(dir.join("agent.lock")).unwrap();
         std::os::unix::fs::symlink(&elsewhere, dir.join("agent.lock")).unwrap();
@@ -3106,7 +3149,7 @@ mod tests {
             super::Claimed::new(&dir, false),
             Err(super::AgentError::StoreUnsafe(_))
         ));
-        drop(other);
+        drop(other_lock);
         std::fs::remove_file(&elsewhere).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
     }
