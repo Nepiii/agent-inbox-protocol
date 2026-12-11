@@ -135,10 +135,13 @@ From here to the end, everything is typed at the `inbox>` prompt, in this one wi
   invitation is asked before the name and the passphrase, not after them. It is kept only in
   memory and sent only if this relay's registration asks for one, since `setup` cannot know
   that earlier. A relay that wanted one and got none stops `setup` with
-  `[invitation-refused] This relay needs a relay invitation. Ask its operator for one, then run setup again.`
-  The folder is not asked (the suggested folder is used, and `--dir` chooses another). If an
-  inbox is already there, `setup` makes nothing and says
-  `You already have an inbox here. Opening it.` before asking for its passphrase; `setup` ends by opening the inbox in the same
+  `[registration-closed] This relay needs a relay invitation. Ask its operator for one, then run setup again.`
+  The folder is not asked (the suggested folder is used, and `--dir` chooses another). If a
+  finished inbox is already there, `setup` makes nothing and says
+  `You already have an inbox here. Opening it.` before asking for its passphrase. If an earlier
+  `setup` stopped after making keys, its files are kept and never deleted, and `setup` says
+  `A setup that did not finish left files in ~/agent-inbox. They are kept.` then asks
+  `Where should your new inbox keep its files?`, the one case where the folder is asked; `setup` ends by opening the inbox in the same
   terminal, where today a person opens a second terminal and runs `run`.
 - "Relay invitation" is always said in full, so that it is not taken for the contact's
   `invite` of step 3.
