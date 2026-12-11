@@ -1396,3 +1396,216 @@ fn a_front_that_refuses_this_address_is_said_to_refuse_it() {
         assert!(!Path::new(&folder).join("config.json").exists(), "{case}");
     }
 }
+
+/// Runs the program on a pseudo-terminal with these variables: when it asks for a pasted
+/// block, `paste` is written in one go (as a terminal paste arrives); when it asks
+/// `[y/N]`, `answer` is typed. Returns the screen and the exit code (-1 if it had to be
+/// stopped).
+fn pasting_on_terminal(
+    args: &[&str],
+    env: &[(&str, &str)],
+    paste: &str,
+    answer: &str,
+) -> (String, i32) {
+    let helper = r#"
+import os, pty, select, sys, time
+paste, answer = sys.argv[1].encode(), sys.argv[2].encode()
+args = sys.argv[3:]
+pid, fd = pty.fork()
+if pid == 0:
+    os.execv(args[0], args)
+seen, pasted, answered, status = b"", False, False, None
+end = time.monotonic() + 30
+while time.monotonic() < end:
+    r, _, _ = select.select([fd], [], [], 0.2)
+    if r:
+        try:
+            chunk = os.read(fd, 4096)
+        except OSError:
+            break
+        if not chunk:
+            break
+        seen += chunk
+        if not pasted and b"to the line AIP1-END:" in seen:
+            time.sleep(0.2)
+            os.write(fd, paste)
+            pasted = True
+        if pasted and not answered and b"[y/N]" in seen:
+            time.sleep(0.2)
+            os.write(fd, answer + b"\n")
+            answered = True
+    done, st = os.waitpid(pid, os.WNOHANG)
+    if done:
+        status = st
+        break
+grace = time.monotonic() + 3
+while status is None and time.monotonic() < grace:
+    done, st = os.waitpid(pid, os.WNOHANG)
+    if done:
+        status = st
+    else:
+        time.sleep(0.05)
+while True:
+    r, _, _ = select.select([fd], [], [], 0.2)
+    if not r:
+        break
+    try:
+        chunk = os.read(fd, 4096)
+    except OSError:
+        break
+    if not chunk:
+        break
+    seen += chunk
+if status is None:
+    try:
+        os.kill(pid, 9)
+    except ProcessLookupError:
+        pass
+    os.waitpid(pid, 0)
+    code = -1
+else:
+    code = os.waitstatus_to_exitcode(status)
+sys.stdout.write(seen.decode("utf-8", "replace"))
+sys.stdout.write("\nEXIT %d\n" % code)
+"#;
+    let program = env!("CARGO_BIN_EXE_agent-inbox");
+    let mut all = vec!["-I", "-c", helper, paste, answer, program];
+    all.extend_from_slice(args);
+    let out = Command::new("python3")
+        .args(&all)
+        .env_remove("AGENT_INBOX_STORE_PASSPHRASE")
+        .env_remove("AGENT_INBOX_ACCOUNT_PASSWORD")
+        .envs(env.iter().copied())
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    let code = text
+        .rsplit("EXIT ")
+        .next()
+        .and_then(|c| c.trim().parse().ok())
+        .unwrap_or(-2);
+    (text, code)
+}
+
+/// The block in a screen: from its opening line to `AIP1-END`, as printed.
+fn block_in(screen: &str, header: &str) -> String {
+    let start = screen
+        .find(header)
+        .unwrap_or_else(|| panic!("no {header} in {screen}"));
+    let end = screen[start..].find("AIP1-END").unwrap() + start + "AIP1-END".len();
+    screen[start..end].replace('\r', "")
+}
+
+/// Decision 011, A: pairing with blocks pasted at a terminal, as two people would through
+/// a chat, with the two codes compared as for files. And what must not happen: text
+/// pasted after a block refuses it, and cannot answer the question about the code.
+#[test]
+fn pairing_by_pasted_blocks() {
+    let relay = &relay().base;
+    let id = std::process::id();
+    let (a, b, c) = (dir("text-a"), dir("text-b"), dir("text-c"));
+    let (sa, sb, sc) = (secrets("text-a"), secrets("text-b"), secrets("text-c"));
+    for (d, user, s) in [(&a, "texta", &sa), (&b, "textb", &sb), (&c, "textc", &sc)] {
+        let r = run(
+            &[
+                "--json",
+                "--non-interactive",
+                "--dir",
+                d,
+                "init",
+                "--relay",
+                relay,
+                "--user",
+                &format!("{user}{id}"),
+            ],
+            &env_of(s),
+            "",
+        );
+        assert_eq!(r.code, 0, "{}", r.stderr);
+    }
+
+    // Alice's invite, as a block on standard output, its code on standard error.
+    let r = run(&["--dir", &a, "pair", "invite", "--text"], &env_of(&sa), "");
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    let invite = block_in(&r.stdout, "AIP1-INVITE");
+    assert!(r.stderr.contains("not in the chat"), "{}", r.stderr);
+    let invite_code: String = r.stderr.lines().last().unwrap().trim().to_owned();
+
+    // --text reads only a terminal: from a pipe it is refused, before anything is read.
+    let r = run(
+        &["--dir", &c, "pair", "accept", "--text"],
+        &env_of(&sc),
+        &invite,
+    );
+    assert_ne!(r.code, 0, "{}", r.stdout);
+    assert!(r.stderr.contains("pasted at a terminal"), "{}", r.stderr);
+
+    // Text pasted after the block: refused as a whole, and the "y" answers nothing.
+    let (screen, code) = pasting_on_terminal(
+        &["--dir", &c, "pair", "accept", "--text"],
+        &env_of(&sc),
+        &format!("{invite}\ny\n"),
+        "y",
+    );
+    assert_ne!(code, 0, "{screen}");
+    assert!(screen.contains("that is not an invite block"), "{screen}");
+    assert!(!screen.contains("[y/N]"), "{screen}");
+    assert!(!screen.contains("pair: accepted"), "{screen}");
+    // A second block after the first: the same.
+    let (screen, code) = pasting_on_terminal(
+        &["--dir", &c, "pair", "accept", "--text"],
+        &env_of(&sc),
+        &format!("{invite}\n{invite}\n"),
+        "y",
+    );
+    assert_ne!(code, 0, "{screen}");
+    assert!(!screen.contains("[y/N]"), "{screen}");
+
+    // Bob pastes it, wrapped as a chat app may (another width, line ends with \r\n);
+    // the code he is shown is Alice's, and his yes accepts.
+    let wrapped: String = {
+        let lines: Vec<&str> = invite.lines().collect();
+        let body: String = lines[1..lines.len() - 1].concat();
+        let chunks: Vec<String> = body
+            .as_bytes()
+            .chunks(37)
+            .map(|c| String::from_utf8(c.to_vec()).unwrap())
+            .collect();
+        format!("AIP1-INVITE\r\n{}\r\nAIP1-END\r\n", chunks.join(" \r\n"))
+    };
+    let (screen, code) = pasting_on_terminal(
+        &["--dir", &b, "pair", "accept", "--text"],
+        &env_of(&sb),
+        &wrapped,
+        "y",
+    );
+    assert_eq!(code, 0, "{screen}");
+    assert!(screen.contains(&invite_code), "{invite_code} / {screen}");
+    assert!(screen.contains("pair: accepted"), "{screen}");
+    let acceptance = block_in(&screen, "AIP1-ACCEPTANCE");
+
+    // Alice pastes Bob's block back; her yes pairs them.
+    let (screen, code) = pasting_on_terminal(
+        &["--dir", &a, "pair", "confirm", "--text"],
+        &env_of(&sa),
+        &format!("{acceptance}\n"),
+        "y",
+    );
+    assert_eq!(code, 0, "{screen}");
+    assert!(screen.contains("pair: paired with"), "{screen}");
+    assert!(screen.contains("(code matched)"), "{screen}");
+
+    // The other kind's block is refused before any question.
+    let (screen, code) = pasting_on_terminal(
+        &["--dir", &c, "pair", "confirm", "--text"],
+        &env_of(&sc),
+        &format!("{invite}\n"),
+        "y",
+    );
+    assert_ne!(code, 0, "{screen}");
+    assert!(
+        screen.contains("it is an invite, not an acceptance"),
+        "{screen}"
+    );
+    assert!(!screen.contains("[y/N]"), "{screen}");
+}

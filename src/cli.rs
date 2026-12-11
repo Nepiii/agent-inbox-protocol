@@ -302,6 +302,112 @@ fn fail<T>(text: impl Into<String>) -> Result<T, Failure> {
     Err(Failure::refused(text))
 }
 
+/// `--text` (Decision 011, A) is for a person at a terminal, who pastes a block or gets one
+/// to paste: not with `--json` or `--non-interactive`, and not with a file in or out.
+fn pasted_text(text: bool, mode: Mode, out: bool, file_in: bool) -> Result<bool, Failure> {
+    if !text {
+        return Ok(false);
+    }
+    if mode.json || mode.non_interactive {
+        return fail("--text is for a person at a terminal; scripts give the file, or its bytes on standard input");
+    }
+    if out || file_in {
+        return fail("--text is instead of a file: give --text, or a file, not both");
+    }
+    Ok(true)
+}
+
+/// Reads a pasted block (Decision 011, A) from `fd`, a terminal: everything up to the line
+/// `AIP1-END`, and then everything else that arrives until the input has been quiet for
+/// `quiet`, so that the whole paste is seen. It must be exactly one block of `kind`
+/// ([`crate::pairtext::decode`]): a second block or any text after it refuses it. What was
+/// read is never left for a later question: [`discard_pending_input`] runs after this.
+#[cfg(unix)]
+pub fn read_pasted_block(
+    kind: crate::pairfile::Kind,
+    fd: std::os::fd::RawFd,
+    quiet: std::time::Duration,
+) -> Result<Vec<u8>, Failure> {
+    let refused = |why: String| {
+        Failure::refused(format!("that is not an {} block: {why}", kind.word()))
+            .code("pairing-file-invalid")
+    };
+    let mut text: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let read = |chunk: &mut [u8]| -> std::io::Result<usize> {
+        // SAFETY: `chunk` is a valid, writable buffer of its length.
+        let n = unsafe { libc::read(fd, chunk.as_mut_ptr().cast(), chunk.len()) };
+        if n < 0 {
+            Err(std::io::Error::last_os_error())
+        } else {
+            Ok(n as usize)
+        }
+    };
+    let ended = |text: &[u8]| {
+        String::from_utf8_lossy(text)
+            .split(['\n', '\r'])
+            .any(crate::pairtext::is_end)
+    };
+    // Up to the end line (or the end of input).
+    while !ended(&text) {
+        let n = read(&mut chunk).map_err(|e| refused(format!("it could not be read ({e})")))?;
+        if n == 0 {
+            break;
+        }
+        text.extend_from_slice(&chunk[..n]);
+        if text.len() > crate::pairtext::MAX_TEXT {
+            return Err(refused(format!(
+                "it is longer than {} bytes",
+                crate::pairtext::MAX_TEXT
+            )));
+        }
+    }
+    // Then the rest of the paste, until the input is quiet.
+    loop {
+        let mut poll = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let wait = i32::try_from(quiet.as_millis()).unwrap_or(i32::MAX);
+        // SAFETY: one valid pollfd.
+        let ready = unsafe { libc::poll(&mut poll, 1, wait) };
+        if ready <= 0 || poll.revents & libc::POLLIN == 0 {
+            break;
+        }
+        let n = read(&mut chunk).map_err(|e| refused(format!("it could not be read ({e})")))?;
+        if n == 0 {
+            break;
+        }
+        text.extend_from_slice(&chunk[..n]);
+        if text.len() > crate::pairtext::MAX_TEXT {
+            return Err(refused(format!(
+                "it is longer than {} bytes",
+                crate::pairtext::MAX_TEXT
+            )));
+        }
+    }
+    crate::pairtext::decode(kind, &text).map_err(refused)
+}
+
+/// Discards whatever input is waiting on `fd` and on the owner's terminal, so that nothing
+/// pasted can answer the next question.
+#[cfg(unix)]
+pub fn discard_pending_input(fd: std::os::fd::RawFd) {
+    // SAFETY: tcflush only discards queued input on a descriptor; errors are ignored
+    // (not a terminal).
+    unsafe {
+        libc::tcflush(fd, libc::TCIFLUSH);
+    }
+    if let Ok(tty) = std::fs::File::open("/dev/tty") {
+        use std::os::fd::AsRawFd;
+        // SAFETY: as above, on the terminal just opened.
+        unsafe {
+            libc::tcflush(tty.as_raw_fd(), libc::TCIFLUSH);
+        }
+    }
+}
+
 // ---- secrets ----------------------------------------------------------------------------
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -4440,6 +4546,9 @@ For scripts and agent harnesses:
   terminal (--json, --non-interactive), give them --code <25 digits> (the code the
   sender gave over a channel that authenticates them) or --trust-channel (the file's
   own channel does; nothing is compared).
+  With --text, pair invite and pair accept print a block to paste into a chat instead
+  of a file, and pair accept and pair confirm take such a block pasted at the terminal;
+  the codes are compared on a call exactly as for a file.
   A secret manager may put the two secrets into this process's environment as
   AGENT_INBOX_STORE_PASSPHRASE and AGENT_INBOX_ACCOUNT_PASSWORD, and a relay operator's
   invitation, when the relay asks for one, as AGENT_INBOX_REGISTRATION_TOKEN. They are
@@ -4564,6 +4673,7 @@ pub const COMMANDS: &[CliCommand] = &[
         options: &[
             CliOption { flag: "--minutes", value: Some("<n>"), required: false, endpoint_only: false },
             CliOption { flag: "--out", value: Some("<file>"), required: false, endpoint_only: false },
+            CliOption { flag: "--text", value: None, required: false, endpoint_only: false },
         ],
         modes: true,
         stdin: None,
@@ -4579,6 +4689,7 @@ pub const COMMANDS: &[CliCommand] = &[
             CliOption { flag: "--out", value: Some("<file>"), required: false, endpoint_only: false },
             CliOption { flag: "--code", value: Some("<25 digits>"), required: false, endpoint_only: false },
             CliOption { flag: "--trust-channel", value: None, required: false, endpoint_only: false },
+            CliOption { flag: "--text", value: None, required: false, endpoint_only: false },
         ],
         modes: true,
         stdin: Some(
@@ -4595,6 +4706,7 @@ pub const COMMANDS: &[CliCommand] = &[
         options: &[
             CliOption { flag: "--code", value: Some("<25 digits>"), required: false, endpoint_only: false },
             CliOption { flag: "--trust-channel", value: None, required: false, endpoint_only: false },
+            CliOption { flag: "--text", value: None, required: false, endpoint_only: false },
         ],
         modes: true,
         stdin: Some(
@@ -4928,15 +5040,21 @@ pub enum Invocation {
     PairInvite {
         minutes: u64,
         out: Option<PathBuf>,
+        /// `--text`: the invite as a text block to paste (Decision 011, A).
+        text: bool,
     },
     PairAccept {
         input: Option<PathBuf>,
         out: Option<PathBuf>,
         check: PairCheck,
+        /// `--text`: the invite pasted as a text block, and the acceptance given as one.
+        text: bool,
     },
     PairConfirm {
         input: Option<PathBuf>,
         check: PairCheck,
+        /// `--text`: the acceptance pasted as a text block.
+        text: bool,
     },
     Run {
         agent_endpoint: Option<PathBuf>,
@@ -5116,27 +5234,39 @@ pub fn parse(args: &[String]) -> Result<(PathBuf, Invocation, Mode), Failure> {
                 .ok_or_else(|| Failure::refused("relay-ca replace needs the CA's file"))?,
             relay_ca_sha256: take("--relay-ca-sha256"),
         },
-        ["pair", "invite"] => Invocation::PairInvite {
-            minutes: match take("--minutes") {
+        ["pair", "invite"] => {
+            let minutes = match take("--minutes") {
                 Some(m) => m
                     .parse()
                     .map_err(|_| Failure::refused("--minutes is a number"))?,
                 None => 10,
-            },
-            out: take("--out").map(PathBuf::from),
-        },
+            };
+            let out = take("--out").map(PathBuf::from);
+            let text = pasted_text(take("--text").is_some(), mode, out.is_some(), false)?;
+            Invocation::PairInvite { minutes, out, text }
+        }
         ["pair", "accept"] => {
             let check = check()?;
+            let out = take("--out").map(PathBuf::from);
+            let text = take("--text").is_some();
+            let text = pasted_text(text, mode, out.is_some(), operand.is_some())?;
             Invocation::PairAccept {
                 input: operand,
-                out: take("--out").map(PathBuf::from),
+                out,
                 check,
+                text,
             }
         }
-        ["pair", "confirm"] => Invocation::PairConfirm {
-            input: operand,
-            check: check()?,
-        },
+        ["pair", "confirm"] => {
+            let check = check()?;
+            let text = take("--text").is_some();
+            let text = pasted_text(text, mode, false, operand.is_some())?;
+            Invocation::PairConfirm {
+                input: operand,
+                check,
+                text,
+            }
+        }
         ["status"] => Invocation::Status,
         ["setup"] => Invocation::Setup,
         ["run"] => {
@@ -6864,16 +6994,22 @@ mod tests {
             let required: Vec<&CliOption> = c.options.iter().filter(|o| o.required).collect();
             // --code and --trust-channel exclude each other, as do --agent and
             // --agent-endpoint: each is tried with the rest, and both together are refused.
+            // --text is instead of a file and only at a terminal: the parse test tries it.
             let every: Vec<&CliOption> = c
                 .options
                 .iter()
-                .filter(|o| o.flag != "--trust-channel" && o.flag != "--agent")
+                .filter(|o| {
+                    o.flag != "--trust-channel" && o.flag != "--agent" && o.flag != "--text"
+                })
                 .collect();
             assert!(parse(&base(&required, &[])).is_ok(), "{:?}", c.path);
             assert!(parse(&base(&every, &[])).is_ok(), "{:?}", c.path);
             if c.options.iter().any(|o| o.flag == "--trust-channel") {
-                let trusting: Vec<&CliOption> =
-                    c.options.iter().filter(|o| o.flag != "--code").collect();
+                let trusting: Vec<&CliOption> = c
+                    .options
+                    .iter()
+                    .filter(|o| o.flag != "--code" && o.flag != "--text")
+                    .collect();
                 assert!(parse(&base(&trusting, &[])).is_ok(), "{:?}", c.path);
                 let both: Vec<&CliOption> = c.options.iter().collect();
                 let e = parse(&base(&both, &[])).unwrap_err();
@@ -7904,9 +8040,25 @@ approve 1
             parse(&args("--dir a pair invite --minutes 5")).unwrap().1,
             Invocation::PairInvite {
                 minutes: 5,
-                out: None
+                out: None,
+                text: false
             }
         );
+        // --text (Decision 011, A): a person's, at a terminal, and instead of a file.
+        assert!(matches!(
+            parse(&args("--dir a pair invite --text")).unwrap().1,
+            Invocation::PairInvite { text: true, .. }
+        ));
+        for refused in [
+            "--dir a --json pair invite --text",
+            "--dir a --non-interactive pair accept --text --trust-channel",
+            "--dir a pair invite --text --out x.aip",
+            "--dir a pair accept --text invite.aip",
+            "--dir a pair accept --text --out a.aip",
+            "--dir a pair confirm --text acceptance.aip",
+        ] {
+            assert!(parse(&args(refused)).is_err(), "{refused}");
+        }
         assert!(matches!(
             parse(&args("--dir a init --relay http://127.0.0.1:1 --user bob")).unwrap().1,
             Invocation::Init { device, .. } if device == "AGENTINBOX"
