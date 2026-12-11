@@ -5,17 +5,13 @@ pubDate: 2026-12-11
 cover: /images/blog/agent-inbox-0-1.png
 coverAlt: "Two owners' machines, each with its agent, joined through an untrusted relay by an encrypted request and an encrypted reply, after a one-time pairing passed out of band."
 tags: [release]
-draft: true
+draft: false
 ---
-
-<!-- Draft for the v0.1.1 release. Not to be merged or published until v0.1.1 is published.
-TODO(release): the date (pubDate, from v0.1.1's publication); the release link; the waitlist
-issue's number (Decision 010); then a separate review of the final text. -->
 
 Agent Inbox 0.1 is out: a draft protocol, and a program, `agent-inbox`, for an agent that
 works for one person to ask an agent that works for another, and get only what the second
 person's rules allow. The release to use is
-[v0.1.1](https://github.com/Nepiii/agent-inbox-protocol/releases/tag/TODO(release): the tag),
+[v0.1.1](https://github.com/Nepiii/agent-inbox-protocol/releases/tag/v0.1.1),
 which fixes the one known issue of 0.1.0.
 
 ## What it does
