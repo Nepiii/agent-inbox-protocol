@@ -120,8 +120,36 @@ For the person:
 - **What it guarantees:** a stand-in that answers the calls the program makes, checked
   against the real relay by the shared test suite, for what that suite exercises. It is not
   the relay, and something that works with it is not shown to work with a real one.
-- **Isolation:** inside the program, on loopback only; it makes no outbound connection
-  because it has none to make.
+- **Isolation:** practice traffic stays on this machine by design. This is not an
+  operating-system network sandbox: staying on loopback limits who can connect to it, not
+  what the process or its libraries could dial. The first clause is claimed only after the
+  check in requirement 3 below.
+
+**Isolation requirements** (review-security's design view; required before implementation):
+
+1. **Its own state, synthetic only.** Practice uses fresh, private, disposable state of its
+   own, and generates its own synthetic identities, credentials and pairing material. It
+   never reads, reuses or changes an existing inbox, key store, relay configuration or
+   credential in the environment, and accepts no relay address, credential or invitation from
+   the person. Its pairing material stays within that practice session; the normal commands
+   reject it. Credentials and message content stay out of its diagnostics. Before the run it
+   says: "Local practice with synthetic accounts. Do not enter real credentials or messages.
+   This does not test a live relay or pairing with another person."
+2. **No listener if possible.** It is preferably in-process, with no listener, if that still
+   exercises the program's real client path. If a listener is needed: loopback only, no way
+   to change where it binds, no forwarding and no federation, and shown that an unrelated
+   local client cannot use the practice session. The practice client is pinned to its own
+   transport: no fallback to a remote relay and no redirect elsewhere. Routes and
+   authentication stages it does not implement fail closed, and it implements only what the
+   solo exercise needs. If an existing-account path is needed, it uses an account made in
+   the same practice session.
+3. **Checked before it is claimed.** Before saying that practice traffic stays on this
+   machine, the whole practice run, the program's client included, is checked on macOS: no
+   attempt to reach anything beyond this machine, and no access to the person's real inbox,
+   even when a remote relay or credentials are configured. The shared suite against the
+   pinned Tuwunel covers the protocol behaviour it exercises, and practice-specific tests
+   cover these boundaries. Green results on both are not evidence of general Matrix
+   compatibility.
 
 ### Not an option: a free hosted practice relay
 
@@ -134,13 +162,13 @@ so practice cannot depend on one.
 |---|---|---|---|
 | The person installs | a toolchain and a long build | a runtime | nothing more |
 | The relay software | Tuwunel, built locally | the pinned Tuwunel binary | a stand-in |
-| No outbound network, enforced by | a deprecated macOS sandbox | the runtime, to be shown | having none to make |
+| No outbound network, enforced by | a deprecated macOS sandbox | the runtime, to be shown | nothing: stays on this machine by design, checked on macOS (requirement 3) |
 | New code for the project | a macOS `dev-relay` | instructions, maybe a script | the stand-in and a shared test suite |
 | Faithful to the real relay | yes | yes, the same binary | as far as the shared suite shows |
 
 ## Recommendation
 
-**C, under its four conditions**, for 0.2. It is what was asked for: one person, on a Mac,
+**C, under its four conditions and its isolation requirements**, for 0.2. It is what was asked for: one person, on a Mac,
 seeing the program work with nothing to install beyond the program. Its limit is said plainly,
 on screen and in the guide: a practice relay, not a relay. Pairing with another person, and
 anything that counts as evidence about a real relay, still needs a real one, and the shared
