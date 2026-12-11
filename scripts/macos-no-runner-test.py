@@ -55,8 +55,9 @@ def macos_job(**changes):
 class Api:
     """A stand-in for the API: fixed answers by path, and a log of every request."""
 
-    def __init__(self, run, jobs, page_size=100):
-        self.run, self.jobs, self.page_size = run, jobs, page_size
+    def __init__(self, run, jobs, page_size=100, count=lambda page, real: real):
+        """`count(page, real)` is the total_count the API gives on that page (None: none)."""
+        self.run, self.jobs, self.page_size, self.count = run, jobs, page_size, count
         self.log = []
         api = self
 
@@ -84,7 +85,11 @@ class Api:
                     page = int(dict(p.split("=") for p in query.split("&"))["page"])
                     size = api.page_size
                     batch = api.jobs[(page - 1) * size:page * size]
-                    return self.answer(200, {"total_count": len(api.jobs), "jobs": batch})
+                    body = {"jobs": batch}
+                    count = api.count(page, len(api.jobs))
+                    if count is not None:
+                        body["total_count"] = count
+                    return self.answer(200, body)
                 return self.answer(404, {"message": "Not Found"})
 
             def do_POST(self):
@@ -117,8 +122,8 @@ def execute(code, api, env):
 
 
 class Decide(unittest.TestCase):
-    def decide(self, run, jobs, switch="", run_id=str(RUN), page_size=100):
-        api = Api(run, jobs, page_size)
+    def decide(self, run, jobs, switch="", run_id=str(RUN), page_size=100, count=lambda page, real: real):
+        api = Api(run, jobs, page_size, count)
         try:
             r, outputs, summary = execute(script("POLICY"), api, {"RUN_ID": run_id, "SWITCH": switch})
         finally:
@@ -130,15 +135,48 @@ class Decide(unittest.TestCase):
 
     def test_a_macos_job_with_no_runner_is_eligible(self):
         outputs, text = self.decide(run_record(), [macos_job()])
-        self.assertEqual(outputs, {"eligible": "true", "run_id": str(RUN), "attempt": "1"})
+        self.assertEqual(outputs, {"eligible": "true", "authorized": "false", "run_id": str(RUN), "attempt": "1"})
         self.assertIn("got no runner", text)
         self.assertIn("901 s", text)
         self.assertIn("a person should re-run its failed jobs (retry switch off)", text)
 
     def test_the_switch_is_on_only_when_it_is_exactly_on(self):
-        for value, said in [("on", "on"), ("", "off"), ("On", "off"), ("true", "off"), ("on ", "off")]:
-            _, text = self.decide(run_record(), [macos_job()], switch=value)
+        for value, said in [("on", "on"), ("", "off"), ("On", "off"), ("ON", "off"), ("true", "off"), ("on ", "off")]:
+            outputs, text = self.decide(run_record(), [macos_job()], switch=value)
             self.assertIn(f"(retry switch {said})", text, value)
+            self.assertEqual(outputs["authorized"], "true" if said == "on" else "false", value)
+        # Never authorized for a run that is not eligible, switch on or not.
+        outputs, _ = self.decide(run_record(run_attempt=3), [macos_job()], switch="on")
+        self.assertEqual((outputs["eligible"], outputs["authorized"]), ("false", "false"))
+
+    def test_the_write_job_runs_on_the_authorization_alone(self):
+        # Expressions compare strings without case, so the switch is never compared in one:
+        # the write job's only condition is the decide job's exact "true".
+        retry = WORKFLOW[WORKFLOW.index("\n  retry:\n"):]
+        self.assertIn("\n    if: needs.decide.outputs.authorized == 'true'\n", retry)
+        self.assertEqual([l for l in WORKFLOW.splitlines() if l.strip().startswith("if:")],
+                         ["    if: needs.decide.outputs.authorized == 'true'"])
+        self.assertIn("\n    needs: decide\n", retry)
+        # Only the retry job may write; the workflow and the decide job read at most.
+        grants = [n for n, l in enumerate(WORKFLOW.splitlines()) if l.strip() == "actions: write"]
+        self.assertEqual(len(grants), 1)
+        self.assertLess(WORKFLOW[:WORKFLOW.index("\n  retry:\n")].count("\n"), grants[0])
+        self.assertIn("\npermissions: {}\n", WORKFLOW)
+
+    def test_an_incomplete_or_malformed_list_of_jobs_is_never_enough(self):
+        jobs = [macos_job()] + [macos_job(name=f"ok {n}", conclusion="success", runner_id=n + 1) for n in range(3)]
+        for case, count in {
+            "no count": lambda page, real: None,
+            "a count that is not a number": lambda page, real: "4",
+            "more jobs said than given (an empty page early)": lambda page, real: real + 2,
+            "fewer jobs said than given": lambda page, real: real - 1,
+            "a count that changes between pages": lambda page, real: real if page == 1 else real + 1,
+        }.items():
+            outputs, text = self.decide(run_record(), jobs, switch="on", page_size=2, count=count)
+            self.assertEqual((outputs["eligible"], outputs["authorized"]), ("false", "false"), f"{case}: {text}")
+        # The same list, complete and consistent: eligible (control).
+        outputs, _ = self.decide(run_record(), jobs, switch="on", page_size=2)
+        self.assertEqual((outputs["eligible"], outputs["authorized"]), ("true", "true"))
 
     def test_a_push_to_main_and_the_second_attempt_are_eligible(self):
         outputs, _ = self.decide(run_record(event="push", head_branch="main"), [macos_job()])
@@ -174,7 +212,7 @@ class Decide(unittest.TestCase):
 
     def test_a_run_id_that_is_not_a_number_is_not_used(self):
         outputs, text = self.decide(run_record(), [macos_job()], run_id="1; echo x")
-        self.assertEqual(outputs, {"eligible": "false", "run_id": "", "attempt": ""})
+        self.assertEqual(outputs, {"eligible": "false", "authorized": "false", "run_id": "", "attempt": ""})
         self.assertIn("not a number", text)
 
     def test_skipped_jobs_beside_it_are_expected_and_every_page_is_read(self):

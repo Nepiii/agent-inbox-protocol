@@ -11,10 +11,11 @@ name: macos-no-runner
 #   steps. That shows that no runner was given; it does not show who cancelled it: a person
 #   who cancels a job still waiting for a runner leaves the same signs. The Product Lead
 #   accepted that a retry may undo such a cancel, bounded at two (Decision 012).
-# - The decide job reads only (actions: read). The retry job, the only one with
-#   actions: write, runs only if decide found the run eligible AND the repository variable
-#   MACOS_NO_RUNNER_RETRY is exactly "on". Unset or any other value: report only, and no
-#   write token is made.
+# - The decide job reads only (actions: read). It authorizes a retry only if the run is
+#   eligible AND the repository variable MACOS_NO_RUNNER_RETRY is exactly "on" (compared in
+#   the script: an Actions expression would ignore case). The retry job, the only one with
+#   actions: write, runs only on that authorization. Unset or any other value: report only,
+#   and no write token is made.
 # - No checkout, no third-party action, no artifact, no cache, no secret. Nothing from the
 #   triggering run (branch, title, any text) is put into a shell command: the scripts read
 #   it from the API, as data. The decision is tested by scripts/macos-no-runner-test.py,
@@ -43,6 +44,7 @@ jobs:
       actions: read
     outputs:
       eligible: ${{ steps.decide.outputs.eligible }}
+      authorized: ${{ steps.decide.outputs.authorized }}
       run_id: ${{ steps.decide.outputs.run_id }}
       attempt: ${{ steps.decide.outputs.attempt }}
     steps:
@@ -110,13 +112,23 @@ jobs:
                   return False, attempt, "the run did not end without success"
               if not isinstance(attempt, int) or not 1 <= attempt <= MAX_ATTEMPT:
                   return False, attempt, f"attempt {attempt}: no retry after attempt {MAX_ATTEMPT + 1}"
-              jobs, page = [], 1
+              # Every job of the attempt, or no decision: the count must be given and the
+              # same on every page, and the pages must add up to it exactly.
+              jobs, page, total = [], 1, None
               while True:
                   body = get(f"/repos/{REPO}/actions/runs/{RUN_ID}/attempts/{attempt}/jobs?per_page=100&page={page}")
-                  batch = body.get("jobs") or []
+                  count, batch = body.get("total_count"), body.get("jobs")
+                  if not isinstance(count, int) or isinstance(count, bool) or count < 0 or not isinstance(batch, list):
+                      return False, attempt, "the list of jobs is malformed"
+                  if total is None:
+                      total = count
+                  elif count != total:
+                      return False, attempt, "the list of jobs changed while it was read"
                   jobs += batch
-                  if not batch or len(jobs) >= int(body.get("total_count", 0)):
+                  if len(jobs) == total:
                       break
+                  if len(jobs) > total or not batch:
+                      return False, attempt, f"the list of jobs is incomplete ({len(jobs)} of {total})"
                   page += 1
                   if page > 10:
                       return False, attempt, "too many jobs"
@@ -131,11 +143,13 @@ jobs:
 
           eligible, attempt, why = decide()
           switch = "on" if os.environ.get("SWITCH") == "on" else "off"
-          action = ("a retry is asked for" if switch == "on" else "a person should re-run its failed jobs") if eligible else "nothing to do"
+          authorized = eligible and switch == "on"
+          action = ("a retry is asked for" if authorized else "a person should re-run its failed jobs") if eligible else "nothing to do"
           line = f"run {RUN_ID}, attempt {attempt}: {why}; {action} (retry switch {switch})"
           print(line)
           with open(os.environ["GITHUB_OUTPUT"], "a") as out:
               out.write(f"eligible={'true' if eligible else 'false'}\n")
+              out.write(f"authorized={'true' if authorized else 'false'}\n")
               out.write(f"run_id={RUN_ID if RUN_ID.isdigit() else ''}\n")
               out.write(f"attempt={attempt if isinstance(attempt, int) else ''}\n")
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as out:
@@ -145,7 +159,7 @@ jobs:
   retry:
     name: retry (only when switched on)
     needs: decide
-    if: needs.decide.outputs.eligible == 'true' && vars.MACOS_NO_RUNNER_RETRY == 'on'
+    if: needs.decide.outputs.authorized == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
