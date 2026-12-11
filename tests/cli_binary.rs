@@ -2186,12 +2186,32 @@ fn two_sessions_pair_by_pasted_blocks_and_ask() {
     paste(&mut b, &invite);
     bt = b.wait_for(bt, "Is it the same, every digit?").1;
     assert!(b.text().contains(&invite_code), "{}", b.text());
+    // When the question shows, the program still has the terminal marking pastes: its
+    // last bracketed-paste switch before it is "on".
+    let shown = b.text();
+    let question = shown.rfind("Is it the same, every digit?").unwrap();
+    let (on, off) = (
+        shown[..question].rfind("\x1b[?2004h"),
+        shown[..question].rfind("\x1b[?2004l"),
+    );
+    assert!(
+        on.is_some() && on > off,
+        "marking off at the question: {shown:?}"
+    );
     // A pasted answer, sent well after the question: refused; nothing accepted.
     std::thread::sleep(std::time::Duration::from_secs(2));
     b.type_raw("\x1b[200~y\n\x1b[201~");
     bt = b
         .wait_for(bt, "Nothing was done: the answer was pasted, not typed")
         .1;
+    assert!(!b.text().contains("Accepted as"), "{}", b.text());
+    // An answer that is not a completed line (y, then Ctrl-D): nothing accepted.
+    b.type_line("accept");
+    bt = b.wait_for(bt, "Paste the block you were sent").1;
+    paste(&mut b, &invite);
+    bt = b.wait_for(bt, "Is it the same, every digit?").1;
+    b.type_raw("y\u{4}");
+    bt = b.wait_for(bt, "Nothing was done: no answer was typed").1;
     assert!(!b.text().contains("Accepted as"), "{}", b.text());
     // Again, and this time the y is typed.
     b.type_line("accept");

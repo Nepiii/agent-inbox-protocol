@@ -3785,13 +3785,15 @@ async fn run_with_extras<R: AsyncBufRead + Unpin, W: Write + Clone + 'static>(
 /// read from the owner's controlling terminal on a blocking task that is kept here until
 /// it ends, so that a dropped `next` loses nothing.
 enum PairStep {
-    /// The block, read by the terminal's paste marks.
+    /// The block, read by the terminal's paste marks. The task gives the terminal back,
+    /// still marking pastes, for the question and its answer.
     Block(
         crate::pairfile::Kind,
-        tokio::task::JoinHandle<Result<Vec<u8>, Failure>>,
+        tokio::task::JoinHandle<(PasteTerminal, Result<Vec<u8>, Failure>)>,
     ),
     /// The typed answer to the code's question, which was written in full to the owner's
-    /// terminal: only then is this step started.
+    /// terminal while it still marked pastes: only then is this step started. The terminal
+    /// is put back when it ends.
     Answer(
         crate::pairfile::Kind,
         Vec<u8>,
@@ -4470,17 +4472,33 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
             ));
             return;
         };
+        // Marking pastes from before the prompt until the answer (Decision 011 A).
+        let mut terminal = match PasteTerminal::open(fd) {
+            Ok(terminal) => terminal,
+            Err(Failure(why, ..)) => {
+                self.say(format!("Nothing was done: {why}."));
+                return;
+            }
+        };
         if !self.said("Paste the block you were sent (Ctrl-D to stop):") {
             return;
         }
-        let task = tokio::task::spawn_blocking(move || read_bracketed_block(kind, fd));
+        let task = tokio::task::spawn_blocking(move || {
+            let read = terminal.block(kind);
+            (terminal, read)
+        });
         self.pairing = Some(PairStep::Block(kind, task));
     }
 
     /// The pasted block, read: its code question, written in full, and then the typed
     /// answer read; or why nothing was done. If the question cannot be written in full,
     /// nothing waits for an answer.
-    fn pasted(&mut self, kind: crate::pairfile::Kind, read: Result<Vec<u8>, Failure>) {
+    fn pasted(
+        &mut self,
+        kind: crate::pairfile::Kind,
+        terminal: Option<PasteTerminal>,
+        read: Result<Vec<u8>, Failure>,
+    ) {
         let bytes = match read {
             Ok(bytes) => bytes,
             Err(Failure(why, ..)) => {
@@ -4508,13 +4526,15 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
         let question = format!(
             "{first}\n   {code}\nWait for the other person to read you their code on the call. Do not read yours first.\nIs it the same, every digit? [y/N]"
         );
-        let Some(fd) = self.paste_terminal else {
-            return;
-        };
+        // Written while the terminal still marks pastes; only a complete write arms the
+        // answer. Otherwise the terminal is put back here and nothing waits.
         if !self.said(question) {
             return;
         }
-        let task = tokio::task::spawn_blocking(move || read_typed_answer(fd));
+        let Some(mut terminal) = terminal else {
+            return;
+        };
+        let task = tokio::task::spawn_blocking(move || terminal.answer());
         self.pairing = Some(PairStep::Answer(kind, bytes, task));
     }
 
@@ -5093,9 +5113,10 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
                 };
                 let unread = || Failure::refused("the terminal could not be read");
                 match (self.pairing.take().expect("checked"), ended) {
-                    (PairStep::Block(kind, _), Ok(read)) => {
-                        self.pasted(kind, read.unwrap_or_else(|_| Err(unread())));
-                    }
+                    (PairStep::Block(kind, _), Ok(joined)) => match joined {
+                        Ok((terminal, read)) => self.pasted(kind, Some(terminal), read),
+                        Err(_) => self.pasted(kind, None, Err(unread())),
+                    },
                     (PairStep::Answer(kind, bytes, _), Err(answer)) => {
                         let answer = answer.unwrap_or_else(|_| Err(unread()));
                         if let Some(command) = self.answered(kind, bytes, answer) {
@@ -7906,7 +7927,7 @@ mod tests {
         let mut terminal = Terminal::new(input, Broken).with_paste_terminal(-1);
         terminal.start_paste(crate::pairfile::Kind::Invite);
         assert!(terminal.pairing.is_none());
-        terminal.pasted(crate::pairfile::Kind::Invite, Ok(invite));
+        terminal.pasted(crate::pairfile::Kind::Invite, None, Ok(invite));
         assert!(terminal.pairing.is_none());
         assert!(terminal.waiting.is_none());
     }
