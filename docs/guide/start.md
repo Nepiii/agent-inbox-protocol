@@ -23,6 +23,10 @@ SSH access you already have.
     named with its tag, its commit and its file (for example
     `agent-inbox-v0.1.0-macos-arm64.tar`, or the `-musl` one), not of the program inside it,
     and not copied from the release page.
+
+  The operator's message (its form is [at the end of this page](#for-the-relays-operator))
+  gives them in the order you are asked for them, and starts with step 1's blocks, their
+  values already in place.
 - **The person you will pair with**, and a way to call them that is not the way you send them
   files.
 - **The tools:** git, Python 3, curl and OpenSSH. On a Mac they come with Apple's command line
@@ -31,6 +35,36 @@ SSH access you already have.
   it, the SHA-256 from the operator does instead.
 
 Step 1 downloads the program, with no build; the steps after it take a few minutes.
+
+## Trying it alone first
+
+To practise without a second person, you make two inboxes on your own computer and pair them
+with each other. Steps 1 and 2 are the same. Three lines tell you it is working:
+
+1. step 1's check prints `Usage: agent-inbox setup`;
+2. step 2's terminal says `tunnel: relay at http://127.0.0.1:8008 answers`;
+3. step 3's `setup` says `A relay answered.`
+
+What changes after that:
+
+- **Two command terminals**, one per inbox, each starting with the `export PATH=…` line
+  (end of step 1), and later one more for each inbox's `run` (step 6): four in all, plus the
+  tunnel's.
+- **Step 3**, once in each command terminal: press Enter for the folder the first time; give
+  `~/agent-inbox-2` the second time, with another name.
+- **Step 4**: invite from the first. Accept with the second, with the file where it is:
+
+  ```
+  cd ~/agent-inbox-2
+  agent-inbox --dir . pair accept ~/agent-inbox/invite.aip
+  ```
+
+  Then confirm with the first (`~/agent-inbox-2/acceptance.aip`), comparing each code between
+  your own two screens.
+- **Steps 5 to 7** with both, using `~/agent-inbox-2` instead of `~/agent-inbox` in every
+  `cd` line for the second (`status` included), and ask from one to the other.
+
+This is practice only: it shows the steps, and checks nobody else's file.
 
 ## 1. The program
 
@@ -43,6 +77,8 @@ xcode-select -p
 
 It prints a folder. If it says they are missing, run `xcode-select --install` and follow
 Apple's installer, then go on.
+
+Do this step on your own computer, in its Terminal, as yourself: no `ssh`, no `sudo`.
 
 Then the project's files, in a fresh copy at the release's commit. Put the commit the operator
 gave you on the first line, then run the block; it stops at the first step that fails:
@@ -461,26 +497,6 @@ What has been shown so far: the Claude Code line and its check were run with the
 Claude Code command, and Codex only up to its lookup. An agent asking through a real model,
 end to end, has not been shown yet.
 
-## Trying it alone first
-
-To practise without a second person, make two inboxes on your own computer and pair them.
-Use one terminal for each inbox's commands (each starting with the `export PATH=…` line of
-step 3), and later one more for each inbox's `run`: four in all. Run `setup` once in each
-command terminal: press Enter for the folder the first time, and give `~/agent-inbox-2` the
-second time, with another name. Invite from the first. Accept with the second, as its
-`setup` showed, but with the file where it is:
-
-```
-cd ~/agent-inbox-2
-agent-inbox --dir . pair accept ~/agent-inbox/invite.aip
-```
-
-Then confirm with the first (`~/agent-inbox-2/acceptance.aip`), comparing each code between your
-own two screens. Do steps 5 to 7 with both, using `~/agent-inbox-2` instead of
-`~/agent-inbox` in every `cd` line for the second (`status` included), and ask from one to
-the other. This is practice
-only: it shows the steps, and checks nobody else's file.
-
 ## If something goes wrong
 
 | You see | What to do |
@@ -524,7 +540,44 @@ scripts/test-relay.sh
 scripts/dev-relay.sh --name pilot --port 8008
 ```
 
-Give each person, through a channel they trust: their SSH access (an account they already have),
-the host key fingerprint (`ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub`) and the commit
-to build. Anyone who can reach the relay machine's loopback can register on this pilot relay,
-and the operator sees who talks to whom and when ([who sees what](visibility.md)).
+Anyone who can reach the relay machine's loopback can register on this pilot relay, and the
+operator sees who talks to whom and when ([who sees what](visibility.md)).
+
+**The message to send each person**, through a channel they trust. Copy it from here rather
+than writing your own, and replace the values in angle brackets: the release's commit (inside
+its quotes), and their SSH access to the relay machine (an account they already have) with its
+host key fingerprint (`ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub`). If they do not use
+the GitHub CLI, replace the second block with step 1's `--digest` block, the SHA-256 of their
+computer's archive in place. Send nothing else in the same message.
+
+````
+We're trying Agent Inbox, with made-up data. On your own computer, as yourself (no ssh, no
+sudo), open Terminal and paste this block. Its last line should be the commit again.
+
+```
+C='<the 40-character commit>'
+R=https://github.com/Nepiii/agent-inbox-protocol.git
+cd ~ &&
+git clone "$R" aip-pilot &&
+cd ~/aip-pilot &&
+git checkout --quiet "$C" &&
+git rev-parse HEAD
+```
+
+Then, in the same terminal, this one. Tell me its last line when it ends.
+
+```
+cd ~/aip-pilot &&
+python3 -I scripts/install-release.py v0.1.0 "$C"
+```
+
+If it says "install: done", go on with step 1's check and step 2 of
+https://agentinboxprotocol.com/docs/start/ (alone: read "Trying it alone first" first).
+Step 2 asks for these, in this order:
+- The relay machine's address: <address>
+- Your account on it: <account>
+- Its SSH port [22]: <port, or press Enter for 22>
+- Your SSH key file for it: <the key file you use for that account>
+- SHA-256 fingerprint of the relay machine's host key: <SHA256:…> (copy it from here)
+At each step the page says which line shows it worked; otherwise, send me the last lines.
+````
