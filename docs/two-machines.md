@@ -270,6 +270,8 @@ end:
 ~/aip-pilot/bin/agent-inbox --dir ~/aip-pilot/owner init --relay http://127.0.0.1:8008 --user <synthetic name>
 ```
 
+**Fixed in v0.1.1** ([#214](https://github.com/Nepiii/agent-inbox-protocol/issues/214)): in v0.1.0, `init` run again in the folder a failed `init` left could register the account without making an inbox. Use v0.1.1.
+
 Pairing works as described in [the command](cli.md), by files and codes:
 
 - Owner A runs `pair invite --out invite.aip` and sends the file to owner B by any
@@ -385,6 +387,7 @@ On each machine, with the program installed as above:
 - If the relay's certificate comes from a private CA, make the inbox with `init`
   instead, and give the CA:
   `agent-inbox --dir <folder> init --relay https://relay.example.org --user <name> --relay-ca ca.pem`.
+  **Fixed in v0.1.1** ([#214](https://github.com/Nepiii/agent-inbox-protocol/issues/214)): in v0.1.0, `init` run again in the folder a failed `init` left could register the account without making an inbox. Use v0.1.1.
   You are shown the CA's SHA-256 and asked whether it is the fingerprint the relay's
   operator gave you over a channel you trust. When the operator rotates the CA,
   `agent-inbox --dir <folder> relay-ca replace <new-ca.pem>`.

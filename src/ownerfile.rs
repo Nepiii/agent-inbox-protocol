@@ -8,6 +8,9 @@
 //! made with mode 0600 and then set to exactly 0600.
 //!
 //! - [`create`]: a new file, refused if anything is at the path already.
+//! - [`create_exclusive`] and [`owner_only`]: the same in two steps, for a caller that must
+//!   know from the moment the file exists that it is its own (to remove it, or to say it
+//!   could not), whatever fails after that.
 //! - [`staging`]: the staging file of an atomic replacement. Whatever an earlier write
 //!   left at its path is removed first, so a loose leftover is never reused: the file
 //!   is always new, and the file it replaces becomes owner-only with the rename.
@@ -23,19 +26,36 @@ use std::{fs::File, io, path::Path};
 /// A new file at `path` for the owner only (0600, whatever the umask). Fails if
 /// anything is there already, a link included.
 pub(crate) fn create(path: &Path) -> io::Result<File> {
+    let file = create_exclusive(path)?;
+    owner_only(&file)?;
+    Ok(file)
+}
+
+/// The first step of [`create`]: a file made new at `path`, with mode 0600 less what the
+/// umask takes away. An error means that nothing was made: anything that was there,
+/// a link included, is left as it is. `Ok` means the file is the caller's.
+pub(crate) fn create_exclusive(path: &Path) -> io::Result<File> {
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
-        let file = options.open(path)?;
-        // The umask can only have taken bits away; this sets exactly 0600 either way.
+    }
+    options.open(path)
+}
+
+/// The second step of [`create`]: the file set to exactly 0600 (the umask can only have
+/// taken bits away).
+pub(crate) fn owner_only(file: &File) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
         file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-        Ok(file)
     }
     #[cfg(not(unix))]
-    options.open(path)
+    let _ = file;
+    Ok(())
 }
 
 /// The staging file for an atomic replacement at `path`: anything an earlier write left
@@ -101,6 +121,22 @@ mod tests {
             create(&made).unwrap_err().kind(),
             io::ErrorKind::AlreadyExists
         );
+
+        // The same in two steps: the new file is owner-only once set, and a file that is
+        // there is neither taken over nor changed.
+        let staged = root.join("config.json.new-synthetic");
+        let file = create_exclusive(&staged).unwrap();
+        owner_only(&file).unwrap();
+        drop(file);
+        assert_eq!(mode(&staged), 0o600, "new staging file");
+        std::fs::write(&staged, b"synthetic").unwrap();
+        std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o640)).unwrap();
+        assert_eq!(
+            create_exclusive(&staged).unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(std::fs::read(&staged).unwrap(), b"synthetic");
+        assert_eq!(mode(&staged), 0o640, "a file that was there");
 
         // Staging over a loose leftover of an earlier write, then the replacement.
         let target = root.join("state.json");

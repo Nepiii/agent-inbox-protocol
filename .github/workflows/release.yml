@@ -322,7 +322,7 @@ jobs:
   macos:
     name: macos arm64 (tests, release build, checks, tar)
     needs: plan
-    runs-on: macos-26
+    runs-on: macos-15
     timeout-minutes: 45
     outputs:
       tar_sha256: ${{ steps.tar.outputs.sha256 }}
