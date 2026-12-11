@@ -110,8 +110,9 @@ are hard):
    suite. If it has to grow past that, the project stops and revisits B.
 
 **Size and ongoing cost.** A few days for the surface above and the shared-suite harness.
-After that, each new call the program starts to use needs its counterpart here, tested by
-the same suite: the cost that keeps the stand-in honest. Owner: build-protocol.
+After that, a change within the table's surface needs its counterpart here, tested by the same
+suite: the cost that keeps the stand-in honest. A call beyond that surface is not added: it
+triggers condition 4 (stop and revisit B). Owner: build-protocol.
 
 For the person:
 
