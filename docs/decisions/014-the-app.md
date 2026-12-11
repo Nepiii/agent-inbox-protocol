@@ -30,9 +30,64 @@ The terminal's rules carry over unchanged, and the app must make them visible, n
    consent on its own, as `rule add` does. Only facts marked checked are answered
    automatically.
 4. **A notification only when a decision waits.** Nothing else interrupts the person.
-5. **Secrets are never shown or kept in view:** the invitation and the passphrase are typed in
-   hidden fields; the pairing code is compared on a call, never sent in the same chat as the
-   pairing text.
+5. **Secrets are never shown or kept in view:** the invitation, the passphrase and the relay
+   password are typed in hidden fields; the pairing code is compared on a call, never sent in
+   the same chat as the pairing text (requirement 4).
+
+## Requirements before any implementation
+
+From review-security's design review. They bind the app's design; each is shown in its own
+review when it is built.
+
+**1. The owner boundary.** Today, deciding (approve, refuse), and changing rules, grants and
+pairings, happen only at `run`'s controlling terminal; no agent, bridge or remote message can do
+them. The app keeps that boundary:
+- these actions go through a local, owner-only path of their own, separately reviewed; the
+  agent bridge, anything from a peer, a link opened from outside, and a notification can never
+  invoke them. The app is not a privileged skin over an agent-facing endpoint;
+- each decision is bound to its inbox, peer, request, the exact revision displayed and the
+  request's current state; the core rejects a decision that is stale, expired, revoked or
+  already taken, across windows and restarts;
+- an edit invalidates the previous preview: the full new revision is shown and confirmed again.
+  A reply that cannot be shown fully and faithfully cannot be sent;
+- Refuse has the same protections as the terminal's `refuse`.
+
+**2. What a peer controls is shown inertly.** The question box is an inert renderer, not just a
+label, and so is every field and identifier a peer controls, wherever it appears: no remote
+resource, no active link, no markup and no action; invisible and layout-changing characters are
+made visible; such text can never pass for the app's own controls, for a trusted identity or for
+provenance. The chosen relay and the authenticated pairing are shown apart from any name a peer
+gives itself.
+- **Pairing** keeps its whole flow: invite, accept, confirm; the code compared explicitly over a
+  channel authenticated independently of the one that carried the pairing text; pending and
+  paired shown as different states. Nothing is paired on a mismatch, a cancel, an expiry, or on
+  display alone.
+- **The relay**: choosing one keeps the program's HTTPS checks (trust, host name); no silent
+  downgrade, no redirect to another authority, and no extra trust prompt that goes around them.
+
+**3. What "Automatic" and a grant really allow.**
+- Choosing Automatic confirms an ongoing authority for this contact, project and request type,
+  including that facts checked later for them can be sent without review; the preview of what it
+  would answer today is only an example of it.
+- The app answers automatically from checked facts only, a deliberate restriction: the command
+  line also has an option, confirmed separately, to answer from unchecked facts. If the app reads
+  a rule that allows it, it shows that rule as it is, never labels it checked-only, and never
+  widens or narrows it unseen when it is edited.
+- A grant shows its actual scope (the contact, the templates, the purpose, the time and asks
+  left), and says what Revoke does: it stops new asks; requests already sent can still be
+  delivered until they expire, unless the pairing itself is revoked.
+- A fact's source is shown as the source the owner recorded, not as proof that it is true.
+
+**4. Safe defaults, now.**
+- Secrets, the relay password included, are typed and masked; the app never puts a secret on the
+  clipboard by itself.
+- No secret and no content in telemetry, logs or crash reports; the interface keeps nothing beyond
+  what the core requires.
+- No answering in the background and no notifications until their own decisions. When there are
+  notifications, they default to generic text (no names, counts or content) and open the app to
+  review; they offer no action.
+- What Stop and lock do is decided before the app runs as an always-on process.
+- The Later screens stay disabled and illustrative, with no route or permission behind them.
 
 ## The screens (the mockups)
 
@@ -50,8 +105,8 @@ The terminal's rules carry over unchanged, and the app must make them visible, n
    purpose, time left and asks used, and Revoke now (a grant: one contact, its templates and a
    purpose, at most 24 hours and 50 asks; it limits what the agent can ask through the inbox and
    does not isolate it from the person's files).
-5. **Knowledge, per project.** Each fact with the question types it may answer, its source, its
-   date and whether it is checked; a fact is sent exactly as written.
+5. **Knowledge, per project.** Each fact with the question types it may answer, the source the
+   owner recorded for it, its date and whether it is checked; a fact is sent exactly as written.
 6. **Later.** See below.
 
 Each screen corresponds to something the program already does (`setup`, `pair`, `held` /
@@ -75,11 +130,13 @@ review-security, and comes back as its own decision.
 ## Open questions, for later decisions
 
 - **Where the secrets live:** the passphrase in the operating system's keychain, or typed at each
-  start, and what that changes against another program running as the same user.
+  start, and what that changes against another program running as the same user. Until decided:
+  typed each time (requirement 4).
 - **Running in the background:** the inbox must run to answer and to receive; what a closed
-  window means, and how the person knows it is running.
-- **Notifications:** what a notification may show on a locked screen (nothing of the content,
-  at least).
+  window means, how the person knows it is running, and what Stop and lock do. Until decided: no
+  background answering.
+- **Notifications:** whether to have them at all, and then only generic text that opens the app
+  (requirement 4).
 - **Platforms:** the program runs on macOS 14+ (Apple silicon) and Linux; which the app targets
   first.
 
