@@ -2044,11 +2044,10 @@ fn block_and_code(r: &Running, from: usize, header: &str) -> (Vec<String>, Strin
     (block, code, at)
 }
 
-/// Pastes `block` at the terminal, as a paste arrives: every line at once.
-fn paste(r: &mut Running, block: &[String]) {
-    for line in block {
-        r.type_line(line);
-    }
+/// Pastes `lines` at the terminal as a terminal with bracketed paste delivers a paste: at
+/// once, between its marks.
+fn paste(r: &mut Running, lines: &[String]) {
+    r.type_raw(&format!("\x1b[200~{}\n\x1b[201~", lines.join("\n")));
 }
 
 /// Decision 015, 1: two inboxes pair inside their open sessions, by pasted blocks, each
@@ -2091,6 +2090,18 @@ fn two_sessions_pair_by_pasted_blocks_and_ask() {
     paste(&mut b, &invite);
     bt = b.wait_for(bt, "Is it the same, every digit?").1;
     assert!(b.text().contains(&invite_code), "{}", b.text());
+    // A pasted answer, sent well after the question: refused; nothing accepted.
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    b.type_raw("\x1b[200~y\n\x1b[201~");
+    bt = b
+        .wait_for(bt, "Nothing was done: the answer was pasted, not typed")
+        .1;
+    assert!(!b.text().contains("Accepted as"), "{}", b.text());
+    // Again, and this time the y is typed.
+    b.type_line("accept");
+    bt = b.wait_for(bt, "Paste the block you were sent").1;
+    paste(&mut b, &invite);
+    bt = b.wait_for(bt, "Is it the same, every digit?").1;
     b.type_line("y");
     let (acceptance, acceptance_code, next) = block_and_code(&b, bt, "AIP1-ACCEPTANCE");
     bt = next;

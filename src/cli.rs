@@ -3383,8 +3383,23 @@ async fn run_with_extras<R: AsyncBufRead + Unpin, W: Write + Clone + 'static>(
     Ok(())
 }
 
-/// A pasted block being read on a blocking task.
-type PasteTask = tokio::task::JoinHandle<Result<Vec<u8>, Failure>>;
+/// A step of `accept` or `confirm` in the session (Decision 011 A, Decision 015 1), each
+/// read from the owner's controlling terminal on a blocking task that is kept here until
+/// it ends, so that a dropped `next` loses nothing.
+enum PairStep {
+    /// The block, read by the terminal's paste marks.
+    Block(
+        crate::pairfile::Kind,
+        tokio::task::JoinHandle<Result<Vec<u8>, Failure>>,
+    ),
+    /// The typed answer to the code's question, which was written in full to the owner's
+    /// terminal: only then is this step started.
+    Answer(
+        crate::pairfile::Kind,
+        Vec<u8>,
+        tokio::task::JoinHandle<Result<String, Failure>>,
+    ),
+}
 
 /// The terminal as the owner's console.
 pub struct Terminal<R, W> {
@@ -3430,9 +3445,8 @@ pub struct Terminal<R, W> {
     /// The owner's controlling terminal, read directly for a pasted block (`accept`,
     /// `confirm`). Without it, those commands are refused.
     paste_terminal: Option<std::os::fd::RawFd>,
-    /// A pasted block being read from [`Terminal::paste_terminal`], on a blocking task
-    /// kept here until it ends, so that a dropped `next` loses nothing.
-    pasting: Option<(crate::pairfile::Kind, PasteTask)>,
+    /// `accept` or `confirm` under way, read from [`Terminal::paste_terminal`].
+    pairing: Option<PairStep>,
 }
 
 enum Waiting {
@@ -3450,14 +3464,6 @@ enum Waiting {
     GrantPurpose(GrantSpec),
     /// The preview was shown; `yes` makes exactly this grant.
     GrantConfirm(GrantSpec),
-    /// The block's code was shown; `y` or `yes` typed at the owner's terminal accepts
-    /// (or confirms) exactly these bytes. The block was read whole by
-    /// [`read_pasted_block`] and the terminal's pending input discarded before the
-    /// question was shown, so no part of the paste can answer it (Decision 011 A).
-    PairCode {
-        kind: crate::pairfile::Kind,
-        bytes: Vec<u8>,
-    },
     /// `approve <n>` or `refuse <n>` asked about one shown revision; `y` or `yes`
     /// decides exactly this: the reply's stable key, that revision, that operation. The
     /// listing number is not looked up again.
@@ -3601,9 +3607,6 @@ pub const RUN_COMMANDS: &[RunCommand] = &[
 
 /// How long an invite made in the session stays valid, in minutes.
 const INVITE_MINUTES: u64 = 30;
-/// How long the input must be quiet after a pasted block's end line for the paste to be
-/// over (Decision 011 A, as `pair accept --text` reads it).
-const PASTE_QUIET: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// `help` inside `run`: the table, one command per line (a long one on two).
 fn run_help() -> String {
@@ -3641,7 +3644,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
             waiting: None,
             previewing: None,
             paste_terminal: None,
-            pasting: None,
+            pairing: None,
         }
     }
 
@@ -3721,21 +3724,6 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                     pairing_id,
                     message,
                 });
-            }
-            Some(Waiting::PairCode { kind, bytes }) => {
-                if !matches!(line.trim(), "y" | "yes") {
-                    self.say(format!(
-                        "The codes were not confirmed, so nothing was done with this {}.",
-                        kind.word()
-                    ));
-                    return None;
-                }
-                return match kind {
-                    crate::pairfile::Kind::Invite => crate::pairfile::parse_invite(&bytes)
-                        .map(|invite| Command::Accept(Box::new(invite))),
-                    crate::pairfile::Kind::Acceptance => crate::pairfile::parse_acceptance(&bytes)
-                        .map(|acceptance| Command::Confirm(Box::new(acceptance))),
-                };
             }
             Some(Waiting::GrantPurpose(mut spec)) => {
                 spec.purpose = line.to_owned();
@@ -4070,9 +4058,9 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
         self
     }
 
-    /// `accept` or `confirm`: the block is read whole from the controlling terminal, as
-    /// `pair accept --text` reads it (Decision 011 A), then the pending input is
-    /// discarded. Nothing else reads that terminal meanwhile.
+    /// `accept` or `confirm`: the block is read from the controlling terminal by its paste
+    /// marks, as `pair accept --text` reads it (Decision 011 A). Nothing else reads that
+    /// terminal meanwhile.
     fn start_paste(&mut self, kind: crate::pairfile::Kind) {
         let Some(fd) = self.paste_terminal else {
             self.say(format!(
@@ -4084,16 +4072,16 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
             ));
             return;
         };
-        self.say("Paste the block you were sent (Ctrl-D to stop):");
-        let task = tokio::task::spawn_blocking(move || {
-            let read = read_pasted_block(kind, fd, PASTE_QUIET);
-            discard_pending_input(fd);
-            read
-        });
-        self.pasting = Some((kind, task));
+        if !self.said("Paste the block you were sent (Ctrl-D to stop):") {
+            return;
+        }
+        let task = tokio::task::spawn_blocking(move || read_bracketed_block(kind, fd));
+        self.pairing = Some(PairStep::Block(kind, task));
     }
 
-    /// The pasted block, read: its code question, or why nothing was done.
+    /// The pasted block, read: its code question, written in full, and then the typed
+    /// answer read; or why nothing was done. If the question cannot be written in full,
+    /// nothing waits for an answer.
     fn pasted(&mut self, kind: crate::pairfile::Kind, read: Result<Vec<u8>, Failure>) {
         let bytes = match read {
             Ok(bytes) => bytes,
@@ -4119,10 +4107,46 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                 "The code of this acceptance (a second code, for the block you were just sent):"
             }
         };
-        self.say(format!(
+        let question = format!(
             "{first}\n   {code}\nWait for the other person to read you their code on the call. Do not read yours first.\nIs it the same, every digit? [y/N]"
-        ));
-        self.waiting = Some(Waiting::PairCode { kind, bytes });
+        );
+        let Some(fd) = self.paste_terminal else {
+            return;
+        };
+        if !self.said(question) {
+            return;
+        }
+        let task = tokio::task::spawn_blocking(move || read_typed_answer(fd));
+        self.pairing = Some(PairStep::Answer(kind, bytes, task));
+    }
+
+    /// The typed answer: `y` or `yes` accepts (or confirms) exactly the bytes whose code was
+    /// shown; anything else, or a pasted answer, does nothing.
+    fn answered(
+        &mut self,
+        kind: crate::pairfile::Kind,
+        bytes: Vec<u8>,
+        answer: Result<String, Failure>,
+    ) -> Option<Command> {
+        match answer {
+            Ok(answer) if matches!(answer.as_str(), "y" | "yes") => match kind {
+                crate::pairfile::Kind::Invite => crate::pairfile::parse_invite(&bytes)
+                    .map(|invite| Command::Accept(Box::new(invite))),
+                crate::pairfile::Kind::Acceptance => crate::pairfile::parse_acceptance(&bytes)
+                    .map(|acceptance| Command::Confirm(Box::new(acceptance))),
+            },
+            Ok(_) => {
+                self.say(format!(
+                    "The codes were not confirmed, so nothing was done with this {}.",
+                    kind.word()
+                ));
+                None
+            }
+            Err(Failure(why, ..)) => {
+                self.say(format!("Nothing was done: {why}."));
+                None
+            }
+        }
     }
 
     pub fn with_stop(mut self, stop: tokio::sync::oneshot::Receiver<()>) -> Self {
@@ -4644,26 +4668,44 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
             Stop,
         }
         loop {
-            // A pasted block being read: nothing else reads the terminal until it ends.
-            if let Some((kind, task)) = self.pasting.as_mut() {
-                let kind = *kind;
+            // accept or confirm under way: nothing else reads the terminal until its step
+            // ends. A stop still ends the session.
+            if self.pairing.is_some() {
                 let stop = &mut self.stop;
-                let read = tokio::select! {
+                let step = self.pairing.as_mut().expect("checked");
+                let wait = async {
+                    match step {
+                        PairStep::Block(_, task) => Ok(task.await),
+                        PairStep::Answer(_, _, task) => Err(task.await),
+                    }
+                };
+                let ended = tokio::select! {
                     biased;
                     _ = async {
                         match stop.as_mut() {
                             Some(stop) => { let _ = stop.await; }
                             None => std::future::pending::<()>().await,
                         }
-                    } => {
-                        self.stop = None;
-                        return Some(Command::Stop);
-                    }
-                    read = task => read,
+                    } => None,
+                    ended = wait => Some(ended),
                 };
-                self.pasting = None;
-                let read = read.unwrap_or_else(|_| fail("the pasted block could not be read"));
-                self.pasted(kind, read);
+                let Some(ended) = ended else {
+                    self.stop = None;
+                    return Some(Command::Stop);
+                };
+                let unread = || Failure::refused("the terminal could not be read");
+                match (self.pairing.take().expect("checked"), ended) {
+                    (PairStep::Block(kind, _), Ok(read)) => {
+                        self.pasted(kind, read.unwrap_or_else(|_| Err(unread())));
+                    }
+                    (PairStep::Answer(kind, bytes, _), Err(answer)) => {
+                        let answer = answer.unwrap_or_else(|_| Err(unread()));
+                        if let Some(command) = self.answered(kind, bytes, answer) {
+                            return Some(command);
+                        }
+                    }
+                    _ => {}
+                }
                 continue;
             }
             // `next_line` may be dropped and called again without losing input.
@@ -7317,6 +7359,44 @@ mod tests {
 
     /// What setup prints when it is done: the success line, then the next step, each
     /// command on its own line, with the folder quoted when it needs to be.
+    /// Decision 015, 1: `accept` in the session asks nothing it could not show. If the
+    /// owner's output fails, neither the paste prompt nor the code's question arms a read:
+    /// nothing waits for an answer, and no Accept command can follow.
+    #[tokio::test]
+    async fn a_code_question_not_shown_waits_for_nothing() {
+        struct Broken;
+        impl Write for Broken {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("synthetic: the terminal is gone"))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Err(std::io::Error::other("synthetic: the terminal is gone"))
+            }
+        }
+        let invite = serde_json::to_vec(&json!({
+            "aip": "0.1",
+            "kind": "invite",
+            "inviteId": "0123456789abcdef0123456789abcdef",
+            "inviter": {
+                "userId": "@sam:relay.test",
+                "deviceId": "AGENTINBOX",
+                "masterKey": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                "deviceKey": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            },
+            "expiresAt": "2026-12-11T16:18:08Z",
+        }))
+        .unwrap();
+        assert!(crate::pairfile::parse_invite(&invite).is_some());
+        let input = tokio::io::BufReader::new(&b""[..]);
+        // -1: never read, since nothing may start.
+        let mut terminal = Terminal::new(input, Broken).with_paste_terminal(-1);
+        terminal.start_paste(crate::pairfile::Kind::Invite);
+        assert!(terminal.pairing.is_none());
+        terminal.pasted(crate::pairfile::Kind::Invite, Ok(invite));
+        assert!(terminal.pairing.is_none());
+        assert!(terminal.waiting.is_none());
+    }
+
     /// Decision 015, 2: setup's secrets reach the session once each; a second request,
     /// or an invitation, fails closed, and nothing is asked again.
     #[test]
