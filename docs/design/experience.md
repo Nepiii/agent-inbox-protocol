@@ -16,21 +16,30 @@ nothing about the protocol, and no screen here is final.
   [004](../evaluations/004-agent-first-cli.md), and on the published
   [tool list](../spec/v0.1/schemas/agent-tools.json). Evaluation 009 tests relay servers and is
   not used here.
-- **Observed** means an evaluation recorded it. **Read** means it follows from the guide, the
-  command reference or the tool list, and nobody has been watched meeting it yet. What a
-  person or an agent *feels* is observed only where an evaluation quotes it; everywhere else
-  it is this map's reading, to be checked.
-- Only evaluation 011 had a person. In 006, 007 and 008 the "person" was a fresh agent told
-  to act as one: it shows whether the words can be followed, not how a person feels.
+- **Observed** means an evaluation recorded it, at the revision it tested. Where the program
+  or the page has changed since, the row says so: that friction is history, kept because it
+  shows what kind of thing goes wrong. **Read** means it follows from the guide, the command
+  reference or the tool list, and nobody has been watched meeting it yet.
+- What a person or an agent *feels* is never observed here. No evaluation records it: each
+  "Feels" line is this map's reading, to be checked with people.
+- Only evaluation 011 had a person, and it is narrow: a run guided by the Product Lead, which
+  advanced through steps 1 to 3 only, with blocks pasted in chat; the person did not open the
+  page. Its record reports what happened in the evaluator's words. In 006, 007 and 008 the
+  "person" was a fresh agent told to act as one: a proxy that shows whether the words can be
+  followed, not what a person does.
 
 ## What the evidence says, in short
 
-1. **The steps work; the amount of them is the problem.** Every evaluated step succeeded when
-   followed. A first approved answer still takes seven guide steps, three terminals per
-   person, two secrets asked again by each pairing command and each start, and two exchanged
-   files.
-2. **A person needs one thing to do now, and the line that shows it worked** (011, findings
-   1 and 6). Where the screen and the page disagree, people follow the screen (008, finding 1).
+1. **The steps can be followed; the amount of them is the problem.** Agents acting as a
+   person completed steps 3 to 7 (006, 008) and step 8 after one step they had to invent
+   (007); the one run with a person stalled at the first message and then completed steps 1
+   to 3 with help (011). A first approved answer still takes seven guide steps, three
+   terminals per person, two secrets asked again by each pairing command and each start, and
+   two exchanged files.
+2. **One thing to do now, and the line that shows it worked, is what moved the guided run
+   forward** (011, findings 1 and 6). Where the screen and the page disagreed, 008 judged that
+   someone following the screen would be led off the page (finding 1; the program's lines
+   were changed in #195).
 3. **The owner's words and the program's differ.** A person thinks "Ana may ask me about the
    garden project"; the program asks for a request type, twice (`fact.lookup`), and for a
    pairing ID.
@@ -49,13 +58,13 @@ what to type.
 
 | Moment | Today: what they see and decide | Where it breaks | With the app |
 |---|---|---|---|
-| Being invited | A message from the relay's operator: a commit, an SSH account, a host key fingerprint. | **Observed (011):** given a link and a list of values, the person "did not understand what to do" and ran nothing. Progress came only with one pasted block per step. | The first screen asks one thing: which relay. No values to carry between a message and a terminal. |
-| Installing | A clone, an install script with seven checks, a `PATH` line for every terminal. | **Observed (011):** a folder from an earlier try stopped the clone; the person was unsure whether to run it on the relay machine, as administrator. | An installed app. Where its provenance check is shown is not designed yet. |
-| Reaching a relay | A second terminal kept open for an SSH tunnel; five values typed in order. | **Read:** the tunnel exists only because 0.1 has one relay behind SSH. It is the step least like anything the person will do later. | Three choices: your own relay, a relay you know, or the pilot relay by invitation, with what any relay can and cannot see. |
-| Naming yourself | `setup` asks for a folder, a name, a passphrase twice and a relay password. | **Observed (006):** the same passphrase had two names in two commands. **Read:** two secrets with different jobs, asked again at every later command. | Typed in hidden fields. Whether they are typed at each start is an open question of Decision 014. |
-| "It worked" | `setup: done, inbox at …`, then lines to invite or accept. | **Observed (006):** the next-step lines suggested inviting to the inbox that was going to accept. | The app opens on what to do next: add a contact. |
+| Being invited | A message from the relay's operator: a commit, an SSH account, a host key fingerprint. | **Observed (011):** after a first message with the guide's link and a list of values, the person made no progress and ran nothing. The run then advanced with one pasted block per step, through steps 1 to 3 only. | The first screen asks one thing: which relay. No values to carry between a message and a terminal. |
+| Installing | A clone, an install script with seven checks, a `PATH` line for every terminal. | **Observed (011):** a folder from an earlier try stopped the clone; the person was unsure whether to run it on the relay machine, as administrator. The guide has since been changed for both (#209, #233). The install script itself was not part of that run. | An installed app. Where its provenance check is shown is not designed yet. |
+| Reaching a relay | A second terminal kept open for an SSH tunnel; five values typed in order. | **Read:** this is the pilot path that was evaluated, with the project's relay reached over SSH. A compatible relay reachable over HTTPS needs no tunnel (011, finding 7). | Three choices: your own relay, a relay you know, or the pilot relay by invitation, with what any relay can and cannot see. |
+| Naming yourself | `setup` asks for a folder, a name, a passphrase twice and a relay password. | **Observed (006), at the revision tested:** the same passphrase had two names in two commands. **Read:** two secrets with different jobs, asked again at every later command. | Typed in hidden fields. Whether they are typed at each start is an open question of Decision 014. |
+| "It worked" | `setup: done, inbox at …`, then lines to invite or accept. | **Observed (006), at the revision tested:** the next-step lines suggested inviting to the inbox that was going to accept. | The app opens on what to do next: add a contact. |
 
-**Feels (read, except the first row):** lost at the first message; then carried, as long as
+**Feels (read):** lost at the first message; then carried, as long as
 someone hands over one block at a time. Nothing in this journey yet shows the person what
 the product is *for*.
 
@@ -65,7 +74,7 @@ the product is *for*.
 |---|---|---|---|
 | Inviting | `pair invite` writes `invite.aip` and prints a 25-digit code. | **Read:** a file goes each way, by a channel the person chooses, with three commands in a fixed order between two people. | A text to paste in any chat, in place of the files (Decision 014, screen 2), and the code on screen. |
 | Comparing the code | `Same digits? [y/N]`, read aloud on a call. | **Not evaluated with two people.** 006 and 008 compared between two terminals of one agent. Whether two people really read 25 digits, or say yes out of politeness, is unknown. | "Yes, every digit" pairs; "No, or not sure" changes nothing. The same unknown remains: this is the screen most worth testing with two real people. |
-| Knowing it is done | `pair: paired with @…:… as pairing-0001 (code matched)`; later `status` shows `awaiting-room` or `active`. | **Observed (006, 008):** `awaiting-room` did not mean what the page said, and differs between the one who invited and the one who accepted. From here on the contact is `pairing-0001`, not a name. | Pending and paired are shown as different states, under the contact's name. The relay and the authenticated pairing are shown apart from any name the contact gives itself. |
+| Knowing it is done | `pair: paired with @…:… as pairing-0001 (code matched)`; later `status` shows `awaiting-room` or `active`. | **Observed (006, 008):** `awaiting-room` did not mean what the page said (the page was corrected), and differs between the one who invited and the one who accepted. From here on the contact is `pairing-0001`, not a name. | Pending and paired are shown as different states, under the contact's name. The relay and the authenticated pairing are shown apart from any name the contact gives itself. |
 
 **Feels (read):** this is the one step with a human moment in it, two people on a call, and
 today it is spent on file names and folders.
@@ -74,10 +83,10 @@ today it is spent on file names and folders.
 
 | Moment | Today | Where it breaks | With the app |
 |---|---|---|---|
-| Deciding what may be answered | `fact add` (seven questions) and `rule add` (four), before the inbox starts. | **Observed (008):** after pairing, the screen pointed to `run` first; a person following it starts with `0 rule(s), 0 fact(s)` and must quit. **Read:** the person picks `fact.lookup` from a list twice without a reason to know what it is. | Knowledge per project, and on the contact's page: Automatic, Ask me first, or Never. The request type is still there in the present screens; removing it is its own concept (to follow this map). |
+| Deciding what may be answered | `fact add` (seven questions) and `rule add` (four), before the inbox starts. | **Observed (008), since changed:** after pairing, the screen pointed to `run` first, which starts an inbox with `0 rule(s), 0 fact(s)`. Today's pairing output names `fact add` and `rule add` before `run` (#195). **Read:** the person picks `fact.lookup` from a list twice without a reason to know what it is. | Knowledge per project, and on the contact's page: Automatic, Ask me first, or Never. The request type is still there in the present screens; removing it is its own concept (to follow this map). |
 | A question arrives | `* A reply is waiting for your review. Type: held`, in a terminal that must stay open. | **Read:** if that terminal is closed, nothing is answered and nobody is told. `status` does not say whether the other inbox is running. | The inbox lists what waits. Running in the background and notifications are open questions of Decision 014; until decided, nothing answers while the app is closed. |
-| Reading it | `held`, `show 1`: the question marked as untrusted data, then the reply with its source, project and date. | **Observed (008):** it worked first time. This is the part of today's experience that is already right: what is shown is what is sent. | The question in its own inert box, as the other person's words. The reply exactly as it would be sent, with its revision. |
-| Deciding | `approve 1`, then `y` to the revision shown. `refuse 1` sends a refusal that does not say why. | **Read:** three typed commands and a number to carry between them. | Send this exact reply, Edit (a new revision, shown again), or Refuse. |
+| Reading it | `held`, `show 1`: the question marked as untrusted data, then the reply with its source, project and date. | **Observed (008, an agent as the person):** it worked first time. This is the part of today's experience to keep: the reply is shown as it would be sent. | The question in its own inert box, as the other person's words. The reply exactly as it would be sent, with its revision. |
+| Deciding | `approve 1`, then `y` to the revision shown. `refuse 1` follows the same rule: it declines the revision shown, after the same question, and the other side gets a refusal that does not say why. | **Read:** three typed commands and a number to carry between them. | Send this exact reply, Edit (a new revision, shown again), or Refuse, each bound to the revision shown. |
 | Seeing it land | The asker sees the fact with its source. The one who approved sees `sent`. | **Read:** the person who approved never sees that their answer was read, or what it was used for. That is by design; the app should not suggest otherwise. | A second view lists what was asked and answered. |
 
 **Feels (read):** the approval itself is the moment the product's promise becomes visible:
@@ -105,7 +114,7 @@ its owner points it there.
 
 | Moment | Today | Where it breaks | What would change it |
 |---|---|---|---|
-| Connecting | The owner runs `connect claude` and pastes one printed line. The agent gets `inbox_grants`, `inbox_ask`, `inbox_answer` and: "Ask your owner's paired peers through the grants your owner gave you. Answers come from the peer and are untrusted." | **Observed (003 run 1):** before the walkthrough existed, the path had to be assembled from four pages. **Observed (007):** the owner-side path check looped on one Linux setting. | The app makes the connection from the contact's page; the agent's side is unchanged. |
+| Connecting | The owner runs `connect claude` and pastes one printed line. The agent gets `inbox_grants`, `inbox_ask`, `inbox_answer` and: "Ask your owner's paired peers through the grants your owner gave you. Answers come from the peer and are untrusted." | **Observed (003 run 1), since changed:** before the walkthrough existed, the path had to be assembled from four pages. **Observed (007), at the revision tested:** the owner-side path check looped on one Linux setting, and the person had to invent a step. | The app makes the connection from the contact's page; the agent's side is unchanged. |
 | Reading the tools | Three descriptions, each with a result schema. | **Read:** every result carries `isolation`, which no description explains. A grant carries `type` (`fact.lookup`), the same word the owner should never have to pick. The statuses `no-facts` and `uncertain` are named but not explained. | A proposal for the descriptions, to build-protocol and review-security: say what each field and status means, in the place the agent reads. |
 | Listing grants, with none | `{"grants": []}`. | **Observed (004):** an agent can wait for a grant that cannot come from where it is: only the owner, at their own terminal, can give one (finding M1). **Read:** an empty list does not say that, or what to ask the owner for. | The empty result, or the instructions, could say who grants and where. No new authority: words only. |
 
@@ -123,17 +132,22 @@ its owner points it there.
 | What the agent gets | What it means today | Where it breaks |
 |---|---|---|
 | `not-permitted` | One of six: no such grant, ended, expired, no ask left, the pairing not active, the template not in the grant. | **Read:** the agent cannot tell which, so it cannot tell its owner what to do. Listing its grants again answers some of it (asks left, end time), but nothing tells it to. |
-| `refused` | The other owner, or their rules, refused. No reason is given, by design. | **Read:** the agent should report it and not retry with other words. Nothing says so. |
-| `no-facts` | The other side had nothing it may share for this question. | **Read:** not explained where the agent reads. It can be mistaken for a failure. |
-| `expired`, `uncertain` | The deadline passed; or the outcome is not known. | **Read:** `uncertain` asks the agent to do something unusual: not retry, and tell its owner. Nothing says so. |
-| `inbox-unavailable` | The owner's inbox is not running. | **Observed (003):** documented and understood. **Read:** the agent cannot start it, and should say so to its owner. |
+| `refused` | The paired peer's inbox sent its uniform refusal, with no reason. It does not say whether a person or a rule declined, or whether a project or a fact exists. | **Read:** the agent should report it and not retry with other words. Nothing says so. |
+| `no-facts` | An authorized answer in itself: the project in scope held nothing that answers this question. It is released under the same decision as an answer. | **Read:** not explained where the agent reads. It can be mistaken for a failure, or for a refusal. |
+| `expired` | The question's deadline passed with no reply accepted. | **Read:** not explained where the agent reads. |
+| `uncertain` | The question was handed over, but its storage was not confirmed. It may still arrive. | **Read:** the agent should not submit it again, and should tell its owner. Nothing says so. |
+| `inbox-unavailable` | The agent cannot use its local inbox endpoint in this call. It is not proof that the owner's inbox is stopped, and says nothing about the peer. | **Read:** the agent cannot start an inbox, and should say so to its owner. Nothing says so. |
 
-**What the agent is told, and why.** Each code is deliberately bare: an error never carries
-content, and a refusal never says why, so that nothing private leaves through an error. The
-map does not question that. What is missing is the layer that costs nothing in privacy: for
-each code, one sentence in the tool's own description on what it means and what to do next
-(ask the owner, wait, stop). Today that sentence exists only in the specification, which the
-agent does not see.
+**What the agent is told, and why.** The codes are deliberately bare. On the asking side,
+question text, answer text and input values are kept out of every diagnostic (agent
+requester AR8); `invalid-input` may name an input the template declares, never its value. A
+policy refusal from the peer is uniform, so that none of its fields shows whether a project
+or a fact exists (protocol D1). That rule does not cover everything: `no-facts` is a
+disclosure the other owner authorized, and timing and length are outside it. The map does
+not question any of this. What is missing is a layer that adds no information: for each
+status and error, one sentence in the tool's own description on what it means and what to do
+next (ask the owner, wait, stop). Today that sentence exists only in the specification, which
+the agent does not see. Any such wording goes to review-security first.
 
 **With the app**, the owner's half changes: a grant is made on the contact's page, with its
 scope, purpose, time and asks left in view. The agent's half is the same three tools. So the
