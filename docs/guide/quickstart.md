@@ -75,7 +75,7 @@ target/release/agent-inbox --dir <dir-b> init --relay http://127.0.0.1:8008 --us
 ```
 
 Each prints `Created the agent of @alice:relay.test.` (or bob). The directory holds
-`config.json` (nothing secret) and empty `rules.json` and `facts.json`. **Known issue in 0.1.0** ([#214](https://github.com/Nepiii/agent-inbox-protocol/issues/214)): If `init` fails, retry in a new, empty folder. Retrying in the same folder can register the relay account and then fail locally without creating an inbox. If that already happened, the account name may now be taken, and an invitation used for it may be spent; use a different name or contact the relay operator.
+`config.json` (nothing secret) and empty `rules.json` and `facts.json`. **Fixed in v0.1.1** ([#214](https://github.com/Nepiii/agent-inbox-protocol/issues/214)): in v0.1.0, `init` run again in the folder a failed `init` left could register the account without making an inbox. Use v0.1.1.
 
 ## 4. Pair
 
