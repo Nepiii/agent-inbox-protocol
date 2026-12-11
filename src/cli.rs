@@ -3251,6 +3251,9 @@ async fn run_with_extras<R: AsyncBufRead + Unpin, W: Write + Clone + 'static>(
     Ok(())
 }
 
+/// A pasted block being read on a blocking task.
+type PasteTask = tokio::task::JoinHandle<Result<Vec<u8>, Failure>>;
+
 /// The terminal as the owner's console.
 pub struct Terminal<R, W> {
     /// The owner's own input: in the program, the controlling terminal. Every command,
@@ -3297,10 +3300,7 @@ pub struct Terminal<R, W> {
     paste_terminal: Option<std::os::fd::RawFd>,
     /// A pasted block being read from [`Terminal::paste_terminal`], on a blocking task
     /// kept here until it ends, so that a dropped `next` loses nothing.
-    pasting: Option<(
-        crate::pairfile::Kind,
-        tokio::task::JoinHandle<Result<Vec<u8>, Failure>>,
-    )>,
+    pasting: Option<(crate::pairfile::Kind, PasteTask)>,
 }
 
 enum Waiting {

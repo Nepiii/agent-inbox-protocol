@@ -44,7 +44,7 @@ agent-inbox bridge --socket <dir>/inbox.sock --owner-uid <n>  # for an AI agent 
 
 The program alone, `agent-inbox`, opens the inbox in `~/agent-inbox`, or starts `setup` if
 nothing is there; if something is there that is not a finished inbox, it stops and says to
-run `setup`. `agent-inbox --dir <folder>` alone opens that inbox, as `run` does. `setup`
+run `setup`. With `--dir <folder>` and no command, it opens that inbox, as `run` does. `setup`
 ends by opening the inbox it made, in the same terminal.
 
 - `setup` is for a person setting up their first inbox. It asks one question at a time and
