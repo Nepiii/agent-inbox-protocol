@@ -226,16 +226,16 @@ for them before this pilot, where you recognise each other's voice, and stay on 
 
   invite
 
-   It shows a block that starts AIP1-INVITE and ends END, then a code of 25 digits.
-2. Copy the whole block, from AIP1-INVITE to END, and send it to <partner> in your usual chat
+   It shows a block that starts AIP1-INVITE and ends AIP1-END, then a code of 25 digits.
+2. Copy the whole block, from AIP1-INVITE to AIP1-END, and send it to <partner> in your usual chat
    with them. Send only the block. Never put the digits in that chat, and send neither to me.
 3. Tell <partner>, on the call, to type accept and paste the block. Then read them the 25
    digits aloud. They tell you whether every digit matches.
-4. <partner> sends you a block back, from AIP1-ACCEPT to END. Type this and press Return:
+4. <partner> sends you a block back, from AIP1-ACCEPTANCE to AIP1-END. Type this and press Return:
 
   confirm
 
-   Paste their block and press Return twice. It shows a second code of 25 digits.
+   Paste their block. It shows a second code of 25 digits.
 5. This time wait for <partner> to read you their second code. Type y only if every digit is
    the same. If any digit differs, or you are not sure who is on the call, type n and tell me.
 6. It asks what you call this contact. Type a short name for <partner>, like their first name.
@@ -250,17 +250,17 @@ To the one who accepts:
 Now add <partner>. <partner> invites; you accept. They will call you on a number they already
 had for you: stay on the call.
 
-1. <partner> sends you a block in your usual chat, from AIP1-INVITE to END. After "inbox>",
+1. <partner> sends you a block in your usual chat, from AIP1-INVITE to AIP1-END. After "inbox>",
    type this and press Return:
 
   accept
 
-   Paste the block and press Return twice. It shows a code of 25 digits.
+   Paste the block. It shows a code of 25 digits.
 2. Wait for <partner> to read you their code on the call. Don't read yours first. Type y only
    if every digit is the same. If any digit differs, or you are not sure who is on the call,
    type n and tell me.
 3. It asks what you call this contact. Type a short name for <partner>.
-4. It shows a block, from AIP1-ACCEPT to END, and a second code. Copy the whole block and send
+4. It shows a block, from AIP1-ACCEPTANCE to AIP1-END, and a second code. Copy the whole block and send
    it to <partner> in the same chat. Send only the block, never the digits.
 5. Read <partner> the second code aloud.
 
