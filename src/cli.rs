@@ -3240,6 +3240,20 @@ enum Waiting {
     GrantPurpose(GrantSpec),
     /// The preview was shown; `yes` makes exactly this grant.
     GrantConfirm(GrantSpec),
+    /// `accept` or `confirm`: the lines of a pasted block, up to its `AIP1-END` line
+    /// (Decision 011 A, in the session: Decision 015, 1).
+    Pasting {
+        kind: crate::pairfile::Kind,
+        text: String,
+    },
+    /// The block's code was shown; `y` or `yes` accepts (or confirms) exactly these bytes.
+    /// `asked` is when the question was shown: a line that comes sooner than a person can
+    /// answer is taken as the rest of a paste and answers nothing.
+    PairCode {
+        kind: crate::pairfile::Kind,
+        bytes: Vec<u8>,
+        asked: std::time::Instant,
+    },
     /// `approve <n>` or `refuse <n>` asked about one shown revision; `y` or `yes`
     /// decides exactly this: the reply's stable key, that revision, that operation. The
     /// listing number is not looked up again.
@@ -3356,12 +3370,35 @@ pub const RUN_COMMANDS: &[RunCommand] = &[
         about: "this list",
     },
     RunCommand {
+        name: "invite",
+        args: &[],
+        machine: false,
+        about: "add a contact: a block to send them, and a code to read them",
+    },
+    RunCommand {
+        name: "accept",
+        args: &[],
+        machine: false,
+        about: "paste an invite you were sent, and compare its code",
+    },
+    RunCommand {
+        name: "confirm",
+        args: &[],
+        machine: false,
+        about: "paste the block your contact sent back, and compare its code",
+    },
+    RunCommand {
         name: "quit",
         args: &[],
         machine: false,
         about: "stop (held replies are destroyed)",
     },
 ];
+
+/// How long an invite made in the session stays valid, in minutes.
+const INVITE_MINUTES: u64 = 30;
+/// A line that comes this soon after a pasted block's code question is part of the paste.
+const PASTE_QUIET: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// `help` inside `run`: the table, one command per line (a long one on two).
 fn run_help() -> String {
@@ -3478,6 +3515,81 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                     message,
                 });
             }
+            Some(Waiting::Pasting { kind, mut text }) => {
+                text.push_str(line);
+                text.push('\n');
+                if text.len() > crate::pairtext::MAX_TEXT {
+                    self.say("That is longer than any block. Nothing was done.");
+                    return None;
+                }
+                if !crate::pairtext::is_end(line) {
+                    self.waiting = Some(Waiting::Pasting { kind, text });
+                    return None;
+                }
+                let bytes = match crate::pairtext::decode(kind, text.as_bytes()) {
+                    Ok(bytes) => bytes,
+                    Err(why) => {
+                        self.say(format!(
+                            "That is not an {} block: {why}. Nothing was done.",
+                            kind.word()
+                        ));
+                        return None;
+                    }
+                };
+                let parsed = match kind {
+                    crate::pairfile::Kind::Invite => {
+                        crate::pairfile::parse_invite(&bytes).is_some()
+                    }
+                    crate::pairfile::Kind::Acceptance => {
+                        crate::pairfile::parse_acceptance(&bytes).is_some()
+                    }
+                };
+                if !parsed {
+                    self.say(format!("That is not an {}. Nothing was done.", kind.word()));
+                    return None;
+                }
+                let code = crate::pairfile::code(kind, &bytes);
+                let first = match kind {
+                    crate::pairfile::Kind::Invite => "The code of this invite:".to_owned(),
+                    crate::pairfile::Kind::Acceptance => "The code of this acceptance (a second code, for the block you were just sent):".to_owned(),
+                };
+                self.say(format!(
+                    "{first}\n   {code}\nWait for the other person to read you their code on the call. Do not read yours first.\nIs it the same, every digit? [y/N]"
+                ));
+                self.waiting = Some(Waiting::PairCode {
+                    kind,
+                    bytes,
+                    asked: std::time::Instant::now(),
+                });
+                return None;
+            }
+            Some(Waiting::PairCode { kind, bytes, asked }) => {
+                // Decision 011 A: nothing pasted can answer the code's question. A line
+                // that follows the block within the quiet period is dropped, and the
+                // question still waits.
+                if asked.elapsed() < PASTE_QUIET {
+                    self.say("Text that came with the paste was ignored. Is it the same, every digit? [y/N]");
+                    self.waiting = Some(Waiting::PairCode {
+                        kind,
+                        bytes,
+                        asked: std::time::Instant::now(),
+                    });
+                    return None;
+                }
+                if !matches!(line.trim(), "y" | "yes") {
+                    self.say(format!(
+                        "The codes were not confirmed, so nothing was done with this {}.",
+                        kind.word()
+                    ));
+                    return None;
+                }
+                return match kind {
+                    crate::pairfile::Kind::Invite => crate::pairfile::parse_invite(&bytes)
+                        .map(|invite| Command::Accept(Box::new(invite))),
+                    crate::pairfile::Kind::Acceptance => crate::pairfile::parse_acceptance(&bytes)
+                        .map(|acceptance| Command::Confirm(Box::new(acceptance))),
+                };
+            }
             Some(Waiting::GrantPurpose(mut spec)) => {
                 spec.purpose = line.to_owned();
                 self.previewing = Some(spec.clone());
@@ -3537,6 +3649,20 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                 None
             }
             ["quit"] => Some(Command::Stop),
+            ["invite"] => Some(Command::Invite(INVITE_MINUTES)),
+            ["accept"] | ["confirm"] => {
+                let kind = if words[0] == "accept" {
+                    crate::pairfile::Kind::Invite
+                } else {
+                    crate::pairfile::Kind::Acceptance
+                };
+                self.say("Paste the block you were sent:");
+                self.waiting = Some(Waiting::Pasting {
+                    kind,
+                    text: String::new(),
+                });
+                None
+            }
             ["held"] => Some(Command::Summary),
             ["rules"] => Some(Command::Rules),
             ["peers"] => Some(Command::Peers),
@@ -3801,6 +3927,27 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
     /// The answer to a command, written where `writing_to_machine` says.
     fn answer_now(&mut self, outcome: Outcome) {
         match outcome {
+            Outcome::Invited(invite) => {
+                let bytes = crate::pairfile::to_file(&*invite);
+                let bytes = crate::pairfile::significant(&bytes);
+                let code = crate::pairfile::code(crate::pairfile::Kind::Invite, bytes);
+                let block = crate::pairtext::encode(crate::pairfile::Kind::Invite, bytes);
+                self.say(format!(
+                    "Send this block to the person you are adding, and only to them, in any chat.\nSend the whole block, from AIP1-INVITE to AIP1-END, and nothing else.\nNever put the code below in that chat.\n\n{block}\nTell them to type  accept  in their inbox and paste the block.\nThen read them this code aloud, on the call:\n   {code}\nWhen they have sent you their block, type:  confirm"
+                ));
+            }
+            Outcome::Accepted(pairing_id, acceptance) => {
+                let bytes = crate::pairfile::to_file(&*acceptance);
+                let bytes = crate::pairfile::significant(&bytes);
+                let code = crate::pairfile::code(crate::pairfile::Kind::Acceptance, bytes);
+                let block = crate::pairtext::encode(crate::pairfile::Kind::Acceptance, bytes);
+                self.say(format!(
+                    "Accepted as {pairing_id}. Not paired yet: one more exchange.\n\nSend them this block, and only this block:\n\n{block}\nThen read them this second code aloud, on the call:\n   {code}"
+                ));
+            }
+            Outcome::Confirmed(pairing_id) => {
+                self.say(format!("Paired: {pairing_id}."));
+            }
             Outcome::Summary(held) => {
                 if std::mem::take(&mut self.machine_listing) {
                     // Shown, but the owner's numbering stays the owner's last listing.
