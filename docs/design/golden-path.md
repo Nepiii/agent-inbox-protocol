@@ -130,7 +130,7 @@ Creating your account and your keys…
 Unlocking your inbox also unlocks its relay account.
 Your inbox is ready and open in this window.
 Closing this window stops your inbox. To open it again, in any window, paste this line:
-  /Users/sam/aip/agent-inbox --dir /Users/sam/agent-inbox
+  /Users/sam/aip/agent-inbox
 
 To add a contact:
   if you are the one inviting, type   invite
@@ -172,13 +172,18 @@ From here to the end, everything is typed at the `inbox>` prompt, in this one wi
   ```
   Your inbox is closed. Nothing is answered until you open it again.
   To open it, in any window, paste this line:
-    /Users/sam/aip/agent-inbox --dir /Users/sam/agent-inbox
+    /Users/sam/aip/agent-inbox
   ```
 
-  The line is the exact full path of the program that was running and of this inbox's
-  folder, never the short name. The same lines are printed if a person stops during `setup`
-  once an inbox exists. The install's line has no folder, since no inbox exists yet: it opens
-  the inbox in the suggested folder, or starts `setup` if there is none.
+  The line is the exact full path of the program that was running, never the short name, and
+  it is the same line the install printed. Run with nothing after it, the program opens the
+  inbox in the suggested folder; if there is none it says
+  `You have no inbox yet. Let's make one.` and starts `setup`. The same closing lines are
+  printed if a person stops during `setup` once an inbox exists.
+  Two exceptions, same sentence: an inbox kept in another folder (only after the unfinished
+  setup case above) gets that folder on the line,
+  `/Users/sam/aip/agent-inbox --dir /Users/sam/agent-inbox-2`; and a path that cannot be
+  written as one word to paste is given in words, as `setup` does today.
 
 ### 3. Add a contact: **small change** on #229, with one **new** part
 
