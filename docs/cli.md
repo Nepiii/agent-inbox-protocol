@@ -266,7 +266,7 @@ stop it.
   path written with `--out` (or `acceptance.aip`), or `null`; `basis` is `code` or
   `trusted-channel`.
 - **A failed `init`** can leave a partial owner directory behind: start again in a new,
-  empty one. **Known issue in 0.1.0** ([#214](https://github.com/Nepiii/agent-inbox-protocol/issues/214)): If `init` fails, retry in a new, empty folder. Retrying in the same folder can register the relay account and then fail locally without creating an inbox. If that already happened, the account name may now be taken, and an invitation used for it may be spent; use a different name or contact the relay operator. A user name the relay already has (from an earlier attempt, for example)
+  empty one. A user name the relay already has (from an earlier attempt, for example)
   is refused as `this user name is already taken on this relay: choose another --user`;
   any other refusal of the registration gives the relay's HTTP status.
 - **Exit codes:** 0 done; 1 refused (usage, input, a rule); 2 the relay cannot be
@@ -697,9 +697,15 @@ checks only that the relay in `config.json` answers.
 
 **`relay-ca replace <file>`** replaces the pinned CA when the relay's operator rotates
 it: the same confirmation as `--relay-ca`, then the passphrase, and nothing is sent. It
-writes the new CA beside the old one, changes the record, changes `config.json`, then
-puts the new CA in place. Interrupted, every command refuses until you run it again with
-the new CA.
+writes the new CA and the new `config.json` beside the old ones, each under a name of
+its own (`relay-ca.pem.new-…` and `config.json.new-…`), changes the record, then puts
+the new `config.json` and the new CA in place. It removes nothing in the folder but
+those two files of its own, and names any of them it could not remove. If it stops
+before the record changes, nothing was changed. If it stops later, it says which steps
+were done and which files were not replaced: run it again with the new CA. While the
+record, `config.json` and `relay-ca.pem` disagree, commands that log in to the relay
+refuse, sending nothing. A replacement that was killed can also leave its two files,
+which nothing reads.
 
 What a remote relay changes, for whoever is on the network path and for the relay's
 operator, is in the threat model.
