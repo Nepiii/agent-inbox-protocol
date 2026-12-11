@@ -1,4 +1,4 @@
-# Decision 015: install in one command, with provenance still checked
+# Decision 016: install in one command, with provenance still checked
 
 Status: **proposed**, for review-security and the Product Lead. Issue #238 (the 0.2 gate: a Mac
 newcomer to a first answered question in under 15 minutes, one install command, provenance still
