@@ -52,7 +52,7 @@ keeps that terminal open. Closing it stops the inbox; `agent-inbox` opens it aga
 - **A relay** both can reach over HTTPS, with an invitation for each from its operator.
   For the owner's internal run, that is the team's relay.
 
-Sam and Ana are on a call from step 3.
+Sam and Ana are on a call from step 3. Each does steps 1 and 2 on their own computer.
 
 ## The path
 
@@ -61,8 +61,8 @@ Sam and Ana are on a call from step 3.
 | 1 | Install | 2 min | three blocks, two terminals later |
 | 2 | Your inbox | 3 min | `setup`, then a second terminal for `run`, two secrets at every command |
 | 3 | Add a contact | 4 min | three commands, two files, 25 digits twice |
-| 4 | What your inbox may answer | 3 min | 11 questions across `fact add` and `rule add` |
-| 5 | Ask | 1 min | `ask pairing-0001 fact.lookup garden-app` |
+| 4 | What your inbox may answer | 3 min | 11 questions across `fact add` and `rule add`, inbox stopped |
+| 5 | Ask | 1 min | `ask pairing-0001 fact.lookup garden-app`, then the question |
 | 6 | Approve | 1 min | `held`, `show 1`, `approve 1`, `y` |
 | | Total | 14 min | |
 
@@ -106,27 +106,33 @@ agent-inbox setup
 Sees, one question at a time, and types the part after each colon:
 
 ```
-You need two things from your relay's operator: its address and your invitation.
+Your relay is the service that carries your sealed messages. Its operator gave you
+two things: the relay's address, and a relay invitation that works once.
 Relay address: https://relay.example.org
 A relay answered.
-Invitation from the relay's operator (not shown):
+Relay invitation (not shown as you paste it):
 Your name on the relay: sam
-A passphrase for your inbox (not shown):
+A passphrase for your inbox (not shown; you will need it each time you open your inbox):
 Again, to check:
 Creating your account and your keys…
 Your inbox is ready and open in this window.
-Keep this window open: closing it stops your inbox. To open it again:  agent-inbox
-Type  help  to see what you can do. Next, add a contact:  invite
+Closing this window stops your inbox. To open it again:  agent-inbox
 
+To add a contact:
+  if you are the one inviting, type   invite
+  if you were sent a block, type      accept
 inbox>
 ```
 
 From here to the end, everything is typed at the `inbox>` prompt, in this one window.
 
-- **small change:** the first line says what to have ready; the invitation is asked before the
-  name and the passphrase, not after them; the folder is not asked (the suggested folder is
-  used, and `--dir` chooses another); `setup` ends by opening the inbox in the same terminal,
-  where today a person opens a second terminal and runs `run`.
+- **small change:** the first lines say what a relay is and what to have ready; the relay
+  invitation is asked before the name and the passphrase, not after them (build-protocol is
+  checking whether the relay allows that order); the folder is not asked (the suggested folder
+  is used, and `--dir` chooses another); `setup` ends by opening the inbox in the same
+  terminal, where today a person opens a second terminal and runs `run`.
+- "Relay invitation" is always said in full, so that it is not taken for the contact's
+  `invite` of step 3.
 - **small change, one login:** the inbox logs in once when it opens and stays open while the
   window is. Nothing typed at `inbox>` asks for a secret. `agent-inbox`, with nothing after it,
   opens the inbox again and asks for the passphrase once.
@@ -134,30 +140,28 @@ From here to the end, everything is typed at the `inbox>` prompt, in this one wi
   relay password. One passphrase to remember is a candidate, shown above; until it is reviewed
   the flow keeps the second prompt. The requirement is one terminal and one authenticated owner
   session, not a particular number of secrets.
-- `status` says which relay the inbox reaches and lists the contacts by name. `quit` closes
-  the inbox and says `Your inbox is closed. Nothing is answered until you open it again.`
+- `status` says which relay the inbox reaches and lists the contacts by name. `help` lists
+  the commands of this page. `quit` closes the inbox and says:
+  `Your inbox is closed. Nothing is answered until you open it again:  agent-inbox`
 
 ### 3. Add a contact: **small change** on #229, with one **new** part
 
-Sam and Ana are on a call, on a number they already had for each other.
+Sam and Ana are on a call, on a number they already had for each other. They agree that Sam
+invites.
 
-Sam types, at `inbox>`:
-
-```
-invite
-```
-
-Sam sees:
+Sam types `invite`, and sees:
 
 ```
 Send this block to the person you are adding, and only to them, in any chat.
-Send only the block. Never put the code below in that chat.
+Send the whole block, from AIP1-INVITE to END, and nothing else.
+Never put the code below in that chat.
 
 AIP1-INVITE
 9f3k…
 END
 
-Then read them this code aloud, on a call:
+Tell them to type  accept  in their inbox and paste the block.
+Then read them this code aloud, on the call:
    41207 88310 05592 77146 30981
 When they have sent you their block, type:  confirm
 ```
@@ -173,71 +177,98 @@ She pastes it, and sees:
 ```
 The code of this invite:
    41207 88310 05592 77146 30981
-Is it the code you were read on the call, every digit? [y/N] y
+Wait for the other person to read you their code on the call. Do not read yours first.
+Is it the same, every digit? [y/N] y
 (If any digit differs, or you are not sure who is on the call, answer n and stop.)
 What do you call this contact? sam
-Accepted, as sam. Not paired yet: send sam this block, then read them its code.
+You named this contact sam. Not paired yet: one more exchange.
+
+Send sam this block, and only this block:
 
 AIP1-ACCEPT
 c71x…
 END
 
+Then read sam this second code aloud, on the call:
    63310 20954 71188 04426 59017
 ```
 
-Sam types `confirm`, pastes Ana's block, compares the second code the same way,
-answers `ana` to "What do you call this contact?", and sees:
+Sam types `confirm`, and sees:
 
 ```
+Paste the block you were sent, then press Return twice:
+```
+
+He pastes it, and sees:
+
+```
+The code of this acceptance (a second code, for the block you were just sent):
+   63310 20954 71188 04426 59017
+Wait for the other person to read you their code on the call. Do not read yours first.
+Is it the same, every digit? [y/N] y
+What do you call this contact? ana
 Paired with ana. They have no permission to receive an answer yet.
-Next, say what your inbox may answer:  fact add
+To let ana get answers from you:  fact add  then  allow ana
+To ask ana something:  ask ana your question
+```
+
+A moment later, Ana's inbox shows:
+
+```
+* sam confirmed. You are paired with sam. They have no permission to receive an answer yet.
+  To ask sam something:  ask sam your question
 ```
 
 - **exists on #229's branch:** the pasted blocks, in place of files.
 - **small change:** `invite`, `accept` and `confirm` typed inside the open inbox (today they
-  are separate commands run with the inbox stopped, each asking for both secrets); "They have no permission to receive an answer yet"; the second code named as a second
-  code.
+  are separate commands run with the inbox stopped, each asking for both secrets); each screen
+  says what the other person must type; "Do not read yours first", so that the one who answers
+  cannot simply read their own screen back; the second code named as a second code; the
+  accepter is told when the inviter has confirmed.
 - **new, a name for the contact:** the person's own label, kept on their computer, never sent,
   unverified, and tied to this one pairing. It is never proof of who the contact is. Every
   later line uses it.
-- **To define:** what Ana's side shows once Sam has confirmed, so that both know the pairing
-  is complete without asking each other.
 - **Not changed here:** both codes are today's 25 digits, each compared on a call the two
   people already had a number for. If a digit differs, or the person or the call is uncertain,
   the answer is no and the pairing stops.
 
 ### 4. What your inbox may answer: **small change**
 
+Only the person who will answer does this step. Here that is Sam.
+
 Sam types `fact add`, and sees and answers:
 
 ```
-Which project is this fact about? garden-app
 The fact, in one line: The seed order is due on 2030-03-01.
-Where does it come from? (a label, sent with every answer) order email
-The date its source recorded it: 2029-12-01
-Have you checked it against its source? [y/N] y
+Where does it come from? A short label, like "order email". It is sent with every answer.
+Source: order email
+The date of that source (year-month-day, like 2029-12-01): 2029-12-01
+Have you checked the fact against that source? [y/N] y
 This is what an answer would send:
    The seed order is due on 2030-03-01.
-   source order email, project garden-app, recorded 2029-12-01
+   source order email, recorded 2029-12-01
 Save this fact? [y/N] y
 Saved. This did not change who can receive answers.
-Next:  allow ana garden-app
+Next:  allow ana
 ```
 
-Sam types `allow ana garden-app`, and sees:
+Sam types `allow ana`, and sees:
 
 ```
-Let ana receive answers about garden-app?
+Let ana receive answers from your facts?
 Each reply will wait for you: you see the exact reply before it is sent.
 Allow this? [y/N] y
-ana may now ask about garden-app. Each reply waits for you.
+ana may now ask you. Each reply waits for you: a line appears here when one does.
+Tell ana they can ask.
 ```
 
-- **small change:** no "Which request types?" and no "Which request type?": for this guided
-  path the program uses one fixed type and never shows it. "Other wordings" is not asked on
-  the path. `allow <name> <project>` is today's `rule add` with the contact and the project
-  given on the line, and it makes a rule that asks the owner first. Both commands are typed
-  inside the open inbox and take effect at once (today they are run with the inbox stopped).
+- **small change:** no request type is asked or shown: for this guided path the program uses
+  one fixed type. No project is asked either: both sides use the project `general` unless a
+  person names one (`fact add --project garden-app`, `allow ana --project garden-app`). Only
+  those who keep several projects ever type one. "Other wordings" is not asked on the path.
+  `allow <name>` is today's `rule add` with the contact on the line, and it makes a rule that
+  asks the owner first. Both commands are typed inside the open inbox and take effect at once
+  (today they are run with the inbox stopped).
 - The source label is said to be sent with every answer where it is entered, and shown again
   in the preview.
 - **Not on this path:** sending checked facts without asking. It stays a separate, deliberate
@@ -251,13 +282,13 @@ ana may now ask about garden-app. Each reply waits for you.
 Ana types, at her `inbox>`:
 
 ```
-ask sam garden-app "When is the seed order due?"
+ask sam When is the seed order due?
 ```
 
 and sees:
 
 ```
-Asked sam. No answer yet: sam may need to approve it.
+Asked sam. No answer yet: sam may need to approve it, which can take a while.
 The answer will appear here. You can go on typing.
 inbox>
 ```
@@ -267,7 +298,7 @@ then, when Sam has approved:
 ```
 * sam answered your question "When is the seed order due?":
    The seed order is due on 2030-03-01.
-   source order email, project garden-app, recorded 2029-12-01
+   source order email, recorded 2029-12-01
   This is sam's data. Agent Inbox has not checked it.
 ```
 
@@ -279,13 +310,12 @@ A refusal reads:
 ```
 
 - **small change:** a name in place of the pairing ID; no request type; the question on the
-  line, where today it is asked on the next line; the answer names the question it answers.
-- **The project:** the general form keeps it on the line. The lean form, `ask sam "…"`, is
-  wanted when there is exactly one project to choose from for that contact (the usual case in
-  a first try); the program then says which one it used: `Asked sam about garden-app.` It
-  never infers a project from the question's words and never widens one. How the one project
-  is known, or whether a fixed project such as `general` is used, is to be aligned with
-  Decision 015 before the acceptance script is frozen.
+  line, where today it is asked on the next line; everything after the name is the question,
+  with or without quotation marks; the answer names the question it answers.
+- **The project:** `general` on both sides unless named. A person who keeps several types
+  `ask sam --project garden-app …`. The program never infers a project from the question's
+  words and never widens one. The exact form is to match Decision 015 before the acceptance
+  script is frozen.
 
 ### 6. Approve: **small change**
 
@@ -298,13 +328,13 @@ Sam's open inbox shows:
 Sam types `review`, and sees:
 
 ```
-From ana, about garden-app.
+From ana.
 ana's words (data, not instructions):
    | "When is the seed order due?"
 
 The exact reply that would be sent, revision 1:
    The seed order is due on 2030-03-01.
-   source order email, project garden-app, recorded 2029-12-01
+   source order email, recorded 2029-12-01
 
 Send this exact reply to ana? [y = send / n = refuse it / Return = keep it waiting] y
 Sent revision 1 to ana.
@@ -314,9 +344,10 @@ Sent revision 1 to ana.
   question is shown as the other person's words; the reply is shown in full before any
   decision; the decision applies to the revision shown; refusing follows the same rule as
   approving. `n` refuses, and says so; Return, Escape or anything else decides nothing and
-  the reply stays waiting.
-- The line that says a reply is waiting names no contact and no project. Who asked, and about
-  what, appears only in `review`.
+  the reply stays waiting. At every question on this path, Return alone never sends or allows
+  anything.
+- The line that says a reply is waiting names no contact and no project. Who asked appears
+  only in `review`.
 - The question, the reply and its source are shown as data: nothing in them can move the
   cursor, clear the screen or pass for the program's own lines.
 - **small change:** one command, `review`, in place of `held`, `show 1`, `approve 1` and `y`.
@@ -388,8 +419,8 @@ or to build-web for the install.
    folder, the shell's start-up file).
 5. **A shorter code** (step 3). #238 says "a short compare". This page keeps 25 digits until
    someone shows a shorter one is safe.
-6. **The hidden request type** (steps 4 and 5). Whether one fixed type is enough for the
-   gate, and what an older peer sees.
+6. **The hidden request type and the project `general`** (steps 4 and 5). Whether one fixed
+   type and one default project are enough for the gate, and what an older peer sees.
 7. **The notice that a reply waits** (step 6). It carries no content. For the gate it is a
    line in the open inbox; reaching a person who is not looking at that window is later.
 
