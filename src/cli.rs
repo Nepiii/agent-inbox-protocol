@@ -4498,7 +4498,9 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
             return;
         };
         // Marking pastes from before the prompt until the answer (Decision 011 A).
-        let mut terminal = match PasteTerminal::open(fd) {
+        // The controlling terminal, read and written through its own descriptor; the
+        // session's owner input must be that same terminal.
+        let mut terminal = match PasteTerminal::open(Some(fd)) {
             Ok(terminal) => terminal,
             Err(Failure(why, ..)) => {
                 self.say(format!("Nothing was done: {why}."));
