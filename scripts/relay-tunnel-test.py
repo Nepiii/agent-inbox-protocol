@@ -27,7 +27,13 @@ spec = importlib.util.spec_from_loader("relay_tunnel", loader)
 rt = importlib.util.module_from_spec(spec)
 loader.exec_module(rt)
 
+# This run's own temp folder, for everything the tests and the script under test make. The
+# script runs in this process (loaded above) and makes its folder with tempfile, and the tests
+# count such folders before and after a refusal. In the machine's shared temp folder, another
+# run of the tunnel or of these tests at the same moment would be counted as well.
+SYSTEM_TMP = tempfile.gettempdir()
 TMP = Path(tempfile.mkdtemp())
+tempfile.tempdir = str(TMP)
 KEY = TMP / "id_test"
 KEY.write_text("synthetic, never used\n")
 # A well-formed ED25519 public key whose key bytes are all zero: synthetic, built here.
@@ -203,6 +209,23 @@ class Refusals(unittest.TestCase):
         def proxy(config):
             return mirrored(config) + "proxycommand nc %h %p\n"
         self.refused(ARGS, FakeTools(settings=proxy), "proxycommand is set")
+
+    def test_another_runs_folder_is_not_counted(self):
+        """What another run of the tunnel, or of these tests, makes in the machine's shared temp
+        folder at the same moment is not this run's: a refusal here leaves no folder of its
+        own, whatever appears there meanwhile."""
+        made = []
+
+        def meanwhile(config):
+            # As another process's tunnel does, while this one is being refused.
+            made.append(tempfile.mkdtemp(prefix="aip-tunnel-", dir=SYSTEM_TMP))
+            return mirrored(config) + "remoteforward [127.0.0.1]:9 [127.0.0.1]:9\n"
+        try:
+            self.refused(ARGS, FakeTools(settings=meanwhile), "remoteforward is set")
+            self.assertEqual(len(made), 1)
+        finally:
+            for folder in made:
+                os.rmdir(folder)
 
     def test_values_ssh_would_expand_or_break_on(self):
         for bad in (["--host", "192.0.2.10\nProxyCommand x"], ["--host", "%h"], ["--host", "a b"],

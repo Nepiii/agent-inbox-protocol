@@ -944,18 +944,140 @@ pub fn confirmed_ca(
     Ok(crate::relay::Trust::Pinned { sha256, der })
 }
 
+/// The staging name for one publication of `path`: beside it, and this call's alone,
+/// `<name>.new-` and 32 hexadecimal digits from the system's random source. Nothing else
+/// in the folder has that name, and the file is made new under it, so what this call
+/// removes there is only ever what it made itself.
+fn staging_name(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(format!(".new-{}", crate::requester::os_random()));
+    PathBuf::from(name)
+}
+
+/// The steps of `relay-ca replace` that change something, in their order
+/// ([`replace_relay_ca`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReplaceStep {
+    /// The new CA is written under a staging name of the run's own.
+    StageCa,
+    /// The new `config.json` is written under a staging name of the run's own.
+    StageConfig,
+    /// The store's relay record is changed to name the new CA.
+    Record,
+    /// The staged `config.json` takes the old one's place.
+    Config,
+    /// The staged CA takes the old `relay-ca.pem`'s place.
+    Ca,
+}
+
+/// For tests: a failure made at one step of `relay-ca replace`
+/// ([`replace_relay_ca_with_fault`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReplaceFault {
+    /// The step that fails.
+    pub step: ReplaceStep,
+    /// For the two staging steps: the failure comes after the staging file was made (while
+    /// it is written), not before. Only `false` makes a failure at the other steps.
+    pub after_creating: bool,
+    /// Removing this run's staging files fails as well.
+    pub cleanup_fails: bool,
+}
+
+/// What a `relay-ca replace` that stops before its last step did and did not do, as the
+/// refusal says it after its reason. Only what is known is said: the steps that were
+/// done and the files that were not replaced. Whether the record, `config.json` and
+/// `relay-ca.pem` then disagree depends on what they held before (the same CA again, or
+/// an earlier replacement that stopped), and is not claimed.
+const REPLACE_LEFT_NOTHING: &str = "nothing was changed";
+const REPLACE_LEFT_RECORD_MAYBE: &str = "config.json and relay-ca.pem were not replaced, and the store's relay record may or may not have been changed to this CA: run relay-ca replace again with this CA. While the record, config.json and relay-ca.pem disagree, commands that log in to the relay refuse, sending nothing";
+const REPLACE_LEFT_RECORD: &str = "the store's relay record was changed to this CA; config.json and relay-ca.pem were not replaced: run relay-ca replace again with this CA. While they disagree with the record, commands that log in to the relay refuse, sending nothing";
+const REPLACE_LEFT_RECORD_AND_CONFIG: &str = "the store's relay record and config.json were changed to this CA; relay-ca.pem was not replaced: run relay-ca replace again with this CA. While it is not the CA config.json pins, commands that log in to the relay refuse, sending nothing";
+
 /// `relay-ca replace <file>` (Decision 004, 3c): the pinned CA of this inbox's `https://`
 /// relay, replaced by a confirmed one, without sending anything. The store is opened with
 /// the passphrase (the account password is not asked for, and nothing logs in). Its
-/// record must bind this inbox to the origin `config.json` names, pinned; then, in order:
-/// the new CA is written beside the old one, the record is changed, `config.json` is
-/// changed, and the new CA takes the old one's place. Interrupted anywhere, the three
-/// disagree and every command refuses before sending anything; running the replacement
-/// again with the new CA makes them agree. Returns the new SHA-256.
+/// record must bind this inbox to the origin `config.json` names, pinned. Returns the new
+/// SHA-256.
+///
+/// The steps, in order ([`ReplaceStep`]): the new CA and the new `config.json` are each
+/// written under a staging name of this run's own ([`staging_name`]), made new; the
+/// record is changed; the staged `config.json` takes the old one's place; the staged CA
+/// takes the old one's place. A staging file is this run's from the moment it is made
+/// (exclusively, [`crate::ownerfile::create_exclusive`]); nothing in the folder is
+/// removed but such a file, and one that cannot be removed is named in the refusal.
+/// Where it stops, and what was done:
+///
+/// - before the record: nothing was changed;
+/// - at the record: `config.json` and `relay-ca.pem` were not replaced, and the record may
+///   or may not have been changed (a store write that fails is not known to be undone);
+/// - after the record, before `config.json`: the record was changed, the two files not;
+/// - after `config.json`, before the CA: the record and `config.json` were changed,
+///   `relay-ca.pem` not.
+///
+/// Whether the three then disagree depends on what they held before: replacing a CA by
+/// itself, or after an earlier replacement that stopped, can leave them agreeing. While
+/// they disagree, opening the inbox to log in refuses before anything is sent
+/// (`relay-binding-mismatch`, or `relay-ca-refused` for the file). Running the
+/// replacement again with the new CA, which reads only `config.json`'s origin and the
+/// record's, makes them agree from each of these. A run that is killed between steps
+/// leaves the same, and may leave its staging files, which nothing reads.
 pub async fn replace_relay_ca(
     dir: &Path,
     trust: crate::relay::Trust,
     secrets: &mut impl Secrets,
+) -> Result<String, Failure> {
+    replace_relay_ca_with(dir, trust, secrets, None).await
+}
+
+/// For tests: [`replace_relay_ca`], made to fail at `step` before that step does
+/// anything, as a failure of that step would: what is left in the folder and in the
+/// store, and what the refusal says, are those of a real failure there.
+#[cfg(feature = "test-support")]
+pub async fn replace_relay_ca_failing_at(
+    dir: &Path,
+    trust: crate::relay::Trust,
+    secrets: &mut impl Secrets,
+    step: ReplaceStep,
+) -> Result<String, Failure> {
+    let fault = ReplaceFault {
+        step,
+        after_creating: false,
+        cleanup_fails: false,
+    };
+    replace_relay_ca_with(dir, trust, secrets, Some(fault)).await
+}
+
+/// For tests: [`replace_relay_ca`] with the failure `fault` describes.
+#[cfg(feature = "test-support")]
+pub async fn replace_relay_ca_with_fault(
+    dir: &Path,
+    trust: crate::relay::Trust,
+    secrets: &mut impl Secrets,
+    fault: ReplaceFault,
+) -> Result<String, Failure> {
+    replace_relay_ca_with(dir, trust, secrets, Some(fault)).await
+}
+
+/// A test's failure, where `fault` puts one: at `step`, `before` or after its staging
+/// file is made.
+fn faulted(
+    fault: Option<ReplaceFault>,
+    step: ReplaceStep,
+    after_creating: bool,
+) -> std::io::Result<()> {
+    match fault {
+        Some(f) if f.step == step && f.after_creating == after_creating => {
+            Err(std::io::Error::other("a failure made by a test"))
+        }
+        _ => Ok(()),
+    }
+}
+
+async fn replace_relay_ca_with(
+    dir: &Path,
+    trust: crate::relay::Trust,
+    secrets: &mut impl Secrets,
+    fault: Option<ReplaceFault>,
 ) -> Result<String, Failure> {
     let claimed = Claimed::new(dir, false)?;
     let dir = claimed.dir().to_owned();
@@ -992,18 +1114,116 @@ pub async fn replace_relay_ca(
             inert(&recorded.describe())
         ));
     }
-    let staged = dir.join(format!("{RELAY_CA_FILE}.new"));
-    let _ = std::fs::remove_file(&staged);
-    write_new(&staged, pem_of(der).as_bytes())?;
-    loaded
-        .set_relay_binding(serde_json::to_vec(&wanted)?)
-        .await?;
     config.relay_ca_sha256 = wanted.ca_sha256.clone();
-    let staged_config = dir.join("config.json.new");
-    let _ = std::fs::remove_file(&staged_config);
-    write_new(&staged_config, &serde_json::to_vec_pretty(&config)?)?;
-    std::fs::rename(&staged_config, dir.join("config.json"))?;
-    std::fs::rename(&staged, dir.join(RELAY_CA_FILE))?;
+    let new_config = serde_json::to_vec_pretty(&config)?;
+    let record = serde_json::to_vec(&wanted)?;
+    let live_ca = dir.join(RELAY_CA_FILE);
+    let live_config = dir.join("config.json");
+    let staged_ca = staging_name(&live_ca);
+    let staged_config = staging_name(&live_config);
+
+    // The staging files this run made and that are still under their staging names: the
+    // only files it ever removes. A file is listed the moment it is made, exclusively, so
+    // whatever fails after that, it is removed or named. Whatever stops the run, they go
+    // first; then the refusal says why, what was done, and any that could not be removed.
+    let mut made: Vec<PathBuf> = Vec::new();
+    let stop = |made: &mut Vec<PathBuf>, why: String, left: &str| -> Failure {
+        let cleanup_fails = fault.is_some_and(|f| f.cleanup_fails);
+        let kept: Vec<String> = made
+            .drain(..)
+            .filter(|path| {
+                let removed = if cleanup_fails {
+                    Err(std::io::Error::other("a failure made by a test"))
+                } else {
+                    std::fs::remove_file(path)
+                };
+                match removed {
+                    Ok(()) => false,
+                    Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+                }
+            })
+            .map(|path| inert_path(&path))
+            .collect();
+        let mut text = format!("{why}; {left}");
+        if !kept.is_empty() {
+            text.push_str(&format!(
+                "; this run's staging file(s) {} could not be removed (nothing reads them)",
+                kept.join(", ")
+            ));
+        }
+        Failure::refused(text)
+    };
+
+    // Both new files first: until the record changes, a failure leaves the inbox as it
+    // was. Each is made exclusively (a file that is there is never taken over, and is not
+    // this run's), listed as this run's at once, then set owner-only, written and synced.
+    for (step, staged, content, what) in [
+        (
+            ReplaceStep::StageCa,
+            &staged_ca,
+            pem_of(der).into_bytes(),
+            "the new CA",
+        ),
+        (
+            ReplaceStep::StageConfig,
+            &staged_config,
+            new_config.clone(),
+            "the new config.json",
+        ),
+    ] {
+        let created =
+            faulted(fault, step, false).and_then(|()| crate::ownerfile::create_exclusive(staged));
+        let mut file = match created {
+            Ok(file) => file,
+            Err(e) => {
+                let why = format!("{what} could not be written ({})", e.kind());
+                return Err(stop(&mut made, why, REPLACE_LEFT_NOTHING));
+            }
+        };
+        made.push(staged.clone());
+        let written = faulted(fault, step, true)
+            .and_then(|()| crate::ownerfile::owner_only(&file))
+            .and_then(|()| file.write_all(&content))
+            .and_then(|()| file.sync_all());
+        drop(file);
+        if let Err(e) = written {
+            let why = format!("{what} could not be written ({})", e.kind());
+            return Err(stop(&mut made, why, REPLACE_LEFT_NOTHING));
+        }
+    }
+
+    // The record.
+    let recorded = match faulted(fault, ReplaceStep::Record, false) {
+        Err(e) => Err(e.to_string()),
+        Ok(()) => loaded
+            .set_relay_binding(record)
+            .await
+            .map_err(|e| Failure::from(e).0),
+    };
+    if let Err(e) = recorded {
+        let why = format!("the store's relay record could not be changed ({e})");
+        return Err(stop(&mut made, why, REPLACE_LEFT_RECORD_MAYBE));
+    }
+
+    let renamed = faulted(fault, ReplaceStep::Config, false)
+        .and_then(|()| std::fs::rename(&staged_config, &live_config));
+    if let Err(e) = renamed {
+        let why = format!("config.json could not be replaced ({})", e.kind());
+        return Err(stop(&mut made, why, REPLACE_LEFT_RECORD));
+    }
+    made.retain(|path| *path != staged_config);
+
+    let renamed =
+        faulted(fault, ReplaceStep::Ca, false).and_then(|()| std::fs::rename(&staged_ca, &live_ca));
+    if let Err(e) = renamed {
+        let why = format!("{RELAY_CA_FILE} could not be replaced ({})", e.kind());
+        return Err(stop(&mut made, why, REPLACE_LEFT_RECORD_AND_CONFIG));
+    }
+    // Done: the two renames are on disk once the folder is synced. If that cannot be
+    // done, the replacement is still the one this run made.
+    if let Ok(folder) = std::fs::File::open(&dir) {
+        let _ = folder.sync_all();
+    }
     Ok(wanted.ca_sha256.unwrap_or_default())
 }
 
@@ -1194,16 +1414,6 @@ async fn refused_after_login(
     Failure(format!("{why}; {done}; {device}"), exit, code)
 }
 
-/// The staging name for one publication of `path`: beside it, and this call's alone,
-/// `<name>.new-` and 32 hexadecimal digits from the system's random source. Nothing else
-/// in the folder has that name, and the file is made new under it, so what this call
-/// removes there is only ever what it made itself.
-fn staging_name(path: &Path) -> PathBuf {
-    let mut name = path.as_os_str().to_owned();
-    name.push(format!(".new-{}", crate::requester::os_random()));
-    PathBuf::from(name)
-}
-
 /// Publishes `content` as the new file `path`: whole, or not at all, and never over a
 /// file that is there. For the file that makes a folder an inbox.
 ///
@@ -1227,9 +1437,12 @@ fn publish_new(path: &Path, content: &[u8]) -> Result<(), Failure> {
 fn publish_staged(path: &Path, staged: &Path, content: &[u8]) -> Result<(), Failure> {
     // Made new, or not at all: if anything is at the staging name it is not this call's,
     // and is left as it is.
-    let mut file = crate::ownerfile::create_or_nothing(staged)?;
-    // From here the staged file is this call's own, and is removed however this ends.
-    let written = file.write_all(content).and_then(|()| file.sync_all());
+    let mut file = crate::ownerfile::create_exclusive(staged)?;
+    // From here the staged file is this call's own: it is removed however this ends, and
+    // named in the refusal if it cannot be.
+    let written = crate::ownerfile::owner_only(&file)
+        .and_then(|()| file.write_all(content))
+        .and_then(|()| file.sync_all());
     drop(file);
     let linked = written.map_err(Failure::from).and_then(|()| {
         std::fs::hard_link(staged, path).map_err(|e| {
@@ -1247,8 +1460,17 @@ fn publish_staged(path: &Path, staged: &Path, content: &[u8]) -> Result<(), Fail
             }
         })
     });
-    let _ = std::fs::remove_file(staged);
-    linked?;
+    let removed = std::fs::remove_file(staged);
+    if let Err(Failure(why, exit, code)) = linked {
+        let why = match removed {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => format!(
+                "{why}; its staging file {} could not be removed (nothing reads it)",
+                inert_path(staged)
+            ),
+            _ => why,
+        };
+        return Err(Failure(why, exit, code));
+    }
     if let Some(folder) = path.parent() {
         if let Ok(folder) = std::fs::File::open(folder) {
             let _ = folder.sync_all();
@@ -1308,6 +1530,16 @@ async fn login_refused(anonymous: &HttpTransport) -> Failure {
     }
 }
 
+/// Whether a file is there, from what looking at it said. Only "not found" means that it
+/// is not. Any other failure is not an answer: it is an error, never "absent".
+fn is_there<T>(looked: std::io::Result<T>) -> std::io::Result<bool> {
+    match looked {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
 async fn init_with(
     dir: &Path,
     relay: &crate::relay::Relay,
@@ -1336,6 +1568,27 @@ async fn init_with(
     }
     if dir.join("config.json").exists() {
         return Err(Failure::refused("this directory already holds an agent").code("inbox-exists"));
+    }
+    // A folder that already holds keys, or the state that goes with them, cannot become a
+    // new inbox, and an account registered for it would be left without one (#214). So
+    // that is said here: before a secret is read, and before anything is asked of the
+    // relay. What claiming a new folder makes (the lock and an empty crypto/) is not
+    // that, so an `init` that stopped before its keys were made is simply run again.
+    // Only "not found" says that there is no state file: if it cannot be looked at, the
+    // folder is refused as well.
+    let state = dir.join("state.json");
+    let state_there = is_there(state.symlink_metadata()).map_err(|e| {
+        Failure::refused(format!(
+            "{} cannot be checked ({}): nothing was asked of the relay",
+            inert(&state.to_string_lossy()),
+            e.kind()
+        ))
+    })?;
+    if claimed.has_key_store_entries() || state_there {
+        return fail(format!(
+            "{} already holds keys or state, from an inbox or from an init that did not finish: use a new, empty folder; nothing was asked of the relay",
+            inert(&dir.to_string_lossy())
+        ));
     }
     let passphrase = secrets.get(Secret::StorePassphrase)?;
     let password = secrets.get(Secret::AccountPassword)?;
@@ -8260,6 +8513,130 @@ approve 1
         (format!("http://127.0.0.1:{port}"), seen)
     }
 
+    /// #214: a folder that already holds keys, or the state that goes with them, is no
+    /// place for a new inbox, and `init` says so before it reads a secret or asks the
+    /// relay anything, so that no account is registered for an inbox that cannot be made.
+    /// A folder that was only claimed before (its lock and an empty `crypto/`, which is
+    /// what an `init` leaves that stopped before its keys were made) is not refused: it
+    /// goes on to its secrets and to the relay (control, which also shows that the
+    /// stand-in relay records what reaches it).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn init_refuses_a_folder_with_keys_or_state_before_asking_anything() {
+        struct NotAsked;
+        impl Secrets for NotAsked {
+            fn get(&mut self, secret: Secret) -> Result<String, Failure> {
+                panic!("{secret:?} was asked for");
+            }
+        }
+        struct Both;
+        impl Secrets for Both {
+            fn get(&mut self, secret: Secret) -> Result<String, Failure> {
+                Ok(match secret {
+                    Secret::StorePassphrase => "synthetic passphrase".to_owned(),
+                    Secret::AccountPassword => "synthetic-password".to_owned(),
+                    Secret::RegistrationToken => panic!("no invitation is asked for here"),
+                })
+            }
+        }
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target/tmp")
+            .join(format!("init-held-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        // A folder as a first `init` leaves it when it stops before its keys are made. It is
+        // made by hand, so that each folder's lock is taken once only in this test, by the
+        // `init` under test: never a second time on a file that a child process started
+        // by another test could still hold open.
+        let claimed = |name: &str| {
+            use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+            let dir = root.join(name);
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(dir.join("crypto"))
+                .unwrap();
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(dir.join("agent.lock"))
+                .unwrap();
+            dir
+        };
+        let answers = || vec![(200, json!({})), (200, json!({}))];
+
+        // Every file under a folder, with its bytes.
+        fn files(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+            let mut all = Vec::new();
+            let mut stack = vec![dir.to_owned()];
+            while let Some(folder) = stack.pop() {
+                for entry in std::fs::read_dir(&folder).unwrap() {
+                    let path = entry.unwrap().path();
+                    if path.is_dir() {
+                        stack.push(path);
+                    } else {
+                        let bytes = std::fs::read(&path).unwrap();
+                        all.push((path, bytes));
+                    }
+                }
+            }
+            all.sort();
+            all
+        }
+
+        // Keys and no state file; a state file and no keys.
+        let with_keys = claimed("keys");
+        std::fs::write(with_keys.join("crypto/synthetic.sqlite3"), b"synthetic").unwrap();
+        let with_state = claimed("state");
+        std::fs::write(with_state.join("state.json"), b"{}").unwrap();
+        for dir in [&with_keys, &with_state] {
+            let before = files(dir);
+            let (relay, seen) = scripted_relay(answers());
+            let Failure(why, exit, code) = init(dir, &relay, "someone", "DEVICE", &mut NotAsked)
+                .await
+                .expect_err("an inbox was made over keys or state");
+            assert!(why.contains("already holds keys or state"), "{why}");
+            assert!(why.contains("use a new, empty folder"), "{why}");
+            assert!(why.ends_with("nothing was asked of the relay"), "{why}");
+            assert_eq!(exit, Exit::Refused);
+            assert_eq!(code, "other");
+            assert!(
+                seen.lock().unwrap().is_empty(),
+                "the relay was asked: {:?}",
+                seen.lock().unwrap()
+            );
+            // Nothing was added, removed or changed in the folder.
+            assert_eq!(files(dir), before);
+        }
+
+        // Control: a folder that was only claimed goes on, and the relay is asked.
+        let only_claimed = claimed("only-claimed");
+        let (relay, seen) = scripted_relay(answers());
+        let Failure(why, ..) = init(&only_claimed, &relay, "someone", "DEVICE", &mut Both)
+            .await
+            .expect_err("the stand-in relay's answer made an inbox");
+        assert!(!why.contains("already holds keys or state"), "{why}");
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1, "{seen:?}");
+        assert!(
+            seen[0].starts_with("POST /_matrix/client/v3/register "),
+            "{seen:?}"
+        );
+        drop(seen);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// The rule `init` reads its folder's state file by: only "not found" says that the
+    /// file is not there. If it cannot be looked at, that is an error, never "absent".
+    #[test]
+    fn a_file_that_cannot_be_looked_at_is_not_absent() {
+        use std::io::{Error, ErrorKind};
+        assert!(is_there(Ok(())).unwrap());
+        assert!(!is_there::<()>(Err(Error::from(ErrorKind::NotFound))).unwrap());
+        let unknown = is_there::<()>(Err(Error::from(ErrorKind::PermissionDenied)));
+        assert_eq!(unknown.unwrap_err().kind(), ErrorKind::PermissionDenied);
+    }
+
     /// Secrets for the registration tests: the invitation, or none, counting the asks.
     struct Invitation(Option<&'static str>, usize);
     impl Secrets for Invitation {
@@ -8286,6 +8663,146 @@ approve 1
         usize,
     );
     const SYNTHETIC_SESSION: &str = "synthsessionAAAA";
+
+    /// A stand-in for a front before a relay: it answers each request in turn with the next
+    /// (status, content type, body), the body as it is given, which need not be JSON, and
+    /// closes the connection. It records each request as "METHOD path".
+    fn front_answering(
+        answers: Vec<(u16, &'static str, &'static str)>,
+    ) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        use std::io::{Read as _, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = seen.clone();
+        std::thread::spawn(move || {
+            for (status, kind, body) in answers {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return;
+                };
+                let mut head = Vec::new();
+                let mut byte = [0u8; 1];
+                while !head.ends_with(b"\r\n\r\n") && stream.read(&mut byte).unwrap_or(0) == 1 {
+                    head.push(byte[0]);
+                }
+                let text = String::from_utf8_lossy(&head).into_owned();
+                let length: usize = text
+                    .to_lowercase()
+                    .lines()
+                    .find_map(|l| l.strip_prefix("content-length:").map(str::to_owned))
+                    .and_then(|n| n.trim().parse().ok())
+                    .unwrap_or(0);
+                let mut rest = vec![0u8; length];
+                let _ = stream.read_exact(&mut rest);
+                let line = text.lines().next().unwrap_or_default().to_owned();
+                let mut parts = line.split(' ');
+                let (method, path) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
+                log.lock().unwrap().push(format!("{method} {path}"));
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status} X\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        (format!("http://127.0.0.1:{port}"), seen)
+    }
+
+    /// A front before the relay that refuses this address answers 403 with no relay answer
+    /// behind it: no body, or a page. That is the refusal of access all the same (Decision
+    /// 009, 2c): registration says so, and so does setup's check of the relay, each by the
+    /// relay's versions answer. Closed registration behind a front that lets the address
+    /// through stays what it was.
+    #[tokio::test]
+    async fn a_front_that_refuses_this_address_is_a_refusal_of_access() {
+        const PAGE: &str = "<html><body><h1>403 Forbidden</h1></body></html>";
+        const VERSIONS: &str = r#"{"versions":["v1.11"]}"#;
+        let json = "application/json";
+        // Registration: the refusal, then the versions answer that says which it is.
+        for (case, register, versions, expected, said) in [
+            (
+                "no body",
+                (403, "text/plain", ""),
+                (403, "text/plain", ""),
+                "relay-access-refused",
+                "the relay refused this address",
+            ),
+            (
+                "a page",
+                (403, "text/html", PAGE),
+                (403, "text/html", PAGE),
+                "relay-access-refused",
+                "the relay refused this address",
+            ),
+            (
+                "a page, then the relay",
+                (403, "text/html", PAGE),
+                (200, json, VERSIONS),
+                "registration-closed",
+                "does not let the program create an account now",
+            ),
+            (
+                "no body, then the relay",
+                (403, "text/plain", ""),
+                (200, json, VERSIONS),
+                "registration-closed",
+                "does not let the program create an account now",
+            ),
+        ] {
+            let (url, seen) = front_answering(vec![register, versions]);
+            let relay = HttpTransport::new(&url, "").unwrap();
+            let got = register_account(
+                &relay,
+                "alice",
+                "synthetic-pw",
+                "DEV",
+                &mut Invitation(None, 0),
+            )
+            .await;
+            let Err(Failure(text, exit, code)) = got else {
+                panic!("{case}: registered")
+            };
+            assert_eq!(code, expected, "{case}: {text}");
+            assert!(
+                matches!(exit, Exit::Refused) && text.contains(said),
+                "{case}: {text}"
+            );
+            assert!(
+                text.contains("nothing was registered") && !text.contains("Forbidden"),
+                "{case}: {text}"
+            );
+            assert_eq!(
+                *seen.lock().unwrap(),
+                [
+                    "POST /_matrix/client/v3/register",
+                    "GET /_matrix/client/versions"
+                ],
+                "{case}"
+            );
+        }
+        // setup's check of the relay it was given.
+        for (case, answer, refuses) in [
+            ("no body", (403, "text/plain", ""), true),
+            ("a page", (403, "text/html", PAGE), true),
+            (
+                "the relay's own refusal",
+                (403, json, r#"{"errcode":"M_FORBIDDEN"}"#),
+                true,
+            ),
+            ("a page that is not there", (404, "text/html", PAGE), false),
+            ("the relay", (200, json, VERSIONS), false),
+        ] {
+            let (url, _) = front_answering(vec![answer]);
+            assert_eq!(
+                LiveChecks.relay_refuses_access(&url).await,
+                refuses,
+                "{case}"
+            );
+            // Either way it did not answer as a relay to someone who may use it does.
+            let (url, _) = front_answering(vec![answer]);
+            assert_eq!(relay_answers(&url).await, case == "the relay", "{case}");
+        }
+    }
 
     /// Decision 009, 2a: how register_account meets each answer a relay can give.
     #[tokio::test]

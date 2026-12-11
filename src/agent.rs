@@ -505,7 +505,9 @@ struct OwnIdentity {
 /// configuration, rules and facts) are read only under a claim, from [`Claimed::dir`].
 pub struct Claimed {
     dir: PathBuf,
-    had_keys: bool,
+    /// The store's `crypto/` folder held at least one entry when the store was claimed:
+    /// see [`Claimed::has_key_store_entries`].
+    key_store_entries: bool,
     lock: std::fs::File,
 }
 
@@ -539,6 +541,17 @@ fn held_elsewhere(_dir: &Path) -> bool {
     false
 }
 
+/// Whether a folder holds something, from the first entry its listing gave. Only a
+/// listing that ends at once is an empty folder. Any entry counts, and an entry that
+/// cannot be read is not an answer: it is an error, never "empty".
+fn holds_something<T>(first: Option<std::io::Result<T>>) -> std::io::Result<bool> {
+    match first {
+        None => Ok(false),
+        Some(Ok(_)) => Ok(true),
+        Some(Err(e)) => Err(e),
+    }
+}
+
 impl Claimed {
     /// Checks and locks the store directory `dir`. With `create`, a directory that does
     /// not exist yet is made for its owner only; without, it must exist.
@@ -553,8 +566,7 @@ impl Claimed {
         if !create && !exists {
             return Err(AgentError::NoStore);
         }
-        let crate::storedir::Prepared { dir, had_keys } = match crate::storedir::prepare_noting(dir)
-        {
+        let crate::storedir::Prepared { dir } = match crate::storedir::prepare_noting(dir) {
             Ok(prepared) => prepared,
             Err(crate::storedir::Refusal::Unsafe(why)) => return Err(AgentError::StoreUnsafe(why)),
             // Refused either way. Everything but run --agent's own socket passed, the
@@ -580,9 +592,28 @@ impl Claimed {
                 AgentError::State(format!("the store's lock could not be taken: {e}"))
             }
         })?;
+        // Whether the store has key-store entries is read here, under the lock, from what
+        // the library's directory holds now: nothing else writes to this store while the
+        // lock is held. Any entry counts. A directory with no entry at all is what the
+        // check above makes in a new store, and all that an `init` leaves that stopped
+        // before its keys were made, which can then be run again in the same folder
+        // (#214). This says what the folder holds, not what it may once have held: a
+        // store with no `crypto/` folder has always been taken for a new one, and an
+        // emptied folder is no more than a removed one. A directory that cannot be
+        // listed, or whose first entry cannot be read, is not an empty one: the claim is
+        // refused.
+        let unread = |e: std::io::Error| {
+            AgentError::State(format!("the key store's folder cannot be read: {e}"))
+        };
+        let key_store_entries = holds_something(
+            std::fs::read_dir(dir.join("crypto"))
+                .map_err(unread)?
+                .next(),
+        )
+        .map_err(unread)?;
         Ok(Self {
             dir,
-            had_keys,
+            key_store_entries,
             lock,
         })
     }
@@ -590,6 +621,13 @@ impl Claimed {
     /// The checked path of the store directory.
     pub fn dir(&self) -> &Path {
         &self.dir
+    }
+
+    /// Whether the store's `crypto/` folder held any entry when the store was claimed.
+    /// A new store's holds none, and neither does that of a folder in which an `init`
+    /// stopped before its keys were made.
+    pub fn has_key_store_entries(&self) -> bool {
+        self.key_store_entries
     }
 }
 
@@ -915,7 +953,7 @@ impl<T: Transport> Agent<T> {
         let device_id: OwnedDeviceId = device_id.into();
         let Claimed {
             dir,
-            had_keys,
+            key_store_entries,
             lock,
         } = claimed;
         let dir = dir.as_path();
@@ -936,7 +974,9 @@ impl<T: Transport> Agent<T> {
         // old session keys are still usable. That must not look like a fresh agent.
         let state = match std::fs::read(dir.join("state.json")) {
             Ok(bytes) => serde_json::from_slice(&bytes).map_err(state_err)?,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound && !had_keys => State::default(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && !key_store_entries => {
+                State::default()
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 return Err(AgentError::State(
                     "the state file is missing although the key store exists".into(),
@@ -3757,6 +3797,101 @@ mod tests {
         drop(other_lock);
         std::fs::remove_file(&elsewhere).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// #214: whether a store has key-store entries is what its `crypto/` folder holds when
+    /// the store is claimed, under its lock: any entry counts. A new store has none.
+    /// Neither has a folder that was only claimed before (an `init` that stopped before
+    /// its keys were made leaves exactly that: the lock and an empty `crypto/`).
+    ///
+    /// Each folder here is claimed once: this test never takes a lock a second time on a
+    /// file that a child process started by another test could still hold open.
+    #[cfg(unix)]
+    #[test]
+    fn a_store_has_key_store_entries_only_if_its_crypto_folder_holds_something() {
+        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target/tmp")
+            .join(format!("held-keys-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let private = |path: &std::path::Path| {
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(path)
+                .unwrap();
+        };
+
+        // A new store, and what claiming it makes.
+        let new = super::Claimed::new(&root.join("new"), true).unwrap();
+        assert!(!new.has_key_store_entries(), "a new store");
+        let mut made: Vec<_> = std::fs::read_dir(new.dir())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        made.sort();
+        assert_eq!(made, ["agent.lock", "crypto"]);
+
+        // The same on disk, there before the claim: the folder a second `init` finds.
+        let before = root.join("claimed-before");
+        private(&before.join("crypto"));
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(before.join("agent.lock"))
+            .unwrap();
+        let again = super::Claimed::new(&before, true).unwrap();
+        assert!(
+            !again.has_key_store_entries(),
+            "a folder that was only claimed before"
+        );
+
+        // Anything in the library's folder: the store has key-store entries.
+        let keys = root.join("with-keys");
+        private(&keys.join("crypto"));
+        std::fs::write(keys.join("crypto/synthetic.sqlite3"), b"synthetic").unwrap();
+        let held = super::Claimed::new(&keys, false).unwrap();
+        assert!(
+            held.has_key_store_entries(),
+            "a store with something in crypto/"
+        );
+
+        // A folder that cannot be listed is not an empty one: the claim is refused. (Not
+        // shown for a superuser, whom the mode does not stop.)
+        // SAFETY: `geteuid` has no preconditions and cannot fail.
+        if unsafe { libc::geteuid() } != 0 {
+            use std::os::unix::fs::PermissionsExt;
+            let closed = root.join("unreadable");
+            private(&closed.join("crypto"));
+            std::fs::write(closed.join("crypto/synthetic.sqlite3"), b"synthetic").unwrap();
+            let mode = |m: u32| {
+                std::fs::set_permissions(closed.join("crypto"), std::fs::Permissions::from_mode(m))
+                    .unwrap()
+            };
+            mode(0o300);
+            let refused = super::Claimed::new(&closed, false);
+            mode(0o700);
+            assert!(
+                refused.is_err(),
+                "a key store that cannot be listed was claimed"
+            );
+        }
+
+        drop((new, again, held));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// The rule itself, for what a listing can give first: nothing is an empty folder, an
+    /// entry is something, and an entry that cannot be read is an error, never "empty".
+    #[test]
+    fn a_folder_whose_first_entry_cannot_be_read_is_not_empty() {
+        use std::io::{Error, ErrorKind};
+        assert!(!super::holds_something::<()>(None).unwrap());
+        assert!(super::holds_something(Some(Ok(()))).unwrap());
+        let unread =
+            super::holds_something::<()>(Some(Err(Error::from(ErrorKind::PermissionDenied))));
+        assert_eq!(unread.unwrap_err().kind(), ErrorKind::PermissionDenied);
     }
 
     /// Staging of `unsupported` answers is bounded where it starts, and each keeps the

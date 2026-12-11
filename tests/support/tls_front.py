@@ -11,7 +11,21 @@ to <log-file>: 'handshake-failed' when the TLS handshake did not complete, or 'r
 with the number of application bytes the client sent after the handshake. So a test can
 show that a refused certificate let no HTTP request through. Loopback only; synthetic
 data only.
+
+It ends when its standard input ends. The test that starts it holds the other end, so the
+front never outlives its test: not when the test lets go of it, and not when the test
+process is gone without doing so (killed, or timed out).
+
+Two more arguments, for the tests of that ending only:
+
+    ... <mode> <target> <alive-file> <seconds>
+
+The front then keeps <alive-file> locked for as long as it lives (the system releases the
+lock when this very process ends, so a test can tell without knowing or trusting a process
+number), and ends by itself after <seconds> at the latest, so that nothing is left running
+and nothing ever has to be signalled, whatever else fails.
 """
+import fcntl
 import os
 import socket
 import ssl
@@ -19,7 +33,9 @@ import sys
 import threading
 
 cert, key, port_file, log_file, mode, target = sys.argv[1:7]
+alive_file, longest = (sys.argv[7], float(sys.argv[8])) if len(sys.argv) > 8 else (None, None)
 log_lock = threading.Lock()
+held = []  # the open alive file: kept, so that its lock lasts as long as the process
 
 
 def log(line):
@@ -85,7 +101,26 @@ def serve(raw, context):
             pass
 
 
+def end_with_the_test():
+    """Reads standard input to its end, then ends the whole process at once."""
+    try:
+        while sys.stdin.buffer.read(4096):
+            pass
+    except OSError:
+        pass
+    os._exit(0)
+
+
 def main():
+    threading.Thread(target=end_with_the_test, daemon=True).start()
+    if alive_file is not None:
+        # Locked before the port is written: whoever reads the port finds the lock held.
+        alive = open(alive_file, "w")
+        fcntl.flock(alive, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        held.append(alive)
+        bound = threading.Timer(longest, os._exit, args=(0,))
+        bound.daemon = True
+        bound.start()
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.minimum_version = ssl.TLSVersion.TLSv1_2
     context.load_cert_chain(cert, key)
