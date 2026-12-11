@@ -20,6 +20,13 @@ fn main() -> ExitCode {
     // For every other command, first: the secret variables leave the environment, so
     // that nothing this process starts (the terminal's stty included) inherits them.
     let secrets = EnvOrTerminal::from_environment();
+    // Decision 015, 1: the program alone opens the inbox in the default folder, or, with no
+    // inbox there yet, starts setup. Usage stays under --help.
+    let args = if args.is_empty() {
+        bare_invocation()
+    } else {
+        args
+    };
     if args.is_empty() || args.iter().any(|a| a == "--help" || a == "-h") {
         // With --json: the command line as data, from the parser's own tables.
         if args.iter().any(|a| a == "--json") {
@@ -134,6 +141,24 @@ fn pairing_input(
     }
     pairfile::read_bounded(std::io::stdin().lock())
         .map_err(|why| Failure::refused(format!("that is not an {what}: {why}")))
+}
+
+/// What the program alone does (Decision 015, 1): `run` on the inbox in the default folder
+/// when one is there, otherwise `setup`. Without a home folder, the usage as before.
+fn bare_invocation() -> Vec<String> {
+    let Some(dir) = cli::default_inbox_dir() else {
+        return Vec::new();
+    };
+    if dir.join("config.json").is_file() {
+        vec![
+            "--dir".into(),
+            dir.to_string_lossy().into_owned(),
+            "run".into(),
+        ]
+    } else {
+        eprintln!("You have no inbox yet. Let's make one.");
+        vec!["setup".into()]
+    }
 }
 
 async fn command(args: &[String], secrets: EnvOrTerminal) -> Result<(), Failure> {
@@ -560,6 +585,8 @@ async fn command(args: &[String], secrets: EnvOrTerminal) -> Result<(), Failure>
                     // On the owner's terminal only, once run has stopped: never on
                     // standard output, with or without a terminal.
                     let _ = std::io::Write::write_all(&mut said, b"agent-inbox stopped.\n");
+                    let closing = cli::closing_lines(&dir).join("\n") + "\n";
+                    let _ = std::io::Write::write_all(&mut said, closing.as_bytes());
                 }
                 // Without one, with --json: standard output carries JSON only, so run's
                 // own notices are not printed anywhere (nothing can be shown for a decision

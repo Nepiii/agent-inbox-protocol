@@ -2208,6 +2208,52 @@ pub async fn setup_questions(
     })
 }
 
+/// The folder an inbox lives in when nothing else is said: `~/agent-inbox` (Decision 015:
+/// the program with no arguments opens the inbox there, or starts `setup`).
+pub fn default_inbox_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME").map(|home| PathBuf::from(home).join("agent-inbox"))
+}
+
+/// The one line that opens the inbox at `dir` again, from any window (Decision 015, 1):
+/// the running program by its full path, read from the running executable and not from
+/// `PATH`, alone for the default folder and followed by `--dir <folder>` for another one.
+/// `None` when a path cannot be printed as one shell word.
+pub fn reopen_line(dir: &Path) -> Option<String> {
+    let program = std::env::current_exe().ok()?;
+    let program = shell_word(&program)?;
+    let default = default_inbox_dir();
+    if default.as_deref() == Some(dir) {
+        Some(program)
+    } else {
+        Some(format!("{program} --dir {}", shell_word(dir)?))
+    }
+}
+
+fn reopen_or_words(dir: &Path) -> String {
+    match reopen_line(dir) {
+        Some(line) => format!("  {line}"),
+        None => "  (the program, by its full path, with --dir and this inbox's folder: they cannot be shown as one line to paste)".to_owned(),
+    }
+}
+
+/// What the inbox says when it opens (Decision 015, 1; golden path, step 2).
+pub fn opening_lines(dir: &Path) -> Vec<String> {
+    vec![
+        "Closing this window stops your inbox. To open it again, in any window, paste this line:"
+            .to_owned(),
+        reopen_or_words(dir),
+    ]
+}
+
+/// What the inbox says whenever it closes (Decision 015, 1; golden path, step 2).
+pub fn closing_lines(dir: &Path) -> Vec<String> {
+    vec![
+        "Your inbox is closed. Nothing is answered until you open it again.".to_owned(),
+        "To open it, in any window, paste this line:".to_owned(),
+        reopen_or_words(dir),
+    ]
+}
+
 /// What `setup` prints when the inbox is made: the success line, then the next step as
 /// lines to copy, each block with its own `cd`.
 pub fn setup_done_lines(dir: &Path) -> Vec<String> {
@@ -2908,6 +2954,9 @@ async fn run_with_extras<R: AsyncBufRead + Unpin, W: Write + Clone + 'static>(
         facts.len(),
         rejected.len()
     );
+    for line in opening_lines(&dir) {
+        let _ = writeln!(output, "{line}");
+    }
     for bad in &rejected {
         // Position and reason only; the record itself is not printed.
         let _ = writeln!(
