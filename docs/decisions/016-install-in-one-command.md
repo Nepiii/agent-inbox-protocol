@@ -85,7 +85,10 @@ folder, after checking the listing has exactly those two names as regular files,
 verified program there: `agent-inbox self-install --to ~/aip`. That command, in the program
 (build-protocol's code, reviewed like the rest), does the path and access-control checks, the
 smoke run of the staged copy, and the exclusive atomic publish, with today's rules; it refuses an
-existing destination. Nothing unverified runs: the program it executes is the archive whose
+existing destination, and removes only what it staged. Two limits make it no general "copy me
+anywhere": it runs only as the staged copy itself (its own exact path, no link, inside a private
+staging folder it checks), and it never uses the network or a secret. build-protocol takes it
+(2026-12-11), right after the lean path's first pull request. Nothing unverified runs: the program it executes is the archive whose
 digest (and, when checked, attestation) has just matched.
 
 - **PATH:** in this terminal only, after success, by the pasted command's last part
