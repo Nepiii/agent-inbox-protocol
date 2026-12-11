@@ -1,8 +1,9 @@
 # Decision 016: install in one command, with provenance still checked
 
-Status: **proposed**, for review-security and the Product Lead. Issue #238 (the 0.2 gate: a Mac
-newcomer to a first answered question in under 15 minutes, one install command, provenance still
-checked). Synthetic data only.
+Status: **accepted** (2026-12-11): the Product Lead's decision, after review-security's security
+design sign-off; both implementations (the installer, and the program's `self-install`) are
+reviewed separately before rollout. Issue #238 (the 0.2 gate: a Mac newcomer to a first answered
+question in under 15 minutes, one install command, provenance still checked). Synthetic data only.
 
 ## The problem
 
@@ -105,6 +106,16 @@ digest (and, when checked, attestation) has just matched.
 an Apple developer account and a signing key in the release, which are the owner's decision.
 **A** brings Homebrew and Apple's tools back in front of the newcomer. **C** needs a Sigstore
 verifier no Mac has.
+
+## Coming back later: the exact line to reopen
+
+PATH is set only in the terminal where the command ran, and no start-up file is edited. So a
+person who comes back tomorrow needs the program's full path. The Product Lead's requirement
+(2026-12-11): the install's last lines, and the program whenever the inbox closes, print the one
+exact line that reopens it by full path, for example `~/aip/agent-inbox …` with the inbox's own
+folder, so that pasting that one line is all it takes. The installer prints it after a successful
+install (just before `Next: agent-inbox setup`); the program prints it when an inbox closes
+(build-protocol's, in design-ux's words, as part of the lean path).
 
 ## Implementation boundaries
 
