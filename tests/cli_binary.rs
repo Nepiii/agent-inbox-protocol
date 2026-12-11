@@ -1663,9 +1663,13 @@ fn setup_logs_in_to_an_account_made_for_the_inbox() {
             "synthetic setup passphrase",
             "Password of that account",
             password,
+            // Decision 015: setup ends by opening the inbox in this terminal.
+            "agent-inbox is running.",
+            "quit",
         ],
     );
     assert!(screen.contains("EXIT 0"), "{screen}");
+    assert!(screen.contains("Your inbox is closed."), "{screen}");
     assert!(screen.contains("Then choose another name."), "{screen}");
     assert_eq!(
         screen.matches("That is not the full Matrix ID of").count(),
