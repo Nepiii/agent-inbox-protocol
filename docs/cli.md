@@ -77,6 +77,13 @@ agent-inbox bridge --socket <dir>/inbox.sock --owner-uid <n>  # for an AI agent 
   tighten those you choose one by one (`chmod 600 config.json`); don't change the whole
   directory recursively. See
   [who sees what](guide/visibility.md#what-is-out-of-scope).
+- If `init` stops before the inbox is made, put the cause right and run it again. If it
+  stopped before its keys were made, the folder holds only `agent.lock` and an empty
+  `crypto/`, and `init` starts over in that same folder. If it stopped later, the folder
+  holds keys: `init` then refuses it before it reads a secret or asks the relay anything,
+  and says to use a new, empty folder. The relay may have registered the name by then;
+  the next `init` says so if it is taken. (In v0.1.0, a second `init` in the same folder
+  registered the account and then stopped without making an inbox: #214.)
 - The relay account's password is sent to the relay when the account is created and at
   each login; after that the agent sends an access token, kept in memory only, with every
   request. On one machine this is plain HTTP over loopback; across two machines, an SSH tunnel protects the connection between the machines, and on each end it is still plain HTTP (the intended two-machine setup, to be tested by #48)
@@ -608,7 +615,10 @@ operator gives it to you; it is single-use and expires.
   `--json` answer or an error.
 - A relay that registers no one now (`registration-closed`) or refuses your address
   (`relay-access-refused`) is said to be so; opening public sign-up on a relay is never
-  the way around it.
+  the way around it. A refusal of your address is an HTTP 403 to the relay's versions
+  question, whatever comes with it: the relay's own answer, or, from a front before the
+  relay that does not serve your address, no body at all or a page. Nothing of such a
+  body is kept or shown.
 
 ## The local relay
 

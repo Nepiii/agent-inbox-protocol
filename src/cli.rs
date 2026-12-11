@@ -1249,6 +1249,16 @@ fn only_claimed(dir: &Path) -> bool {
     })
 }
 
+/// Whether a file is there, from what looking at it said. Only "not found" means that it
+/// is not. Any other failure is not an answer: it is an error, never "absent".
+fn is_there<T>(looked: std::io::Result<T>) -> std::io::Result<bool> {
+    match looked {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
 async fn init_with(
     dir: &Path,
     relay: &crate::relay::Relay,
@@ -1277,6 +1287,27 @@ async fn init_with(
     }
     if dir.join("config.json").exists() {
         return Err(Failure::refused("this directory already holds an agent").code("inbox-exists"));
+    }
+    // A folder that already holds keys, or the state that goes with them, cannot become a
+    // new inbox, and an account registered for it would be left without one (#214). So
+    // that is said here: before a secret is read, and before anything is asked of the
+    // relay. What claiming a new folder makes (the lock and an empty crypto/) is not
+    // that, so an `init` that stopped before its keys were made is simply run again.
+    // Only "not found" says that there is no state file: if it cannot be looked at, the
+    // folder is refused as well.
+    let state = dir.join("state.json");
+    let state_there = is_there(state.symlink_metadata()).map_err(|e| {
+        Failure::refused(format!(
+            "{} cannot be checked ({}): nothing was asked of the relay",
+            inert(&state.to_string_lossy()),
+            e.kind()
+        ))
+    })?;
+    if claimed.has_key_store_entries() || state_there {
+        return fail(format!(
+            "{} already holds keys or state, from an inbox or from an init that did not finish: use a new, empty folder; nothing was asked of the relay",
+            inert(&dir.to_string_lossy())
+        ));
     }
     let passphrase = secrets.get(Secret::StorePassphrase)?;
     let password = secrets.get(Secret::AccountPassword)?;
@@ -7931,6 +7962,130 @@ approve 1
         (format!("http://127.0.0.1:{port}"), seen)
     }
 
+    /// #214: a folder that already holds keys, or the state that goes with them, is no
+    /// place for a new inbox, and `init` says so before it reads a secret or asks the
+    /// relay anything, so that no account is registered for an inbox that cannot be made.
+    /// A folder that was only claimed before (its lock and an empty `crypto/`, which is
+    /// what an `init` leaves that stopped before its keys were made) is not refused: it
+    /// goes on to its secrets and to the relay (control, which also shows that the
+    /// stand-in relay records what reaches it).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn init_refuses_a_folder_with_keys_or_state_before_asking_anything() {
+        struct NotAsked;
+        impl Secrets for NotAsked {
+            fn get(&mut self, secret: Secret) -> Result<String, Failure> {
+                panic!("{secret:?} was asked for");
+            }
+        }
+        struct Both;
+        impl Secrets for Both {
+            fn get(&mut self, secret: Secret) -> Result<String, Failure> {
+                Ok(match secret {
+                    Secret::StorePassphrase => "synthetic passphrase".to_owned(),
+                    Secret::AccountPassword => "synthetic-password".to_owned(),
+                    Secret::RegistrationToken => panic!("no invitation is asked for here"),
+                })
+            }
+        }
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target/tmp")
+            .join(format!("init-held-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        // A folder as a first `init` leaves it when it stops before its keys are made. It is
+        // made by hand, so that each folder's lock is taken once only in this test, by the
+        // `init` under test: never a second time on a file that a child process started
+        // by another test could still hold open.
+        let claimed = |name: &str| {
+            use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+            let dir = root.join(name);
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(dir.join("crypto"))
+                .unwrap();
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(dir.join("agent.lock"))
+                .unwrap();
+            dir
+        };
+        let answers = || vec![(200, json!({})), (200, json!({}))];
+
+        // Every file under a folder, with its bytes.
+        fn files(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+            let mut all = Vec::new();
+            let mut stack = vec![dir.to_owned()];
+            while let Some(folder) = stack.pop() {
+                for entry in std::fs::read_dir(&folder).unwrap() {
+                    let path = entry.unwrap().path();
+                    if path.is_dir() {
+                        stack.push(path);
+                    } else {
+                        let bytes = std::fs::read(&path).unwrap();
+                        all.push((path, bytes));
+                    }
+                }
+            }
+            all.sort();
+            all
+        }
+
+        // Keys and no state file; a state file and no keys.
+        let with_keys = claimed("keys");
+        std::fs::write(with_keys.join("crypto/synthetic.sqlite3"), b"synthetic").unwrap();
+        let with_state = claimed("state");
+        std::fs::write(with_state.join("state.json"), b"{}").unwrap();
+        for dir in [&with_keys, &with_state] {
+            let before = files(dir);
+            let (relay, seen) = scripted_relay(answers());
+            let Failure(why, exit, code) = init(dir, &relay, "someone", "DEVICE", &mut NotAsked)
+                .await
+                .expect_err("an inbox was made over keys or state");
+            assert!(why.contains("already holds keys or state"), "{why}");
+            assert!(why.contains("use a new, empty folder"), "{why}");
+            assert!(why.ends_with("nothing was asked of the relay"), "{why}");
+            assert_eq!(exit, Exit::Refused);
+            assert_eq!(code, "other");
+            assert!(
+                seen.lock().unwrap().is_empty(),
+                "the relay was asked: {:?}",
+                seen.lock().unwrap()
+            );
+            // Nothing was added, removed or changed in the folder.
+            assert_eq!(files(dir), before);
+        }
+
+        // Control: a folder that was only claimed goes on, and the relay is asked.
+        let only_claimed = claimed("only-claimed");
+        let (relay, seen) = scripted_relay(answers());
+        let Failure(why, ..) = init(&only_claimed, &relay, "someone", "DEVICE", &mut Both)
+            .await
+            .expect_err("the stand-in relay's answer made an inbox");
+        assert!(!why.contains("already holds keys or state"), "{why}");
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1, "{seen:?}");
+        assert!(
+            seen[0].starts_with("POST /_matrix/client/v3/register "),
+            "{seen:?}"
+        );
+        drop(seen);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// The rule `init` reads its folder's state file by: only "not found" says that the
+    /// file is not there. If it cannot be looked at, that is an error, never "absent".
+    #[test]
+    fn a_file_that_cannot_be_looked_at_is_not_absent() {
+        use std::io::{Error, ErrorKind};
+        assert!(is_there(Ok(())).unwrap());
+        assert!(!is_there::<()>(Err(Error::from(ErrorKind::NotFound))).unwrap());
+        let unknown = is_there::<()>(Err(Error::from(ErrorKind::PermissionDenied)));
+        assert_eq!(unknown.unwrap_err().kind(), ErrorKind::PermissionDenied);
+    }
+
     /// Secrets for the registration tests: the invitation, or none, counting the asks.
     struct Invitation(Option<&'static str>, usize);
     impl Secrets for Invitation {
@@ -7957,6 +8112,146 @@ approve 1
         usize,
     );
     const SYNTHETIC_SESSION: &str = "synthsessionAAAA";
+
+    /// A stand-in for a front before a relay: it answers each request in turn with the next
+    /// (status, content type, body), the body as it is given, which need not be JSON, and
+    /// closes the connection. It records each request as "METHOD path".
+    fn front_answering(
+        answers: Vec<(u16, &'static str, &'static str)>,
+    ) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        use std::io::{Read as _, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = seen.clone();
+        std::thread::spawn(move || {
+            for (status, kind, body) in answers {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return;
+                };
+                let mut head = Vec::new();
+                let mut byte = [0u8; 1];
+                while !head.ends_with(b"\r\n\r\n") && stream.read(&mut byte).unwrap_or(0) == 1 {
+                    head.push(byte[0]);
+                }
+                let text = String::from_utf8_lossy(&head).into_owned();
+                let length: usize = text
+                    .to_lowercase()
+                    .lines()
+                    .find_map(|l| l.strip_prefix("content-length:").map(str::to_owned))
+                    .and_then(|n| n.trim().parse().ok())
+                    .unwrap_or(0);
+                let mut rest = vec![0u8; length];
+                let _ = stream.read_exact(&mut rest);
+                let line = text.lines().next().unwrap_or_default().to_owned();
+                let mut parts = line.split(' ');
+                let (method, path) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
+                log.lock().unwrap().push(format!("{method} {path}"));
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status} X\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        (format!("http://127.0.0.1:{port}"), seen)
+    }
+
+    /// A front before the relay that refuses this address answers 403 with no relay answer
+    /// behind it: no body, or a page. That is the refusal of access all the same (Decision
+    /// 009, 2c): registration says so, and so does setup's check of the relay, each by the
+    /// relay's versions answer. Closed registration behind a front that lets the address
+    /// through stays what it was.
+    #[tokio::test]
+    async fn a_front_that_refuses_this_address_is_a_refusal_of_access() {
+        const PAGE: &str = "<html><body><h1>403 Forbidden</h1></body></html>";
+        const VERSIONS: &str = r#"{"versions":["v1.11"]}"#;
+        let json = "application/json";
+        // Registration: the refusal, then the versions answer that says which it is.
+        for (case, register, versions, expected, said) in [
+            (
+                "no body",
+                (403, "text/plain", ""),
+                (403, "text/plain", ""),
+                "relay-access-refused",
+                "the relay refused this address",
+            ),
+            (
+                "a page",
+                (403, "text/html", PAGE),
+                (403, "text/html", PAGE),
+                "relay-access-refused",
+                "the relay refused this address",
+            ),
+            (
+                "a page, then the relay",
+                (403, "text/html", PAGE),
+                (200, json, VERSIONS),
+                "registration-closed",
+                "does not let the program create an account now",
+            ),
+            (
+                "no body, then the relay",
+                (403, "text/plain", ""),
+                (200, json, VERSIONS),
+                "registration-closed",
+                "does not let the program create an account now",
+            ),
+        ] {
+            let (url, seen) = front_answering(vec![register, versions]);
+            let relay = HttpTransport::new(&url, "").unwrap();
+            let got = register_account(
+                &relay,
+                "alice",
+                "synthetic-pw",
+                "DEV",
+                &mut Invitation(None, 0),
+            )
+            .await;
+            let Err(Failure(text, exit, code)) = got else {
+                panic!("{case}: registered")
+            };
+            assert_eq!(code, expected, "{case}: {text}");
+            assert!(
+                matches!(exit, Exit::Refused) && text.contains(said),
+                "{case}: {text}"
+            );
+            assert!(
+                text.contains("nothing was registered") && !text.contains("Forbidden"),
+                "{case}: {text}"
+            );
+            assert_eq!(
+                *seen.lock().unwrap(),
+                [
+                    "POST /_matrix/client/v3/register",
+                    "GET /_matrix/client/versions"
+                ],
+                "{case}"
+            );
+        }
+        // setup's check of the relay it was given.
+        for (case, answer, refuses) in [
+            ("no body", (403, "text/plain", ""), true),
+            ("a page", (403, "text/html", PAGE), true),
+            (
+                "the relay's own refusal",
+                (403, json, r#"{"errcode":"M_FORBIDDEN"}"#),
+                true,
+            ),
+            ("a page that is not there", (404, "text/html", PAGE), false),
+            ("the relay", (200, json, VERSIONS), false),
+        ] {
+            let (url, _) = front_answering(vec![answer]);
+            assert_eq!(
+                LiveChecks.relay_refuses_access(&url).await,
+                refuses,
+                "{case}"
+            );
+            // Either way it did not answer as a relay to someone who may use it does.
+            let (url, _) = front_answering(vec![answer]);
+            assert_eq!(relay_answers(&url).await, case == "the relay", "{case}");
+        }
+    }
 
     /// Decision 009, 2a: how register_account meets each answer a relay can give.
     #[tokio::test]
