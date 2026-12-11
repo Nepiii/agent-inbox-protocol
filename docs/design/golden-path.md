@@ -85,11 +85,11 @@ Downloaded. Checking it…
 Installed.
 Next, in this window:  agent-inbox setup
 Another day, in a new window, this one line opens your inbox:
-  ~/aip/agent-inbox
+  /Users/sam/aip/agent-inbox
 ```
 
 The last line is the program's exact full path, as installed on this computer (shown here as
-`~/aip/agent-inbox`). The short name `agent-inbox` works only in the window where the install
+`/Users/sam/aip/agent-inbox`). The short name `agent-inbox` works only in the window where the install
 ran: the install changes no start-up file (Decision 016). So the full-path line is printed
 here and at every close, and a person returning tomorrow pastes that one line.
 
@@ -130,7 +130,7 @@ Creating your account and your keys…
 Unlocking your inbox also unlocks its relay account.
 Your inbox is ready and open in this window.
 Closing this window stops your inbox. To open it again, in any window, paste this line:
-  ~/aip/agent-inbox
+  /Users/sam/aip/agent-inbox --dir /Users/sam/agent-inbox
 
 To add a contact:
   if you are the one inviting, type   invite
@@ -172,10 +172,13 @@ From here to the end, everything is typed at the `inbox>` prompt, in this one wi
   ```
   Your inbox is closed. Nothing is answered until you open it again.
   To open it, in any window, paste this line:
-    ~/aip/agent-inbox
+    /Users/sam/aip/agent-inbox --dir /Users/sam/agent-inbox
   ```
 
-  The line is the exact full path of the program that was running, never the short name.
+  The line is the exact full path of the program that was running and of this inbox's
+  folder, never the short name. The same lines are printed if a person stops during `setup`
+  once an inbox exists. The install's line has no folder, since no inbox exists yet: it opens
+  the inbox in the suggested folder, or starts `setup` if there is none.
 
 ### 3. Add a contact: **small change** on #229, with one **new** part
 
