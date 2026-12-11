@@ -71,6 +71,27 @@ installer).
 Apple developer account and a signing key in the release, which are the owner's decision. **A**
 adds Homebrew and Apple's tools back in front of the newcomer. **C** needs a verifier no Mac has.
 
+## What the person sees, and the program on their PATH
+
+design-ux's golden path (#239, step 1) asks for one pasted line that ends with the program ready
+in this Terminal and in new ones, with no separate `export PATH` line, and a last line
+`Next: agent-inbox setup`.
+
+- **What it says it checked:** the installer names the check it actually made: "Built by the
+  project's release workflow from commit …" only when it verified the attestation (the GitHub CLI
+  was there); otherwise "Matches the checksum pinned in this installer for <tag>". It never says
+  more than it checked. A failed check stops with one line naming it, in square brackets, and
+  nothing installed.
+- **This Terminal:** a program cannot change the environment of the terminal that started it. So
+  the pasted line itself ends with `&& export PATH="$HOME/aip:$PATH"`, run by the person's own
+  shell after the installer succeeded.
+- **New terminals** need the shell's start-up file to name `~/aip`. That is a change outside the
+  person's new folder, so it is proposed, not assumed: the installer adds one line, between
+  marker comments naming Agent Inbox, to `~/.zprofile` (zsh, the Mac's default) or `~/.profile`
+  (other shells), only if it is not there already; it says so on screen, with the exact file and
+  line; it never rewrites anything else in the file; and the guide's last step says how to take
+  the line out. Without that line, every new terminal needs the `export` line, as today.
+
 ## To check before it is built
 
 - On a fresh Mac with no developer tools: that `curl`, `shasum` and `tar` run without opening
