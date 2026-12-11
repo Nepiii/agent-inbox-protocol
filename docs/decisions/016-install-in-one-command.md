@@ -36,77 +36,85 @@ The gate's 15 minutes cannot hold with that first step.
 | Linux | rarely used there | no | yes | yes |
 | Costs the project | a new repository to keep in step | an Apple developer account, a signing key, notarization in the release | shipping or requiring a verifier | one reviewed script per release, on the site |
 
-## Recommendation: D, with the attestation checked whenever it can be
+## Recommendation: D, with an authenticated bootstrap and a reviewed helper
 
-A short POSIX shell installer, reviewed like any change, published on the project's site with
-each release, and kept in the repository (`scripts/install.sh`):
+Three parts, each checked before the next runs. Revised after review-security's design review.
 
-- **It pins the release:** the tag, the commit and the SHA-256 of each of the four archives are
-  written into the script, from the release run's build log (as the release notes' receipts are),
-  and reviewed with it.
-- **One command, which checks the installer before running it:** the pasted line carries the
-  installer's own SHA-256, and runs it only if that matches:
+**1. The pasted command authenticates the installer before any shell reads it.**
 
-  ```
-  curl -fsSL https://agentinboxprotocol.com/install-<tag> -o aip-install && echo "<the installer's SHA-256>  aip-install" | shasum -a 256 -c && sh aip-install
-  ```
+```
+d=$(mktemp -d) && curl -fsSL https://agentinboxprotocol.com/install-<tag> -o "$d/i" && echo "<the installer's SHA-256>  $d/i" | shasum -a 256 -c - && sh "$d/i" && export PATH="$HOME/aip:$PATH"
+```
 
-  So nothing downloaded runs before it is verified: the line checks the installer, and the
-  installer checks the archive against the digests pinned in it. It is never `curl | sh`. The
-  line is published, whole, in the release notes and on the install page; a person copies it from
-  there.
-- **What it does:** choose the archive for this computer (macOS on Apple silicon, Linux x86_64 or
-  aarch64, `--musl` on x86_64); refuse if `~/aip` exists or anything above it is writable by
-  others; download the archive over HTTPS into a private staging folder; check its SHA-256
-  against the pinned value; if the GitHub CLI is there and signed in, also check its attestation
-  (the release workflow, at the tag, from the commit); extract exactly the two expected files;
-  run the program once by its exact path; only then move the staging folder into place.
-- **Apple's Gatekeeper:** a file fetched with `curl` carries no quarantine flag, so the unsigned
-  program runs without a warning, as today. A program downloaded through a browser would be
-  blocked; the install page says so.
-- **Where the trust sits:** in the page the person copies the line from (the release notes on
-  GitHub, and the install page on the project's site, whose files are checked live against the
-  reviewed build after each deploy). That page fixes the installer's SHA-256; the installer, once
-  verified, fixes the archives'. The installer's address is per release (`install-<tag>`), so a
-  line copied earlier never runs a later installer. The attestation is checked whenever the
-  GitHub CLI is there, and remains the stronger check.
+- **Where the expected digest comes from:** the command, whole, is copied from the release notes
+  on GitHub (a release bound to its exact tag and commit), or from the pilot operator's message
+  through an authenticated channel. It is never fetched from the same site in the command. The
+  install page shows the same command for convenience and diagnosis, and says that it is not an
+  independent check: the release notes are.
+- **What it downloads to:** a fresh private folder made for this run (`mktemp -d`), never a
+  predictable file in the current folder; nothing existing is overwritten. If the digest does not
+  match, `shasum -c` fails and nothing after it runs.
+- **The installer's address is per release** (`install-<tag>`), so a command copied earlier never
+  runs a later installer.
 
-What it replaces: the guide's step 1 for a person (the clone and `install-release.py` stay, for
-someone who wants to build from a checked-out commit or check the attestation without the
-installer).
+**2. The installer authenticates the archive, then hands over to the verified program.** A short
+POSIX shell script, reviewed with each release and kept in the repository (`scripts/install.sh`):
 
-**B (a signed, notarized package)** is the stronger answer for a Mac and may follow; it needs an
-Apple developer account and a signing key in the release, which are the owner's decision. **A**
-adds Homebrew and Apple's tools back in front of the newcomer. **C** needs a verifier no Mac has.
+- It pins, from the release's reviewed evidence (the release run's build log, as the release
+  notes' receipts are), the tag, the commit, and the SHA-256 of all four archives, and chooses the
+  one for this computer (macOS on Apple silicon; Linux x86_64 or aarch64; `--musl` on x86_64).
+- It downloads that archive into its own private staging folder, checks its SHA-256 against the
+  pinned value, and stops on any difference.
+- If the GitHub CLI is there and signed in, it also verifies the attestation, bound exactly as
+  `install-release.py` binds it today: the repository and its release workflow, the tag's ref,
+  the exact commit, the archive's digest, and GitHub-hosted runners. If that check is attempted
+  and fails, the install stops: there is no fallback to the checksum after a failed attestation.
+- It says exactly what matched: "Built by the project's release workflow from commit …" only
+  after a verified attestation; otherwise "Matches the SHA-256 pinned in the authenticated
+  installer for <tag>", never claiming an attestation. A failed check stops with one line naming
+  it, in square brackets, and "nothing was installed".
 
-## What the person sees, and the program on their PATH
+**3. The verified program installs itself.** The guarantees today's `install-release.py` gives
+(every folder above the destination owned by the person or root and writable by no one else, by
+mode or access-control entry; exactly two regular-file members; a smoke run by exact path; an
+exclusive, atomic, no-clobber publish of the finished folder, with `renameat2(RENAME_NOREPLACE)`
+on Linux and `renamex_np(RENAME_EXCL)` on macOS) cannot be enforced by `sh`, `tar` and `mv`:
+`mv -n` and a test-then-move are not the same guarantee, and access-control lists cannot be read
+portably. So the installer extracts the archive's two members only into its private staging
+folder, after checking the listing has exactly those two names as regular files, and runs the
+verified program there: `agent-inbox self-install --to ~/aip`. That command, in the program
+(build-protocol's code, reviewed like the rest), does the path and access-control checks, the
+smoke run of the staged copy, and the exclusive atomic publish, with today's rules; it refuses an
+existing destination. Nothing unverified runs: the program it executes is the archive whose
+digest (and, when checked, attestation) has just matched.
 
-design-ux's golden path (#239, step 1) asks for one pasted line that ends with the program ready
-in this Terminal and in new ones, with no separate `export PATH` line, and a last line
-`Next: agent-inbox setup`.
+- **PATH:** in this terminal only, after success, by the pasted command's last part
+  (`export PATH="$HOME/aip:$PATH"`, literally quoted). No shell start-up file is edited. A new
+  terminal reaches the program by its exact path (`~/aip/agent-inbox`) or the same `export` line;
+  a reversible, shell-specific start-up line is a separate opt-in, outside this decision.
+- **The existing route stays:** a clone at the release's commit and `install-release.py`, with the
+  attestation or the operator's digest, for anyone who prefers it.
+- **Apple's Gatekeeper:** the program is not signed; how macOS treats it is no part of the trust
+  argument, and the install page does not present it as one.
 
-- **What it says it checked:** the installer names the check it actually made: "Built by the
-  project's release workflow from commit …" only when it verified the attestation (the GitHub CLI
-  was there); otherwise "Matches the checksum pinned in this installer for <tag>". It never says
-  more than it checked. A failed check stops with one line naming it, in square brackets, and
-  nothing installed.
-- **This Terminal:** a program cannot change the environment of the terminal that started it. So
-  the pasted line itself ends with `&& export PATH="$HOME/aip:$PATH"`, run by the person's own
-  shell after the installer succeeded.
-- **New terminals** need the shell's start-up file to name `~/aip`. That is a change outside the
-  person's new folder, so it is proposed, not assumed: the installer adds one line, between
-  marker comments naming Agent Inbox, to `~/.zprofile` (zsh, the Mac's default) or `~/.profile`
-  (other shells), only if it is not there already; it says so on screen, with the exact file and
-  line; it never rewrites anything else in the file; and the guide's last step says how to take
-  the line out. Without that line, every new terminal needs the `export` line, as today.
+**B (a signed, notarized package)** remains the stronger Mac answer and a later option; it needs
+an Apple developer account and a signing key in the release, which are the owner's decision.
+**A** brings Homebrew and Apple's tools back in front of the newcomer. **C** needs a Sigstore
+verifier no Mac has.
 
-## To check before it is built
+## What must be shown before it replaces step 1
 
-- On a fresh Mac with no developer tools: that `curl`, `shasum` and `tar` run without opening
-  Apple's installer (believed so, not yet checked on a fresh machine).
-- That the installer itself never invokes `git` or `python3`.
-- review-security's view on the trust placed in the site's HTTPS delivery, and on whether the
-  installer's own SHA-256 belongs in the release notes.
+On the user's path, apart from the source tests and CI:
+
+- On a clean Mac with Apple silicon and no developer tools: the pasted command runs to `Next:
+  agent-inbox setup` with no developer-tools prompt (`curl`, `shasum`, `mktemp` and `tar` are
+  believed to be present on every Mac; shown, not assumed), and the installer never calls `git`
+  or `python3`.
+- The same on Linux x86_64 and aarch64.
+- Each refusal, with nothing installed: a wrong installer digest (nothing runs); a wrong archive
+  digest; an attestation that fails (no fallback); an archive with a third member, a link or a
+  path outside its folder; a destination that exists, or a parent writable by others; and a
+  destination created at the last moment (the exclusive publish refuses it).
 
 ## Not in this decision
 
