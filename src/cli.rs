@@ -341,6 +341,44 @@ const MAX_ANSWER: usize = 64;
 pub struct PasteTerminal {
     saved: libc::termios,
     tty: std::fs::File,
+    /// The read end of a pipe whose write end is a [`PasteCancel`]: every read waits on it
+    /// too, and ends as soon as it is readable.
+    cancel: std::fs::File,
+    cancel_write: Option<std::fs::File>,
+}
+
+/// Ends a [`PasteTerminal`]'s wait for input at once, from another thread: its read
+/// returns, the exchange is refused, and the terminal is put back when it is dropped.
+#[cfg(unix)]
+pub struct PasteCancel(std::fs::File);
+
+#[cfg(unix)]
+impl PasteCancel {
+    pub fn cancel(&self) {
+        let _ = (&self.0).write_all(b"x");
+    }
+}
+
+/// A pipe, both ends closed on exec.
+#[cfg(unix)]
+fn cancel_pipe() -> std::io::Result<(std::fs::File, std::fs::File)> {
+    use std::os::fd::FromRawFd;
+    let mut fds = [0; 2];
+    // SAFETY: pipe writes two descriptors into `fds` on success.
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    for fd in fds {
+        // SAFETY: fcntl on a descriptor pipe just made.
+        unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+    }
+    // SAFETY: each descriptor is new and owned by the File made from it alone.
+    Ok(unsafe {
+        (
+            std::fs::File::from_raw_fd(fds[0]),
+            std::fs::File::from_raw_fd(fds[1]),
+        )
+    })
 }
 
 #[cfg(unix)]
@@ -383,7 +421,17 @@ impl PasteTerminal {
         if unsafe { libc::tcsetattr(fd, libc::TCSANOW, &raw) } != 0 {
             return Err(not_terminal());
         }
-        let terminal = Self { saved, tty };
+        let (cancel, cancel_write) = cancel_pipe().map_err(|_| {
+            // SAFETY: the termios tcgetattr gave for this descriptor.
+            unsafe { libc::tcsetattr(fd, libc::TCSANOW, &saved) };
+            not_terminal()
+        })?;
+        let terminal = Self {
+            saved,
+            tty,
+            cancel,
+            cancel_write: Some(cancel_write),
+        };
         if !terminal.say("\x1b[?2004h") {
             return Err(not_terminal());
         }
@@ -403,7 +451,47 @@ impl PasteTerminal {
         self.tty.as_raw_fd()
     }
 
+    /// What ends this terminal's wait for input from another thread. Given once.
+    pub fn canceller(&mut self) -> Option<PasteCancel> {
+        self.cancel_write.take().map(PasteCancel)
+    }
+
+    /// Reads what the terminal has, waiting for it, unless the [`PasteCancel`] fires first:
+    /// then nothing more is read from the terminal.
     fn read(&self, chunk: &mut [u8]) -> std::io::Result<usize> {
+        use std::os::fd::AsRawFd;
+        loop {
+            let mut wait = [
+                libc::pollfd {
+                    fd: self.fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: self.cancel.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+            ];
+            // SAFETY: two valid pollfds.
+            let ready = unsafe { libc::poll(wait.as_mut_ptr(), 2, -1) };
+            if ready < 0 {
+                let error = std::io::Error::last_os_error();
+                if error.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(error);
+            }
+            if wait[1].revents != 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Interrupted,
+                    "stopped",
+                ));
+            }
+            if wait[0].revents != 0 {
+                break;
+            }
+        }
         // SAFETY: `chunk` is a valid, writable buffer of its length.
         let n = unsafe { libc::read(self.fd(), chunk.as_mut_ptr().cast(), chunk.len()) };
         if n < 0 {
@@ -3826,6 +3914,27 @@ enum PairStep {
     ),
 }
 
+/// A console dropped while a pairing step waits (the owner loop ended another way than a
+/// stop): the read is cancelled, and the step's task is given a moment to end, so that the
+/// paste terminal it holds is dropped and the terminal put back.
+impl<R, W> Drop for Terminal<R, W> {
+    fn drop(&mut self) {
+        if let Some(cancel) = self.pairing_cancel.take() {
+            cancel.cancel();
+        }
+        if let Some(step) = self.pairing.take() {
+            let task_done = || match &step {
+                PairStep::Block(_, task) => task.is_finished(),
+                PairStep::Answer(_, _, task) => task.is_finished(),
+            };
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !task_done() && std::time::Instant::now() < until {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+    }
+}
+
 /// The terminal as the owner's console.
 pub struct Terminal<R, W> {
     /// The owner's own input: in the program, the controlling terminal. Every command,
@@ -3872,6 +3981,8 @@ pub struct Terminal<R, W> {
     paste_terminal: Option<std::os::fd::RawFd>,
     /// `accept` or `confirm` under way, read from [`Terminal::paste_terminal`].
     pairing: Option<PairStep>,
+    /// Ends that step's wait for input, when the session stops meanwhile.
+    pairing_cancel: Option<PasteCancel>,
 }
 
 enum Waiting {
@@ -4070,6 +4181,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
             previewing: None,
             paste_terminal: None,
             pairing: None,
+            pairing_cancel: None,
         }
     }
 
@@ -4510,6 +4622,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
         if !self.said("Paste the block you were sent (Ctrl-D to stop):") {
             return;
         }
+        self.pairing_cancel = terminal.canceller();
         let task = tokio::task::spawn_blocking(move || {
             let read = terminal.block(kind);
             (terminal, read)
@@ -4563,6 +4676,20 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
         };
         let task = tokio::task::spawn_blocking(move || terminal.answer());
         self.pairing = Some(PairStep::Answer(kind, bytes, task));
+    }
+
+    /// Ends a pairing step under way at once: its read is cancelled (no more input is
+    /// needed), its task is waited for, and the paste terminal it holds is dropped, which
+    /// puts the terminal back (paste marking off, the saved mode).
+    async fn end_pairing(&mut self) {
+        if let Some(cancel) = self.pairing_cancel.take() {
+            cancel.cancel();
+        }
+        match self.pairing.take() {
+            Some(PairStep::Block(_, task)) => drop(task.await),
+            Some(PairStep::Answer(_, _, task)) => drop(task.await),
+            None => {}
+        }
     }
 
     /// The typed answer: `y` or `yes` accepts (or confirms) exactly the bytes whose code was
@@ -5135,7 +5262,11 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
                     ended = wait => Some(ended),
                 };
                 let Some(ended) = ended else {
+                    // Stopped while waiting for the paste or the typed answer: the read
+                    // ends now, without more input, and the terminal is put back before
+                    // the session goes on to stop. Nothing is accepted.
                     self.stop = None;
+                    self.end_pairing().await;
                     return Some(Command::Stop);
                 };
                 let unread = || Failure::refused("the terminal could not be read");
@@ -5145,12 +5276,16 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
                         Err(_) => self.pasted(kind, None, Err(unread())),
                     },
                     (PairStep::Answer(kind, bytes, _), Err(answer)) => {
+                        self.pairing_cancel = None;
                         let answer = answer.unwrap_or_else(|_| Err(unread()));
                         if let Some(command) = self.answered(kind, bytes, answer) {
                             return Some(command);
                         }
                     }
                     _ => {}
+                }
+                if self.pairing.is_none() {
+                    self.pairing_cancel = None;
                 }
                 continue;
             }

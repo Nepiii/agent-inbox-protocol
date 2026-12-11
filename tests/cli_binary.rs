@@ -2256,3 +2256,53 @@ fn two_sessions_pair_by_pasted_blocks_and_ask() {
     }
     relay.stop();
 }
+
+/// Decision 015, 1: a session stopped (SIGTERM) while `accept` waits for the pasted block,
+/// or for the typed answer to its code, ends at once with no more input; the terminal is
+/// put back (canonical input again, paste marking off) and nothing is paired.
+#[test]
+fn a_session_stopped_during_pairing_puts_the_terminal_back() {
+    let root = scratch("cli-session-stop");
+    let relay = DevRelay::start(&format!("t-{}-sessionstop", std::process::id()));
+    let (alice, bob) = (Owner::new(&root, "alice"), Owner::new(&root, "bob"));
+    for (owner, name) in [(&alice, "alice"), (&bob, "bob")] {
+        owner.once(&["init", "--relay", &relay.url, "--user", name], "");
+    }
+    let mut a = alice.run();
+    let at = a.wait_for(0, "agent-inbox is running.").1;
+    a.type_line("invite");
+    let (invite, _, _) = block_and_code(&a, at, "AIP1-INVITE");
+
+    for answer_step in [false, true] {
+        let mut command = bob.command(&["run"]);
+        command.env("PTY_BRIDGE_REPORT_MODE", "1");
+        let mut b = Running::start_on_terminal(command);
+        let mut bt = b.wait_for(0, "agent-inbox is running.").1;
+        b.type_line("accept");
+        bt = b.wait_for(bt, "Paste the block you were sent").1;
+        if answer_step {
+            paste(&mut b, &invite);
+            b.wait_for(bt, "Is it the same, every digit?");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        // SAFETY: kill sends a signal to the bridge this test started; it passes it on.
+        unsafe { libc::kill(b.child.id() as i32, libc::SIGTERM) };
+        let start = std::time::Instant::now();
+        let status = wait_exit(&mut b.child, "bob's session");
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(10),
+            "the session did not stop promptly"
+        );
+        assert!(status.success(), "{status} / {}", b.text());
+        let shown = b.text();
+        assert!(shown.contains("TTY-MODE icanon=1"), "{shown:?}");
+        let (on, off) = (shown.rfind("\x1b[?2004h"), shown.rfind("\x1b[?2004l"));
+        assert!(on.is_some() && off > on, "paste marking left on: {shown:?}");
+        assert!(!shown.contains("Accepted as"), "{shown}");
+        let (status, _) = bob.once(&["status"], "");
+        assert!(status.contains("status: 0 pairings"), "{status}");
+    }
+    a.type_line("quit");
+    a.wait_for(0, "Your inbox is closed.");
+    relay.stop();
+}
