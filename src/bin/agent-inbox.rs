@@ -311,7 +311,9 @@ fn pasted_block(kind: Kind) -> Result<(cli::PasteTerminal, Vec<u8>), Failure> {
         Kind::Acceptance => "AIP1-ACCEPTANCE",
     };
     // The terminal is held in its paste-marking mode from now until the code's answer.
-    let mut terminal = cli::PasteTerminal::open(0)?;
+    // The controlling terminal, read and written through one descriptor; standard input
+    // must be that same terminal.
+    let mut terminal = cli::PasteTerminal::open(Some(0))?;
     if !terminal.say(&format!(
         "Paste the {} block, from the line {header} to the line AIP1-END:\n",
         kind.word()

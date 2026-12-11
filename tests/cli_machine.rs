@@ -2064,6 +2064,12 @@ args = sys.argv[3:]
 marks = os.environ.get("TERM_MARKS", "1") == "1"
 pid, fd = pty.fork()
 if pid == 0:
+    if os.environ.get("OTHER_STDIN") == "1":
+        # Standard input another terminal than the controlling one.
+        # Its other end stays open across exec, so it stays a working terminal.
+        master, other = os.openpty()
+        os.set_inheritable(master, True)
+        os.dup2(other, 0)
     os.execv(args[0], args)
 def marking(out):
     on, off = out.rfind(b"\x1b[?2004h"), out.rfind(b"\x1b[?2004l")
@@ -2212,6 +2218,26 @@ fn pairing_by_pasted_blocks() {
         .into_iter()
         .chain([("TERM_MARKS", "0")])
         .collect();
+    // Standard input a terminal, but not the controlling one: refused before any prompt,
+    // so another terminal can never supply the answer.
+    let elsewhere: Vec<(&str, &str)> = env_of(&sc)
+        .into_iter()
+        .chain([("OTHER_STDIN", "1")])
+        .collect();
+    let (screen, code) = pasting_on_terminal(
+        &["--dir", &c, "pair", "accept", "--text"],
+        &elsewhere,
+        &format!("{invite}\n"),
+        "y",
+    );
+    assert_ne!(code, 0, "{screen}");
+    assert!(
+        screen.contains("the input is not this window's own terminal"),
+        "{screen}"
+    );
+    assert!(!screen.contains("Paste the invite block"), "{screen}");
+    assert!(!screen.contains("[y/N]"), "{screen}");
+    assert!(!screen.contains("pair: accepted"), "{screen}");
     let (screen, code) = pasting_on_terminal(
         &["--dir", &c, "pair", "accept", "--text"],
         &unmarked,
