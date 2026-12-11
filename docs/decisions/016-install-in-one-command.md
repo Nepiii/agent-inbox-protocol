@@ -30,7 +30,7 @@ The gate's 15 minutes cannot hold with that first step.
 
 | | **A. A Homebrew tap** | **B. A signed, notarized macOS package** | **C. An installer that verifies the attestation itself** | **D. A reviewed shell installer with pinned digests** |
 |---|---|---|---|---|
-| The command | `brew install nepiii/agent-inbox/agent-inbox` | open a downloaded `.pkg` | `curl … -o install && sh install` | `curl … -o install && sh install` |
+| The command | `brew install nepiii/agent-inbox/agent-inbox` | open a downloaded `.pkg` | a download, then a verifier the Mac lacks | one pasted command that checks the installer's pinned SHA-256 before running it (below) |
 | Needs on a Mac | Homebrew, which itself needs Apple's command line tools | nothing | a Sigstore verifier (for example cosign), not on a Mac | `curl`, `shasum`, `tar`: on every Mac |
 | What vouches for the archive | the SHA-256 in the tap's formula | Apple's notarization of our signature | the build's attestation | the SHA-256 pinned in the reviewed installer |
 | Linux | rarely used there | no | yes | yes |
@@ -43,7 +43,7 @@ Three parts, each checked before the next runs. Revised after review-security's 
 **1. The pasted command authenticates the installer before any shell reads it.**
 
 ```
-d=$(mktemp -d) && curl -fsSL https://agentinboxprotocol.com/install-<tag> -o "$d/i" && echo "<the installer's SHA-256>  $d/i" | shasum -a 256 -c - && sh "$d/i" && export PATH="$HOME/aip:$PATH"
+d=$(mktemp -d) && curl -q --proto =https --proto-redir =https -fsSL https://agentinboxprotocol.com/install-<tag> -o "$d/i" && echo "<the installer's SHA-256>  $d/i" | shasum -a 256 -c - && sh "$d/i" && export PATH="$HOME/aip:$PATH"
 ```
 
 - **Where the expected digest comes from:** the command, whole, is copied from the release notes
@@ -88,7 +88,8 @@ smoke run of the staged copy, and the exclusive atomic publish, with today's rul
 existing destination, and removes only what it staged. Two limits make it no general "copy me
 anywhere": it runs only as the staged copy itself (its own exact path, no link, inside a private
 staging folder it checks), and it never uses the network or a secret. build-protocol takes it
-(2026-12-11), right after the lean path's first pull request. Nothing unverified runs: the program it executes is the archive whose
+(2026-12-11), right after the lean path's first pull request. Nothing unverified runs: the program
+it executes is the archive whose
 digest (and, when checked, attestation) has just matched.
 
 - **PATH:** in this terminal only, after success, by the pasted command's last part
@@ -105,6 +106,36 @@ an Apple developer account and a signing key in the release, which are the owner
 **A** brings Homebrew and Apple's tools back in front of the newcomer. **C** needs a Sigstore
 verifier no Mac has.
 
+## Implementation boundaries
+
+From review-security's design sign-off (2026-12-11). Both implementations, the installer and the
+program's `self-install`, are reviewed separately before rollout.
+
+**The command and the installer**
+- The site points people to the exact official GitHub release, or to the operator's authenticated
+  message, for the command to paste. Any copy on the site is labelled diagnostic, so the guide
+  never teaches people to take an "independent" pin from the origin that serves the script. The
+  trusted note (the command) is kept apart from the artifact it verifies, and the installer's
+  digest is bound to the exact release tag and commit.
+- HTTPS only, redirects included, with normal certificate checks, and no ambient `curl`
+  configuration that could change them (the command passes `-q` so no `.curlrc` is read).
+- Cleanup removes only this run's own private staging, on success and on failure. No
+  predictable destination; no binary found through PATH is ever run.
+- The hash tool is the one each platform really has: `shasum -a 256` on a Mac, `sha256sum` on
+  Linux; the release notes give each platform's command.
+
+**The program's `self-install`, a narrow install operation**
+- The archive's bytes are verified before anything is extracted. Its members are checked with a
+  strict parser, or listing and extraction are shown to read exactly the same archive: exactly two
+  canonical regular files, no duplicates, extension headers, links or path tricks.
+- The verified binary is run only by its exact staged path. Only the two verified files are copied
+  into a fresh private staging folder under the checked destination's parent, so that the final
+  exclusive rename is on one filesystem (the download's temporary folder may be on another).
+- No generic recursive move, no privilege escalation, and no overwrite or cleanup of anyone else's
+  destination. The owner, access-control and ancestor checks hold through publication, and the
+  copy smoke-tested and published is the verified one. If any guarantee is unavailable, it stops.
+- It cannot serve as a general copy tool or a privileged install path.
+
 ## What must be shown before it replaces step 1
 
 On the user's path, apart from the source tests and CI:
@@ -114,10 +145,14 @@ On the user's path, apart from the source tests and CI:
   believed to be present on every Mac; shown, not assumed), and the installer never calls `git`
   or `python3`.
 - The same on Linux x86_64 and aarch64.
-- Each refusal, with nothing installed: a wrong installer digest (nothing runs); a wrong archive
-  digest; an attestation that fails (no fallback); an archive with a third member, a link or a
-  path outside its folder; a destination that exists, or a parent writable by others; and a
-  destination created at the last moment (the exclusive publish refuses it).
+- Each refusal, with nothing installed and PATH and the start-up files untouched: a wrong
+  installer digest (nothing runs); a wrong archive digest; an attestation that fails (no fallback,
+  and never described as verified; the checksum-only route is a named route chosen by the
+  bootstrap, not a recovery after a failed attestation); an archive with a third member, a
+  duplicate, a link or a path outside its folder; a destination that exists, or a parent writable
+  by others; a destination created at the moment of publication; and a temporary folder on another
+  volume than the destination.
+- The existing verified route (`install-release.py`) still works.
 
 ## Not in this decision
 
