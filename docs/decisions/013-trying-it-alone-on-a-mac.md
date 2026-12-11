@@ -1,7 +1,9 @@
 # Decision 013: trying it alone on a Mac, with no server and no tunnel
 
-Status: **draft**, for review-security and the Product Lead.
-Issue #210; roadmap 0.2. Synthetic data only.
+Status: **accepted** (2026-12-11): the Product Lead chose C, under its four hard conditions and
+its isolation requirements; review-security's design sign-off at `8f802d0`. Built by
+build-protocol for 0.2, after #208 and Decision 011 A, and reviewed with its evidence like any
+change. Issue #210. Synthetic data only.
 
 ## The question
 
