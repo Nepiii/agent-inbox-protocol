@@ -194,12 +194,12 @@ Sam types `invite`, and sees:
 
 ```
 Send this block to the person you are adding, and only to them, in any chat.
-Send the whole block, from AIP1-INVITE to END, and nothing else.
+Send the whole block, from AIP1-INVITE to AIP1-END, and nothing else.
 Never put the code below in that chat.
 
 AIP1-INVITE
 9f3k…
-END
+AIP1-END
 
 Tell them to type  accept  in their inbox and paste the block.
 Then read them this code aloud, on the call:
@@ -210,7 +210,7 @@ When they have sent you their block, type:  confirm
 Ana types `accept`, and sees:
 
 ```
-Paste the block you were sent, then press Return twice:
+Paste the block you were sent:
 ```
 
 She pastes it, and sees:
@@ -226,9 +226,9 @@ You named this contact sam. Not paired yet: one more exchange.
 
 Send sam this block, and only this block:
 
-AIP1-ACCEPT
+AIP1-ACCEPTANCE
 c71x…
-END
+AIP1-END
 
 Then read sam this second code aloud, on the call:
    63310 20954 71188 04426 59017
@@ -237,7 +237,7 @@ Then read sam this second code aloud, on the call:
 Sam types `confirm`, and sees:
 
 ```
-Paste the block you were sent, then press Return twice:
+Paste the block you were sent:
 ```
 
 He pastes it, and sees:
@@ -260,7 +260,10 @@ A little later, once Sam's inbox has joined (not at the same instant), Ana's inb
   To ask sam something:  ask sam your question
 ```
 
-- **exists on #229's branch:** the pasted blocks, in place of files.
+- **exists on #229's branch:** the pasted blocks, in place of files, framed `AIP1-INVITE` or
+  `AIP1-ACCEPTANCE` to `AIP1-END`. Reading stops at the `AIP1-END` line, so nothing more is
+  pressed after the paste. A line that arrives with the paste answers no question: the program
+  says `Text that came with the paste was ignored.` and asks again.
 - **small change:** `invite`, `accept` and `confirm` typed inside the open inbox (today they
   are separate commands run with the inbox stopped, each asking for both secrets); each screen
   says what the other person must type; "Do not read yours first", so that the one who answers
