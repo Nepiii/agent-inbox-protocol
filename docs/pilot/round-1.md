@@ -43,9 +43,12 @@ the backstop.
 1. **The procedure against the rehearsal.** review-security compares the merged command and this
    procedure with the rehearsal's receipts (`2b6f6c2`, 2026-12-10) and names what differs; each
    difference is covered by a receipt below or by a new one.
-2. **Restricted install**, port 443 closed at the provider, port 80 closed throughout: `install`
-   at the merged commit, restricted to the operator's and the reviewer's addresses.
-3. **The certificate, at once.** The operator goes straight from the closed checks to opening
+2. **Restricted install, and its closed checks**, port 443 closed at the provider, port 80 closed
+   throughout: `install` at the merged commit, restricted to the operator's and the reviewer's
+   addresses. The operator then records at once Decision 006's closed checks: the stored access
+   mode is restricted; the front refuses a request from the server itself, an address not
+   listed; SSH is refused from an address not listed.
+3. **The certificate, at once.** The operator goes straight from those closed checks to opening
    443 for the certificate's validation, still restricted, so that the receipt review in step 4
    does not use up Let's Encrypt's validation window (5 failed validations per name per hour).
    Port 80 stays closed.
@@ -57,20 +60,25 @@ the backstop.
      front's 403 with its JSON body (`M_FORBIDDEN`);
    - port 80 does not answer.
 5. **Approval to open:** the owner and review-security each approve in writing, and every
-   participant has confirmed they read the notice in §3.
+   participant has agreed to take part, in reply to the notice in §3.
 6. **Opening:** the operator runs `open`.
 
 **After opening, before any invitation:**
 
 7. **Public reach:** ordinary public HTTPS reaches the relay, from an address that was not listed.
 8. **Refused without an invitation:** registration with no token, and guest registration, are
-   both refused.
-9. **Invitations:** one `invite` per person, single-use, each sent privately (§3).
+   both refused, while no invitation exists.
+9. **Refused while an invitation is open:** by Decision 006's reviewed procedure, the operator
+   makes one disposable invitation that leaves nobody's hands (or holds the first participant's
+   back); with it open, registration with no token and guest registration are still refused.
+   The disposable invitation is then revoked. Only then does any participant's invitation leave
+   the operator.
+10. **Invitations:** one `invite` per person, single-use, each sent privately (§3).
 
 ## 3. The message each person gets
 
 The operator sends it through a channel the person trusts. The invitation goes in **a separate
-message**, sent the same way, only after gate 8. Values in angle brackets are filled per person:
+message**, sent the same way, only after gate 9. Values in angle brackets are filled per person:
 the release's tag and commit, and the other person's first name.
 
 ````
@@ -83,14 +91,22 @@ Who sees what: the pilot's relay is run by the project's operator, on a server a
 provider. The relay cannot read your questions or answers (they are encrypted end to end), but
 the operator and the provider can see your relay account name, who talks to whom, when, and how
 much. Your encrypted history stays on the relay until the round ends, and the server is deleted
-then, and at the latest 30 days after it was created. Copies on your own computer are yours to
+then, and at the latest 30 days after it was created. The provider's own records (billing, its
+network logs) may outlast that, on its own terms. Copies on your own computer are yours to
 delete. Details: https://agentinboxprotocol.com/docs/visibility/ and
 https://github.com/Nepiii/agent-inbox-protocol/blob/main/docs/decisions/006-public-pilot-relay.md
 
-If you agree, tell me "I've read it", and I'll send your invitation separately.
+If you agree, reply "I've read this and agree to take part", and I'll send your invitation
+separately once the relay is open.
 
-Then, on your own computer, as yourself (no ssh, no sudo), open Terminal and paste this block.
-Its last line should be the commit again.
+Then, on your own computer, as yourself (no ssh, no sudo), open Terminal. First check that
+none of the three folders this pilot uses exists yet:
+
+  ls -d ~/aip-pilot ~/aip ~/aip-round1
+
+It should say "No such file or directory" three times. If any of them exists, stop and tell me:
+don't move or delete anything; we'll choose together. Then paste this block. Its last line
+should be the commit again.
 
 ```
 C='<the release's 40-character commit>'
@@ -102,9 +118,11 @@ git checkout --quiet "$C" &&
 git rev-parse HEAD
 ```
 
-Then this one, in the same terminal. It needs the GitHub CLI, signed in (gh auth login),
-to check where the program was built; if you don't have it, tell me and I'll send you the
-archive's checksum separately.
+Then this one, in the same terminal. It needs the GitHub CLI, signed in (gh auth login), to
+check where the program was built. If you don't have the GitHub CLI, tell me BEFORE you start:
+I'll send you, separately, the guide's other block, with the checksum for your computer's
+archive. It is a choice made before you start, never a way round a check that failed: if
+this one stops, stop and tell me.
 
 ```
 cd ~/aip-pilot &&
@@ -117,21 +135,22 @@ From here on, use only the folder ~/aip-round1 for this pilot.
 The message continues with the round's steps (§4), and with what to send back:
 
 ````
-What to send me back: only these lines, when you see them, and nothing else (no screenshots,
-no copied output, no paths, no codes, no invitation, no files):
+What to send me back: type these short phrases yourself when you see the matching line, and
+nothing else. Don't copy lines from the terminal (some of these are only the start of a line,
+or a summary of it). No screenshots, no paths, no codes, no invitation, no files:
   "install: done"   "Usage: agent-inbox setup"   "A relay answered."   "setup: done"
   "pair: accepted (code matched)"   "pair: paired (code matched)"
   "Fact 1 written."  "Fact 2 written."  "Rule 1 written."  "Rule 2 written."
   "running: 2 rule(s), 2 fact(s)"   "Asked"   "answer received"   "refusal received"
-If something stops with a code in brackets, like [relay-access-refused], send only that code
-and the step's number. If you're unsure whether a line is safe to send, send the step's number
+The one exception: if something stops with a code in brackets, like [relay-access-refused],
+send that code and the step's number. If you're unsure whether a line is safe to send, send the step's number
 and ask.
 ````
 
 ## 4. The round's steps (the same for each person)
 
-**Install**, as in the message. `~/aip-pilot` and `~/aip` must not exist yet: someone from an
-earlier pilot moves theirs aside first (for example `mv ~/aip ~/aip-old`). Then `export PATH=~/aip:$PATH` and
+**Install**, as in the message, after checking that `~/aip-pilot`, `~/aip` and `~/aip-round1`
+do not exist (if one does, the person stops and the operator chooses with them). Then `export PATH=~/aip:$PATH` and
 `~/aip/agent-inbox --help | head -1`: it shows `Usage: agent-inbox setup`.
 
 **Setup**, in a fresh folder: `agent-inbox setup`, which asks, in this order:
