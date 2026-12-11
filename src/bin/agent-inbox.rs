@@ -144,7 +144,7 @@ fn pairing_input(
 /// A block pasted at the terminal (`--text`, Decision 011, A): the whole paste read and
 /// checked, then any input still waiting discarded, so that nothing pasted can answer the
 /// code's question that follows.
-fn pasted_block(kind: Kind) -> Result<Vec<u8>, Failure> {
+fn pasted_block(kind: Kind) -> Result<(cli::PasteTerminal, Vec<u8>), Failure> {
     use std::io::IsTerminal;
     if !std::io::stdin().is_terminal() {
         return Err(Failure::refused(
@@ -155,11 +155,18 @@ fn pasted_block(kind: Kind) -> Result<Vec<u8>, Failure> {
         Kind::Invite => "AIP1-INVITE",
         Kind::Acceptance => "AIP1-ACCEPTANCE",
     };
-    eprintln!(
-        "Paste the {} block, from the line {header} to the line AIP1-END:",
+    // The terminal is held in its paste-marking mode from now until the code's answer.
+    let mut terminal = cli::PasteTerminal::open(0)?;
+    if !terminal.say(&format!(
+        "Paste the {} block, from the line {header} to the line AIP1-END:\n",
         kind.word()
-    );
-    cli::read_bracketed_block(kind, 0)
+    )) {
+        return Err(Failure::refused(
+            "the terminal could not be written to; nothing was done",
+        ));
+    }
+    let bytes = terminal.block(kind)?;
+    Ok((terminal, bytes))
 }
 
 async fn command(args: &[String], secrets: EnvOrTerminal) -> Result<(), Failure> {
@@ -314,20 +321,28 @@ async fn command(args: &[String], secrets: EnvOrTerminal) -> Result<(), Failure>
             text,
         } => {
             let cwd = std::env::current_dir()?;
-            let bytes = if text {
-                pasted_block(Kind::Invite)?
+            let (mut pasted, bytes) = if text {
+                let (terminal, bytes) = pasted_block(Kind::Invite)?;
+                (Some(terminal), bytes)
             } else {
-                pairing_input(Kind::Invite, input.as_deref(), &cwd, "pair accept", mode)?
+                let bytes =
+                    pairing_input(Kind::Invite, input.as_deref(), &cwd, "pair accept", mode)?;
+                (None, bytes)
             };
             let invite = pairfile::parse_invite(&bytes)
                 .ok_or_else(|| Failure::refused("that is not an invite"))?;
-            // A pasted block's code is answered by typing only (Decision 011, A).
-            let ask: &mut dyn FnMut(&str) -> std::io::Result<String> = if text {
-                &mut cli::ask_typed_on_terminal
-            } else {
-                &mut cli::ask_on_terminal
+            // A pasted block's code is answered by typing only, on the terminal still in
+            // its paste-marking mode (Decision 011, A); then the terminal is put back.
+            let basis = match pasted.as_mut() {
+                Some(terminal) => {
+                    cli::check_pairing(Kind::Invite, &bytes, check, mode, &mut |q| terminal.ask(q))
+                }
+                None => {
+                    cli::check_pairing(Kind::Invite, &bytes, check, mode, &mut cli::ask_on_terminal)
+                }
             };
-            let basis = cli::check_pairing(Kind::Invite, &bytes, check, mode, ask)?;
+            drop(pasted);
+            let basis = basis?;
             // A file given in, a file out: by default acceptance.aip next to where the
             // command is run. Its place is taken now, after the comparison and before
             // anything changes state: a destination that cannot be written stops the
@@ -411,25 +426,37 @@ async fn command(args: &[String], secrets: EnvOrTerminal) -> Result<(), Failure>
         }
         Invocation::PairConfirm { input, check, text } => {
             let cwd = std::env::current_dir()?;
-            let bytes = if text {
-                pasted_block(Kind::Acceptance)?
+            let (mut pasted, bytes) = if text {
+                let (terminal, bytes) = pasted_block(Kind::Acceptance)?;
+                (Some(terminal), bytes)
             } else {
-                pairing_input(
+                let bytes = pairing_input(
                     Kind::Acceptance,
                     input.as_deref(),
                     &cwd,
                     "pair confirm",
                     mode,
-                )?
+                )?;
+                (None, bytes)
             };
             let acceptance = pairfile::parse_acceptance(&bytes)
                 .ok_or_else(|| Failure::refused("that is not an acceptance"))?;
-            let ask: &mut dyn FnMut(&str) -> std::io::Result<String> = if text {
-                &mut cli::ask_typed_on_terminal
-            } else {
-                &mut cli::ask_on_terminal
+            let basis = match pasted.as_mut() {
+                Some(terminal) => {
+                    cli::check_pairing(Kind::Acceptance, &bytes, check, mode, &mut |q| {
+                        terminal.ask(q)
+                    })
+                }
+                None => cli::check_pairing(
+                    Kind::Acceptance,
+                    &bytes,
+                    check,
+                    mode,
+                    &mut cli::ask_on_terminal,
+                ),
             };
-            let basis = cli::check_pairing(Kind::Acceptance, &bytes, check, mode, ask)?;
+            drop(pasted);
+            let basis = basis?;
             let pairing = cli::pair_confirm(&dir, &acceptance, &mut secrets).await?;
             if mode.json {
                 json(serde_json::json!({ "pairing": pairing.to_string(), "basis": basis.word() }));

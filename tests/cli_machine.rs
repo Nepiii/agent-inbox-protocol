@@ -2055,12 +2055,22 @@ fn pasting_on_terminal(
 ) -> (String, i32) {
     let helper = r#"
 import os, pty, select, sys, time
-paste, answer = sys.argv[1].encode(), sys.argv[2].encode()
+# A terminal, as far as pasting goes: it follows the program's own output, turning
+# bracketed paste on at ESC[?2004h and off at ESC[?2004l, and marks a paste only while it is
+# on (TERM_MARKS=0: a terminal that never marks pastes). The block is pasted. The answer is
+# typed ("y" is sent as y and Return), or with "paste:" pasted, or with "raw:" sent as it is.
+paste, answer = sys.argv[1].encode(), sys.argv[2]
 args = sys.argv[3:]
+marks = os.environ.get("TERM_MARKS", "1") == "1"
 pid, fd = pty.fork()
 if pid == 0:
     os.execv(args[0], args)
-seen, pasted, answered, status = b"", False, False, None
+def marking(out):
+    on, off = out.rfind(b"\x1b[?2004h"), out.rfind(b"\x1b[?2004l")
+    return marks and on > off
+def as_paste(text):
+    return b"\x1b[200~" + text + b"\x1b[201~" if marking(seen) else text
+seen, pasted, answered, status, at_question = b"", False, False, None, None
 end = time.monotonic() + 30
 while time.monotonic() < end:
     r, _, _ = select.select([fd], [], [], 0.2)
@@ -2074,11 +2084,19 @@ while time.monotonic() < end:
         seen += chunk
         if not pasted and b"to the line AIP1-END:" in seen:
             time.sleep(0.2)
-            os.write(fd, paste)
+            os.write(fd, as_paste(paste))
             pasted = True
         if pasted and not answered and b"[y/N]" in seen:
-            time.sleep(0.2)
-            os.write(fd, answer + b"\n")
+            at_question = marking(seen)
+            if answer.startswith("paste:"):
+                # Pasted at once, the moment the question is shown.
+                os.write(fd, as_paste(answer[6:].encode() + b"\n"))
+            elif answer.startswith("raw:"):
+                time.sleep(0.2)
+                os.write(fd, answer[4:].encode())
+            else:
+                time.sleep(0.2)
+                os.write(fd, answer.encode() + b"\n")
             answered = True
     done, st = os.waitpid(pid, os.WNOHANG)
     if done:
@@ -2112,6 +2130,7 @@ if status is None:
 else:
     code = os.waitstatus_to_exitcode(status)
 sys.stdout.write(seen.decode("utf-8", "replace"))
+sys.stdout.write("\nMARKING-AT-QUESTION %s\n" % {True: "on", False: "off", None: "none"}[at_question])
 sys.stdout.write("\nEXIT %d\n" % code)
 "#;
     let program = env!("CARGO_BIN_EXE_agent-inbox");
@@ -2186,13 +2205,16 @@ fn pairing_by_pasted_blocks() {
     assert_ne!(r.code, 0, "{}", r.stdout);
     assert!(r.stderr.contains("pasted at a terminal"), "{}", r.stderr);
 
-    // A terminal marks a paste (bracketed paste, which the program turns on).
-    let marked = |text: &str| format!("\x1b[200~{text}\x1b[201~");
-    // No marks: a terminal that does not mark pastes, or typing. Refused before any
-    // question: where a paste cannot be told from typing, nothing is accepted.
+    // The helper is a terminal that marks a paste only while the program has bracketed
+    // paste on. One that never marks pastes: refused before any question, since there a
+    // paste cannot be told from typing.
+    let unmarked: Vec<(&str, &str)> = env_of(&sc)
+        .into_iter()
+        .chain([("TERM_MARKS", "0")])
+        .collect();
     let (screen, code) = pasting_on_terminal(
         &["--dir", &c, "pair", "accept", "--text"],
-        &env_of(&sc),
+        &unmarked,
         &format!("{invite}\n"),
         "y",
     );
@@ -2206,7 +2228,7 @@ fn pairing_by_pasted_blocks() {
     let (screen, code) = pasting_on_terminal(
         &["--dir", &c, "pair", "accept", "--text"],
         &env_of(&sc),
-        &marked(&format!("{invite}\ny\n")),
+        &format!("{invite}\ny\n"),
         "y",
     );
     assert_ne!(code, 0, "{screen}");
@@ -2217,25 +2239,47 @@ fn pairing_by_pasted_blocks() {
     let (screen, code) = pasting_on_terminal(
         &["--dir", &c, "pair", "accept", "--text"],
         &env_of(&sc),
-        &marked(&format!("{invite}\n{invite}\n")),
+        &format!("{invite}\n{invite}\n"),
         "y",
     );
     assert_ne!(code, 0, "{screen}");
     assert!(!screen.contains("[y/N]"), "{screen}");
-    // The block, then an answer that is itself a paste: refused, whatever its timing
-    // (the helper sends it well after the question). Nothing is accepted.
+    // The block, then an answer pasted the moment the question shows: the terminal still
+    // marks it (bracketed paste stays on from the block to the answer), so it is refused.
+    // Nothing is accepted.
     let (screen, code) = pasting_on_terminal(
         &["--dir", &c, "pair", "accept", "--text"],
         &env_of(&sc),
-        &marked(&format!("{invite}\n")),
-        "\x1b[200~y\n\x1b[201~",
+        &format!("{invite}\n"),
+        "paste:y",
     );
     assert_ne!(code, 0, "{screen}");
     assert!(screen.contains("[y/N]"), "{screen}");
+    assert!(screen.contains("MARKING-AT-QUESTION on"), "{screen}");
     assert!(
         screen.contains("the answer was pasted, not typed"),
         "{screen}"
     );
+    assert!(!screen.contains("pair: accepted"), "{screen}");
+    // An answer that is not a completed line (y, then Ctrl-D): nothing is accepted.
+    let (screen, code) = pasting_on_terminal(
+        &["--dir", &c, "pair", "accept", "--text"],
+        &env_of(&sc),
+        &format!("{invite}\n"),
+        "raw:y\u{4}",
+    );
+    assert_ne!(code, 0, "{screen}");
+    assert!(screen.contains("no answer was typed"), "{screen}");
+    assert!(!screen.contains("pair: accepted"), "{screen}");
+    // A longer line than any answer: refused, not cut.
+    let (screen, code) = pasting_on_terminal(
+        &["--dir", &c, "pair", "accept", "--text"],
+        &env_of(&sc),
+        &format!("{invite}\n"),
+        &format!("y{}", " ".repeat(80)),
+    );
+    assert_ne!(code, 0, "{screen}");
+    assert!(screen.contains("the answer is too long"), "{screen}");
     assert!(!screen.contains("pair: accepted"), "{screen}");
 
     // Bob pastes it, wrapped as a chat app may (another width, line ends with \r\n);
@@ -2253,7 +2297,7 @@ fn pairing_by_pasted_blocks() {
     let (screen, code) = pasting_on_terminal(
         &["--dir", &b, "pair", "accept", "--text"],
         &env_of(&sb),
-        &marked(&wrapped),
+        &wrapped,
         "y",
     );
     assert_eq!(code, 0, "{screen}");
@@ -2265,7 +2309,7 @@ fn pairing_by_pasted_blocks() {
     let (screen, code) = pasting_on_terminal(
         &["--dir", &a, "pair", "confirm", "--text"],
         &env_of(&sa),
-        &marked(&format!("{acceptance}\n")),
+        &format!("{acceptance}\n"),
         "y",
     );
     assert_eq!(code, 0, "{screen}");
@@ -2276,7 +2320,7 @@ fn pairing_by_pasted_blocks() {
     let (screen, code) = pasting_on_terminal(
         &["--dir", &c, "pair", "confirm", "--text"],
         &env_of(&sc),
-        &marked(&format!("{invite}\n")),
+        &format!("{invite}\n"),
         "y",
     );
     assert_ne!(code, 0, "{screen}");
