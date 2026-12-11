@@ -3,6 +3,7 @@
 //! Everything here is synthetic: accounts, passwords and content are made up per run.
 #![allow(dead_code)]
 
+pub mod front;
 pub mod process;
 #[path = "../support/spawn_guard.rs"]
 pub mod spawn_guard;
@@ -418,6 +419,99 @@ pub async fn register(relay: &Relay, name: &str, device_id: &str) -> Account {
         token: v["access_token"].as_str().unwrap().into(),
         password,
     }
+}
+
+/// Registers `name` with `password` and no device at all (`inhibit_login`): an account as
+/// a relay's operator makes one for an inbox, with nothing on it (Decision 009, 2b).
+/// Returns its user ID.
+pub async fn register_without_device(base: &str, name: &str, password: &str) -> String {
+    let anonymous = HttpTransport::new(base.to_owned(), "").unwrap();
+    let mut body = json!({ "username": name, "password": password, "inhibit_login": true, "auth": { "type": "m.login.dummy" } });
+    let path = "/_matrix/client/v3/register";
+    let v = match anonymous.call(Method::Post, path, Some(body.clone())).await {
+        Ok(v) => v,
+        Err(TransportError::Status {
+            status: 401,
+            body: challenge,
+        }) => {
+            body["auth"]["session"] = challenge["session"].clone();
+            anonymous
+                .call(Method::Post, path, Some(body))
+                .await
+                .unwrap()
+        }
+        Err(e) => panic!("registration failed: {e:?}"),
+    };
+    // No login: no token. (The pinned relay's answer still names a device ID, but makes
+    // no device: the account's device list is empty, as the tests that use this show.)
+    assert!(
+        v.get("access_token").is_none(),
+        "the relay logged in an account registered without a login"
+    );
+    v["user_id"].as_str().unwrap().to_owned()
+}
+
+/// Logs `name` in with its password, as another client of the account would: a new device
+/// the relay names. Returns that device's token and ID.
+pub async fn login_as_another_client(base: &str, name: &str, password: &str) -> (String, String) {
+    let v = post(
+        base,
+        "/_matrix/client/v3/login",
+        json!({
+            "type": "m.login.password",
+            "identifier": { "type": "m.id.user", "user": name },
+            "password": password,
+        }),
+    )
+    .await;
+    (
+        v["access_token"].as_str().unwrap().to_owned(),
+        v["device_id"].as_str().unwrap().to_owned(),
+    )
+}
+
+/// The IDs of the devices the relay lists for the account of `token`, sorted.
+pub async fn devices_of(base: &str, token: &str) -> Vec<String> {
+    let v = HttpTransport::new(base.to_owned(), token)
+        .unwrap()
+        .call(Method::Get, "/_matrix/client/v3/devices", None)
+        .await
+        .unwrap();
+    let mut ids: Vec<String> = v["devices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["device_id"].as_str().unwrap().to_owned())
+        .collect();
+    ids.sort();
+    ids
+}
+
+/// Logs out every device of the account of `token`, as its owner could from any client.
+/// The account's cross-signing keys stay.
+pub async fn logout_all(base: &str, token: &str) {
+    HttpTransport::new(base.to_owned(), token)
+        .unwrap()
+        .call(
+            Method::Post,
+            "/_matrix/client/v3/logout/all",
+            Some(json!({})),
+        )
+        .await
+        .unwrap();
+}
+
+/// The relay's keys/query answer about `user_id`, asked with `token`.
+pub async fn keys_of(base: &str, token: &str, user_id: &str) -> Value {
+    HttpTransport::new(base.to_owned(), token)
+        .unwrap()
+        .call(
+            Method::Post,
+            "/_matrix/client/v3/keys/query",
+            Some(json!({ "device_keys": { user_id: [] } })),
+        )
+        .await
+        .unwrap()
 }
 
 /// Logs the same user in on a second device.
