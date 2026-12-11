@@ -30,7 +30,8 @@ interface has no owner commands. That does not prove a person typed, and it does
 program running under the same account; a separate command beside a detached inbox would have
 less than that. A detached background inbox is an unapproved candidate for later, with its own
 design. The cost, said plainly: to answer, a person
-keeps that terminal open. Closing it stops the inbox; `agent-inbox` opens it again.
+keeps that terminal open. Closing it stops the inbox; one line, printed at install and at
+every close, opens it again.
 
 ## How to read the steps
 
@@ -82,8 +83,15 @@ Agent Inbox <version> for macOS (Apple silicon)
 Downloaded. Checking it…
 <one line saying exactly what was checked, and nothing more>
 Installed.
-Next: agent-inbox setup
+Next, in this window:  agent-inbox setup
+Another day, in a new window, this one line opens your inbox:
+  ~/aip/agent-inbox
 ```
+
+The last line is the program's exact full path, as installed on this computer (shown here as
+`~/aip/agent-inbox`). The short name `agent-inbox` works only in the window where the install
+ran: the install changes no start-up file (Decision 016). So the full-path line is printed
+here and at every close, and a person returning tomorrow pastes that one line.
 
 The checking line says what was actually verified in that run and never more: for example
 that the build's provenance was checked, or that the download matches a checksum fixed in the
@@ -121,7 +129,8 @@ Again, to check:
 Creating your account and your keys…
 Unlocking your inbox also unlocks its relay account.
 Your inbox is ready and open in this window.
-Closing this window stops your inbox. To open it again:  agent-inbox
+Closing this window stops your inbox. To open it again, in any window, paste this line:
+  ~/aip/agent-inbox
 
 To add a contact:
   if you are the one inviting, type   invite
@@ -146,8 +155,8 @@ From here to the end, everything is typed at the `inbox>` prompt, in this one wi
 - "Relay invitation" is always said in full, so that it is not taken for the contact's
   `invite` of step 3.
 - **small change, one login:** the inbox logs in once when it opens and stays open while the
-  window is. Nothing typed at `inbox>` asks for a secret. `agent-inbox`, with nothing after it,
-  opens the inbox again and asks for the passphrase once.
+  window is. Nothing typed at `inbox>` asks for a secret. The program's full-path line, with
+  nothing after it, opens the inbox again and asks for the passphrase once.
 - **new, one secret, for a new account only:** today a person makes two secrets, a
   passphrase and a relay password. Under Decision 015 as reviewed so far, when `setup` itself
   registers the account, the program makes the relay password and keeps it inside the
@@ -157,8 +166,16 @@ From here to the end, everything is typed at the `inbox>` prompt, in this one wi
   made before this are not changed. The requirement is one terminal and one authenticated
   owner session, not a particular number of secrets.
 - `status` says which relay the inbox reaches and lists the contacts by name. `help` lists
-  the commands of this page. `quit` closes the inbox and says:
-  `Your inbox is closed. Nothing is answered until you open it again:  agent-inbox`
+  the commands of this page. `quit` closes the inbox. Whenever the inbox closes, by `quit`
+  or otherwise, its last lines are:
+
+  ```
+  Your inbox is closed. Nothing is answered until you open it again.
+  To open it, in any window, paste this line:
+    ~/aip/agent-inbox
+  ```
+
+  The line is the exact full path of the program that was running, never the short name.
 
 ### 3. Add a contact: **small change** on #229, with one **new** part
 
