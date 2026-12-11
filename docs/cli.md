@@ -14,13 +14,12 @@ scripts/dev-relay.sh [--port <n>]                           # the local relay (s
 agent-inbox setup                                           # a new inbox, asking one question at a time
 agent-inbox --dir <directory> init --relay http://127.0.0.1:<port> --user <name> [--device <ID>]
 agent-inbox --dir <directory> init --relay https://<relay> --user <name> [--relay-ca <file> [--relay-ca-sha256 <64 hex digits>]]  # over HTTPS (below)
+agent-inbox --dir <directory> init --relay <relay> --user <@name:server> --existing-account  # an account made for this inbox (below)
 agent-inbox --dir <directory> relay-ca replace <file> [--relay-ca-sha256 <64 hex digits>]  # a rotated pinned CA (below)
 agent-inbox --dir <directory> pair invite [--minutes <n>] [--out <file>]  # an invite and its code
 agent-inbox --dir <directory> pair accept [<file>] [--out <file>]           # after comparing its code
 agent-inbox --dir <directory> pair confirm [<file>]                         # after comparing its code
-agent-inbox --dir <directory> pair invite --text                          # the invite as a block to paste in a chat
-agent-inbox --dir <directory> pair accept --text                          # paste the invite's block
-agent-inbox --dir <directory> pair confirm --text                         # paste the acceptance's block
+agent-inbox --dir <directory> pair invite --text                          # also accept and confirm: blocks pasted in a chat (below)
 agent-inbox --dir <directory> --non-interactive pair accept [<file>] --code <25 digits>   # scripts (below)
 agent-inbox --dir <directory> --non-interactive pair accept [<file>] --trust-channel      # scripts (below)
 agent-inbox --dir <directory> --non-interactive pair confirm [<file>] --code <25 digits>  # scripts (below)
@@ -56,6 +55,13 @@ ends by opening the inbox it made, in the same terminal.
   - your name on the relay: lowercase letters, digits, `.`, `_` and `-`, not taken (if
     the relay does not say, `setup` says it could not check, and a taken name is then
     refused when the account is made);
+    If the name is taken, `setup` asks `That name is taken on this relay. Is it an
+    account made for this inbox, with its password? [y/N]`. Only `y` makes the inbox log
+    in to it, as `init --existing-account` does (below), instead of registering. `setup`
+    then says what that means and asks for the account's full Matrix ID as you were
+    given it (`@name:server`, of the name you typed), so that the login is for exactly
+    that account; where it would ask for a new password it asks for that account's own.
+    Any other answer asks for another name.
   - the passphrase for your inbox's keys, twice, and the relay account's password,
     neither shown as you type.
 
@@ -68,6 +74,72 @@ ends by opening the inbox it made, in the same terminal.
   If it stops after the relay registered your name (the connection broke, for example),
   that name stays taken: run `setup` again with a new folder and another name. Scripts
   use `init`.
+- `init --existing-account` (Decision 009) makes the inbox from an account that already
+  exists on the relay, instead of registering one: for a relay whose operator made an
+  account for you, because you cannot register there. Use it only with an account **made
+  for this inbox alone**, never your own Matrix account that another app uses: making the
+  inbox logs in, adds a device to the account and publishes the account's cross-signing
+  identity. `init` says so once before it logs in (with `--json` it does not: this text
+  and `--help` say it).
+  - **The account, by its full ID.** With this flag, `--user` is the account's full
+    Matrix ID, `@name:server`, as its operator gave it to you. A bare name is refused
+    before anything is touched. The server's name is never taken from the relay's
+    address: the two can differ.
+  - **A new device, checked.** The device is new each time: `AGENTINBOX-` and 26 random
+    characters (128 bits from the system's random source; `--device` is refused with
+    this flag). The relay's answer to the login must name exactly the account you gave,
+    server name included, and exactly this device, and carry a token. If it does not,
+    the token is used for nothing and nothing is logged out, since that could remove
+    someone else's device. A login the relay refuses is the name or the password, unless
+    the relay refuses your address altogether (`relay-access-refused`).
+  - **An unused account, or nothing.** Before anything is uploaded, two answers must
+    both show that the account holds nothing but this device. Its device list must show
+    exactly this device (this catches a device that never uploaded keys). Its keys must
+    be a complete answer about this account, with no cross-signing identity and no
+    device keys at all: keys filed under the new device's own ID are not its own, since
+    it has uploaded none yet. Any of these is refused as `account-in-use` ("is not one
+    made for this inbox alone"); so is an answer that is missing, partial or malformed
+    ("could not be shown to be this inbox's alone"). There is no option to go on anyway.
+  - **Asked again before the identity is published.** Right before the identity is
+    uploaded, and again before that upload is retried with the account's password on a
+    relay that asks for it, both answers are asked for again. By then this device has
+    uploaded its keys, and what the relay files under its ID must be exactly those: its
+    own public keys, signed by it. A device that appeared, keys under its ID that are not
+    its own, or an identity the relay shows for the account in any answer by then, is the
+    same refusal: the identity is not published.
+  - **Only its own device is ever logged out, and the refusal says what is left.**
+    Whenever making the inbox stops after the login was checked (the account is in use,
+    the relay fails, or a last local step fails), the program logs out the one device it
+    logged in, with that device's own token. A Matrix server then removes that device
+    and the keys it uploaded; if the logout fails, the refusal names the device for the
+    relay's operator to remove. The refusal keeps its reason, and then says what is known
+    of the identity on the account: not published; perhaps published (no answer said
+    whether the relay took it); or published. A published identity stays on the account,
+    which can then hold no other inbox as it is: ask the relay's operator for a new one.
+  - **An inbox, or none.** `config.json` is what makes the folder an inbox, and it is
+    the last thing made, for a new account too. It is written and synced under a name of
+    this run's own beside it (`config.json.new-` and 32 random hexadecimal digits, made
+    new), and then given its name in one step, by a hard link, which is refused if a
+    `config.json` is there. So the name never shows an unfinished file and never
+    replaces one, and nothing that was in the folder already is replaced or removed,
+    whatever it is called. Until that step the folder is not an inbox, whatever else is
+    in it, and every command says so; after it, nothing of this `init` is undone. The
+    folder must be on a file system that can hard-link a file, as every usual Linux and
+    macOS disk can.
+  - **If `init` is cut off at that very step** (the machine stops between its two
+    halves), `config.json` can be left with a second name, the staging name of that run.
+    The inbox was made, but the next command refuses the folder, because a file in it
+    has another name, and names it. Put it right by removing only that leftover name:
+    the `config.json.new-...` file that is the same file as `config.json` (`ls -li`
+    shows the same number before both). `config.json` and the inbox's device stay as
+    they are. The program does not remove it by itself, and its check for second names
+    makes no exception for it.
+  - **What this cannot promise.** These checks cannot stop another app from setting up
+    the same account at the very same moment: the account must be used by the inbox
+    alone. The program does not claim that it can never overwrite an identity on a
+    server that accepts a second one.
+  - **Tested so far** against the project's pinned relay only. It has not been run
+    against Synapse or another Matrix server yet.
 - `init` creates the account on the local relay, the Matrix crypto store with
   passphrase-protected values, and the
   agent's identity, and writes `config.json` (relay, user ID, device ID: nothing secret)
@@ -579,6 +651,7 @@ program's `--help --json` gives it as `usage`.
 | registration-closed | the relay does not let the program create an account now (ask its operator for an invitation) |
 | invitation-refused | the relay did not accept the invitation (it may be used, expired or revoked) |
 | relay-access-refused | the relay refused this address (it may not be open to it yet) |
+| account-in-use | the existing account is not one made for this inbox alone (another device, an identity, or an unclear answer) |
 | store-passphrase-wrong | the passphrase does not open the inbox's store |
 | secret-missing | a secret was not given, or was empty |
 | store-in-use | another process has the inbox open |
@@ -645,10 +718,12 @@ operator gives it to you; it is single-use and expires.
   `--json` answer or an error.
 - A relay that registers no one now (`registration-closed`) or refuses your address
   (`relay-access-refused`) is said to be so; opening public sign-up on a relay is never
-  the way around it. A refusal of your address is an HTTP 403 to the relay's versions
-  question, whatever comes with it: the relay's own answer, or, from a front before the
-  relay that does not serve your address, no body at all or a page. Nothing of such a
-  body is kept or shown.
+  the way around it. The first names the two ways forward: an invitation from the relay's
+  operator, or an account its operator made for this inbox (`init --existing-account`,
+  above). A refusal of your address is an HTTP 403 to the relay's versions question,
+  whatever comes with it: the relay's own answer, or, from a front before the relay that
+  does not serve your address, no body at all or a page. Nothing of such a body is kept
+  or shown.
 
 ## The local relay
 

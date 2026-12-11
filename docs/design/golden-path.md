@@ -194,12 +194,12 @@ Sam types `invite`, and sees:
 
 ```
 Send this block to the person you are adding, and only to them, in any chat.
-Send the whole block, from AIP1-INVITE to END, and nothing else.
+Send the whole block, from AIP1-INVITE to AIP1-END, and nothing else.
 Never put the code below in that chat.
 
 AIP1-INVITE
 9f3k…
-END
+AIP1-END
 
 Tell them to type  accept  in their inbox and paste the block.
 Then read them this code aloud, on the call:
@@ -210,7 +210,7 @@ When they have sent you their block, type:  confirm
 Ana types `accept`, and sees:
 
 ```
-Paste the block you were sent, then press Return twice:
+Paste the block you were sent:
 ```
 
 She pastes it, and sees:
@@ -226,9 +226,9 @@ You named this contact sam. Not paired yet: one more exchange.
 
 Send sam this block, and only this block:
 
-AIP1-ACCEPT
+AIP1-ACCEPTANCE
 c71x…
-END
+AIP1-END
 
 Then read sam this second code aloud, on the call:
    63310 20954 71188 04426 59017
@@ -237,7 +237,7 @@ Then read sam this second code aloud, on the call:
 Sam types `confirm`, and sees:
 
 ```
-Paste the block you were sent, then press Return twice:
+Paste the block you were sent:
 ```
 
 He pastes it, and sees:
@@ -260,7 +260,15 @@ A little later, once Sam's inbox has joined (not at the same instant), Ana's inb
   To ask sam something:  ask sam your question
 ```
 
-- **exists on #229's branch:** the pasted blocks, in place of files.
+- **exists on #229's branch:** the pasted blocks, in place of files, framed `AIP1-INVITE` or
+  `AIP1-ACCEPTANCE` to `AIP1-END`.
+- **proposed session behaviour:** the prompt `Paste the block you were sent:`, reading that
+  stops at the `AIP1-END` line so that nothing more is pressed after the paste, and a line
+  that arrives with the paste answering no question (`Text that came with the paste was
+  ignored.`, then the question again). #229 itself uses another prompt and refuses text after
+  the frame. What the session guarantees about pasted input is for its own review.
+- **What the person does:** paste only the block; then, after the comparison on the call,
+  type the answer to the code question separately.
 - **small change:** `invite`, `accept` and `confirm` typed inside the open inbox (today they
   are separate commands run with the inbox stopped, each asking for both secrets); each screen
   says what the other person must type; "Do not read yours first", so that the one who answers
@@ -312,9 +320,9 @@ Tell ana they can ask.
   (today they are run with the inbox stopped).
 - The source label is said to be sent with every answer where it is entered, and shown again
   in the preview.
-- **Not on this path:** sending checked facts without asking. It stays a separate, deliberate
-  step outside the 15 minutes, which first shows the exact contact, project and type it
-  covers and what it would send, and asks for its own consent.
+- **Not on this path:** sending checked facts without asking. It is a separate, deliberate
+  step outside the 15 minutes, written out under
+  [After the path](#after-the-path-answering-without-asking-optional).
 - Removing request types from the protocol is a later design. This step only stops showing
   one.
 
@@ -396,6 +404,72 @@ Sent revision 1 to ana.
 - A person who has closed the window answers nothing, and is not told that someone asked.
   That is the cost of this gate's choice.
 
+## After the path: answering without asking (optional)
+
+**Proposed.** Not part of the 15 minutes, and not measured with it. It is the product's promise
+for agents, that a contact's questions can be answered without the owner each time, so it has
+its own step, its own screen and its own yes. A person who never types it is never asked about
+it, nothing is allowed this way at pairing, and saying no leaves every reply waiting for the
+owner as before.
+
+Sam types, at `inbox>`:
+
+```
+allow ana --without-asking
+```
+
+and sees:
+
+```
+Let ana's inbox receive automatic replies about general?
+ana is your name for the contact you paired on 2026-12-11.
+
+These are the only facts it could receive, each with the source details shown:
+   1. The seed order is due on 2030-03-01.
+      source order email, recorded 2029-12-01
+That is all of it: 1 fact.
+
+Replies with these facts can go out without asking you again, as often as ana asks.
+Only these facts, as shown. A fact you add or change later waits for you, as now, until you
+allow it here again.
+To go back to reviewing each reply:  allow ana
+
+Type y to allow automatic replies for these facts.
+Press Return to keep reviewing each reply: y
+ana's inbox now gets automatic replies about general, from these 1 fact(s) only.
+```
+
+When Ana next asks a question these facts answer, she sees the answer at once, in the same
+words as in step 5. Sam's open inbox shows one line, with no content:
+
+```
+* A reply was sent to ana without asking you.
+```
+
+To go back, Sam types `allow ana`, and sees:
+
+```
+Switch ana's inbox back to review-first for general? [y/N] y
+Replies about general now wait for your review.
+```
+
+- The list is the whole set that could leave: every eligible fact, in full, with every detail
+  that would be sent. Not a count, not an example, nothing shortened.
+- The permission is for one paired inbox, named by the owner's own label, one project, named
+  on the first line, and exactly the fact versions and source details shown when the owner
+  typed `y`. There is no form of it for "everyone" or "every project". If the program cannot
+  bind the yes to what was shown, replies stay review-first.
+- Going back asks its own question, in its own words, so that it never reads as granting
+  more.
+- **New against today:** today's `auto` rule also covers facts checked later. Here a fact
+  added or changed afterwards stays under review until the owner allows it on this screen
+  again, so that what can leave never grows unseen. Whether the program can hold to "these
+  facts only" is for Decision 015.
+- A fact that is not checked never appears in the list and is never sent this way.
+- A refusal still gives the asker no reason, whichever way replies are sent.
+- **To settle with Decision 015 and the review:** the exact form of the command; any limit on
+  how often a contact may ask; what the owner can read afterwards about what was sent.
+
 ## The agent's side
 
 For a person whose AI agent will ask. Not part of the 15 minutes.
@@ -463,6 +537,8 @@ or to build-web for the install.
    type and one default project are enough for the gate, and what an older peer sees.
 7. **The notice that a reply waits** (step 6). It carries no content. For the gate it is a
    line in the open inbox; reaching a person who is not looking at that window is later.
+8. **Answering without asking** (after the path). Its command, any daily limit, and what the
+   owner can read afterwards.
 
 ## Acceptance
 
