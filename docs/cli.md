@@ -19,9 +19,7 @@ agent-inbox --dir <directory> relay-ca replace <file> [--relay-ca-sha256 <64 hex
 agent-inbox --dir <directory> pair invite [--minutes <n>] [--out <file>]  # an invite and its code
 agent-inbox --dir <directory> pair accept [<file>] [--out <file>]           # after comparing its code
 agent-inbox --dir <directory> pair confirm [<file>]                         # after comparing its code
-agent-inbox --dir <directory> pair invite --text                          # the invite as a block to paste in a chat
-agent-inbox --dir <directory> pair accept --text                          # paste the invite's block
-agent-inbox --dir <directory> pair confirm --text                         # paste the acceptance's block
+agent-inbox --dir <directory> pair invite --text                          # also accept and confirm: blocks pasted in a chat (below)
 agent-inbox --dir <directory> --non-interactive pair accept [<file>] --code <25 digits>   # scripts (below)
 agent-inbox --dir <directory> --non-interactive pair accept [<file>] --trust-channel      # scripts (below)
 agent-inbox --dir <directory> --non-interactive pair confirm [<file>] --code <25 digits>  # scripts (below)
