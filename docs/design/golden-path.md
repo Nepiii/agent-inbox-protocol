@@ -438,10 +438,21 @@ words as in step 5. Sam's open inbox shows one line, with no content:
 * A reply was sent to ana without asking you.
 ```
 
+To go back, Sam types `allow ana`, and sees:
+
+```
+Switch ana's inbox back to review-first for general? [y/N] y
+Replies about general now wait for your review.
+```
+
 - The list is the whole set that could leave: every eligible fact, in full, with every detail
   that would be sent. Not a count, not an example, nothing shortened.
-- The permission is for one contact, named by the owner's own label, and one project, named
-  on the first line. There is no form of it for "everyone" or "every project".
+- The permission is for one paired inbox, named by the owner's own label, one project, named
+  on the first line, and exactly the fact versions and source details shown when the owner
+  typed `y`. There is no form of it for "everyone" or "every project". If the program cannot
+  bind the yes to what was shown, replies stay review-first.
+- Going back asks its own question, in its own words, so that it never reads as granting
+  more.
 - **New against today:** today's `auto` rule also covers facts checked later. Here a fact
   added or changed afterwards stays under review until the owner allows it on this screen
   again, so that what can leave never grows unseen. Whether the program can hold to "these
