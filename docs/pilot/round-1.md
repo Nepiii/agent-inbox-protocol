@@ -73,16 +73,26 @@ the backstop.
    back); with it open, registration with no token and guest registration are still refused.
    The disposable invitation is then revoked. Only then does any participant's invitation leave
    the operator.
-10. **Invitations:** one `invite` per person, single-use, each sent privately (§3).
+10. **Invitations:** one `invite` per person, single-use, each sent privately (§3, message 4).
 
-## 3. The message each person gets
+## 3. The messages each person gets
 
-The operator sends it through a channel the person trusts. The invitation goes in **a separate
-message**, sent the same way, only after gate 9. Values in angle brackets are filled per person:
-the release's tag and commit, and the other person's first name.
+Ten short messages, each with one job, the line that shows it worked and the phrase to send back
+(design-ux's review of the first plan: one message with four jobs is where a person stalls, as
+evaluation 011 found). The operator sends each through a channel the person trusts, and the next
+one only after the person's reply to the previous one. Values in angle brackets are filled per
+person: the release's tag and commit, the partner's and the reviewer's first names, the time.
+
+**A launch check before the first message:** the operator sends every message below to
+themselves through the real channel, pastes each block into a terminal and compares it with the
+original. Chat apps can turn `--` into a long dash, straight quotes into curly ones, and drop code
+formatting. If the channel changes anything, the blocks go on a page with copy buttons, and the
+messages link to it step by step.
+
+### Message 1: the notice (nothing to run)
 
 ````
-We're trying Agent Inbox together. Before you agree, please read this.
+We're trying Agent Inbox together, <first name>. Nothing to install yet: please read this.
 
 What this is: a pilot of a draft program, with made-up names and content only. Never use real
 data, real names or real messages in it.
@@ -96,125 +106,308 @@ network logs) may outlast that, on its own terms. Copies on your own computer ar
 delete. Details: https://agentinboxprotocol.com/docs/visibility/ and
 https://github.com/Nepiii/agent-inbox-protocol/blob/main/docs/decisions/006-public-pilot-relay.md
 
-If you agree, reply "I've read this and agree to take part", and I'll send your invitation
-separately once the relay is open.
+What it takes: your own computer (a Mac with an Apple chip, or Linux), and about an hour,
+together with <partner> on a call. This is the first time it is timed: please note when you
+start and when you finish.
 
-Then, on your own computer, as yourself (no ssh, no sudo), open Terminal. First check that
-none of the three folders this pilot uses exists yet:
+Who checks it: a project reviewer checks the round's steps independently, from the relay's and
+the operator's side and from the lines you copy for them during a short session, never with
+access to your computer, your passwords or your content.
+
+If you agree, reply: I've read this and agree to take part
+````
+
+How long the round takes is not known yet: the round measures it (each person notes their start
+and end). review-security words its own method in §5; the notice only says what it is.
+
+### Message 2: three checks, before anything is installed
+
+````
+Thanks. Three checks on your own computer, as yourself (no ssh, no sudo).
+Open Terminal (on a Mac: Command-Space, type Terminal, press Return).
+Paste each line below on its own and press Return.
+
+  xcode-select -p
+
+(Mac only.) If it prints a folder, go on. If it says the tools are missing, type
+xcode-select --install, follow Apple's window to the end, then go on.
 
   ls -d ~/aip-pilot ~/aip ~/aip-round1
 
-It should say "No such file or directory" three times. If any of them exists, stop and tell me:
-don't move or delete anything; we'll choose together. Then paste this block. Its last line
-should be the commit again.
+It should say "No such file or directory" three times. If any of the three exists, stop and
+tell me: don't move or delete anything; we'll choose together.
 
-```
+  gh auth status
+
+Reply with one of these, typed yourself:
+  ready, with gh       (it showed a GitHub account)
+  ready, without gh    (anything else: "command not found", "not logged in", an error)
+
+How to reply, from now on: when I ask for a short phrase, type it yourself. Don't copy lines from
+Terminal. No screenshots, paths, codes, passwords, invitation or files. If something stops with a
+word in square brackets, like [relay-access-refused], send me that word and the message's number.
+If you're unsure whether something is safe to send, send the message's number and ask.
+````
+
+### Message 3: install (the form that matches the reply)
+
+````
+Paste everything between the two lines of dashes into Terminal, then press Return.
+----------
 C='<the release's 40-character commit>'
 R=https://github.com/Nepiii/agent-inbox-protocol.git
 cd ~ &&
 git clone "$R" aip-pilot &&
 cd ~/aip-pilot &&
 git checkout --quiet "$C" &&
-git rev-parse HEAD
-```
-
-Then this one, in the same terminal. It needs the GitHub CLI, signed in (gh auth login), to
-check where the program was built. If you don't have the GitHub CLI, tell me BEFORE you start:
-I'll send you, separately, the guide's other block, with the checksum for your computer's
-archive. It is a choice made before you start, never a way round a check that failed: if
-this one stops, stop and tell me.
-
-```
-cd ~/aip-pilot &&
+git rev-parse HEAD &&
 python3 -I scripts/install-release.py <tag> "$C"
-```
+----------
+It takes a minute or two and prints several lines. It worked if the last one starts with
+"install: done". If it ends any other way, don't run it again: tell me it stopped, and any word
+it shows in square brackets.
 
-From here on, use only the folder ~/aip-round1 for this pilot.
+Then paste these two lines:
+
+  export PATH=~/aip:$PATH
+  agent-inbox --help | head -1
+
+It should print: Usage: agent-inbox setup
+Reply: install: done, Usage: agent-inbox setup
 ````
 
-The message continues with the round's steps (§4), and with what to send back:
+For "ready, without gh", the operator sends the guide's `--digest` form instead: the line
+`D='<the SHA-256 of this person's archive>'` after the `C=` line, and `--digest "$D"` at the end
+of the last line, the SHA-256 taken from the release's build log, never from the release page. It
+is a choice made before starting, never a way round a check that failed: if the GitHub CLI form
+stops, the person stops and tells the operator.
+
+### Message 4: the invitation (only after gate 9)
 
 ````
-What to send me back: type these short phrases yourself when you see the matching line, and
-nothing else. Don't copy lines from the terminal (some of these are only the start of a line,
-or a summary of it). No screenshots, no paths, no codes, no invitation, no files:
-  "install: done"   "Usage: agent-inbox setup"   "A relay answered."   "setup: done"
-  "pair: accepted (code matched)"   "pair: paired (code matched)"
-  "Fact 1 written."  "Fact 2 written."  "Rule 1 written."  "Rule 2 written."
-  "running: 2 rule(s), 2 fact(s)"   "Asked"   "answer received"   "refusal received"
-The one exception: if something stops with a code in brackets, like [relay-access-refused],
-send that code and the step's number. If you're unsure whether a line is safe to send, send the step's number
-and ask.
+This is your invitation for the next message. It works once. Don't forward it or post it.
+<the invitation>
 ````
 
-## 4. The round's steps (the same for each person)
+The plan's rule was the invitation alone in its message. Whether it may share its message with
+the sentence above is review-security's call.
 
-**Install**, as in the message, after checking that `~/aip-pilot`, `~/aip` and `~/aip-round1`
-do not exist (if one does, the person stops and the operator chooses with them). Then `export PATH=~/aip:$PATH` and
-`~/aip/agent-inbox --help | head -1`: it shows `Usage: agent-inbox setup`.
+### Message 5: your inbox
 
-**Setup**, in a fresh folder: `agent-inbox setup`, which asks, in this order:
-- *Where should your inbox keep its files?* `~/aip-round1` (a new folder; not the suggested one);
-- *Relay address:* `https://relay.agentinboxprotocol.com` (it says `A relay answered.`);
-- *Your name on the relay:* a short made-up name (if it is taken, it asks again);
-- a passphrase for your inbox's keys, twice, then a password for your relay account, both new,
-  for this pilot only;
-- after `Creating your account and your keys`, *Invitation from the relay's operator (not
-  shown):* the invitation from the separate message. It works once. It ends `setup: done`.
+````
+In Terminal (a new window is fine), paste:
 
-**Pairing**, as in the guide's step 4, with `~/aip-round1` in every `cd` line: one invites, the
-other accepts, the first confirms; the 25-digit codes compared on a call.
+  export PATH=~/aip:$PATH
+  agent-inbox setup
 
-**The fixtures** (both people), in `~/aip-round1`: `agent-inbox --dir ~/aip-round1 fact add`
-twice, then `rule add` twice (the peer is `1`, the project `1`):
+It asks one thing at a time:
+1. Where should your inbox keep its files?   type ~/aip-round1 and press Return
+2. Relay address:   type https://relay.agentinboxprotocol.com
+   It answers: A relay answered.
+3. Your name on the relay:   a short made-up name, in lowercase letters.
+   If it says the name is taken, type another.
+4. A passphrase for your inbox's keys (asked twice), then a password for your relay account.
+   Make up two new ones for this pilot and keep them where you keep passwords. Nothing shows as
+   you type. Pairing and starting your inbox ask for both again.
+5. Invitation from the relay's operator (not shown):   now copy the invitation from my previous
+   message, come back, paste it (nothing shows) and press Return.
+
+It worked if it ends with a line that starts "setup: done".
+Reply: A relay answered, setup: done
+````
+
+### Message 6: pairing (one form per role)
+
+In each pair, the first-named person invites, and the operator says so in both messages.
+
+To the one who invites:
+
+````
+Now pair with <partner>. Call them first and stay on the call: this takes about ten minutes,
+and the invite is good for 30.
+
+Part 1. Paste:
+
+  export PATH=~/aip:$PATH
+  cd ~/aip-round1
+  agent-inbox --dir . pair invite --minutes 30 --out invite.aip
+
+It asks for your passphrase and relay password, then prints a code of 25 digits.
+Paste:   open ~/aip-round1      (a window opens; the file invite.aip is in it)
+Send <partner> that file by AirDrop, email or chat. Send only the file, never the digits.
+Then read them the 25 digits aloud. They compare, and tell you whether every digit matches.
+
+Part 2. Wait until <partner> has sent you a file called acceptance.aip. Save it in your
+Downloads folder under exactly that name. Only then paste:
+
+  agent-inbox --dir . pair confirm ~/Downloads/acceptance.aip
+
+It shows a NEW code of 25 digits, for their file. This time <partner> reads theirs aloud and you
+compare. Type y only if every digit is the same; otherwise n, and tell me.
+It worked if it ends "pair: paired with ... (code matched)".
+Reply: pair: paired (code matched)
+The screen then suggests more commands. Leave them: my next message has them.
+````
+
+To the one who accepts, written out the same way: wait for `invite.aip` and save it in Downloads;
+`export PATH=~/aip:$PATH`, `cd ~/aip-round1`, `agent-inbox --dir . pair accept
+~/Downloads/invite.aip`; compare the code the inviter reads aloud, `y` only if every digit
+matches; then `open ~/aip-round1`, send `acceptance.aip` back, and read its new code aloud.
+`Reply: pair: accepted (code matched)`.
+
+### Message 7: the facts, and message 7b: the rules
+
+````
+Two made-up facts. In Terminal, paste:
+
+  export PATH=~/aip:$PATH
+  cd ~/aip-round1
+  agent-inbox --dir . fact add
+
+Type the answer after each question, then Return:
+  Which project?                             garden-app
+  The fact, in one line:                     The seed order is due on 2030-03-01.
+  Which request types may it answer?         1
+  Source label:                              order email
+  Date:                                      2029-12-01
+  Have you checked it against its source?    y   (it's made up, for this pilot)
+  Other wordings:                            seed order
+  Write this fact?                           y
+It says: Fact 1 written.
+
+Paste again:   agent-inbox --dir . fact add
+  Which project?                             1
+  The fact, in one line:                     Invoice 7 for the seed order is 120 euros.
+  Which request types may it answer?         2
+  Source label:                              invoice 7
+  Date:                                      2029-12-01
+  Have you checked it against its source?    y
+  Other wordings:                            invoice
+  Write this fact?                           y
+It says: Fact 2 written.
+
+A typo? Answer n at "Write this fact?" and run the command again.
+Reply: Fact 1 written, Fact 2 written
+````
+
+Message 7b, the rules, the same way, after that reply: `agent-inbox --dir . rule add` twice. Rule
+1: peer `1`, request type `1`, project `1`, what happens `2`, "Also answer from facts you have NOT
+checked?" Return, "Let answers to this peer leave without you?" `y`, write `y`. Rule 2: peer `1`,
+request type `2`, project `1`, what happens Return, write `y`, with "Rule 2 asks fewer questions
+than rule 1: that is expected." `Reply: Rule 1 written, Rule 2 written`.
+
+### Message 8: start your inbox
+
+````
+Open a NEW Terminal window (on a Mac: Command-N) and leave it open until the end. Paste:
+
+  export PATH=~/aip:$PATH
+  cd ~/aip-round1
+  agent-inbox --dir . run
+
+It asks for your passphrase and relay password, then says:
+agent-inbox is running. 2 rule(s), 2 fact(s) loaded, 0 fact record(s) rejected.
+Reply: running: 2 rule(s), 2 fact(s)
+That's all until our session with <reviewer> at <time>. Keep this window open.
+````
+
+### Message 9: the three questions (during the session; both people ask all three)
+
+Each person asks the other the three questions, so each sees both sides: an answer sent
+automatically, a reply approved, and a refusal. In this session, and only here, a person shows a
+status line by copying its text (made-up content only), never by a screenshot: a screenshot can
+catch other things on the screen. Each message says so next to its step.
+
+To the one who asks, each question as its own short message, sent when the session reaches it:
+
+````
+In the window where your inbox runs, type this line and press Return:
+  ask pairing-0001 fact.lookup garden-app
+It asks "Your question (one line):". Type:
+  When is the seed order due?
+It says "Asked as req-...". Say: Asked
+Then a line "* Reply to req-... from pairing-0001: answer", with the date under it.
+Say: answer received
+If <reviewer> asks to see a line, copy its text into the chat (never a screenshot).
+````
+
+The second (`billing.question`, "How much is invoice 7?") adds: "Nothing comes back until
+<partner> approves it. That can take a minute." The third (`activity.query`, "What did you work on
+on Tuesday?") ends: "You see `* Reply to req-... from pairing-0001: refused` and nothing under it.
+That is the expected result. Say: refusal received".
+
+To the one who answers, for the second question only:
+
+````
+Your window shows: * A reply is waiting for your review. Type: held
+Type these four, pressing Return after each:
+  held
+  show 1
+  approve 1
+  y
+`show 1` shows <partner>'s question as their words, then the exact reply that would be sent.
+It says the reply was sent.
+If <reviewer> asks to see a line, copy its text into the chat (never a screenshot).
+````
+
+### Message 10: stop
+
+````
+In the window where your inbox runs, type quit and press Return.
+It says: agent-inbox stopped.
+Reply: stopped
+
+When I tell you the round is over, delete only what you made for it. Paste:   open ~
+A window shows your home folder. Move these three folders to the Trash: aip-round1, aip-pilot,
+aip. Thank you.
+````
+
+"stopped" is a new phrase to send back (the first plan had none for the stop); review-security's
+view on it is asked with this change.
+
+## 4. The round at a glance, for the operator and reviewers
+
+The facts and rules the messages enter:
 
 | | Fact 1 | Fact 2 |
 |---|---|---|
-| Which project? | `garden-app` | `garden-app` |
-| The fact, in one line | `The seed order is due on 2030-03-01.` | `Invoice 7 for the seed order is 120 euros.` |
-| Which request types? | `1` (`fact.lookup`) | `2` (`billing.question`) |
-| Source label | `order email` | `invoice 7` |
-| Date | `2029-12-01` | `2029-12-01` |
-| Checked against its source? | `y` (made up for this pilot) | `y` |
-| Other wordings | `seed order` | `invoice` |
-| Write this fact? | `y` | `y` |
+| Project | `garden-app` | `garden-app` |
+| The fact | `The seed order is due on 2030-03-01.` | `Invoice 7 for the seed order is 120 euros.` |
+| Answers | `fact.lookup` | `billing.question` |
+| Source label, date | `order email`, `2029-12-01` | `invoice 7`, `2029-12-01` |
+| Checked | yes (made up for this pilot) | yes |
 
 | | Rule 1 | Rule 2 |
 |---|---|---|
-| Which request type? | `1` (`fact.lookup`) | `2` (`billing.question`) |
-| What happens to each question? | `2` (`auto`) | Enter (`needs-approval`) |
-| Also answer from facts you have NOT checked? | Enter (no) | |
-| Let answers to this peer leave without you? | `y` | |
-| Write this rule? | `y` | `y` |
+| Request type | `fact.lookup` | `billing.question` |
+| What happens | `auto`, from checked facts only, answers leaving without the owner | `needs-approval` |
 
-There is no rule for `activity.query`: that case is refused.
+There is no rule for `activity.query`: that case is refused. `run` then says
+`2 rule(s), 2 fact(s) loaded`.
 
-**Run:** `agent-inbox --dir ~/aip-round1 run`, in its own terminal. It says
-`agent-inbox is running. 2 rule(s), 2 fact(s) loaded, 0 fact record(s) rejected.`
-
-**The three cases**, each asked by one person of the other, in `run`'s terminal, each with the
-alias review-security gives it at the witness (§5):
+The three cases, asked by each person of the other, each with the alias review-security gives
+it at the witness (§5):
 
 | Case | Asked with | The question | What happens |
 |---|---|---|---|
 | (a) automatic | `ask pairing-0001 fact.lookup garden-app` | `When is the seed order due?` | answered at once |
-| (b) held | `ask pairing-0001 billing.question garden-app` | `How much is invoice 7?` | held until the other approves it (`held`, `show 1`, `approve 1`, `y`) |
+| (b) held | `ask pairing-0001 billing.question garden-app` | `How much is invoice 7?` | held until the other approves it |
 | (c) refused | `ask pairing-0001 activity.query garden-app` | `What did you work on on Tuesday?` | a refusal, with no answer |
 
-**A clean stop:** each person types `quit` (`agent-inbox stopped.`); then the operator runs
-`stop` (§5, d).
+**A clean stop:** each person types `quit`; then the operator runs `stop` (§5, d).
 
 **The messenger check** (Decision 011 A, build-protocol's ten-minute steps) is a separate result,
 recorded against the exact reviewed build it ran on, not evidence about v0.1.1: pairing material
 passed as text through the person's own messenger; a pass is "accepted, and the code shown on the
 second machine equals the one printed on the first", and a refusal's reason is a fail. It needs a
-build with `--text` (#229).
+build with `--text` (#229). With it, it can replace message 6's pairing by files.
+
 
 ## 5. review-security's independent evidence: a live witness
 
 A short scheduled session with both people of a pair and review-security, with the fixtures
-above. The people share only narrowly the status lines of §3, with secrets and every other window
-hidden; they send no raw logs. Each case gets an alias agreed at the start (for example `A1`),
+above. The people share only narrowly the status lines of §3, by copying their text (never a
+screenshot), with secrets and every other window hidden; they send no raw logs. Each case gets an alias agreed at the start (for example `A1`),
 mapped to its request during the session; only the alias is kept afterwards.
 
 What is observed, in order:
