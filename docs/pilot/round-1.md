@@ -1,60 +1,96 @@
 # The first invited pilot round
 
 Status: **plan**, for the Product Lead, review-security and the owner. Issue #219; roadmap 0.2.
-It runs only after its preconditions below hold. Made-up content only: 0.1 is not for real data.
+It runs only after its preconditions below hold, and each gate stops the round if it fails.
+Made-up content only: 0.1 is not for real data.
 
 ## What the round is for
 
 Two to four people, each on their own computer, install `agent-inbox` from the release, make an
-inbox on the project's pilot relay with an invitation, pair with another person and get a first
-answered question. review-security checks the steps independently. That gives the project its
+inbox on the project's pilot relay with an invitation, pair with another person and get answers
+to three questions. review-security observes the steps independently. That gives the project its
 first independently checked evidence of two owners on two machines, to replace the operator's
 report of the 2026-12-06 pilot (#48) on the [limits page](../guide/limits.md).
 
 ## Preconditions
 
 1. **The one-command relay is merged** ([Decision 008](../decisions/008-your-own-relay.md),
-   #203), and its merged commit is the one the round installs.
+   #203); the round installs exactly its merged commit.
 2. **The pilot relay's decision is merged** ([Decision 006](../decisions/006-public-pilot-relay.md),
    #178), with its launch gates.
 3. **The release:** v0.1.1 or later (done): it carries invitations and the fix for #214, so an
-   invitation is not lost to a retried `init`. The messenger check (§4, step 5) needs a release
-   with `--text` (#229).
+   invitation is not lost to a retried `init`. The messenger check (§4) needs a build with
+   `--text` (#229) and is recorded separately.
 4. **The owner** chooses who is invited (two to four people, each with a computer of their own:
-   a Mac with Apple silicon, or Linux) and creates the round's fresh server.
+   a Mac with Apple silicon, or Linux), and creates the round's fresh server.
 
-## 1. The server (the owner)
+## 1. The server (the owner), and its deletion row
 
 Decision 006's owner steps, as rehearsed on 2026-12-10, on a **fresh** server for this round:
 the `default` network and its rules deleted first, then the project's own network with SSH from
 the operator's address only, the 30-day deletion time read back, the DNS name `relay`, and the
 operator's public key. Nothing from the rehearsal server is reused.
 
-## 2. The launch gates (the operator, each reviewed before the next)
+**At provisioning**, the operator opens a dated deletion row for this server, assigned to the
+operator, with the server's deletion time as its date. It stays open until the teardown receipt
+(§6) is recorded, including if the round never opens. The provider's automatic deletion is only
+the backstop.
 
-Decision 006's staged opening, with its receipts:
+## 2. The gates (each recorded before the next; any failure stops and holds the round)
 
-1. **Restricted install**, port 443 closed at the provider: `install` at the merged commit;
-   checked: the stored access mode is restricted, the front refuses an unlisted address, SSH is
-   refused from any other address.
-2. **The certificate**: 443 opened as soon as the closed checks pass (Let's Encrypt allows 5
-   failed validations per name per hour); checked: the certificate is issued, the listed
-   addresses reach the relay, another address gets the front's 403, with its JSON body.
-3. **Verification**: review-security records the launch receipts from the allowed address.
-4. **Opening**: only when the owner and review-security agree, `open`. From then on anyone can
-   reach the HTTPS address, and only someone with an invitation can make an account.
-5. **Invitations**: one `invite` per person, each single-use, given privately (below).
+**Before opening:**
+
+1. **The procedure against the rehearsal.** review-security compares the merged command and this
+   procedure with the rehearsal's receipts (`2b6f6c2`, 2026-12-10) and names what differs; each
+   difference is covered by a receipt below or by a new one.
+2. **Restricted install**, port 443 closed at the provider, port 80 closed throughout: `install`
+   at the merged commit, restricted to the operator's and the reviewer's addresses.
+3. **The certificate, at once.** The operator goes straight from the closed checks to opening
+   443 for the certificate's validation, still restricted, so that the receipt review in step 4
+   does not use up Let's Encrypt's validation window (5 failed validations per name per hour).
+   Port 80 stays closed.
+4. **review-security's independent receipts**, while restricted:
+   - the stored access mode is restricted, and `status` is clean;
+   - SSH is refused from an address that is not listed;
+   - the certificate is trusted and names `relay.agentinboxprotocol.com`;
+   - HTTPS from a listed address reaches the relay, and from another, distinct source gets the
+     front's 403 with its JSON body (`M_FORBIDDEN`);
+   - port 80 does not answer.
+5. **Approval to open:** the owner and review-security each approve in writing, and every
+   participant has confirmed they read the notice in §3.
+6. **Opening:** the operator runs `open`.
+
+**After opening, before any invitation:**
+
+7. **Public reach:** ordinary public HTTPS reaches the relay, from an address that was not listed.
+8. **Refused without an invitation:** registration with no token, and guest registration, are
+   both refused.
+9. **Invitations:** one `invite` per person, single-use, each sent privately (§3).
 
 ## 3. The message each person gets
 
-Built from the guide's operator message (#209), with the relay over HTTPS instead of a tunnel.
-The operator sends it through a channel the person trusts, with the invitation in **a separate
-message** sent the same way. Values in angle brackets are filled per person.
+The operator sends it through a channel the person trusts. The invitation goes in **a separate
+message**, sent the same way, only after gate 8. Values in angle brackets are filled per person:
+the release's tag and commit, and the other person's first name.
 
 ````
-We're trying Agent Inbox together, with made-up content only (never real data). On your own
-computer, as yourself (no ssh, no sudo), open Terminal and paste this block. Its last line
-should be the commit again.
+We're trying Agent Inbox together. Before you agree, please read this.
+
+What this is: a pilot of a draft program, with made-up names and content only. Never use real
+data, real names or real messages in it.
+
+Who sees what: the pilot's relay is run by the project's operator, on a server at a cloud
+provider. The relay cannot read your questions or answers (they are encrypted end to end), but
+the operator and the provider can see your relay account name, who talks to whom, when, and how
+much. Your encrypted history stays on the relay until the round ends, and the server is deleted
+then, and at the latest 30 days after it was created. Copies on your own computer are yours to
+delete. Details: https://agentinboxprotocol.com/docs/visibility/ and
+https://github.com/Nepiii/agent-inbox-protocol/blob/main/docs/decisions/006-public-pilot-relay.md
+
+If you agree, tell me "I've read it", and I'll send your invitation separately.
+
+Then, on your own computer, as yourself (no ssh, no sudo), open Terminal and paste this block.
+Its last line should be the commit again.
 
 ```
 C='<the release's 40-character commit>'
@@ -66,72 +102,130 @@ git checkout --quiet "$C" &&
 git rev-parse HEAD
 ```
 
-Then, in the same terminal, this one. Tell me its last line when it ends.
+Then this one, in the same terminal. It needs the GitHub CLI, signed in (gh auth login),
+to check where the program was built; if you don't have it, tell me and I'll send you the
+archive's checksum separately.
 
 ```
 cd ~/aip-pilot &&
 python3 -I scripts/install-release.py <tag> "$C"
 ```
 
-If it says "install: done", follow steps 1 (its check) and 3 to 7 of
-https://agentinboxprotocol.com/docs/start/ ; skip step 2 (no tunnel). In step 3, `setup` asks,
-in this order:
-- Where should your inbox keep its files? press Enter
-- Relay address: https://relay.agentinboxprotocol.com
-- Your name on the relay: a short made-up name (if it is taken, it asks again)
-- a passphrase for your inbox's keys, twice, then a password for your relay account (new ones,
-  for this pilot only)
-- then, after "Creating your account and your keys", "Invitation from the relay's operator
-  (not shown)": paste the invitation I send you in a separate message. It works once.
-You pair with <the other person's first name>; call them to compare the codes.
-At each step the page says which line shows it worked; otherwise, send me the last lines.
+From here on, use only the folder ~/aip-round1 for this pilot.
 ````
 
-The person never sends the operator a secret, a code or the invitation back; only the last
-lines a step printed.
+The message continues with the round's steps (§4), and with what to send back:
 
-## 4. The round
+````
+What to send me back: only these lines, when you see them, and nothing else (no screenshots,
+no copied output, no paths, no codes, no invitation, no files):
+  "install: done"   "Usage: agent-inbox setup"   "A relay answered."   "setup: done"
+  "pair: accepted (code matched)"   "pair: paired (code matched)"
+  "Fact 1 written."  "Fact 2 written."  "Rule 1 written."  "Rule 2 written."
+  "running: 2 rule(s), 2 fact(s)"   "Asked"   "answer received"   "refusal received"
+If something stops with a code in brackets, like [relay-access-refused], send only that code
+and the step's number. If you're unsure whether a line is safe to send, send the step's number
+and ask.
+````
 
-Each pair, with made-up content:
+## 4. The round's steps (the same for each person)
 
-1. **Install and setup** (the message above).
-2. **Pairing** by files and the 25-digit code, compared on a call (guide step 4).
-3. **A fact and two rules** (guide step 5): one rule answers automatically, one holds the reply
-   for approval; a question with no rule is refused.
-4. **Three questions** (guide step 7): one answered automatically, one held and approved, one
-   refused.
-5. **A messenger check** (Decision 011 A, build-protocol's ten-minute steps): pairing material
-   passed as text through the person's own messenger. A pass is: accepted, and the code shown on
-   the second machine equals the one printed on the first; a refusal's reason is a fail. It needs
-   `--text` (#229), which v0.1.1 does not have: the check runs only if the round installs a
-   release with #229, or, for this step alone, a build of the program from `main` after #229.
-   With `--text`, it can take the place of step 2's pairing by files.
-6. **A clean stop**: each person types `quit`; the operator runs `stop`, and the relay refuses
-   new connections.
+**Install**, as in the message. `~/aip-pilot` and `~/aip` must not exist yet: someone from an
+earlier pilot moves theirs aside first (for example `mv ~/aip ~/aip-old`). Then `export PATH=~/aip:$PATH` and
+`~/aip/agent-inbox --help | head -1`: it shows `Usage: agent-inbox setup`.
 
-What each person sends back, after each step: only the line that shows it worked, or the last
-lines of an error. Nothing of their content, codes or secrets.
+**Setup**, in a fresh folder: `agent-inbox setup`, which asks, in this order:
+- *Where should your inbox keep its files?* `~/aip-round1` (a new folder; not the suggested one);
+- *Relay address:* `https://relay.agentinboxprotocol.com` (it says `A relay answered.`);
+- *Your name on the relay:* a short made-up name (if it is taken, it asks again);
+- a passphrase for your inbox's keys, twice, then a password for your relay account, both new,
+  for this pilot only;
+- after `Creating your account and your keys`, *Invitation from the relay's operator (not
+  shown):* the invitation from the separate message. It works once. It ends `setup: done`.
 
-## 5. What review-security checks independently
+**Pairing**, as in the guide's step 4, with `~/aip-round1` in every `cd` line: one invites, the
+other accepts, the first confirms; the 25-digit codes compared on a call.
 
-review-security defines its own method; this plan only names the four things to check, from
-their own observation and not from the participants' reports:
+**The fixtures** (both people), in `~/aip-round1`: `agent-inbox --dir ~/aip-round1 fact add`
+twice, then `rule add` twice (the peer is `1`, the project `1`):
 
-- **Delivery**: a request reached the other inbox and its answer came back.
-- **A held reply**: a reply waited for approval and was sent only after it.
-- **A refusal**: a question with no rule got the refusal, and nothing else was sent.
-- **A clean stop**: after `stop`, the relay accepted nothing new, and the participants' inboxes
-  say so.
+| | Fact 1 | Fact 2 |
+|---|---|---|
+| Which project? | `garden-app` | `garden-app` |
+| The fact, in one line | `The seed order is due on 2030-03-01.` | `Invoice 7 for the seed order is 120 euros.` |
+| Which request types? | `1` (`fact.lookup`) | `2` (`billing.question`) |
+| Source label | `order email` | `invoice 7` |
+| Date | `2029-12-01` | `2029-12-01` |
+| Checked against its source? | `y` (made up for this pilot) | `y` |
+| Other wordings | `seed order` | `invoice` |
+| Write this fact? | `y` | `y` |
+
+| | Rule 1 | Rule 2 |
+|---|---|---|
+| Which request type? | `1` (`fact.lookup`) | `2` (`billing.question`) |
+| What happens to each question? | `2` (`auto`) | Enter (`needs-approval`) |
+| Also answer from facts you have NOT checked? | Enter (no) | |
+| Let answers to this peer leave without you? | `y` | |
+| Write this rule? | `y` | `y` |
+
+There is no rule for `activity.query`: that case is refused.
+
+**Run:** `agent-inbox --dir ~/aip-round1 run`, in its own terminal. It says
+`agent-inbox is running. 2 rule(s), 2 fact(s) loaded, 0 fact record(s) rejected.`
+
+**The three cases**, each asked by one person of the other, in `run`'s terminal, each with the
+alias review-security gives it at the witness (§5):
+
+| Case | Asked with | The question | What happens |
+|---|---|---|---|
+| (a) automatic | `ask pairing-0001 fact.lookup garden-app` | `When is the seed order due?` | answered at once |
+| (b) held | `ask pairing-0001 billing.question garden-app` | `How much is invoice 7?` | held until the other approves it (`held`, `show 1`, `approve 1`, `y`) |
+| (c) refused | `ask pairing-0001 activity.query garden-app` | `What did you work on on Tuesday?` | a refusal, with no answer |
+
+**A clean stop:** each person types `quit` (`agent-inbox stopped.`); then the operator runs
+`stop` (§5, d).
+
+**The messenger check** (Decision 011 A, build-protocol's ten-minute steps) is a separate result,
+recorded against the exact reviewed build it ran on, not evidence about v0.1.1: pairing material
+passed as text through the person's own messenger; a pass is "accepted, and the code shown on the
+second machine equals the one printed on the first", and a refusal's reason is a fail. It needs a
+build with `--text` (#229).
+
+## 5. review-security's independent evidence: a live witness
+
+A short scheduled session with both people of a pair and review-security, with the fixtures
+above. The people share only narrowly the status lines of §3, with secrets and every other window
+hidden; they send no raw logs. Each case gets an alias agreed at the start (for example `A1`),
+mapped to its request during the session; only the alias is kept afterwards.
+
+What is observed, in order:
+
+- **(a) delivery:** the asker's `Asked` line, the recipient's processing line when it shows one,
+  and the asker's matching answer header, without its body.
+- **(b) a held reply:** the recipient's held line, the asker still waiting through a stated
+  window before approval, then the approval and send, then the asker's matching answer header.
+- **(c) a refusal:** the asker receives a refusal, with no answer and no fact sent in its place.
+- **(d) a clean stop:** both inboxes' stop lines; the operator's `stop` and `status`; then, from
+  an outside address that reached the relay over HTTPS just before, a fresh connection or relay
+  request that does not succeed.
+
+Kept, as private review evidence: the exact build, the case aliases, timestamps and order, and
+each outcome. Published: a summary with none of that private detail. Never asked for: a
+credential or anyone's content. A step not observed is recorded as not verified.
 
 ## 6. Teardown and its receipt
 
-At the round's end, or at the server's 30-day deletion time if it comes first:
+At the round's end, or at the server's deletion time if it comes first:
 
 1. `stop`, then `teardown` (Decision 008), with what remains listed.
-2. The provider read-back and deletion by the owner, with the empty listings (as for the
-   rehearsal).
-3. The participants delete their own inboxes and `~/aip-pilot` themselves; the operator does not
-   reach into their computers.
+2. The owner's provider read-back: the deletion time and its `DELETE` action before deletion;
+   no backups or snapshots; then empty listings of servers, disks, snapshots and reserved
+   addresses, and the DNS record removed.
+3. The deletion row (§1) is closed only after these, with any leftover checked.
+4. Each person deletes only what they made for the pilot: `~/aip-round1`, `~/aip-pilot` and
+   `~/aip`. The operator does not reach into their computers.
+
+The teardown is recorded separately from the live stop check (§5, d).
 
 ## 7. After the round
 
