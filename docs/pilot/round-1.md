@@ -78,11 +78,17 @@ the backstop.
 
 ## 3. The messages each person gets
 
-Ten short messages, each with one job, the line that shows it worked and the phrase to send back
+**These messages are for v0.2.0's lean path** ([the golden path](../design/golden-path.md),
+[Decision 016](../decisions/016-install-in-one-command.md)): one install line, one inbox session
+in one window, pasted blocks, names. They cannot be sent before that release exists, and
+sections 4 and 5 below still describe the v0.1.1 round until they are updated with them.
+
+Nine short messages, each with one job, the line that shows it worked and the phrase to send back
 (design-ux's review of the first plan: one message with four jobs is where a person stalls, as
 evaluation 011 found). The operator sends each through a channel the person trusts, and the next
 one only after the person's reply to the previous one. Values in angle brackets are filled per
-person: the release's tag and commit, the partner's first name, the time.
+person: the partner's first name, the time, and the name the person gave their partner
+(`<name>`); and per release: its tag and the installer's SHA-256.
 
 **Check-ins are typed, never copied.** Every reply a person sends is a short phrase they type
 themselves, named in the message. The one other thing a person may send is one of the bracketed
@@ -126,384 +132,240 @@ reviewer does not access your computer or watch your screen.
 If you agree, reply: I've read this and agree to take part
 ````
 
-### Message 2: three checks, before anything is installed
+### Message 2: one check, and how to reply
 
 ````
-Thanks. Three checks, on your own computer, in your normal account. If a step ever seems to need
+Thanks. One check on your own computer, in your normal account. If a step ever seems to need
 ssh or sudo, stop and ask me.
 Open Terminal (on a Mac: Command-Space, type Terminal, press Return).
-Paste each line below on its own and press Return.
+Paste this line and press Return:
 
-  xcode-select -p
+  ls -d ~/aip ~/agent-inbox
 
-(Mac only.) If it prints a folder, go on. If it says the tools are missing, type
-xcode-select --install, follow Apple's window to the end, then go on.
-
-  ls -d ~/aip-pilot ~/aip ~/aip-round1
-
-It should say "No such file or directory" three times. If any of the three exists, stop and
-tell me: don't move or delete anything; we'll choose together.
-
-  gh auth status
-
-Reply with one of these, typed yourself:
-  ready, with gh       (it showed a GitHub account)
-  ready, without gh    (anything else: "command not found", "not logged in", an error)
+It should say "No such file or directory" twice. If either exists, stop and tell me: don't move
+or delete anything; we'll choose together.
+Reply, typed yourself, with your kind of computer: ready, Mac   or   ready, Linux
 
 How to reply, from now on: type the short phrase each message names. Don't copy lines from
-Terminal. Never send screenshots, paths, codes, passwords, the invitation or files. Some messages
-name a word in square brackets that you may send if you see it; send only that word and the
-message's number. For anything else, or if you're stuck or unsure, send only the message's number
-and ask.
-
-In later messages, a line that starts "cd ~/aip-round1 &&" runs its command only if your pilot
-folder is there. If it says "No such file or directory", stop and send only the message's number.
+Terminal. Never send screenshots, paths, codes, blocks, passwords, the invitation or files. Some
+messages name a word in square brackets that you may send if you see it; send only that word and
+the message's number. For anything else, or if you're stuck or unsure, send only the message's
+number and ask.
 ````
 
-### Message 3: install (the form that matches the reply)
+Under Decision 016 the install needs no Apple command line tools and no GitHub CLI, so both
+checks of the merged plan's message 2 are gone. The reply tells the operator which of the two
+install forms to send.
+
+### Message 3: install (the form for their computer)
+
+For a Mac:
 
 ````
-Paste everything between the two lines of dashes into Terminal, then press Return.
-----------
-C='<the release's 40-character commit>'
-R=https://github.com/Nepiii/agent-inbox-protocol.git
-cd ~ &&
-git clone "$R" aip-pilot &&
-cd ~/aip-pilot &&
-git checkout --quiet "$C" &&
-git rev-parse HEAD &&
-python3 -I scripts/install-release.py <tag> "$C"
-----------
-It takes a minute or two and prints several lines. It worked if the last one starts with
-"install: done". If it ends any other way, don't run it again: reply only "message 3 stopped".
+Paste this one line into Terminal, all of it, then press Return. It is long and may wrap on
+your screen; it is still one line.
 
-Then paste these two lines:
+  d=$(mktemp -d) && curl -q --proto =https --proto-redir =https -fsSL https://agentinboxprotocol.com/install-<tag> -o "$d/i" && echo "<the installer's SHA-256>  $d/i" | shasum -a 256 -c - && sh "$d/i" && export PATH="$HOME/aip:$PATH"
 
-  export PATH=~/aip:$PATH
-  agent-inbox --help | head -1
+It prints a few lines. It worked if it says "Installed." and then shows two more things: what
+to type next in this window (agent-inbox setup), and one line that opens your inbox another day.
+If it ends any other way, don't run it again: reply only "message 3 stopped".
+Reply: installed
 
-It should print: Usage: agent-inbox setup
-Reply: install: done, Usage: agent-inbox setup
-
-Your next private message contains a single-use invitation. Don't forward it or post it.
+The same line is in the release's notes; this message is where you should take it from.
+Your next private message contains a single-use relay invitation. Don't forward it or post it.
 ````
 
-For "ready, without gh", the operator sends the guide's `--digest` form instead: the line
-`D='<the SHA-256 of this person's archive>'` after the `C=` line, and `--digest "$D"` at the end
-of the last line, the SHA-256 taken from the release's build log, never from the release page. It
-is a choice made before starting, never a way round a check that failed: if the GitHub CLI form
-stops, the person stops and tells the operator.
+For Linux: the same message, with `sha256sum -c -` in place of `shasum -a 256 -c -`.
 
-### Message 4: the invitation (only after gate 9)
+The operator fills `<tag>` and the installer's SHA-256 for the release, as Decision 016 says:
+this message is the authenticated channel the checksum comes through. The launch check matters
+most here: the line has `--`, `=`, quotes and `$`, which a chat app can change.
 
-The invitation value alone, in a dedicated, authenticated, private one-to-one message, nothing
-else in it. The warning was in message 3.
+### Message 4: the relay invitation (only after gate 9)
+
+The invitation value alone, as in the merged plan.
 
 ### Message 5: your inbox
 
 ````
-In Terminal (a new window is fine), paste these two lines:
+In the same Terminal window, type this and press Return:
 
-  export PATH=~/aip:$PATH
   agent-inbox setup
 
 It asks one thing at a time:
-1. Where should your inbox keep its files?   type ~/aip-round1 and press Return
-2. Relay address:   type https://relay.agentinboxprotocol.com
+1. Relay address:   type https://relay.agentinboxprotocol.com
    It answers: A relay answered.
+2. Relay invitation:   copy it from my previous message, come back, paste it (nothing shows)
+   and press Return.
 3. Your name on the relay:   a short made-up name, in lowercase letters.
    If it says the name is taken, type another.
-4. A passphrase for your inbox's keys (asked twice), then a password for your relay account.
-   Make up two new ones for this pilot and keep them where you keep passwords. Nothing shows as
-   you type. Pairing and starting your inbox ask for both again.
-5. Invitation from the relay's operator (not shown):   now copy the invitation from my previous
-   message, come back, paste it (nothing shows) and press Return.
+4. A passphrase for your inbox, twice. Make up a new one for this pilot and keep it where you
+   keep passwords. Nothing shows as you type.
 
-It worked if it ends with a line that starts "setup: done".
-Reply: A relay answered, setup: done
+It worked if it says "Your inbox is ready and open in this window" and ends with a line that
+starts "inbox>". Keep this window open until the end: closing it stops your inbox.
+Everything from now on is typed after "inbox>", in this window.
+Reply: A relay answered, inbox open
 If it stops with one of these words in square brackets, send only that word and "message 5":
 [invitation-refused] [registration-closed] [relay-access-refused] [relay-unreachable].
 For anything else, send only "message 5" and ask.
 ````
 
-### Message 6: pairing (one form per role)
+### Message 6: add your contact (one form per role)
 
 In each pair, the first-named person invites, and the operator says so in both messages.
 
 To the one who invites:
 
 ````
-Now pair with <partner>. You invite; <partner> accepts. Call them first, on a number you already
-had for them before this pilot (never one taken from the file or the chat that carries it),
-where you recognise each other's voice, and stay on the call: this takes about ten minutes, and
-the invite is good for 30. Never compare the codes in the same chat as the files.
+Now add <partner>. You invite; <partner> accepts. Call them first, on a number you already had
+for them before this pilot, where you recognise each other's voice, and stay on the call.
 
-Part 1. Paste:
+1. After "inbox>", type this and press Return:
 
-  export PATH=~/aip:$PATH
-  cd ~/aip-round1 && agent-inbox --dir . pair invite --minutes 30 --out invite.aip
+  invite
 
-It asks for your passphrase and relay password, then prints a code of 25 digits.
-To see the file on a Mac, paste this line (a window opens; the file invite.aip is in it):
+   It shows a block that starts AIP1-INVITE and ends END, then a code of 25 digits.
+2. Copy the whole block, from AIP1-INVITE to END, and send it to <partner> in your usual chat
+   with them. Send only the block. Never put the digits in that chat, and send neither to me.
+3. Tell <partner>, on the call, to type accept and paste the block. Then read them the 25
+   digits aloud. They tell you whether every digit matches.
+4. <partner> sends you a block back, from AIP1-ACCEPT to END. Type this and press Return:
 
-  open ~/aip-round1
+  confirm
 
-On Linux, open your file manager and go to the folder aip-round1 in your home folder.
+   Paste their block and press Return twice. It shows a second code of 25 digits.
+5. This time wait for <partner> to read you their second code. Type y only if every digit is
+   the same. If any digit differs, or you are not sure who is on the call, type n and tell me.
+6. It asks what you call this contact. Type a short name for <partner>, like their first name.
 
-Send <partner> that file by AirDrop, email or chat. Send only the file, never the digits.
-Then, on the call, read them the 25 digits aloud. They compare, and tell you whether every digit
-matches.
-
-Part 2. Before it arrives, check your Downloads folder: if a file called acceptance.aip is
-already there, tell me before going on. Wait until <partner> has sent you their file
-acceptance.aip, and save it in Downloads under exactly that name. If your computer renames it
-(for example to "acceptance (1).aip"), tell me before going on. Then paste:
-
-  agent-inbox --dir . pair confirm ~/Downloads/acceptance.aip
-
-It shows a NEW code of 25 digits, for their file. This time <partner> reads theirs aloud and you
-compare. Type y only if every digit is the same; otherwise type n, and tell me.
-It worked if it ends "pair: paired with ... (code matched)".
-Reply: pair: paired (code matched)
-The screen then suggests more commands. Leave them: my next message has them.
+It worked if it says "Paired with" and that name.
+Reply: paired
 ````
 
 To the one who accepts:
 
 ````
-Now pair with <partner>. <partner> invites; you accept. They will call you on a number they
-already had for you before this pilot: stay on the call, where you recognise each other's voice.
-Never compare the codes in the same chat as the files.
+Now add <partner>. <partner> invites; you accept. They will call you on a number they already
+had for you: stay on the call.
 
-Part 1. Before it arrives, check your Downloads folder: if a file called invite.aip is already
-there, tell me before going on. Wait until <partner> has sent you their file invite.aip, and save
-it in Downloads under exactly that name. If your computer renames it (for example to
-"invite (1).aip"), tell me before going on. Then paste:
+1. <partner> sends you a block in your usual chat, from AIP1-INVITE to END. After "inbox>",
+   type this and press Return:
 
-  export PATH=~/aip:$PATH
-  cd ~/aip-round1 && agent-inbox --dir . pair accept ~/Downloads/invite.aip
+  accept
 
-It shows a code of 25 digits, for their file. <partner> reads theirs aloud on the call and you
-compare. Type y only if every digit is the same; otherwise type n, and tell me. Then it asks for
-your passphrase and relay password.
-It worked if it says "pair: accepted the invite of ... (code matched)".
+   Paste the block and press Return twice. It shows a code of 25 digits.
+2. Wait for <partner> to read you their code on the call. Don't read yours first. Type y only
+   if every digit is the same. If any digit differs, or you are not sure who is on the call,
+   type n and tell me.
+3. It asks what you call this contact. Type a short name for <partner>.
+4. It shows a block, from AIP1-ACCEPT to END, and a second code. Copy the whole block and send
+   it to <partner> in the same chat. Send only the block, never the digits.
+5. Read <partner> the second code aloud.
 
-Part 2. It has written a file called acceptance.aip and printed a NEW code of 25 digits.
-To see the file on a Mac, paste this line:
-
-  open ~/aip-round1
-
-On Linux, open your file manager and go to the folder aip-round1 in your home folder.
-
-Send <partner> the file acceptance.aip by AirDrop, email or chat. Send only the file, never the
-digits. Then read them the new 25 digits aloud; they compare.
-Reply: pair: accepted (code matched)
-The screen then suggests more commands. Leave them: my next message has them.
+It worked when, a little later, your window says "You are paired with" and that name.
+Reply: paired
 ````
 
-### Message 7: the facts
+### Message 7: what your inbox may answer
 
 ````
-Two made-up facts. In Terminal, paste:
+One made-up fact, and one permission. After "inbox>", type this and press Return:
 
-  export PATH=~/aip:$PATH
-  cd ~/aip-round1 && agent-inbox --dir . fact add
+  fact add
 
 Type the answer after each question, then Return:
-  Which project?                             garden-app
-  The fact, in one line:                     The seed order is due on 2030-03-01.
-  Which request types may it answer?         1
-  Source label:                              order email
-  Date:                                      2029-12-01
-  Have you checked it against its source?    y   (it's made up, for this pilot)
-  Other wordings:                            seed order
-  Write this fact?                           y
-It says: Fact 1 written.
+  The fact, in one line:        The seed order is due on 2030-03-01.
+  Source:                       order email
+  The date of that source:      2029-12-01
+  Have you checked it ...?      y   (it's made up, for this pilot)
+  Save this fact?               y
+It says: Saved.
 
-Paste again:
+Then type this, with the name you gave <partner>, and press Return:
 
-  agent-inbox --dir . fact add
+  allow <name>
 
-  Which project?                             1
-  The fact, in one line:                     Invoice 7 for the seed order is 120 euros.
-  Which request types may it answer?         2
-  Source label:                              invoice 7
-  Date:                                      2029-12-01
-  Have you checked it against its source?    y
-  Other wordings:                            invoice
-  Write this fact?                           y
-It says: Fact 2 written.
+  Allow this?                   y
+It says <name> may now ask you, and that each reply waits for you.
 
-A typo? Answer n at "Write this fact?": nothing is written. Then run the command again.
-Reply: Fact 1 written, Fact 2 written
-````
-
-### Message 7b: the rules
-
-````
-Two rules: what your inbox may answer <partner>, and how. In Terminal, paste:
-
-  export PATH=~/aip:$PATH
-  cd ~/aip-round1 && agent-inbox --dir . rule add
-
-Type the answer after each question, then Return:
-  Which peer?                                1
-  Which request type?                        1
-  Which project?                             1
-  What happens to each question?             2   (auto)
-It then shows what it would answer today, as an example.
-  Also answer from facts you have NOT checked?   just press Return (no)
-  Let answers to this peer leave without you?    y
-  Write this rule?                           y
-It says: Rule 1 written.
-
-Paste again:
-
-  agent-inbox --dir . rule add
-
-  Which peer?                                1
-  Which request type?                        2
-  Which project?                             1
-  What happens to each question?             just press Return (needs-approval)
-  Write this rule?                           y
-Rule 2 asks fewer questions than rule 1: that is expected. It says: Rule 2 written.
-
-A typo? Answer n at "Write this rule?": nothing is written. Then run the command again.
-Reply: Rule 1 written, Rule 2 written
-````
-
-### Message 8: start your inbox
-
-````
-Open a NEW Terminal window (on a Mac: Command-N) and leave it open until the end. Paste:
-
-  export PATH=~/aip:$PATH
-  cd ~/aip-round1 && agent-inbox --dir . run
-
-It asks for your passphrase and relay password, then says:
-agent-inbox is running. 2 rule(s), 2 fact(s) loaded, 0 fact record(s) rejected.
-Reply: running: 2 rule(s), 2 fact(s)
-Then type this line in the same window and press Return:
-
-  peers
-
-It lists your pairing with <partner>, with a name like pairing-0001. Keep that name for the
-questions; don't send it to me.
+A typo? Answer n at "Save this fact?": nothing is saved. Then type fact add again.
+Reply: fact saved, allowed
 That's all until we meet at <time>. Keep this window open.
 ````
 
-### Message 9: the three questions (at the agreed time; one question at a time)
+### Message 8: the questions (at the agreed time; one at a time)
 
-Each person asks the other all three questions, so each sees both sides: an answer sent
-automatically, a reply approved, and a refusal. The first-named person asks the three first; then
-the pair swaps. The operator sends each form when the round reaches it, one at a time, and the
-next only after its reply. Every reply is a typed phrase; nothing is copied or shown.
+Each person asks the other both questions, so each sees both sides. The first-named person asks
+first; then the pair swaps. The operator sends each form when the round reaches it, and the
+next only after its reply.
 
 To the one who asks, question 1:
 
 ````
-In the window where your inbox runs, type this line, with your pairing's name from the
-list, and press Return:
+After "inbox>", type this, with the name you gave <partner>, and press Return:
 
-  ask <your pairing's name> fact.lookup garden-app
+  ask <name> When is the seed order due?
 
-It asks "Your question (one line):". Type:
-
-  When is the seed order due?
-
-It says "Asked as req-...". Reply: asked 1
-Then a line "* Reply to req-... from <your pairing's name>: answer" appears, with the date under it.
+It says "Asked" and that there is no answer yet. Reply: asked 1
+Nothing comes back until <partner> approves it. That can take a minute or two.
+Then a line appears saying <name> answered, with the date under it.
 Reply: answer received
+````
+
+To the one who answers, during question 1:
+
+````
+Your window shows: * A reply is waiting for you. Type:  review
+1. Type this and press Return:
+
+  review
+
+   It shows <partner>'s question as their words, then the exact reply that would be sent.
+   Check every word of it against this:
+     The seed order is due on 2030-03-01.
+     source order email, recorded 2029-12-01
+   If anything differs, press Return alone (that keeps it waiting) and tell me.
+2. Only if it matches and you mean to send it, type y yourself and press Return.
+It says the reply was sent.
+Reply: approved and sent
 ````
 
 To the one who asks, question 2:
 
 ````
-In the same window, type this line and press Return:
+After "inbox>", type this and press Return:
 
-  ask <your pairing's name> billing.question garden-app
+  ask <name> --project holiday Where are you going this summer?
 
-It asks "Your question (one line):". Type:
-
-  How much is invoice 7?
-
-It says "Asked as req-...". Reply: asked 2
-Nothing comes back until <partner> approves it. That can take a minute or two.
-Then a line "* Reply to req-... from <your pairing's name>: answer" appears, with the
-amount under it.
-Reply: answer received
-````
-
-To the one who asks, question 3:
-
-````
-In the same window, type this line and press Return:
-
-  ask <your pairing's name> activity.query garden-app
-
-It asks "Your question (one line):". Type:
-
-  What did you work on on Tuesday?
-
-It says "Asked as req-...". Reply: asked 3
-Then a line "* Reply to req-... from <your pairing's name>: refused" appears, with nothing
-under it. That is the expected result: a refusal does not say why.
+It says "Asked". Reply: asked 2
+Then a line appears saying <name>'s inbox refused, and that no answer was sent.
+That is the expected result: <partner> allowed questions about nothing else. A refusal never
+says why.
 Reply: refusal received
 ````
 
-To the one who answers, during question 2 only:
+### Message 9: stop
 
 ````
-Your window shows: * A reply is waiting for your review. Type: held
-1. Type this and press Return:
-
-  held
-
-   It lists the replies waiting for you, numbered. Find the one to <partner>; its number is
-   what you use below (here written <n>: type the number itself, without the < >).
-2. Type this, with that number, and press Return (for example, if it is number 1: show 1):
-
-  show <n>
-
-   It shows <partner>'s question as their words, then the exact reply that would be sent.
-   Check every word of it against this:
-     Invoice 7 for the seed order is 120 euros.
-     source invoice 7, project garden-app, recorded 2029-12-01
-   If anything differs, stop here and tell me.
-3. Only if it matches, type this, with the same number, and press Return (for example:
-   approve 1):
-
-  approve <n>
-
-   It asks "Approve reply <n>, revision 1, as shown above? [y/N]". Check that it names the
-   same reply and revision 1. Then, only if it does and you mean to send it, type y yourself
-   and press Return. Otherwise type n.
-It says the reply was sent.
-Reply: approved and sent
-````
-
-### Message 10: stop
-
-````
-In the window where your inbox runs, type this and press Return:
+After "inbox>", type this and press Return:
 
   quit
 
-It says: agent-inbox stopped.
-Reply: stopped, and, if you noted it, about how many minutes it took (for example: stopped, 65)
+It says your inbox is closed, and shows one line that opens it again another day.
+Reply: stopped, and, if you noted it, about how many minutes it took (for example: stopped, 25)
 
 When I tell you the round is over, I'll tell you which folders this round made on your computer
 (from your replies: the ones message 2 found missing and messages 3 and 5 then made). Delete only
 those, after checking each is the one this round made. Leave anything that was there before, or
-that you're unsure about, and ask me. To see your home folder on a Mac, paste this line:
+that you're unsure about, and ask me. To see your home folder on a Mac, paste this line into a
+Terminal window:
 
   open ~
 
 On Linux, open your file manager at your home folder. Thank you.
 ````
-
-"stopped" is a typed report that the program exited; it does not replace the operator's own
-stop check (§5, d).
 
 ## 4. The round at a glance, for the operator and reviewers
 
