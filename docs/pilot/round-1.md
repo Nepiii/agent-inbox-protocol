@@ -297,7 +297,8 @@ That's all until we meet at <time>. Keep this window open.
 
 ### Message 8: the questions (at the agreed time; one at a time)
 
-Each person asks the other both questions, so each sees both sides. The first-named person asks
+Each person asks the other both questions, so each sees both sides. A third, optional
+question shows an answer sent without the owner's approval each time. The first-named person asks
 first; then the pair swaps. The operator sends each form when the round reaches it, and the
 next only after its reply.
 
@@ -344,6 +345,52 @@ Then a line appears saying <name>'s inbox refused, and that no answer was sent.
 That is the expected result: <partner> allowed questions about nothing else. A refusal never
 says why.
 Reply: refusal received
+````
+
+To the one who answers, after both questions, optional (**proposed**: the command is the
+golden path's and does not exist yet). The round needs at least one pair to show this result;
+a person who declines keeps reviewing each reply, and that is not a failed run. It is outside
+the timed part.
+
+````
+One more thing, only if you want to try it: letting <partner>'s questions be answered without
+asking you each time. If you'd rather not, reply: keep reviewing
+
+After "inbox>", type this, with the name you gave <partner>, and press Return:
+
+  allow <name> --without-asking
+
+It shows every fact that <partner>'s inbox could then receive, with its source details. For
+this pilot that is your one made-up fact. Read the list to the end.
+Only if the list is what you expect, type y yourself and press Return.
+Pressing Return alone keeps things as they are.
+It says <name>'s inbox now gets automatic replies.
+Reply: automatic on
+````
+
+To the one who asks, question 3, only if their partner replied "automatic on":
+
+````
+After "inbox>", type this and press Return:
+
+  ask <name> What date is the seed order due?
+
+It says "Asked". Reply: asked 3
+This time a line appears almost at once saying <name> answered, with the date under it:
+<partner> did not have to approve it.
+Reply: answer received
+````
+
+To the one who answered, after question 3:
+
+````
+Your window shows a line saying a reply was sent to <name> without asking you.
+To go back to seeing each reply first, type this and press Return:
+
+  allow <name>
+
+  Allow this?                   y
+Reply: reviewing again
 ````
 
 ### Message 9: stop
