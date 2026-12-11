@@ -92,7 +92,8 @@ homeserver):
    session that stays the same) and the identity upload (asking for the password, or not).
    Decision 009 already showed two real servers answering these differently.
 
-**Three conditions:**
+**Four conditions** (the first three build-protocol's, the fourth the Product Lead's; all four
+are hard):
 
 1. **One test suite, two relays.** The program's existing integration tests run in CI
    against the pinned Tuwunel, as today, **and** against the stand-in. A behaviour the
@@ -103,6 +104,10 @@ homeserver):
 3. **Said honestly.** On screen when it starts, and in the guide: it is a practice relay
    on this machine. Something that works with it is not shown to work with a real relay;
    pairing with another person needs a real one.
+4. **Only the minimum.** It serves the calls in the table above, and nothing more: no
+   federation, no media, no admin interface, no call the program does not make. It is not a
+   general Matrix server. Its size is that surface, about a few days' work with the shared
+   suite. If it has to grow past that, the project stops and revisits B.
 
 **Size and ongoing cost.** A few days for the surface above and the shared-suite harness.
 After that, each new call the program starts to use needs its counterpart here, tested by
@@ -135,7 +140,7 @@ so practice cannot depend on one.
 
 ## Recommendation
 
-**C, under its three conditions**, for 0.2. It is what was asked for: one person, on a Mac,
+**C, under its four conditions**, for 0.2. It is what was asked for: one person, on a Mac,
 seeing the program work with nothing to install beyond the program. Its limit is said plainly,
 on screen and in the guide: a practice relay, not a relay. Pairing with another person, and
 anything that counts as evidence about a real relay, still needs a real one, and the shared
