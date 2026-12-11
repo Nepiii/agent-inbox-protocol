@@ -360,10 +360,15 @@ After "inbox>", type this, with the name you gave <partner>, and press Return:
 
   allow <name> --without-asking
 
-It shows every fact that <partner>'s inbox could then receive, with its source details. For
-this pilot that is your one made-up fact. Read the list to the end.
-Only if the list is what you expect, type y yourself and press Return.
-Pressing Return alone keeps things as they are.
+Before you answer, check three things on the screen:
+  - it names <name>, the contact you paired with on the call;
+  - it names the project general;
+  - the list has exactly one fact, your made-up one, with its source details:
+      The seed order is due on 2030-03-01.
+      source order email, recorded 2029-12-01
+Only if all three are as expected, type y yourself and press Return.
+If anything is unexpected, press Return alone (that keeps things as they are) and reply only:
+keep reviewing
 It says <name>'s inbox now gets automatic replies.
 Reply: automatic on
 ````
@@ -389,8 +394,9 @@ To go back to seeing each reply first, type this and press Return:
 
   allow <name>
 
-  Allow this?                   y
-Reply: reviewing again
+It asks: Switch <name>'s inbox back to review-first for general?   Type y and press Return.
+It says: Replies about general now wait for your review.
+Only after you see that line, reply: reviewing again
 ````
 
 ### Message 9: stop
