@@ -79,11 +79,15 @@ Sees (a mock: the versions and the commit are placeholders):
 
 ```
 Agent Inbox <version> for macOS (Apple silicon)
-Downloaded. Checking where it was built…
-Built by the project's release workflow from commit <commit>.
+Downloaded. Checking it…
+<one line saying exactly what was checked, and nothing more>
 Installed.
 Next: agent-inbox setup
 ```
+
+The checking line says what was actually verified in that run and never more: for example
+that the build's provenance was checked, or that the download matches a checksum fixed in the
+reviewed installer. Which of these the one command can do is part of Decision 015.
 
 What this step must keep from today's install: the build is verified before any downloaded
 installer or release code is run, and a failed verification stops with nothing installed.
