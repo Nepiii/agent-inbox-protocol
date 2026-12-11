@@ -140,7 +140,7 @@ Under "The tag and the draft", step 6:
 
 ## Done (from #217)
 
-The trial must show first that a re-run requested with the built-in token starts at all:
+The write trial must show first that a re-run requested with the built-in token starts at all:
 GitHub's documentation does not say. Until a run's next attempt is seen to start from the
 retry's request, nothing else about the retry counts as shown. If it does not start, the
 retry cannot work this way, and the choice comes back here.
