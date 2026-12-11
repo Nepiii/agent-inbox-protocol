@@ -312,9 +312,9 @@ Tell ana they can ask.
   (today they are run with the inbox stopped).
 - The source label is said to be sent with every answer where it is entered, and shown again
   in the preview.
-- **Not on this path:** sending checked facts without asking. It stays a separate, deliberate
-  step outside the 15 minutes, which first shows the exact contact, project and type it
-  covers and what it would send, and asks for its own consent.
+- **Not on this path:** sending checked facts without asking. It is a separate, deliberate
+  step outside the 15 minutes, written out under
+  [After the path](#after-the-path-answering-without-asking-optional).
 - Removing request types from the protocol is a later design. This step only stops showing
   one.
 
@@ -396,6 +396,61 @@ Sent revision 1 to ana.
 - A person who has closed the window answers nothing, and is not told that someone asked.
   That is the cost of this gate's choice.
 
+## After the path: answering without asking (optional)
+
+**Proposed.** Not part of the 15 minutes, and not measured with it. It is the product's promise
+for agents, that a contact's questions can be answered without the owner each time, so it has
+its own step, its own screen and its own yes. A person who never types it is never asked about
+it, nothing is allowed this way at pairing, and saying no leaves every reply waiting for the
+owner as before.
+
+Sam types, at `inbox>`:
+
+```
+allow ana --without-asking
+```
+
+and sees:
+
+```
+Let ana's inbox receive automatic replies about general?
+ana is your name for the contact you paired on 2026-12-11.
+
+These are the only facts it could receive, each with the source details shown:
+   1. The seed order is due on 2030-03-01.
+      source order email, recorded 2029-12-01
+That is all of it: 1 fact.
+
+Replies with these facts can go out without asking you again, as often as ana asks.
+Only these facts, as shown. A fact you add or change later waits for you, as now, until you
+allow it here again.
+To go back to reviewing each reply:  allow ana
+
+Type y to allow automatic replies for these facts.
+Press Return to keep reviewing each reply: y
+ana's inbox now gets automatic replies about general, from these 1 fact(s) only.
+```
+
+When Ana next asks a question these facts answer, she sees the answer at once, in the same
+words as in step 5. Sam's open inbox shows one line, with no content:
+
+```
+* A reply was sent to ana without asking you.
+```
+
+- The list is the whole set that could leave: every eligible fact, in full, with every detail
+  that would be sent. Not a count, not an example, nothing shortened.
+- The permission is for one contact, named by the owner's own label, and one project, named
+  on the first line. There is no form of it for "everyone" or "every project".
+- **New against today:** today's `auto` rule also covers facts checked later. Here a fact
+  added or changed afterwards stays under review until the owner allows it on this screen
+  again, so that what can leave never grows unseen. Whether the program can hold to "these
+  facts only" is for Decision 015.
+- A fact that is not checked never appears in the list and is never sent this way.
+- A refusal still gives the asker no reason, whichever way replies are sent.
+- **To settle with Decision 015 and the review:** the exact form of the command; any limit on
+  how often a contact may ask; what the owner can read afterwards about what was sent.
+
 ## The agent's side
 
 For a person whose AI agent will ask. Not part of the 15 minutes.
@@ -463,6 +518,8 @@ or to build-web for the install.
    type and one default project are enough for the gate, and what an older peer sees.
 7. **The notice that a reply waits** (step 6). It carries no content. For the gate it is a
    line in the open inbox; reaching a person who is not looking at that window is later.
+8. **Answering without asking** (after the path). Its command, any daily limit, and what the
+   owner can read afterwards.
 
 ## Acceptance
 
