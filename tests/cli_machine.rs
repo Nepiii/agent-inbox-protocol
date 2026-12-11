@@ -209,6 +209,29 @@ while time.monotonic() < end:
     if done:
         status = st
         break
+# What the program wrote before it ended may still be in the terminal: read all of it.
+# (Stopping at the exit lost the end of a message once, leaving only "agent-inbox: ".)
+# Bounded: a writer that kept the terminal busy would otherwise hold this past its
+# deadline, so the drain stops after 5 seconds and says so, never passing a partial
+# transcript off as complete. The end of input (EOF, or EIO, as a Linux pseudo-terminal
+# gives when the program has closed it) ends it normally.
+drained = "complete"
+if status is not None:
+    drain_end = time.monotonic() + 5
+    while True:
+        if time.monotonic() >= drain_end:
+            drained = "exhausted"
+            break
+        r, _, _ = select.select([fd], [], [], 0.2)
+        if not r:
+            break
+        try:
+            chunk = os.read(fd, 4096)
+        except OSError:
+            break
+        if not chunk:
+            break
+        seen += chunk
 if status is None:
     try:
         os.kill(pid, 9)
@@ -221,6 +244,7 @@ if status is None:
 code = os.waitstatus_to_exitcode(status) if status is not None else -1
 print(repr(seen.decode(errors="replace")))
 print(code)
+print(drained)
 "#;
     let mut full = vec![BIN];
     full.extend_from_slice(args);
@@ -234,6 +258,11 @@ print(code)
     let mut lines = text.lines();
     let screen = lines.next().unwrap_or_default().to_owned();
     let code: i32 = lines.next().unwrap_or("-1").parse().unwrap_or(-1);
+    let drained = lines.next().unwrap_or_default();
+    assert_eq!(
+        drained, "complete",
+        "the terminal was still being written to after the program ended: {screen}"
+    );
     (screen, code)
 }
 
