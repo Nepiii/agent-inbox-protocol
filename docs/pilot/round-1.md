@@ -87,8 +87,8 @@ person: the release's tag and commit, the partner's first name, the time.
 **Check-ins are typed, never copied.** Every reply a person sends is a short phrase they type
 themselves, named in the message. The one other thing a person may send is one of the bracketed
 codes that message names, alone, with the message's number. If the message names none, or the
-output is anything else, they send only the message's number and ask. Never in a check-in: screenshots, screen sharing, raw logs,
-paths, IDs, contents, the invitation or a password.
+output is anything else, they send only the message's number and ask. Never in a check-in:
+screenshots, screen sharing, raw logs, paths, IDs, contents, the invitation or a password.
 
 **A launch check before the first message:** the operator sends every message below to themselves
 through the real channel, with synthetic placeholders in place of every per-person value, and
