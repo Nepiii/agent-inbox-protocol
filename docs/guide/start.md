@@ -150,11 +150,11 @@ x86_64 only, add `--musl` to the install line for the static build (and, with `-
 use the operator's SHA-256 for the `-musl` archive). To build from source
 instead, for another commit, follow [the quickstart](quickstart.md)'s build step.
 
-This install was run from the published v0.1.1 release on 2026-12-11 on Linux (aarch64, with
-`--digest`): the archive matched the digest and the installed program answered `Usage:
-agent-inbox setup`. On a Mac with Apple silicon it was run from the v0.1.0 release on
-2026-12-10, with the GitHub CLI signed in: it ran to its end and the program answered the same.
-Without `--digest`, the script itself stops unless the archive's attestation check passes.
+This install was run from the published v0.1.1 release on 2026-12-11. On a Mac with Apple
+silicon, with the GitHub CLI signed in, the attestation check passed (`it was built by the
+release workflow at v0.1.1, from 8bfcb3cf…`) and the installed program answered `Usage:
+agent-inbox setup`. On Linux (aarch64), with `--digest`, the archive matched the digest and the
+program answered the same.
 
 ## 2. The tunnel to the relay
 
