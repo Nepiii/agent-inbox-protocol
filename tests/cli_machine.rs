@@ -1325,3 +1325,74 @@ fn init_is_refused_over_the_keys_an_unfinished_init_left_before_anything_is_aske
     );
     assert_eq!((inside(""), inside("crypto")), (before, keys_before));
 }
+
+/// A front before the relay that refuses this address with HTTP 403 and no relay answer
+/// behind it (no body, or a page): the program says that the relay refused this address,
+/// with the code relay-access-refused, as for a relay's own refusal (Decision 009, 2c).
+/// The front here is a listener of this test that answers every request that way.
+#[test]
+fn a_front_that_refuses_this_address_is_said_to_refuse_it() {
+    use std::io::{Read as _, Write as _};
+    let s = secrets("refusing-front");
+    let env = env_of(&s);
+    for (case, kind, body) in [
+        ("empty", "text/plain", ""),
+        (
+            "page",
+            "text/html",
+            "<html><body><h1>403 Forbidden</h1></body></html>",
+        ),
+    ] {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let front = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let mut head = Vec::new();
+                let mut byte = [0u8; 1];
+                while !head.ends_with(b"\r\n\r\n") && stream.read(&mut byte).unwrap_or(0) == 1 {
+                    head.push(byte[0]);
+                }
+                let length: usize = String::from_utf8_lossy(&head)
+                    .to_lowercase()
+                    .lines()
+                    .find_map(|l| l.strip_prefix("content-length:").map(str::to_owned))
+                    .and_then(|n| n.trim().parse().ok())
+                    .unwrap_or(0);
+                let mut rest = vec![0u8; length];
+                let _ = stream.read_exact(&mut rest);
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 403 Forbidden\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        let folder = dir(&format!("refusing-front-{case}"));
+        let r = run(
+            &[
+                "--json",
+                "--non-interactive",
+                "--dir",
+                &folder,
+                "init",
+                "--relay",
+                &front,
+                "--user",
+                "alice",
+            ],
+            &env,
+            "",
+        );
+        assert_eq!(r.code, 1, "{case}: {}", r.stderr);
+        let error = json_error(&r);
+        assert_eq!(error["code"], "relay-access-refused", "{case}: {error}");
+        let text = error["error"].as_str().unwrap();
+        assert!(
+            text.contains("the relay refused this address")
+                && text.contains("nothing was registered"),
+            "{case}: {text}"
+        );
+        assert!(!Path::new(&folder).join("config.json").exists(), "{case}");
+    }
+}
