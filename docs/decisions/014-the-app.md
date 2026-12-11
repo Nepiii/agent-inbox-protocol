@@ -1,8 +1,9 @@
 # Decision 014: the app, as screens a person uses
 
-Status: **proposed**, design and mockups only, for review-security and the Product Lead. No app
-code. Roadmap 0.4, "the app" (the Product Lead, 2026-12-11, with the owner's agreement). Made-up
-content only.
+Status: **accepted** (2026-12-11) for its present screens: the Product Lead's decision, after
+review-security's design review at `acf4e51`. The "Later" screens stay room only; their design is
+its own decision. Design and mockups only: no app code. Roadmap 0.4, "the app". Made-up content
+only.
 
 ## The question
 
