@@ -7,6 +7,7 @@ use std::path::PathBuf;
 
 use agent_inbox::cli::{self, EnvOrTerminal, Failure, Invocation};
 use agent_inbox::pairfile::{self, Kind};
+use agent_inbox::pairtext;
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -136,6 +137,29 @@ fn pairing_input(
         .map_err(|why| Failure::refused(format!("that is not an {what}: {why}")))
 }
 
+/// A block pasted at the terminal (`--text`, Decision 011, A): the whole paste read and
+/// checked, then any input still waiting discarded, so that nothing pasted can answer the
+/// code's question that follows.
+fn pasted_block(kind: Kind) -> Result<Vec<u8>, Failure> {
+    use std::io::IsTerminal;
+    if !std::io::stdin().is_terminal() {
+        return Err(Failure::refused(
+            "--text is for a block pasted at a terminal; a script gives the file, or its bytes on standard input",
+        ));
+    }
+    let header = match kind {
+        Kind::Invite => "AIP1-INVITE",
+        Kind::Acceptance => "AIP1-ACCEPTANCE",
+    };
+    eprintln!(
+        "Paste the {} block, from the line {header} to the line AIP1-END:",
+        kind.word()
+    );
+    let read = cli::read_pasted_block(kind, 0, std::time::Duration::from_millis(500));
+    cli::discard_pending_input(0);
+    read
+}
+
 async fn command(args: &[String], secrets: EnvOrTerminal) -> Result<(), Failure> {
     let (dir, invocation, mode) = cli::parse(args)?;
     // --non-interactive: the terminal is never opened, for secrets or anything else.
@@ -204,7 +228,7 @@ async fn command(args: &[String], secrets: EnvOrTerminal) -> Result<(), Failure>
                 println!("relay-ca: replaced; this inbox now trusts the CA with SHA-256 {sha256}");
             }
         }
-        Invocation::PairInvite { minutes, out } => {
+        Invocation::PairInvite { minutes, out, text } => {
             let cwd = std::env::current_dir()?;
             // The file's place is taken before anything is asked or opened: a
             // destination that cannot be written stops the command before an invite is
@@ -253,14 +277,32 @@ async fn command(args: &[String], secrets: EnvOrTerminal) -> Result<(), Failure>
                     "Send that file to the other person. Then call them and read them this code:"
                 );
                 println!("  {code}");
+            } else if text {
+                print!(
+                    "{}",
+                    pairtext::encode(Kind::Invite, pairfile::significant(&bytes))
+                );
+                eprintln!(
+                    "Paste the block above, from AIP1-INVITE to AIP1-END, into your chat with the other person (valid for {minutes} minutes). Then call them and read them this code, not in the chat:"
+                );
+                eprintln!("  {code}");
             } else {
                 println!("{}", String::from_utf8_lossy(pairfile::significant(&bytes)));
                 eprintln!("The code of this invite, to read to the other person on a call: {code}");
             }
         }
-        Invocation::PairAccept { input, out, check } => {
+        Invocation::PairAccept {
+            input,
+            out,
+            check,
+            text,
+        } => {
             let cwd = std::env::current_dir()?;
-            let bytes = pairing_input(Kind::Invite, input.as_deref(), &cwd, "pair accept", mode)?;
+            let bytes = if text {
+                pasted_block(Kind::Invite)?
+            } else {
+                pairing_input(Kind::Invite, input.as_deref(), &cwd, "pair accept", mode)?
+            };
             let invite = pairfile::parse_invite(&bytes)
                 .ok_or_else(|| Failure::refused("that is not an invite"))?;
             let basis =
@@ -322,6 +364,13 @@ async fn command(args: &[String], secrets: EnvOrTerminal) -> Result<(), Failure>
                         ));
                         lines.push("Send that file to the person who sent the invite. Then read them this code:".into());
                     }
+                    None if text => {
+                        print!(
+                            "{}",
+                            pairtext::encode(Kind::Acceptance, pairfile::significant(&file))
+                        );
+                        lines.push("Paste the block above, from AIP1-ACCEPTANCE to AIP1-END, into your chat with the person who sent the invite. Then read them this code on a call, not in the chat:".into());
+                    }
                     None => {
                         println!("{}", String::from_utf8_lossy(pairfile::significant(&file)));
                         lines.push("Give the acceptance above to the person who sent the invite. Then read them this code:".into());
@@ -339,15 +388,19 @@ async fn command(args: &[String], secrets: EnvOrTerminal) -> Result<(), Failure>
                 }
             }
         }
-        Invocation::PairConfirm { input, check } => {
+        Invocation::PairConfirm { input, check, text } => {
             let cwd = std::env::current_dir()?;
-            let bytes = pairing_input(
-                Kind::Acceptance,
-                input.as_deref(),
-                &cwd,
-                "pair confirm",
-                mode,
-            )?;
+            let bytes = if text {
+                pasted_block(Kind::Acceptance)?
+            } else {
+                pairing_input(
+                    Kind::Acceptance,
+                    input.as_deref(),
+                    &cwd,
+                    "pair confirm",
+                    mode,
+                )?
+            };
             let acceptance = pairfile::parse_acceptance(&bytes)
                 .ok_or_else(|| Failure::refused("that is not an acceptance"))?;
             let basis = cli::check_pairing(
