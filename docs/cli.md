@@ -201,14 +201,16 @@ ends by opening the inbox it made, in the same terminal.
     `AIP1-END`, and its code. Paste the whole block into your chat with the other person;
     read them the code on a call, never in the chat.
   - The other person runs `pair accept --text` and pastes the block when asked. It is read
-    by the terminal's own paste marks (bracketed paste, which the program turns on for
-    that moment): it must arrive as one paste, and be exactly one block. A line break or a
+    by the terminal's own paste marks (bracketed paste, which the program turns on from
+    the moment it asks for the block until the code's question is answered): it must
+    arrive as one paste, and be exactly one block. A line break or a
     space a chat app added inside it is fine, but any other text in the paste, or a second
     block, refuses it; so does a block that was typed, or a terminal that does not mark
     pastes (macOS Terminal, iTerm2 and most Linux terminals do), since there a paste
     cannot be told from typing. Then the code is compared exactly as for a file, and the
-    answer to `[y/N]` must be typed: an answer that is itself pasted is refused, and
-    nothing is done. The acceptance is printed as a block (`AIP1-ACCEPTANCE`), with its
+    answer to `[y/N]` must be typed, as one line ended with Return: an answer that is
+    itself pasted, that ends without Return (Ctrl-D, or the input closing), or that is
+    longer than an answer is refused, and nothing is done. The acceptance is printed as a block (`AIP1-ACCEPTANCE`), with its
     code, to paste back the same way.
   - The inviter runs `pair confirm --text` and pastes that block.
   - The block holds the same bytes a file would, so its code is the file's. `--text` is
