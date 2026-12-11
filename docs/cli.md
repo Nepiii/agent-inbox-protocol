@@ -19,6 +19,7 @@ agent-inbox --dir <directory> relay-ca replace <file> [--relay-ca-sha256 <64 hex
 agent-inbox --dir <directory> pair invite [--minutes <n>] [--out <file>]  # an invite and its code
 agent-inbox --dir <directory> pair accept [<file>] [--out <file>]           # after comparing its code
 agent-inbox --dir <directory> pair confirm [<file>]                         # after comparing its code
+agent-inbox --dir <directory> pair invite --text                          # also accept and confirm: blocks pasted in a chat (below)
 agent-inbox --dir <directory> --non-interactive pair accept [<file>] --code <25 digits>   # scripts (below)
 agent-inbox --dir <directory> --non-interactive pair accept [<file>] --trust-channel      # scripts (below)
 agent-inbox --dir <directory> --non-interactive pair confirm [<file>] --code <25 digits>  # scripts (below)
@@ -189,6 +190,27 @@ agent-inbox bridge --socket <dir>/inbox.sock --owner-uid <n>  # for an AI agent 
     they first ask for the line to paste ("Paste the invite, then press Enter:"), and
     only then for the secrets. A file or input over 16 KiB, or one that is not one JSON
     object of the expected kind, is refused.
+- Pairing, by text pasted in a chat (Decision 011, A): the same invite and acceptance,
+  as a block of letters and digits that chat apps leave alone, instead of a file.
+  - `pair invite --text` prints a block from the line `AIP1-INVITE` to the line
+    `AIP1-END`, and its code. Paste the whole block into your chat with the other person;
+    read them the code on a call, never in the chat.
+  - The other person runs `pair accept --text` and pastes the block when asked. It is read
+    by the terminal's own paste marks (bracketed paste, which the program turns on from
+    the moment it asks for the block until the code's question is answered): it must
+    arrive as one paste, and be exactly one block. A line break or a
+    space a chat app added inside it is fine, but any other text in the paste, or a second
+    block, refuses it; so does a block that was typed, or a terminal that does not mark
+    pastes (macOS Terminal, iTerm2 and most Linux terminals do), since there a paste
+    cannot be told from typing. Then the code is compared exactly as for a file, and the
+    answer to `[y/N]` must be typed, as one line ended with Return: an answer that is
+    itself pasted, that ends without Return (Ctrl-D, or the input closing), or that is
+    longer than an answer is refused, and nothing is done. The acceptance is printed as a block (`AIP1-ACCEPTANCE`), with its
+    code, to paste back the same way.
+  - The inviter runs `pair confirm --text` and pastes that block.
+  - The block holds the same bytes a file would, so its code is the file's. `--text` is
+    for a person at a terminal: not with `--json` or `--non-interactive`, and not with a
+    file in or `--out`.
 - `status` says where the inbox is, whether its relay answers, and lists its pairings
   with each one's peer and state (with the agent's reason for a suspended one):
 
