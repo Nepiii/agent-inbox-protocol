@@ -2106,6 +2106,65 @@ impl Secrets for SetupAnswers {
     }
 }
 
+impl SetupAnswers {
+    /// The two secrets, moved into a provider that gives each once (Decision 015, 2): the
+    /// session `setup` opens takes them for its one store opening and its one login, and
+    /// nothing keeps them after that. The answers keep no copy.
+    pub fn into_session_secrets(mut self) -> SessionSecrets {
+        SessionSecrets {
+            passphrase: Some(std::mem::take(&mut self.passphrase)),
+            password: Some(std::mem::take(&mut self.password)),
+        }
+    }
+}
+
+impl Drop for SetupAnswers {
+    fn drop(&mut self) {
+        wipe(&mut self.passphrase);
+        wipe(&mut self.password);
+    }
+}
+
+/// Overwrites a secret's bytes before its memory is given back.
+fn wipe(secret: &mut String) {
+    // SAFETY: zero bytes are valid UTF-8.
+    unsafe { secret.as_mut_vec() }.fill(0);
+    secret.clear();
+}
+
+/// `setup`'s secrets for the session it opens: each is given out once, then gone. A second
+/// request for either fails closed: there is no second store opening and no second login.
+pub struct SessionSecrets {
+    passphrase: Option<String>,
+    password: Option<String>,
+}
+
+impl Secrets for SessionSecrets {
+    fn get(&mut self, secret: Secret) -> Result<String, Failure> {
+        let slot = match secret {
+            Secret::StorePassphrase => &mut self.passphrase,
+            Secret::AccountPassword => &mut self.password,
+            Secret::RegistrationToken => {
+                return Err(Failure::secret("no invitation is asked for in a session"))
+            }
+        };
+        slot.take().ok_or_else(|| {
+            Failure::secret("that secret was already used once: the session does not ask again")
+        })
+    }
+}
+
+impl Drop for SessionSecrets {
+    fn drop(&mut self) {
+        for secret in [&mut self.passphrase, &mut self.password]
+            .into_iter()
+            .flatten()
+        {
+            wipe(secret);
+        }
+    }
+}
+
 /// How many times a question is asked before `setup` stops.
 const SETUP_TRIES: usize = 5;
 
@@ -2327,6 +2386,10 @@ pub fn default_inbox_dir() -> Option<PathBuf> {
 pub fn reopen_line(dir: &Path) -> Option<String> {
     let program = std::env::current_exe().ok()?;
     let program = shell_word(&program)?;
+    // Absolute, so that the line works from any folder; the folder as selected, without
+    // following its links.
+    let dir = std::path::absolute(dir).ok()?;
+    let dir = dir.as_path();
     let default = default_inbox_dir();
     if default.as_deref() == Some(dir) {
         Some(program)
@@ -5328,6 +5391,20 @@ pub fn parse(args: &[String]) -> Result<(PathBuf, Invocation, Mode), Failure> {
             word => words.push(word),
         }
     }
+    // The line that reopens an inbox (Decision 015, 1): `--dir <folder>` and nothing else
+    // opens its session, as `run` does.
+    if words.is_empty() && options.is_empty() && !mode.json && !mode.non_interactive {
+        if let Some(dir) = dir {
+            return Ok((
+                dir,
+                Invocation::Run {
+                    agent_endpoint: None,
+                    agent: false,
+                },
+                mode,
+            ));
+        }
+    }
     // The command and its options must be in the table. A command that takes an
     // operand may be followed by one more word.
     let Some(spec) = COMMANDS.iter().find(|c| {
@@ -7108,6 +7185,36 @@ mod tests {
 
     /// What setup prints when it is done: the success line, then the next step, each
     /// command on its own line, with the folder quoted when it needs to be.
+    /// Decision 015, 2: setup's secrets reach the session once each; a second request,
+    /// or an invitation, fails closed, and nothing is asked again.
+    #[test]
+    fn session_secrets_are_given_once() {
+        let answers = SetupAnswers {
+            dir: PathBuf::from("/synthetic/inbox"),
+            relay: "http://127.0.0.1:1".into(),
+            user: "sam".into(),
+            passphrase: "synthetic passphrase".into(),
+            password: "synthetic-password".into(),
+        };
+        let mut secrets = answers.into_session_secrets();
+        assert_eq!(
+            secrets.get(Secret::StorePassphrase).unwrap(),
+            "synthetic passphrase"
+        );
+        assert_eq!(
+            secrets.get(Secret::AccountPassword).unwrap(),
+            "synthetic-password"
+        );
+        for secret in [
+            Secret::StorePassphrase,
+            Secret::AccountPassword,
+            Secret::RegistrationToken,
+        ] {
+            let Failure(_, exit, _) = secrets.get(secret).unwrap_err();
+            assert_eq!(exit, Exit::Secret);
+        }
+    }
+
     #[test]
     fn setup_done_lines_can_be_copied() {
         assert_eq!(

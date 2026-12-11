@@ -1566,6 +1566,20 @@ sys.stdout.write("\nEXIT %d\n" % code)
     assert!(text.contains("answers"), "{text}");
     assert!(text.contains("status: 0 pairings"), "{text}");
 
+    // The line it printed opens it again, pasted as it is, from another folder.
+    let elsewhere = root.join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    let mut shell = Command::new("/bin/sh");
+    shell
+        .args(["-c", reopen.trim()])
+        .current_dir(&elsewhere)
+        .env("AGENT_INBOX_STORE_PASSPHRASE", "synthetic setup passphrase")
+        .env("AGENT_INBOX_ACCOUNT_PASSWORD", "synthetic setup password");
+    let mut again = Running::start_on_terminal(shell);
+    let at = again.wait_for(0, "agent-inbox is running.").1;
+    again.type_line("quit");
+    again.wait_for(at, "Your inbox is closed.");
+
     // Ctrl-D at a hidden prompt (the passphrase): setup stops, asks nothing again and
     // makes nothing.
     let other = root.join("stopped inbox");
@@ -1911,6 +1925,51 @@ fn the_program_alone_opens_the_default_inbox_or_starts_setup() {
         !home.join("agent-inbox").exists(),
         "a folder was made: {screen}"
     );
+
+    // Something at ~/agent-inbox that is not a finished inbox: refused before any
+    // question, with what to do; nothing is changed.
+    let refused = |home: &Path| {
+        let out = Command::new(program)
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("HOME", home)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert_eq!(out.status.code(), Some(1), "{err}");
+        assert!(!err.contains("Let's make one"), "{err}");
+        err
+    };
+    let partial = root.join("partial");
+    std::fs::create_dir_all(partial.join("agent-inbox/crypto")).unwrap();
+    let err = refused(&partial);
+    assert!(err.contains("not a finished inbox"), "{err}");
+    assert!(err.contains(&format!("{program} setup")), "{err}");
+    assert_eq!(
+        std::fs::read_dir(partial.join("agent-inbox"))
+            .unwrap()
+            .count(),
+        1
+    );
+    let file = root.join("file");
+    std::fs::create_dir_all(&file).unwrap();
+    std::fs::write(file.join("agent-inbox"), b"").unwrap();
+    assert!(refused(&file).contains("not a finished inbox"));
+    let directory_config = root.join("dirconfig");
+    std::fs::create_dir_all(directory_config.join("agent-inbox/config.json")).unwrap();
+    assert!(refused(&directory_config).contains("not a finished inbox"));
+    // A home folder that cannot be looked into: refused, not taken for an empty one.
+    let closed = root.join("closed");
+    std::fs::create_dir_all(closed.join("home")).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(closed.join("home"), std::fs::Permissions::from_mode(0o000)).unwrap();
+    let uncheckable = std::fs::metadata(closed.join("home/agent-inbox"))
+        .is_err_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied);
+    if uncheckable {
+        assert!(refused(&closed.join("home")).contains("could not be checked"));
+    }
+    std::fs::set_permissions(closed.join("home"), std::fs::Permissions::from_mode(0o700)).unwrap();
 
     // An inbox in the default folder: the program alone opens it.
     let relay = DevRelay::start(&format!("t-{}-bare", std::process::id()));

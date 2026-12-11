@@ -24,7 +24,16 @@ fn main() -> ExitCode {
     // Decision 015, 1: the program alone opens the inbox in the default folder, or, with no
     // inbox there yet, starts setup. Usage stays under --help.
     let args = if args.is_empty() {
-        bare_invocation()
+        match bare_invocation() {
+            Ok(args) => args,
+            Err(Failure(why, exit, _)) => {
+                let _ = std::io::Write::write_all(
+                    &mut std::io::stderr(),
+                    format!("agent-inbox: {why}\n").as_bytes(),
+                );
+                return ExitCode::from(exit as u8);
+            }
+        }
     } else {
         args
     };
@@ -145,21 +154,54 @@ fn pairing_input(
 }
 
 /// What the program alone does (Decision 015, 1): `run` on the inbox in the default folder
-/// when one is there, otherwise `setup`. Without a home folder, the usage as before.
-fn bare_invocation() -> Vec<String> {
+/// when a finished one is there, `setup` only when nothing is there at all, and otherwise a
+/// refusal that says what to do, before any question is asked or the relay is contacted.
+/// Without a home folder, the usage as before.
+fn bare_invocation() -> Result<Vec<String>, Failure> {
     let Some(dir) = cli::default_inbox_dir() else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
-    if dir.join("config.json").is_file() {
-        vec![
-            "--dir".into(),
-            dir.to_string_lossy().into_owned(),
-            "run".into(),
-        ]
-    } else {
-        eprintln!("You have no inbox yet. Let's make one.");
-        vec!["setup".into()]
+    let shown = cli::inert_path(&dir);
+    let program = std::env::current_exe()
+        .ok()
+        .and_then(|p| cli::shell_word(&p))
+        .unwrap_or_else(|| "agent-inbox".to_owned());
+    let unfinished = || {
+        Failure::refused(format!(
+            "there is something at {shown}, but not a finished inbox. To finish it or start again, run: {program} setup"
+        ))
+    };
+    match std::fs::symlink_metadata(&dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            eprintln!("You have no inbox yet. Let's make one.");
+            return Ok(vec!["setup".into()]);
+        }
+        Err(e) => {
+            return Err(Failure::refused(format!(
+                "{shown} could not be checked ({}): nothing was done",
+                e.kind()
+            )))
+        }
+        Ok(found) if !found.is_dir() => return Err(unfinished()),
+        Ok(_) => {}
     }
+    match std::fs::symlink_metadata(dir.join("config.json")) {
+        Ok(config) if config.is_file() => {}
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            return Err(Failure::refused(format!(
+                "{shown} could not be checked ({}): nothing was done",
+                e.kind()
+            )))
+        }
+        _ => return Err(unfinished()),
+    }
+    // The path as it is, never a lossy copy of it.
+    let Some(dir) = dir.to_str() else {
+        return Err(Failure::refused(format!(
+            "the path of {shown} cannot be used here: open it with {program} --dir <folder>"
+        )));
+    };
+    Ok(vec!["--dir".into(), dir.to_owned(), "run".into()])
 }
 
 /// The inbox's session in this terminal (`run`): what `setup` ends with, what the program
@@ -564,7 +606,10 @@ async fn command(args: &[String], secrets: EnvOrTerminal) -> Result<(), Failure>
             // Decision 015, 1: setup ends by opening the inbox here, with the secrets it
             // already has; nothing is asked again.
             println!("setup: done, inbox at {}", cli::inert_path(&dir));
-            run_session(&dir, mode, None, false, &mut answers).await?;
+            // The answers' secrets move into a provider that gives each once; the answers
+            // themselves are gone before the session starts (Decision 015, 2).
+            let mut secrets = answers.into_session_secrets();
+            run_session(&dir, mode, None, false, &mut secrets).await?;
         }
         // Decision 007: at the owner's terminal only; the listings read only.
         Invocation::RuleAdd => {
