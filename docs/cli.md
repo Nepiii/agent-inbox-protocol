@@ -128,12 +128,16 @@ ends by opening the inbox it made, in the same terminal.
   - `pair invite --text` prints a block from the line `AIP1-INVITE` to the line
     `AIP1-END`, and its code. Paste the whole block into your chat with the other person;
     read them the code on a call, never in the chat.
-  - The other person runs `pair accept --text` and pastes the block when asked. It must be
-    exactly one block: a line break or a space a chat app added inside it is fine, but
-    any other text before or after it, or a second block, refuses it, and nothing pasted
-    is kept to answer the next question. Then the code is compared exactly as for a file,
-    and the acceptance is printed as a block (`AIP1-ACCEPTANCE`), with its code, to paste
-    back the same way.
+  - The other person runs `pair accept --text` and pastes the block when asked. It is read
+    by the terminal's own paste marks (bracketed paste, which the program turns on for
+    that moment): it must arrive as one paste, and be exactly one block. A line break or a
+    space a chat app added inside it is fine, but any other text in the paste, or a second
+    block, refuses it; so does a block that was typed, or a terminal that does not mark
+    pastes (macOS Terminal, iTerm2 and most Linux terminals do), since there a paste
+    cannot be told from typing. Then the code is compared exactly as for a file, and the
+    answer to `[y/N]` must be typed: an answer that is itself pasted is refused, and
+    nothing is done. The acceptance is printed as a block (`AIP1-ACCEPTANCE`), with its
+    code, to paste back the same way.
   - The inviter runs `pair confirm --text` and pastes that block.
   - The block holds the same bytes a file would, so its code is the file's. `--text` is
     for a person at a terminal: not with `--json` or `--non-interactive`, and not with a

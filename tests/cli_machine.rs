@@ -1540,11 +1540,27 @@ fn pairing_by_pasted_blocks() {
     assert_ne!(r.code, 0, "{}", r.stdout);
     assert!(r.stderr.contains("pasted at a terminal"), "{}", r.stderr);
 
-    // Text pasted after the block: refused as a whole, and the "y" answers nothing.
+    // A terminal marks a paste (bracketed paste, which the program turns on).
+    let marked = |text: &str| format!("\x1b[200~{text}\x1b[201~");
+    // No marks: a terminal that does not mark pastes, or typing. Refused before any
+    // question: where a paste cannot be told from typing, nothing is accepted.
     let (screen, code) = pasting_on_terminal(
         &["--dir", &c, "pair", "accept", "--text"],
         &env_of(&sc),
-        &format!("{invite}\ny\n"),
+        &format!("{invite}\n"),
+        "y",
+    );
+    assert_ne!(code, 0, "{screen}");
+    assert!(
+        screen.contains("this terminal does not mark a paste"),
+        "{screen}"
+    );
+    assert!(!screen.contains("[y/N]"), "{screen}");
+    // Text pasted with the block: refused as a whole, and the "y" answers nothing.
+    let (screen, code) = pasting_on_terminal(
+        &["--dir", &c, "pair", "accept", "--text"],
+        &env_of(&sc),
+        &marked(&format!("{invite}\ny\n")),
         "y",
     );
     assert_ne!(code, 0, "{screen}");
@@ -1555,11 +1571,26 @@ fn pairing_by_pasted_blocks() {
     let (screen, code) = pasting_on_terminal(
         &["--dir", &c, "pair", "accept", "--text"],
         &env_of(&sc),
-        &format!("{invite}\n{invite}\n"),
+        &marked(&format!("{invite}\n{invite}\n")),
         "y",
     );
     assert_ne!(code, 0, "{screen}");
     assert!(!screen.contains("[y/N]"), "{screen}");
+    // The block, then an answer that is itself a paste: refused, whatever its timing
+    // (the helper sends it well after the question). Nothing is accepted.
+    let (screen, code) = pasting_on_terminal(
+        &["--dir", &c, "pair", "accept", "--text"],
+        &env_of(&sc),
+        &marked(&format!("{invite}\n")),
+        "\x1b[200~y\n\x1b[201~",
+    );
+    assert_ne!(code, 0, "{screen}");
+    assert!(screen.contains("[y/N]"), "{screen}");
+    assert!(
+        screen.contains("the answer was pasted, not typed"),
+        "{screen}"
+    );
+    assert!(!screen.contains("pair: accepted"), "{screen}");
 
     // Bob pastes it, wrapped as a chat app may (another width, line ends with \r\n);
     // the code he is shown is Alice's, and his yes accepts.
@@ -1576,7 +1607,7 @@ fn pairing_by_pasted_blocks() {
     let (screen, code) = pasting_on_terminal(
         &["--dir", &b, "pair", "accept", "--text"],
         &env_of(&sb),
-        &wrapped,
+        &marked(&wrapped),
         "y",
     );
     assert_eq!(code, 0, "{screen}");
@@ -1588,7 +1619,7 @@ fn pairing_by_pasted_blocks() {
     let (screen, code) = pasting_on_terminal(
         &["--dir", &a, "pair", "confirm", "--text"],
         &env_of(&sa),
-        &format!("{acceptance}\n"),
+        &marked(&format!("{acceptance}\n")),
         "y",
     );
     assert_eq!(code, 0, "{screen}");
@@ -1599,7 +1630,7 @@ fn pairing_by_pasted_blocks() {
     let (screen, code) = pasting_on_terminal(
         &["--dir", &c, "pair", "confirm", "--text"],
         &env_of(&sc),
-        &format!("{invite}\n"),
+        &marked(&format!("{invite}\n")),
         "y",
     );
     assert_ne!(code, 0, "{screen}");

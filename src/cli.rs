@@ -317,77 +317,192 @@ fn pasted_text(text: bool, mode: Mode, out: bool, file_in: bool) -> Result<bool,
     Ok(true)
 }
 
-/// Reads a pasted block (Decision 011, A) from `fd`, a terminal: everything up to the line
-/// `AIP1-END`, and then everything else that arrives until the input has been quiet for
-/// `quiet`, so that the whole paste is seen. It must be exactly one block of `kind`
-/// ([`crate::pairtext::decode`]): a second block or any text after it refuses it. What was
-/// read is never left for a later question: [`discard_pending_input`] runs after this.
+/// The marks a terminal puts around pasted text once bracketed paste is on.
+const PASTE_START: &[u8] = b"\x1b[200~";
+const PASTE_END: &[u8] = b"\x1b[201~";
+
+/// The terminal at `fd` set so that a paste can be told from typing: bracketed paste on
+/// (the terminal marks every paste with [`PASTE_START`] and [`PASTE_END`]), input taken as
+/// it comes and not echoed. Everything is put back when this is dropped.
 #[cfg(unix)]
-pub fn read_pasted_block(
-    kind: crate::pairfile::Kind,
+struct PasteMode {
     fd: std::os::fd::RawFd,
-    quiet: std::time::Duration,
-) -> Result<Vec<u8>, Failure> {
-    let refused = |why: String| {
-        Failure::refused(format!("that is not an {} block: {why}", kind.word()))
-            .code("pairing-file-invalid")
-    };
-    let mut text: Vec<u8> = Vec::new();
-    let mut chunk = [0u8; 4096];
-    let read = |chunk: &mut [u8]| -> std::io::Result<usize> {
+    saved: libc::termios,
+    tty: std::fs::File,
+}
+
+#[cfg(unix)]
+impl PasteMode {
+    fn enter(fd: std::os::fd::RawFd) -> Result<Self, Failure> {
+        let not_terminal =
+            || Failure::refused("a pasted block is read from a terminal only; nothing was done");
+        let tty = std::fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/tty")
+            .map_err(|_| not_terminal())?;
+        // SAFETY: tcgetattr writes one termios into the zeroed value on success.
+        let mut saved: libc::termios = unsafe { std::mem::zeroed() };
+        if unsafe { libc::tcgetattr(fd, &mut saved) } != 0 {
+            return Err(not_terminal());
+        }
+        let mut raw = saved;
+        raw.c_lflag &= !(libc::ICANON | libc::ECHO);
+        raw.c_cc[libc::VMIN] = 1;
+        raw.c_cc[libc::VTIME] = 0;
+        // SAFETY: a valid termios for a descriptor tcgetattr accepted.
+        if unsafe { libc::tcsetattr(fd, libc::TCSANOW, &raw) } != 0 {
+            return Err(not_terminal());
+        }
+        let mode = Self { fd, saved, tty };
+        (&mode.tty)
+            .write_all(b"\x1b[?2004h")
+            .and_then(|()| (&mode.tty).flush())
+            .map_err(|_| not_terminal())?;
+        Ok(mode)
+    }
+
+    fn read(&self, chunk: &mut [u8]) -> std::io::Result<usize> {
         // SAFETY: `chunk` is a valid, writable buffer of its length.
-        let n = unsafe { libc::read(fd, chunk.as_mut_ptr().cast(), chunk.len()) };
+        let n = unsafe { libc::read(self.fd, chunk.as_mut_ptr().cast(), chunk.len()) };
         if n < 0 {
             Err(std::io::Error::last_os_error())
         } else {
             Ok(n as usize)
         }
-    };
-    let ended = |text: &[u8]| {
-        String::from_utf8_lossy(text)
-            .split(['\n', '\r'])
-            .any(crate::pairtext::is_end)
-    };
-    // Up to the end line (or the end of input).
-    while !ended(&text) {
-        let n = read(&mut chunk).map_err(|e| refused(format!("it could not be read ({e})")))?;
-        if n == 0 {
-            break;
-        }
-        text.extend_from_slice(&chunk[..n]);
-        if text.len() > crate::pairtext::MAX_TEXT {
-            return Err(refused(format!(
-                "it is longer than {} bytes",
-                crate::pairtext::MAX_TEXT
-            )));
+    }
+}
+
+#[cfg(unix)]
+impl Drop for PasteMode {
+    fn drop(&mut self) {
+        let _ = (&self.tty).write_all(b"\x1b[?2004l");
+        let _ = (&self.tty).flush();
+        // SAFETY: the termios tcgetattr gave for this descriptor.
+        unsafe {
+            libc::tcsetattr(self.fd, libc::TCSANOW, &self.saved);
         }
     }
-    // Then the rest of the paste, until the input is quiet.
-    loop {
-        let mut poll = libc::pollfd {
-            fd,
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        let wait = i32::try_from(quiet.as_millis()).unwrap_or(i32::MAX);
-        // SAFETY: one valid pollfd.
-        let ready = unsafe { libc::poll(&mut poll, 1, wait) };
-        if ready <= 0 || poll.revents & libc::POLLIN == 0 {
-            break;
+}
+
+fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+/// Reads a pasted block (Decision 011, A) from `fd`, a terminal, by the terminal's own
+/// paste marks: it must arrive as one paste, between [`PASTE_START`] and [`PASTE_END`],
+/// and be exactly one block of `kind`. Anything typed before the paste, anything after
+/// its end mark, and input with no marks (a terminal that does not mark pastes) refuse it:
+/// where a paste cannot be told from typing, nothing is accepted. The read is bounded as
+/// it goes. Afterwards, the terminal's waiting input is discarded.
+#[cfg(unix)]
+pub fn read_bracketed_block(
+    kind: crate::pairfile::Kind,
+    fd: std::os::fd::RawFd,
+) -> Result<Vec<u8>, Failure> {
+    let refused = |why: String| {
+        Failure::refused(format!("that is not an {} block: {why}", kind.word()))
+            .code("pairing-file-invalid")
+    };
+    let read = {
+        let mode = PasteMode::enter(fd)?;
+        let mut got: Vec<u8> = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            let n = mode
+                .read(&mut chunk)
+                .map_err(|e| refused(format!("it could not be read ({e})")))?;
+            if n == 0 {
+                break Err(refused("the input ended".into()));
+            }
+            got.extend_from_slice(&chunk[..n]);
+            // Line ends typed before the paste are let through; nothing else is.
+            let start = got
+                .iter()
+                .position(|b| !matches!(b, b'\r' | b'\n'))
+                .unwrap_or(got.len());
+            let head = &got[start..];
+            let seen = head.len().min(PASTE_START.len());
+            if head[..seen] != PASTE_START[..seen] {
+                break Err(if head.first() == Some(&0x04) {
+                    refused("nothing was pasted".into())
+                } else {
+                    refused("it was typed, or this terminal does not mark a paste: paste the whole block at once, in a terminal that marks pastes (macOS Terminal, iTerm2 and most Linux terminals do)".into())
+                });
+            }
+            if got.len() > crate::pairtext::MAX_TEXT + 64 {
+                break Err(refused(format!(
+                    "it is longer than {} bytes",
+                    crate::pairtext::MAX_TEXT
+                )));
+            }
+            if head.len() < PASTE_START.len() {
+                continue;
+            }
+            let inner = &head[PASTE_START.len()..];
+            let Some(end) = find(inner, PASTE_END) else {
+                continue;
+            };
+            if find(&inner[..end], PASTE_START).is_some() {
+                break Err(refused("it holds more than one paste".into()));
+            }
+            if !inner[end + PASTE_END.len()..].is_empty() {
+                break Err(refused("something came after the paste".into()));
+            }
+            break crate::pairtext::decode(kind, &inner[..end]).map_err(refused);
         }
-        let n = read(&mut chunk).map_err(|e| refused(format!("it could not be read ({e})")))?;
-        if n == 0 {
-            break;
+    };
+    discard_pending_input(fd);
+    read
+}
+
+/// The answer to a question about a pasted block's code, typed at `fd`, a terminal: one
+/// line, echoed as it is typed. An answer with any pasted part (or any escape sequence) is
+/// refused, however it is timed: only typing answers. Afterwards, the terminal's waiting
+/// input is discarded.
+#[cfg(unix)]
+pub fn read_typed_answer(fd: std::os::fd::RawFd) -> Result<String, Failure> {
+    let pasted = || {
+        Failure::refused(
+            "the answer was pasted, not typed, so nothing was done: type the answer yourself",
+        )
+        .code("code-mismatch")
+    };
+    let read = {
+        let mode = PasteMode::enter(fd)?;
+        let mut line: Vec<u8> = Vec::new();
+        let mut escaped = false;
+        let mut byte = [0u8; 1];
+        loop {
+            match mode.read(&mut byte) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+            match byte[0] {
+                b'\r' | b'\n' => break,
+                0x1b => escaped = true,
+                0x04 => break,
+                0x7f | 0x08 => {
+                    if line.pop().is_some() {
+                        let _ = (&mode.tty).write_all(b"\x08 \x08");
+                    }
+                }
+                b if line.len() < 64 && (b.is_ascii_graphic() || b == b' ') => {
+                    line.push(b);
+                    let _ = (&mode.tty).write_all(&[b]);
+                }
+                _ => {}
+            }
+            let _ = (&mode.tty).flush();
         }
-        text.extend_from_slice(&chunk[..n]);
-        if text.len() > crate::pairtext::MAX_TEXT {
-            return Err(refused(format!(
-                "it is longer than {} bytes",
-                crate::pairtext::MAX_TEXT
-            )));
+        let _ = (&mode.tty).write_all(b"\n");
+        if escaped {
+            Err(pasted())
+        } else {
+            Ok(String::from_utf8_lossy(&line).trim().to_owned())
         }
-    }
-    crate::pairtext::decode(kind, &text).map_err(refused)
+    };
+    discard_pending_input(fd);
+    read
 }
 
 /// Discards whatever input is waiting on `fd` and on the owner's terminal, so that nothing
@@ -2810,6 +2925,23 @@ pub fn check_pairing(
         ))
         .code("code-mismatch")),
         (false, PairCheck::TrustChannel) => Ok(PairBasis::TrustedChannel),
+    }
+}
+
+/// Asks about a pasted block's code on the terminal it was pasted at: writes `text`, then
+/// reads the answer with [`read_typed_answer`]. A pasted answer is said to be refused, and
+/// counts as no.
+#[cfg(unix)]
+pub fn ask_typed_on_terminal(text: &str) -> std::io::Result<String> {
+    let tty = std::fs::OpenOptions::new().write(true).open("/dev/tty")?;
+    (&tty).write_all(text.as_bytes())?;
+    (&tty).flush()?;
+    match read_typed_answer(0) {
+        Ok(answer) => Ok(answer),
+        Err(Failure(why, ..)) => {
+            (&tty).write_all(format!("{why}\n").as_bytes())?;
+            Ok(String::new())
+        }
     }
 }
 

@@ -310,9 +310,7 @@ fn pasted_block(kind: Kind) -> Result<Vec<u8>, Failure> {
         "Paste the {} block, from the line {header} to the line AIP1-END:",
         kind.word()
     );
-    let read = cli::read_pasted_block(kind, 0, std::time::Duration::from_millis(500));
-    cli::discard_pending_input(0);
-    read
+    cli::read_bracketed_block(kind, 0)
 }
 
 async fn command(args: &[String], secrets: EnvOrTerminal) -> Result<(), Failure> {
@@ -460,8 +458,13 @@ async fn command(args: &[String], secrets: EnvOrTerminal) -> Result<(), Failure>
             };
             let invite = pairfile::parse_invite(&bytes)
                 .ok_or_else(|| Failure::refused("that is not an invite"))?;
-            let basis =
-                cli::check_pairing(Kind::Invite, &bytes, check, mode, &mut cli::ask_on_terminal)?;
+            // A pasted block's code is answered by typing only (Decision 011, A).
+            let ask: &mut dyn FnMut(&str) -> std::io::Result<String> = if text {
+                &mut cli::ask_typed_on_terminal
+            } else {
+                &mut cli::ask_on_terminal
+            };
+            let basis = cli::check_pairing(Kind::Invite, &bytes, check, mode, ask)?;
             // A file given in, a file out: by default acceptance.aip next to where the
             // command is run. Its place is taken now, after the comparison and before
             // anything changes state: a destination that cannot be written stops the
@@ -558,13 +561,12 @@ async fn command(args: &[String], secrets: EnvOrTerminal) -> Result<(), Failure>
             };
             let acceptance = pairfile::parse_acceptance(&bytes)
                 .ok_or_else(|| Failure::refused("that is not an acceptance"))?;
-            let basis = cli::check_pairing(
-                Kind::Acceptance,
-                &bytes,
-                check,
-                mode,
-                &mut cli::ask_on_terminal,
-            )?;
+            let ask: &mut dyn FnMut(&str) -> std::io::Result<String> = if text {
+                &mut cli::ask_typed_on_terminal
+            } else {
+                &mut cli::ask_on_terminal
+            };
+            let basis = cli::check_pairing(Kind::Acceptance, &bytes, check, mode, ask)?;
             let pairing = cli::pair_confirm(&dir, &acceptance, &mut secrets).await?;
             if mode.json {
                 json(serde_json::json!({ "pairing": pairing.to_string(), "basis": basis.word() }));
