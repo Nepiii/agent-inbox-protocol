@@ -18,7 +18,8 @@ report of the 2026-12-06 pilot (#48) on the [limits page](../guide/limits.md).
 2. **The pilot relay's decision is merged** ([Decision 006](../decisions/006-public-pilot-relay.md),
    #178), with its launch gates.
 3. **The release:** v0.1.1 or later (done): it carries invitations and the fix for #214, so an
-   invitation is not lost to a retried `init`.
+   invitation is not lost to a retried `init`. The messenger check (§4, step 5) needs a release
+   with `--text` (#229).
 4. **The owner** chooses who is invited (two to four people, each with a computer of their own:
    a Mac with Apple silicon, or Linux) and creates the round's fresh server.
 
@@ -73,12 +74,15 @@ python3 -I scripts/install-release.py <tag> "$C"
 ```
 
 If it says "install: done", follow steps 1 (its check) and 3 to 7 of
-https://agentinboxprotocol.com/docs/start/ ; skip step 2 (no tunnel). In step 3, `setup` asks:
+https://agentinboxprotocol.com/docs/start/ ; skip step 2 (no tunnel). In step 3, `setup` asks,
+in this order:
+- Where should your inbox keep its files? press Enter
 - Relay address: https://relay.agentinboxprotocol.com
-- Your name on the relay: a short made-up name
-- then your inbox's passphrase and your relay password (new, for this pilot only)
-- then "Invitation from the relay's operator (not shown)": paste the invitation I send you
-  in a separate message. It works once.
+- Your name on the relay: a short made-up name (if it is taken, it asks again)
+- a passphrase for your inbox's keys, twice, then a password for your relay account (new ones,
+  for this pilot only)
+- then, after "Creating your account and your keys", "Invitation from the relay's operator
+  (not shown)": paste the invitation I send you in a separate message. It works once.
 You pair with <the other person's first name>; call them to compare the codes.
 At each step the page says which line shows it worked; otherwise, send me the last lines.
 ````
@@ -96,9 +100,12 @@ Each pair, with made-up content:
    for approval; a question with no rule is refused.
 4. **Three questions** (guide step 7): one answered automatically, one held and approved, one
    refused.
-5. **A messenger check** (Decision 011 A, build-protocol's ten-minute steps), once a build with
-   `--text` exists: the code accepted the same on both sides is a pass; a refusal's reason is a
-   fail.
+5. **A messenger check** (Decision 011 A, build-protocol's ten-minute steps): pairing material
+   passed as text through the person's own messenger. A pass is: accepted, and the code shown on
+   the second machine equals the one printed on the first; a refusal's reason is a fail. It needs
+   `--text` (#229), which v0.1.1 does not have: the check runs only if the round installs a
+   release with #229, or, for this step alone, a build of the program from `main` after #229.
+   With `--text`, it can take the place of step 2's pairing by files.
 6. **A clean stop**: each person types `quit`; the operator runs `stop`, and the relay refuses
    new connections.
 
