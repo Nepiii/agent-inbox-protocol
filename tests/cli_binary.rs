@@ -1432,16 +1432,10 @@ fn status_reports_the_inbox_without_secrets_or_changes() {
     assert!(err.contains("no inbox at"), "{err}");
 }
 
-/// `setup` through the program, on a terminal, against a real relay (Decision 002,
-/// section 2): every question is answered as a person would, the inbox is made, the
-/// last lines say so and give the next step, and `status` then shows the new inbox with
-/// its relay answering. A second setup on the same folder touches nothing.
-#[test]
-fn setup_makes_an_inbox_by_asking() {
-    let root = scratch("cli-setup");
-    let relay = DevRelay::start(&format!("t-{}-setup", std::process::id()));
-    let inbox = root.join("carol inbox");
-    let name = format!("carol{}", std::process::id());
+/// Runs `setup` on a pseudo-terminal in `root`, with no home folder: each pair is a piece
+/// of a question and the line typed when the screen shows it (`^D` ends the input).
+/// Returns what the screen showed, and `EXIT <code>` on a last line.
+fn setup_on_a_terminal(root: &Path, pairs: &[&str]) -> String {
     let helper = r#"
 import os, pty, select, sys, time
 program, pairs = sys.argv[1], sys.argv[2:]
@@ -1492,23 +1486,34 @@ else:
 sys.stdout.write(seen.decode("utf-8", "replace"))
 sys.stdout.write("\nEXIT %d\n" % code)
 "#;
-    let run_setup = |pairs: &[&str]| {
-        let mut args = vec![
-            "-I".to_owned(),
-            "-c".to_owned(),
-            helper.to_owned(),
-            env!("CARGO_BIN_EXE_agent-inbox").to_owned(),
-        ];
-        args.extend(pairs.iter().map(|p| (*p).to_owned()));
-        let out = Command::new("python3")
-            .args(&args)
-            .current_dir(&root)
-            .env_remove("AGENT_INBOX_STORE_PASSPHRASE")
-            .env_remove("AGENT_INBOX_ACCOUNT_PASSWORD")
-            .output()
-            .unwrap();
-        String::from_utf8_lossy(&out.stdout).into_owned()
-    };
+    let mut args = vec![
+        "-I".to_owned(),
+        "-c".to_owned(),
+        helper.to_owned(),
+        env!("CARGO_BIN_EXE_agent-inbox").to_owned(),
+    ];
+    args.extend(pairs.iter().map(|p| (*p).to_owned()));
+    let out = Command::new("python3")
+        .args(&args)
+        .current_dir(root)
+        .env_remove("AGENT_INBOX_STORE_PASSPHRASE")
+        .env_remove("AGENT_INBOX_ACCOUNT_PASSWORD")
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+/// `setup` through the program, on a terminal, against a real relay (Decision 002,
+/// section 2): every question is answered as a person would, the inbox is made, the
+/// last lines say so and give the next step, and `status` then shows the new inbox with
+/// its relay answering. A second setup on the same folder touches nothing.
+#[test]
+fn setup_makes_an_inbox_by_asking() {
+    let root = scratch("cli-setup");
+    let relay = DevRelay::start(&format!("t-{}-setup", std::process::id()));
+    let inbox = root.join("carol inbox");
+    let name = format!("carol{}", std::process::id());
+    let run_setup = |pairs: &[&str]| setup_on_a_terminal(&root, pairs);
     let folder = inbox.to_str().unwrap();
     let screen = run_setup(&[
         "keep its files?",
@@ -1586,6 +1591,97 @@ sys.stdout.write("\nEXIT %d\n" % code)
     assert!(screen.contains("EXIT 1"), "{screen}");
     assert!(screen.contains("an inbox exists at"), "{screen}");
     assert_eq!(std::fs::read(inbox.join("config.json")).unwrap(), config);
+    relay.stop();
+}
+
+/// Decision 009, 2b, through the program at a terminal: `setup` on a name that is taken.
+/// A person who says it is not their inbox's account is asked for another name. One who
+/// says it is gets an inbox from that account: setup says what that does, asks for the
+/// account's full Matrix ID and its own password, logs in to exactly that account on a
+/// new random device and makes the inbox. The account was made beforehand by a helper
+/// standing in for the relay's operator.
+#[test]
+fn setup_logs_in_to_an_account_made_for_the_inbox() {
+    let root = scratch("cli-setup-existing");
+    let relay = DevRelay::start(&format!("t-{}-setupex", std::process::id()));
+    let inbox = root.join("dana inbox");
+    let name = format!("dana{}", std::process::id());
+    let password = "synthetic account password";
+    let user_id = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(common::register_without_device(&relay.url, &name, password));
+    let folder = inbox.to_str().unwrap();
+    let question = "That name is taken on this relay. Is it an account made for this inbox";
+    let screen = setup_on_a_terminal(
+        &root,
+        &[
+            "keep its files?",
+            folder,
+            "Relay address",
+            &relay.url,
+            "name on the relay",
+            &name,
+            // Not theirs: another name is asked for. The same name again, and a yes.
+            question,
+            "n",
+            "name on the relay",
+            &name,
+            question,
+            "y",
+            // Its full ID is asked for until it is one: the bare name is not.
+            "Its full Matrix ID",
+            &name,
+            "Its full Matrix ID",
+            &user_id,
+            "Passphrase for",
+            "synthetic setup passphrase",
+            "Again, to check",
+            "synthetic setup passphrase",
+            "Password of that account",
+            password,
+        ],
+    );
+    assert!(screen.contains("EXIT 0"), "{screen}");
+    assert!(screen.contains("Then choose another name."), "{screen}");
+    assert_eq!(
+        screen.matches("That is not the full Matrix ID of").count(),
+        1,
+        "{screen}"
+    );
+    assert_eq!(
+        screen
+            .matches("adds a device to it and publishes its identity")
+            .count(),
+        1,
+        "{screen}"
+    );
+    assert!(
+        screen.contains("Logging in to your account and making your keys"),
+        "{screen}"
+    );
+    assert!(
+        !screen.contains("a new one, for this relay only")
+            && !screen.contains("Creating your account"),
+        "{screen}"
+    );
+    assert!(
+        screen.contains(&format!("setup: done, inbox at {folder}")),
+        "{screen}"
+    );
+    assert!(
+        !screen.contains("synthetic setup pass") && !screen.contains(password),
+        "a secret was shown: {screen}"
+    );
+    let config: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(inbox.join("config.json")).unwrap()).unwrap();
+    assert_eq!(config["userId"], user_id.as_str(), "{config}");
+    let device = config["deviceId"].as_str().unwrap();
+    assert!(
+        device.starts_with("AGENTINBOX-") && device.len() == 37,
+        "{config}"
+    );
     relay.stop();
 }
 
