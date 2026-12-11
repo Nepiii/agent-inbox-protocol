@@ -1178,7 +1178,8 @@ fn an_existing_account_is_used_only_when_it_is_the_inboxs_alone() {
         ("AGENT_INBOX_STORE_PASSPHRASE", s[0].1.as_str()),
         ("AGENT_INBOX_ACCOUNT_PASSWORD", used.password.as_str()),
     ];
-    let r = init_existing(&dir("existing-used"), relay, &used.user_id, &used_env, &[]);
+    let used_folder = dir("existing-used");
+    let r = init_existing(&used_folder, relay, &used.user_id, &used_env, &[]);
     assert_eq!(r.code, 1, "{}", r.stderr);
     let error = json_error(&r);
     assert_eq!(error["code"], "account-in-use", "{error}");
@@ -1202,6 +1203,22 @@ fn an_existing_account_is_used_only_when_it_is_the_inboxs_alone() {
         keys["master_keys"].get(used.user_id.as_str()).is_none(),
         "{keys}"
     );
+
+    // #214's form for an existing account: once the operator removes that other device,
+    // init run again in the folder of the refused attempt (its lock and an empty crypto/)
+    // makes the inbox there.
+    let mut left: Vec<String> = std::fs::read_dir(&used_folder)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    left.sort();
+    assert_eq!(left, ["agent.lock", "crypto"]);
+    wait(logout_all(relay, &used.token));
+    let r = init_existing(&used_folder, relay, &used.user_id, &used_env, &[]);
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    let made: Value = serde_json::from_str(r.stdout.trim()).unwrap();
+    assert_eq!(made["userId"], used.user_id.as_str(), "{made}");
+    assert!(Path::new(&used_folder).join("config.json").exists());
 
     // A wrong password: refused by the relay, nothing changed. Without --json the program
     // first says, once, what an existing account means; with --json it does not.
