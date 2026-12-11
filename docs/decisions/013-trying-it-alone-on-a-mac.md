@@ -113,8 +113,8 @@ For the person:
 - **What the person does:** run one command of the program itself; nothing to download or
   install beyond the program.
 - **What it guarantees:** a stand-in that answers the calls the program makes, checked
-  against the real relay by the shared test suite. It is not the relay, and something that
-  works with it is not shown to work with a real one.
+  against the real relay by the shared test suite, for what that suite exercises. It is not
+  the relay, and something that works with it is not shown to work with a real one.
 - **Isolation:** inside the program, on loopback only; it makes no outbound connection
   because it has none to make.
 
