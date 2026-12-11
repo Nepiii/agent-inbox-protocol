@@ -32,10 +32,10 @@ each reviewed revision (#17: run 46247828166; #21: run 46249057633; #23: run
 [pilot acceptance on issue #7](https://github.com/Nepiii/agent-inbox-protocol/issues/7#issuecomment-7254958446);
 [decision 001](../decisions/001-transport.md) status line; [roadmap](../ROADMAP.md).
 
-## Known issues
+## Fixed in v0.1.1
 
-None open. 0.1.0's ([#214](https://github.com/Nepiii/agent-inbox-protocol/issues/214)), `init` run again in the folder a failed `init` left
-registering the account without making an inbox, is fixed in v0.1.1.
+0.1.0's known issue ([#214](https://github.com/Nepiii/agent-inbox-protocol/issues/214)), `init` run again in the folder a failed `init`
+left registering the account without making an inbox, is fixed in v0.1.1.
 
 ## What 0.1 is limited to
 
