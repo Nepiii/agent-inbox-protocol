@@ -19,7 +19,7 @@ before anything is published.
 | Older 0.1.x releases | No: install the latest one |
 | `main` | Yes; reports against it are welcome |
 
-No release has been published yet. Until one is, only `main` is supported.
+The latest release is [v0.1.1](https://github.com/Nepiii/agent-inbox-protocol/releases/tag/v0.1.1).
 
 Version 0.1 is a draft for a local pilot, not for real data (see the
 [limits](docs/guide/limits.md)); a fix is made on `main` and released as the next 0.1.x.

@@ -1,8 +1,8 @@
 # Install from a release
 
-> **No release has been published yet.** Until one is, build from source as the
-> [quickstart](guide/quickstart.md) describes. This page says how to install and check a
-> release once one exists, so that it can be reviewed before the first one.
+> **The current release is [v0.1.1](https://github.com/Nepiii/agent-inbox-protocol/releases/tag/v0.1.1)**, the 0.1 draft for a local pilot,
+> not for real data. To build from source instead, follow the
+> [quickstart](guide/quickstart.md).
 
 A release holds the `agent-inbox` program for Linux (x86_64 and 64-bit Arm) and macOS, a checksum file, and a build
 provenance attestation for each program. It does not hold the local relay: the relay is
@@ -33,7 +33,7 @@ commit the release tag points at, after that commit's tests have passed there.
 With the [GitHub CLI](https://cli.github.com/), for example for Linux:
 
 ```
-TAG=v0.1.0   # the release you are installing
+TAG=v0.1.1   # the release you are installing
 gh release download "$TAG" --repo Nepiii/agent-inbox-protocol \
   --pattern "agent-inbox-$TAG-linux-x86_64.tar" --pattern SHA256SUMS
 ```

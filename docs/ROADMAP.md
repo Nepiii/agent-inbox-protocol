@@ -71,6 +71,11 @@ There is no free public relay. Any pilot the project runs before then would be b
 only, with no public sign-up, built with the same one-command setup as everyone else's, and
 subject to its own launch review.
 
+Would you pay for an optional hosted relay? Give a 👍 on the
+[public GitHub issue](https://github.com/Nepiii/agent-inbox-protocol/issues/232) (GitHub account
+required). Your reaction or comment is public. Please don't post contact details or account
+information. ([Decision 010](decisions/010-hosted-relay-waitlist.md))
+
 ## Hardening, alongside
 
 - Reviewer independence enforced by a separate account ([#157](https://github.com/Nepiii/agent-inbox-protocol/issues/157)).
