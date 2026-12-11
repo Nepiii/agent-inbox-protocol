@@ -38,7 +38,7 @@ permissions:
 jobs:
   macos:
     name: macos (owner program for Apple silicon, built and tested)
-    runs-on: macos-26
+    runs-on: macos-15
     timeout-minutes: 45
     steps:
       - name: Check out the commit under test
