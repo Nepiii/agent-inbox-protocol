@@ -1,8 +1,7 @@
 # Decision 012: a macOS job that gets no runner
 
 Status: proposed, 2026-12-10, for review-security's view and the Product Lead's choice.
-Issue: #217. Number to be confirmed (010 is the waitlist note, #222; 011 is pairing in one
-sitting, #175).
+Issue: #217.
 
 ## What happened
 
@@ -105,6 +104,11 @@ Under "The tag and the draft", step 6:
 > today.
 
 ## Done (from #217)
+
+The trial must show first that a re-run requested with the built-in token starts at all:
+GitHub's documentation does not say. Until a run's next attempt is seen to start from the
+retry's request, nothing else about the retry counts as shown. If it does not start, the
+retry cannot work this way, and the choice comes back here.
 
 - The choice is written in `docs/release-procedure.md`.
 - A pull request's macOS job that got no runner was retried without a person: the
