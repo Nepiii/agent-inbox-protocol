@@ -70,7 +70,7 @@ The protocol, the program and the relay software are free. Today, the relay is o
 a test, reached through an SSH tunnel as in [two machines](/docs/two-machines/), or one that
 someone runs with a real certificate, reached over HTTPS. A relay of your own in one command is
 coming in 0.2. A relay run for you, for a fee, may come later. Would you pay for an optional hosted relay? Give
-a 👍 on the [public GitHub issue](https://github.com/Nepiii/agent-inbox-protocol/issues/TODO(release): the waitlist issue's number)
+a 👍 on the [public GitHub issue](https://github.com/Nepiii/agent-inbox-protocol/issues/232)
 (GitHub account required). Your reaction or comment is public. Please don't post contact
 details or account information.
 
