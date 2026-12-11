@@ -1950,3 +1950,109 @@ fn the_program_alone_opens_the_default_inbox_or_starts_setup() {
     assert!(String::from_utf8_lossy(&help.stdout).contains("pair invite"));
     relay.stop();
 }
+
+/// The block printed after `from` that starts with `header`, up to its AIP1-END line, as
+/// the lines a person copies; and the 25-digit code printed after it.
+fn block_and_code(r: &Running, from: usize, header: &str) -> (Vec<String>, String, usize) {
+    // The marker lines exactly: the instructions around the block name them too.
+    r.wait_for(from, "aloud");
+    let start = r.seen(from, |l| l.trim() == header).expect("no block header");
+    let end = r.seen(start, |l| l.trim() == "AIP1-END").expect("no block end");
+    let text = r.text();
+    let lines: Vec<&str> = text.lines().collect();
+    let block: Vec<String> = lines[start - 1..end]
+        .iter()
+        .map(|l| l.trim().to_owned())
+        .collect();
+    let at = r
+        .seen(end, |l| {
+            let digits: String = l.chars().filter(|c| !c.is_whitespace()).collect();
+            digits.len() == 25 && digits.chars().all(|c| c.is_ascii_digit())
+        })
+        .unwrap_or_else(|| {
+            r.wait_for(end, "aloud");
+            r.seen(end, |l| {
+                let d: String = l.chars().filter(|c| !c.is_whitespace()).collect();
+                d.len() == 25 && d.chars().all(|c| c.is_ascii_digit())
+            })
+            .expect("no code after the block")
+        });
+    let code = r.text().lines().nth(at - 1).unwrap().trim().to_owned();
+    (block, code, at)
+}
+
+/// Pastes `block` at the terminal, as a paste arrives: every line at once.
+fn paste(r: &mut Running, block: &[String]) {
+    for line in block {
+        r.type_line(line);
+    }
+}
+
+/// Decision 015, 1: two inboxes pair inside their open sessions, by pasted blocks, each
+/// code compared and confirmed, with no command run beside them; a line pasted with the
+/// block answers nothing; then a question is asked and answered in the same sessions.
+#[test]
+fn two_sessions_pair_by_pasted_blocks_and_ask() {
+    let root = scratch("cli-session-pair");
+    let relay = DevRelay::start(&format!("t-{}-sessionpair", std::process::id()));
+    let (alice, bob) = (Owner::new(&root, "alice"), Owner::new(&root, "bob"));
+    for (owner, name) in [(&alice, "alice"), (&bob, "bob")] {
+        owner.once(&["init", "--relay", &relay.url, "--user", name], "");
+    }
+    bob_records(&bob.dir, "pairing-0001");
+    let mut a = alice.run();
+    let mut at = a.wait_for(0, "agent-inbox is running.").1;
+    let mut b = bob.run();
+    let mut bt = b.wait_for(0, "agent-inbox is running.").1;
+
+    // Alice invites.
+    a.type_line("invite");
+    let (invite, invite_code, next) = block_and_code(&a, at, "AIP1-INVITE");
+    at = a.wait_for(next, "type:  confirm").1;
+
+    // Bob accepts: a stray line pasted after the block answers nothing; the code shown
+    // is the one Alice's inbox printed; only a typed y accepts.
+    b.type_line("accept");
+    bt = b.wait_for(bt, "Paste the block you were sent:").1;
+    let mut pasted = invite.clone();
+    pasted.push("y".to_owned());
+    paste(&mut b, &pasted);
+    bt = b
+        .wait_for(bt, "Text that came with the paste was ignored.")
+        .1;
+    assert!(b.text().contains(&invite_code), "{}", b.text());
+    std::thread::sleep(std::time::Duration::from_millis(700));
+    b.type_line("y");
+    let (acceptance, acceptance_code, next) = block_and_code(&b, bt, "AIP1-ACCEPTANCE");
+    bt = next;
+    assert!(
+        b.text().contains("Accepted as pairing-0001."),
+        "{}",
+        b.text()
+    );
+
+    // Alice confirms with the second code.
+    a.type_line("confirm");
+    at = a.wait_for(at, "Paste the block you were sent:").1;
+    paste(&mut a, &acceptance);
+    at = a.wait_for(at, "a second code").1;
+    assert!(a.text().contains(&acceptance_code), "{}", a.text());
+    std::thread::sleep(std::time::Duration::from_millis(700));
+    a.type_line("y");
+    at = a.wait_for(at, "Paired: pairing-0001.").1;
+
+    // The same sessions: Alice asks and gets Bob's answer.
+    at = until_active(&mut a, at, false);
+    a.type_line("ask pairing-0001 fact.lookup example-garden-app");
+    a.wait_for(at, "Your question (one line):");
+    a.type_line("When is the seed order due?");
+    let (_, next) = a.wait_for(at, "Asked as ");
+    a.wait_for(next, "from pairing-0001: answer");
+    let _ = bt;
+
+    for r in [&mut a, &mut b] {
+        r.type_line("quit");
+        r.wait_for(0, "Your inbox is closed.");
+    }
+    relay.stop();
+}
