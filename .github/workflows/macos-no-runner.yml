@@ -1,0 +1,196 @@
+name: macos-no-runner
+
+# Decision 012 (#217): when a run of the standalone macOS workflow (.github/workflows/macos.yml)
+# completes because its job got no runner from GitHub, say so, and, only when switched on,
+# ask GitHub to run its failed jobs again, at most twice per run.
+#
+# - It acts on runs of macos.yml only (checked by path and workflow ID, not by name), for pull
+#   requests from branches of this repository and for pushes to main. Not forks, not the
+#   release workflow, never a tag.
+# - "No runner" is a macOS job that is cancelled, with no runner (runner_id 0, no name) and no
+#   steps. That shows that no runner was given; it does not show who cancelled it: a person
+#   who cancels a job still waiting for a runner leaves the same signs. The Product Lead
+#   accepted that a retry may undo such a cancel, bounded at two (Decision 012).
+# - The decide job reads only (actions: read). The retry job, the only one with
+#   actions: write, runs only if decide found the run eligible AND the repository variable
+#   MACOS_NO_RUNNER_RETRY is exactly "on". Unset or any other value: report only, and no
+#   write token is made.
+# - No checkout, no third-party action, no artifact, no cache, no secret. Nothing from the
+#   triggering run (branch, title, any text) is put into a shell command: the scripts read
+#   it from the API, as data. The decision is tested by scripts/macos-no-runner-test.py,
+#   which runs the scripts below, taken from this file, against recorded synthetic answers.
+#
+# A workflow_run workflow always runs as it is on the default branch, so a pull request
+# cannot change what this one does.
+
+on:
+  workflow_run:
+    workflows: [macos]
+    types: [completed]
+
+permissions: {}
+
+concurrency:
+  group: macos-no-runner-${{ github.event.workflow_run.id }}
+  cancel-in-progress: false
+
+jobs:
+  decide:
+    name: decide (reads only)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: read
+    outputs:
+      eligible: ${{ steps.decide.outputs.eligible }}
+      run_id: ${{ steps.decide.outputs.run_id }}
+      attempt: ${{ steps.decide.outputs.attempt }}
+    steps:
+      - name: Decide from the run as the API shows it
+        id: decide
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          SWITCH: ${{ vars.MACOS_NO_RUNNER_RETRY }}
+        run: |
+          python3 -I - <<'POLICY'
+          import datetime, json, os, urllib.request
+
+          API = os.environ.get("GITHUB_API_URL", "https://api.github.com").rstrip("/")
+          REPO = os.environ["REPO"]
+          RUN_ID = os.environ["RUN_ID"]
+          WORKFLOW_FILE = ".github/workflows/macos.yml"
+          JOB_PREFIX = "macos ("
+          MAX_ATTEMPT = 2  # attempts 1 and 2 may be retried: at most two retries per run
+
+          def get(path):
+              request = urllib.request.Request(API + path, headers={
+                  "Authorization": "Bearer " + os.environ["GH_TOKEN"],
+                  "Accept": "application/vnd.github+json",
+                  "X-GitHub-Api-Version": "2022-11-28"})
+              with urllib.request.urlopen(request, timeout=30) as answer:
+                  return json.load(answer)
+
+          def seconds(job):
+              try:
+                  start = datetime.datetime.fromisoformat(job["started_at"].replace("Z", "+00:00"))
+                  end = datetime.datetime.fromisoformat(job["completed_at"].replace("Z", "+00:00"))
+                  return int((end - start).total_seconds())
+              except (KeyError, TypeError, ValueError, AttributeError):
+                  return None
+
+          def no_runner(job):
+              return (str(job.get("name", "")).startswith(JOB_PREFIX)
+                      and job.get("status") == "completed"
+                      and job.get("conclusion") == "cancelled"
+                      and job.get("runner_id") in (0, None)
+                      and not job.get("runner_name")
+                      and not job.get("steps"))
+
+          def decide():
+              if not RUN_ID.isdigit():
+                  return False, None, "the run ID is not a number"
+              workflow = get(f"/repos/{REPO}/actions/workflows/macos.yml")
+              run = get(f"/repos/{REPO}/actions/runs/{RUN_ID}")
+              attempt = run.get("run_attempt")
+              if (run.get("repository") or {}).get("full_name") != REPO:
+                  return False, attempt, "the run is not this repository's"
+              if (run.get("head_repository") or {}).get("full_name") != REPO:
+                  return False, attempt, "the run's code is not from a branch of this repository"
+              if str(run.get("path", "")).split("@")[0] != WORKFLOW_FILE or run.get("workflow_id") != workflow.get("id"):
+                  return False, attempt, "the run is not of " + WORKFLOW_FILE
+              event = run.get("event")
+              if event == "push":
+                  if run.get("head_branch") != "main":
+                      return False, attempt, "a push to a branch other than main"
+              elif event != "pull_request":
+                  return False, attempt, "an event other than a pull request or a push to main"
+              if run.get("status") != "completed" or run.get("conclusion") == "success":
+                  return False, attempt, "the run did not end without success"
+              if not isinstance(attempt, int) or not 1 <= attempt <= MAX_ATTEMPT:
+                  return False, attempt, f"attempt {attempt}: no retry after attempt {MAX_ATTEMPT + 1}"
+              jobs, page = [], 1
+              while True:
+                  body = get(f"/repos/{REPO}/actions/runs/{RUN_ID}/attempts/{attempt}/jobs?per_page=100&page={page}")
+                  batch = body.get("jobs") or []
+                  jobs += batch
+                  if not batch or len(jobs) >= int(body.get("total_count", 0)):
+                      break
+                  page += 1
+                  if page > 10:
+                      return False, attempt, "too many jobs"
+              lost = [j for j in jobs if no_runner(j)]
+              other = [j for j in jobs if j not in lost and j.get("conclusion") not in ("success", "skipped")]
+              if not lost:
+                  return False, attempt, "no macOS job without a runner"
+              if other:
+                  return False, attempt, "another job did not succeed: " + ", ".join(sorted(str(j.get("conclusion")) for j in other))
+              took = ", ".join(f"{seconds(j)} s" for j in lost)
+              return True, attempt, f"the macOS job got no runner (cancelled, no runner, no steps; {took} from start to end)"
+
+          eligible, attempt, why = decide()
+          switch = "on" if os.environ.get("SWITCH") == "on" else "off"
+          action = ("a retry is asked for" if switch == "on" else "a person should re-run its failed jobs") if eligible else "nothing to do"
+          line = f"run {RUN_ID}, attempt {attempt}: {why}; {action} (retry switch {switch})"
+          print(line)
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              out.write(f"eligible={'true' if eligible else 'false'}\n")
+              out.write(f"run_id={RUN_ID if RUN_ID.isdigit() else ''}\n")
+              out.write(f"attempt={attempt if isinstance(attempt, int) else ''}\n")
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as out:
+              out.write(line + "\n")
+          POLICY
+
+  retry:
+    name: retry (only when switched on)
+    needs: decide
+    if: needs.decide.outputs.eligible == 'true' && vars.MACOS_NO_RUNNER_RETRY == 'on'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - name: Read the run again, then ask once for its failed jobs to run again
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ needs.decide.outputs.run_id }}
+          ATTEMPT: ${{ needs.decide.outputs.attempt }}
+        run: |
+          python3 -I - <<'RETRY'
+          import json, os, sys, urllib.error, urllib.request
+
+          API = os.environ.get("GITHUB_API_URL", "https://api.github.com").rstrip("/")
+          REPO = os.environ["REPO"]
+          RUN_ID = os.environ["RUN_ID"]
+          ATTEMPT = os.environ["ATTEMPT"]
+          if not (RUN_ID.isdigit() and ATTEMPT.isdigit()):
+              sys.exit("no run or attempt to act on")
+
+          def call(method, path):
+              request = urllib.request.Request(API + path, method=method, headers={
+                  "Authorization": "Bearer " + os.environ["GH_TOKEN"],
+                  "Accept": "application/vnd.github+json",
+                  "X-GitHub-Api-Version": "2022-11-28"})
+              try:
+                  with urllib.request.urlopen(request, timeout=30) as answer:
+                      body = answer.read()
+                      return answer.status, json.loads(body) if body else None
+              except urllib.error.HTTPError as e:
+                  return e.code, None
+
+          # Just before the call: the run must still be completed, without success, at the
+          # attempt that was decided on. A person's re-run in between changes that.
+          status, run = call("GET", f"/repos/{REPO}/actions/runs/{RUN_ID}")
+          if status != 200 or not run:
+              sys.exit(f"run {RUN_ID}: could not be read again (HTTP {status}); nothing asked")
+          if run.get("status") != "completed" or run.get("conclusion") == "success" or str(run.get("run_attempt")) != ATTEMPT:
+              print(f"run {RUN_ID}: no longer attempt {ATTEMPT} completed without success; nothing asked")
+              sys.exit(0)
+          # One call, never repeated.
+          status, _ = call("POST", f"/repos/{REPO}/actions/runs/{RUN_ID}/rerun-failed-jobs")
+          print(f"run {RUN_ID}, attempt {ATTEMPT}: re-run of its failed jobs asked for (HTTP {status})")
+          if status != 201:
+              sys.exit(1)
+          RETRY
