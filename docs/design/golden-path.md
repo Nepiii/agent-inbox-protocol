@@ -111,14 +111,15 @@ Sees, one question at a time, and types the part after each colon:
 
 ```
 Your relay is the service that carries your sealed messages. Its operator gave you
-two things: the relay's address, and a relay invitation that works once.
+the relay's address and, for most relays, a relay invitation that works once.
 Relay address: https://relay.example.org
 A relay answered.
-Relay invitation (not shown as you paste it):
+Relay invitation (not shown as you paste it; press Return if you were given none):
 Your name on the relay: sam
 A passphrase for your inbox (not shown; you will need it each time you open your inbox):
 Again, to check:
 Creating your account and your keys…
+Unlocking your inbox also unlocks its relay account.
 Your inbox is ready and open in this window.
 Closing this window stops your inbox. To open it again:  agent-inbox
 
@@ -131,19 +132,27 @@ inbox>
 From here to the end, everything is typed at the `inbox>` prompt, in this one window.
 
 - **small change:** the first lines say what a relay is and what to have ready; the relay
-  invitation is asked before the name and the passphrase, not after them (build-protocol is
-  checking whether the relay allows that order); the folder is not asked (the suggested folder
-  is used, and `--dir` chooses another); `setup` ends by opening the inbox in the same
+  invitation is asked before the name and the passphrase, not after them. It is kept only in
+  memory and sent only if this relay's registration asks for one, since `setup` cannot know
+  that earlier. A relay that wanted one and got none stops `setup` with
+  `[invitation-refused] This relay needs a relay invitation. Ask its operator for one, then run setup again.`
+  The folder is not asked (the suggested folder is used, and `--dir` chooses another). If an
+  inbox is already there, `setup` makes nothing and says
+  `You already have an inbox here. Opening it.` before asking for its passphrase; `setup` ends by opening the inbox in the same
   terminal, where today a person opens a second terminal and runs `run`.
 - "Relay invitation" is always said in full, so that it is not taken for the contact's
   `invite` of step 3.
 - **small change, one login:** the inbox logs in once when it opens and stays open while the
   window is. Nothing typed at `inbox>` asks for a secret. `agent-inbox`, with nothing after it,
   opens the inbox again and asks for the passphrase once.
-- **new, not approved, one secret:** today a person makes two secrets, a passphrase and a
-  relay password. One passphrase to remember is a candidate, shown above; until it is reviewed
-  the flow keeps the second prompt. The requirement is one terminal and one authenticated owner
-  session, not a particular number of secrets.
+- **new, one secret, for a new account only:** today a person makes two secrets, a
+  passphrase and a relay password. Under Decision 015 as reviewed so far, when `setup` itself
+  registers the account, the program makes the relay password and keeps it inside the
+  encrypted inbox, so the person remembers one passphrase; the screen says so in one line:
+  `Unlocking your inbox also unlocks its relay account.` An inbox made from an existing
+  account still asks for that account's password each time and never keeps it, and inboxes
+  made before this are not changed. The requirement is one terminal and one authenticated
+  owner session, not a particular number of secrets.
 - `status` says which relay the inbox reaches and lists the contacts by name. `help` lists
   the commands of this page. `quit` closes the inbox and says:
   `Your inbox is closed. Nothing is answered until you open it again:  agent-inbox`
@@ -216,7 +225,7 @@ To let ana get answers from you:  fact add  then  allow ana
 To ask ana something:  ask ana your question
 ```
 
-A moment later, Ana's inbox shows:
+A little later, once Sam's inbox has joined (not at the same instant), Ana's inbox shows:
 
 ```
 * sam confirmed. You are paired with sam. They have no permission to receive an answer yet.
@@ -413,8 +422,7 @@ The lean path keeps each of these, and a change that weakens one is not "lean":
 Not mine to decide. Each belongs to build-protocol's design note and review-security's review,
 or to build-web for the install.
 
-1. **One secret** (step 2). What the relay password becomes, and what a person must still
-   remember.
+1. **One secret** (step 2). Its scope beyond a new account that `setup` registers.
 2. **Commands inside the open inbox** (steps 3 and 4). Today pairing, facts and rules are done
    with the inbox stopped. What changes when they are typed while it runs.
 3. **A detached background inbox**, later, not for this gate: it needs a separate channel for
