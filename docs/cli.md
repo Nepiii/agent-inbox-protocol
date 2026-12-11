@@ -11,8 +11,7 @@ Spec references: [protocol](spec/v0.1/protocol.md), [threat model](spec/v0.1/thr
 
 ```
 scripts/dev-relay.sh [--port <n>]                           # the local relay (see below)
-agent-inbox                                                 # opens the inbox in ~/agent-inbox, or starts setup if there is none
-agent-inbox setup                                           # a new inbox, asking one question at a time; it ends by opening it
+agent-inbox setup                                           # a new inbox, asking one question at a time
 agent-inbox --dir <directory> init --relay http://127.0.0.1:<port> --user <name> [--device <ID>]
 agent-inbox --dir <directory> init --relay https://<relay> --user <name> [--relay-ca <file> [--relay-ca-sha256 <64 hex digits>]]  # over HTTPS (below)
 agent-inbox --dir <directory> relay-ca replace <file> [--relay-ca-sha256 <64 hex digits>]  # a rotated pinned CA (below)
@@ -42,6 +41,9 @@ agent-inbox --dir <directory> templates                     # the templates, num
 agent-inbox --dir <directory> template remove <n>           # entry <n> of the listing
 agent-inbox bridge --socket <dir>/inbox.sock --owner-uid <n>  # for an AI agent (below)
 ```
+
+The program alone, `agent-inbox`, opens the inbox in `~/agent-inbox`, or starts `setup` if
+there is none there. `setup` ends by opening the inbox it made, in the same terminal.
 
 - `setup` is for a person setting up their first inbox. It asks one question at a time and
   checks each answer as it is given, asking again with the reason when one does not
