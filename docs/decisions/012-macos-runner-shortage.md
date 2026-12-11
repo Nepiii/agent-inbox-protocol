@@ -52,37 +52,66 @@ is what handles a shortage on any label.
 
 ### 2. An automatic, bounded retry inside the repository
 
-A small workflow, run by GitHub when a `macos` or `release` run completes
-(`workflow_run`):
+A small workflow, run by GitHub when a run of the standalone `macos` workflow completes
+(`workflow_run`, `completed`), as it is on the default branch.
 
-- **Permissions:** the built-in token with `actions: write` only. No secret, no checkout,
-  no code from the repository or from a pull request. A `workflow_run` workflow always
-  runs as it is on the default branch, so a pull request cannot change what it does.
-  `actions: write` is as wide for this token as for an App (option 3: it could also
-  cancel or delete runs, logs and artifacts, or disable workflows); here it exists only
-  inside that one job, for the job's duration, and the job makes only the call below.
-- **When it acts:** only if the run did not succeed, its attempt number is below 3, and
-  every job that did not succeed in its latest attempt is a macOS job with the shape
-  above (`cancelled`, `runner_id` 0, no steps). A job that ran and failed, or a run a
-  person cancelled after its job had a runner, is never retried.
-- **What it does:** one call, "re-run failed jobs" for that run
-  (`POST /repos/{owner}/{repo}/actions/runs/{run_id}/rerun-failed-jobs`). GitHub
-  re-runs the failed jobs and the jobs that depend on them, in the same run, on the same
-  commit.
-- **Bound:** at most two retries per run (attempts 2 and 3). After that, a person decides.
+**Scope at first:** runs of `.github/workflows/macos.yml` only, for pull requests from
+branches of this repository and for pushes to `main`. Not pull requests from forks. Not
+the `release` workflow: its dry runs may follow once this has shown itself on `macos`
+runs; its tag runs are not retried automatically (see below).
 
-The decision (which jobs, which attempt) would be a script with its own tests on recorded
-API answers, like the repository's other scripts.
+**Permissions and code:**
+
+- The built-in token, with `actions: write` in the one job that makes the call, and
+  nothing else. `actions: write` is as wide for this token as for an App (option 3: it
+  could also cancel or delete runs, logs and artifacts, or disable workflows); the code
+  path is narrow, the permission is not.
+- No checkout, no third-party action, no artifact, no cache, no secret. Nothing from the
+  pull request (branch name, title, any text) enters a shell command.
+- The policy is a short inline script in the workflow. Its decision is tested on
+  synthetic, recorded API answers, with the script taken from the workflow file itself.
+
+**What it checks, from the API, not from the event alone:**
+
+- the run belongs to this repository and to the workflow at the path
+  `.github/workflows/macos.yml` (its path and ID, not its display name);
+- its event is `pull_request` from a branch of this repository, or `push` to `main`;
+- its latest attempt is the one that completed, its attempt number is 1 or 2, and it did
+  not succeed;
+- all of the attempt's jobs (every page): at least one is the `macos` job with the
+  no-runner signature: `cancelled`, `runner_id` 0, no runner name, no steps. Any other
+  job that is not a success must be one that is expected to be skipped after it; any
+  other outcome means no retry;
+- the job's time between start and end is near 15 minutes, as corroboration only, not as
+  a hard bound (run 48629715272's attempt 1 was 901 seconds by its timestamps).
+
+**What it does:** it reads the run again just before the call, then makes one call,
+"re-run failed jobs" for that run
+(`POST /repos/{owner}/{repo}/actions/runs/{run_id}/rerun-failed-jobs`). No retry of the
+call itself. One retry workflow at a time per target run (concurrency on the run's ID).
+After attempt 3, a person decides.
+
+**What it cannot know:** the signature shows that no runner was given; it does not show
+that GitHub, rather than a person, cancelled the job. A person who cancels a job while it
+waits for a runner leaves the same signature. The endpoint names a run, not an attempt,
+so a person's own re-run at the same moment can race with it; the read just before the
+call narrows that, and does not close it. This rollout therefore needs one of two
+choices by the Product Lead:
+
+- **retry:** accept that a person's cancel of a queued job on these runs may be undone,
+  with a stop switch (a repository variable the workflow reads first; off means it only
+  reports); or
+- **report only:** the workflow says in its log and summary that the job got no runner
+  and that a person should re-run it, and re-runs nothing.
 
 One thing is not documented and must be shown, not assumed: GitHub's documentation says
 that events made with the built-in token start no new workflow run, and does not say
-whether a re-run requested with that token runs. The first trial answers it (see "Done").
+whether a re-run requested with that token runs. An accepted request (HTTP 201) is not
+that evidence; a next attempt that starts, and its job that gets a runner, is.
 
-**For the tag's run:** the same retry applies. A retried macOS job builds the same commit
-in the same run; `release` then runs as it would have, with its usual checks of each tar
-against the SHA-256 its build job printed. The macOS tar is not identical byte for byte
-from one build to the next (the draft of v0.1.0 already differed from its dry run), so
-the procedure already does not compare it with the dry run's.
+**For the tag's run:** no automatic retry. A retried build there would let the job that
+writes the draft and the attestation run, which is a different permission boundary. The
+tag's run keeps the manual retry in the same run, by a person.
 
 ### 3. Letting the seats' App re-run jobs
 
@@ -97,11 +126,10 @@ Proposed: no.
 
 Under "The tag and the draft", step 6:
 
-> If the run's macOS job got no runner (cancelled, with no runner and no steps), the
-> repository's retry starts it again, at most twice, in the same run. If it still has no
-> runner, nothing was released: anyone with the right re-runs the failed jobs of that same
-> run (no new tag, nothing to delete). A macOS job that ran and failed is a failure, as
-> today.
+> If the run's macOS job got no runner (cancelled, with no runner and no steps), nothing
+> was released: a person re-runs the failed jobs of that same run (no new tag, nothing to
+> delete). The repository's automatic retry does not act on tag runs. A macOS job that ran
+> and failed is a failure, as today.
 
 ## Done (from #217)
 
@@ -111,15 +139,27 @@ retry's request, nothing else about the retry counts as shown. If it does not st
 retry cannot work this way, and the choice comes back here.
 
 - The choice is written in `docs/release-procedure.md`.
-- A pull request's macOS job that got no runner was retried without a person: the
-  retry's own log shows the decision and the re-run, and the run's next attempt shows the
-  job with a runner.
+- On a `macos` run that is not a release (a pull request from this repository, or a push
+  to `main`), a job that got no runner was retried without a person, or, if the lead
+  chose report only, reported: the retry's log shows its decision and the target run's
+  ID and attempt; the run's next attempt is seen to start and its macOS job to get a
+  runner. If the promised second retry depends on the next completion reaching the
+  workflow, that is shown too, or the procedure keeps a person as the fallback.
 
-## Questions for review-security
+## review-security's view (2026-12-11, on 712a3c5f)
 
-1. Is `actions: write` for the built-in token, in a `workflow_run` workflow that runs no
-   repository code, acceptable for this?
-2. Should the retry also act on the tag's run, or only on pull requests and pushes to
-   `main`, leaving the tag's run to a person?
-3. Is "no runner" (`cancelled`, `runner_id` 0, no steps) narrow enough as the only case
-   retried?
+Taken into this version: the job-scoped built-in token in a default-branch `workflow_run`
+workflow, with no App grant; the narrow first scope (the `macos` workflow, this
+repository's pull requests and `main`); no automatic retry on tag runs; the signature as
+necessary, not sufficient, evidence; duration as corroboration only; expected skips
+allowed; latest attempt, every page of jobs, a read before the call, no blind retries,
+one per run, a stop after attempt 3; and the trial's evidence beyond an accepted request.
+`macos-15` is reasonable as its own label change if both builds still check the
+advertised minimum and the tests pass; that check reads the program's metadata, and is
+not a run on macOS 14.
+
+## For the Product Lead
+
+1. Retry with a stop switch, accepting that a person's cancel of a queued job may be
+   undone on these runs; or report only.
+2. The label change to `macos-15`, as its own change.
