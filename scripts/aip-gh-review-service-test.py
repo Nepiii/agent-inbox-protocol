@@ -13,6 +13,7 @@ import importlib.util
 import io
 import json
 import os
+import select
 import socket
 import sys
 import tempfile
@@ -80,6 +81,18 @@ threading.Thread(target=github.serve_forever, daemon=True).start()
 API = f"http://127.0.0.1:{github.server_address[1]}"
 
 
+def closed_by_the_service(c, within=5.0):
+    """Waits until the service has closed its end of `c`; what it sent can still be read."""
+    hung_up = select.POLLHUP | getattr(select, "POLLRDHUP", 0)
+    poller = select.poll()
+    poller.register(c, select.POLLIN | hung_up)
+    end = time.monotonic() + within
+    while time.monotonic() < end:
+        if any(events & hung_up for _, events in poller.poll(100)):
+            return True
+    return False
+
+
 class Service:
     """The service loop on a fresh socket."""
 
@@ -105,12 +118,22 @@ class Service:
         time.sleep(0.2)
         sys.stderr = self.saved
 
-    def ask(self, raw, read=True):
+    def ask(self, raw, read=True, late=False):
+        """One connection: sends `raw`, if any, and reads the answer. With `late`, the request
+        is sent only once the service has answered and closed: the order a loaded machine can
+        give the client of a connection that the service refuses without reading it."""
         c = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         c.settimeout(10)
         c.connect(self.path)
+        if late and not closed_by_the_service(c):
+            raise AssertionError("the service did not close the connection")
         if raw is not None:
-            c.sendall(raw)
+            try:
+                c.sendall(raw)
+            except (BrokenPipeError, ConnectionResetError):
+                # The service had answered and closed already: a connection over its bound is
+                # refused without being read. That is not the failure; the answer is read.
+                pass
         if not read:
             return c
         with c:
@@ -195,13 +218,31 @@ class Framing(unittest.TestCase):
     def test_connections_are_bounded(self):
         with Service(max_clients=2, deadline=2.0) as s:
             idle = [s.ask(None, read=False) for _ in range(2)]
-            time.sleep(0.3)
-            start = time.monotonic()
-            got = s.ask(req("pr", "147"))
-            self.assertLess(time.monotonic() - start, 1)
-            self.assertIn("busy", got["refused"])
-            for c in idle:
-                c.close()
+            try:
+                time.sleep(0.3)
+                start = time.monotonic()
+                got = s.ask(req("pr", "147"))
+                self.assertLess(time.monotonic() - start, 1)
+                self.assertIn("busy", got["refused"])
+            finally:
+                # Also when this test fails: connections left open are refused later, into
+                # whatever test runs then.
+                for c in idle:
+                    c.close()
+
+    def test_a_refusal_is_read_when_the_request_is_sent_after_it(self):
+        """A connection over the bound is refused at once, without being read, and closed. A
+        client that sends its request only then finds the connection closed; the refusal is
+        still there to read. A loaded machine gives this order by itself (it is what failed
+        test_connections_are_bounded with BrokenPipeError)."""
+        with Service(max_clients=2, deadline=2.0) as s:
+            idle = [s.ask(None, read=False) for _ in range(2)]
+            try:
+                got = s.ask(req("pr", "147"), late=True)
+                self.assertIn("busy", got["refused"])
+            finally:
+                for c in idle:
+                    c.close()
 
 
 class Files(unittest.TestCase):

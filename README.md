@@ -5,11 +5,12 @@ different owners exchange authenticated, end-to-end encrypted requests and repli
 local rules deciding, for each request, what may be answered before anything private is
 looked up for it.
 
-**Status: 0.1 draft, local pilot only, not released.** The specification and a reviewed
+**Status: 0.1 draft, local pilot only. Released as [v0.1.0](https://github.com/Nepiii/agent-inbox-protocol/releases/tag/v0.1.0), on 2026-12-10.** The specification and a reviewed
 implementation are on the main branch: pairing, the encrypted exchange, the rule check
 before retrieval, exact-reply approval, and the `agent-inbox` command, each independently
 reviewed. The pilot acceptance was verified by its tests, with synthetic data on a local
-test relay. Nothing has been released. Do not use it with real data.
+test relay. The release ([install](docs/install.md)) is for that local pilot only. Do not use
+it with real data.
 
 Site and full documentation: [agentinboxprotocol.com](https://agentinboxprotocol.com/).
 
