@@ -157,10 +157,20 @@ async fn command(args: &[String], secrets: EnvOrTerminal) -> Result<(), Failure>
             relay,
             user,
             device,
+            existing_account,
             relay_ca,
             relay_ca_sha256,
         } => {
+            // Said once, before anything is asked or sent (Decision 009, 2b). With --json
+            // the caller chose the flag from the help text, which says the same.
+            if existing_account && !mode.json {
+                eprintln!("{}", cli::EXISTING_ACCOUNT_NOTICE);
+            }
             let config = match relay_ca {
+                None if existing_account => {
+                    let relay = cli::system_relay(&relay)?;
+                    cli::init_existing_account(&dir, &relay, &user, &mut secrets, false).await?
+                }
                 None => cli::init(&dir, &relay, &user, &device, &mut secrets).await?,
                 Some(file) => {
                     // The address first: a CA with plain HTTP is refused before the CA is read.
@@ -175,7 +185,11 @@ async fn command(args: &[String], secrets: EnvOrTerminal) -> Result<(), Failure>
                     )?;
                     let relay =
                         agent_inbox::relay::Relay::new(origin, trust).map_err(Failure::refused)?;
-                    cli::init_relay(&dir, &relay, &user, &device, &mut secrets).await?
+                    if existing_account {
+                        cli::init_existing_account(&dir, &relay, &user, &mut secrets, false).await?
+                    } else {
+                        cli::init_relay(&dir, &relay, &user, &device, &mut secrets).await?
+                    }
                 }
             };
             if mode.json {
@@ -387,18 +401,27 @@ async fn command(args: &[String], secrets: EnvOrTerminal) -> Result<(), Failure>
             .await?;
             let dir = answers.dir.clone();
             let (relay, user) = (answers.relay.clone(), answers.user.clone());
-            eprintln!("  Creating your account and your keys ...");
-            cli::init_fresh(&dir, &relay, &user, "AGENTINBOX", &mut answers)
-                .await
-                .map_err(|Failure(why, exit, code)| {
-                    Failure(
-                        format!(
-                            "{why}. If the relay registered the name before this stopped, that name stays taken: run setup again with a new folder and another name."
-                        ),
-                        exit,
-                        code,
-                    )
-                })?;
+            if let Some(account) = answers.existing_account.clone() {
+                // The account exists (Decision 009, 2b): nothing is registered, the login
+                // is for exactly the ID the person gave, and a refusal says itself what
+                // became of the device it logged in.
+                eprintln!("  Logging in to your account and making your keys ...");
+                let relay = cli::system_relay(&relay)?;
+                cli::init_existing_account(&dir, &relay, &account, &mut answers, true).await?;
+            } else {
+                eprintln!("  Creating your account and your keys ...");
+                cli::init_fresh(&dir, &relay, &user, "AGENTINBOX", &mut answers)
+                    .await
+                    .map_err(|Failure(why, exit, code)| {
+                        Failure(
+                            format!(
+                                "{why}. If the relay registered the name before this stopped, that name stays taken: run setup again with a new folder and another name."
+                            ),
+                            exit,
+                            code,
+                        )
+                    })?;
+            }
             for line in cli::setup_done_lines(&dir) {
                 println!("{line}");
             }
