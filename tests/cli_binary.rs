@@ -1956,8 +1956,12 @@ fn the_program_alone_opens_the_default_inbox_or_starts_setup() {
 fn block_and_code(r: &Running, from: usize, header: &str) -> (Vec<String>, String, usize) {
     // The marker lines exactly: the instructions around the block name them too.
     r.wait_for(from, "aloud");
-    let start = r.seen(from, |l| l.trim() == header).expect("no block header");
-    let end = r.seen(start, |l| l.trim() == "AIP1-END").expect("no block end");
+    let start = r
+        .seen(from, |l| l.trim() == header)
+        .expect("no block header");
+    let end = r
+        .seen(start, |l| l.trim() == "AIP1-END")
+        .expect("no block end");
     let text = r.text();
     let lines: Vec<&str> = text.lines().collect();
     let block: Vec<String> = lines[start - 1..end]
