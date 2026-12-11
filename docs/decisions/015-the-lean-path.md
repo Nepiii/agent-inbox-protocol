@@ -49,6 +49,13 @@ terminal, with today's exact-revision and shown-text rules (Decision 002, 4).
   answers others keeps that terminal open; closing it stops the inbox, and `agent-inbox`
   opens it again. The session says so once when it opens and again at `quit`: "Closing
   this window stops your inbox." (design-ux's words decide the exact text.)
+- **The line that reopens it** (the Product Lead, 14:23Z): a new terminal may not have the
+  program on its `PATH`, so whenever the session closes (`quit`, and the end of `setup`
+  if the person stops there) it prints one exact line to paste tomorrow: the program by
+  its full path and the inbox's folder, each shell-quoted when it needs it, for example
+  `/Users/ana/aip/agent-inbox --dir /Users/ana/agent-inbox`. The program's own path is
+  read from the running executable, not from `PATH`. If either path cannot be printed as
+  one shell word, the session says what to run in words instead, as `setup` does today.
 - The Product Lead chose this for the gate (2026-12-11, 14:10Z); the detached form only if
   the pilot shows the open terminal is the obstacle.
 
