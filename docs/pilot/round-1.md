@@ -85,9 +85,9 @@ one only after the person's reply to the previous one. Values in angle brackets 
 person: the release's tag and commit, the partner's first name, the time.
 
 **Check-ins are typed, never copied.** Every reply a person sends is a short phrase they type
-themselves, named in the message. The one other thing a person may send is a single bracketed
-status code on its own, like `[relay-access-refused]`, with the message's number; otherwise they
-say the message's number and ask. Never in a check-in: screenshots, screen sharing, raw logs,
+themselves, named in the message. The one other thing a person may send is one of the bracketed
+codes that message names, alone, with the message's number. If the message names none, or the
+output is anything else, they send only the message's number and ask. Never in a check-in: screenshots, screen sharing, raw logs,
 paths, IDs, contents, the invitation or a password.
 
 **A launch check before the first message:** the operator sends every message below to themselves
@@ -116,8 +116,8 @@ delete. Details: https://agentinboxprotocol.com/docs/visibility/ and
 https://github.com/Nepiii/agent-inbox-protocol/blob/main/docs/decisions/006-public-pilot-relay.md
 
 What it takes: your own computer (a Mac with an Apple chip, or Linux). Set aside about an hour,
-together with <partner> on a call; the actual time isn't known yet, so please note when you start
-and when you finish.
+together with <partner> on a call; the actual time isn't known yet, so please note roughly how
+many minutes it takes you.
 
 Who checks it: a project reviewer independently checks the round using the relay and operator
 records and the short check-in phrases or bracketed status codes you send the operator; the
@@ -151,9 +151,10 @@ Reply with one of these, typed yourself:
   ready, without gh    (anything else: "command not found", "not logged in", an error)
 
 How to reply, from now on: type the short phrase each message names. Don't copy lines from
-Terminal. Never send screenshots, paths, codes, passwords, the invitation or files. If something
-stops with a word in square brackets, like [relay-access-refused], send that word alone and this
-message's number. Otherwise, if you're stuck or unsure, send the message's number and ask.
+Terminal. Never send screenshots, paths, codes, passwords, the invitation or files. Some messages
+name a word in square brackets that you may send if you see it; send only that word and the
+message's number. For anything else, or if you're stuck or unsure, send only the message's number
+and ask.
 ````
 
 ### Message 3: install (the form that matches the reply)
@@ -171,8 +172,7 @@ git rev-parse HEAD &&
 python3 -I scripts/install-release.py <tag> "$C"
 ----------
 It takes a minute or two and prints several lines. It worked if the last one starts with
-"install: done". If it ends any other way, don't run it again: tell me it stopped, and any word
-it shows in square brackets.
+"install: done". If it ends any other way, don't run it again: reply only "message 3 stopped".
 
 Then paste these two lines:
 
@@ -218,6 +218,9 @@ It asks one thing at a time:
 
 It worked if it ends with a line that starts "setup: done".
 Reply: A relay answered, setup: done
+If it stops with one of these words in square brackets, send only that word and "message 5":
+[invitation-refused] [registration-closed] [relay-access-refused] [relay-unreachable].
+For anything else, send only "message 5" and ask.
 ````
 
 ### Message 6: pairing (one form per role)
@@ -227,9 +230,10 @@ In each pair, the first-named person invites, and the operator says so in both m
 To the one who invites:
 
 ````
-Now pair with <partner>. You invite; <partner> accepts. Call them first, on a call where you
-recognise each other's voice, and stay on it: this takes about ten minutes, and the invite is
-good for 30. Never compare the codes in the same chat as the files.
+Now pair with <partner>. You invite; <partner> accepts. Call them first, on a number you already
+had for them before this pilot (never one taken from the file or the chat that carries it),
+where you recognise each other's voice, and stay on the call: this takes about ten minutes, and
+the invite is good for 30. Never compare the codes in the same chat as the files.
 
 Part 1. Paste:
 
@@ -238,17 +242,20 @@ Part 1. Paste:
   agent-inbox --dir . pair invite --minutes 30 --out invite.aip
 
 It asks for your passphrase and relay password, then prints a code of 25 digits.
-To see the file, paste this line (a window opens; the file invite.aip is in it):
+To see the file on a Mac, paste this line (a window opens; the file invite.aip is in it):
 
   open ~/aip-round1
+
+On Linux, open your file manager and go to the folder aip-round1 in your home folder.
 
 Send <partner> that file by AirDrop, email or chat. Send only the file, never the digits.
 Then, on the call, read them the 25 digits aloud. They compare, and tell you whether every digit
 matches.
 
-Part 2. Wait until <partner> has sent you a file called acceptance.aip. Save it in your
-Downloads folder under exactly that name. If your computer renames it (for example to
-"acceptance (1).aip"), tell me before going on. Then paste:
+Part 2. Before it arrives, check your Downloads folder: if a file called acceptance.aip is
+already there, tell me before going on. Wait until <partner> has sent you their file
+acceptance.aip, and save it in Downloads under exactly that name. If your computer renames it
+(for example to "acceptance (1).aip"), tell me before going on. Then paste:
 
   agent-inbox --dir . pair confirm ~/Downloads/acceptance.aip
 
@@ -262,11 +269,13 @@ The screen then suggests more commands. Leave them: my next message has them.
 To the one who accepts:
 
 ````
-Now pair with <partner>. <partner> invites; you accept. They will call you: stay on the call,
-where you recognise each other's voice. Never compare the codes in the same chat as the files.
+Now pair with <partner>. <partner> invites; you accept. They will call you on a number they
+already had for you before this pilot: stay on the call, where you recognise each other's voice.
+Never compare the codes in the same chat as the files.
 
-Part 1. Wait until <partner> has sent you a file called invite.aip. Save it in your Downloads
-folder under exactly that name. If your computer renames it (for example to
+Part 1. Before it arrives, check your Downloads folder: if a file called invite.aip is already
+there, tell me before going on. Wait until <partner> has sent you their file invite.aip, and save
+it in Downloads under exactly that name. If your computer renames it (for example to
 "invite (1).aip"), tell me before going on. Then paste:
 
   export PATH=~/aip:$PATH
@@ -279,9 +288,11 @@ your passphrase and relay password.
 It worked if it says "pair: accepted the invite of ... (code matched)".
 
 Part 2. It has written a file called acceptance.aip and printed a NEW code of 25 digits.
-To see the file, paste this line:
+To see the file on a Mac, paste this line:
 
   open ~/aip-round1
+
+On Linux, open your file manager and go to the folder aip-round1 in your home folder.
 
 Send <partner> the file acceptance.aip by AirDrop, email or chat. Send only the file, never the
 digits. Then read them the new 25 digits aloud; they compare.
@@ -478,14 +489,16 @@ In the window where your inbox runs, type this and press Return:
   quit
 
 It says: agent-inbox stopped.
-Reply: stopped, and the times you started and finished (for example: stopped, 14:05 to 15:10)
+Reply: stopped, and, if you noted it, about how many minutes it took (for example: stopped, 65)
 
-When I tell you the round is over, delete only what you made for it. Paste this line:
+When I tell you the round is over, I'll tell you which folders this round made on your computer
+(from your replies: the ones message 2 found missing and messages 3 and 5 then made). Delete only
+those, after checking each is the one this round made. Leave anything that was there before, or
+that you're unsure about, and ask me. To see your home folder on a Mac, paste this line:
 
   open ~
 
-A window shows your home folder. Move these three folders to the Trash: aip-round1, aip-pilot,
-aip. Thank you.
+On Linux, open your file manager at your home folder. Thank you.
 ````
 
 "stopped" is a typed report that the program exited; it does not replace the operator's own
@@ -542,11 +555,14 @@ What is checked, for each case:
 
 - **(a) delivery:** the asker's typed `asked 1` and `answer received`, against the relay's record
   of a request and a reply between the two accounts at those times.
-- **(b) a held reply:** the asker's `asked 2`, a stated window in which no reply reaches the
-  asker, the answerer's `approved and sent`, then the asker's `answer received`, each against the
-  relay's record.
-- **(c) a refusal:** the asker's `asked 3` and `refusal received`, and no answer payload or
-  fallback fact sent in its place, as far as the relay's record of sizes and messages shows.
+- **(b) a held reply:** the asker's `asked 2`, a stated window in which the relay records no
+  reply to the asker, the answerer's `approved and sent`, then the asker's `answer received`. The
+  hold and the approval at the answerer's terminal are self-reported unless separately observed;
+  the relay corroborates only the exchange and its timing.
+- **(c) a refusal:** the asker reports `refusal received` and no answer shown. The relay can
+  corroborate the exchange, its timing, and whether any extra message was observed in the stated
+  window; it cannot show that the reply was a refusal, or that no answer was inside the
+  ciphertext.
 - **(d) a clean stop:** both people's typed `stopped`; the operator's `stop` and `status`; then,
   from an outside address that reached the relay over HTTPS just before, a fresh connection or
   relay request that does not succeed. The people's `stopped` does not replace this probe.
