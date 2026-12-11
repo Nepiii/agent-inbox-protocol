@@ -328,28 +328,48 @@ const PASTE_END: &[u8] = b"\x1b[201~";
 /// The longest typed answer to a code's question.
 const MAX_ANSWER: usize = 64;
 
-/// The terminal at `fd` for one pasted-block exchange (Decision 011, A): from before the
-/// block is pasted until the answer to its code's question is read, bracketed paste is on
-/// (the terminal marks every paste with [`PASTE_START`] and [`PASTE_END`]) and input is
-/// taken as it comes, not echoed. It is never switched off in between, so a paste at any
-/// moment of the exchange, the question's included, arrives marked. Everything is put
-/// back when this is dropped. If the terminal cannot be put in that mode, nothing is read.
+/// The controlling terminal for one pasted-block exchange (Decision 011, A), opened by
+/// this for reading and writing: its mode, every read, every write and every flush use
+/// this one descriptor, so the prompt, the block and the answer are on the same terminal.
+/// From before the block is pasted until the answer to its code's question is read,
+/// bracketed paste is on (the terminal marks every paste with [`PASTE_START`] and
+/// [`PASTE_END`]) and input is taken as it comes, not echoed. It is never switched off in
+/// between, so a paste at any moment of the exchange, the question's included, arrives
+/// marked. Everything is put back when this is dropped. If the terminal cannot be put in
+/// that mode, nothing is read.
 #[cfg(unix)]
 pub struct PasteTerminal {
-    fd: std::os::fd::RawFd,
     saved: libc::termios,
     tty: std::fs::File,
 }
 
 #[cfg(unix)]
 impl PasteTerminal {
-    pub fn open(fd: std::os::fd::RawFd) -> Result<Self, Failure> {
+    /// Opens the controlling terminal. `input`, if given, is the descriptor the caller
+    /// reads its owner's input from (standard input, or the session's terminal): unless it
+    /// is that same terminal device, nothing is opened, so another terminal can never
+    /// supply the answer to a question shown on this one.
+    pub fn open(input: Option<std::os::fd::RawFd>) -> Result<Self, Failure> {
+        use std::os::fd::AsRawFd;
         let not_terminal =
             || Failure::refused("a pasted block is read from a terminal only; nothing was done");
         let tty = std::fs::OpenOptions::new()
+            .read(true)
             .write(true)
             .open("/dev/tty")
             .map_err(|_| not_terminal())?;
+        let fd = tty.as_raw_fd();
+        // `/dev/tty` is this process's controlling terminal. The caller's input must be that
+        // same terminal: tcgetpgrp answers only for the controlling terminal of the calling
+        // process, and fails (ENOTTY) for any other terminal or anything that is not one.
+        if let Some(input) = input {
+            // SAFETY: tcgetpgrp only queries the descriptor.
+            if unsafe { libc::tcgetpgrp(input) } < 0 {
+                return Err(Failure::refused(
+                    "the input is not this window's own terminal, so a pasted block is not read from it; nothing was done",
+                ));
+            }
+        }
         // SAFETY: tcgetattr writes one termios into the zeroed value on success.
         let mut saved: libc::termios = unsafe { std::mem::zeroed() };
         if unsafe { libc::tcgetattr(fd, &mut saved) } != 0 {
@@ -363,7 +383,7 @@ impl PasteTerminal {
         if unsafe { libc::tcsetattr(fd, libc::TCSANOW, &raw) } != 0 {
             return Err(not_terminal());
         }
-        let terminal = Self { fd, saved, tty };
+        let terminal = Self { saved, tty };
         if !terminal.say("\x1b[?2004h") {
             return Err(not_terminal());
         }
@@ -378,9 +398,14 @@ impl PasteTerminal {
             .is_ok()
     }
 
+    fn fd(&self) -> std::os::fd::RawFd {
+        use std::os::fd::AsRawFd;
+        self.tty.as_raw_fd()
+    }
+
     fn read(&self, chunk: &mut [u8]) -> std::io::Result<usize> {
         // SAFETY: `chunk` is a valid, writable buffer of its length.
-        let n = unsafe { libc::read(self.fd, chunk.as_mut_ptr().cast(), chunk.len()) };
+        let n = unsafe { libc::read(self.fd(), chunk.as_mut_ptr().cast(), chunk.len()) };
         if n < 0 {
             Err(std::io::Error::last_os_error())
         } else {
@@ -444,7 +469,7 @@ impl PasteTerminal {
             }
             break crate::pairtext::decode(kind, &inner[..end]).map_err(refused);
         };
-        discard_pending_input(self.fd);
+        discard_pending_input(self.fd());
         read
     }
 
@@ -492,7 +517,7 @@ impl PasteTerminal {
             }
         };
         self.say("\n");
-        discard_pending_input(self.fd);
+        discard_pending_input(self.fd());
         read
     }
 
@@ -518,7 +543,7 @@ impl Drop for PasteTerminal {
         self.say("\x1b[?2004l");
         // SAFETY: the termios tcgetattr gave for this descriptor.
         unsafe {
-            libc::tcsetattr(self.fd, libc::TCSANOW, &self.saved);
+            libc::tcsetattr(self.fd(), libc::TCSANOW, &self.saved);
         }
     }
 }
