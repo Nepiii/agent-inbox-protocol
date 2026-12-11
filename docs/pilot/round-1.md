@@ -584,8 +584,9 @@ At the round's end, or at the server's deletion time if it comes first:
    no backups or snapshots; then empty listings of servers, disks, snapshots and reserved
    addresses, and the DNS record removed.
 3. The deletion row (§1) is closed only after these, with any leftover checked.
-4. Each person deletes only what they made for the pilot: `~/aip-round1`, `~/aip-pilot` and
-   `~/aip`. The operator does not reach into their computers.
+4. Each person deletes only the folders this round made on their computer, as message 10 says:
+   the operator names them from the person's replies, and anything that was there before, or is
+   uncertain, stays. The operator does not reach into their computers.
 
 The teardown is recorded separately from the live stop check (§5, d).
 
