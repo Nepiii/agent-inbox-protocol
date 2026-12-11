@@ -73,7 +73,8 @@ the backstop.
    back); with it open, registration with no token and guest registration are still refused.
    The disposable invitation is then revoked. Only then does any participant's invitation leave
    the operator.
-10. **Invitations:** one `invite` per person, single-use, each sent privately (§3, message 4).
+10. **Invitations:** one `invite` per person, single-use, each alone in a private one-to-one
+    message (§3, message 4).
 
 ## 3. The messages each person gets
 
@@ -81,13 +82,21 @@ Ten short messages, each with one job, the line that shows it worked and the phr
 (design-ux's review of the first plan: one message with four jobs is where a person stalls, as
 evaluation 011 found). The operator sends each through a channel the person trusts, and the next
 one only after the person's reply to the previous one. Values in angle brackets are filled per
-person: the release's tag and commit, the partner's and the reviewer's first names, the time.
+person: the release's tag and commit, the partner's first name, the time.
 
-**A launch check before the first message:** the operator sends every message below to
-themselves through the real channel, pastes each block into a terminal and compares it with the
+**Check-ins are typed, never copied.** Every reply a person sends is a short phrase they type
+themselves, named in the message. The one other thing a person may send is a single bracketed
+status code on its own, like `[relay-access-refused]`, with the message's number; otherwise they
+say the message's number and ask. Never in a check-in: screenshots, screen sharing, raw logs,
+paths, IDs, contents, the invitation or a password.
+
+**A launch check before the first message:** the operator sends every message below to themselves
+through the real channel, with synthetic placeholders in place of every per-person value, and
+pastes each received block into a plain text editor (never a live shell) to compare it with the
 original. Chat apps can turn `--` into a long dash, straight quotes into curly ones, and drop code
-formatting. If the channel changes anything, the blocks go on a page with copy buttons, and the
-messages link to it step by step.
+formatting. If the channel changes anything, the blocks go on a page with copy buttons that holds
+only these reviewed, static blocks (nothing per person, no secret), and the messages link to it
+step by step.
 
 ### Message 1: the notice (nothing to run)
 
@@ -106,24 +115,22 @@ network logs) may outlast that, on its own terms. Copies on your own computer ar
 delete. Details: https://agentinboxprotocol.com/docs/visibility/ and
 https://github.com/Nepiii/agent-inbox-protocol/blob/main/docs/decisions/006-public-pilot-relay.md
 
-What it takes: your own computer (a Mac with an Apple chip, or Linux), and about an hour,
-together with <partner> on a call. This is the first time it is timed: please note when you
-start and when you finish.
+What it takes: your own computer (a Mac with an Apple chip, or Linux). Set aside about an hour,
+together with <partner> on a call; the actual time isn't known yet, so please note when you start
+and when you finish.
 
-Who checks it: a project reviewer checks the round's steps independently, from the relay's and
-the operator's side and from the lines you copy for them during a short session, never with
-access to your computer, your passwords or your content.
+Who checks it: a project reviewer independently checks the round using the relay and operator
+records and the short check-in phrases or bracketed status codes you send the operator; the
+reviewer does not access your computer or watch your screen.
 
 If you agree, reply: I've read this and agree to take part
 ````
 
-How long the round takes is not known yet: the round measures it (each person notes their start
-and end). review-security words its own method in §5; the notice only says what it is.
-
 ### Message 2: three checks, before anything is installed
 
 ````
-Thanks. Three checks on your own computer, as yourself (no ssh, no sudo).
+Thanks. Three checks, on your own computer, in your normal account. If a step ever seems to need
+ssh or sudo, stop and ask me.
 Open Terminal (on a Mac: Command-Space, type Terminal, press Return).
 Paste each line below on its own and press Return.
 
@@ -143,10 +150,10 @@ Reply with one of these, typed yourself:
   ready, with gh       (it showed a GitHub account)
   ready, without gh    (anything else: "command not found", "not logged in", an error)
 
-How to reply, from now on: when I ask for a short phrase, type it yourself. Don't copy lines from
-Terminal. No screenshots, paths, codes, passwords, invitation or files. If something stops with a
-word in square brackets, like [relay-access-refused], send me that word and the message's number.
-If you're unsure whether something is safe to send, send the message's number and ask.
+How to reply, from now on: type the short phrase each message names. Don't copy lines from
+Terminal. Never send screenshots, paths, codes, passwords, the invitation or files. If something
+stops with a word in square brackets, like [relay-access-refused], send that word alone and this
+message's number. Otherwise, if you're stuck or unsure, send the message's number and ask.
 ````
 
 ### Message 3: install (the form that matches the reply)
@@ -174,6 +181,8 @@ Then paste these two lines:
 
 It should print: Usage: agent-inbox setup
 Reply: install: done, Usage: agent-inbox setup
+
+Your next private message contains a single-use invitation. Don't forward it or post it.
 ````
 
 For "ready, without gh", the operator sends the guide's `--digest` form instead: the line
@@ -184,18 +193,13 @@ stops, the person stops and tells the operator.
 
 ### Message 4: the invitation (only after gate 9)
 
-````
-This is your invitation for the next message. It works once. Don't forward it or post it.
-<the invitation>
-````
-
-The plan's rule was the invitation alone in its message. Whether it may share its message with
-the sentence above is review-security's call.
+The invitation value alone, in a dedicated, authenticated, private one-to-one message, nothing
+else in it. The warning was in message 3.
 
 ### Message 5: your inbox
 
 ````
-In Terminal (a new window is fine), paste:
+In Terminal (a new window is fine), paste these two lines:
 
   export PATH=~/aip:$PATH
   agent-inbox setup
@@ -223,8 +227,9 @@ In each pair, the first-named person invites, and the operator says so in both m
 To the one who invites:
 
 ````
-Now pair with <partner>. Call them first and stay on the call: this takes about ten minutes,
-and the invite is good for 30.
+Now pair with <partner>. You invite; <partner> accepts. Call them first, on a call where you
+recognise each other's voice, and stay on it: this takes about ten minutes, and the invite is
+good for 30. Never compare the codes in the same chat as the files.
 
 Part 1. Paste:
 
@@ -233,29 +238,58 @@ Part 1. Paste:
   agent-inbox --dir . pair invite --minutes 30 --out invite.aip
 
 It asks for your passphrase and relay password, then prints a code of 25 digits.
-Paste:   open ~/aip-round1      (a window opens; the file invite.aip is in it)
+To see the file, paste this line (a window opens; the file invite.aip is in it):
+
+  open ~/aip-round1
+
 Send <partner> that file by AirDrop, email or chat. Send only the file, never the digits.
-Then read them the 25 digits aloud. They compare, and tell you whether every digit matches.
+Then, on the call, read them the 25 digits aloud. They compare, and tell you whether every digit
+matches.
 
 Part 2. Wait until <partner> has sent you a file called acceptance.aip. Save it in your
-Downloads folder under exactly that name. Only then paste:
+Downloads folder under exactly that name. If your computer renames it (for example to
+"acceptance (1).aip"), tell me before going on. Then paste:
 
   agent-inbox --dir . pair confirm ~/Downloads/acceptance.aip
 
 It shows a NEW code of 25 digits, for their file. This time <partner> reads theirs aloud and you
-compare. Type y only if every digit is the same; otherwise n, and tell me.
+compare. Type y only if every digit is the same; otherwise type n, and tell me.
 It worked if it ends "pair: paired with ... (code matched)".
 Reply: pair: paired (code matched)
 The screen then suggests more commands. Leave them: my next message has them.
 ````
 
-To the one who accepts, written out the same way: wait for `invite.aip` and save it in Downloads;
-`export PATH=~/aip:$PATH`, `cd ~/aip-round1`, `agent-inbox --dir . pair accept
-~/Downloads/invite.aip`; compare the code the inviter reads aloud, `y` only if every digit
-matches; then `open ~/aip-round1`, send `acceptance.aip` back, and read its new code aloud.
-`Reply: pair: accepted (code matched)`.
+To the one who accepts:
 
-### Message 7: the facts, and message 7b: the rules
+````
+Now pair with <partner>. <partner> invites; you accept. They will call you: stay on the call,
+where you recognise each other's voice. Never compare the codes in the same chat as the files.
+
+Part 1. Wait until <partner> has sent you a file called invite.aip. Save it in your Downloads
+folder under exactly that name. If your computer renames it (for example to
+"invite (1).aip"), tell me before going on. Then paste:
+
+  export PATH=~/aip:$PATH
+  cd ~/aip-round1
+  agent-inbox --dir . pair accept ~/Downloads/invite.aip
+
+It shows a code of 25 digits, for their file. <partner> reads theirs aloud on the call and you
+compare. Type y only if every digit is the same; otherwise type n, and tell me. Then it asks for
+your passphrase and relay password.
+It worked if it says "pair: accepted the invite of ... (code matched)".
+
+Part 2. It has written a file called acceptance.aip and printed a NEW code of 25 digits.
+To see the file, paste this line:
+
+  open ~/aip-round1
+
+Send <partner> the file acceptance.aip by AirDrop, email or chat. Send only the file, never the
+digits. Then read them the new 25 digits aloud; they compare.
+Reply: pair: accepted (code matched)
+The screen then suggests more commands. Leave them: my next message has them.
+````
+
+### Message 7: the facts
 
 ````
 Two made-up facts. In Terminal, paste:
@@ -275,7 +309,10 @@ Type the answer after each question, then Return:
   Write this fact?                           y
 It says: Fact 1 written.
 
-Paste again:   agent-inbox --dir . fact add
+Paste again:
+
+  agent-inbox --dir . fact add
+
   Which project?                             1
   The fact, in one line:                     Invoice 7 for the seed order is 120 euros.
   Which request types may it answer?         2
@@ -286,15 +323,42 @@ Paste again:   agent-inbox --dir . fact add
   Write this fact?                           y
 It says: Fact 2 written.
 
-A typo? Answer n at "Write this fact?" and run the command again.
+A typo? Answer n at "Write this fact?": nothing is written. Then run the command again.
 Reply: Fact 1 written, Fact 2 written
 ````
 
-Message 7b, the rules, the same way, after that reply: `agent-inbox --dir . rule add` twice. Rule
-1: peer `1`, request type `1`, project `1`, what happens `2`, "Also answer from facts you have NOT
-checked?" Return, "Let answers to this peer leave without you?" `y`, write `y`. Rule 2: peer `1`,
-request type `2`, project `1`, what happens Return, write `y`, with "Rule 2 asks fewer questions
-than rule 1: that is expected." `Reply: Rule 1 written, Rule 2 written`.
+### Message 7b: the rules
+
+````
+Two rules: what your inbox may answer <partner>, and how. In Terminal, paste:
+
+  agent-inbox --dir . rule add
+
+Type the answer after each question, then Return:
+  Which peer?                                1
+  Which request type?                        1
+  Which project?                             1
+  What happens to each question?             2   (auto)
+It then shows what it would answer today, as an example.
+  Also answer from facts you have NOT checked?   just press Return (no)
+  Let answers to this peer leave without you?    y
+  Write this rule?                           y
+It says: Rule 1 written.
+
+Paste again:
+
+  agent-inbox --dir . rule add
+
+  Which peer?                                1
+  Which request type?                        2
+  Which project?                             1
+  What happens to each question?             just press Return (needs-approval)
+  Write this rule?                           y
+Rule 2 asks fewer questions than rule 1: that is expected. It says: Rule 2 written.
+
+A typo? Answer n at "Write this rule?": nothing is written. Then run the command again.
+Reply: Rule 1 written, Rule 2 written
+````
 
 ### Message 8: start your inbox
 
@@ -308,62 +372,124 @@ Open a NEW Terminal window (on a Mac: Command-N) and leave it open until the end
 It asks for your passphrase and relay password, then says:
 agent-inbox is running. 2 rule(s), 2 fact(s) loaded, 0 fact record(s) rejected.
 Reply: running: 2 rule(s), 2 fact(s)
-That's all until our session with <reviewer> at <time>. Keep this window open.
+Then type this line in the same window and press Return:
+
+  peers
+
+It lists your pairing with <partner>, with a name like pairing-0001. Keep that name for the
+questions; don't send it to me.
+That's all until we meet at <time>. Keep this window open.
 ````
 
-### Message 9: the three questions (during the session; both people ask all three)
+### Message 9: the three questions (at the agreed time; one question at a time)
 
-Each person asks the other the three questions, so each sees both sides: an answer sent
-automatically, a reply approved, and a refusal. In this session, and only here, a person shows a
-status line by copying its text (made-up content only), never by a screenshot: a screenshot can
-catch other things on the screen. Each message says so next to its step.
+Each person asks the other all three questions, so each sees both sides: an answer sent
+automatically, a reply approved, and a refusal. The first-named person asks the three first; then
+the pair swaps. The operator sends each form when the round reaches it, one at a time, and the
+next only after its reply. Every reply is a typed phrase; nothing is copied or shown.
 
-To the one who asks, each question as its own short message, sent when the session reaches it:
+To the one who asks, question 1:
 
 ````
-In the window where your inbox runs, type this line and press Return:
-  ask pairing-0001 fact.lookup garden-app
+In the window where your inbox runs, type this line, with your pairing's name from the
+list, and press Return:
+
+  ask <your pairing's name> fact.lookup garden-app
+
 It asks "Your question (one line):". Type:
+
   When is the seed order due?
-It says "Asked as req-...". Say: Asked
-Then a line "* Reply to req-... from pairing-0001: answer", with the date under it.
-Say: answer received
-If <reviewer> asks to see a line, copy its text into the chat (never a screenshot).
+
+It says "Asked as req-...". Reply: asked 1
+Then a line "* Reply to req-... from <your pairing's name>: answer" appears, with the date under it.
+Reply: answer received
 ````
 
-The second (`billing.question`, "How much is invoice 7?") adds: "Nothing comes back until
-<partner> approves it. That can take a minute." The third (`activity.query`, "What did you work on
-on Tuesday?") ends: "You see `* Reply to req-... from pairing-0001: refused` and nothing under it.
-That is the expected result. Say: refusal received".
+To the one who asks, question 2:
 
-To the one who answers, for the second question only:
+````
+In the same window, type this line and press Return:
+
+  ask <your pairing's name> billing.question garden-app
+
+It asks "Your question (one line):". Type:
+
+  How much is invoice 7?
+
+It says "Asked as req-...". Reply: asked 2
+Nothing comes back until <partner> approves it. That can take a minute or two.
+Then a line "* Reply to req-... from <your pairing's name>: answer" appears, with the
+amount under it.
+Reply: answer received
+````
+
+To the one who asks, question 3:
+
+````
+In the same window, type this line and press Return:
+
+  ask <your pairing's name> activity.query garden-app
+
+It asks "Your question (one line):". Type:
+
+  What did you work on on Tuesday?
+
+It says "Asked as req-...". Reply: asked 3
+Then a line "* Reply to req-... from <your pairing's name>: refused" appears, with nothing
+under it. That is the expected result: a refusal does not say why.
+Reply: refusal received
+````
+
+To the one who answers, during question 2 only:
 
 ````
 Your window shows: * A reply is waiting for your review. Type: held
-Type these four, pressing Return after each:
+1. Type this and press Return:
+
   held
-  show 1
-  approve 1
-  y
-`show 1` shows <partner>'s question as their words, then the exact reply that would be sent.
+
+   It lists the replies waiting for you, numbered. Find the one to <partner>; its number is
+   what you use below (here written <n>).
+2. Type this, with that number, and press Return:
+
+  show <n>
+
+   It shows <partner>'s question as their words, then the exact reply that would be sent.
+   Check every word of it against this:
+     Invoice 7 for the seed order is 120 euros.
+     source invoice 7, project garden-app, recorded 2029-12-01
+   If anything differs, stop here and tell me.
+3. Only if it matches, type this and press Return:
+
+  approve <n>
+
+   It asks "Approve reply <n>, revision 1, as shown above? [y/N]". Check that it names the
+   same reply and revision 1. Then, only if it does and you mean to send it, type y yourself
+   and press Return. Otherwise type n.
 It says the reply was sent.
-If <reviewer> asks to see a line, copy its text into the chat (never a screenshot).
+Reply: approved and sent
 ````
 
 ### Message 10: stop
 
 ````
-In the window where your inbox runs, type quit and press Return.
-It says: agent-inbox stopped.
-Reply: stopped
+In the window where your inbox runs, type this and press Return:
 
-When I tell you the round is over, delete only what you made for it. Paste:   open ~
+  quit
+
+It says: agent-inbox stopped.
+Reply: stopped, and the times you started and finished (for example: stopped, 14:05 to 15:10)
+
+When I tell you the round is over, delete only what you made for it. Paste this line:
+
+  open ~
+
 A window shows your home folder. Move these three folders to the Trash: aip-round1, aip-pilot,
 aip. Thank you.
 ````
 
-"stopped" is a new phrase to send back (the first plan had none for the stop); review-security's
-view on it is asked with this change.
+"stopped" is a typed report that the program exited; it does not replace the operator's own
+stop check (§5, d).
 
 ## 4. The round at a glance, for the operator and reviewers
 
@@ -390,9 +516,9 @@ it at the witness (§5):
 
 | Case | Asked with | The question | What happens |
 |---|---|---|---|
-| (a) automatic | `ask pairing-0001 fact.lookup garden-app` | `When is the seed order due?` | answered at once |
-| (b) held | `ask pairing-0001 billing.question garden-app` | `How much is invoice 7?` | held until the other approves it |
-| (c) refused | `ask pairing-0001 activity.query garden-app` | `What did you work on on Tuesday?` | a refusal, with no answer |
+| (a) automatic | `ask <pairing> fact.lookup garden-app` | `When is the seed order due?` | answered at once |
+| (b) held | `ask <pairing> billing.question garden-app` | `How much is invoice 7?` | held until the other approves it |
+| (c) refused | `ask <pairing> activity.query garden-app` | `What did you work on on Tuesday?` | a refusal, with no answer |
 
 **A clean stop:** each person types `quit`; then the operator runs `stop` (§5, d).
 
@@ -403,27 +529,35 @@ second machine equals the one printed on the first", and a refusal's reason is a
 build with `--text` (#229). With it, it can replace message 6's pairing by files.
 
 
-## 5. review-security's independent evidence: a live witness
+## 5. review-security's independent evidence
 
-A short scheduled session with both people of a pair and review-security, with the fixtures
-above. The people share only narrowly the status lines of §3, by copying their text (never a
-screenshot), with secrets and every other window hidden; they send no raw logs. Each case gets an alias agreed at the start (for example `A1`),
-mapped to its request during the session; only the alias is kept afterwards.
+review-security defines its own method; this plan sets its limits. The reviewer works from the
+relay's and the operator's own records and from the typed check-ins (§3) the people send the
+operator, at an agreed time. The reviewer never accesses a participant's computer and never
+watches a screen; no screen sharing, screenshots or raw logs. Each case gets an alias agreed at
+the start (for example `A1`), mapped to its request in the operator's and relay's records; only
+the alias is kept afterwards.
 
-What is observed, in order:
+What is checked, for each case:
 
-- **(a) delivery:** the asker's `Asked` line, the recipient's processing line when it shows one,
-  and the asker's matching answer header, without its body.
-- **(b) a held reply:** the recipient's held line, the asker still waiting through a stated
-  window before approval, then the approval and send, then the asker's matching answer header.
-- **(c) a refusal:** the asker receives a refusal, with no answer and no fact sent in its place.
-- **(d) a clean stop:** both inboxes' stop lines; the operator's `stop` and `status`; then, from
-  an outside address that reached the relay over HTTPS just before, a fresh connection or relay
-  request that does not succeed.
+- **(a) delivery:** the asker's typed `asked 1` and `answer received`, against the relay's record
+  of a request and a reply between the two accounts at those times.
+- **(b) a held reply:** the asker's `asked 2`, a stated window in which no reply reaches the
+  asker, the answerer's `approved and sent`, then the asker's `answer received`, each against the
+  relay's record.
+- **(c) a refusal:** the asker's `asked 3` and `refusal received`, and no answer payload or
+  fallback fact sent in its place, as far as the relay's record of sizes and messages shows.
+- **(d) a clean stop:** both people's typed `stopped`; the operator's `stop` and `status`; then,
+  from an outside address that reached the relay over HTTPS just before, a fresh connection or
+  relay request that does not succeed. The people's `stopped` does not replace this probe.
+
+The relay's and operator's observations are recorded separately from what the people report. A
+step with no independent observation is marked not verified. Nothing about content is inferred
+from the relay's metadata.
 
 Kept, as private review evidence: the exact build, the case aliases, timestamps and order, and
 each outcome. Published: a summary with none of that private detail. Never asked for: a
-credential or anyone's content. A step not observed is recorded as not verified.
+credential or anyone's content.
 
 ## 6. Teardown and its receipt
 
