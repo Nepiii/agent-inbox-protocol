@@ -53,13 +53,11 @@ terminal, with today's exact-revision and shown-text rules (Decision 002, 4).
   a new terminal may not have the program on its `PATH`, so whenever the session closes,
   by `quit` or otherwise, and when `setup` opens it, it prints one exact line to paste
   in any window: the program by its full path, read from the running executable, not from
-  `PATH`, followed by `--dir` and this inbox's own folder:
-  `/Users/ana/aip/agent-inbox --dir /Users/ana/agent-inbox`. The installer's line is the
-  program's full path alone, as no inbox exists yet: **the program with no arguments opens
-  the inbox in the suggested folder**, and, if there is no inbox there yet, starts `setup`
-  ("You have no inbox yet. Let's make one."); usage stays under `--help`. A path that
-  cannot be printed as one shell word is said in words instead (design-ux's golden path,
-  39aea009).
+  `PATH`, alone: `/Users/ana/aip/agent-inbox`, the same line the installer printed. **The
+  program with no arguments opens the inbox in the suggested folder**, and, if there is no
+  inbox there yet, starts `setup` ("You have no inbox yet. Let's make one."). An inbox in
+  another folder gets `--dir <that folder>` on the line; a path that cannot be printed as
+  one shell word is said in words instead (design-ux's golden path, 47817c72).
 - The Product Lead chose this for the gate (2026-12-11, 14:10Z); the detached form only if
   the pilot shows the open terminal is the obstacle.
 
