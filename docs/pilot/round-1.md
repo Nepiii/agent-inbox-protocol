@@ -155,6 +155,9 @@ Terminal. Never send screenshots, paths, codes, passwords, the invitation or fil
 name a word in square brackets that you may send if you see it; send only that word and the
 message's number. For anything else, or if you're stuck or unsure, send only the message's number
 and ask.
+
+In later messages, a line that starts "cd ~/aip-round1 &&" runs its command only if your pilot
+folder is there. If it says "No such file or directory", stop and send only the message's number.
 ````
 
 ### Message 3: install (the form that matches the reply)
@@ -238,8 +241,7 @@ the invite is good for 30. Never compare the codes in the same chat as the files
 Part 1. Paste:
 
   export PATH=~/aip:$PATH
-  cd ~/aip-round1
-  agent-inbox --dir . pair invite --minutes 30 --out invite.aip
+  cd ~/aip-round1 && agent-inbox --dir . pair invite --minutes 30 --out invite.aip
 
 It asks for your passphrase and relay password, then prints a code of 25 digits.
 To see the file on a Mac, paste this line (a window opens; the file invite.aip is in it):
@@ -279,8 +281,7 @@ it in Downloads under exactly that name. If your computer renames it (for exampl
 "invite (1).aip"), tell me before going on. Then paste:
 
   export PATH=~/aip:$PATH
-  cd ~/aip-round1
-  agent-inbox --dir . pair accept ~/Downloads/invite.aip
+  cd ~/aip-round1 && agent-inbox --dir . pair accept ~/Downloads/invite.aip
 
 It shows a code of 25 digits, for their file. <partner> reads theirs aloud on the call and you
 compare. Type y only if every digit is the same; otherwise type n, and tell me. Then it asks for
@@ -306,8 +307,7 @@ The screen then suggests more commands. Leave them: my next message has them.
 Two made-up facts. In Terminal, paste:
 
   export PATH=~/aip:$PATH
-  cd ~/aip-round1
-  agent-inbox --dir . fact add
+  cd ~/aip-round1 && agent-inbox --dir . fact add
 
 Type the answer after each question, then Return:
   Which project?                             garden-app
@@ -344,8 +344,7 @@ Reply: Fact 1 written, Fact 2 written
 Two rules: what your inbox may answer <partner>, and how. In Terminal, paste:
 
   export PATH=~/aip:$PATH
-  cd ~/aip-round1
-  agent-inbox --dir . rule add
+  cd ~/aip-round1 && agent-inbox --dir . rule add
 
 Type the answer after each question, then Return:
   Which peer?                                1
@@ -379,8 +378,7 @@ Reply: Rule 1 written, Rule 2 written
 Open a NEW Terminal window (on a Mac: Command-N) and leave it open until the end. Paste:
 
   export PATH=~/aip:$PATH
-  cd ~/aip-round1
-  agent-inbox --dir . run
+  cd ~/aip-round1 && agent-inbox --dir . run
 
 It asks for your passphrase and relay password, then says:
 agent-inbox is running. 2 rule(s), 2 fact(s) loaded, 0 fact record(s) rejected.
