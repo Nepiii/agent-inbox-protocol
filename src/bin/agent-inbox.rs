@@ -51,16 +51,19 @@ fn main() -> ExitCode {
         // Its error code (cli::ERROR_CODES) is printed with it: in brackets after the text,
         // unless it is `other`, and as `code` in the JSON object.
         Err(Failure(message, exit, code)) => {
-            if cli::requested_mode(&args).json {
-                eprintln!(
-                    "{}",
-                    serde_json::json!({ "error": message, "exit": exit as u8, "code": code })
-                );
+            let line = if cli::requested_mode(&args).json {
+                serde_json::json!({ "error": message, "exit": exit as u8, "code": code })
+                    .to_string()
             } else if code == "other" {
-                eprintln!("agent-inbox: {message}");
+                format!("agent-inbox: {message}")
             } else {
-                eprintln!("agent-inbox: {message} [{code}]");
-            }
+                format!("agent-inbox: {message} [{code}]")
+            };
+            // One write for the whole line: standard error is unbuffered, and eprintln!
+            // writes each piece of its format on its own, so a reader that stops at the
+            // program's exit could otherwise see the prefix without the message.
+            let _ =
+                std::io::Write::write_all(&mut std::io::stderr(), format!("{line}\n").as_bytes());
             ExitCode::from(exit as u8)
         }
     }

@@ -209,6 +209,20 @@ while time.monotonic() < end:
     if done:
         status = st
         break
+# What the program wrote before it ended may still be in the terminal: read all of it.
+# (Stopping at the exit lost the end of a message once, leaving only "agent-inbox: ".)
+if status is not None:
+    while True:
+        r, _, _ = select.select([fd], [], [], 0.2)
+        if not r:
+            break
+        try:
+            chunk = os.read(fd, 4096)
+        except OSError:
+            break
+        if not chunk:
+            break
+        seen += chunk
 if status is None:
     try:
         os.kill(pid, 9)
