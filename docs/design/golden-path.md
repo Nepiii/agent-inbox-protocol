@@ -261,9 +261,14 @@ A little later, once Sam's inbox has joined (not at the same instant), Ana's inb
 ```
 
 - **exists on #229's branch:** the pasted blocks, in place of files, framed `AIP1-INVITE` or
-  `AIP1-ACCEPTANCE` to `AIP1-END`. Reading stops at the `AIP1-END` line, so nothing more is
-  pressed after the paste. A line that arrives with the paste answers no question: the program
-  says `Text that came with the paste was ignored.` and asks again.
+  `AIP1-ACCEPTANCE` to `AIP1-END`.
+- **proposed session behaviour:** the prompt `Paste the block you were sent:`, reading that
+  stops at the `AIP1-END` line so that nothing more is pressed after the paste, and a line
+  that arrives with the paste answering no question (`Text that came with the paste was
+  ignored.`, then the question again). #229 itself uses another prompt and refuses text after
+  the frame. What the session guarantees about pasted input is for its own review.
+- **What the person does:** paste only the block; then, after the comparison on the call,
+  type the answer to the code question separately.
 - **small change:** `invite`, `accept` and `confirm` typed inside the open inbox (today they
   are separate commands run with the inbox stopped, each asking for both secrets); each screen
   says what the other person must type; "Do not read yours first", so that the one who answers
