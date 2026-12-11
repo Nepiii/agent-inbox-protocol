@@ -2014,18 +2014,24 @@ fn two_sessions_pair_by_pasted_blocks_and_ask() {
     let (invite, invite_code, next) = block_and_code(&a, at, "AIP1-INVITE");
     at = a.wait_for(next, "type:  confirm").1;
 
-    // Bob accepts: a stray line pasted after the block answers nothing; the code shown
-    // is the one Alice's inbox printed; only a typed y accepts.
+    // Bob accepts. A y pasted with the block: the whole paste is refused, and nothing
+    // is asked.
     b.type_line("accept");
-    bt = b.wait_for(bt, "Paste the block you were sent:").1;
+    bt = b.wait_for(bt, "Paste the block you were sent").1;
     let mut pasted = invite.clone();
     pasted.push("y".to_owned());
     paste(&mut b, &pasted);
     bt = b
-        .wait_for(bt, "Text that came with the paste was ignored.")
+        .wait_for(bt, "Nothing was done: that is not an invite block")
         .1;
+    assert!(!b.text().contains("Is it the same"), "{}", b.text());
+    // The block alone; the code shown is the one Alice's inbox printed; a y typed after
+    // the question accepts.
+    b.type_line("accept");
+    bt = b.wait_for(bt, "Paste the block you were sent").1;
+    paste(&mut b, &invite);
+    bt = b.wait_for(bt, "Is it the same, every digit?").1;
     assert!(b.text().contains(&invite_code), "{}", b.text());
-    std::thread::sleep(std::time::Duration::from_millis(700));
     b.type_line("y");
     let (acceptance, acceptance_code, next) = block_and_code(&b, bt, "AIP1-ACCEPTANCE");
     bt = next;
@@ -2037,11 +2043,11 @@ fn two_sessions_pair_by_pasted_blocks_and_ask() {
 
     // Alice confirms with the second code.
     a.type_line("confirm");
-    at = a.wait_for(at, "Paste the block you were sent:").1;
+    at = a.wait_for(at, "Paste the block you were sent").1;
     paste(&mut a, &acceptance);
-    at = a.wait_for(at, "a second code").1;
+    at = a.wait_for(at, "Is it the same, every digit?").1;
+    assert!(a.text().contains("a second code"), "{}", a.text());
     assert!(a.text().contains(&acceptance_code), "{}", a.text());
-    std::thread::sleep(std::time::Duration::from_millis(700));
     a.type_line("y");
     at = a.wait_for(at, "Paired: pairing-0001.").1;
 

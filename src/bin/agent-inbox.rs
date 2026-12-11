@@ -203,7 +203,12 @@ async fn run_session(
     } else {
         owner_terminal()
     };
+    let paste_terminal = terminal.as_ref().map(|(_, tty)| {
+        use std::os::fd::AsRawFd;
+        tty.0.as_raw_fd()
+    });
     let extras = cli::RunExtras {
+        paste_terminal,
         machine: machine_input(),
         machine_json: mode.json,
         stop: Some(stop),
@@ -684,8 +689,11 @@ fn owner_terminal() -> Option<(tokio::io::BufReader<tokio::fs::File>, Tty)> {
         .open("/dev/tty")
         .ok()?;
     let reader = tokio::fs::File::from_std(tty.try_clone().ok()?);
+    // One byte at a time: the reader never takes input past the line it returns, so what
+    // follows a typed `accept` or `confirm` is still on the terminal for the pasted
+    // block's own reader (Decision 011 A). Typing is slow; a paste is read directly.
     Some((
-        tokio::io::BufReader::new(reader),
+        tokio::io::BufReader::with_capacity(1, reader),
         Tty(std::sync::Arc::new(tty)),
     ))
 }
