@@ -11,7 +11,8 @@ Spec references: [protocol](spec/v0.1/protocol.md), [threat model](spec/v0.1/thr
 
 ```
 scripts/dev-relay.sh [--port <n>]                           # the local relay (see below)
-agent-inbox setup                                           # a new inbox, asking one question at a time
+agent-inbox                                                 # opens the inbox in ~/agent-inbox, or starts setup if there is none
+agent-inbox setup                                           # a new inbox, asking one question at a time; it ends by opening it
 agent-inbox --dir <directory> init --relay http://127.0.0.1:<port> --user <name> [--device <ID>]
 agent-inbox --dir <directory> init --relay https://<relay> --user <name> [--relay-ca <file> [--relay-ca-sha256 <64 hex digits>]]  # over HTTPS (below)
 agent-inbox --dir <directory> relay-ca replace <file> [--relay-ca-sha256 <64 hex digits>]  # a rotated pinned CA (below)
@@ -202,7 +203,10 @@ Inside `run`, type `help`. The commands are:
 | `retire <peer>` | Retires a revoked pairing: it leaves the list together with the replay record it kept, and its room is remembered so that it is never used again. This frees replay capacity (see Limits). It cannot be undone, and only a revoked pairing can be retired. |
 | `grant <peer> <minutes> <asks> <template>[,<template>...]` | Lets your AI agent ask that peer with these templates (see "An AI agent asking through the inbox"). The purpose is asked for next, then everything the grant allows is shown, and only `yes` makes it. At most 24 hours and 50 asks. |
 | `grants`, `ungrant <grant>` | Lists your agent's grants; ends one at once. Ending a grant says exactly how many of its questions are already encrypted and may still be delivered, until when, and that revoking the pairing stops them. |
-| `quit` | Stops, and says so on the terminal ("agent-inbox stopped."). Held replies are destroyed (see Limits). |
+| `invite` | Adds a contact (Decision 015): prints a block to send them in any chat, and the code to read them on a call. The invite is valid for 30 minutes. |
+| `accept` | Takes an invite's block, pasted at the terminal up to its `AIP1-END` line; shows its code and asks `Is it the same, every digit? [y/N]`. Only `y` or `yes` accepts, and only when typed after the question: a line that comes with the paste (within half a second of the question) answers nothing and the question is asked again. Then it prints the acceptance's block and its second code. |
+| `confirm` | Takes the acceptance's block the same way, with its second code and the same question; only `y` or `yes` pairs. |
+| `quit` | Stops, and says so on the terminal ("agent-inbox stopped."), then prints the one line that opens it again: the program by its full path, with `--dir` and the folder unless it is `~/agent-inbox`. Held replies are destroyed (see Limits). |
 
 The `<n>` of `show`, `approve`, `refuse` and `edit` is the number in the latest `held`
 listing: after a new alert, type `held` again before using it.
