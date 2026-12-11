@@ -1,14 +1,16 @@
 # Decision 012: a macOS job that gets no runner
 
-Status: proposed, 2026-12-10, for review-security's view and the Product Lead's choice.
+Status: accepted, 2026-12-11: the Product Lead's choices (below), after review-security's
+final look. This accepts the design; the workflow code and a write-enabled rollout are
+reviewed on their own.
 Issue: #217.
 
 ## What happened
 
 On 2026-12-10, macOS jobs on GitHub's `macos-26` label were cancelled several times
 without ever getting a runner. Each such job, read back from the Actions API, has the
-same shape: conclusion `cancelled`, `runner_id` 0, no runner name, no steps, and exactly
-15 minutes between its start and its end. For example:
+same shape: conclusion `cancelled`, `runner_id` 0, no runner name, no steps, and about
+15 minutes between its start and its end (900 to 901 seconds by the timestamps). For example:
 
 - the candidate's release dry run (run 48629715242, commit `a20a5542`): its macOS job
   lost its runner in attempts 1 and 2, and ran in attempt 3;
@@ -62,10 +64,15 @@ runs; its tag runs are not retried automatically (see below).
 
 **Permissions and code:**
 
-- The built-in token, with `actions: write` in the one job that makes the call, and
-  nothing else. `actions: write` is as wide for this token as for an App (option 3: it
-  could also cancel or delete runs, logs and artifacts, or disable workflows); the code
-  path is narrow, the permission is not.
+- Two jobs. The first decides and reports, with `actions: read` only: it reads the run
+  and its jobs and writes its decision, with the run's ID and attempt, to its log and
+  summary. The second, the only one with `actions: write`, runs only when the first says
+  the run is eligible **and** the switch is on: the repository variable
+  `MACOS_NO_RUNNER_RETRY` equal to `on`. A missing or any other value means off, and then
+  the second job does not run at all: no write token is made.
+- `actions: write` is as wide for that token as for an App (option 3: it could also
+  cancel or delete runs, logs and artifacts, or disable workflows); the code path is
+  narrow, the permission is not.
 - No checkout, no third-party action, no artifact, no cache, no secret. Nothing from the
   pull request (branch name, title, any text) enters a shell command.
 - The policy is a short inline script in the workflow. Its decision is tested on
@@ -85,7 +92,7 @@ runs; its tag runs are not retried automatically (see below).
 - the job's time between start and end is near 15 minutes, as corroboration only, not as
   a hard bound (run 48629715272's attempt 1 was 901 seconds by its timestamps).
 
-**What it does:** it reads the run again just before the call, then makes one call,
+**What the write job does:** it reads the run again just before the call, then makes one call,
 "re-run failed jobs" for that run
 (`POST /repos/{owner}/{repo}/actions/runs/{run_id}/rerun-failed-jobs`). No retry of the
 call itself. One retry workflow at a time per target run (concurrency on the run's ID).
@@ -139,14 +146,16 @@ retry's request, nothing else about the retry counts as shown. If it does not st
 retry cannot work this way, and the choice comes back here.
 
 - The choice is written in `docs/release-procedure.md`.
-- On a `macos` run that is not a release (a pull request from this repository, or a push
-  to `main`), a job that got no runner was retried without a person, or, if the lead
-  chose report only, reported: the retry's log shows its decision and the target run's
-  ID and attempt; the run's next attempt is seen to start and its macOS job to get a
-  runner. If the promised second retry depends on the next completion reaching the
-  workflow, that is shown too, or the procedure keeps a person as the fallback.
+- Report mode (switch off), on a `macos` run that is not a release: for a job that got no
+  runner, the first job's log and summary name the run and its attempt and say that a
+  person should re-run it; there is no write token, no call and no new attempt from the
+  workflow.
+- Retry mode (switch on): the same, then the write job's log shows the call, and the
+  run's next attempt is seen to start and its macOS job to get a runner. If a second
+  automatic retry is claimed, the next completed event is shown to reach the workflow;
+  otherwise a person stays the fallback after the first retry.
 
-## review-security's view (2026-12-11, on 712a3c5f)
+## review-security's view (2026-12-11, on 712a3c5f and 21284ab6)
 
 Taken into this version: the job-scoped built-in token in a default-branch `workflow_run`
 workflow, with no App grant; the narrow first scope (the `macos` workflow, this
@@ -154,12 +163,19 @@ repository's pull requests and `main`); no automatic retry on tag runs; the sign
 necessary, not sufficient, evidence; duration as corroboration only; expected skips
 allowed; latest attempt, every page of jobs, a read before the call, no blind retries,
 one per run, a stop after attempt 3; and the trial's evidence beyond an accepted request.
+On 21284ab6: a read-only report job and a write job that runs only when eligible and
+switched on (a missing or unknown value is off), and Done split by mode.
 `macos-15` is reasonable as its own label change if both builds still check the
 advertised minimum and the tests pass; that check reads the program's metadata, and is
 not a run on macOS 14.
 
-## For the Product Lead
+## The Product Lead's choices (2026-12-11)
 
-1. Retry with a stop switch, accepting that a person's cancel of a queued job may be
-   undone on these runs; or report only.
-2. The label change to `macos-15`, as its own change.
+1. **Retry, with the stop switch** (`MACOS_NO_RUNNER_RETRY`; off unless set to `on`). It
+   is first built and run in report mode; the switch is turned on for the write trial.
+   Accepted trade-off: a person who cancels a macOS job
+   that is still waiting for a runner, on a pull request or a push to `main`, may see it
+   started again. That is rare, and the harm is bounded at two retries; the stop switch
+   turns the retry into a report.
+2. **`macos-15` first, as its own small change**, so that it shows whether the label
+   alone ends the shortage. The retry follows as a second change.
