@@ -44,11 +44,17 @@ each release, and kept in the repository (`scripts/install.sh`):
 - **It pins the release:** the tag, the commit and the SHA-256 of each of the four archives are
   written into the script, from the release run's build log (as the release notes' receipts are),
   and reviewed with it.
-- **One command:** `curl -fsSL https://agentinboxprotocol.com/install -o aip-install && sh aip-install`.
-  It is not `curl | sh`: the script runs only once downloaded whole, and it refuses any archive
-  whose SHA-256 differs from its pinned value. The careful route is two commands: download it,
-  compare its own SHA-256 with the one published in the release notes and on the install page,
-  then run it.
+- **One command, which checks the installer before running it:** the pasted line carries the
+  installer's own SHA-256, and runs it only if that matches:
+
+  ```
+  curl -fsSL https://agentinboxprotocol.com/install-<tag> -o aip-install && echo "<the installer's SHA-256>  aip-install" | shasum -a 256 -c && sh aip-install
+  ```
+
+  So nothing downloaded runs before it is verified: the line checks the installer, and the
+  installer checks the archive against the digests pinned in it. It is never `curl | sh`. The
+  line is published, whole, in the release notes and on the install page; a person copies it from
+  there.
 - **What it does:** choose the archive for this computer (macOS on Apple silicon, Linux x86_64 or
   aarch64, `--musl` on x86_64); refuse if `~/aip` exists or anything above it is writable by
   others; download the archive over HTTPS into a private staging folder; check its SHA-256
@@ -58,10 +64,12 @@ each release, and kept in the repository (`scripts/install.sh`):
 - **Apple's Gatekeeper:** a file fetched with `curl` carries no quarantine flag, so the unsigned
   program runs without a warning, as today. A program downloaded through a browser would be
   blocked; the install page says so.
-- **Where the trust sits:** in the reviewed installer, delivered from the project's own site over
-  HTTPS (whose files are checked live against the reviewed build after each deploy), and in the
-  digests it pins. That is the trust the site already carries for the guide's commands. The
-  attestation is checked whenever the GitHub CLI is there, and remains the stronger check.
+- **Where the trust sits:** in the page the person copies the line from (the release notes on
+  GitHub, and the install page on the project's site, whose files are checked live against the
+  reviewed build after each deploy). That page fixes the installer's SHA-256; the installer, once
+  verified, fixes the archives'. The installer's address is per release (`install-<tag>`), so a
+  line copied earlier never runs a later installer. The attestation is checked whenever the
+  GitHub CLI is there, and remains the stronger check.
 
 What it replaces: the guide's step 1 for a person (the clone and `install-release.py` stay, for
 someone who wants to build from a checked-out commit or check the attestation without the
