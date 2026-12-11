@@ -21,7 +21,7 @@ SSH access you already have.
   - the release's commit, 40 characters;
   - if you do not use the GitHub CLI: the SHA-256 of the release's archive for your computer,
     named with its tag, its commit and its file (for example
-    `agent-inbox-v0.1.0-macos-arm64.tar`, or the `-musl` one), not of the program inside it,
+    `agent-inbox-v0.1.1-macos-arm64.tar`, or the `-musl` one), not of the program inside it,
     and not copied from the release page.
 
   The operator's message (its form is [at the end of this page](#for-the-relays-operator))
@@ -102,7 +102,7 @@ CLI**, signed in:
 
 ```
 cd ~/aip-pilot &&
-python3 -I scripts/install-release.py v0.1.0 "$C"
+python3 -I scripts/install-release.py v0.1.1 "$C"
 ```
 
 **Without it**, with the archive's SHA-256 the operator gave you (see "Before you start") on
@@ -111,7 +111,7 @@ the first line:
 ```
 D=REPLACE-with-the-sha256-from-the-operator
 cd ~/aip-pilot &&
-python3 -I scripts/install-release.py v0.1.0 "$C" --digest "$D"
+python3 -I scripts/install-release.py v0.1.1 "$C" --digest "$D"
 ```
 
 Choose one before you start: the second is not a way round the first. The script checks each
@@ -150,11 +150,11 @@ x86_64 only, add `--musl` to the install line for the static build (and, with `-
 use the operator's SHA-256 for the `-musl` archive). To build from source
 instead, for another commit, follow [the quickstart](quickstart.md)'s build step.
 
-This install was run from the published v0.1.0 release on 2026-12-10. On a Mac with Apple
-silicon, with the GitHub CLI signed in, it ran to its end and the installed program answered
-`Usage: agent-inbox setup`. On Linux (aarch64), with `--digest`, the archive matched the digest
-and the program answered the same. Without `--digest`, the script itself stops unless the
-archive's attestation check passes.
+This install was run from the published v0.1.1 release on 2026-12-11 on Linux (aarch64, with
+`--digest`): the archive matched the digest and the installed program answered `Usage:
+agent-inbox setup`. On a Mac with Apple silicon it was run from the v0.1.0 release on
+2026-12-10, with the GitHub CLI signed in: it ran to its end and the program answered the same.
+Without `--digest`, the script itself stops unless the archive's attestation check passes.
 
 ## 2. The tunnel to the relay
 
@@ -568,7 +568,7 @@ Then, in the same terminal, this one. Tell me its last line when it ends.
 
 ```
 cd ~/aip-pilot &&
-python3 -I scripts/install-release.py v0.1.0 "$C"
+python3 -I scripts/install-release.py v0.1.1 "$C"
 ```
 
 If it says "install: done", go on with step 1's check and step 2 of

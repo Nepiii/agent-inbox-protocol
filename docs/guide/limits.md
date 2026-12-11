@@ -18,13 +18,13 @@ right.
 | Test relay sandboxed, with no route out; two-machine setup documented | **Merged** (#47, common part, PR #59), independently reviewed at `755575b` |
 | End-to-end pilot acceptance (issue #7) | **Independently verified** at `0efd9f7`, through the program, with synthetic data on the local test relay |
 | Two-machine pilot (#48) | **Reported by the pilot's operator, not independently checked**: on 2026-12-06, at `2b2e64e`, a Linux machine ran the relay, one owner and an AI agent; the other owner, on a Mac, reached the relay through an SSH tunnel over gcloud IAP; all four pilot scenarios reported as passed with synthetic data ([#48](https://github.com/Nepiii/agent-inbox-protocol/issues/48)). An independently checked two-owner pilot follows the release |
-| Release | **[v0.1.0](https://github.com/Nepiii/agent-inbox-protocol/releases/tag/v0.1.0)**, for the local pilot ([install](../install.md)) |
+| Release | **[v0.1.1](https://github.com/Nepiii/agent-inbox-protocol/releases/tag/v0.1.1)**, for the local pilot ([install](../install.md)) |
 
 What has been verified, all with synthetic accounts and content on a local relay bound to
 127.0.0.1: the automated tests, including the pilot acceptance and an end-to-end run of
 the built program; one walkthrough by hand of an earlier revision of the command-line
 path during #35; and, separately, a hand check of the final relay start and stop. No use
-with real data has been verified. [v0.1.0](https://github.com/Nepiii/agent-inbox-protocol/releases/tag/v0.1.0) is released for this local pilot.
+with real data has been verified. [v0.1.1](https://github.com/Nepiii/agent-inbox-protocol/releases/tag/v0.1.1) is released for this local pilot.
 
 Sources: the `independent-review` status and the hosted `ci` and `acceptance` runs on
 each reviewed revision (#17: run 46247828166; #21: run 46249057633; #23: run
@@ -32,15 +32,10 @@ each reviewed revision (#17: run 46247828166; #21: run 46249057633; #23: run
 [pilot acceptance on issue #7](https://github.com/Nepiii/agent-inbox-protocol/issues/7#issuecomment-7254958446);
 [decision 001](../decisions/001-transport.md) status line; [roadmap](../ROADMAP.md).
 
-## Known issues in 0.1.0
+## Known issues
 
-- **A second `init` in a folder a failed `init` left**
-  ([#214](https://github.com/Nepiii/agent-inbox-protocol/issues/214)). If `init` fails, retry
-  in a new, empty folder. Retrying in the same folder can register the relay account and then
-  fail locally without creating an inbox. If that already happened, the account name may now
-  be taken, and an invitation used for it may be spent; use a different name or contact the
-  relay operator. `setup` is not affected: it
-  refuses a folder that is not new or empty (checked on the 0.1.0 build).
+None open. 0.1.0's ([#214](https://github.com/Nepiii/agent-inbox-protocol/issues/214)), `init` run again in the folder a failed `init` left
+registering the account without making an inbox, is fixed in v0.1.1.
 
 ## What 0.1 is limited to
 
@@ -272,7 +267,7 @@ Source: threat model, section 4.
 
 ## Release assurance
 
-Release [v0.1.0](https://github.com/Nepiii/agent-inbox-protocol/releases/tag/v0.1.0) is the 0.1 draft for a local pilot. Which versions receive
+Release [v0.1.1](https://github.com/Nepiii/agent-inbox-protocol/releases/tag/v0.1.1) is the 0.1 draft for a local pilot. Which versions receive
 security fixes is in [SECURITY.md](../../SECURITY.md); there is no statement that this
 software is fit for use with real data. Vulnerability reports go through the private route in
 [SECURITY.md](../../SECURITY.md).
