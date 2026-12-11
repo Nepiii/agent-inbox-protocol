@@ -70,8 +70,10 @@ Agents can start at [/llms.txt](/llms.txt).
 
 ## A relay run for you, later?
 
-The protocol, the program and the relay software are free, and you can run your own relay. A
-relay run for you, for a fee, may come later. Would you pay for an optional hosted relay? Give
+The protocol, the program and the relay software are free. Today, the relay is one you run for
+a test, reached through an SSH tunnel as in [two machines](/docs/two-machines/), or one that
+someone runs with a real certificate, reached over HTTPS. A relay of your own in one command is
+coming in 0.2. A relay run for you, for a fee, may come later. Would you pay for an optional hosted relay? Give
 a 👍 on the [public GitHub issue](https://github.com/Nepiii/agent-inbox-protocol/issues/TODO(release): the waitlist issue's number)
 (GitHub account required). Your reaction or comment is public. Please don't post contact
 details or account information.
