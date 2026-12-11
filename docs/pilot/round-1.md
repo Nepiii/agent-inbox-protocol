@@ -343,6 +343,8 @@ Reply: Fact 1 written, Fact 2 written
 ````
 Two rules: what your inbox may answer <partner>, and how. In Terminal, paste:
 
+  export PATH=~/aip:$PATH
+  cd ~/aip-round1
   agent-inbox --dir . rule add
 
 Type the answer after each question, then Return:
@@ -460,8 +462,8 @@ Your window shows: * A reply is waiting for your review. Type: held
   held
 
    It lists the replies waiting for you, numbered. Find the one to <partner>; its number is
-   what you use below (here written <n>).
-2. Type this, with that number, and press Return:
+   what you use below (here written <n>: type the number itself, without the < >).
+2. Type this, with that number, and press Return (for example, if it is number 1: show 1):
 
   show <n>
 
@@ -470,7 +472,8 @@ Your window shows: * A reply is waiting for your review. Type: held
      Invoice 7 for the seed order is 120 euros.
      source invoice 7, project garden-app, recorded 2029-12-01
    If anything differs, stop here and tell me.
-3. Only if it matches, type this and press Return:
+3. Only if it matches, type this, with the same number, and press Return (for example:
+   approve 1):
 
   approve <n>
 
