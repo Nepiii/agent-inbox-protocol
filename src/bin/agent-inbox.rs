@@ -59,9 +59,10 @@ fn main() -> ExitCode {
             } else {
                 format!("agent-inbox: {message} [{code}]")
             };
-            // One write for the whole line: standard error is unbuffered, and eprintln!
-            // writes each piece of its format on its own, so a reader that stops at the
-            // program's exit could otherwise see the prefix without the message.
+            // The line is assembled first, then written with one write_all call: standard
+            // error is unbuffered, and eprintln! writes each piece of its format on its
+            // own. write_all does not promise one underlying write; a reader still reads
+            // until the program's output ends.
             let _ =
                 std::io::Write::write_all(&mut std::io::stderr(), format!("{line}\n").as_bytes());
             ExitCode::from(exit as u8)
