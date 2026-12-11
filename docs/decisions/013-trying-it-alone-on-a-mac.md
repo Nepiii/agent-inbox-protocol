@@ -168,8 +168,9 @@ so practice cannot depend on one.
 
 ## Recommendation
 
-**C, under its four conditions and its isolation requirements**, for 0.2. It is what was asked for: one person, on a Mac,
-seeing the program work with nothing to install beyond the program. Its limit is said plainly,
+**C, under its four conditions and its isolation requirements**, for 0.2. It is what was
+asked for: one person, on a Mac, seeing the program work with nothing to install beyond the
+program. Its limit is said plainly,
 on screen and in the guide: a practice relay, not a relay. Pairing with another person, and
 anything that counts as evidence about a real relay, still needs a real one, and the shared
 test suite is what keeps the stand-in honest. build-protocol owns it.
