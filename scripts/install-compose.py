@@ -19,7 +19,8 @@ archives, as published:
    GNU 'L'/'K'); and nothing after the two members but the zero blocks that end the archive.
    So the installer, which pins these bytes, only ever gives tar an archive already shown to
    hold exactly those two plain files, from the reviewed build. The digest pinned is that of
-   the very bytes checked.
+   the very bytes checked, and so are the two members' digests, taken from those same records:
+   the installer passes them to the program's self-install, which compares the bytes it copies.
 4. The template's pin lines are each replaced once; the output is created new (never
    overwritten), and must hold no placeholder.
 5. It prints the four archives' SHA-256, the installer's own SHA-256, and the pasted command
@@ -73,8 +74,9 @@ def nul_padded(field, what):
 
 
 def check_archive(data, label):
-    """Exactly two plain ustar members, agent-inbox and THIRD-PARTY-NOTICES, then the end."""
-    seen, off = [], 0
+    """Exactly two plain ustar members, agent-inbox and THIRD-PARTY-NOTICES, then the end.
+    Returns each member's SHA-256, of the exact bytes its record holds."""
+    seen, off, digests = [], 0, {}
     while True:
         block = data[off:off + BLOCK]
         if len(block) < BLOCK:
@@ -97,6 +99,7 @@ def check_archive(data, label):
         if size > MAX_MEMBER:
             raise Stop(f"{label}: {name} is too large")
         seen.append(name)
+        digests[name] = hashlib.sha256(data[off + BLOCK:off + BLOCK + size]).hexdigest()
         off += BLOCK + -(-size // BLOCK) * BLOCK
         if off > len(data):
             raise Stop(f"{label}: {name} runs past the end of the archive")
@@ -105,6 +108,7 @@ def check_archive(data, label):
         raise Stop(f"{label}: the archive does not end with zero blocks only")
     if sorted(seen) != sorted(MEMBERS):
         raise Stop(f"{label}: the archive does not hold exactly agent-inbox and THIRD-PARTY-NOTICES")
+    return digests
 
 
 def receipts(path, tag):
@@ -151,8 +155,10 @@ def compose(tag, commit, receipts_path, folder, out):
         digest = hashlib.sha256(data).hexdigest()
         if digest != expected[name]:
             raise Stop(f"{name} does not match the release run's receipt")
-        check_archive(data, name)
+        members = check_archive(data, name)
         pins[key] = sums[name] = digest
+        pins[f"{key}_PROGRAM"] = members["agent-inbox"]
+        pins[f"{key}_NOTICES"] = members["THIRD-PARTY-NOTICES"]
     text = (HERE / "install.sh").read_text(encoding="utf-8")
     for key, value in pins.items():
         text, n = re.subn(rf"^{key}='(?:v0\.0\.0|0+)'$", f"{key}='{value}'", text, flags=re.M)

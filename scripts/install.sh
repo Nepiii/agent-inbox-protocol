@@ -26,8 +26,10 @@
 #    cleared, the listing must be exactly those two names; only they are extracted, into an
 #    empty folder that must then hold exactly those two regular files, not links to each other.
 # 8. The verified program is run by its exact staged path to install itself
-#    (agent-inbox self-install --to ~/aip): it checks the folders above ~/aip, runs itself once,
-#    and publishes ~/aip with one exclusive atomic rename, or stops with nothing installed.
+#    (agent-inbox self-install --to ~/aip, with the two members' SHA-256 pinned below): it
+#    checks the folders above ~/aip, hashes exactly the bytes it copies against those pins, runs
+#    itself once, and publishes ~/aip with one exclusive atomic rename, or stops with nothing
+#    installed. Not as root: it installs into the person's own home folder.
 #
 # No start-up file is changed. Any stop prints one line in the program's own format, ending with
 # the check's code in square brackets: "agent-inbox install: <what> Nothing was installed. [<code>]".
@@ -38,9 +40,17 @@ unset TAR_OPTIONS TAR_READER_OPTIONS TAR_WRITER_OPTIONS TAPE
 TAG='v0.0.0'
 COMMIT='0000000000000000000000000000000000000000'
 SHA256_MACOS_ARM64='0000000000000000000000000000000000000000000000000000000000000000'
+SHA256_MACOS_ARM64_PROGRAM='0000000000000000000000000000000000000000000000000000000000000000'
+SHA256_MACOS_ARM64_NOTICES='0000000000000000000000000000000000000000000000000000000000000000'
 SHA256_LINUX_X86_64='0000000000000000000000000000000000000000000000000000000000000000'
+SHA256_LINUX_X86_64_PROGRAM='0000000000000000000000000000000000000000000000000000000000000000'
+SHA256_LINUX_X86_64_NOTICES='0000000000000000000000000000000000000000000000000000000000000000'
 SHA256_LINUX_AARCH64='0000000000000000000000000000000000000000000000000000000000000000'
+SHA256_LINUX_AARCH64_PROGRAM='0000000000000000000000000000000000000000000000000000000000000000'
+SHA256_LINUX_AARCH64_NOTICES='0000000000000000000000000000000000000000000000000000000000000000'
 SHA256_LINUX_X86_64_MUSL='0000000000000000000000000000000000000000000000000000000000000000'
+SHA256_LINUX_X86_64_MUSL_PROGRAM='0000000000000000000000000000000000000000000000000000000000000000'
+SHA256_LINUX_X86_64_MUSL_NOTICES='0000000000000000000000000000000000000000000000000000000000000000'
 
 REPO='Nepiii/agent-inbox-protocol'
 stage=''
@@ -72,13 +82,25 @@ esac
 system=$(uname -s)
 machine=$(uname -m)
 case "$system/$machine/$musl" in
-    Darwin/arm64/no) platform=macos-arm64; label='macOS (Apple silicon)'; want=$SHA256_MACOS_ARM64 ;;
-    Linux/x86_64/no) platform=linux-x86_64; label='Linux (x86_64)'; want=$SHA256_LINUX_X86_64 ;;
-    Linux/aarch64/no) platform=linux-aarch64; label='Linux (aarch64)'; want=$SHA256_LINUX_AARCH64 ;;
-    Linux/x86_64/yes) platform=linux-x86_64-musl; label='Linux (x86_64, static)'; want=$SHA256_LINUX_X86_64_MUSL ;;
+    Darwin/arm64/no) platform=macos-arm64; label='macOS (Apple silicon)'
+        want=$SHA256_MACOS_ARM64; program_sha=$SHA256_MACOS_ARM64_PROGRAM
+        notices_sha=$SHA256_MACOS_ARM64_NOTICES ;;
+    Linux/x86_64/no) platform=linux-x86_64; label='Linux (x86_64)'
+        want=$SHA256_LINUX_X86_64; program_sha=$SHA256_LINUX_X86_64_PROGRAM
+        notices_sha=$SHA256_LINUX_X86_64_NOTICES ;;
+    Linux/aarch64/no) platform=linux-aarch64; label='Linux (aarch64)'
+        want=$SHA256_LINUX_AARCH64; program_sha=$SHA256_LINUX_AARCH64_PROGRAM
+        notices_sha=$SHA256_LINUX_AARCH64_NOTICES ;;
+    Linux/x86_64/yes) platform=linux-x86_64-musl; label='Linux (x86_64, static)'
+        want=$SHA256_LINUX_X86_64_MUSL; program_sha=$SHA256_LINUX_X86_64_MUSL_PROGRAM
+        notices_sha=$SHA256_LINUX_X86_64_MUSL_NOTICES ;;
     */*/yes) stop platform "--musl is for Linux x86_64 only." ;;
     *) stop platform "There is no Agent Inbox build for $system on $machine." ;;
 esac
+
+if [ "$(id -u)" = 0 ]; then
+    stop root "Run it as yourself, not as root or with sudo: it installs into your own home folder."
+fi
 
 case "${HOME-}" in
     /*) ;;
@@ -175,7 +197,8 @@ fi
 printf '%s\n' "$checked"
 
 errors="$stage/self-install.err"
-if ! "$staged/agent-inbox" self-install --to "$dest" >/dev/null 2>"$errors"; then
+if ! "$staged/agent-inbox" self-install --to "$dest" --program-sha256 "$program_sha" \
+    --notices-sha256 "$notices_sha" >/dev/null 2>"$errors"; then
     line=$(tail -n 1 "$errors")
     case "$line" in
         'agent-inbox: '*'['*']') printf '%s\n' "$line" >&2; exit 1 ;;

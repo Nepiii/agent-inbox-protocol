@@ -42,7 +42,7 @@ CASES = []
 # The only system tools the installer (and the pasted command) may use: the tests' PATH holds
 # links to these and to the fakes, nothing else, so a call to git, python3 or the machine's own
 # gh fails. shasum is optional (Linux may lack it; a Mac has it).
-TOOLS = ("sh", "mktemp", "chmod", "cut", "tar", "sort", "ls", "mkdir", "rm", "tail", "sed", "sha256sum",
+TOOLS = ("sh", "id", "mktemp", "chmod", "cut", "tar", "sort", "ls", "mkdir", "rm", "tail", "sed", "sha256sum",
          "shasum", "cp", "dirname", "cat")
 
 
@@ -69,6 +69,10 @@ def tar_bytes(entries):
 
 def good_tar():
     return tar_bytes([("agent-inbox", PROGRAM.encode(), "file"), ("THIRD-PARTY-NOTICES", b"notices\n", "file")])
+
+
+PROGRAM_SHA = hashlib.sha256(PROGRAM.encode()).hexdigest()
+NOTICES_SHA = hashlib.sha256(b"notices\n").hexdigest()
 
 
 def write_exec(path, text):
@@ -98,8 +102,10 @@ class Case:
         self.name = f"agent-inbox-{TAG}-{platform}.tar"
         data = good_tar() if archive is None else archive
         (self.fix / self.name).write_bytes(data)
-        sums = {k: "0" * 64 for k in PIN.values()}
+        sums = {k + suffix: "0" * 64 for k in PIN.values() for suffix in ("", "_PROGRAM", "_NOTICES")}
         sums[PIN[platform]] = hashlib.sha256(data).hexdigest()
+        sums[PIN[platform] + "_PROGRAM"] = PROGRAM_SHA
+        sums[PIN[platform] + "_NOTICES"] = NOTICES_SHA
         all_pins = {"TAG": TAG, "COMMIT": COMMIT, **sums, **(pins or {})}
         self.installer = self.root / "install"
         self.installer.write_text(filled(all_pins))
@@ -171,7 +177,8 @@ class Installs(unittest.TestCase):
             f"  {c.dest}/agent-inbox"])
         self.assertEqual(r.stderr, "")
         self.assertEqual(sorted(p.name for p in c.dest.iterdir()), ["THIRD-PARTY-NOTICES", "agent-inbox"])
-        self.assertEqual(c.ran.read_text().split(), ["run", "self-install", "--to", str(c.dest)])
+        self.assertEqual(c.ran.read_text().split(), ["run", "self-install", "--to", str(c.dest),
+                                                     "--program-sha256", PROGRAM_SHA, "--notices-sha256", NOTICES_SHA])
         self.assert_clean(c)
 
     def test_curl_is_https_only_and_reads_no_config(self):
@@ -260,6 +267,11 @@ class Refuses(unittest.TestCase):
         self.assertEqual(list(c.tmp.iterdir()), [], "the staging folder was left behind")
         self.assertEqual((c.home / ".zprofile").read_text(), c.profile)
         return lines[0]
+
+    def test_root(self):
+        c = Case()
+        write_exec(c.bin / "id", "#!/bin/sh\n[ \"$1\" = -u ] && echo 0\n")
+        self.refused(c, "root", downloaded=False)
 
     def test_the_template_itself(self):
         c = Case(pins={"TAG": "v0.0.0"})
@@ -406,6 +418,8 @@ class Composes(unittest.TestCase):
         digest = hashlib.sha256(good_tar()).hexdigest()
         for key in PIN.values():
             self.assertIn(f"{key}='{digest}'", text)
+            self.assertIn(f"{key}_PROGRAM='{PROGRAM_SHA}'", text)
+            self.assertIn(f"{key}_NOTICES='{NOTICES_SHA}'", text)
         installer = hashlib.sha256(out.read_bytes()).hexdigest()
         lines = r.stdout.splitlines()
         self.assertIn(f"installer install-{TAG} sha256 {installer}", lines)
