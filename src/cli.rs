@@ -30,13 +30,13 @@ use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, Lines};
 
 use crate::{
-    agent::Claimed,
+    agent::{Claimed, ExistingAccountFailure, IdentityOnAccount},
     envelope::{REPLY_EXT, REQUEST_EXT},
     inbox::{
         load_facts, AskedQuestion, MarkerStore, MemoryFacts, Rule, RuleTable, MAX_QUESTIONS_KEPT,
         MAX_QUESTION_PARTS, MAX_QUESTION_SHOWN,
     },
-    owner::{AgentEvent, Arrival, Command, Console, Outcome, Owner},
+    owner::{AgentEvent, Arrival, Command, Console, Outcome, Owner, Peer},
     release::{AlertSurface, HeldSummary, ItemKey, Released},
     requester::{GrantEnd, GrantSpec},
     transport::Method,
@@ -96,6 +96,10 @@ pub const ERROR_CODES: &[(&str, &str)] = &[
     (
         "relay-access-refused",
         "the relay refused this address (it may not be open to it yet)",
+    ),
+    (
+        "account-in-use",
+        "the existing account is not one made for this inbox alone (another device, an identity, or an unclear answer)",
     ),
     (
         "store-passphrase-wrong",
@@ -204,6 +208,7 @@ fn agent_error_code(e: &AgentError) -> &'static str {
     match e {
         AgentError::StorePassphrase => "store-passphrase-wrong",
         AgentError::StoreBusy => "store-in-use",
+        AgentError::AccountInUse(_) | AgentError::AccountUnclear(_) => "account-in-use",
         AgentError::UnknownInvite => "invite-used",
         AgentError::InviteExpired => "invite-expired",
         AgentError::InvalidPairingInput(_) => "pairing-file-invalid",
@@ -300,6 +305,385 @@ pub fn read_pairing_line(input: &mut impl std::io::BufRead, what: &str) -> Resul
 
 fn fail<T>(text: impl Into<String>) -> Result<T, Failure> {
     Err(Failure::refused(text))
+}
+
+/// `--text` (Decision 011, A) is for a person at a terminal, who pastes a block or gets one
+/// to paste: not with `--json` or `--non-interactive`, and not with a file in or out.
+fn pasted_text(text: bool, mode: Mode, out: bool, file_in: bool) -> Result<bool, Failure> {
+    if !text {
+        return Ok(false);
+    }
+    if mode.json || mode.non_interactive {
+        return fail("--text is for a person at a terminal; scripts give the file, or its bytes on standard input");
+    }
+    if out || file_in {
+        return fail("--text is instead of a file: give --text, or a file, not both");
+    }
+    Ok(true)
+}
+
+/// The marks a terminal puts around pasted text once bracketed paste is on.
+const PASTE_START: &[u8] = b"\x1b[200~";
+const PASTE_END: &[u8] = b"\x1b[201~";
+/// The longest typed answer to a code's question.
+const MAX_ANSWER: usize = 64;
+
+/// The controlling terminal for one pasted-block exchange (Decision 011, A), opened by
+/// this for reading and writing: its mode, every read, every write and every flush use
+/// this one descriptor, so the prompt, the block and the answer are on the same terminal.
+/// From before the block is pasted until the answer to its code's question is read,
+/// bracketed paste is on (the terminal marks every paste with [`PASTE_START`] and
+/// [`PASTE_END`]) and input is taken as it comes, not echoed. It is never switched off in
+/// between, so a paste at any moment of the exchange, the question's included, arrives
+/// marked. Everything is put back when this is dropped. If the terminal cannot be put in
+/// that mode, nothing is read.
+#[cfg(unix)]
+pub struct PasteTerminal {
+    saved: libc::termios,
+    tty: std::fs::File,
+    /// The same controlling terminal, opened again for reading only and without blocking:
+    /// a read after the terminal was found ready returns at once even if its input was
+    /// flushed meanwhile (Ctrl-C), and the wait goes back to both descriptors.
+    input: std::fs::File,
+    /// The read end of a pipe whose write end is a [`PasteCancel`]: every read waits on it
+    /// too, and ends as soon as it is readable.
+    cancel: std::fs::File,
+    cancel_write: Option<std::fs::File>,
+}
+
+/// Ends a [`PasteTerminal`]'s wait for input at once, from another thread: its read
+/// returns, the exchange is refused, and the terminal is put back when it is dropped.
+#[cfg(unix)]
+pub struct PasteCancel(std::fs::File);
+
+#[cfg(unix)]
+impl PasteCancel {
+    pub fn cancel(&self) {
+        let _ = (&self.0).write_all(b"x");
+    }
+}
+
+/// A pipe, both ends closed on exec.
+#[cfg(unix)]
+fn cancel_pipe() -> std::io::Result<(std::fs::File, std::fs::File)> {
+    use std::os::fd::FromRawFd;
+    let mut fds = [0; 2];
+    // SAFETY: pipe writes two descriptors into `fds` on success.
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    for fd in fds {
+        // SAFETY: fcntl on a descriptor pipe just made.
+        unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+    }
+    // SAFETY: each descriptor is new and owned by the File made from it alone.
+    Ok(unsafe {
+        (
+            std::fs::File::from_raw_fd(fds[0]),
+            std::fs::File::from_raw_fd(fds[1]),
+        )
+    })
+}
+
+#[cfg(unix)]
+impl PasteTerminal {
+    /// Opens the controlling terminal. `input`, if given, is the descriptor the caller
+    /// reads its owner's input from (standard input, or the session's terminal): unless it
+    /// is that same terminal device, nothing is opened, so another terminal can never
+    /// supply the answer to a question shown on this one.
+    pub fn open(input: Option<std::os::fd::RawFd>) -> Result<Self, Failure> {
+        use std::os::fd::AsRawFd;
+        let not_terminal =
+            || Failure::refused("a pasted block is read from a terminal only; nothing was done");
+        let tty = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/dev/tty")
+            .map_err(|_| not_terminal())?;
+        let fd = tty.as_raw_fd();
+        // `/dev/tty` is this process's controlling terminal. The caller's input must be that
+        // same terminal: tcgetpgrp answers only for the controlling terminal of the calling
+        // process, and fails (ENOTTY) for any other terminal or anything that is not one.
+        if let Some(input) = input {
+            // SAFETY: tcgetpgrp only queries the descriptor.
+            if unsafe { libc::tcgetpgrp(input) } < 0 {
+                return Err(Failure::refused(
+                    "the input is not this window's own terminal, so a pasted block is not read from it; nothing was done",
+                ));
+            }
+        }
+        // SAFETY: tcgetattr writes one termios into the zeroed value on success.
+        let mut saved: libc::termios = unsafe { std::mem::zeroed() };
+        if unsafe { libc::tcgetattr(fd, &mut saved) } != 0 {
+            return Err(not_terminal());
+        }
+        let mut raw = saved;
+        raw.c_lflag &= !(libc::ICANON | libc::ECHO);
+        raw.c_cc[libc::VMIN] = 1;
+        raw.c_cc[libc::VTIME] = 0;
+        // SAFETY: a valid termios for a descriptor tcgetattr accepted.
+        if unsafe { libc::tcsetattr(fd, libc::TCSANOW, &raw) } != 0 {
+            return Err(not_terminal());
+        }
+        let input = {
+            use std::os::unix::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open("/dev/tty")
+        };
+        let input = input.map_err(|_| {
+            // SAFETY: the termios tcgetattr gave for this descriptor.
+            unsafe { libc::tcsetattr(fd, libc::TCSANOW, &saved) };
+            not_terminal()
+        })?;
+        let (cancel, cancel_write) = cancel_pipe().map_err(|_| {
+            // SAFETY: the termios tcgetattr gave for this descriptor.
+            unsafe { libc::tcsetattr(fd, libc::TCSANOW, &saved) };
+            not_terminal()
+        })?;
+        let terminal = Self {
+            saved,
+            tty,
+            input,
+            cancel,
+            cancel_write: Some(cancel_write),
+        };
+        if !terminal.say("\x1b[?2004h") {
+            return Err(not_terminal());
+        }
+        Ok(terminal)
+    }
+
+    /// Writes `text` to the terminal; `true` only if all of it was written and flushed.
+    pub fn say(&self, text: &str) -> bool {
+        (&self.tty)
+            .write_all(text.as_bytes())
+            .and_then(|()| (&self.tty).flush())
+            .is_ok()
+    }
+
+    fn fd(&self) -> std::os::fd::RawFd {
+        use std::os::fd::AsRawFd;
+        self.tty.as_raw_fd()
+    }
+
+    /// What ends this terminal's wait for input from another thread. Given once.
+    pub fn canceller(&mut self) -> Option<PasteCancel> {
+        self.cancel_write.take().map(PasteCancel)
+    }
+
+    /// Reads what the terminal has, waiting for it, unless the [`PasteCancel`] fires first:
+    /// then nothing more is read from the terminal.
+    fn read(&self, chunk: &mut [u8]) -> std::io::Result<usize> {
+        use std::os::fd::AsRawFd;
+        loop {
+            let mut wait = [
+                libc::pollfd {
+                    fd: self.input.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: self.cancel.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+            ];
+            // SAFETY: two valid pollfds.
+            let ready = unsafe { libc::poll(wait.as_mut_ptr(), 2, -1) };
+            if ready < 0 {
+                let error = std::io::Error::last_os_error();
+                if error.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(error);
+            }
+            if wait[1].revents != 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Interrupted,
+                    "stopped",
+                ));
+            }
+            if wait[0].revents == 0 {
+                continue;
+            }
+            // Never blocks: if the input went away since it was ready, wait again for
+            // both the terminal and the cancel.
+            // SAFETY: `chunk` is a valid, writable buffer of its length.
+            let n = unsafe {
+                libc::read(
+                    self.input.as_raw_fd(),
+                    chunk.as_mut_ptr().cast(),
+                    chunk.len(),
+                )
+            };
+            if n >= 0 {
+                return Ok(n as usize);
+            }
+            let error = std::io::Error::last_os_error();
+            match error.kind() {
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted => continue,
+                _ => return Err(error),
+            }
+        }
+    }
+
+    /// The pasted block: it must arrive as one paste, between the marks, and be exactly one
+    /// block of `kind`. Anything typed before the paste, anything after its end mark, and
+    /// input with no marks (a terminal that does not mark pastes) refuse it: where a paste
+    /// cannot be told from typing, nothing is accepted. The read is bounded as it goes.
+    /// Afterwards, the terminal's waiting input is discarded.
+    pub fn block(&mut self, kind: crate::pairfile::Kind) -> Result<Vec<u8>, Failure> {
+        let refused = |why: String| {
+            Failure::refused(format!("that is not an {} block: {why}", kind.word()))
+                .code("pairing-file-invalid")
+        };
+        let mut got: Vec<u8> = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let read = loop {
+            let n = match self.read(&mut chunk) {
+                Ok(n) => n,
+                Err(e) => break Err(refused(format!("it could not be read ({e})"))),
+            };
+            if n == 0 {
+                break Err(refused("the input ended".into()));
+            }
+            got.extend_from_slice(&chunk[..n]);
+            // Line ends typed before the paste are let through; nothing else is.
+            let start = got
+                .iter()
+                .position(|b| !matches!(b, b'\r' | b'\n'))
+                .unwrap_or(got.len());
+            let head = &got[start..];
+            let seen = head.len().min(PASTE_START.len());
+            if head[..seen] != PASTE_START[..seen] {
+                break Err(if head.first() == Some(&0x04) {
+                    refused("nothing was pasted".into())
+                } else {
+                    refused("it was typed, or this terminal does not mark a paste: paste the whole block at once, in a terminal that marks pastes (macOS Terminal, iTerm2 and most Linux terminals do)".into())
+                });
+            }
+            if got.len() > crate::pairtext::MAX_TEXT + 64 {
+                break Err(refused(format!(
+                    "it is longer than {} bytes",
+                    crate::pairtext::MAX_TEXT
+                )));
+            }
+            if head.len() < PASTE_START.len() {
+                continue;
+            }
+            let inner = &head[PASTE_START.len()..];
+            let Some(end) = find(inner, PASTE_END) else {
+                continue;
+            };
+            if find(&inner[..end], PASTE_START).is_some() {
+                break Err(refused("it holds more than one paste".into()));
+            }
+            if !inner[end + PASTE_END.len()..].is_empty() {
+                break Err(refused("something came after the paste".into()));
+            }
+            break crate::pairtext::decode(kind, &inner[..end]).map_err(refused);
+        };
+        discard_pending_input(self.fd());
+        read
+    }
+
+    /// The typed answer to the code's question: one completed line of at most
+    /// [`MAX_ANSWER`] printable characters, echoed as it is typed. Anything else refuses it
+    /// and nothing is decided: the end of input, a read error or Ctrl-D before the line
+    /// ends; a paste or any escape sequence, however it is timed; a character that cannot be
+    /// typed here; a longer line. Afterwards, the terminal's waiting input is discarded.
+    pub fn answer(&mut self) -> Result<String, Failure> {
+        let refused = |why: &str| {
+            Failure::refused(format!("{why}, so nothing was done")).code("code-mismatch")
+        };
+        let mut line: Vec<u8> = Vec::new();
+        let mut byte = [0u8; 1];
+        let read = loop {
+            match self.read(&mut byte) {
+                Ok(1) => {}
+                _ => break Err(refused("no answer was typed")),
+            }
+            match byte[0] {
+                b'\r' | b'\n' => break Ok(String::from_utf8_lossy(&line).trim().to_owned()),
+                0x04 => break Err(refused("no answer was typed")),
+                0x1b => {
+                    break Err(refused(
+                        "the answer was pasted, not typed: type the answer yourself",
+                    ))
+                }
+                0x7f | 0x08 => {
+                    if line.pop().is_some() {
+                        self.say("\x08 \x08");
+                    }
+                }
+                b @ b' '..=b'~' => {
+                    if line.len() >= MAX_ANSWER {
+                        break Err(refused("the answer is too long"));
+                    }
+                    line.push(b);
+                    self.say(std::str::from_utf8(&[b]).unwrap_or_default());
+                }
+                _ => {
+                    break Err(refused(
+                        "the answer holds a character that cannot be typed here",
+                    ))
+                }
+            }
+        };
+        self.say("\n");
+        discard_pending_input(self.fd());
+        read
+    }
+
+    /// Asks `question` (written in full first, or nothing is read) and reads the typed
+    /// answer, for [`check_pairing`]. A refused answer is said, and counts as no.
+    pub fn ask(&mut self, question: &str) -> std::io::Result<String> {
+        if !self.say(question) {
+            return Err(std::io::Error::other("the question could not be shown"));
+        }
+        match self.answer() {
+            Ok(answer) => Ok(answer),
+            Err(Failure(why, ..)) => {
+                self.say(&format!("{why}\n"));
+                Ok(String::new())
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for PasteTerminal {
+    fn drop(&mut self) {
+        self.say("\x1b[?2004l");
+        // SAFETY: the termios tcgetattr gave for this descriptor.
+        unsafe {
+            libc::tcsetattr(self.fd(), libc::TCSANOW, &self.saved);
+        }
+    }
+}
+
+fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+/// Discards whatever input is waiting on `fd` and on the owner's terminal, so that nothing
+/// pasted can answer the next question.
+#[cfg(unix)]
+pub fn discard_pending_input(fd: std::os::fd::RawFd) {
+    // SAFETY: tcflush only discards queued input on a descriptor; errors are ignored
+    // (not a terminal).
+    unsafe {
+        libc::tcflush(fd, libc::TCIFLUSH);
+    }
+    if let Ok(tty) = std::fs::File::open("/dev/tty") {
+        use std::os::fd::AsRawFd;
+        // SAFETY: as above, on the terminal just opened.
+        unsafe {
+            libc::tcflush(tty.as_raw_fd(), libc::TCIFLUSH);
+        }
+    }
 }
 
 // ---- secrets ----------------------------------------------------------------------------
@@ -810,7 +1194,15 @@ pub async fn init(
     secrets: &mut impl Secrets,
 ) -> Result<Config, Failure> {
     let relay = system_relay(relay)?;
-    init_with(dir, &relay, user, device_id, secrets, false).await
+    init_with(
+        dir,
+        &relay,
+        user,
+        AccountSource::Register { device_id },
+        secrets,
+        false,
+    )
+    .await
 }
 
 /// [`init`] with a relay already read, for a pinned CA (`init --relay-ca`).
@@ -821,7 +1213,40 @@ pub async fn init_relay(
     device_id: &str,
     secrets: &mut impl Secrets,
 ) -> Result<Config, Failure> {
-    init_with(dir, relay, user, device_id, secrets, false).await
+    init_with(
+        dir,
+        relay,
+        user,
+        AccountSource::Register { device_id },
+        secrets,
+        false,
+    )
+    .await
+}
+
+/// `init --existing-account` (and `setup` on a taken name the person says is the
+/// inbox's): an inbox from an account that already exists on the relay, made for this
+/// inbox alone by its operator (Decision 009, 2b). No registration is attempted.
+/// `user_id` is the account's complete Matrix ID as its owner gives it
+/// ([`existing_account_id`]); anything else is refused before anything is touched.
+/// `fresh` is `setup`'s promise of a new or empty folder.
+pub async fn init_existing_account(
+    dir: &Path,
+    relay: &crate::relay::Relay,
+    user_id: &str,
+    secrets: &mut impl Secrets,
+    fresh: bool,
+) -> Result<Config, Failure> {
+    let user_id = existing_account_id(user_id)?;
+    init_with(
+        dir,
+        relay,
+        user_id.as_str(),
+        AccountSource::Existing,
+        secrets,
+        fresh,
+    )
+    .await
 }
 
 /// A relay address read strictly, in the system trust mode.
@@ -898,18 +1323,140 @@ pub fn confirmed_ca(
     Ok(crate::relay::Trust::Pinned { sha256, der })
 }
 
+/// The staging name for one publication of `path`: beside it, and this call's alone,
+/// `<name>.new-` and 32 hexadecimal digits from the system's random source. Nothing else
+/// in the folder has that name, and the file is made new under it, so what this call
+/// removes there is only ever what it made itself.
+fn staging_name(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(format!(".new-{}", crate::requester::os_random()));
+    PathBuf::from(name)
+}
+
+/// The steps of `relay-ca replace` that change something, in their order
+/// ([`replace_relay_ca`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReplaceStep {
+    /// The new CA is written under a staging name of the run's own.
+    StageCa,
+    /// The new `config.json` is written under a staging name of the run's own.
+    StageConfig,
+    /// The store's relay record is changed to name the new CA.
+    Record,
+    /// The staged `config.json` takes the old one's place.
+    Config,
+    /// The staged CA takes the old `relay-ca.pem`'s place.
+    Ca,
+}
+
+/// For tests: a failure made at one step of `relay-ca replace`
+/// ([`replace_relay_ca_with_fault`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReplaceFault {
+    /// The step that fails.
+    pub step: ReplaceStep,
+    /// For the two staging steps: the failure comes after the staging file was made (while
+    /// it is written), not before. Only `false` makes a failure at the other steps.
+    pub after_creating: bool,
+    /// Removing this run's staging files fails as well.
+    pub cleanup_fails: bool,
+}
+
+/// What a `relay-ca replace` that stops before its last step did and did not do, as the
+/// refusal says it after its reason. Only what is known is said: the steps that were
+/// done and the files that were not replaced. Whether the record, `config.json` and
+/// `relay-ca.pem` then disagree depends on what they held before (the same CA again, or
+/// an earlier replacement that stopped), and is not claimed.
+const REPLACE_LEFT_NOTHING: &str = "nothing was changed";
+const REPLACE_LEFT_RECORD_MAYBE: &str = "config.json and relay-ca.pem were not replaced, and the store's relay record may or may not have been changed to this CA: run relay-ca replace again with this CA. While the record, config.json and relay-ca.pem disagree, commands that log in to the relay refuse, sending nothing";
+const REPLACE_LEFT_RECORD: &str = "the store's relay record was changed to this CA; config.json and relay-ca.pem were not replaced: run relay-ca replace again with this CA. While they disagree with the record, commands that log in to the relay refuse, sending nothing";
+const REPLACE_LEFT_RECORD_AND_CONFIG: &str = "the store's relay record and config.json were changed to this CA; relay-ca.pem was not replaced: run relay-ca replace again with this CA. While it is not the CA config.json pins, commands that log in to the relay refuse, sending nothing";
+
 /// `relay-ca replace <file>` (Decision 004, 3c): the pinned CA of this inbox's `https://`
 /// relay, replaced by a confirmed one, without sending anything. The store is opened with
 /// the passphrase (the account password is not asked for, and nothing logs in). Its
-/// record must bind this inbox to the origin `config.json` names, pinned; then, in order:
-/// the new CA is written beside the old one, the record is changed, `config.json` is
-/// changed, and the new CA takes the old one's place. Interrupted anywhere, the three
-/// disagree and every command refuses before sending anything; running the replacement
-/// again with the new CA makes them agree. Returns the new SHA-256.
+/// record must bind this inbox to the origin `config.json` names, pinned. Returns the new
+/// SHA-256.
+///
+/// The steps, in order ([`ReplaceStep`]): the new CA and the new `config.json` are each
+/// written under a staging name of this run's own ([`staging_name`]), made new; the
+/// record is changed; the staged `config.json` takes the old one's place; the staged CA
+/// takes the old one's place. A staging file is this run's from the moment it is made
+/// (exclusively, [`crate::ownerfile::create_exclusive`]); nothing in the folder is
+/// removed but such a file, and one that cannot be removed is named in the refusal.
+/// Where it stops, and what was done:
+///
+/// - before the record: nothing was changed;
+/// - at the record: `config.json` and `relay-ca.pem` were not replaced, and the record may
+///   or may not have been changed (a store write that fails is not known to be undone);
+/// - after the record, before `config.json`: the record was changed, the two files not;
+/// - after `config.json`, before the CA: the record and `config.json` were changed,
+///   `relay-ca.pem` not.
+///
+/// Whether the three then disagree depends on what they held before: replacing a CA by
+/// itself, or after an earlier replacement that stopped, can leave them agreeing. While
+/// they disagree, opening the inbox to log in refuses before anything is sent
+/// (`relay-binding-mismatch`, or `relay-ca-refused` for the file). Running the
+/// replacement again with the new CA, which reads only `config.json`'s origin and the
+/// record's, makes them agree from each of these. A run that is killed between steps
+/// leaves the same, and may leave its staging files, which nothing reads.
 pub async fn replace_relay_ca(
     dir: &Path,
     trust: crate::relay::Trust,
     secrets: &mut impl Secrets,
+) -> Result<String, Failure> {
+    replace_relay_ca_with(dir, trust, secrets, None).await
+}
+
+/// For tests: [`replace_relay_ca`], made to fail at `step` before that step does
+/// anything, as a failure of that step would: what is left in the folder and in the
+/// store, and what the refusal says, are those of a real failure there.
+#[cfg(feature = "test-support")]
+pub async fn replace_relay_ca_failing_at(
+    dir: &Path,
+    trust: crate::relay::Trust,
+    secrets: &mut impl Secrets,
+    step: ReplaceStep,
+) -> Result<String, Failure> {
+    let fault = ReplaceFault {
+        step,
+        after_creating: false,
+        cleanup_fails: false,
+    };
+    replace_relay_ca_with(dir, trust, secrets, Some(fault)).await
+}
+
+/// For tests: [`replace_relay_ca`] with the failure `fault` describes.
+#[cfg(feature = "test-support")]
+pub async fn replace_relay_ca_with_fault(
+    dir: &Path,
+    trust: crate::relay::Trust,
+    secrets: &mut impl Secrets,
+    fault: ReplaceFault,
+) -> Result<String, Failure> {
+    replace_relay_ca_with(dir, trust, secrets, Some(fault)).await
+}
+
+/// A test's failure, where `fault` puts one: at `step`, `before` or after its staging
+/// file is made.
+fn faulted(
+    fault: Option<ReplaceFault>,
+    step: ReplaceStep,
+    after_creating: bool,
+) -> std::io::Result<()> {
+    match fault {
+        Some(f) if f.step == step && f.after_creating == after_creating => {
+            Err(std::io::Error::other("a failure made by a test"))
+        }
+        _ => Ok(()),
+    }
+}
+
+async fn replace_relay_ca_with(
+    dir: &Path,
+    trust: crate::relay::Trust,
+    secrets: &mut impl Secrets,
+    fault: Option<ReplaceFault>,
 ) -> Result<String, Failure> {
     let claimed = Claimed::new(dir, false)?;
     let dir = claimed.dir().to_owned();
@@ -946,18 +1493,116 @@ pub async fn replace_relay_ca(
             inert(&recorded.describe())
         ));
     }
-    let staged = dir.join(format!("{RELAY_CA_FILE}.new"));
-    let _ = std::fs::remove_file(&staged);
-    write_new(&staged, pem_of(der).as_bytes())?;
-    loaded
-        .set_relay_binding(serde_json::to_vec(&wanted)?)
-        .await?;
     config.relay_ca_sha256 = wanted.ca_sha256.clone();
-    let staged_config = dir.join("config.json.new");
-    let _ = std::fs::remove_file(&staged_config);
-    write_new(&staged_config, &serde_json::to_vec_pretty(&config)?)?;
-    std::fs::rename(&staged_config, dir.join("config.json"))?;
-    std::fs::rename(&staged, dir.join(RELAY_CA_FILE))?;
+    let new_config = serde_json::to_vec_pretty(&config)?;
+    let record = serde_json::to_vec(&wanted)?;
+    let live_ca = dir.join(RELAY_CA_FILE);
+    let live_config = dir.join("config.json");
+    let staged_ca = staging_name(&live_ca);
+    let staged_config = staging_name(&live_config);
+
+    // The staging files this run made and that are still under their staging names: the
+    // only files it ever removes. A file is listed the moment it is made, exclusively, so
+    // whatever fails after that, it is removed or named. Whatever stops the run, they go
+    // first; then the refusal says why, what was done, and any that could not be removed.
+    let mut made: Vec<PathBuf> = Vec::new();
+    let stop = |made: &mut Vec<PathBuf>, why: String, left: &str| -> Failure {
+        let cleanup_fails = fault.is_some_and(|f| f.cleanup_fails);
+        let kept: Vec<String> = made
+            .drain(..)
+            .filter(|path| {
+                let removed = if cleanup_fails {
+                    Err(std::io::Error::other("a failure made by a test"))
+                } else {
+                    std::fs::remove_file(path)
+                };
+                match removed {
+                    Ok(()) => false,
+                    Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+                }
+            })
+            .map(|path| inert_path(&path))
+            .collect();
+        let mut text = format!("{why}; {left}");
+        if !kept.is_empty() {
+            text.push_str(&format!(
+                "; this run's staging file(s) {} could not be removed (nothing reads them)",
+                kept.join(", ")
+            ));
+        }
+        Failure::refused(text)
+    };
+
+    // Both new files first: until the record changes, a failure leaves the inbox as it
+    // was. Each is made exclusively (a file that is there is never taken over, and is not
+    // this run's), listed as this run's at once, then set owner-only, written and synced.
+    for (step, staged, content, what) in [
+        (
+            ReplaceStep::StageCa,
+            &staged_ca,
+            pem_of(der).into_bytes(),
+            "the new CA",
+        ),
+        (
+            ReplaceStep::StageConfig,
+            &staged_config,
+            new_config.clone(),
+            "the new config.json",
+        ),
+    ] {
+        let created =
+            faulted(fault, step, false).and_then(|()| crate::ownerfile::create_exclusive(staged));
+        let mut file = match created {
+            Ok(file) => file,
+            Err(e) => {
+                let why = format!("{what} could not be written ({})", e.kind());
+                return Err(stop(&mut made, why, REPLACE_LEFT_NOTHING));
+            }
+        };
+        made.push(staged.clone());
+        let written = faulted(fault, step, true)
+            .and_then(|()| crate::ownerfile::owner_only(&file))
+            .and_then(|()| file.write_all(&content))
+            .and_then(|()| file.sync_all());
+        drop(file);
+        if let Err(e) = written {
+            let why = format!("{what} could not be written ({})", e.kind());
+            return Err(stop(&mut made, why, REPLACE_LEFT_NOTHING));
+        }
+    }
+
+    // The record.
+    let recorded = match faulted(fault, ReplaceStep::Record, false) {
+        Err(e) => Err(e.to_string()),
+        Ok(()) => loaded
+            .set_relay_binding(record)
+            .await
+            .map_err(|e| Failure::from(e).0),
+    };
+    if let Err(e) = recorded {
+        let why = format!("the store's relay record could not be changed ({e})");
+        return Err(stop(&mut made, why, REPLACE_LEFT_RECORD_MAYBE));
+    }
+
+    let renamed = faulted(fault, ReplaceStep::Config, false)
+        .and_then(|()| std::fs::rename(&staged_config, &live_config));
+    if let Err(e) = renamed {
+        let why = format!("config.json could not be replaced ({})", e.kind());
+        return Err(stop(&mut made, why, REPLACE_LEFT_RECORD));
+    }
+    made.retain(|path| *path != staged_config);
+
+    let renamed =
+        faulted(fault, ReplaceStep::Ca, false).and_then(|()| std::fs::rename(&staged_ca, &live_ca));
+    if let Err(e) = renamed {
+        let why = format!("{RELAY_CA_FILE} could not be replaced ({})", e.kind());
+        return Err(stop(&mut made, why, REPLACE_LEFT_RECORD_AND_CONFIG));
+    }
+    // Done: the two renames are on disk once the folder is synced. If that cannot be
+    // done, the replacement is still the one this run made.
+    if let Ok(folder) = std::fs::File::open(&dir) {
+        let _ = folder.sync_all();
+    }
     Ok(wanted.ca_sha256.unwrap_or_default())
 }
 
@@ -998,7 +1643,15 @@ pub async fn init_fresh(
     secrets: &mut impl Secrets,
 ) -> Result<Config, Failure> {
     let relay = system_relay(relay)?;
-    init_with(dir, &relay, user, device_id, secrets, true).await
+    init_with(
+        dir,
+        &relay,
+        user,
+        AccountSource::Register { device_id },
+        secrets,
+        true,
+    )
+    .await
 }
 
 /// Whether `dir` is new (absent) or an empty folder. A folder that cannot be checked is
@@ -1029,6 +1682,233 @@ fn only_claimed(dir: &Path) -> bool {
     })
 }
 
+/// How `init` gets its account: a new one registered for this device, or one that already
+/// exists, made for this inbox by the relay's operator (Decision 009, 2b).
+enum AccountSource<'a> {
+    Register { device_id: &'a str },
+    Existing,
+}
+
+/// A new device ID for an existing account (Decision 009, 2b): `AGENTINBOX-` and 26 base32
+/// characters, from 128 bits of the operating system's random source: not the fixed
+/// `AGENTINBOX` of a new account, and not an ID the account can be expected to hold.
+pub fn new_device_id() -> String {
+    const ALPHABET: &[u8; 32] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+    let bytes = crate::requester::os_random_bytes();
+    let mut bits: u32 = 0;
+    let mut held = 0;
+    let mut out = String::from("AGENTINBOX-");
+    for b in bytes {
+        bits = (bits << 8) | u32::from(b);
+        held += 8;
+        while held >= 5 {
+            held -= 5;
+            out.push(ALPHABET[((bits >> held) & 31) as usize] as char);
+        }
+    }
+    if held > 0 {
+        out.push(ALPHABET[((bits << (5 - held)) & 31) as usize] as char);
+    }
+    out
+}
+
+/// What `init --existing-account` says once, before it logs in (Decision 009, 2b); `setup`
+/// says the same after its question.
+pub const EXISTING_ACCOUNT_NOTICE: &str = "This logs in to an account that already exists, adds a device to it and publishes its identity. Use only an account made for this inbox, never your own Matrix account that another app uses.";
+
+/// Logs out the device the program just made for an existing account, with that device's
+/// own token: the only device it ever removes (a Matrix server then deletes the device and
+/// its keys). Whether that worked.
+async fn log_out_own_device(transport: &HttpTransport) -> bool {
+    transport
+        .call(Method::Post, &format!("{CS}/logout"), Some(json!({})))
+        .await
+        .is_ok()
+}
+
+/// The complete Matrix ID of an existing account, as its owner gives it (Decision 009,
+/// 2b): `@name:server`. The login must be answered for exactly this ID, so it comes from
+/// the owner and never from the relay, and the server's name is not taken from the relay's
+/// address either: the two can differ.
+pub fn existing_account_id(text: &str) -> Result<ruma::OwnedUserId, Failure> {
+    ruma::UserId::parse(text)
+        .ok()
+        .filter(|id| text.starts_with('@') && !id.localpart().is_empty())
+        .ok_or_else(|| {
+            Failure::refused(
+                "for an existing account, the user is its full Matrix ID (@name:server), as you were given it",
+            )
+        })
+}
+
+/// How far making an inbox from an existing account had come when it stopped: what is on
+/// the account by then.
+#[derive(Clone, Copy)]
+enum Reached {
+    /// The first check refused the account: nothing was uploaded.
+    FirstCheck,
+    /// Later: the device's keys may be on the account, and its identity is not, may be,
+    /// or is.
+    Identity(IdentityOnAccount),
+}
+
+/// The refusal of an inbox from an existing account, after its own device was logged in
+/// and checked: the reason as it was, then what is known of the identity on the account,
+/// then what became of that device, which is logged out here. That logout is the only
+/// cleanup there is, and only of what this run made; an identity that was published stays
+/// on the account, and the refusal says so.
+async fn refused_after_login(
+    failure: Failure,
+    reached: Reached,
+    own_device: &HttpTransport,
+    device_id: &str,
+) -> Failure {
+    let logged_out = log_out_own_device(own_device).await;
+    let device = inert(device_id);
+    let Failure(why, exit, code) = failure;
+    let done = match reached {
+        Reached::FirstCheck => "nothing was uploaded",
+        Reached::Identity(IdentityOnAccount::NotPublished) => {
+            "the inbox was not made, and its identity was not published"
+        }
+        Reached::Identity(IdentityOnAccount::MaybePublished) => {
+            "the inbox was not made; its identity may have been published on the account (no answer said), and stays there if it was: the account can then hold no other inbox, so ask the relay's operator for a new one"
+        }
+        Reached::Identity(IdentityOnAccount::Published) => {
+            "the inbox was not made; its identity was published on the account and stays there: the account can hold no other inbox as it is, so ask the relay's operator for a new one"
+        }
+    };
+    let device = match (reached, logged_out) {
+        (Reached::FirstCheck, true) => format!("the device this made ({device}) was logged out"),
+        (Reached::FirstCheck, false) => format!(
+            "logging out the device this made ({device}) failed: ask the relay's operator to remove it"
+        ),
+        (Reached::Identity(_), true) => format!(
+            "the device this made ({device}), which may have had its keys on the account by then, was logged out"
+        ),
+        (Reached::Identity(_), false) => format!(
+            "the device this made ({device}) and any keys it uploaded may still be on the account, because logging it out failed: ask the relay's operator to remove it"
+        ),
+    };
+    Failure(format!("{why}; {done}; {device}"), exit, code)
+}
+
+/// Publishes `content` as the new file `path`: whole, or not at all, and never over a
+/// file that is there. For the file that makes a folder an inbox.
+///
+/// The bytes are written and synced under a staging name beside `path` first
+/// ([`staging_name`]), in a file made new for the owner only. The file then gets its name
+/// by a hard link, which the file system makes in one step and refuses if the name is
+/// taken. So the name never shows an unfinished file, a file that is there is left as it
+/// is, and nothing else in the folder is replaced or removed, whatever its name.
+///
+/// `Err` means that this call published nothing under `path`. Once the link is made the
+/// file is published, and what remains (removing the staging name, syncing the folder)
+/// cannot undo that and is not this call's failure: it is done as well as it can be. A
+/// staging name that could not be removed is a second name for the file. The store's own
+/// check refuses a folder with such a file when it is next opened; removing that one
+/// leftover name puts it right, and `config.json` and its device stay as they are.
+fn publish_new(path: &Path, content: &[u8]) -> Result<(), Failure> {
+    publish_staged(path, &staging_name(path), content)
+}
+
+/// [`publish_new`], with the staging name given.
+fn publish_staged(path: &Path, staged: &Path, content: &[u8]) -> Result<(), Failure> {
+    // Made new, or not at all: if anything is at the staging name it is not this call's,
+    // and is left as it is.
+    let mut file = crate::ownerfile::create_exclusive(staged)?;
+    // From here the staged file is this call's own: it is removed however this ends, and
+    // named in the refusal if it cannot be.
+    let written = crate::ownerfile::owner_only(&file)
+        .and_then(|()| file.write_all(content))
+        .and_then(|()| file.sync_all());
+    drop(file);
+    let linked = written.map_err(Failure::from).and_then(|()| {
+        std::fs::hard_link(staged, path).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::AlreadyExists {
+                Failure::refused(format!(
+                    "{} appeared while the inbox was being made: it was left as it is",
+                    inert_path(path)
+                ))
+                .code("inbox-exists")
+            } else {
+                Failure::refused(format!(
+                    "{} could not be given its name in one step ({e}): the inbox's folder must be on a file system that can hard-link a file",
+                    inert_path(path)
+                ))
+            }
+        })
+    });
+    let removed = std::fs::remove_file(staged);
+    if let Err(Failure(why, exit, code)) = linked {
+        let why = match removed {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => format!(
+                "{why}; its staging file {} could not be removed (nothing reads it)",
+                inert_path(staged)
+            ),
+            _ => why,
+        };
+        return Err(Failure(why, exit, code));
+    }
+    if let Some(folder) = path.parent() {
+        if let Ok(folder) = std::fs::File::open(folder) {
+            let _ = folder.sync_all();
+        }
+    }
+    Ok(())
+}
+
+/// The local completion of `init`, once the identity is on the relay and still under the
+/// store's lock, which the agent holds: the relay record in the store (the relay
+/// registered or logged in through is the one the account is on; Decision 004, 3c), the
+/// pinned CA, the marker store, empty rules and facts, and `config.json` last.
+///
+/// Publishing `config.json` is the boundary ([`publish_new`]): it is what makes the folder
+/// an inbox (every command reads it first, and `init` refuses a folder that has one). The
+/// name appears in one step, with the whole file behind it, and that step is the last
+/// thing that can fail here. `Err` means the folder is not an inbox; after `Ok` it is
+/// one, and nothing of this `init` is undone.
+async fn complete_init(
+    agent: &Agent<HttpTransport>,
+    relay: &crate::relay::Relay,
+    dir: &Path,
+    config: &Config,
+) -> Result<(), Failure> {
+    agent
+        .set_relay_binding(serde_json::to_vec(&RelayBinding::of(relay))?)
+        .await?;
+    if let crate::relay::Trust::Pinned { der, .. } = &relay.trust {
+        write_new(&dir.join(RELAY_CA_FILE), pem_of(der).as_bytes())?;
+    }
+    MarkerStore::create(&dir.join("markers.json"))?;
+    for file in ["rules.json", "facts.json"] {
+        if !dir.join(file).exists() {
+            write_new(&dir.join(file), b"[]\n")?;
+        }
+    }
+    publish_new(
+        &dir.join("config.json"),
+        &serde_json::to_vec_pretty(config)?,
+    )
+}
+
+/// A 403 to `login`: the name and password were refused, unless the relay refuses this
+/// address altogether (its versions answer is a 403 too).
+async fn login_refused(anonymous: &HttpTransport) -> Failure {
+    match anonymous
+        .call(Method::Get, "/_matrix/client/versions", None)
+        .await
+    {
+        Err(TransportError::Status { status: 403, .. }) => Failure::refused(
+            "the relay refused this address (it may not be open to it yet): ask its operator; nothing was changed",
+        )
+        .code("relay-access-refused"),
+        _ => Failure::refused(
+            "the relay did not accept this account's name and password: nothing was changed",
+        ),
+    }
+}
+
 /// Whether a file is there, from what looking at it said. Only "not found" means that it
 /// is not. Any other failure is not an answer: it is an error, never "absent".
 fn is_there<T>(looked: std::io::Result<T>) -> std::io::Result<bool> {
@@ -1043,7 +1923,7 @@ async fn init_with(
     dir: &Path,
     relay: &crate::relay::Relay,
     user: &str,
-    device_id: &str,
+    source: AccountSource<'_>,
     secrets: &mut impl Secrets,
     fresh: bool,
 ) -> Result<Config, Failure> {
@@ -1097,74 +1977,154 @@ async fn init_with(
         ));
     }
     let anonymous = HttpTransport::for_relay(relay, "")?;
-    let Registered {
-        answer: registered,
-        invitation_sent,
-    } = register_account(&anonymous, user, &password, device_id, secrets).await?;
-    // A refusal of the answer below, after the invitation went out, still says that it
-    // may have been used; the answer's credentials are never used or saved either way.
-    let refuse = |why: &str| -> Failure {
-        if invitation_sent {
-            Failure::refused(format!(
-                "{why}; the invitation may have been used (its operator's list of invitations shows its uses)"
-            ))
-        } else {
-            Failure::refused(why)
+    // `own_device`: for an existing account, the transport of the one device this run
+    // logged in, kept to log that device out if the inbox does not come to be.
+    let (user_id, token, device_id, own_device) = match source {
+        AccountSource::Register { device_id } => {
+            let Registered {
+                answer: registered,
+                invitation_sent,
+            } = register_account(&anonymous, user, &password, device_id, secrets).await?;
+            // A refusal of the answer below, after the invitation went out, still says that
+            // it may have been used; the answer's credentials are never used or saved either
+            // way.
+            let refuse = |why: &str| -> Failure {
+                if invitation_sent {
+                    Failure::refused(format!(
+                        "{why}; the invitation may have been used (its operator's list of invitations shows its uses)"
+                    ))
+                } else {
+                    Failure::refused(why)
+                }
+            };
+            let (Some(user_id), Some(token)) = (
+                registered["user_id"].as_str(),
+                registered["access_token"].as_str(),
+            ) else {
+                return Err(refuse(
+                    "the relay's answer to the registration is incomplete",
+                ));
+            };
+            // The account registered must be the one asked for, on this device, before its
+            // token is used or anything about it is saved: the answer must name a user ID
+            // whose localpart is the user asked for, and exactly the device asked for (the
+            // Matrix registration answer carries the device when login is not inhibited). The
+            // homeserver part is not compared: registration is given no homeserver name to
+            // compare it with.
+            let asked = ruma::UserId::parse(user_id)
+                .ok()
+                .is_some_and(|id| id.localpart() == user);
+            if !asked || registered["device_id"].as_str() != Some(device_id) {
+                return Err(refuse(
+                    "the relay registered an account or device other than the one asked for",
+                ));
+            }
+            (
+                user_id.to_owned(),
+                token.to_owned(),
+                device_id.to_owned(),
+                None,
+            )
+        }
+        AccountSource::Existing => {
+            // A new device, logged in with the account's password. `user` is the account's
+            // complete Matrix ID, from its owner (`existing_account_id`). The answer must
+            // name exactly that ID and this device, with a token, before the token is used
+            // for anything; otherwise nothing is logged out either, since that could remove
+            // another device.
+            let device_id = new_device_id();
+            let answer = anonymous
+                .call(
+                    Method::Post,
+                    &format!("{CS}/login"),
+                    Some(json!({
+                        "type": "m.login.password",
+                        "identifier": { "type": "m.id.user", "user": user },
+                        "password": password,
+                        "device_id": device_id,
+                    })),
+                )
+                .await;
+            let answer = match answer {
+                Ok(answer) => answer,
+                Err(TransportError::Status { status: 403, .. }) => {
+                    return Err(login_refused(&anonymous).await)
+                }
+                Err(e) => return Err(e.into()),
+            };
+            let token = answer["access_token"].as_str().filter(|t| !t.is_empty());
+            let (Some(user_id), Some(token)) = (answer["user_id"].as_str(), token) else {
+                return fail(
+                    "the relay's answer to the login is incomplete: its token was not used",
+                );
+            };
+            // The whole ID, server name included, exactly as the owner gave it.
+            if user_id != user || answer["device_id"].as_str() != Some(device_id.as_str()) {
+                return fail(
+                    "the relay logged in another account or device than the one asked for: its token was not used, and nothing was logged out",
+                );
+            }
+            // Before anything is uploaded: the account must be this inbox's alone.
+            let own = HttpTransport::for_relay(relay, token)?;
+            if let Err(e) = crate::agent::account_unused(&own, user_id, &device_id).await {
+                return Err(
+                    refused_after_login(e.into(), Reached::FirstCheck, &own, &device_id).await,
+                );
+            }
+            (user_id.to_owned(), token.to_owned(), device_id, Some(own))
         }
     };
-    let (Some(user_id), Some(token)) = (
-        registered["user_id"].as_str(),
-        registered["access_token"].as_str(),
-    ) else {
-        return Err(refuse(
-            "the relay's answer to the registration is incomplete",
-        ));
-    };
-    // The account registered must be the one asked for, on this device, before its token
-    // is used or anything about it is saved: the answer must name a user ID whose localpart
-    // is the user asked for, and exactly the device asked for (the Matrix registration
-    // answer carries the device when login is not inhibited). The homeserver part is not
-    // compared: registration is given no homeserver name to compare it with.
-    let asked = ruma::UserId::parse(user_id)
-        .ok()
-        .is_some_and(|id| id.localpart() == user);
-    if !asked || registered["device_id"].as_str() != Some(device_id) {
-        return Err(refuse(
-            "the relay registered an account or device other than the one asked for",
-        ));
-    }
     let config = Config {
         relay: relay.origin.base(),
-        user_id: user_id.to_owned(),
-        device_id: device_id.to_owned(),
+        user_id: user_id.clone(),
+        device_id: device_id.clone(),
         relay_ca_sha256: relay.trust.mode().1,
     };
-    let agent = Agent::open_claimed(
+    // From here on, whatever stops an inbox being made from an existing account goes
+    // through `refused_after_login`: the device this run logged in is logged out, and the
+    // refusal says what is on the account. For a new account a failure is returned as it
+    // is, as before.
+    let transport = match (HttpTransport::for_relay(relay, &token), &own_device) {
+        (Ok(transport), _) => transport,
+        (Err(e), Some(own)) => {
+            let reached = Reached::Identity(IdentityOnAccount::NotPublished);
+            return Err(refused_after_login(e.into(), reached, own, &device_id).await);
+        }
+        (Err(e), None) => return Err(e.into()),
+    };
+    let loaded = Agent::load_claimed(
         claimed,
-        HttpTransport::for_relay(relay, token)?,
+        transport,
         &config.user_id,
         &config.device_id,
         &passphrase,
-        Some(&password),
     )
-    .await?;
-    // Still under the store's lock, held by the agent. The relay binding first: the
-    // relay registered through is the one the account is on (Decision 004, 3c).
-    agent
-        .set_relay_binding(serde_json::to_vec(&RelayBinding::of(relay))?)
-        .await?;
-    if let crate::relay::Trust::Pinned { der, .. } = &relay.trust {
-        write_new(&dir.join(RELAY_CA_FILE), pem_of(der).as_bytes())?;
-    }
-    MarkerStore::create(&dir.join("markers.json"))?;
-    write_new(
-        &dir.join("config.json"),
-        &serde_json::to_vec_pretty(&config)?,
-    )?;
-    for file in ["rules.json", "facts.json"] {
-        if !dir.join(file).exists() {
-            write_new(&dir.join(file), b"[]\n")?;
+    .await;
+    let agent = match (loaded, &own_device) {
+        (Ok(loaded), None) => loaded.start(Some(&password)).await?,
+        (Err(e), None) => return Err(e.into()),
+        (Ok(loaded), Some(own)) => match loaded.start_on_existing_account(Some(&password)).await {
+            Ok(agent) => agent,
+            Err(ExistingAccountFailure { error, identity }) => {
+                let reached = Reached::Identity(identity);
+                return Err(refused_after_login(error.into(), reached, own, &device_id).await);
+            }
+        },
+        (Err(e), Some(own)) => {
+            let reached = Reached::Identity(IdentityOnAccount::NotPublished);
+            return Err(refused_after_login(e.into(), reached, own, &device_id).await);
         }
+    };
+    // The identity is on the relay. The folder becomes an inbox when `complete_init` has
+    // written `config.json`, its last step; if it fails, the folder is not one.
+    if let Err(failure) = complete_init(&agent, relay, &dir, &config).await {
+        return Err(match &own_device {
+            Some(own) => {
+                let reached = Reached::Identity(IdentityOnAccount::Published);
+                refused_after_login(failure, reached, own, &device_id).await
+            }
+            None => failure,
+        });
     }
     drop(agent);
     Ok(config)
@@ -1307,7 +2267,7 @@ fn registration_closed(c: Option<&Challenge>) -> Failure {
         format!(" (it asks for: {})", asked.join(", "))
     };
     Failure::refused(format!(
-        "this relay does not let the program create an account now{said}: ask its operator for an invitation; nothing was registered"
+        "this relay does not let the program create an account now{said}: ask its operator for an invitation, or for an account made for this inbox (then: init --existing-account); nothing was registered"
     ))
     .code("registration-closed")
 }
@@ -1755,6 +2715,10 @@ pub struct SetupAnswers {
     pub dir: PathBuf,
     pub relay: String,
     pub user: String,
+    /// The name is taken, and the person said it is an account made for this inbox alone:
+    /// its complete Matrix ID, as the person gave it. The inbox logs in to exactly that
+    /// account instead of registering (Decision 009, 2b).
+    pub existing_account: Option<String>,
     passphrase: String,
     password: String,
 }
@@ -1777,6 +2741,65 @@ impl Secrets for SetupAnswers {
                 typed
             }
         })
+    }
+}
+
+impl SetupAnswers {
+    /// The two secrets, moved into a provider that gives each once (Decision 015, 2): the
+    /// session `setup` opens takes them for its one store opening and its one login, and
+    /// nothing keeps them after that. The answers keep no copy.
+    pub fn into_session_secrets(mut self) -> SessionSecrets {
+        SessionSecrets {
+            passphrase: Some(std::mem::take(&mut self.passphrase)),
+            password: Some(std::mem::take(&mut self.password)),
+        }
+    }
+}
+
+impl Drop for SetupAnswers {
+    fn drop(&mut self) {
+        wipe(&mut self.passphrase);
+        wipe(&mut self.password);
+    }
+}
+
+/// Overwrites a secret's bytes before its memory is given back.
+fn wipe(secret: &mut String) {
+    // SAFETY: zero bytes are valid UTF-8.
+    unsafe { secret.as_mut_vec() }.fill(0);
+    secret.clear();
+}
+
+/// `setup`'s secrets for the session it opens: each is given out once, then gone. A second
+/// request for either fails closed: there is no second store opening and no second login.
+pub struct SessionSecrets {
+    passphrase: Option<String>,
+    password: Option<String>,
+}
+
+impl Secrets for SessionSecrets {
+    fn get(&mut self, secret: Secret) -> Result<String, Failure> {
+        let slot = match secret {
+            Secret::StorePassphrase => &mut self.passphrase,
+            Secret::AccountPassword => &mut self.password,
+            Secret::RegistrationToken => {
+                return Err(Failure::secret("no invitation is asked for in a session"))
+            }
+        };
+        slot.take().ok_or_else(|| {
+            Failure::secret("that secret was already used once: the session does not ask again")
+        })
+    }
+}
+
+impl Drop for SessionSecrets {
+    fn drop(&mut self) {
+        for secret in [&mut self.passphrase, &mut self.password]
+            .into_iter()
+            .flatten()
+        {
+            wipe(secret);
+        }
     }
 }
 
@@ -1909,6 +2932,7 @@ pub async fn setup_questions(
     };
 
     // The name.
+    let mut existing_account = None;
     let mut user = None;
     for _ in 0..SETUP_TRIES {
         let typed = io
@@ -1922,8 +2946,36 @@ pub async fn setup_questions(
         match checks.name_free(&relay, &typed).await {
             Some(true) => {}
             Some(false) => {
-                io.say("That name is taken on this relay: choose another.");
-                continue;
+                // Nothing is chosen from a taken name by itself: only a yes makes it a login.
+                let answer = io
+                    .ask("That name is taken on this relay. Is it an account made for this inbox, with its password? [y/N] ")
+                    .map_err(stopped)?;
+                if !matches!(answer.trim(), "y" | "Y" | "yes" | "Yes" | "YES") {
+                    io.say("Then choose another name.");
+                    continue;
+                }
+                io.say(&format!("  {EXISTING_ACCOUNT_NOTICE}"));
+                // The login must be answered for exactly this account. Its complete ID
+                // comes from the person: the relay's address does not give the server's
+                // name, and the relay's answer is what is being checked.
+                let mut given = None;
+                for _ in 0..SETUP_TRIES {
+                    let id = io
+                        .ask("Its full Matrix ID, as you were given it (it starts with @ and ends with the server's name, like @name:example.org): ")
+                        .map_err(stopped)?;
+                    let id = id.trim();
+                    if existing_account_id(id).is_ok_and(|parsed| parsed.localpart() == typed) {
+                        given = Some(id.to_owned());
+                        break;
+                    }
+                    io.say(&format!(
+                        "That is not the full Matrix ID of {typed}: it looks like @{typed}:server-name."
+                    ));
+                }
+                let Some(given) = given else {
+                    return too_many();
+                };
+                existing_account = Some(given);
             }
             // The relay did not say: an older relay, or no answer in time. Said as such,
             // not taken for free. A taken name is then refused at registration, with no
@@ -1964,10 +3016,13 @@ pub async fn setup_questions(
     };
     let mut password = None;
     for _ in 0..SETUP_TRIES {
+        // An account that exists has its password already: the one made with it.
         let typed = io
-            .ask_hidden(
-                "Password for your relay account (not shown; a new one, for this relay only): ",
-            )
+            .ask_hidden(if existing_account.is_some() {
+                "Password of that account (not shown; the one you were given for it): "
+            } else {
+                "Password for your relay account (not shown; a new one, for this relay only): "
+            })
             .map_err(stopped)?;
         if typed.is_empty() {
             io.say("It cannot be empty.");
@@ -1983,9 +3038,60 @@ pub async fn setup_questions(
         dir,
         relay,
         user,
+        existing_account,
         passphrase,
         password,
     })
+}
+
+/// The folder an inbox lives in when nothing else is said: `~/agent-inbox` (Decision 015:
+/// the program with no arguments opens the inbox there, or starts `setup`).
+pub fn default_inbox_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME").map(|home| PathBuf::from(home).join("agent-inbox"))
+}
+
+/// The one line that opens the inbox at `dir` again, from any window (Decision 015, 1):
+/// the running program by its full path, read from the running executable and not from
+/// `PATH`, alone for the default folder and followed by `--dir <folder>` for another one.
+/// `None` when a path cannot be printed as one shell word.
+pub fn reopen_line(dir: &Path) -> Option<String> {
+    let program = std::env::current_exe().ok()?;
+    let program = shell_word(&program)?;
+    // Absolute, so that the line works from any folder; the folder as selected, without
+    // following its links.
+    let dir = std::path::absolute(dir).ok()?;
+    let dir = dir.as_path();
+    let default = default_inbox_dir();
+    if default.as_deref() == Some(dir) {
+        Some(program)
+    } else {
+        Some(format!("{program} --dir {}", shell_word(dir)?))
+    }
+}
+
+fn reopen_or_words(dir: &Path) -> String {
+    match reopen_line(dir) {
+        Some(line) => format!("  {line}"),
+        None => "  (the program, by its full path, with --dir and this inbox's folder: they cannot be shown as one line to paste)".to_owned(),
+    }
+}
+
+/// What the inbox says when it opens (Decision 015, 1; golden path, step 2).
+pub fn opening_lines(dir: &Path) -> Vec<String> {
+    vec![
+        "Closing this window stops your inbox. To open it again, in any window, paste this line:"
+            .to_owned(),
+        reopen_or_words(dir),
+    ]
+}
+
+/// What the inbox says whenever it closes (Decision 015, 1; golden path, step 2).
+pub fn closing_lines(dir: &Path) -> Vec<String> {
+    vec![
+        "Your inbox is closed. Nothing is answered until you open it again.".to_owned(),
+        "To open it, in any window, paste this line:".to_owned(),
+        reopen_or_words(dir),
+    ]
 }
 
 /// What `setup` prints when the inbox is made: the success line, then the next step as
@@ -2567,6 +3673,9 @@ pub struct RunExtras {
     /// Without a controlling terminal, the no-isolation warning also goes to standard
     /// error when an agent endpoint is served, in this form; `None` with a terminal.
     pub stderr_warning: Option<StderrWarning>,
+    /// The owner's controlling terminal, for a block pasted in the session (`accept`,
+    /// `confirm`); `None` refuses them.
+    pub paste_terminal: Option<std::os::fd::RawFd>,
 }
 
 /// How `run` writes the no-isolation warning to standard error when it serves an agent
@@ -2688,6 +3797,9 @@ async fn run_with_extras<R: AsyncBufRead + Unpin, W: Write + Clone + 'static>(
         facts.len(),
         rejected.len()
     );
+    for line in opening_lines(&dir) {
+        let _ = writeln!(output, "{line}");
+    }
     for bad in &rejected {
         // Position and reason only; the record itself is not printed.
         let _ = writeln!(
@@ -2710,7 +3822,8 @@ async fn run_with_extras<R: AsyncBufRead + Unpin, W: Write + Clone + 'static>(
         agent,
         OffsetDateTime::now_utc,
         || format!("task-{}", ruma::TransactionId::new()),
-    );
+    )
+    .with_files(Box::new(SessionFiles(dir.clone())));
     // The endpoint is served only once everything else has started; it ends with `run`.
     // Off Linux and macOS there is no endpoint (#68): only `None` is possible, so the type
     // is named.
@@ -2796,6 +3909,9 @@ async fn run_with_extras<R: AsyncBufRead + Unpin, W: Write + Clone + 'static>(
     if let Some(stop) = extras.stop {
         terminal = terminal.with_stop(stop);
     }
+    if let Some(fd) = extras.paste_terminal {
+        terminal = terminal.with_paste_terminal(fd);
+    }
     OWNER_LOOP_STARTED.store(true, std::sync::atomic::Ordering::SeqCst);
     owner
         .run(&mut terminal, |when: OffsetDateTime| async move {
@@ -2805,6 +3921,47 @@ async fn run_with_extras<R: AsyncBufRead + Unpin, W: Write + Clone + 'static>(
         .await;
     drop(owner);
     Ok(())
+}
+
+/// A step of `accept` or `confirm` in the session (Decision 011 A, Decision 015 1), each
+/// read from the owner's controlling terminal on a blocking task that is kept here until
+/// it ends, so that a dropped `next` loses nothing.
+enum PairStep {
+    /// The block, read by the terminal's paste marks. The task gives the terminal back,
+    /// still marking pastes, for the question and its answer.
+    Block(
+        crate::pairfile::Kind,
+        tokio::task::JoinHandle<(PasteTerminal, Result<Vec<u8>, Failure>)>,
+    ),
+    /// The typed answer to the code's question, which was written in full to the owner's
+    /// terminal while it still marked pastes: only then is this step started. The terminal
+    /// is put back when it ends.
+    Answer(
+        crate::pairfile::Kind,
+        Vec<u8>,
+        tokio::task::JoinHandle<Result<String, Failure>>,
+    ),
+}
+
+/// A console dropped while a pairing step waits (the owner loop ended another way than a
+/// stop): the read is cancelled, and the step's task is given a moment to end, so that the
+/// paste terminal it holds is dropped and the terminal put back.
+impl<R, W> Drop for Terminal<R, W> {
+    fn drop(&mut self) {
+        if let Some(cancel) = self.pairing_cancel.take() {
+            cancel.cancel();
+        }
+        if let Some(step) = self.pairing.take() {
+            let task_done = || match &step {
+                PairStep::Block(_, task) => task.is_finished(),
+                PairStep::Answer(_, _, task) => task.is_finished(),
+            };
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !task_done() && std::time::Instant::now() < until {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+    }
 }
 
 /// The terminal as the owner's console.
@@ -2848,6 +4005,18 @@ pub struct Terminal<R, W> {
     waiting: Option<Waiting>,
     /// The grant whose preview was asked for, until it is shown.
     previewing: Option<GrantSpec>,
+    /// The owner's controlling terminal, read directly for a pasted block (`accept`,
+    /// `confirm`). Without it, those commands are refused.
+    paste_terminal: Option<std::os::fd::RawFd>,
+    /// `accept` or `confirm` under way, read from [`Terminal::paste_terminal`].
+    pairing: Option<PairStep>,
+    /// Ends that step's wait for input, when the session stops meanwhile.
+    pairing_cancel: Option<PasteCancel>,
+    /// The pairings and the owner's names for them, as the owner loop last told
+    /// ([`Console::names`]).
+    contacts: Vec<Peer>,
+    /// Whether the owner loop has told the pairings yet: the first time, they are listed.
+    contacts_known: bool,
 }
 
 enum Waiting {
@@ -2865,6 +4034,34 @@ enum Waiting {
     GrantPurpose(GrantSpec),
     /// The preview was shown; `yes` makes exactly this grant.
     GrantConfirm(GrantSpec),
+    /// The code matched: the owner's own name for the contact is asked before the pairing
+    /// is made (Decision 015, 3).
+    PairName {
+        kind: crate::pairfile::Kind,
+        bytes: Vec<u8>,
+    },
+    /// `fact add` (Decision 015): the fact's line, then its source, its date, whether it
+    /// was checked, and the yes that saves it, one question at a time.
+    FactText {
+        project: String,
+    },
+    FactSource {
+        project: String,
+        statement: String,
+    },
+    FactDate {
+        project: String,
+        statement: String,
+        source: String,
+    },
+    FactChecked {
+        fact: Box<crate::inbox::Fact>,
+    },
+    FactSave {
+        fact: Box<crate::inbox::Fact>,
+    },
+    /// `allow <contact>` asked its question; `y` or `yes` writes exactly this rule.
+    AllowConfirm(crate::inbox::Rule),
     /// `approve <n>` or `refuse <n>` asked about one shown revision; `y` or `yes`
     /// decides exactly this: the reply's stable key, that revision, that operation. The
     /// listing number is not looked up again.
@@ -2923,9 +4120,9 @@ pub const RUN_COMMANDS: &[RunCommand] = &[
     },
     RunCommand {
         name: "ask",
-        args: &["<peer>", "<type>", "<project>", "[minutes]"],
+        args: &["<contact>", "<question>"],
         machine: false,
-        about: "send a question; the text is asked for",
+        about: "send a question: ask sam When is the seed order due?",
     },
     RunCommand {
         name: "rules",
@@ -2941,20 +4138,20 @@ pub const RUN_COMMANDS: &[RunCommand] = &[
     },
     RunCommand {
         name: "revoke",
-        args: &["<peer>"],
+        args: &["<contact>"],
         machine: false,
         about: "revoke a pairing, now",
     },
     RunCommand {
         name: "retire",
-        args: &["<peer>"],
+        args: &["<contact>"],
         machine: false,
         about: "retire a revoked pairing: forget its replay marks, refuse its room forever",
     },
     RunCommand {
         name: "grant",
         args: &[
-            "<peer>",
+            "<contact>",
             "<minutes>",
             "<asks>",
             "<template>[,<template>...]",
@@ -2981,12 +4178,91 @@ pub const RUN_COMMANDS: &[RunCommand] = &[
         about: "this list",
     },
     RunCommand {
+        name: "invite",
+        args: &[],
+        machine: false,
+        about: "add a contact: a block to send them, and a code to read them",
+    },
+    RunCommand {
+        name: "accept",
+        args: &[],
+        machine: false,
+        about: "paste an invite you were sent, and compare its code",
+    },
+    RunCommand {
+        name: "confirm",
+        args: &[],
+        machine: false,
+        about: "paste the block your contact sent back, and compare its code",
+    },
+    RunCommand {
+        name: "fact add",
+        args: &[],
+        machine: false,
+        about: "add a fact your inbox may answer from (asked one question at a time)",
+    },
+    RunCommand {
+        name: "allow",
+        args: &["<contact>"],
+        machine: false,
+        about: "let a contact receive answers from your facts; each reply waits for you",
+    },
+    RunCommand {
+        name: "rename",
+        args: &["<contact>", "<name>"],
+        machine: false,
+        about: "change your name for a contact (yours only, never sent)",
+    },
+    RunCommand {
         name: "quit",
         args: &[],
         machine: false,
         about: "stop (held replies are destroyed)",
     },
 ];
+
+/// `text` with its first letter capitalized, for a reason said as a sentence.
+fn capital(text: &str) -> String {
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => String::new(),
+    }
+}
+
+/// The session's own writes of `facts.json` and `rules.json` (Decision 015): the running
+/// inbox holds the lock, and writes as `fact add` and `rule add` write.
+struct SessionFiles(PathBuf);
+
+impl crate::owner::LocalFiles for SessionFiles {
+    fn add_fact(&mut self, fact: crate::inbox::Fact) -> Result<crate::inbox::ValidFact, String> {
+        crate::guided::session_add_fact(&self.0, fact).map_err(|Failure(why, ..)| why)
+    }
+
+    fn set_rule(&mut self, rule: crate::inbox::Rule) -> Result<(), String> {
+        crate::guided::session_set_rule(&self.0, rule).map_err(|Failure(why, ..)| why)
+    }
+}
+
+/// The request type of the guided path (Decision 015, 4): a person never types or reads one.
+pub const DEFAULT_TYPE: &str = "fact.lookup";
+/// The project of the guided path, on both sides, unless a person names one.
+pub const DEFAULT_PROJECT: &str = "general";
+
+/// `--project <name>` among a command's words, or the default project; `Err` for any
+/// other word, or a project longer than a peer accepts.
+fn project_option(words: &[&str]) -> Result<String, ()> {
+    match words {
+        [] => Ok(DEFAULT_PROJECT.to_owned()),
+        ["--project", project] if project.len() <= crate::envelope::MAX_PROJECT_BYTES => {
+            Ok((*project).to_owned())
+        }
+        _ => Err(()),
+    }
+}
+
+/// How long an invite made in the session stays valid, in minutes.
+const INVITE_MINUTES: u64 = 30;
 
 /// `help` inside `run`: the table, one command per line (a long one on two).
 fn run_help() -> String {
@@ -3023,6 +4299,11 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
             shown: std::collections::BTreeMap::new(),
             waiting: None,
             previewing: None,
+            paste_terminal: None,
+            pairing: None,
+            pairing_cancel: None,
+            contacts: Vec::new(),
+            contacts_known: false,
         }
     }
 
@@ -3074,34 +4355,138 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                 project,
                 minutes,
             }) => {
-                // A peer refuses a longer question (spec 5.1): say so instead of sending it.
-                if crate::envelope::chars_up_to(line, crate::envelope::MAX_TEXT_CHARS)
-                    > crate::envelope::MAX_TEXT_CHARS
-                {
-                    self.say("A question is at most 4000 characters. Nothing was sent.");
+                return self.question(pairing_id, &request_type, &project, minutes, line);
+            }
+            Some(Waiting::PairName { kind, bytes }) => {
+                let name = line.trim();
+                if name.is_empty() {
+                    self.say(format!("Nothing was done with this {}.", kind.word()));
                     return None;
                 }
-                let now = OffsetDateTime::now_utc().replace_nanosecond(0).ok()?;
-                let stamp = |t: OffsetDateTime| t.format(&Rfc3339).unwrap_or_default();
-                // "Asked as" is printed once the request is committed (`committed`), not
-                // here: until then it may still turn out not to be sent.
-                let id = format!("req-{}", ruma::TransactionId::new());
-                let message = json!({
-                    "messageId": id,
-                    "role": "ROLE_USER",
-                    "parts": [{ "text": line }],
-                    "extensions": [REQUEST_EXT],
-                    "metadata": { REQUEST_EXT: {
-                        "type": request_type,
-                        "project": project,
-                        "createdAt": stamp(now),
-                        "expiresAt": stamp(now + time::Duration::minutes(minutes)),
-                    }},
+                let refused = crate::names::check(name)
+                    .err()
+                    .map(str::to_owned)
+                    .or_else(|| {
+                        self.contacts
+                            .iter()
+                            .any(|p| p.name.as_deref() == Some(name))
+                            .then(|| format!("{name} is already the name of another contact"))
+                    });
+                if let Some(why) = refused {
+                    self.say(format!(
+                        "{}. What do you call this contact? A short name, no spaces (Return alone: stop)",
+                        capital(&why)
+                    ));
+                    self.waiting = Some(Waiting::PairName { kind, bytes });
+                    return None;
+                }
+                return match kind {
+                    crate::pairfile::Kind::Invite => crate::pairfile::parse_invite(&bytes)
+                        .map(|invite| Command::Accept(Box::new(invite), name.to_owned())),
+                    crate::pairfile::Kind::Acceptance => crate::pairfile::parse_acceptance(&bytes)
+                        .map(|acceptance| Command::Confirm(Box::new(acceptance), name.to_owned())),
+                };
+            }
+            Some(Waiting::FactText { project }) => {
+                let statement = line.trim();
+                if statement.is_empty() {
+                    self.say("Nothing was saved.");
+                    return None;
+                }
+                if !self.said("Where does it come from? A short label, like \"order email\". It is sent with every answer.\nSource:") {
+                    return None;
+                }
+                self.waiting = Some(Waiting::FactSource {
+                    project,
+                    statement: statement.to_owned(),
                 });
-                return Some(Command::Ask {
-                    pairing_id,
-                    message,
+                return None;
+            }
+            Some(Waiting::FactSource { project, statement }) => {
+                let source = line.trim();
+                if source.is_empty() {
+                    self.say("Nothing was saved.");
+                    return None;
+                }
+                if !self.said("The date of that source (year-month-day, like 2029-12-01):") {
+                    return None;
+                }
+                self.waiting = Some(Waiting::FactDate {
+                    project,
+                    statement,
+                    source: source.to_owned(),
                 });
+                return None;
+            }
+            Some(Waiting::FactDate {
+                project,
+                statement,
+                source,
+            }) => {
+                let Some(recorded_at) = crate::guided::parse_date(line.trim()) else {
+                    if !self.said("Answer with a date such as 2029-12-01:") {
+                        return None;
+                    }
+                    self.waiting = Some(Waiting::FactDate {
+                        project,
+                        statement,
+                        source,
+                    });
+                    return None;
+                };
+                if !self.said("Have you checked the fact against that source? [y/N]") {
+                    return None;
+                }
+                self.waiting = Some(Waiting::FactChecked {
+                    fact: Box::new(crate::inbox::Fact {
+                        id: String::new(),
+                        project,
+                        answers: vec![DEFAULT_TYPE.to_owned()],
+                        statement,
+                        provenance: crate::inbox::Provenance {
+                            source,
+                            recorded_at,
+                        },
+                        synonyms: Vec::new(),
+                        reviewed: false,
+                    }),
+                });
+                return None;
+            }
+            Some(Waiting::FactChecked { mut fact }) => {
+                fact.reviewed = matches!(line.trim(), "y" | "yes");
+                let at = fact.provenance.recorded_at;
+                let date = format!(
+                    "{:04}-{:02}-{:02}",
+                    at.year(),
+                    u8::from(at.month()),
+                    at.day()
+                );
+                // Only a preview shown in full arms the save (as for a reply's approval).
+                if !self.said(format!(
+                    "This is what an answer would send, about the project {}:\n   {}\n   source {}, recorded {date}\nSave this fact? [y/N]",
+                    inert(&fact.project),
+                    inert(&fact.statement),
+                    inert(&fact.provenance.source)
+                )) {
+                    return None;
+                }
+                self.waiting = Some(Waiting::FactSave { fact });
+                return None;
+            }
+            Some(Waiting::FactSave { fact }) => {
+                if !matches!(line.trim(), "y" | "yes") {
+                    self.say("Nothing was saved.");
+                    return None;
+                }
+                return Some(Command::AddFact(fact));
+            }
+            Some(Waiting::AllowConfirm(rule)) => {
+                if !matches!(line.trim(), "y" | "yes") {
+                    self.say("Nothing was allowed.");
+                    return None;
+                }
+                return Some(Command::Allow(rule));
             }
             Some(Waiting::GrantPurpose(mut spec)) => {
                 spec.purpose = line.to_owned();
@@ -3153,7 +4538,11 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
         let unknown_item = "No such item in the last listing. Type: held";
         match words.as_slice() {
             [] => None,
-            [word, ..] if !RUN_COMMANDS.iter().any(|c| c.name == *word) => {
+            [word, ..]
+                if !RUN_COMMANDS
+                    .iter()
+                    .any(|c| c.name.split(' ').next() == Some(*word)) =>
+            {
                 self.say("Not a command. Type: help");
                 None
             }
@@ -3162,21 +4551,119 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                 None
             }
             ["quit"] => Some(Command::Stop),
+            ["invite"] => Some(Command::Invite(INVITE_MINUTES)),
+            ["accept"] | ["confirm"] => {
+                let kind = if words[0] == "accept" {
+                    crate::pairfile::Kind::Invite
+                } else {
+                    crate::pairfile::Kind::Acceptance
+                };
+                self.start_paste(kind);
+                None
+            }
             ["held"] => Some(Command::Summary),
             ["rules"] => Some(Command::Rules),
             ["peers"] => Some(Command::Peers),
-            ["revoke", peer] => Some(Command::Revoke((*peer).to_owned())),
-            ["retire", peer] => Some(Command::Retire((*peer).to_owned())),
+            ["revoke", peer] => match self.contact(peer) {
+                Ok(pairing_id) => Some(Command::Revoke(pairing_id)),
+                Err(why) => {
+                    self.say(why);
+                    None
+                }
+            },
+            ["retire", peer] => match self.contact(peer) {
+                Ok(pairing_id) => Some(Command::Retire(pairing_id)),
+                Err(why) => {
+                    self.say(why);
+                    None
+                }
+            },
+            ["fact", "add", rest @ ..] => {
+                let project = match project_option(rest) {
+                    Ok(project) => project,
+                    Err(()) => {
+                        self.say("fact add   (option: --project <name>)");
+                        return None;
+                    }
+                };
+                if !self.said("The fact, in one line:") {
+                    return None;
+                }
+                self.waiting = Some(Waiting::FactText { project });
+                None
+            }
+            ["allow", peer, rest @ ..] => {
+                let Ok(project) = project_option(rest) else {
+                    self.say("allow <contact>   (option: --project <name>)");
+                    return None;
+                };
+                let pairing_id = match self.contact(peer) {
+                    Ok(pairing_id) => pairing_id,
+                    Err(why) => {
+                        self.say(format!("{why}. Nothing was allowed."));
+                        return None;
+                    }
+                };
+                let who = self.who(&pairing_id);
+                let about = if project == DEFAULT_PROJECT {
+                    String::new()
+                } else {
+                    format!(" about {}", inert(&project))
+                };
+                // Only a question shown in full arms the yes.
+                if !self.said(format!(
+                    "Let {who} receive answers from your facts{about}?\nEach reply will wait for you: you see the exact reply before it is sent.\nAllow this? [y/N]"
+                )) {
+                    return None;
+                }
+                self.waiting = Some(Waiting::AllowConfirm(crate::inbox::Rule {
+                    peer: pairing_id,
+                    request_type: DEFAULT_TYPE.to_owned(),
+                    project,
+                    decision: crate::inbox::Decision::NeedsApproval,
+                    require_reviewed: false,
+                }));
+                None
+            }
+            ["rename", ..] if words.len() != 3 => {
+                self.say(
+                    "rename takes a contact and one new name with no spaces: rename ana ana-ruiz",
+                );
+                None
+            }
+            ["rename", peer, name] => match self.contact(peer) {
+                Ok(pairing_id) => {
+                    if let Err(why) = crate::names::check(name) {
+                        self.say(format!("{}. Nothing was changed.", capital(why)));
+                        return None;
+                    }
+                    Some(Command::Rename {
+                        pairing_id,
+                        name: (*name).to_owned(),
+                    })
+                }
+                Err(why) => {
+                    self.say(why);
+                    None
+                }
+            },
             ["grants"] => Some(Command::Grants),
             ["ungrant", grant] => Some(Command::EndGrant((*grant).to_owned())),
             ["grant", peer, minutes, asks, templates] => {
                 let (Ok(minutes), Ok(max_asks)) = (minutes.parse::<i64>(), asks.parse::<u32>())
                 else {
-                    self.say("grant <peer> <minutes> <asks> <template>[,<template>...]");
+                    self.say("grant <contact> <minutes> <asks> <template>[,<template>...]");
                     return None;
                 };
+                let peer = match self.contact(peer) {
+                    Ok(pairing_id) => pairing_id,
+                    Err(why) => {
+                        self.say(format!("{why}. Nothing was granted."));
+                        return None;
+                    }
+                };
                 self.waiting = Some(Waiting::GrantPurpose(GrantSpec {
-                    peer: (*peer).to_owned(),
+                    peer,
                     templates: templates.split(',').map(str::to_owned).collect(),
                     purpose: String::new(),
                     max_asks,
@@ -3272,28 +4759,67 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                 self.say("New text of the statement (one line):");
                 None
             }
-            ["ask", peer, request_type, project, rest @ ..] => {
-                let minutes = match rest {
-                    [] => Some(60),
-                    [m] => m
-                        .parse::<i64>()
-                        .ok()
-                        .filter(|m| (1..=7 * 24 * 60).contains(m)),
-                    _ => None,
-                };
-                let Some(minutes) = minutes else {
-                    self.say("The validity is a number of minutes, at most seven days.");
-                    return None;
-                };
+            ["ask", peer, rest @ ..] => {
+                // Decision 015, 4: the type is fact.lookup and the project general unless
+                // named; the question follows the contact on the line, or comes on the next.
+                let usage = "ask <contact> <question>   (options: --project <name>, --type <type>, --minutes <n>)";
+                let (mut request_type, mut project, mut minutes) =
+                    (DEFAULT_TYPE.to_owned(), DEFAULT_PROJECT.to_owned(), 60_i64);
+                let mut text: Vec<&str> = Vec::new();
+                let mut words = rest.iter();
+                while let Some(word) = words.next() {
+                    match *word {
+                        "--type" | "--project" | "--minutes" => {
+                            let Some(value) = words.next() else {
+                                self.say(usage);
+                                return None;
+                            };
+                            match *word {
+                                "--type" => request_type = (*value).to_owned(),
+                                "--project" => project = (*value).to_owned(),
+                                _ => match value.parse::<i64>() {
+                                    Ok(m) if (1..=7 * 24 * 60).contains(&m) => minutes = m,
+                                    _ => {
+                                        self.say("The validity is a number of minutes, at most seven days.");
+                                        return None;
+                                    }
+                                },
+                            }
+                        }
+                        other if other.starts_with("--") && text.is_empty() => {
+                            self.say(usage);
+                            return None;
+                        }
+                        other => text.push(other),
+                    }
+                }
                 // A peer refuses a longer project (spec 5.1). The name is not repeated.
                 if project.len() > crate::envelope::MAX_PROJECT_BYTES {
                     self.say("A project name is at most 128 bytes. Nothing was asked.");
                     return None;
                 }
+                let pairing_id = match self.contact(peer) {
+                    Ok(pairing_id) => pairing_id,
+                    Err(why) => {
+                        self.say(format!("{why}. Nothing was asked."));
+                        return None;
+                    }
+                };
+                if !text.is_empty() {
+                    // The question as typed after the contact, with its words as they were
+                    // (only the spaces between them made single), without enclosing quotes.
+                    let joined = text.join(" ");
+                    let question = joined
+                        .strip_prefix('"')
+                        .and_then(|q| q.strip_suffix('"'))
+                        .unwrap_or(&joined)
+                        .to_owned();
+                    return self.question(pairing_id, &request_type, &project, minutes, &question);
+                }
                 self.waiting = Some(Waiting::Question {
-                    pairing_id: (*peer).to_owned(),
-                    request_type: (*request_type).to_owned(),
-                    project: (*project).to_owned(),
+                    pairing_id,
+                    request_type,
+                    project,
                     minutes,
                 });
                 self.say("Your question (one line):");
@@ -3320,7 +4846,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                 "{}. request {} from {}: {} / {}, revision {}, expires {}{}",
                 n + 1,
                 inert(&item.key.request_id),
-                inert(&item.key.pairing_id),
+                self.who(&item.key.pairing_id),
                 inert(&item.request_type),
                 inert(&item.project),
                 item.revision,
@@ -3418,6 +4944,209 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
     }
 
     /// Stops the loop, as `quit` does, when `stop` fires or its sender is dropped.
+    /// Lets `accept` and `confirm` read a pasted block from `fd`, the owner's controlling
+    /// terminal, which must be the terminal the owner's lines come from, read through a
+    /// reader that never reads past the line it returns.
+    pub fn with_paste_terminal(mut self, fd: std::os::fd::RawFd) -> Self {
+        self.paste_terminal = Some(fd);
+        self
+    }
+
+    /// `accept` or `confirm`: the block is read from the controlling terminal by its paste
+    /// marks, as `pair accept --text` reads it (Decision 011 A). Nothing else reads that
+    /// terminal meanwhile.
+    fn start_paste(&mut self, kind: crate::pairfile::Kind) {
+        let Some(fd) = self.paste_terminal else {
+            self.say(format!(
+                "{} needs this inbox's own terminal, to read the pasted block from it. Nothing was done.",
+                match kind {
+                    crate::pairfile::Kind::Invite => "accept",
+                    crate::pairfile::Kind::Acceptance => "confirm",
+                }
+            ));
+            return;
+        };
+        // Marking pastes from before the prompt until the answer (Decision 011 A).
+        // The controlling terminal, read and written through its own descriptor; the
+        // session's owner input must be that same terminal.
+        let mut terminal = match PasteTerminal::open(Some(fd)) {
+            Ok(terminal) => terminal,
+            Err(Failure(why, ..)) => {
+                self.say(format!("Nothing was done: {why}."));
+                return;
+            }
+        };
+        if !self.said("Paste the block you were sent (Ctrl-D to stop):") {
+            return;
+        }
+        self.pairing_cancel = terminal.canceller();
+        let task = tokio::task::spawn_blocking(move || {
+            let read = terminal.block(kind);
+            (terminal, read)
+        });
+        self.pairing = Some(PairStep::Block(kind, task));
+    }
+
+    /// The pasted block, read: its code question, written in full, and then the typed
+    /// answer read; or why nothing was done. If the question cannot be written in full,
+    /// nothing waits for an answer.
+    fn pasted(
+        &mut self,
+        kind: crate::pairfile::Kind,
+        terminal: Option<PasteTerminal>,
+        read: Result<Vec<u8>, Failure>,
+    ) {
+        let bytes = match read {
+            Ok(bytes) => bytes,
+            Err(Failure(why, ..)) => {
+                self.say(format!("Nothing was done: {why}."));
+                return;
+            }
+        };
+        let parsed = match kind {
+            crate::pairfile::Kind::Invite => crate::pairfile::parse_invite(&bytes).is_some(),
+            crate::pairfile::Kind::Acceptance => {
+                crate::pairfile::parse_acceptance(&bytes).is_some()
+            }
+        };
+        if !parsed {
+            self.say(format!("That is not an {}. Nothing was done.", kind.word()));
+            return;
+        }
+        let code = crate::pairfile::code(kind, &bytes);
+        let first = match kind {
+            crate::pairfile::Kind::Invite => "The code of this invite:",
+            crate::pairfile::Kind::Acceptance => {
+                "The code of this acceptance (a second code, for the block you were just sent):"
+            }
+        };
+        let question = format!(
+            "{first}\n   {code}\nWait for the other person to read you their code on the call. Do not read yours first.\nIs it the same, every digit? [y/N]"
+        );
+        // Written while the terminal still marks pastes; only a complete write arms the
+        // answer. Otherwise the terminal is put back here and nothing waits.
+        if !self.said(question) {
+            return;
+        }
+        let Some(mut terminal) = terminal else {
+            return;
+        };
+        let task = tokio::task::spawn_blocking(move || terminal.answer());
+        self.pairing = Some(PairStep::Answer(kind, bytes, task));
+    }
+
+    /// The request for a question of the owner (spec 5.1 limits), or nothing if it cannot
+    /// be sent. "Asked as" is printed once it is committed (`committed`), not here: until
+    /// then it may still turn out not to be sent.
+    fn question(
+        &mut self,
+        pairing_id: String,
+        request_type: &str,
+        project: &str,
+        minutes: i64,
+        text: &str,
+    ) -> Option<Command> {
+        // A peer refuses a longer question (spec 5.1): say so instead of sending it.
+        if crate::envelope::chars_up_to(text, crate::envelope::MAX_TEXT_CHARS)
+            > crate::envelope::MAX_TEXT_CHARS
+        {
+            self.say("A question is at most 4000 characters. Nothing was sent.");
+            return None;
+        }
+        let now = OffsetDateTime::now_utc().replace_nanosecond(0).ok()?;
+        let stamp = |t: OffsetDateTime| t.format(&Rfc3339).unwrap_or_default();
+        let id = format!("req-{}", ruma::TransactionId::new());
+        let message = json!({
+            "messageId": id,
+            "role": "ROLE_USER",
+            "parts": [{ "text": text }],
+            "extensions": [REQUEST_EXT],
+            "metadata": { REQUEST_EXT: {
+                "type": request_type,
+                "project": project,
+                "createdAt": stamp(now),
+                "expiresAt": stamp(now + time::Duration::minutes(minutes)),
+            }},
+        });
+        Some(Command::Ask {
+            pairing_id,
+            message,
+        })
+    }
+
+    /// How a pairing is shown: the owner's name for its contact, or its pairing ID when it
+    /// has none (Decision 015, 3). A name follows the frozen grammar, so it needs no
+    /// escaping; an ID is shown inert.
+    fn who(&self, pairing_id: &str) -> String {
+        self.contacts
+            .iter()
+            .find(|p| p.pairing_id == pairing_id)
+            .and_then(|p| p.name.clone())
+            .unwrap_or_else(|| inert(pairing_id))
+    }
+
+    /// The pairing a typed word means: the contact with that name, or else the pairing
+    /// with that ID. Nothing is guessed: anything else is refused, with what to type.
+    fn contact(&self, word: &str) -> Result<String, String> {
+        if let Some(p) = self
+            .contacts
+            .iter()
+            .find(|p| p.name.as_deref() == Some(word))
+        {
+            return Ok(p.pairing_id.clone());
+        }
+        if let Some(p) = self.contacts.iter().find(|p| p.pairing_id == word) {
+            return Ok(p.pairing_id.clone());
+        }
+        Err(format!(
+            "No contact is called {} (peers lists them)",
+            inert(word)
+        ))
+    }
+
+    /// Ends a pairing step under way at once: its read is cancelled (no more input is
+    /// needed), its task is waited for, and the paste terminal it holds is dropped, which
+    /// puts the terminal back (paste marking off, the saved mode).
+    async fn end_pairing(&mut self) {
+        if let Some(cancel) = self.pairing_cancel.take() {
+            cancel.cancel();
+        }
+        match self.pairing.take() {
+            Some(PairStep::Block(_, task)) => drop(task.await),
+            Some(PairStep::Answer(_, _, task)) => drop(task.await),
+            None => {}
+        }
+    }
+
+    /// The typed answer: `y` or `yes` accepts (or confirms) exactly the bytes whose code was
+    /// shown; anything else, or a pasted answer, does nothing.
+    fn answered(
+        &mut self,
+        kind: crate::pairfile::Kind,
+        bytes: Vec<u8>,
+        answer: Result<String, Failure>,
+    ) -> Option<Command> {
+        match answer {
+            Ok(answer) if matches!(answer.as_str(), "y" | "yes") => {
+                if self.said("What do you call this contact? A short name, no spaces:") {
+                    self.waiting = Some(Waiting::PairName { kind, bytes });
+                }
+                None
+            }
+            Ok(_) => {
+                self.say(format!(
+                    "The codes were not confirmed, so nothing was done with this {}.",
+                    kind.word()
+                ));
+                None
+            }
+            Err(Failure(why, ..)) => {
+                self.say(format!("Nothing was done: {why}."));
+                None
+            }
+        }
+    }
+
     pub fn with_stop(mut self, stop: tokio::sync::oneshot::Receiver<()>) -> Self {
         self.stop = Some(stop);
         self
@@ -3426,6 +5155,59 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
     /// The answer to a command, written where `writing_to_machine` says.
     fn answer_now(&mut self, outcome: Outcome) {
         match outcome {
+            Outcome::Invited(invite) => {
+                let bytes = crate::pairfile::to_file(&*invite);
+                let bytes = crate::pairfile::significant(&bytes);
+                let code = crate::pairfile::code(crate::pairfile::Kind::Invite, bytes);
+                let block = crate::pairtext::encode(crate::pairfile::Kind::Invite, bytes);
+                self.say(format!(
+                    "Send this block to the person you are adding, and only to them, in any chat.\nSend the whole block, from AIP1-INVITE to AIP1-END, and nothing else.\nNever put the code below in that chat.\n\n{block}\nTell them to type  accept  in their inbox and paste the block.\nThen read them this code aloud, on the call:\n   {code}\nWhen they have sent you their block, type:  confirm"
+                ));
+            }
+            Outcome::Accepted(pairing_id, name, acceptance) => {
+                let bytes = crate::pairfile::to_file(&*acceptance);
+                let bytes = crate::pairfile::significant(&bytes);
+                let code = crate::pairfile::code(crate::pairfile::Kind::Acceptance, bytes);
+                let block = crate::pairtext::encode(crate::pairfile::Kind::Acceptance, bytes);
+                let (named, who) = match &name {
+                    Some(name) => (format!("You named this contact {name}"), name.clone()),
+                    None => (
+                        format!(
+                            "Accepted as {pairing_id}, but your name for this contact could not be saved and the inbox has stopped. Send the block below as usual; then quit, open the inbox again and type: rename {pairing_id} <name>"
+                        ),
+                        "them".to_owned(),
+                    ),
+                };
+                self.say(format!(
+                    "{named}. Not paired yet: one more exchange.\n\nSend {who} this block, and only this block:\n\n{block}\nThen read {who} this second code aloud, on the call:\n   {code}"
+                ));
+            }
+            Outcome::FactAdded(_project) => {
+                let live: Vec<&Peer> = self
+                    .contacts
+                    .iter()
+                    .filter(|p| p.state != "revoked")
+                    .collect();
+                let next = match live.as_slice() {
+                    [only] => self.who(&only.pairing_id),
+                    _ => "<contact>".to_owned(),
+                };
+                self.say(format!(
+                    "Saved. This did not change who can receive answers.\nNext:  allow {next}"
+                ));
+            }
+            Outcome::Allowed(rule) => {
+                let who = self.who(&rule.peer);
+                self.say(format!(
+                    "{who} may now ask you. Each reply waits for you: a line appears here when one does.\nTell {who} they can ask."
+                ));
+            }
+            Outcome::Confirmed(pairing_id, name) => match name {
+                Some(name) => self.say(format!("Paired with {name}.")),
+                None => self.say(format!(
+                    "Paired as {pairing_id}, but your name for this contact could not be saved and the inbox has stopped. Quit, open the inbox again and type: rename {pairing_id} <name>"
+                )),
+            },
             Outcome::Summary(held) => {
                 if std::mem::take(&mut self.machine_listing) {
                     // Shown, but the owner's numbering stays the owner's last listing.
@@ -3443,7 +5225,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                 let mut complete = self.said(format!(
                     "Request {} from {}: {} / {}. Revision {}.",
                     inert(&review.key.request_id),
-                    inert(&review.key.pairing_id),
+                    self.who(&review.key.pairing_id),
                     inert(&review.request_type),
                     inert(&review.project),
                     review.revision
@@ -3452,7 +5234,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                 // part, each reading back exactly (A1). A question that was not kept (too
                 // long, or over the held replies' budget) is not shown at all, and the
                 // reply cannot be approved; once the reply is shown, it can be refused.
-                let pairing = inert(&review.key.pairing_id);
+                let pairing = self.who(&review.key.pairing_id);
                 let fits = match &review.question {
                     AskedQuestion::Kept(parts) => {
                         complete &= self.said(format!(
@@ -3539,8 +5321,12 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                     self.say("No pairings.");
                 }
                 for peer in peers {
+                    let name = match &peer.name {
+                        Some(name) => name.clone(),
+                        None => format!("no name yet (rename {} <name>)", inert(&peer.pairing_id)),
+                    };
                     self.say(format!(
-                        "{}: {} ({})",
+                        "{}: {name}, {} ({})",
                         inert(&peer.pairing_id),
                         inert(&peer.user_id),
                         peer.state
@@ -3561,7 +5347,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
             Outcome::Granted(grant) => self.say(format!(
                 "Granted {}: {} / {} with {}, {} ask(s), until {}.",
                 grant.id,
-                inert(&grant.peer),
+                self.who(&grant.peer),
                 inert(&grant.project),
                 inert(&grant.templates.join(",")),
                 grant.max_asks,
@@ -3575,7 +5361,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                     self.say(format!(
                         "{}: {} / {} / {} with {}, {} of {} ask(s) left, until {} ({})",
                         g.id,
-                        inert(&g.peer),
+                        self.who(&g.peer),
                         inert(&g.request_type),
                         inert(&g.project),
                         inert(&g.templates.join(",")),
@@ -3916,6 +5702,55 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
             Stop,
         }
         loop {
+            // accept or confirm under way: nothing else reads the terminal until its step
+            // ends. A stop still ends the session.
+            if self.pairing.is_some() {
+                let stop = &mut self.stop;
+                let step = self.pairing.as_mut().expect("checked");
+                let wait = async {
+                    match step {
+                        PairStep::Block(_, task) => Ok(task.await),
+                        PairStep::Answer(_, _, task) => Err(task.await),
+                    }
+                };
+                let ended = tokio::select! {
+                    biased;
+                    _ = async {
+                        match stop.as_mut() {
+                            Some(stop) => { let _ = stop.await; }
+                            None => std::future::pending::<()>().await,
+                        }
+                    } => None,
+                    ended = wait => Some(ended),
+                };
+                let Some(ended) = ended else {
+                    // Stopped while waiting for the paste or the typed answer: the read
+                    // ends now, without more input, and the terminal is put back before
+                    // the session goes on to stop. Nothing is accepted.
+                    self.stop = None;
+                    self.end_pairing().await;
+                    return Some(Command::Stop);
+                };
+                let unread = || Failure::refused("the terminal could not be read");
+                match (self.pairing.take().expect("checked"), ended) {
+                    (PairStep::Block(kind, _), Ok(joined)) => match joined {
+                        Ok((terminal, read)) => self.pasted(kind, Some(terminal), read),
+                        Err(_) => self.pasted(kind, None, Err(unread())),
+                    },
+                    (PairStep::Answer(kind, bytes, _), Err(answer)) => {
+                        self.pairing_cancel = None;
+                        let answer = answer.unwrap_or_else(|_| Err(unread()));
+                        if let Some(command) = self.answered(kind, bytes, answer) {
+                            return Some(command);
+                        }
+                    }
+                    _ => {}
+                }
+                if self.pairing.is_none() {
+                    self.pairing_cancel = None;
+                }
+                continue;
+            }
             // `next_line` may be dropped and called again without losing input.
             let got = {
                 let (lines, machine, stop) = (&mut self.lines, &mut self.machine, &mut self.stop);
@@ -3978,7 +5813,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
         self.say(format!(
             "* Reply to request {} from {}: {}.",
             inert(&key.request_id),
-            inert(&key.pairing_id),
+            self.who(&key.pairing_id),
             outcome_word(released)
         ));
     }
@@ -3988,7 +5823,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
         let Some(task) = arrival.task else {
             self.say(format!(
                 "* {} has received request {}.",
-                inert(&arrival.pairing_id),
+                self.who(&arrival.pairing_id),
                 inert(&arrival.in_reply_to)
             ));
             return;
@@ -4001,7 +5836,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
         self.say(format!(
             "* Reply to {} from {}: {outcome}",
             inert(&arrival.in_reply_to),
-            inert(&arrival.pairing_id)
+            self.who(&arrival.pairing_id)
         ));
         let artifact = &task["artifacts"][0];
         let provenance = artifact["metadata"][REPLY_EXT]["provenance"]
@@ -4030,24 +5865,57 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
             Some((request_type, project)) => self.say(format!(
                 "* Reply to request {} from {}: {} / {}, refused (the peer gets the uniform refusal).",
                 inert(&key.request_id),
-                inert(&key.pairing_id),
+                self.who(&key.pairing_id),
                 inert(request_type),
                 inert(project)
             )),
             // Nothing of an invalid request is shown, not even its ID.
             None => self.say(format!(
                 "* A request from {} was refused before your rules were consulted (the peer gets the uniform refusal).",
-                inert(&key.pairing_id)
+                self.who(&key.pairing_id)
             )),
         }
     }
 
     /// The reason is the agent's own text (a binding check or a bound); it is shown as
     /// inert text all the same, as it comes from the state file.
+    fn names(&mut self, peers: &[Peer]) {
+        if !self.contacts_known {
+            // Opening the inbox: who is in it, by name (Decision 015, 3).
+            let live: Vec<String> = peers
+                .iter()
+                .filter(|p| p.state != "revoked")
+                .map(|p| match (&p.name, p.state) {
+                    (Some(name), "awaiting-room") => {
+                        format!("{name} (confirmed here; waiting to join the pairing)")
+                    }
+                    (Some(name), _) => name.clone(),
+                    (None, _) => format!("{} (no name yet)", inert(&p.pairing_id)),
+                })
+                .collect();
+            if live.is_empty() {
+                self.say(
+                    "No contacts yet. To add one, type:  invite  (or  accept  if you were sent a block)",
+                );
+            } else {
+                self.say(format!("Your contacts: {}.", live.join(", ")));
+            }
+        }
+        self.contacts = peers.to_vec();
+        self.contacts_known = true;
+    }
+
+    fn joined(&mut self, pairing_id: &str) {
+        let who = self.who(pairing_id);
+        self.say(format!(
+            "* {who}'s inbox joined the pairing. You are paired with {who}."
+        ));
+    }
+
     fn suspended(&mut self, pairing_id: &str, reason: &str) {
         self.say(format!(
             "* Pairing {} is suspended: {}. Nothing is sent to it or accepted from it any more. To use it again: revoke it, retire it, and pair again.",
-            inert(pairing_id),
+            self.who(pairing_id),
             inert(reason)
         ));
     }
@@ -4101,7 +5969,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
         self.say(format!(
             "* Request {} to {} is no longer tried, and whether it was sent is not known: {}",
             inert(request_id),
-            inert(pairing_id),
+            self.who(pairing_id),
             inert(why)
         ));
     }
@@ -4110,7 +5978,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
         self.say(format!(
             "* Request {} to {} was not sent: {}",
             inert(request_id),
-            inert(pairing_id),
+            self.who(pairing_id),
             inert(why)
         ));
     }
@@ -4159,6 +6027,10 @@ the terminal.
 For scripts and agent harnesses:
   init --relay <http://127.0.0.1:port> --user <name> [--device <ID>]
                                   makes an inbox without questions
+  init --relay <relay> --user <@name:server> --existing-account
+                                  the same from an account made for this inbox alone,
+                                  named by its full Matrix ID (logs in, adds a device,
+                                  publishes its identity)
   init --relay <https://relay> --user <name> [--relay-ca <file> --relay-ca-sha256 <hex>]
                                   the same with a relay over HTTPS; --relay-ca pins its
                                   private CA, once its SHA-256 is confirmed
@@ -4171,6 +6043,9 @@ For scripts and agent harnesses:
   terminal (--json, --non-interactive), give them --code <25 digits> (the code the
   sender gave over a channel that authenticates them) or --trust-channel (the file's
   own channel does; nothing is compared).
+  With --text, pair invite and pair accept print a block to paste into a chat instead
+  of a file, and pair accept and pair confirm take such a block pasted at the terminal;
+  the codes are compared on a call exactly as for a file.
   A secret manager may put the two secrets into this process's environment as
   AGENT_INBOX_STORE_PASSPHRASE and AGENT_INBOX_ACCOUNT_PASSWORD, and a relay operator's
   invitation, when the relay asks for one, as AGENT_INBOX_REGISTRATION_TOKEN. They are
@@ -4279,6 +6154,7 @@ pub const COMMANDS: &[CliCommand] = &[
             CliOption { flag: "--relay", value: Some("<https://relay or http://127.0.0.1:port>"), required: true, endpoint_only: false },
             CliOption { flag: "--user", value: Some("<name>"), required: true, endpoint_only: false },
             CliOption { flag: "--device", value: Some("<ID>"), required: false, endpoint_only: false },
+            CliOption { flag: "--existing-account", value: None, required: false, endpoint_only: false },
             CliOption { flag: "--relay-ca", value: Some("<file>"), required: false, endpoint_only: false },
             CliOption { flag: "--relay-ca-sha256", value: Some("<64 hex digits>"), required: false, endpoint_only: false },
         ],
@@ -4295,6 +6171,7 @@ pub const COMMANDS: &[CliCommand] = &[
         options: &[
             CliOption { flag: "--minutes", value: Some("<n>"), required: false, endpoint_only: false },
             CliOption { flag: "--out", value: Some("<file>"), required: false, endpoint_only: false },
+            CliOption { flag: "--text", value: None, required: false, endpoint_only: false },
         ],
         modes: true,
         stdin: None,
@@ -4310,6 +6187,7 @@ pub const COMMANDS: &[CliCommand] = &[
             CliOption { flag: "--out", value: Some("<file>"), required: false, endpoint_only: false },
             CliOption { flag: "--code", value: Some("<25 digits>"), required: false, endpoint_only: false },
             CliOption { flag: "--trust-channel", value: None, required: false, endpoint_only: false },
+            CliOption { flag: "--text", value: None, required: false, endpoint_only: false },
         ],
         modes: true,
         stdin: Some(
@@ -4326,6 +6204,7 @@ pub const COMMANDS: &[CliCommand] = &[
         options: &[
             CliOption { flag: "--code", value: Some("<25 digits>"), required: false, endpoint_only: false },
             CliOption { flag: "--trust-channel", value: None, required: false, endpoint_only: false },
+            CliOption { flag: "--text", value: None, required: false, endpoint_only: false },
         ],
         modes: true,
         stdin: Some(
@@ -4647,6 +6526,9 @@ pub enum Invocation {
         relay: String,
         user: String,
         device: String,
+        /// `--existing-account`: log in to an account made for this inbox instead of
+        /// registering one (Decision 009, 2b); the device is then always a new random one.
+        existing_account: bool,
         /// `--relay-ca`: the private CA the relay's certificate chains to (Decision 004).
         relay_ca: Option<PathBuf>,
         relay_ca_sha256: Option<String>,
@@ -4659,15 +6541,21 @@ pub enum Invocation {
     PairInvite {
         minutes: u64,
         out: Option<PathBuf>,
+        /// `--text`: the invite as a text block to paste (Decision 011, A).
+        text: bool,
     },
     PairAccept {
         input: Option<PathBuf>,
         out: Option<PathBuf>,
         check: PairCheck,
+        /// `--text`: the invite pasted as a text block, and the acceptance given as one.
+        text: bool,
     },
     PairConfirm {
         input: Option<PathBuf>,
         check: PairCheck,
+        /// `--text`: the acceptance pasted as a text block.
+        text: bool,
     },
     Run {
         agent_endpoint: Option<PathBuf>,
@@ -4761,6 +6649,20 @@ pub fn parse(args: &[String]) -> Result<(PathBuf, Invocation, Mode), Failure> {
             word => words.push(word),
         }
     }
+    // The line that reopens an inbox (Decision 015, 1): `--dir <folder>` and nothing else
+    // opens its session, as `run` does.
+    if words.is_empty() && options.is_empty() && !mode.json && !mode.non_interactive {
+        if let Some(dir) = dir {
+            return Ok((
+                dir,
+                Invocation::Run {
+                    agent_endpoint: None,
+                    agent: false,
+                },
+                mode,
+            ));
+        }
+    }
     // The command and its options must be in the table. A command that takes an
     // operand may be followed by one more word.
     let Some(spec) = COMMANDS.iter().find(|c| {
@@ -4834,10 +6736,21 @@ pub fn parse(args: &[String]) -> Result<(PathBuf, Invocation, Mode), Failure> {
             if relay_ca.is_none() && relay_ca_sha256.is_some() {
                 return fail("--relay-ca-sha256 goes with --relay-ca");
             }
+            let existing_account = take("--existing-account").is_some();
+            let device = take("--device");
+            if existing_account && device.is_some() {
+                return fail(
+                    "--existing-account makes a new device of its own; --device goes with a new account",
+                );
+            }
+            if existing_account {
+                existing_account_id(&user)?;
+            }
             Invocation::Init {
                 relay,
                 user,
-                device: take("--device").unwrap_or_else(|| "AGENTINBOX".into()),
+                device: device.unwrap_or_else(|| "AGENTINBOX".into()),
+                existing_account,
                 relay_ca,
                 relay_ca_sha256,
             }
@@ -4847,27 +6760,39 @@ pub fn parse(args: &[String]) -> Result<(PathBuf, Invocation, Mode), Failure> {
                 .ok_or_else(|| Failure::refused("relay-ca replace needs the CA's file"))?,
             relay_ca_sha256: take("--relay-ca-sha256"),
         },
-        ["pair", "invite"] => Invocation::PairInvite {
-            minutes: match take("--minutes") {
+        ["pair", "invite"] => {
+            let minutes = match take("--minutes") {
                 Some(m) => m
                     .parse()
                     .map_err(|_| Failure::refused("--minutes is a number"))?,
                 None => 10,
-            },
-            out: take("--out").map(PathBuf::from),
-        },
+            };
+            let out = take("--out").map(PathBuf::from);
+            let text = pasted_text(take("--text").is_some(), mode, out.is_some(), false)?;
+            Invocation::PairInvite { minutes, out, text }
+        }
         ["pair", "accept"] => {
             let check = check()?;
+            let out = take("--out").map(PathBuf::from);
+            let text = take("--text").is_some();
+            let text = pasted_text(text, mode, out.is_some(), operand.is_some())?;
             Invocation::PairAccept {
                 input: operand,
-                out: take("--out").map(PathBuf::from),
+                out,
                 check,
+                text,
             }
         }
-        ["pair", "confirm"] => Invocation::PairConfirm {
-            input: operand,
-            check: check()?,
-        },
+        ["pair", "confirm"] => {
+            let check = check()?;
+            let text = take("--text").is_some();
+            let text = pasted_text(text, mode, false, operand.is_some())?;
+            Invocation::PairConfirm {
+                input: operand,
+                check,
+                text,
+            }
+        }
         ["status"] => Invocation::Status,
         ["setup"] => Invocation::Setup,
         ["run"] => {
@@ -5463,8 +7388,18 @@ mod tests {
     }
     use crate::release::Review;
 
+    /// A console that knows one unnamed pairing, pairing-0001, as the owner loop would have
+    /// told it at the start (without the opening line).
     fn terminal(input: &'static str) -> Terminal<&'static [u8], Vec<u8>> {
-        Terminal::new(input.as_bytes(), Vec::new())
+        let mut t = Terminal::new(input.as_bytes(), Vec::new());
+        t.contacts = vec![Peer {
+            pairing_id: "pairing-0001".into(),
+            name: None,
+            user_id: "@bob:relay.test".into(),
+            state: "active",
+        }];
+        t.contacts_known = true;
+        t
     }
 
     fn printed(t: &Terminal<&'static [u8], Vec<u8>>) -> String {
@@ -5759,6 +7694,7 @@ mod tests {
         assert!(matches!(t.next().await, Some(Command::Peers)));
         t.answer(Outcome::Peers(vec![crate::owner::Peer {
             pairing_id: "pairing-0001".into(),
+            name: None,
             user_id: "@synthetic-peer-account:relay.example".into(),
             state: "active",
         }]));
@@ -6175,6 +8111,7 @@ mod tests {
             relay_answers: false,
             pairings: vec![crate::agent::PairingRecord {
                 pairing_id: "pairing-0002".into(),
+                name: None,
                 user_id: "@bob\u{1b}[2J:relay.test".into(),
                 state: "suspended",
                 reason: Some("line\nbreak".into()),
@@ -6301,7 +8238,8 @@ mod tests {
             "http://example.org:8008", // not loopback: asked again
             "",                        // the default relay
             "Alice!",                  // not a name: asked again
-            "taken",                   // taken: asked again
+            "taken",                   // taken: is it the inbox's own account?
+            "",                        // no: asked again
             "alice",
             "", // an empty passphrase: asked again
             "one",
@@ -6336,7 +8274,7 @@ mod tests {
             "not a relay address this inbox can use",
             "A relay answered",
             "Use 1 to 64 lowercase letters",
-            "That name is taken",
+            "Then choose another name.",
             "It cannot be empty",
             "The two did not match",
         ] {
@@ -6347,6 +8285,13 @@ mod tests {
             );
         }
         assert!(person.asked[0].contains(&home.join("agent-inbox").display().to_string()));
+        assert!(person.asked.iter().any(|q| q.contains(
+            "That name is taken on this relay. Is it an account made for this inbox, with its password? [y/N]"
+        )));
+        assert!(
+            answers.existing_account.is_none(),
+            "a no made it an existing account"
+        );
         // Nothing was made: setup only asks; init makes the inbox.
         assert!(!home.join("agent-inbox").exists());
         std::fs::remove_dir_all(&home).unwrap();
@@ -6456,6 +8401,94 @@ mod tests {
         std::fs::remove_dir_all(&home).unwrap();
     }
 
+    /// Decision 009, 2b: a taken name the person says is an account made for this inbox
+    /// becomes a login to it, said with what it does; nothing is chosen without the yes.
+    #[tokio::test]
+    async fn setup_logs_in_to_a_taken_name_only_on_yes() {
+        let home = setup_home("existing");
+        // Anything but a yes asks for another name; the same name again asks again. After
+        // the yes, the account's full ID is asked for until it is one, and of that name.
+        let mut person = Person::new(&[
+            "",
+            "",
+            "carol",
+            "n",
+            "carol",
+            "maybe",
+            "carol",
+            "y",
+            "carol",
+            "@carla:relay.test",
+            "@carol:relay.test",
+            "p",
+            "p",
+            "w",
+        ]);
+        let mut relay = Relay {
+            answers: true,
+            refuses: false,
+            taken: &["carol"],
+            unknown: &[],
+        };
+        let answers = setup_questions(&mut person, &mut relay, Path::new("/"), Some(&home))
+            .await
+            .unwrap();
+        assert_eq!(answers.user, "carol");
+        assert_eq!(
+            answers.existing_account.as_deref(),
+            Some("@carol:relay.test")
+        );
+        assert_eq!(
+            person
+                .asked
+                .iter()
+                .filter(|q| q.starts_with("Its full Matrix ID, as you were given it"))
+                .count(),
+            3,
+            "{:?}",
+            person.asked
+        );
+        assert_eq!(
+            person
+                .said
+                .iter()
+                .filter(|l| l.as_str()
+                    == "That is not the full Matrix ID of carol: it looks like @carol:server-name.")
+                .count(),
+            2,
+            "{:?}",
+            person.said
+        );
+        let question = "That name is taken on this relay. Is it an account made for this inbox, with its password? [y/N] ";
+        assert_eq!(
+            person.asked.iter().filter(|q| *q == question).count(),
+            3,
+            "{:?}",
+            person.asked
+        );
+        assert_eq!(
+            person
+                .said
+                .iter()
+                .filter(|l| l.contains(EXISTING_ACCOUNT_NOTICE))
+                .count(),
+            1,
+            "{:?}",
+            person.said
+        );
+        // The password asked for is that account's own, not a new one.
+        assert!(
+            person
+                .asked
+                .iter()
+                .any(|q| q.starts_with("Password of that account"))
+                && !person.asked.iter().any(|q| q.contains("a new one")),
+            "{:?}",
+            person.asked
+        );
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
     /// The folder setup chose is checked again at initialisation: one that gained a file
     /// during the questions is refused before anything is made in it or registered.
     /// Control: plain init does not make that check, and makes its lock file there.
@@ -6475,6 +8508,7 @@ mod tests {
             dir: dir.clone(),
             relay: "http://127.0.0.1:9".into(),
             user: "carol".into(),
+            existing_account: None,
             passphrase: "p".into(),
             password: "w".into(),
         };
@@ -6529,6 +8563,103 @@ mod tests {
 
     /// What setup prints when it is done: the success line, then the next step, each
     /// command on its own line, with the folder quoted when it needs to be.
+    /// Decision 015, 1: `accept` in the session asks nothing it could not show. If the
+    /// owner's output fails, neither the paste prompt nor the code's question arms a read:
+    /// nothing waits for an answer, and no Accept command can follow.
+    #[tokio::test]
+    async fn a_code_question_not_shown_waits_for_nothing() {
+        struct Broken;
+        impl Write for Broken {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("synthetic: the terminal is gone"))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Err(std::io::Error::other("synthetic: the terminal is gone"))
+            }
+        }
+        let invite = serde_json::to_vec(&json!({
+            "aip": "0.1",
+            "kind": "invite",
+            "inviteId": "0123456789abcdef0123456789abcdef",
+            "inviter": {
+                "userId": "@sam:relay.test",
+                "deviceId": "AGENTINBOX",
+                "masterKey": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                "deviceKey": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            },
+            "expiresAt": "2026-12-11T16:18:08Z",
+        }))
+        .unwrap();
+        assert!(crate::pairfile::parse_invite(&invite).is_some());
+        let input = tokio::io::BufReader::new(&b""[..]);
+        // -1: never read, since nothing may start.
+        let mut terminal = Terminal::new(input, Broken).with_paste_terminal(-1);
+        terminal.start_paste(crate::pairfile::Kind::Invite);
+        assert!(terminal.pairing.is_none());
+        terminal.pasted(crate::pairfile::Kind::Invite, None, Ok(invite));
+        assert!(terminal.pairing.is_none());
+        assert!(terminal.waiting.is_none());
+    }
+
+    /// Decision 015, 4: `allow` and `fact add` arm their yes only after their question (or
+    /// preview) was written in full: with the owner's output failing, a later `y` makes
+    /// neither a rule nor a fact.
+    #[tokio::test]
+    async fn allow_and_fact_add_ask_nothing_they_could_not_show() {
+        struct Broken;
+        impl Write for Broken {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("synthetic: the terminal is gone"))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Err(std::io::Error::other("synthetic: the terminal is gone"))
+            }
+        }
+        let input = tokio::io::BufReader::new(
+            &b"allow pairing-0001\ny\nfact add\nThe seed order is due on 2030-03-01.\norder email\n2029-12-01\ny\ny\n"[..],
+        );
+        let mut t = Terminal::new(input, Broken);
+        t.contacts = vec![Peer {
+            pairing_id: "pairing-0001".into(),
+            name: Some("bob".into()),
+            user_id: "@bob:relay.test".into(),
+            state: "active",
+        }];
+        t.contacts_known = true;
+        assert!(t.next().await.is_none(), "an action was issued");
+    }
+
+    /// Decision 015, 2: setup's secrets reach the session once each; a second request,
+    /// or an invitation, fails closed, and nothing is asked again.
+    #[test]
+    fn session_secrets_are_given_once() {
+        let answers = SetupAnswers {
+            dir: PathBuf::from("/synthetic/inbox"),
+            relay: "http://127.0.0.1:1".into(),
+            user: "sam".into(),
+            existing_account: None,
+            passphrase: "synthetic passphrase".into(),
+            password: "synthetic-password".into(),
+        };
+        let mut secrets = answers.into_session_secrets();
+        assert_eq!(
+            secrets.get(Secret::StorePassphrase).unwrap(),
+            "synthetic passphrase"
+        );
+        assert_eq!(
+            secrets.get(Secret::AccountPassword).unwrap(),
+            "synthetic-password"
+        );
+        for secret in [
+            Secret::StorePassphrase,
+            Secret::AccountPassword,
+            Secret::RegistrationToken,
+        ] {
+            let Failure(_, exit, _) = secrets.get(secret).unwrap_err();
+            assert_eq!(exit, Exit::Secret);
+        }
+    }
+
     #[test]
     fn setup_done_lines_can_be_copied() {
         assert_eq!(
@@ -6568,6 +8699,9 @@ mod tests {
         let value = |o: &CliOption| match o.flag {
             "--minutes" => "5",
             "--code" => "00000 00000 00000 00000 00000",
+            // A full Matrix ID, which --existing-account needs and a new account's init
+            // does not look at when it reads its arguments.
+            "--user" => "@synthetic:relay.test",
             _ => "synthetic",
         };
         let all: Vec<&CliOption> = COMMANDS.iter().flat_map(|c| c.options).collect();
@@ -6594,17 +8728,48 @@ mod tests {
             };
             let required: Vec<&CliOption> = c.options.iter().filter(|o| o.required).collect();
             // --code and --trust-channel exclude each other, as do --agent and
-            // --agent-endpoint: each is tried with the rest, and both together are refused.
+            // --agent-endpoint, and --existing-account and --device: each is tried with the
+            // rest, and both together are refused. --text is instead of a file and only at a
+            // terminal: the parse test tries it.
             let every: Vec<&CliOption> = c
                 .options
                 .iter()
-                .filter(|o| o.flag != "--trust-channel" && o.flag != "--agent")
+                .filter(|o| {
+                    o.flag != "--trust-channel"
+                        && o.flag != "--agent"
+                        && o.flag != "--existing-account"
+                        && o.flag != "--text"
+                })
                 .collect();
+            if c.options.iter().any(|o| o.flag == "--existing-account") {
+                let existing: Vec<&CliOption> =
+                    c.options.iter().filter(|o| o.flag != "--device").collect();
+                assert!(parse(&base(&existing, &[])).is_ok(), "{:?}", c.path);
+                let both: Vec<&CliOption> = c.options.iter().collect();
+                assert!(parse(&base(&both, &[])).is_err(), "{:?}", c.path);
+                // With it, --user is the account's full Matrix ID: a bare name is refused
+                // when the arguments are read, before anything is touched.
+                let bare: Vec<String> = base(&existing, &[])
+                    .into_iter()
+                    .map(|a| {
+                        if a == "@synthetic:relay.test" {
+                            "synthetic".to_owned()
+                        } else {
+                            a
+                        }
+                    })
+                    .collect();
+                let e = parse(&bare).unwrap_err();
+                assert!(e.0.contains("full Matrix ID"), "{:?}: {}", c.path, e.0);
+            }
             assert!(parse(&base(&required, &[])).is_ok(), "{:?}", c.path);
             assert!(parse(&base(&every, &[])).is_ok(), "{:?}", c.path);
             if c.options.iter().any(|o| o.flag == "--trust-channel") {
-                let trusting: Vec<&CliOption> =
-                    c.options.iter().filter(|o| o.flag != "--code").collect();
+                let trusting: Vec<&CliOption> = c
+                    .options
+                    .iter()
+                    .filter(|o| o.flag != "--code" && o.flag != "--text")
+                    .collect();
                 assert!(parse(&base(&trusting, &[])).is_ok(), "{:?}", c.path);
                 let both: Vec<&CliOption> = c.options.iter().collect();
                 let e = parse(&base(&both, &[])).unwrap_err();
@@ -6852,7 +9017,7 @@ mod tests {
     #[tokio::test]
     async fn the_machine_input_reads_listings_only() {
         use tokio::io::AsyncWriteExt;
-        let denied = "approve 1 7\nrefuse 1 7\nedit 1 1\nask pairing-0001 billing.question p\nquit\n\
+        let denied = "approve 1 7\nrefuse 1 7\nedit 1 1\nask pairing-0001 --type billing.question --project p\nquit\n\
                       revoke pairing-0001\nungrant g-synthetic\ngrant pairing-0001 60 1 synthetic-template\n\
                       show 1\n{\"command\":\"approve\"}\n";
         let machine: &'static str = Box::leak(format!("{denied}held\nrules\n").into_boxed_str());
@@ -7044,12 +9209,48 @@ mod tests {
         assert_eq!(read(b"").unwrap(), "");
     }
 
+    /// Decision 015, 4: `ask <contact> <question>` sends the question on the line, as
+    /// fact.lookup in the project general unless an option names another.
+    #[tokio::test]
+    async fn a_plain_ask_has_the_question_on_the_line_and_the_fixed_defaults() {
+        let mut t = terminal(
+            "ask pairing-0001 When is the seed order due?\nask pairing-0001 --project garden-app \"Is it late?\"\nask nobody Hello\n",
+        );
+        let mut asked = Vec::new();
+        for _ in 0..2 {
+            let Some(Command::Ask {
+                pairing_id,
+                message,
+            }) = t.next().await
+            else {
+                panic!("{}", printed(&t))
+            };
+            assert_eq!(pairing_id, "pairing-0001");
+            asked.push(message);
+        }
+        let meta = |m: &Value| m["metadata"][REQUEST_EXT].clone();
+        assert_eq!(asked[0]["parts"][0]["text"], "When is the seed order due?");
+        assert_eq!(meta(&asked[0])["type"], DEFAULT_TYPE);
+        assert_eq!(meta(&asked[0])["project"], DEFAULT_PROJECT);
+        assert_eq!(asked[1]["parts"][0]["text"], "Is it late?");
+        assert_eq!(meta(&asked[1])["type"], DEFAULT_TYPE);
+        assert_eq!(meta(&asked[1])["project"], "garden-app");
+        // An unknown contact: nothing is asked, and nothing is guessed.
+        assert!(t.next().await.is_none());
+        assert!(
+            printed(&t)
+                .contains("No contact is called nobody (peers lists them). Nothing was asked."),
+            "{}",
+            printed(&t)
+        );
+    }
+
     /// `edit` and `ask` take their text on a line of its own, and that line is used as
     /// it is: it is never read as a command.
     #[tokio::test]
     async fn text_for_edit_and_ask_is_taken_from_the_next_line() {
         let mut t = terminal(
-            "held\nedit 1 1\nquit\nask pairing-0001 fact.lookup example-garden-app 30\nheld\n",
+            "held\nedit 1 1\nquit\nask pairing-0001 --type fact.lookup --project example-garden-app --minutes 30\nheld\n",
         );
         assert!(matches!(t.next().await, Some(Command::Summary)));
         t.answer(Outcome::Summary(vec![summary("req-b1")]));
@@ -7086,7 +9287,7 @@ mod tests {
         let over = "é".repeat(64) + "x";
         let at_limit = "é".repeat(64);
         let input = format!(
-            "ask pairing-0001 fact.lookup {over} 30\nask pairing-0001 fact.lookup {at_limit} 30\nq\n"
+            "ask pairing-0001 --type fact.lookup --project {over} --minutes 30\nask pairing-0001 --type fact.lookup --project {at_limit} --minutes 30\nq\n"
         );
         let mut t = terminal(Box::leak(input.into_boxed_str()));
         let Some(Command::Ask { message, .. }) = t.next().await else {
@@ -7106,7 +9307,7 @@ mod tests {
     /// and one at the limit is sent as typed, with a role and wire times a peer accepts.
     #[tokio::test]
     async fn a_question_over_the_limit_is_not_sent() {
-        let ask = "ask pairing-0001 fact.lookup example-garden-app 30";
+        let ask = "ask pairing-0001 --type fact.lookup --project example-garden-app --minutes 30";
         let over = "q".repeat(crate::envelope::MAX_TEXT_CHARS + 1);
         let at_limit = "é".repeat(crate::envelope::MAX_TEXT_CHARS);
         let input = format!("{ask}\n{over}\n{ask}\n{at_limit}\n");
@@ -7463,6 +9664,7 @@ approve 1
         let mut t = terminal("");
         t.answer(Outcome::Peers(vec![crate::owner::Peer {
             pairing_id: "pairing-0001".into(),
+            name: None,
             user_id: "@x\u{1b}[2J:relay.test".into(),
             state: "active",
         }]));
@@ -7635,9 +9837,25 @@ approve 1
             parse(&args("--dir a pair invite --minutes 5")).unwrap().1,
             Invocation::PairInvite {
                 minutes: 5,
-                out: None
+                out: None,
+                text: false
             }
         );
+        // --text (Decision 011, A): a person's, at a terminal, and instead of a file.
+        assert!(matches!(
+            parse(&args("--dir a pair invite --text")).unwrap().1,
+            Invocation::PairInvite { text: true, .. }
+        ));
+        for refused in [
+            "--dir a --json pair invite --text",
+            "--dir a --non-interactive pair accept --text --trust-channel",
+            "--dir a pair invite --text --out x.aip",
+            "--dir a pair accept --text invite.aip",
+            "--dir a pair accept --text --out a.aip",
+            "--dir a pair confirm --text acceptance.aip",
+        ] {
+            assert!(parse(&args(refused)).is_err(), "{refused}");
+        }
         assert!(matches!(
             parse(&args("--dir a init --relay http://127.0.0.1:1 --user bob")).unwrap().1,
             Invocation::Init { device, .. } if device == "AGENTINBOX"
@@ -7693,7 +9911,8 @@ approve 1
     /// closes every connection after its answer, and stops answering when the list ends
     /// (the next request gets a dropped connection). Status 0 reads the request and closes
     /// the connection without an answer. It records each request as
-    /// "METHOD path body".
+    /// "METHOD path body". In an answer, `{{device}}` stands for the device ID that the
+    /// latest request with one asked for (a login names its device).
     fn scripted_relay(
         answers: Vec<(u16, serde_json::Value)>,
     ) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
@@ -7703,6 +9922,7 @@ approve 1
         let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let log = seen.clone();
         std::thread::spawn(move || {
+            let mut device = String::new();
             for (status, body) in answers {
                 let Ok((mut stream, _)) = listener.accept() else {
                     return;
@@ -7728,10 +9948,16 @@ approve 1
                     "{method} {path} {}",
                     String::from_utf8_lossy(&rest)
                 ));
+                if let Some(asked) = serde_json::from_slice::<serde_json::Value>(&rest)
+                    .ok()
+                    .and_then(|v| v["device_id"].as_str().map(str::to_owned))
+                {
+                    device = asked;
+                }
                 if status == 0 {
                     continue;
                 }
-                let reply = body.to_string();
+                let reply = body.to_string().replace("{{device}}", &device);
                 let _ = write!(
                     stream,
                     "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
@@ -7892,6 +10118,146 @@ approve 1
         usize,
     );
     const SYNTHETIC_SESSION: &str = "synthsessionAAAA";
+
+    /// A stand-in for a front before a relay: it answers each request in turn with the next
+    /// (status, content type, body), the body as it is given, which need not be JSON, and
+    /// closes the connection. It records each request as "METHOD path".
+    fn front_answering(
+        answers: Vec<(u16, &'static str, &'static str)>,
+    ) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        use std::io::{Read as _, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = seen.clone();
+        std::thread::spawn(move || {
+            for (status, kind, body) in answers {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return;
+                };
+                let mut head = Vec::new();
+                let mut byte = [0u8; 1];
+                while !head.ends_with(b"\r\n\r\n") && stream.read(&mut byte).unwrap_or(0) == 1 {
+                    head.push(byte[0]);
+                }
+                let text = String::from_utf8_lossy(&head).into_owned();
+                let length: usize = text
+                    .to_lowercase()
+                    .lines()
+                    .find_map(|l| l.strip_prefix("content-length:").map(str::to_owned))
+                    .and_then(|n| n.trim().parse().ok())
+                    .unwrap_or(0);
+                let mut rest = vec![0u8; length];
+                let _ = stream.read_exact(&mut rest);
+                let line = text.lines().next().unwrap_or_default().to_owned();
+                let mut parts = line.split(' ');
+                let (method, path) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
+                log.lock().unwrap().push(format!("{method} {path}"));
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status} X\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        (format!("http://127.0.0.1:{port}"), seen)
+    }
+
+    /// A front before the relay that refuses this address answers 403 with no relay answer
+    /// behind it: no body, or a page. That is the refusal of access all the same (Decision
+    /// 009, 2c): registration says so, and so does setup's check of the relay, each by the
+    /// relay's versions answer. Closed registration behind a front that lets the address
+    /// through stays what it was.
+    #[tokio::test]
+    async fn a_front_that_refuses_this_address_is_a_refusal_of_access() {
+        const PAGE: &str = "<html><body><h1>403 Forbidden</h1></body></html>";
+        const VERSIONS: &str = r#"{"versions":["v1.11"]}"#;
+        let json = "application/json";
+        // Registration: the refusal, then the versions answer that says which it is.
+        for (case, register, versions, expected, said) in [
+            (
+                "no body",
+                (403, "text/plain", ""),
+                (403, "text/plain", ""),
+                "relay-access-refused",
+                "the relay refused this address",
+            ),
+            (
+                "a page",
+                (403, "text/html", PAGE),
+                (403, "text/html", PAGE),
+                "relay-access-refused",
+                "the relay refused this address",
+            ),
+            (
+                "a page, then the relay",
+                (403, "text/html", PAGE),
+                (200, json, VERSIONS),
+                "registration-closed",
+                "does not let the program create an account now",
+            ),
+            (
+                "no body, then the relay",
+                (403, "text/plain", ""),
+                (200, json, VERSIONS),
+                "registration-closed",
+                "does not let the program create an account now",
+            ),
+        ] {
+            let (url, seen) = front_answering(vec![register, versions]);
+            let relay = HttpTransport::new(&url, "").unwrap();
+            let got = register_account(
+                &relay,
+                "alice",
+                "synthetic-pw",
+                "DEV",
+                &mut Invitation(None, 0),
+            )
+            .await;
+            let Err(Failure(text, exit, code)) = got else {
+                panic!("{case}: registered")
+            };
+            assert_eq!(code, expected, "{case}: {text}");
+            assert!(
+                matches!(exit, Exit::Refused) && text.contains(said),
+                "{case}: {text}"
+            );
+            assert!(
+                text.contains("nothing was registered") && !text.contains("Forbidden"),
+                "{case}: {text}"
+            );
+            assert_eq!(
+                *seen.lock().unwrap(),
+                [
+                    "POST /_matrix/client/v3/register",
+                    "GET /_matrix/client/versions"
+                ],
+                "{case}"
+            );
+        }
+        // setup's check of the relay it was given.
+        for (case, answer, refuses) in [
+            ("no body", (403, "text/plain", ""), true),
+            ("a page", (403, "text/html", PAGE), true),
+            (
+                "the relay's own refusal",
+                (403, json, r#"{"errcode":"M_FORBIDDEN"}"#),
+                true,
+            ),
+            ("a page that is not there", (404, "text/html", PAGE), false),
+            ("the relay", (200, json, VERSIONS), false),
+        ] {
+            let (url, _) = front_answering(vec![answer]);
+            assert_eq!(
+                LiveChecks.relay_refuses_access(&url).await,
+                refuses,
+                "{case}"
+            );
+            // Either way it did not answer as a relay to someone who may use it does.
+            let (url, _) = front_answering(vec![answer]);
+            assert_eq!(relay_answers(&url).await, case == "the relay", "{case}");
+        }
+    }
 
     /// Decision 009, 2a: how register_account meets each answer a relay can give.
     #[tokio::test]
@@ -8217,6 +10583,13 @@ approve 1
                 (Ok(_), "ok") => {}
                 (Err(Failure(text, _, code)), want) => {
                     assert_eq!(*code, want, "{case}: {text}");
+                    // A closed registration names both ways forward (Decision 009, 2c).
+                    if want == "registration-closed" {
+                        assert!(
+                            text.contains("ask its operator for an invitation, or for an account made for this inbox (then: init --existing-account)"),
+                            "{case}: {text}"
+                        );
+                    }
                     assert!(
                         !text.contains(SYNTHETIC_TOKEN) && !text.contains(SYNTHETIC_SESSION),
                         "{case}: {text}"
@@ -8454,5 +10827,510 @@ approve 1
         std::fs::remove_dir_all(&dir).unwrap();
         assert!(message.contains("facts.json") && message.contains("line 1"));
         assert!(!message.contains("Invoice"), "{message}");
+    }
+
+    /// A folder for one existing-account case: the real path (the store refuses a linked
+    /// one, and macOS reaches its temporary directory through a link), not there yet.
+    fn existing_dir(case: &str) -> PathBuf {
+        let dir = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("existing-{case}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    /// The device ID a login request (as the stand-in recorded it) asked for.
+    fn login_device(request: &str) -> String {
+        let body = request
+            .strip_prefix("POST /_matrix/client/v3/login ")
+            .unwrap_or_else(|| panic!("not a login: {request}"));
+        let body: Value = serde_json::from_str(body).unwrap();
+        assert_eq!(body["type"], "m.login.password", "{body}");
+        assert_eq!(
+            body["identifier"],
+            json!({ "type": "m.id.user", "user": "@alice:relay.test" }),
+            "{body}"
+        );
+        body["device_id"].as_str().unwrap().to_owned()
+    }
+
+    /// Decision 009, 2b: a device ID for an existing account is `AGENTINBOX-` and 26 base32
+    /// characters (128 bits from the system's random source), new each time.
+    #[test]
+    fn a_device_for_an_existing_account_is_random() {
+        let ids: Vec<String> = (0..64).map(|_| new_device_id()).collect();
+        for id in &ids {
+            let rest = id
+                .strip_prefix("AGENTINBOX-")
+                .unwrap_or_else(|| panic!("{id}"));
+            assert_eq!(rest.len(), 26, "{id}");
+            assert!(
+                rest.bytes()
+                    .all(|b| b.is_ascii_uppercase() || (b'2'..=b'7').contains(&b)),
+                "{id}"
+            );
+            // 128 bits fill 25 characters and 3 bits of the last, which is then one of four.
+            assert!(
+                matches!(
+                    rest.as_bytes()[25],
+                    b'A' | b'E' | b'I' | b'M' | b'Q' | b'U' | b'Y' | b'4'
+                ),
+                "{id}"
+            );
+        }
+        let distinct: std::collections::BTreeSet<&String> = ids.iter().collect();
+        assert_eq!(distinct.len(), ids.len(), "a device ID came twice");
+    }
+
+    /// Decision 009, 2b, step 1: the login for an existing account must be answered for
+    /// exactly the account and the new device asked for, with a token. Anything else is
+    /// refused with that one request made: the token is used for nothing, and nothing is
+    /// logged out.
+    #[tokio::test]
+    async fn an_existing_account_login_is_checked_before_its_token_is_used() {
+        let cases = [
+            (
+                "user",
+                json!({ "user_id": "@mallory:relay.test", "access_token": "t", "device_id": "{{device}}" }),
+                "another account or device",
+            ),
+            // The same name on another server is another account.
+            (
+                "server",
+                json!({ "user_id": "@alice:other.test", "access_token": "t", "device_id": "{{device}}" }),
+                "another account or device",
+            ),
+            (
+                "server with a port",
+                json!({ "user_id": "@alice:relay.test:8448", "access_token": "t", "device_id": "{{device}}" }),
+                "another account or device",
+            ),
+            (
+                "empty token",
+                json!({ "user_id": "@alice:relay.test", "access_token": "", "device_id": "{{device}}" }),
+                "incomplete",
+            ),
+            (
+                "token not text",
+                json!({ "user_id": "@alice:relay.test", "access_token": 7, "device_id": "{{device}}" }),
+                "incomplete",
+            ),
+            (
+                "device",
+                json!({ "user_id": "@alice:relay.test", "access_token": "t", "device_id": "AGENTINBOX" }),
+                "another account or device",
+            ),
+            (
+                "no device",
+                json!({ "user_id": "@alice:relay.test", "access_token": "t" }),
+                "another account or device",
+            ),
+            (
+                "device null",
+                json!({ "user_id": "@alice:relay.test", "access_token": "t", "device_id": null }),
+                "another account or device",
+            ),
+            (
+                "malformed user",
+                json!({ "user_id": "alice", "access_token": "t", "device_id": "{{device}}" }),
+                "another account or device",
+            ),
+            (
+                "no token",
+                json!({ "user_id": "@alice:relay.test", "device_id": "{{device}}" }),
+                "incomplete",
+            ),
+            (
+                "no user",
+                json!({ "access_token": "t", "device_id": "{{device}}" }),
+                "incomplete",
+            ),
+        ];
+        for (case, answer, said) in cases {
+            let dir = existing_dir(case.replace(' ', "-").as_str());
+            // A second answer stands ready: a follow-up request would be recorded.
+            let (base, seen) = scripted_relay(vec![(200, answer), (200, json!({}))]);
+            let relay = system_relay(&base).unwrap();
+            let refused =
+                init_existing_account(&dir, &relay, "@alice:relay.test", &mut TwoSecrets, false)
+                    .await;
+            let Err(Failure(text, exit, code)) = refused else {
+                panic!("{case}: an inbox was made")
+            };
+            assert!(text.contains(said), "{case}: {text}");
+            assert!(
+                matches!(exit, Exit::Refused) && code == "other",
+                "{case}: {code}"
+            );
+            let seen = seen.lock().unwrap().clone();
+            assert_eq!(seen.len(), 1, "{case}: {seen:?}");
+            let device = login_device(&seen[0]);
+            assert!(
+                device.starts_with("AGENTINBOX-") && device.len() == 37,
+                "{case}: {device}"
+            );
+            assert!(!text.contains("synthetic-secret"), "{case}: {text}");
+            assert!(!dir.join("config.json").exists(), "{case}");
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
+    /// The file that makes a folder an inbox (`config.json`) is published whole and in one
+    /// step, or not at all, and never over a file that is there. Nothing else in the folder
+    /// is replaced or removed, whatever its name (Decision 009, 2b).
+    #[cfg(unix)]
+    #[test]
+    fn the_file_that_makes_an_inbox_is_published_whole_or_not_at_all() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let folder = |case: &str| {
+            let dir = existing_dir(case);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+            dir
+        };
+        let names = |dir: &Path| {
+            let mut names: Vec<String> = std::fs::read_dir(dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            names
+        };
+        // What identifies a file as the one that was there: its inode, its bytes and when
+        // it was last written.
+        let seen = |path: &Path| {
+            let meta = std::fs::symlink_metadata(path).unwrap();
+            (
+                meta.ino(),
+                meta.mtime(),
+                meta.mtime_nsec(),
+                meta.nlink(),
+                std::fs::read(path).unwrap(),
+            )
+        };
+
+        // Published: the content, for the owner only, under one name, and nothing else.
+        let dir = folder("publish");
+        let path = dir.join("config.json");
+        publish_new(&path, b"synthetic content").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"synthetic content");
+        let meta = std::fs::symlink_metadata(&path).unwrap();
+        assert!(meta.is_file() && meta.nlink() == 1, "{meta:?}");
+        assert_eq!(meta.permissions().mode() & 0o7777, 0o600);
+        assert_eq!(names(&dir), ["config.json"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        // Each publication stages under a name of its own.
+        let (first, second) = (staging_name(&path), staging_name(&path));
+        assert_ne!(first, second);
+        for name in [&first, &second] {
+            let name = name.file_name().unwrap().to_string_lossy().into_owned();
+            let random = name
+                .strip_prefix("config.json.new-")
+                .unwrap_or_else(|| panic!("{name}"));
+            assert!(
+                random.len() == 32 && random.bytes().all(|b| b.is_ascii_hexdigit()),
+                "{name}"
+            );
+        }
+
+        // Files that are in the folder already are the owner's, whatever their names: a
+        // file under the plain staging name, and one that looks like a staging name of
+        // another run. Publishing leaves each as it was, and uses neither.
+        let dir = folder("publish-beside");
+        let path = dir.join("config.json");
+        let theirs = [
+            dir.join("config.json.new"),
+            dir.join("config.json.new-00000000000000000000000000000000"),
+        ];
+        for file in &theirs {
+            std::fs::write(file, b"the owner's own file").unwrap();
+        }
+        let before: Vec<_> = theirs.iter().map(|f| seen(f)).collect();
+        publish_new(&path, b"synthetic content").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"synthetic content");
+        assert_eq!(theirs.iter().map(|f| seen(f)).collect::<Vec<_>>(), before);
+        assert_eq!(
+            names(&dir),
+            [
+                "config.json",
+                "config.json.new",
+                "config.json.new-00000000000000000000000000000000"
+            ]
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        // The staging name itself is taken, by a file: nothing is published, and that file
+        // is as it was, to the inode and the byte.
+        let dir = folder("publish-staging-taken");
+        let path = dir.join("config.json");
+        let staged = dir.join("config.json.new-synthetic");
+        std::fs::write(&staged, b"the owner's own file").unwrap();
+        let before = seen(&staged);
+        assert!(publish_staged(&path, &staged, b"synthetic content").is_err());
+        assert_eq!(seen(&staged), before);
+        assert_eq!(names(&dir), ["config.json.new-synthetic"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        // The staging name is taken by a folder: the same.
+        let dir = folder("publish-staging-a-folder");
+        let path = dir.join("config.json");
+        let staged = dir.join("config.json.new-synthetic");
+        std::fs::create_dir(&staged).unwrap();
+        std::fs::write(staged.join("kept"), b"synthetic").unwrap();
+        assert!(publish_staged(&path, &staged, b"synthetic content").is_err());
+        assert_eq!(names(&dir), ["config.json.new-synthetic"]);
+        assert_eq!(names(&staged), ["kept"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        // The name is taken meanwhile: what is there is left as it is, to the inode and
+        // the byte, and nothing else is left behind.
+        let dir = folder("publish-taken");
+        let path = dir.join("config.json");
+        std::fs::write(&path, b"an inbox that is already there").unwrap();
+        let before = seen(&path);
+        let Err(Failure(text, exit, code)) = publish_new(&path, b"synthetic content") else {
+            panic!("published over a file")
+        };
+        assert!(
+            matches!(exit, Exit::Refused) && code == "inbox-exists",
+            "{code}: {text}"
+        );
+        assert!(
+            text.contains("appeared while the inbox was being made: it was left as it is"),
+            "{text}"
+        );
+        assert_eq!(seen(&path), before, "the file that was there was touched");
+        assert_eq!(names(&dir), ["config.json"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        // The name is taken by a folder: left as it is, too.
+        let dir = folder("publish-taken-by-a-folder");
+        let path = dir.join("config.json");
+        std::fs::create_dir(&path).unwrap();
+        assert!(publish_new(&path, b"synthetic content").is_err());
+        assert!(path.is_dir());
+        assert_eq!(names(&dir), ["config.json"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The account is named by its complete Matrix ID, from its owner. Anything else is
+    /// refused before anything is touched: no folder is made, no secret is asked for and
+    /// nothing is sent.
+    #[tokio::test]
+    async fn an_existing_account_is_named_by_its_full_id() {
+        struct NoSecrets;
+        impl Secrets for NoSecrets {
+            fn get(&mut self, secret: Secret) -> Result<String, Failure> {
+                panic!("{secret:?} was asked for")
+            }
+        }
+        for user in [
+            "alice",
+            "@alice",
+            "alice:relay.test",
+            "@:relay.test",
+            "",
+            "@alice:",
+        ] {
+            let dir = existing_dir("bare-name");
+            let (base, seen) = scripted_relay(vec![(200, json!({}))]);
+            let relay = system_relay(&base).unwrap();
+            let refused = init_existing_account(&dir, &relay, user, &mut NoSecrets, false).await;
+            let Err(Failure(text, exit, _)) = refused else {
+                panic!("{user:?}: an inbox was made")
+            };
+            assert!(
+                matches!(exit, Exit::Refused) && text.contains("full Matrix ID (@name:server)"),
+                "{user:?}: {text}"
+            );
+            assert!(
+                seen.lock().unwrap().is_empty(),
+                "{user:?}: a request was sent"
+            );
+            assert!(!dir.exists(), "{user:?}: a folder was made");
+        }
+    }
+
+    /// A login the relay refuses with 403: the name and password, unless the relay refuses
+    /// this address altogether (its versions answer is a 403 too; Decision 009, 2c).
+    #[tokio::test]
+    async fn a_refused_login_says_which_refusal_it_was() {
+        let forbidden = || {
+            (
+                403,
+                json!({ "errcode": "M_FORBIDDEN", "error": "synthetic" }),
+            )
+        };
+        for (case, versions, said, expected) in [
+            (
+                "password",
+                (200, json!({ "versions": ["v1.11"] })),
+                "did not accept this account's name and password",
+                "other",
+            ),
+            (
+                "address",
+                forbidden(),
+                "the relay refused this address",
+                "relay-access-refused",
+            ),
+        ] {
+            let dir = existing_dir(case);
+            let (base, seen) = scripted_relay(vec![forbidden(), versions, (200, json!({}))]);
+            let relay = system_relay(&base).unwrap();
+            let refused =
+                init_existing_account(&dir, &relay, "@alice:relay.test", &mut TwoSecrets, false)
+                    .await;
+            let Err(Failure(text, exit, code)) = refused else {
+                panic!("{case}: an inbox was made")
+            };
+            assert!(
+                text.contains(said) && text.contains("nothing was changed"),
+                "{case}: {text}"
+            );
+            assert!(
+                matches!(exit, Exit::Refused) && code == expected,
+                "{case}: {code}"
+            );
+            assert!(!text.contains("synthetic-secret"), "{case}: {text}");
+            let seen = seen.lock().unwrap().clone();
+            assert_eq!(seen.len(), 2, "{case}: {seen:?}");
+            assert!(
+                seen[1].starts_with("GET /_matrix/client/versions"),
+                "{case}: {seen:?}"
+            );
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
+    /// A case of the test below: its name, the stand-in's answers after the login, what the
+    /// refusal says, and whether the logout works.
+    type CleanupCase = (&'static str, Vec<(u16, Value)>, &'static str, bool);
+
+    /// Decision 009, 2b, steps 2 and 3, against a stand-in: an account that is in use, or
+    /// about which an answer is missing or partial, is refused as account-in-use before
+    /// anything is uploaded. Then only the device this run logged in is logged out, with
+    /// one request; if that fails, the refusal names the device for the operator.
+    #[tokio::test]
+    async fn an_existing_account_that_is_not_clearly_unused_is_refused_and_cleaned_up() {
+        let login = || {
+            (
+                200,
+                json!({ "user_id": "@alice:relay.test", "access_token": "synthetic-token-0001", "device_id": "{{device}}" }),
+            )
+        };
+        let mine = || (200, json!({ "devices": [{ "device_id": "{{device}}" }] }));
+        let failed = || (500, json!({ "errcode": "M_UNKNOWN", "error": "synthetic" }));
+        let cases: Vec<CleanupCase> = vec![
+            (
+                "other-device",
+                vec![(200, json!({ "devices": [{ "device_id": "{{device}}" }, { "device_id": "PHONE" }] })), (200, json!({}))],
+                "is not one made for this inbox alone (it has another device)",
+                true,
+            ),
+            (
+                "identity",
+                vec![
+                    mine(),
+                    (200, json!({ "device_keys": { "@alice:relay.test": {} }, "master_keys": { "@alice:relay.test": {} } })),
+                    failed(),
+                ],
+                "is not one made for this inbox alone (it already has a cross-signing identity)",
+                false,
+            ),
+            // Keys filed under the new device's own ID before it uploaded any: not its own.
+            (
+                "keys-under-the-new-device",
+                vec![
+                    mine(),
+                    (
+                        200,
+                        json!({ "device_keys": { "@alice:relay.test": { "{{device}}": {
+                            "user_id": "@alice:relay.test", "device_id": "{{device}}",
+                            "keys": { "ed25519:{{device}}": "synthetic" },
+                        } } } }),
+                    ),
+                    (200, json!({})),
+                ],
+                "is not one made for this inbox alone (keys are already filed for this new device)",
+                true,
+            ),
+            (
+                "devices-fail",
+                vec![failed(), (200, json!({}))],
+                "could not be shown to be this inbox's alone (its devices could not be listed)",
+                true,
+            ),
+            (
+                "user-absent",
+                // The connection for the logout is dropped without an answer.
+                vec![mine(), (200, json!({ "device_keys": {} })), (0, json!({}))],
+                "could not be shown to be this inbox's alone (the answer about its keys is incomplete)",
+                false,
+            ),
+            (
+                "keys-fail",
+                vec![mine(), failed(), (200, json!({}))],
+                "could not be shown to be this inbox's alone (its keys could not be read)",
+                true,
+            ),
+        ];
+        for (case, after_login, said, logout_works) in cases {
+            let dir = existing_dir(case);
+            let mut answers = vec![login()];
+            let expected = 1 + after_login.len();
+            answers.extend(after_login);
+            // One more answer stands ready: a request after the logout would be recorded.
+            answers.push((200, json!({})));
+            let (base, seen) = scripted_relay(answers);
+            let relay = system_relay(&base).unwrap();
+            let refused =
+                init_existing_account(&dir, &relay, "@alice:relay.test", &mut TwoSecrets, false)
+                    .await;
+            let Err(Failure(text, exit, code)) = refused else {
+                panic!("{case}: an inbox was made")
+            };
+            assert!(
+                matches!(exit, Exit::Refused) && code == "account-in-use",
+                "{case}: {code}"
+            );
+            assert!(
+                text.contains(said) && text.contains("nothing was uploaded"),
+                "{case}: {text}"
+            );
+            assert!(
+                text.contains("an inbox needs an account of its own"),
+                "{case}: {text}"
+            );
+            let seen = seen.lock().unwrap().clone();
+            assert_eq!(seen.len(), expected, "{case}: {seen:?}");
+            let device = login_device(&seen[0]);
+            // The last request is the logout, and nothing else changed anything: after the
+            // login only the device list and the keys were read.
+            assert!(
+                seen[expected - 1].starts_with("POST /_matrix/client/v3/logout "),
+                "{case}: {seen:?}"
+            );
+            for request in &seen[1..expected - 1] {
+                assert!(
+                    request.starts_with("GET /_matrix/client/v3/devices")
+                        || request.starts_with("POST /_matrix/client/v3/keys/query "),
+                    "{case}: {seen:?}"
+                );
+            }
+            let outcome = if logout_works {
+                format!("; nothing was uploaded; the device this made ({device}) was logged out")
+            } else {
+                format!("; nothing was uploaded; logging out the device this made ({device}) failed: ask the relay's operator to remove it")
+            };
+            assert!(text.ends_with(&outcome), "{case}: {text}");
+            for secret in ["synthetic-secret", "synthetic-token-0001"] {
+                assert!(!text.contains(secret), "{case}: {text}");
+            }
+            assert!(!dir.join("config.json").exists(), "{case}");
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
     }
 }

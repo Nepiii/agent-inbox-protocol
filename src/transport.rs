@@ -11,6 +11,8 @@ use serde_json::Value;
 pub enum TransportError {
     #[error("relay unreachable: {0}")]
     Unreachable(String),
+    /// A status that is not a success, with the answer's JSON body. A 403 whose body is not
+    /// JSON is this too, with a null body: see `HttpTransport::call`.
     #[error("relay returned HTTP {status}")]
     Status { status: u16, body: Value },
     #[error("relay sent a body that is not JSON")]
@@ -178,7 +180,21 @@ impl Transport for HttpTransport {
                 TransportError::Unreachable("the relay did not answer in time".to_owned())
             })??;
         // Not JSON, or JSON with a repeated key (protocol 5.1 L4).
-        let body = crate::envelope::strict_json(&bytes).ok_or(TransportError::NotJson)?;
+        let Some(body) = crate::envelope::strict_json(&bytes) else {
+            // A refusal of access is that refusal whatever its body. A front before the
+            // relay answers an address it does not serve with a 403 of its own, with no body
+            // or with a page (Decision 009, 2c: a 403 says that access was refused, not
+            // why). Nothing of such a body is kept. Any other answer that is not JSON is
+            // not a relay's.
+            return Err(if status == 403 {
+                TransportError::Status {
+                    status,
+                    body: Value::Null,
+                }
+            } else {
+                TransportError::NotJson
+            });
+        };
         if (200..300).contains(&status) {
             Ok(body)
         } else {
@@ -361,6 +377,78 @@ mod tests {
         assert!(started.elapsed() >= deadline && started.elapsed() < LONG / 2);
         drop(transport);
         relay_thread.join().unwrap();
+    }
+
+    /// A refusal of access (HTTP 403) is that refusal whatever its body: a front before the
+    /// relay answers an address it does not serve with no body, or with a page, and that is
+    /// still `Status` 403, with nothing kept of the body. A relay's own 403 keeps its JSON
+    /// body, as before. Every other status with a body that is not JSON stays `NotJson`:
+    /// that is not a relay's answer.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_refusal_of_access_is_that_whatever_its_body() {
+        const PAGE: &str = "<html><body><h1>403 Forbidden</h1></body></html>";
+        for (head, kind, body, expect) in [
+            ("403 Forbidden", "text/plain", "", "refused"),
+            ("403 Forbidden", "text/html", PAGE, "refused"),
+            ("403 Forbidden", "application/json", "not json", "refused"),
+            // JSON with a repeated key is not JSON here (protocol 5.1 L4): nothing of it is kept.
+            (
+                "403 Forbidden",
+                "application/json",
+                r#"{"errcode":"M_FORBIDDEN","errcode":"M_UNKNOWN"}"#,
+                "refused",
+            ),
+            (
+                "403 Forbidden",
+                "application/json",
+                r#"{"errcode":"M_FORBIDDEN"}"#,
+                "relay's own",
+            ),
+            ("404 Not Found", "text/html", PAGE, "notjson"),
+            ("401 Unauthorized", "text/plain", "", "notjson"),
+            (
+                "429 Too Many Requests",
+                "text/plain",
+                "slow down",
+                "notjson",
+            ),
+            ("500 Internal Server Error", "text/plain", "", "notjson"),
+            ("502 Bad Gateway", "text/html", PAGE, "notjson"),
+            ("200 OK", "text/plain", "", "notjson"),
+            ("200 OK", "text/html", PAGE, "notjson"),
+        ] {
+            let (transport, relay_thread) = relay(LONG, move |s| {
+                let answer = format!(
+                    "HTTP/1.1 {head}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(answer.as_bytes());
+                body.len() as u64
+            });
+            let result = transport.call(Method::Get, SYNC, None).await;
+            let case = format!("{head}, {kind}, {} bytes", body.len());
+            match expect {
+                "refused" => assert!(
+                    matches!(
+                        result,
+                        Err(TransportError::Status { status: 403, ref body }) if body.is_null()
+                    ),
+                    "{case}: {result:?}"
+                ),
+                "relay's own" => assert!(
+                    matches!(
+                        result,
+                        Err(TransportError::Status { status: 403, ref body }) if body["errcode"] == "M_FORBIDDEN"
+                    ),
+                    "{case}: {result:?}"
+                ),
+                _ => assert!(
+                    matches!(result, Err(TransportError::NotJson)),
+                    "{case}: {result:?}"
+                ),
+            }
+            relay_thread.join().unwrap();
+        }
     }
 
     /// Within the limits nothing changes: a 2xx JSON body is the result, another status is

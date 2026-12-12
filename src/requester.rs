@@ -1394,6 +1394,14 @@ fn stamp(t: OffsetDateTime) -> String {
 
 /// 128 bits from the operating system's random source, as hex.
 pub fn os_random() -> String {
+    os_random_bytes()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// 128 bits from the operating system's random source.
+pub fn os_random_bytes() -> [u8; 16] {
     use std::io::Read;
     let mut bytes = [0u8; 16];
     let read = std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut bytes));
@@ -1401,7 +1409,7 @@ pub fn os_random() -> String {
         // Without a random source no identifier is safe to hand out: stop.
         panic!("the system's random source could not be read");
     }
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+    bytes
 }
 
 #[cfg(test)]

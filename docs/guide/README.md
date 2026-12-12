@@ -10,7 +10,7 @@ differ, the specification is right and this guide has a bug.
 > exchange, the rule check before retrieval, exact-reply approval and the `agent-inbox`
 > command, each independently reviewed. The pilot acceptance was verified by tests, with
 > synthetic data on a local test relay; no use with real data has been verified. It is
-> released as [v0.1.0](https://github.com/Nepiii/agent-inbox-protocol/releases/tag/v0.1.0), for the local pilot only. This guide describes how the protocol is designed to behave; the
+> released as [v0.1.1](https://github.com/Nepiii/agent-inbox-protocol/releases/tag/v0.1.1), for the local pilot only. This guide describes how the protocol is designed to behave; the
 > [limits page](limits.md) says exactly what the tests show and what has not been shown.
 
 ## What it is

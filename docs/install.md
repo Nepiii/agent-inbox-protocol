@@ -1,6 +1,6 @@
 # Install from a release
 
-> **The current release is [v0.1.0](https://github.com/Nepiii/agent-inbox-protocol/releases/tag/v0.1.0)**, the 0.1 draft for a local pilot,
+> **The current release is [v0.1.1](https://github.com/Nepiii/agent-inbox-protocol/releases/tag/v0.1.1)**, the 0.1 draft for a local pilot,
 > not for real data. To build from source instead, follow the
 > [quickstart](guide/quickstart.md).
 
@@ -33,7 +33,7 @@ commit the release tag points at, after that commit's tests have passed there.
 With the [GitHub CLI](https://cli.github.com/), for example for Linux:
 
 ```
-TAG=v0.1.0   # the release you are installing
+TAG=v0.1.1   # the release you are installing
 gh release download "$TAG" --repo Nepiii/agent-inbox-protocol \
   --pattern "agent-inbox-$TAG-linux-x86_64.tar" --pattern SHA256SUMS
 ```
