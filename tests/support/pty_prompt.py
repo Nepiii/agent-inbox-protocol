@@ -71,7 +71,7 @@ elif mode == "empty-passphrase":
     os.write(fd, b"\n")
     result["refused"] = read_until(b"nothing was typed for the passphrase for your inbox's keys")
     read_until(b"\x00", 1)
-    result["prompt2"] = b"Relay account password: " in seen
+    result["prompt2"] = b"Password for your relay account (not shown): " in seen
     result["echo_after"] = echo_on()
 elif mode == "invalid-passphrase":
     read_until(b"\x00", 5)
@@ -83,11 +83,11 @@ else:
     result["echo_at_prompt1"] = echo_on()
     os.write(fd, passphrase + b"\n")
     if mode == "both-prompted":
-        result["prompt2"] = read_until(b"Relay account password: ")
+        result["prompt2"] = read_until(b"Password for your relay account (not shown): ")
         result["echo_at_prompt2"] = echo_on()
         os.write(fd, password + b"\n")
     else:
-        result["prompt2"] = read_until(b"Relay account password: ", 2)
+        result["prompt2"] = read_until(b"Password for your relay account (not shown): ", 2)
     time.sleep(1.0)
     read_until(b"\x00", 1)
     result["echo_after"] = echo_on()

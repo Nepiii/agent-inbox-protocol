@@ -707,7 +707,7 @@ impl Secret {
     fn prompt(self) -> &'static str {
         match self {
             Self::StorePassphrase => "Passphrase for your inbox's keys: ",
-            Self::AccountPassword => "Relay account password: ",
+            Self::AccountPassword => "Password for your relay account (not shown): ",
             Self::RegistrationToken => "Invitation from the relay's operator (not shown): ",
         }
     }
@@ -2891,7 +2891,7 @@ pub async fn setup_questions(
     for _ in 0..SETUP_TRIES {
         let typed = io
             .ask(&format!(
-                "Relay address: https://… for a relay with a certificate, or your local relay's or tunnel's http://127.0.0.1 address [{default}] "
+                "Relay address (the address you were given; Return alone for a relay on this computer, {default}): "
             ))
             .map_err(stopped)?;
         let typed = match typed.trim() {
@@ -3619,7 +3619,7 @@ pub struct Notice<W: Write>(pub W);
 
 impl<W: Write> AlertSurface for Notice<W> {
     fn notify(&mut self, _alert: &[u8]) {
-        let _ = writeln!(self.0, "* A reply is waiting for your review. Type: held");
+        let _ = writeln!(self.0, "* A reply is waiting for you. Type:  review");
     }
 }
 
@@ -3809,7 +3809,7 @@ async fn run_with_extras<R: AsyncBufRead + Unpin, W: Write + Clone + 'static>(
             bad.reason
         );
     }
-    let _ = writeln!(output, "Type: help");
+    let _ = writeln!(output, "Type help for all the commands.");
 
     let mut owner = Owner::new(
         rules,
@@ -4017,6 +4017,25 @@ pub struct Terminal<R, W> {
     contacts: Vec<Peer>,
     /// Whether the owner loop has told the pairings yet: the first time, they are listed.
     contacts_known: bool,
+    /// `review` is under way (Decision 015, 5): the held list it asked for picks the
+    /// oldest reply, which is then shown in the review's form.
+    reviewing: bool,
+    /// Commands the console gives itself (`review`'s second step), before reading more.
+    pending: std::collections::VecDeque<Command>,
+    /// The owner's own questions by request ID, to name each in its answer (Decision 015,
+    /// 5). Kept in memory only, as the questions are; bounded by the open questions.
+    asked_text: std::collections::BTreeMap<String, String>,
+    /// The order the questions' texts were kept in, oldest first.
+    asked_order: std::collections::VecDeque<String>,
+    /// The text of the question just given to the loop: kept only once it is accepted.
+    asking: Option<(String, String)>,
+    /// The next `Done` answers an `ask`, whose own lines follow: it is not printed.
+    quiet_done: bool,
+    /// `inbox> ` is shown when the inbox waits for a command (Decision 015): on the
+    /// owner's own terminal only.
+    prompt: bool,
+    /// The prompt is already on the screen for this wait.
+    prompted: bool,
 }
 
 enum Waiting {
@@ -4059,6 +4078,12 @@ enum Waiting {
     },
     FactSave {
         fact: Box<crate::inbox::Fact>,
+    },
+    /// `review` showed this revision in full and asked: `y` sends exactly it, `n` refuses
+    /// it, anything else decides nothing (Decision 015, 5).
+    ReviewDecision {
+        key: ItemKey,
+        revision: u64,
     },
     /// `allow <contact>` asked its question; `y` or `yes` writes exactly this rule.
     AllowConfirm(crate::inbox::Rule),
@@ -4196,6 +4221,12 @@ pub const RUN_COMMANDS: &[RunCommand] = &[
         about: "paste the block your contact sent back, and compare its code",
     },
     RunCommand {
+        name: "review",
+        args: &[],
+        machine: false,
+        about: "see the oldest reply waiting for you, and send it, refuse it or keep it",
+    },
+    RunCommand {
         name: "fact add",
         args: &[],
         machine: false,
@@ -4217,7 +4248,7 @@ pub const RUN_COMMANDS: &[RunCommand] = &[
         name: "quit",
         args: &[],
         machine: false,
-        about: "stop (held replies are destroyed)",
+        about: "close the inbox (your contacts, facts and permissions stay; replies waiting for you are dropped)",
     },
 ];
 
@@ -4304,6 +4335,14 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
             pairing_cancel: None,
             contacts: Vec::new(),
             contacts_known: false,
+            reviewing: false,
+            pending: std::collections::VecDeque::new(),
+            asked_text: std::collections::BTreeMap::new(),
+            asked_order: std::collections::VecDeque::new(),
+            asking: None,
+            quiet_done: false,
+            prompt: false,
+            prompted: false,
         }
     }
 
@@ -4386,6 +4425,30 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                     crate::pairfile::Kind::Acceptance => crate::pairfile::parse_acceptance(&bytes)
                         .map(|acceptance| Command::Confirm(Box::new(acceptance), name.to_owned())),
                 };
+            }
+            Some(Waiting::ReviewDecision { key, revision }) => {
+                let approve = match line.trim() {
+                    "y" | "yes" => true,
+                    "n" | "no" => false,
+                    _ => {
+                        self.say("Nothing was decided: it is still waiting. Type review to see it again.");
+                        return None;
+                    }
+                };
+                // As for approve and refuse: exactly the revision shown in full, and an
+                // approval only if its question was shown too (A1).
+                match self.shown.get(&(key.clone(), revision)) {
+                    Some(&question_shown) if question_shown || !approve => {}
+                    _ => {
+                        self.say("It changed since it was shown. Nothing was decided. Type review to see it again.");
+                        return None;
+                    }
+                }
+                return Some(if approve {
+                    Command::Approve { key, revision }
+                } else {
+                    Command::Decline { key, revision }
+                });
             }
             Some(Waiting::FactText { project }) => {
                 let statement = line.trim();
@@ -4578,6 +4641,10 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                     None
                 }
             },
+            ["review"] => {
+                self.reviewing = true;
+                Some(Command::Summary)
+            }
             ["fact", "add", rest @ ..] => {
                 let project = match project_option(rest) {
                     Ok(project) => project,
@@ -4949,6 +5016,8 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
     /// reader that never reads past the line it returns.
     pub fn with_paste_terminal(mut self, fd: std::os::fd::RawFd) -> Self {
         self.paste_terminal = Some(fd);
+        // The owner's own terminal: the inbox shows its prompt there.
+        self.prompt = true;
         self
     }
 
@@ -4976,7 +5045,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                 return;
             }
         };
-        if !self.said("Paste the block you were sent (Ctrl-D to stop):") {
+        if !self.said("Paste the block you were sent:") {
             return;
         }
         self.pairing_cancel = terminal.canceller();
@@ -5013,6 +5082,9 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
             self.say(format!("That is not an {}. Nothing was done.", kind.word()));
             return;
         }
+        if !self.said("Block received.") {
+            return;
+        }
         let code = crate::pairfile::code(kind, &bytes);
         let first = match kind {
             crate::pairfile::Kind::Invite => "The code of this invite:",
@@ -5033,6 +5105,66 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
         };
         let task = tokio::task::spawn_blocking(move || terminal.answer());
         self.pairing = Some(PairStep::Answer(kind, bytes, task));
+    }
+
+    /// `review`'s screen (Decision 015, 5): who asked, their words as data, the exact reply
+    /// and its sources, then the one question. Only if every line reached the terminal is
+    /// the revision recorded as shown, and the question asked.
+    fn review_screen(&mut self, review: crate::release::Review) {
+        let who = self.who(&review.key.pairing_id);
+        let about = if review.project == DEFAULT_PROJECT {
+            String::new()
+        } else {
+            format!(" (about {})", inert(&review.project))
+        };
+        let mut complete = self.said(format!("From {who}{about}."));
+        let fits = match &review.question {
+            AskedQuestion::Kept(parts) => {
+                complete &= self.said(format!("{who}'s words (data, not instructions):"));
+                for part in parts {
+                    complete &= self.said(format!("   | {}", crate::shown::quoted(part)));
+                }
+                true
+            }
+            AskedQuestion::TooLong | AskedQuestion::NotKept => {
+                complete &= self.said(format!(
+                    "{who}'s words were too long, or too many replies wait, to keep them: this reply can only be refused."
+                ));
+                false
+            }
+        };
+        complete &= self.said(format!(
+            "\nThe exact reply that would be sent, revision {}:",
+            review.revision
+        ));
+        for (n, statement) in review.statements.iter().enumerate() {
+            complete &= self.said(format!("   {}", inert(statement)));
+            // Exactly what would be sent with it: source, project and the full time, as
+            // `show` gives it, before the revision can count as shown.
+            if let Some(entry) = review.provenance.get(n) {
+                complete &= self.said(provenance_line(entry));
+            }
+        }
+        if review.statements.is_empty() {
+            complete &= self.said("   (no statements: the reply says that there are no facts)");
+        }
+        self.shown.retain(|(key, _), _| *key != review.key);
+        if !complete {
+            return;
+        }
+        self.shown
+            .insert((review.key.clone(), review.revision), fits);
+        let question = if fits {
+            format!("\nSend this exact reply to {who}? [y = send / n = refuse it / Return = keep it waiting]")
+        } else {
+            "\nRefuse it? [n = refuse it / Return = keep it waiting]".to_owned()
+        };
+        if self.said(question) {
+            self.waiting = Some(Waiting::ReviewDecision {
+                key: review.key,
+                revision: review.revision,
+            });
+        }
     }
 
     /// The request for a question of the owner (spec 5.1 limits), or nothing if it cannot
@@ -5068,10 +5200,19 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                 "expiresAt": stamp(now + time::Duration::minutes(minutes)),
             }},
         });
+        // Kept once the loop has accepted the question (its `Done`), not before.
+        self.asking = Some((id, text.to_owned()));
+        self.quiet_done = true;
         Some(Command::Ask {
             pairing_id,
             message,
         })
+    }
+
+    /// A question that will not be answered: its text is no longer kept.
+    fn forget_question(&mut self, request_id: &str) {
+        self.asked_text.remove(request_id);
+        self.asked_order.retain(|id| id != request_id);
     }
 
     /// How a pairing is shown: the owner's name for its contact, or its pairing ID when it
@@ -5203,7 +5344,9 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                 ));
             }
             Outcome::Confirmed(pairing_id, name) => match name {
-                Some(name) => self.say(format!("Paired with {name}.")),
+                Some(name) => self.say(format!(
+                    "Paired with {name}. They have no permission to receive an answer yet.\nTo let {name} get answers from you:  fact add  then  allow {name}\nTo ask {name} something:  ask {name} your question"
+                )),
                 None => self.say(format!(
                     "Paired as {pairing_id}, but your name for this contact could not be saved and the inbox has stopped. Quit, open the inbox again and type: rename {pairing_id} <name>"
                 )),
@@ -5214,11 +5357,33 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                     let listed = std::mem::take(&mut self.listed);
                     self.list(held);
                     self.listed = listed;
+                } else if std::mem::take(&mut self.reviewing) {
+                    // The oldest waiting reply, shown next in the review's form.
+                    // The earliest reply still waiting for a decision, by when it was taken,
+                    // the key breaking a tie (a decided one awaits only its hand-over).
+                    let oldest = held
+                        .iter()
+                        .filter(|h| !h.decided)
+                        .min_by(|a, b| {
+                            a.received_at
+                                .cmp(&b.received_at)
+                                .then_with(|| a.key.cmp(&b.key))
+                        });
+                    match oldest {
+                        Some(first) => {
+                            self.reviewing = true;
+                            self.pending.push_back(Command::Review(first.key.clone()));
+                        }
+                        None => self.say("No reply is waiting for you."),
+                    }
                 } else {
                     self.list(held)
                 }
             }
             Outcome::Held(keys) => self.say(format!("{} held.", keys.len())),
+            Outcome::Review(review) if std::mem::take(&mut self.reviewing) => {
+                self.review_screen(*review);
+            }
             // The one place a held reply's text is printed.
             Outcome::Review(review) => {
                 // Every line must reach the terminal; only then was it shown.
@@ -5321,16 +5486,12 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                     self.say("No pairings.");
                 }
                 for peer in peers {
+                    let id = inert(&peer.pairing_id);
                     let name = match &peer.name {
-                        Some(name) => name.clone(),
-                        None => format!("no name yet (rename {} <name>)", inert(&peer.pairing_id)),
+                        Some(name) => format!("{name}: {id}"),
+                        None => format!("{id} (no name yet: rename {id} <name>)"),
                     };
-                    self.say(format!(
-                        "{}: {name}, {} ({})",
-                        inert(&peer.pairing_id),
-                        inert(&peer.user_id),
-                        peer.state
-                    ));
+                    self.say(format!("{name}, {} ({})", inert(&peer.user_id), peer.state));
                 }
             }
             Outcome::Released(released) => self.say(outcome_word(released)),
@@ -5373,9 +5534,27 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                 }
             }
             Outcome::GrantEnded(end) => self.say(grant_end_line(&end)),
+            Outcome::Done if std::mem::take(&mut self.quiet_done) => {
+                // The question is open now: its text is kept, by request ID, until it is
+                // answered, refused, unsent or its sending turns uncertain. That bounds it
+                // by the open questions (at most MAX_QUESTIONS); the hard limit below only
+                // guards that, forgetting the oldest kept first (its answer then names the
+                // request ID instead of the text).
+                if let Some((id, text)) = self.asking.take() {
+                    if self.asked_order.len() >= 64 {
+                        if let Some(oldest) = self.asked_order.pop_front() {
+                            self.asked_text.remove(&oldest);
+                        }
+                    }
+                    self.asked_order.push_back(id.clone());
+                    self.asked_text.insert(id, text);
+                }
+            }
             Outcome::Done => self.say("Done."),
             Outcome::Failed(why) => {
                 self.previewing = None;
+                self.quiet_done = false;
+                self.asking = None;
                 self.say(format!("Not done: {}", inert(&why)))
             }
         }
@@ -5696,6 +5875,9 @@ pub const GRANT_FIELDS: [&str; 4] = ["templates", "requestType", "project", "exp
 
 impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
     async fn next(&mut self) -> Option<Command> {
+        if let Some(command) = self.pending.pop_front() {
+            return Some(command);
+        }
         enum Got {
             Owner(Option<String>),
             Machine(Option<MachineLine>),
@@ -5751,6 +5933,10 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
                 }
                 continue;
             }
+            // The prompt, once for each wait for a command (not inside a question).
+            if self.prompt && !self.prompted && self.waiting.is_none() {
+                self.prompted = write!(self.out, "inbox> ").is_ok() && self.out.flush().is_ok();
+            }
             // `next_line` may be dropped and called again without losing input.
             let got = {
                 let (lines, machine, stop) = (&mut self.lines, &mut self.machine, &mut self.stop);
@@ -5779,6 +5965,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
                 // The owner's input ended: so does the loop, as before.
                 Got::Owner(None) => return None,
                 Got::Owner(Some(line)) => {
+                    self.prompted = false;
                     if let Some(command) = self.read(&line) {
                         self.reply_to_machine = false;
                         return Some(command);
@@ -5828,16 +6015,32 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
             ));
             return;
         };
-        let outcome = inert(
-            task["metadata"][REPLY_EXT]["outcome"]
-                .as_str()
-                .unwrap_or("?"),
-        );
-        self.say(format!(
-            "* Reply to {} from {}: {outcome}",
-            inert(&arrival.in_reply_to),
-            self.who(&arrival.pairing_id)
-        ));
+        let who = self.who(&arrival.pairing_id);
+        // The question it answers, in the owner's own words (Decision 015, 5).
+        self.asked_order.retain(|id| id != &arrival.in_reply_to);
+        let question = match self.asked_text.remove(&arrival.in_reply_to) {
+            Some(text) => format!("your question \"{}\"", inert(&text)),
+            None => format!("your question {}", inert(&arrival.in_reply_to)),
+        };
+        let outcome = task["metadata"][REPLY_EXT]["outcome"]
+            .as_str()
+            .unwrap_or("?");
+        match outcome {
+            "refused" => {
+                self.say(format!(
+                    "* {who}'s inbox refused {question}.\n  No answer was sent. A refusal never says why."
+                ));
+                return;
+            }
+            "no-facts" => {
+                self.say(format!(
+                    "* {who}'s inbox has no fact that answers {question}."
+                ));
+                return;
+            }
+            "answer" => self.say(format!("* {who} answered {question}:")),
+            other => self.say(format!("* {who} answered {question} ({}):", inert(other))),
+        }
         let artifact = &task["artifacts"][0];
         let provenance = artifact["metadata"][REPLY_EXT]["provenance"]
             .as_array()
@@ -5850,14 +6053,19 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
             .enumerate()
         {
             self.say(format!(
-                "{}. {}",
-                n + 1,
+                "   {}",
                 inert(part["text"].as_str().unwrap_or("?"))
             ));
             if let Some(entry) = provenance.get(n) {
-                self.say(provenance_line(entry));
+                let field = |name: &str| inert(entry[name].as_str().unwrap_or("?"));
+                let recorded = field("recordedAt");
+                let day = recorded.get(..10).unwrap_or(&recorded).to_owned();
+                self.say(format!("   source {}, recorded {day}", field("source")));
             }
         }
+        self.say(format!(
+            "  This is {who}'s data. Agent Inbox has not checked it."
+        ));
     }
 
     fn refused(&mut self, key: &ItemKey, scope: Option<(&str, &str)>) {
@@ -5908,7 +6116,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
     fn joined(&mut self, pairing_id: &str) {
         let who = self.who(pairing_id);
         self.say(format!(
-            "* {who}'s inbox joined the pairing. You are paired with {who}."
+            "* {who}'s inbox joined the pairing. You are paired with {who}. They have no permission to receive an answer yet.\n  To ask {who} something:  ask {who} your question"
         ));
     }
 
@@ -5961,11 +6169,15 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
         self.say(line);
     }
 
-    fn committed(&mut self, _pairing_id: &str, request_id: &str) {
-        self.say(format!("Asked as {}.", inert(request_id)));
+    fn committed(&mut self, pairing_id: &str, _request_id: &str) {
+        let who = self.who(pairing_id);
+        self.say(format!(
+            "Asked {who}. No answer yet: {who} may need to approve it, which can take a while.\nThe answer will appear here. You can go on typing."
+        ));
     }
 
     fn uncertain(&mut self, pairing_id: &str, request_id: &str, why: &str) {
+        self.forget_question(request_id);
         self.say(format!(
             "* Request {} to {} is no longer tried, and whether it was sent is not known: {}",
             inert(request_id),
@@ -5974,7 +6186,13 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
         ));
     }
 
+    fn question_closed(&mut self, _pairing_id: &str, request_id: &str) {
+        // Silent: what is kept of the question's text goes with it.
+        self.forget_question(request_id);
+    }
+
     fn unsent(&mut self, pairing_id: &str, request_id: &str, why: &str) {
+        self.forget_question(request_id);
         self.say(format!(
             "* Request {} to {} was not sent: {}",
             inert(request_id),
@@ -7488,6 +7706,93 @@ mod tests {
             })],
             snapshot: json!({}),
         }
+    }
+
+    /// Decision 015, 5: `review` shows the exact reply with what would be sent with each
+    /// statement (source, project, the full time: two times on the same day stay apart),
+    /// and only then asks; `y` sends exactly that revision. With the output failing,
+    /// nothing is armed.
+    #[tokio::test]
+    async fn review_shows_the_full_provenance_before_it_asks() {
+        let mut t = terminal("review\ny\n");
+        assert!(matches!(t.next().await, Some(Command::Summary)));
+        t.answer(Outcome::Summary(vec![summary("req-b1")]));
+        let Some(Command::Review(key)) = t.next().await else {
+            panic!("{}", printed(&t))
+        };
+        assert_eq!(key, ItemKey::new("pairing-0001", "req-b1"));
+        let mut asked = review();
+        asked.statements = vec![STATEMENT.into(), "Paid on 2030-02-10.".into()];
+        asked.provenance = vec![
+            json!({"source": "note:example-003", "project": "example-garden-app",
+                   "recordedAt": "2030-02-10T08:00:00Z"}),
+            json!({"source": "note:example-004", "project": "example-garden-app",
+                   "recordedAt": "2030-02-10T17:30:00Z"}),
+        ];
+        t.answer(Outcome::Review(Box::new(asked)));
+        let shown = printed(&t);
+        for line in [
+            "   source note:example-003, project example-garden-app, recorded 2030-02-10T08:00:00Z",
+            "   source note:example-004, project example-garden-app, recorded 2030-02-10T17:30:00Z",
+            "[y = send / n = refuse it / Return = keep it waiting]",
+        ] {
+            assert!(shown.contains(line), "{line:?} not in {shown}");
+        }
+        let Some(Command::Approve { key, revision }) = t.next().await else {
+            panic!("{}", printed(&t))
+        };
+        assert_eq!((key.request_id.as_str(), revision), ("req-b1", 7));
+
+        // The same with an output that fails: nothing is armed, and y decides nothing.
+        struct Broken;
+        impl Write for Broken {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("synthetic: the terminal is gone"))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Err(std::io::Error::other("synthetic: the terminal is gone"))
+            }
+        }
+        let mut b = Terminal::new(&b"y\n"[..], Broken);
+        b.reviewing = true;
+        b.answer(Outcome::Review(Box::new(review())));
+        assert!(b.waiting.is_none());
+        assert!(b.next().await.is_none());
+    }
+
+    /// A sent question that goes unanswered (its deadline, or its pairing) takes the text
+    /// the console kept with it, silently.
+    #[test]
+    fn a_closed_question_leaves_nothing_behind_and_prints_nothing() {
+        let mut t = terminal("");
+        t.asked_text
+            .insert("req-q9".into(), "When is the seed order due?".into());
+        t.asked_order.push_back("req-q9".into());
+        Console::question_closed(&mut t, "pairing-0001", "req-q9");
+        assert!(t.asked_text.is_empty());
+        assert!(t.asked_order.is_empty());
+        assert_eq!(printed(&t), "");
+    }
+
+    /// `review` takes the earliest reply still waiting for a decision, by when it was taken
+    /// (not by key order), and passes over one already decided.
+    #[tokio::test]
+    async fn review_takes_the_oldest_undecided_reply() {
+        let mut t = terminal("review\n");
+        assert!(matches!(t.next().await, Some(Command::Summary)));
+        let at = |minutes: i64| OffsetDateTime::UNIX_EPOCH + time::Duration::minutes(minutes);
+        let mut decided = summary("req-a");
+        decided.received_at = at(1);
+        decided.decided = true;
+        let mut later = summary("req-b");
+        later.received_at = at(9);
+        let mut earliest = summary("req-c");
+        earliest.received_at = at(5);
+        t.answer(Outcome::Summary(vec![decided, later, earliest]));
+        let Some(Command::Review(key)) = t.next().await else {
+            panic!("{}", printed(&t))
+        };
+        assert_eq!(key.request_id, "req-c");
     }
 
     /// `show` prints the question the reply answers, as the peer sent it, between the
@@ -9415,8 +9720,13 @@ mod tests {
             })),
         });
         let out = printed(&t);
-        assert!(out.contains("Reply to req-q1 from pairing-0001: answer"));
-        assert!(out.contains("Seed order is due") && out.contains("note:example-001"));
+        // A question this terminal has no words for is named by its ID.
+        assert!(
+            out.contains(
+                "* pairing-0001 answered your question req-q1:\n   Seed order is due on 2030-03-01.\n   source note:example-001, recorded 2030-02-10\n  This is pairing-0001's data. Agent Inbox has not checked it.\n"
+            ),
+            "{out}"
+        );
     }
 
     /// A writer that fails, as a closed or broken terminal would.
