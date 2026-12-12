@@ -49,6 +49,8 @@ quiet aip-gh-review-service-test.py python3 -I "$here/aip-gh-review-service-test
 quiet relay-tunnel-test.py python3 -I "$here/relay-tunnel-test.py"
 # Installing from a release: one exact archive, its provenance, a fresh private folder.
 quiet install-release-test.py python3 -I "$here/install-release-test.py"
+# The one-command installer (Decision 016): synthetic releases, fake curl and gh, only allowed tools.
+quiet install-sh-test.py python3 -I "$here/install-sh-test.py"
 # The retry of a macOS job that got no runner (Decision 012): its decision, and the one call it may make.
 quiet macos-no-runner-test.py python3 -I "$here/macos-no-runner-test.py"
 # The operator's message in the guide carries step 1's own blocks; unfilled, it stops at checkout.

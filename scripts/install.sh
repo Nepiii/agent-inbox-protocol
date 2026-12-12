@@ -1,0 +1,167 @@
+#!/bin/sh
+# Agent Inbox installer (Decision 016). One release's copy of this file is published at
+# https://agentinboxprotocol.com/install-<tag>, with the tag, the commit and the four archives'
+# SHA-256 below filled in from that release's reviewed build log. The pasted command checks this
+# file's own SHA-256 before running it; this file then checks the archive before running anything
+# from it:
+#
+# 1. The platform: macOS on Apple silicon, Linux x86_64 or Linux aarch64 (--musl: the static
+#    build, Linux x86_64 only). Anything else stops before any download.
+# 2. The destination, ~/aip, must not exist (checked here for a clear message; the program's
+#    own exclusive publish is the check that counts).
+# 3. A private staging folder of its own (mktemp -d, 700), removed when it ends, whatever
+#    happens. Nothing else is written or removed.
+# 4. The archive is downloaded over HTTPS only, redirects included (curl -q: no .curlrc).
+# 5. Its SHA-256 must equal the one pinned below for this release and platform.
+# 6. If the GitHub CLI is installed and signed in, the archive's build provenance attestation
+#    must also verify: this repository's release workflow at the tag, built from the commit, on
+#    a GitHub-hosted runner. If that check runs and fails, the install stops: there is no
+#    fallback to the checksum alone. Without a signed-in GitHub CLI the check is not attempted,
+#    and the screen says so.
+# 7. The archive must list exactly agent-inbox and THIRD-PARTY-NOTICES. Only those two names
+#    are extracted, into an empty folder that must then hold exactly those two regular files.
+# 8. The verified program is run by its exact staged path to install itself
+#    (agent-inbox self-install --to ~/aip): it checks the folders above ~/aip, runs itself once,
+#    and publishes ~/aip with one exclusive atomic rename, or stops with nothing installed.
+#
+# No start-up file is changed. Any stop prints one line, naming the check in square brackets,
+# and ends with "Nothing was installed."
+set -u
+umask 077
+
+TAG='v0.0.0'
+COMMIT='0000000000000000000000000000000000000000'
+SHA256_MACOS_ARM64='0000000000000000000000000000000000000000000000000000000000000000'
+SHA256_LINUX_X86_64='0000000000000000000000000000000000000000000000000000000000000000'
+SHA256_LINUX_AARCH64='0000000000000000000000000000000000000000000000000000000000000000'
+SHA256_LINUX_X86_64_MUSL='0000000000000000000000000000000000000000000000000000000000000000'
+
+REPO='Nepiii/agent-inbox-protocol'
+stage=''
+
+stop() {
+    printf '[%s] %s Nothing was installed.\n' "$1" "$2" >&2
+    exit 1
+}
+
+cleanup() {
+    if [ -n "$stage" ] && [ -d "$stage" ]; then
+        rm -rf "$stage"
+    fi
+}
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
+
+case "$TAG" in
+    v0.0.0) stop not-a-release "This is the installer's template, not one release's installer: take the command from the release notes." ;;
+esac
+
+musl=no
+case "$#:${1-}" in
+    0:) ;;
+    1:--musl) musl=yes ;;
+    *) stop usage "The installer takes no arguments, or --musl on Linux x86_64." ;;
+esac
+
+system=$(uname -s)
+machine=$(uname -m)
+case "$system/$machine/$musl" in
+    Darwin/arm64/no) platform=macos-arm64; label='macOS (Apple silicon)'; want=$SHA256_MACOS_ARM64 ;;
+    Linux/x86_64/no) platform=linux-x86_64; label='Linux (x86_64)'; want=$SHA256_LINUX_X86_64 ;;
+    Linux/aarch64/no) platform=linux-aarch64; label='Linux (aarch64)'; want=$SHA256_LINUX_AARCH64 ;;
+    Linux/x86_64/yes) platform=linux-x86_64-musl; label='Linux (x86_64, static)'; want=$SHA256_LINUX_X86_64_MUSL ;;
+    */*/yes) stop platform "--musl is for Linux x86_64 only." ;;
+    *) stop platform "There is no Agent Inbox build for $system on $machine." ;;
+esac
+
+case "${HOME-}" in
+    /*) ;;
+    *) stop home "HOME is not set to an absolute folder." ;;
+esac
+dest="$HOME/aip"
+if [ -e "$dest" ] || [ -L "$dest" ]; then
+    stop destination-exists "$dest already exists. Nothing in it was changed."
+fi
+
+if command -v shasum >/dev/null 2>&1; then
+    sha256() { shasum -a 256 "$1"; }
+elif command -v sha256sum >/dev/null 2>&1; then
+    sha256() { sha256sum "$1"; }
+else
+    stop no-hash-tool "Neither shasum nor sha256sum is available to check the download."
+fi
+
+stage=$(mktemp -d) || stop staging "Could not make a private folder to download into."
+chmod 700 "$stage" || stop staging "Could not make the download folder private."
+
+name="agent-inbox-$TAG-$platform.tar"
+archive="$stage/$name"
+printf 'Agent Inbox %s for %s\n' "${TAG#v}" "$label"
+curl -q --proto =https --proto-redir =https --tlsv1.2 -fsSL -o "$archive" \
+    "https://github.com/$REPO/releases/download/$TAG/$name" \
+    || stop download "Could not download $name."
+printf 'Downloaded. Checking it\342\200\246\n'
+
+have=$(sha256 "$archive" | cut -d ' ' -f 1)
+[ "$have" = "$want" ] \
+    || stop checksum "The download does not match the SHA-256 this installer pins for $name."
+
+if command -v gh >/dev/null 2>&1 && gh auth status >/dev/null 2>&1; then
+    gh attestation verify "$archive" --repo "$REPO" \
+        --cert-identity "https://github.com/$REPO/.github/workflows/release.yml@refs/tags/$TAG" \
+        --source-ref "refs/tags/$TAG" --source-digest "$COMMIT" --deny-self-hosted-runners \
+        >/dev/null 2>&1 \
+        || stop attestation "The build provenance check ran and did not verify $name for $TAG at $COMMIT."
+    checked="Built by the project's release workflow from commit $COMMIT, and matches the SHA-256 this installer pins."
+else
+    checked="Matches the SHA-256 this installer pins for $TAG. (Build provenance not checked: no signed-in GitHub CLI.)"
+fi
+
+listing=$(tar -tf "$archive" 2>/dev/null) || stop archive "The archive could not be read."
+[ "$(printf '%s\n' "$listing" | LC_ALL=C sort)" = "$(printf 'THIRD-PARTY-NOTICES\nagent-inbox')" ] \
+    || stop archive "The archive does not hold exactly agent-inbox and THIRD-PARTY-NOTICES."
+staged="$stage/aip"
+mkdir -m 700 "$staged" || stop staging "Could not make the staging folder."
+tar -xf "$archive" -C "$staged" agent-inbox THIRD-PARTY-NOTICES 2>/dev/null \
+    || stop archive "The archive could not be extracted."
+entries=0
+for entry in "$staged"/* "$staged"/.[!.]* "$staged"/..?*; do
+    if [ -e "$entry" ] || [ -L "$entry" ]; then
+        entries=$((entries + 1))
+    fi
+done
+for member in agent-inbox THIRD-PARTY-NOTICES; do
+    if [ ! -f "$staged/$member" ] || [ -L "$staged/$member" ]; then
+        entries=0
+    fi
+done
+if [ "$entries" -ne 2 ]; then
+    stop archive "The archive's two members are not two regular files."
+fi
+if ! chmod 700 "$staged/agent-inbox" || ! chmod 600 "$staged/THIRD-PARTY-NOTICES"; then
+    stop staging "Could not set the staged files' modes."
+fi
+printf '%s\n' "$checked"
+
+errors="$stage/self-install.err"
+if ! "$staged/agent-inbox" self-install --to "$dest" >/dev/null 2>"$errors"; then
+    line=$(tail -n 1 "$errors")
+    case "$line" in
+        '['*']'*) ;;
+        *) line='[self-install] The program did not install itself.' ;;
+    esac
+    case "$line" in
+        *'othing was installed'*) printf '%s\n' "$line" >&2 ;;
+        *) printf '%s Nothing was installed.\n' "$line" >&2 ;;
+    esac
+    exit 1
+fi
+
+reopen="$dest/agent-inbox"
+case "$reopen" in
+    *[!A-Za-z0-9/._-]*) reopen="'$(printf '%s' "$reopen" | sed "s/'/'\\\\''/g")'" ;;
+esac
+printf 'Installed.\n'
+printf 'Next, in this window:  agent-inbox setup\n'
+printf 'Another day, in a new window, this one line opens your inbox:\n'
+printf '  %s\n' "$reopen"
