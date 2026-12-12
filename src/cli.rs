@@ -4335,7 +4335,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                     });
                 if let Some(why) = refused {
                     self.say(format!(
-                        "{}. What do you call this contact? (Return alone: stop)",
+                        "{}. What do you call this contact? A short name, no spaces (Return alone: stop)",
                         capital(&why)
                     ));
                     self.waiting = Some(Waiting::PairName { kind, bytes });
@@ -4434,6 +4434,12 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                     None
                 }
             },
+            ["rename", ..] if words.len() != 3 => {
+                self.say(
+                    "rename takes a contact and one new name with no spaces: rename ana ana-ruiz",
+                );
+                None
+            }
             ["rename", peer, name] => match self.contact(peer) {
                 Ok(pairing_id) => {
                     if let Err(why) = crate::names::check(name) {
@@ -4857,7 +4863,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
     ) -> Option<Command> {
         match answer {
             Ok(answer) if matches!(answer.as_str(), "y" | "yes") => {
-                if self.said("What do you call this contact?") {
+                if self.said("What do you call this contact? A short name, no spaces:") {
                     self.waiting = Some(Waiting::PairName { kind, bytes });
                 }
                 None
@@ -4902,7 +4908,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                     Some(name) => (format!("You named this contact {name}"), name.clone()),
                     None => (
                         format!(
-                            "Accepted as {pairing_id}; the name could not be kept (rename {pairing_id} <name>)"
+                            "Accepted as {pairing_id}, but your name for this contact could not be saved and the inbox has stopped. Send the block below as usual; then quit, open the inbox again and type: rename {pairing_id} <name>"
                         ),
                         "them".to_owned(),
                     ),
@@ -4914,7 +4920,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
             Outcome::Confirmed(pairing_id, name) => match name {
                 Some(name) => self.say(format!("Paired with {name}.")),
                 None => self.say(format!(
-                    "Paired as {pairing_id}; the name could not be kept (rename {pairing_id} <name>)."
+                    "Paired as {pairing_id}, but your name for this contact could not be saved and the inbox has stopped. Quit, open the inbox again and type: rename {pairing_id} <name>"
                 )),
             },
             Outcome::Summary(held) => {
@@ -5596,14 +5602,16 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
                 .filter(|p| p.state != "revoked")
                 .map(|p| match (&p.name, p.state) {
                     (Some(name), "awaiting-room") => {
-                        format!("{name} (waiting for them to confirm)")
+                        format!("{name} (confirmed here; waiting to join the pairing)")
                     }
                     (Some(name), _) => name.clone(),
                     (None, _) => format!("{} (no name yet)", inert(&p.pairing_id)),
                 })
                 .collect();
             if live.is_empty() {
-                self.say("No contacts yet. To add one, type:  invite");
+                self.say(
+                    "No contacts yet. To add one, type:  invite  (or  accept  if you were sent a block)",
+                );
             } else {
                 self.say(format!("Your contacts: {}.", live.join(", ")));
             }
@@ -5614,7 +5622,9 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
 
     fn joined(&mut self, pairing_id: &str) {
         let who = self.who(pairing_id);
-        self.say(format!("* {who} confirmed. You are paired with {who}."));
+        self.say(format!(
+            "* {who}'s inbox joined the pairing. You are paired with {who}."
+        ));
     }
 
     fn suspended(&mut self, pairing_id: &str, reason: &str) {

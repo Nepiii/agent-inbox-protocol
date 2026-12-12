@@ -724,6 +724,72 @@ async fn third_member_halts_pairing() {
     assert!(bob.agent.sync_once(500).await.unwrap().is_empty());
 }
 
+/// Decision 015, 3: the side that accepted is told once that the other side's account
+/// joined the pairing room, after the batch that showed it, if the pairing is active then.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_accepter_is_told_once_when_the_peer_joins() {
+    use agent_inbox::owner::Channel;
+    let mut alice = party("joined", "alice").await;
+    let mut bob = party("joined", "bob").await;
+    // pair(): Alice invites, Bob accepts, Alice confirms and joins, then Bob syncs.
+    let (pa, pb) = pair(&mut alice, &mut bob).await;
+    assert_eq!(Channel::joined(&mut bob.agent), vec![pb.clone()]);
+    assert!(Channel::joined(&mut bob.agent).is_empty(), "told twice");
+    // The side that confirmed is not told it.
+    assert!(Channel::joined(&mut alice.agent).is_empty());
+    let _ = pa;
+}
+
+/// Decision 015, 3, and T2: the other side's account joining and a third member, in the same
+/// batch: the pairing is suspended, and nothing tells the owner it is paired.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_join_with_a_third_member_in_the_same_batch_tells_nothing() {
+    use agent_inbox::owner::Channel;
+    let mut alice = party("joinbatch", "alice").await;
+    let mut bob = party("joinbatch", "bob").await;
+    let carol = party("joinbatch", "carol").await;
+    let invite = alice
+        .agent
+        .create_invite(Duration::from_secs(600))
+        .await
+        .unwrap();
+    let (pb, acceptance) = bob.agent.accept_invite(&invite).await.unwrap();
+    let pa = alice.agent.confirm(&acceptance).await.unwrap();
+    // Alice joins the room Bob made; Bob does not sync meanwhile.
+    for _ in 0..20 {
+        alice.agent.sync_once(200).await.unwrap();
+        if alice.agent.pairing_state(&pa) == Some(&PairingState::Active) {
+            break;
+        }
+    }
+    assert_eq!(alice.agent.pairing_state(&pa), Some(&PairingState::Active));
+    // Then a third account is brought in, still before Bob syncs.
+    let room = bob.agent.pairing_room(&pb).unwrap().to_owned();
+    alice
+        .tap
+        .raw(
+            Method::Post,
+            &format!("/_matrix/client/v3/rooms/{room}/invite"),
+            Some(json!({ "user_id": carol.account.user_id })),
+        )
+        .await
+        .unwrap();
+    // One batch holds both: Alice's join and Carol's invitation.
+    bob.agent.sync_once(500).await.unwrap();
+    assert!(
+        is_suspended(bob.agent.pairing_state(&pb)),
+        "{:?}",
+        bob.agent.pairing_state(&pb)
+    );
+    assert!(
+        Channel::joined(&mut bob.agent).is_empty(),
+        "a positive notice was queued"
+    );
+    // Later batches do not tell it either.
+    bob.agent.sync_once(200).await.ok();
+    assert!(Channel::joined(&mut bob.agent).is_empty());
+}
+
 /// P6: an account that is not paired cannot reach the agent. Its room invitation is
 /// never joined and nothing it sends is processed or answered.
 #[tokio::test(flavor = "multi_thread")]

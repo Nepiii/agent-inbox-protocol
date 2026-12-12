@@ -2258,7 +2258,10 @@ fn two_sessions_pair_by_pasted_blocks_and_ask() {
     at = a.wait_for(at, "Paired with bob.").1;
     // Bob, who accepted, is told once Alice's side has confirmed; Alice is not told that
     // Bob "confirmed" (he accepted; she confirmed).
-    b.wait_for(bt, "* alice confirmed. You are paired with alice.");
+    b.wait_for(
+        bt,
+        "* alice's inbox joined the pairing. You are paired with alice.",
+    );
 
     // The same sessions: Alice asks by name and gets Bob's answer, shown by name.
     at = until_active(&mut a, at, false);
@@ -2269,7 +2272,7 @@ fn two_sessions_pair_by_pasted_blocks_and_ask() {
     a.type_line("When is the seed order due?");
     let (_, next) = a.wait_for(at, "Asked as ");
     at = a.wait_for(next, "from bob: answer").1;
-    assert!(!a.text().contains("* bob confirmed"), "{}", a.text());
+    assert!(!a.text().contains("* bob's inbox joined"), "{}", a.text());
     // A rename changes only the name: the pairing ID still works, the new name too.
     a.type_line("rename bob robert");
     a.type_line("peers");
@@ -2339,5 +2342,45 @@ fn a_session_stopped_during_pairing_puts_the_terminal_back() {
     }
     a.type_line("quit");
     a.wait_for(0, "Your inbox is closed.");
+    relay.stop();
+}
+
+/// Decision 015, 3: a name that cannot be written stops the inbox, as any failed write of its
+/// state does; no later name is taken in that session, and the inbox opened again has the
+/// mapping its file has (here: no name).
+#[test]
+fn a_name_that_cannot_be_saved_stops_the_inbox() {
+    use std::os::unix::fs::PermissionsExt;
+    if unsafe { libc::geteuid() } == 0 {
+        return; // root writes through a read-only folder
+    }
+    let root = scratch("cli-name-write");
+    let relay = DevRelay::start(&format!("t-{}-namewrite", std::process::id()));
+    let (alice, bob) = (Owner::new(&root, "alice"), Owner::new(&root, "bob"));
+    for (owner, name) in [(&alice, "alice"), (&bob, "bob")] {
+        owner.once(&["init", "--relay", &relay.url, "--user", name], "");
+    }
+    pair_by_code(&alice, &bob);
+    let mut a = alice.run();
+    let mut at = a.wait_for(0, "agent-inbox is running.").1;
+    // The inbox's folder can no longer be written: the next state write fails.
+    let mode = std::fs::metadata(&alice.dir).unwrap().permissions().mode();
+    std::fs::set_permissions(&alice.dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+    a.type_line("rename pairing-0001 sam");
+    at = a.wait_for(at, "Not done:").1;
+    a.type_line("rename pairing-0001 ann");
+    at = a
+        .wait_for(at, "the agent stopped after a failed write of its state")
+        .1;
+    std::fs::set_permissions(&alice.dir, std::fs::Permissions::from_mode(mode)).unwrap();
+    a.type_line("rename pairing-0001 ann");
+    a.wait_for(at, "the agent stopped after a failed write of its state");
+    a.type_line("quit");
+    a.wait_for(0, "Your inbox is closed.");
+    // Opened again: the file's mapping, which never got a name.
+    let mut again = alice.run();
+    again.wait_for(0, "Your contacts: pairing-0001 (no name yet).");
+    again.type_line("quit");
+    again.wait_for(0, "Your inbox is closed.");
     relay.stop();
 }
