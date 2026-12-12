@@ -18,6 +18,12 @@ fn main() -> ExitCode {
     if args.first().map(String::as_str) == Some("bridge") {
         return bridge(&args[1..]);
     }
+    // Decision 016, 3: the staged program installs itself. Its own path too, taken before
+    // the secret variables are looked at: it reads no secret, no inbox and no standard
+    // input, and opens no network connection.
+    if args.first().map(String::as_str) == Some("self-install") {
+        return self_install(&args[1..]);
+    }
     // For every other command, first: the secret variables leave the environment, so
     // that nothing this process starts (the terminal's stty included) inherits them.
     let secrets = EnvOrTerminal::from_environment();
@@ -109,6 +115,31 @@ fn bridge(args: &[String]) -> ExitCode {
 fn bridge(_args: &[String]) -> ExitCode {
     eprintln!("agent-inbox bridge: available on Linux and macOS only");
     ExitCode::FAILURE
+}
+
+/// `agent-inbox self-install --to <dir>`: nothing on standard output on success; a refusal
+/// is one line on standard error with its code in brackets, and exit code 1.
+fn self_install(args: &[String]) -> ExitCode {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let outcome = agent_inbox::selfinstall::run(args).map_err(|r| (r.message, r.code));
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let outcome: Result<(), (String, &str)> = {
+        let _ = args;
+        Err((
+            "self-install runs on Linux and macOS only; nothing was installed".to_owned(),
+            "platform-unsupported",
+        ))
+    };
+    match outcome {
+        Ok(()) => ExitCode::SUCCESS,
+        Err((message, code)) => {
+            let _ = std::io::Write::write_all(
+                &mut std::io::stderr(),
+                format!("agent-inbox: self-install: {message} [{code}]\n").as_bytes(),
+            );
+            ExitCode::from(cli::Exit::Refused as u8)
+        }
+    }
 }
 
 /// The invite or acceptance a pairing command was given: the named file, or standard

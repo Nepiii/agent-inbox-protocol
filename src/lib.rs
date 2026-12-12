@@ -64,6 +64,8 @@ mod queue;
 pub mod relay;
 pub mod release;
 pub mod requester;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub mod selfinstall;
 mod shown;
 mod storedir;
 pub mod transport;

@@ -75,6 +75,17 @@ pub fn check_directory(path: &Path, me: u32) -> Result<(), Unsafe> {
     check_path_below(path, me, None, false)
 }
 
+/// [`check_directory`], with the directories checked from `top` down only when `top` is
+/// given (the walk itself still starts at `/`): `self-install`'s destination parent, whose
+/// tests build their chains inside a private directory. The program passes `None`.
+pub(crate) fn check_directory_below(
+    path: &Path,
+    me: u32,
+    top: Option<&Path>,
+) -> Result<(), Unsafe> {
+    check_path_below(path, me, top, false)
+}
+
 /// [`check_program`] for tests: the directories checked from `top` down only.
 #[cfg(test)]
 fn check_program_below(path: &Path, me: u32, top: Option<&Path>) -> Result<(), Unsafe> {
