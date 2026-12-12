@@ -726,3 +726,119 @@ fn the_publish_never_replaces_a_destination() {
     assert!(root.join("src").is_dir());
     std::fs::remove_dir_all(&root).unwrap();
 }
+
+/// Run on a machine whose folders from `/` down to `$AIP_SELF_INSTALL_PARENT` pass the
+/// parent checks (scripts/macos-check.sh sets it to `$HOME` on the Apple silicon runner, and
+/// `AIP_SELF_INSTALL_REQUIRED=1` so that it cannot be skipped there): the real program, run
+/// by its own path as a staged copy, with no test seam, installs silently into a new folder
+/// there; a second run is refused and leaves the install as it was; a digest that differs is
+/// refused with nothing made; on macOS, an access-control entry that allows someone else on
+/// the staged folder is refused.
+#[test]
+fn the_real_program_installs_under_a_trusted_parent() {
+    let Some(parent) = std::env::var_os("AIP_SELF_INSTALL_PARENT").map(PathBuf::from) else {
+        assert!(
+            std::env::var_os("AIP_SELF_INSTALL_REQUIRED").is_none(),
+            "AIP_SELF_INSTALL_REQUIRED is set but AIP_SELF_INSTALL_PARENT is not"
+        );
+        eprintln!("AIP_SELF_INSTALL_PARENT is not set: the real install is not run here");
+        return;
+    };
+    let root = common::scratch("si-real");
+    let program = real_program();
+    let staged = stage(&root, &program);
+    let unique = format!(
+        "aip-selftest-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let dest = parent.join(&unique);
+    assert!(
+        std::fs::symlink_metadata(&dest).is_err(),
+        "{} exists",
+        dest.display()
+    );
+    let run = |to: &Path, program_sha: &str, notices_sha: &str| {
+        let out = Command::new(staged.join("agent-inbox"))
+            .arg("self-install")
+            .arg("--to")
+            .arg(to)
+            .args([
+                "--program-sha256",
+                program_sha,
+                "--notices-sha256",
+                notices_sha,
+            ])
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .output()
+            .unwrap();
+        (
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    let (good_program, good_notices) = (hex(sha(&program)), hex(sha(NOTICES)));
+    let leftovers = |p: &Path| -> Vec<String> {
+        names(p)
+            .into_iter()
+            .filter(|n| n.contains(&unique))
+            .collect()
+    };
+
+    // The install itself, through the real walk from / down.
+    let outcome = run(&dest, &good_program, &good_notices);
+    assert_eq!(
+        outcome,
+        (Some(0), String::new(), String::new()),
+        "{outcome:?}"
+    );
+    assert_eq!(names(&dest), ["THIRD-PARTY-NOTICES", "agent-inbox"]);
+    assert_eq!(std::fs::read(dest.join("agent-inbox")).unwrap(), program);
+    assert_eq!(
+        std::fs::read(dest.join("THIRD-PARTY-NOTICES")).unwrap(),
+        NOTICES
+    );
+    assert_eq!(mode(&dest.join("agent-inbox")), 0o700);
+    assert_eq!(mode(&dest.join("THIRD-PARTY-NOTICES")), 0o600);
+    assert_eq!(leftovers(&parent), [unique.clone()]);
+
+    // Again onto it: refused, and the install is as it was.
+    let (code, stdout, stderr) = run(&dest, &good_program, &good_notices);
+    assert_eq!((code, stdout.as_str()), (Some(1), ""), "{stderr}");
+    assert!(
+        stderr.trim_end().ends_with("[destination-exists]"),
+        "{stderr}"
+    );
+    assert_eq!(std::fs::read(dest.join("agent-inbox")).unwrap(), program);
+    assert_eq!(leftovers(&parent), [unique.clone()]);
+
+    // A digest that is not the bytes': refused, nothing made.
+    let other = parent.join(format!("{unique}-digest"));
+    let (code, _, stderr) = run(&other, &good_program, &hex(sha(b"other notices")));
+    assert_eq!(code, Some(1), "{stderr}");
+    assert!(stderr.trim_end().ends_with("[member-digest]"), "{stderr}");
+    assert_eq!(leftovers(&parent), [unique.clone()]);
+
+    // macOS: an entry that allows someone else on the staged folder, its mode still 700.
+    #[cfg(target_os = "macos")]
+    {
+        let acl = Command::new("/bin/chmod")
+            .args(["+a", "everyone allow list,search"])
+            .arg(&staged)
+            .status()
+            .unwrap();
+        assert!(acl.success(), "chmod +a failed");
+        let (code, _, stderr) = run(&other, &good_program, &good_notices);
+        assert_eq!(code, Some(1), "{stderr}");
+        assert!(stderr.trim_end().ends_with("[not-staged]"), "{stderr}");
+        assert_eq!(leftovers(&parent), [unique.clone()]);
+    }
+
+    std::fs::remove_dir_all(&dest).unwrap();
+    std::fs::remove_dir_all(&root).unwrap();
+}
