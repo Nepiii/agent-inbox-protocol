@@ -39,7 +39,7 @@ agent-inbox --dir <directory> template add                  # a template for you
 agent-inbox --dir <directory> templates                     # the templates, numbered
 agent-inbox --dir <directory> template remove <n>           # entry <n> of the listing
 agent-inbox bridge --socket <dir>/inbox.sock --owner-uid <n>  # for an AI agent (below)
-agent-inbox self-install --to <dir>                          # run by the installer only (below)
+agent-inbox self-install --to <dir> --program-sha256 <64 hex digits> --notices-sha256 <64 hex digits>  # run by the installer only (below)
 ```
 
 The program alone, `agent-inbox`, opens the inbox in `~/agent-inbox`, or starts `setup` if
@@ -649,52 +649,72 @@ directory and writing the harness's configuration by hand:
 
 ## Installing itself: `self-install`
 
-`agent-inbox self-install --to <dir>` is the last step of the one-command installer
+`agent-inbox self-install --to <dir> --program-sha256 <64 hex digits> --notices-sha256 <64 hex digits>`
+is the last step of the one-command installer
 ([Decision 016](decisions/016-install-in-one-command.md), part 3), with the guarantees of
-`scripts/install-release.py`. The installer runs it; a person does not need to. It runs only
-on Linux and macOS, reads no secret, no inbox and no standard input, opens no network
-connection, asks nothing, and changes neither PATH nor any start-up file. Like `bridge`, it
-is taken only as the very first word after the program, and takes no `--dir`.
+`scripts/install-release.py`. The installer runs it, with the SHA-256 of each of the two files
+pinned from the release's reviewed evidence; a person does not need to. It runs only on Linux
+and macOS, reads no secret, no inbox and no standard input, opens no network connection, asks
+nothing, and changes neither PATH nor any start-up file. Like `bridge`, it is taken only as
+the very first word after the program, and takes no `--dir`.
 
-1. It runs only as the copy the installer staged: the running program is a regular file
+1. Never as root, also not through `sudo`, and never with a user or group other than the
+   one that started the process.
+2. It runs only as the copy the installer staged: the running program is a regular file
    named `agent-inbox` (not a link), in a folder of yours of mode 700 (not a link) that holds
    exactly the two regular files `agent-inbox` and `THIRD-PARTY-NOTICES`, each with one link,
-   and nothing else. The folders above the staging folder are not checked: the installer
-   makes it with `mktemp -d`. A process whose user or group differs from the one that
-   started it is refused.
-2. `--to` is a plain absolute path (no `.`, `..`, repeated or trailing `/`), and nothing is
+   and nothing else. Neither the folder nor the two files may have an access-control entry
+   that grants anyone else anything (Linux: `system.posix_acl_access`, and for the folder
+   `system.posix_acl_default`; macOS: deny entries only). The folders above the staging
+   folder are not checked: the installer makes it with `mktemp -d`, below the system's
+   shared temporary folder. That the opened `agent-inbox` is the file the system names as
+   the running program is checked too, as a consistency check; what binds the installed
+   bytes to the release is the SHA-256 (step 5).
+3. `--to` is a plain absolute path (no `.`, `..`, repeated or trailing `/`), and nothing is
    there, not even a link. Every folder from `/` down to its parent is a real folder (not a
    link), owned by you or by root, that neither group nor others can write in, by its mode
    or by an access-control entry (Linux `system.posix_acl_access`; macOS: only deny
    entries), as `connect` checks a program's path. A shared folder such as `/tmp` is
-   refused. Whatever cannot be checked counts as unsafe.
-3. It makes a new private folder (700) next to the destination, `.<name>.staging-<random>`,
-   and copies the two staged files into it, read from the files it checked and written new:
-   the program 700, the notices 600.
-4. That copy is run once by its exact path (`--help`, an empty environment, at most 30
+   refused. Whatever cannot be checked counts as unsafe. The walk opens each folder through
+   the one above it, and keeps the parent open: everything after this is done in that
+   folder, through its descriptor, not by its path.
+4. In it, it makes a new private folder (700, with no access-control entry for anyone else),
+   `.<name>.staging-<random>`, and copies the two staged files into it, read from the files
+   it checked and written new: the program 700, the notices 600.
+5. The SHA-256 of exactly the bytes copied must be the `--program-sha256` and
+   `--notices-sha256` given; otherwise nothing is run or installed.
+6. Before the copy is run, after it, and just before the publish, it checks that the
+   staging folder in the parent, and its two files, are still the ones it made, and that the
+   parent's path, walked again from `/`, still passes the checks and leads to the folder it
+   holds.
+7. The copy is run once by its exact path (`--help`, an empty environment, at most 30
    seconds), and must exit 0 and answer `Usage: agent-inbox setup`.
-5. The parent's folders are checked again, then the copy's folder becomes `<dir>` in one
-   exclusive, atomic rename that fails if `<dir>` exists, even one made a moment ago
-   (Linux `renameat2` with `RENAME_NOREPLACE`, macOS `renamex_np` with `RENAME_EXCL`; where
-   neither is available, it refuses). There is never an empty or partial `<dir>`.
+8. The staging folder becomes `<dir>` in one exclusive, atomic rename within the held parent,
+   which fails if `<dir>` exists, even one made a moment ago (Linux `renameat2` with
+   `RENAME_NOREPLACE`, macOS `renameatx_np` with `RENAME_EXCL`; where neither is available,
+   it refuses). There is never an empty or partial `<dir>`.
 
-On success it prints nothing and exits 0. On a refusal it removes only what it made (its
-staging folder and the two files it wrote there), never `<dir>` or the installer's staging
-folder, and prints one line on standard error ending in "nothing was installed" and its code
-in brackets (`agent-inbox: self-install: … ; nothing was installed [destination-exists]`),
-and exits 1. Its codes are its own (it sends no usage report, so they are not in the table
-below):
+On success it prints nothing and exits 0. On a refusal it removes only what it made, through
+the folders it holds and only while they are still what it made (the two files it wrote, then
+its staging folder), never `<dir>`, the installer's staging folder or anything that took the
+place of what it made. It prints one line on standard error ending in "nothing was installed"
+and its code in brackets (`agent-inbox: self-install: … ; nothing was installed
+[destination-exists]`), and exits 1. Its codes are its own (it sends no usage report, so they
+are not in the table below):
 
 | Code | Meaning |
 |---|---|
-| usage | the arguments are not exactly --to and one folder |
+| usage | the arguments are not exactly --to, --program-sha256 and --notices-sha256, each once with its value |
 | platform-unsupported | self-install runs on Linux and macOS only |
+| root-refused | it runs as root (also through sudo); the installer is run as yourself |
 | privileges-changed | the process runs with another user or group than the one that started it |
 | not-staged | the running program is not the copy the installer staged in its private folder |
 | destination-relative | the destination is not a plain absolute path |
 | destination-exists | the destination exists |
 | parent-unsafe | a folder above the destination is not a real folder of yours or root's that only its owner may write in |
-| staging-failed | the private staging folder next to the destination could not be made or filled |
+| staging-failed | the private staging folder next to the destination could not be made, kept private or filled |
+| member-digest | a copied file does not match the SHA-256 the installer gave for it |
+| identity-changed | the destination's parent, the staging folder or a copied file was replaced while it ran |
 | smoke-failed | the copied program did not answer as expected when run by its exact path |
 | publish-failed | the exclusive rename into place failed or is not available |
 

@@ -1,47 +1,72 @@
-//! `agent-inbox self-install --to <dir>` (Decision 016, 3): the verified program installs
-//! itself, with the guarantees of `scripts/install-release.py`. It is a narrow install
-//! operation, not a general copy tool:
+//! `agent-inbox self-install --to <dir> --program-sha256 <hex> --notices-sha256 <hex>`
+//! (Decision 016, 3): the verified program installs itself, with the guarantees of
+//! `scripts/install-release.py`. It is a narrow install operation, not a general copy tool.
 //!
+//! - [`privileges`]: never as root (also not through sudo), never with a user or group
+//!   other than the one that started it. Checked before anything else.
 //! - [`check_staged`]: it runs only as the copy the installer staged. The running program
 //!   is a regular file named `agent-inbox` (no link), in a folder that is the person's own,
-//!   mode 0700, not a link, holding exactly the two regular files `agent-inbox` and
-//!   `THIRD-PARTY-NOTICES` and nothing else. The folders above it are not checked (the
-//!   installer stages with `mktemp -d`, under `/tmp` or `$TMPDIR`).
+//!   mode 0700, not a link, with no access-control entry for anyone else, holding exactly
+//!   the two regular files `agent-inbox` and `THIRD-PARTY-NOTICES` and nothing else, each
+//!   with one link and no access-control entry for anyone else. The folders above it are
+//!   not checked (the installer stages with `mktemp -d`, under `/tmp` or `$TMPDIR`). The
+//!   opened `agent-inbox` must have the device and inode of the path the system reports
+//!   for the running program: a consistency check only. What binds the installed bytes to
+//!   the release is the next point.
+//! - The bytes: each file is copied from the descriptor opened in [`check_staged`], and the
+//!   SHA-256 of exactly the bytes read and written is compared with `--program-sha256` and
+//!   `--notices-sha256`, which the installer pins from the release's reviewed evidence.
+//!   Any difference refuses before the copy is run.
 //! - [`check_destination`]: `--to` is a plain absolute path that does not exist.
-//! - [`trusted_parent`]: every folder from `/` down to the destination's parent is a real
-//!   folder, owned by the person or root, that nobody else may write in, by mode or by an
-//!   access-control entry ([`crate::connect::check_directory`]'s walk). Checked before
-//!   anything is made, and again just before the publish.
-//! - [`Stage`]: a fresh private folder (exclusive, 0700) inside the destination's parent,
-//!   so that the publish is one rename on one file system. Only the two verified files are
-//!   copied into it, from the opened staged files, each written new (exclusive) as
-//!   install-release.py writes them: the program 0700, the notices 0600.
+//! - The parent: [`crate::connect::open_checked_directory`] walks from `/` down to the
+//!   destination's parent, each step opened through the one above it without following a
+//!   link, each a real folder owned by the person or root that nobody else may write in,
+//!   by mode or by an access-control entry; it keeps the parent's descriptor. Everything
+//!   after that is done through that descriptor, and through the staging folder's own
+//!   ([`Stage`]): the staging folder is made with `mkdirat`, its files with `openat`, the
+//!   publish is `renameat2`/`renameatx_np` between two names in the held parent, and the
+//!   cleanup is `unlinkat`.
+//! - [`Stage::check_identity`], before the smoke run, after it and immediately before the
+//!   publish: the staging folder's name in the parent is still the folder held, its two
+//!   files are still the ones written, and a fresh walk of the parent's path from `/`
+//!   passes the checks again and reaches the same folder as the one held.
 //! - [`smoke`]: the copy is run once by its exact path (`--help`, an empty environment,
-//!   bounded time) and must exit 0 and answer `Usage: agent-inbox setup`.
-//! - [`rename_noreplace`]: the publish, one exclusive atomic rename that fails if the
-//!   destination exists, even one made a moment ago (Linux `renameat2(RENAME_NOREPLACE)`,
-//!   macOS `renamex_np(RENAME_EXCL)`). There is no other way to publish.
+//!   bounded time) between two identity checks, and must exit 0 and answer
+//!   `Usage: agent-inbox setup`.
+//! - [`rename_noreplace_at`]: the publish, one exclusive atomic rename that fails if the
+//!   destination exists, even one made a moment ago. There is no other way to publish.
 //!
-//! On every failure only what this run made is removed (its staging folder and the two
-//! files it wrote there); never the destination, never the running staged folder. It reads
-//! no standard input, no secret, no inbox store, and opens no network connection.
+//! On every failure only what this run made is removed, by descriptor, and only while it
+//! is still what this run made: the two files it wrote, then its staging folder. Never the
+//! destination, never the running staged folder, never anything that took the place of
+//! what it made. It reads no standard input, no secret, no inbox store, and opens no
+//! network connection.
 
 use std::ffi::{CString, OsStr};
 use std::fs::File;
-use std::io::{self, Read};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::io::{self, Read, Write};
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+use sha2::{Digest, Sha256};
+
 /// The refusal codes of `self-install`, each printed in brackets after its line. They are
 /// its own: self-install never sends a usage report, so they are not in
 /// [`crate::cli::ERROR_CODES`]. docs/cli.md lists them (a test checks it).
 pub const CODES: &[(&str, &str)] = &[
-    ("usage", "the arguments are not exactly --to and one folder"),
+    (
+        "usage",
+        "the arguments are not exactly --to, --program-sha256 and --notices-sha256, each once with its value",
+    ),
     ("platform-unsupported", "self-install runs on Linux and macOS only"),
+    (
+        "root-refused",
+        "it runs as root (also through sudo); the installer is run as yourself",
+    ),
     (
         "privileges-changed",
         "the process runs with another user or group than the one that started it",
@@ -61,7 +86,15 @@ pub const CODES: &[(&str, &str)] = &[
     ),
     (
         "staging-failed",
-        "the private staging folder next to the destination could not be made or filled",
+        "the private staging folder next to the destination could not be made, kept private or filled",
+    ),
+    (
+        "member-digest",
+        "a copied file does not match the SHA-256 the installer gave for it",
+    ),
+    (
+        "identity-changed",
+        "the destination's parent, the staging folder or a copied file was replaced while it ran",
     ),
     (
         "smoke-failed",
@@ -114,21 +147,102 @@ fn shown(path: &Path) -> String {
         .collect()
 }
 
-/// The arguments after `self-install`: exactly `--to <dir>`.
-pub fn parse(args: &[String]) -> Result<PathBuf, Refusal> {
-    match args {
-        [flag, dir] if flag == "--to" => Ok(PathBuf::from(dir)),
-        _ => Err(refuse(
-            "usage",
-            "self-install takes exactly --to <dir> (agent-inbox self-install --to <dir>)",
-        )),
+/// What self-install is asked: the destination, and the SHA-256 the installer pinned for
+/// each member.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Request {
+    pub to: PathBuf,
+    pub program_sha256: [u8; 32],
+    pub notices_sha256: [u8; 32],
+}
+
+/// 64 lowercase hexadecimal digits.
+fn sha256_hex(text: &str) -> Option<[u8; 32]> {
+    if text.len() != 64 || !text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return None;
     }
+    let mut out = [0u8; 32];
+    for (i, byte) in out.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&text[2 * i..2 * i + 2], 16).ok()?;
+    }
+    Some(out)
+}
+
+/// The arguments after `self-install`: `--to <dir>`, `--program-sha256 <hex>` and
+/// `--notices-sha256 <hex>`, each exactly once, in any order, and nothing else.
+pub fn parse(args: &[String]) -> Result<Request, Refusal> {
+    let usage = |why: &str| {
+        refuse(
+            "usage",
+            format!(
+                "{why} (agent-inbox self-install --to <dir> --program-sha256 <64 hex digits> \
+                 --notices-sha256 <64 hex digits>)"
+            ),
+        )
+    };
+    let (mut to, mut program, mut notices) = (None, None, None);
+    let mut rest = args.iter();
+    while let Some(flag) = rest.next() {
+        let slot = match flag.as_str() {
+            "--to" => &mut to,
+            "--program-sha256" => &mut program,
+            "--notices-sha256" => &mut notices,
+            _ => return Err(usage("self-install takes only these three options")),
+        };
+        let Some(value) = rest.next() else {
+            return Err(usage(&format!("{flag} needs a value")));
+        };
+        if slot.replace(value.clone()).is_some() {
+            return Err(usage(&format!("{flag} is given twice")));
+        }
+    }
+    let (Some(to), Some(program), Some(notices)) = (to, program, notices) else {
+        return Err(usage(
+            "self-install needs --to, --program-sha256 and --notices-sha256",
+        ));
+    };
+    let digest = |flag: &str, value: &str| {
+        sha256_hex(value)
+            .ok_or_else(|| usage(&format!("{flag} is 64 lowercase hexadecimal digits")))
+    };
+    Ok(Request {
+        to: PathBuf::from(to),
+        program_sha256: digest("--program-sha256", &program)?,
+        notices_sha256: digest("--notices-sha256", &notices)?,
+    })
+}
+
+/// The privilege policy: never root, by real or effective user (sudo included), and never
+/// with a user or group other than the one that started the process.
+pub fn privileges(uid: u32, euid: u32, gid: u32, egid: u32) -> Result<(), Refusal> {
+    if uid == 0 || euid == 0 {
+        return Err(refuse(
+            "root-refused",
+            "it does not run as root (also not through sudo): run the installer as yourself",
+        ));
+    }
+    if uid != euid || gid != egid {
+        return Err(refuse(
+            "privileges-changed",
+            "it does not run with privileges other than the person's own",
+        ));
+    }
+    Ok(())
+}
+
+/// The points between the steps, where a test may act ([`install_checking_below`]): after
+/// the copy is filled and verified, after the smoke run, and just before the last identity
+/// check and the publish. The program does nothing there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Step {
+    Filled,
+    Smoked,
+    Publishing,
 }
 
 /// `agent-inbox self-install`, as the program runs it: the running program is the staged
 /// copy, the destination is checked from `/` down.
 pub fn run(args: &[String]) -> Result<(), Refusal> {
-    let to = parse(args)?;
     // SAFETY: these four calls have no preconditions and cannot fail.
     let (uid, euid, gid, egid) = unsafe {
         (
@@ -138,66 +252,94 @@ pub fn run(args: &[String]) -> Result<(), Refusal> {
             libc::getegid(),
         )
     };
-    if uid != euid || gid != egid {
-        return Err(refuse(
-            "privileges-changed",
-            "it does not run with privileges other than the person's own",
-        ));
-    }
-    let exe = std::env::current_exe().map_err(|_| {
-        refuse(
-            "not-staged",
-            "it runs only as the program the installer staged (its own path cannot be read)",
-        )
-    })?;
-    install(&exe, &to, euid, None, SMOKE_LIMIT)
+    privileges(uid, euid, gid, egid)?;
+    let request = parse(args)?;
+    let exe = std::env::current_exe().map_err(|_| not_staged("its own path cannot be read"))?;
+    install(
+        &exe,
+        &request,
+        euid,
+        None,
+        SMOKE_LIMIT,
+        &|_: Step, _: &Path| {},
+    )
 }
 
-/// For tests only, and absent from a normal build: [`run`]'s steps for the staged program
-/// at `staged_program` (instead of the running one), with the destination's folders
-/// checked from `check_below` down only (a test's private scratch folder; the folders above
-/// it belong to the machine), and the smoke run bounded by `smoke_limit`.
+/// For tests only, and absent from a normal build: [`run`]'s steps (after the privilege
+/// policy, which [`privileges`]'s own test covers) for the staged program at
+/// `staged_program` instead of the running one, with the destination's folders checked
+/// from `check_below` down only (a test's private scratch folder; the folders above it
+/// belong to the machine), the smoke run bounded by `smoke_limit`, and `hook` called at
+/// each [`Step`] with the staging folder's path.
 #[cfg(feature = "test-support")]
 pub fn install_checking_below(
     staged_program: &Path,
-    to: &Path,
+    request: &Request,
     check_below: &Path,
     smoke_limit: Duration,
+    hook: &dyn Fn(Step, &Path),
 ) -> Result<(), Refusal> {
     // SAFETY: geteuid has no preconditions and cannot fail.
     let me = unsafe { libc::geteuid() };
-    install(staged_program, to, me, Some(check_below), smoke_limit)
+    install(
+        staged_program,
+        request,
+        me,
+        Some(check_below),
+        smoke_limit,
+        hook,
+    )
 }
 
 fn install(
     exe: &Path,
-    to: &Path,
+    request: &Request,
     me: u32,
     top: Option<&Path>,
     smoke_limit: Duration,
+    hook: &dyn Fn(Step, &Path),
 ) -> Result<(), Refusal> {
     let staged = check_staged(exe, me)?;
-    let (parent, name) = check_destination(to)?;
-    trusted_parent(&parent, me, top)?;
-    let stage = Stage::create(&parent, &name, me)?;
+    let (parent_path, name) = check_destination(&request.to)?;
+    let parent = open_parent(&parent_path, me, top)?;
+    // The name again, in the folder now held.
+    match entry_id(&parent, &name) {
+        Ok(None) => {}
+        Ok(Some(_)) => return Err(exists_already(&request.to)),
+        Err(_) => {
+            return Err(refuse(
+                "parent-unsafe",
+                format!("{} cannot be checked", shown(&request.to)),
+            ))
+        }
+    }
+    let stage = Stage::create(parent, parent_path, &name, me, top)?;
     let outcome = (|| {
-        stage.fill(&staged)?;
-        smoke(&stage.path.join(PROGRAM), smoke_limit)?;
-        // The checks hold through publication: the parent again, then the exclusive rename,
-        // which refuses a destination that appeared meanwhile.
-        trusted_parent(&parent, me, top)?;
-        publish(&stage.path, to)
+        let (program, notices) = stage.fill(&staged)?;
+        for (member, got, want) in [
+            (PROGRAM, program, request.program_sha256),
+            ("THIRD-PARTY-NOTICES", notices, request.notices_sha256),
+        ] {
+            if got != want {
+                return Err(refuse(
+                    "member-digest",
+                    format!(
+                        "the copied {member} does not match the SHA-256 the installer gave for it"
+                    ),
+                ));
+            }
+        }
+        hook(Step::Filled, &stage.path());
+        stage.check_identity()?;
+        smoke(&stage.path().join(PROGRAM), smoke_limit)?;
+        hook(Step::Smoked, &stage.path());
+        stage.check_identity()?;
+        hook(Step::Publishing, &stage.path());
+        stage.check_identity()?;
+        stage.publish(&name, &request.to)
     })();
     match outcome {
-        Ok(()) => {
-            stage.published();
-            // The rename is durable once the parent is synced; it has happened already, so
-            // a failure here changes nothing that was done.
-            if let Ok(dir) = open_dir(&parent) {
-                let _ = File::from(dir).sync_all();
-            }
-            Ok(())
-        }
+        Ok(()) => Ok(()),
         Err(mut refusal) => {
             if let Err(left) = stage.discard() {
                 refusal.message.push_str(&format!(
@@ -208,6 +350,144 @@ fn install(
             Err(refusal)
         }
     }
+}
+
+fn exists_already(to: &Path) -> Refusal {
+    refuse(
+        "destination-exists",
+        format!(
+            "{} exists already: move it away yourself, then run this again",
+            shown(to)
+        ),
+    )
+}
+
+/// The destination's parent, walked and checked from `/` (from `top` down in tests), its
+/// descriptor kept.
+fn open_parent(parent: &Path, me: u32, top: Option<&Path>) -> Result<OwnedFd, Refusal> {
+    crate::connect::open_checked_directory(parent, me, top).map_err(|u| {
+        refuse(
+            "parent-unsafe",
+            format!(
+                "{}: {}: install somewhere only you can write",
+                shown(&u.at),
+                u.why
+            ),
+        )
+    })
+}
+
+/// The device and inode of an open file or folder.
+fn id_of(fd: &impl AsFd) -> io::Result<(u64, u64)> {
+    let m = File::from(fd.as_fd().try_clone_to_owned()?).metadata()?;
+    Ok((m.dev(), m.ino()))
+}
+
+/// The device and inode of `name` in the folder `dir`, not following a link; `None` if
+/// nothing is there.
+fn entry_id(dir: &impl AsFd, name: &str) -> io::Result<Option<(u64, u64)>> {
+    let c = CString::new(name).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+    // SAFETY: a zeroed stat is a valid value; `c` is NUL-terminated and `dir` is open
+    // while borrowed.
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    let r = unsafe {
+        libc::fstatat(
+            dir.as_fd().as_raw_fd(),
+            c.as_ptr(),
+            &mut st,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    if r != 0 {
+        let e = io::Error::last_os_error();
+        return if e.raw_os_error() == Some(libc::ENOENT) {
+            Ok(None)
+        } else {
+            Err(e)
+        };
+    }
+    #[allow(clippy::unnecessary_cast)]
+    Ok(Some((st.st_dev as u64, st.st_ino as u64)))
+}
+
+/// Whether an open object of the person's own has an access-control entry that grants
+/// anyone else anything. Linux: the `system.posix_acl_access` attribute, and for a folder
+/// also `system.posix_acl_default` (what new entries in it inherit), each absent, or
+/// granting nothing to a named user other than the person, a named group, the owning
+/// group or others. macOS: the extended list holds deny entries only. Whatever cannot be
+/// read counts as granting.
+fn private_acl(fd: &impl AsFd, folder: bool, me: u32) -> Result<(), &'static str> {
+    #[cfg(target_os = "linux")]
+    {
+        let mut names = vec![c"system.posix_acl_access"];
+        if folder {
+            names.push(c"system.posix_acl_default");
+        }
+        for name in names {
+            let mut buf = vec![0u8; 64 * 1024];
+            // SAFETY: the name is NUL-terminated, `buf` is valid for writes of its
+            // length, and the descriptor is open while borrowed.
+            let read = unsafe {
+                libc::fgetxattr(
+                    fd.as_fd().as_raw_fd(),
+                    name.as_ptr(),
+                    buf.as_mut_ptr().cast(),
+                    buf.len(),
+                )
+            };
+            if read < 0 {
+                match io::Error::last_os_error().raw_os_error() {
+                    Some(libc::ENODATA) | Some(libc::EOPNOTSUPP) => continue,
+                    _ => return Err("its access-control list could not be read"),
+                }
+            }
+            if posix_acl_grants_others(&buf[..read as usize], me) {
+                return Err("an access-control entry grants someone else access");
+            }
+        }
+        Ok(())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = (folder, me);
+        let owned = fd
+            .as_fd()
+            .try_clone_to_owned()
+            .map_err(|_| "its access-control list could not be read")?;
+        crate::storedir::only_denies(&owned)
+    }
+}
+
+/// A Linux POSIX access-control list (`system.posix_acl_access` or `_default`): a version
+/// (2), then entries of a tag, permissions and an ID, little-endian. On a private object
+/// it may grant only its owner: any permission for a named user other than `me`, a named
+/// group, the owning group or others, an unknown tag, or anything malformed, counts as
+/// granting. The mask only limits, so it grants nothing itself.
+#[cfg(any(target_os = "linux", test))]
+fn posix_acl_grants_others(data: &[u8], me: u32) -> bool {
+    const USER_OBJ: u16 = 0x01;
+    const USER: u16 = 0x02;
+    const GROUP_OBJ: u16 = 0x04;
+    const GROUP: u16 = 0x08;
+    const MASK: u16 = 0x10;
+    const OTHER: u16 = 0x20;
+    if data.len() < 4 || !(data.len() - 4).is_multiple_of(8) {
+        return true;
+    }
+    if u32::from_le_bytes([data[0], data[1], data[2], data[3]]) != 2 {
+        return true;
+    }
+    data[4..].as_chunks::<8>().0.iter().any(|entry| {
+        let tag = u16::from_le_bytes([entry[0], entry[1]]);
+        let perm = u16::from_le_bytes([entry[2], entry[3]]);
+        let id = u32::from_le_bytes([entry[4], entry[5], entry[6], entry[7]]);
+        match tag {
+            USER_OBJ | MASK => false,
+            USER => id != me && perm != 0,
+            GROUP_OBJ | GROUP | OTHER => perm != 0,
+            _ => true,
+        }
+    })
 }
 
 /// The staged files, opened: the program and the notices, in [`MEMBERS`] order.
@@ -249,16 +529,6 @@ pub fn check_staged(exe: &Path, me: u32) -> Result<Staged, Refusal> {
             shown(dir)
         )));
     }
-    if dir_meta.uid() != me {
-        return Err(not_staged(format!("{} is not your own folder", shown(dir))));
-    }
-    if dir_meta.mode() & 0o7777 != 0o700 {
-        return Err(not_staged(format!(
-            "{} is not private: its mode is {:o}, not 700",
-            shown(dir),
-            dir_meta.mode() & 0o7777
-        )));
-    }
     let dir_fd =
         open_dir(dir).map_err(|_| not_staged(format!("{} cannot be opened", shown(dir))))?;
     let opened = File::from(
@@ -274,6 +544,18 @@ pub fn check_staged(exe: &Path, me: u32) -> Result<Staged, Refusal> {
             shown(dir)
         )));
     }
+    if opened.uid() != me {
+        return Err(not_staged(format!("{} is not your own folder", shown(dir))));
+    }
+    if opened.mode() & 0o7777 != 0o700 {
+        return Err(not_staged(format!(
+            "{} is not private: its mode is {:o}, not 700",
+            shown(dir),
+            opened.mode() & 0o7777
+        )));
+    }
+    private_acl(&dir_fd, true, me)
+        .map_err(|why| not_staged(format!("{} is not private: {why}", shown(dir))))?;
     // Exactly the two names, nothing else.
     let mut names = Vec::new();
     for entry in std::fs::read_dir(dir)
@@ -312,9 +594,14 @@ pub fn check_staged(exe: &Path, me: u32) -> Result<Staged, Refusal> {
         if m.len() > MAX_MEMBER {
             return Err(not_staged(format!("{} is too large", shown(&at))));
         }
+        private_acl(&file, false, me)
+            .map_err(|why| not_staged(format!("{} is not private: {why}", shown(&at))))?;
+        // A consistency check only: the path the system gives for the running program
+        // names this file. It does not prove which bytes are running; the SHA-256 of the
+        // bytes copied does the binding.
         if name == PROGRAM && (m.dev(), m.ino()) != (meta.dev(), meta.ino()) {
             return Err(not_staged(format!(
-                "{} is not the running program",
+                "{} is not the file the running program was started from",
                 shown(&at)
             )));
         }
@@ -351,15 +638,7 @@ pub fn check_destination(to: &Path) -> Result<(PathBuf, String), Refusal> {
         return Err(plain());
     }
     match std::fs::symlink_metadata(to) {
-        Ok(_) => {
-            return Err(refuse(
-                "destination-exists",
-                format!(
-                    "{} exists already: move it away yourself, then run this again",
-                    shown(to)
-                ),
-            ))
-        }
+        Ok(_) => return Err(exists_already(to)),
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(_) => {
             return Err(refuse(
@@ -371,23 +650,6 @@ pub fn check_destination(to: &Path) -> Result<(PathBuf, String), Refusal> {
     let name = names.pop().unwrap_or_default().to_owned();
     let parent = PathBuf::from(format!("/{}", names.join("/")));
     Ok((parent, name))
-}
-
-/// Every folder from `/` down to `parent` (from `top` down only, in tests): a real folder,
-/// owned by `me` or root, that neither group nor others may write in, by mode or by an
-/// access-control entry; nothing on the way is a link. A shared sticky folder (`/tmp`) is
-/// refused too. Whatever cannot be checked counts as unsafe.
-pub fn trusted_parent(parent: &Path, me: u32, top: Option<&Path>) -> Result<(), Refusal> {
-    crate::connect::check_directory_below(parent, me, top).map_err(|u| {
-        refuse(
-            "parent-unsafe",
-            format!(
-                "{}: {}: install somewhere only you can write",
-                shown(&u.at),
-                u.why
-            ),
-        )
-    })
 }
 
 fn open_dir(path: &Path) -> io::Result<OwnedFd> {
@@ -408,12 +670,17 @@ fn open_dir(path: &Path) -> io::Result<OwnedFd> {
 }
 
 /// `name` in the folder `dir`, opened without following a link.
-fn open_at(dir: &OwnedFd, name: &str, flags: libc::c_int, mode: libc::c_uint) -> io::Result<File> {
+fn open_at(
+    dir: &impl AsFd,
+    name: &str,
+    flags: libc::c_int,
+    mode: libc::c_uint,
+) -> io::Result<File> {
     let c = CString::new(name).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
     // SAFETY: `c` is NUL-terminated and `dir` is open while borrowed.
     let raw = unsafe {
         libc::openat(
-            dir.as_raw_fd(),
+            dir.as_fd().as_raw_fd(),
             c.as_ptr(),
             flags | libc::O_NOFOLLOW | libc::O_CLOEXEC,
             mode,
@@ -426,13 +693,14 @@ fn open_at(dir: &OwnedFd, name: &str, flags: libc::c_int, mode: libc::c_uint) ->
     Ok(unsafe { File::from_raw_fd(raw) })
 }
 
-/// This run's private staging folder next to the destination, and what it wrote in it.
-/// Dropped without [`Stage::published`] or [`Stage::discard`], it is removed.
-pub struct Stage {
-    path: PathBuf,
-    dir: OwnedFd,
-    written: std::cell::RefCell<Vec<&'static str>>,
-    done: std::cell::Cell<bool>,
+/// `unlinkat(dir, name, flags)`.
+fn unlink_at(dir: &impl AsFd, name: &str, flags: libc::c_int) -> io::Result<()> {
+    let c = CString::new(name).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+    // SAFETY: `c` is NUL-terminated and `dir` is open while borrowed.
+    if unsafe { libc::unlinkat(dir.as_fd().as_raw_fd(), c.as_ptr(), flags) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 fn random_hex() -> io::Result<String> {
@@ -441,37 +709,85 @@ fn random_hex() -> io::Result<String> {
     Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 
+/// A file this run wrote in its staging folder: its name, its device and inode, and the
+/// read-only descriptor kept open (see [`Stage`]).
+type Written = (&'static str, (u64, u64), Option<File>);
+
+/// This run's private staging folder, made in the held destination parent, and what it
+/// wrote in it. Dropped without being published or discarded, it is removed.
+pub struct Stage {
+    parent: OwnedFd,
+    parent_path: PathBuf,
+    parent_id: (u64, u64),
+    me: u32,
+    top: Option<PathBuf>,
+    name: String,
+    dir: OwnedFd,
+    dir_id: (u64, u64),
+    /// Each file written, its device and inode, and a read-only descriptor of it kept open
+    /// for the whole run: while it is open, its inode cannot be freed and given to another
+    /// file, so the comparison by device and inode stays meaningful. (Not the write
+    /// descriptor: a program open for writing cannot be run.)
+    written: std::cell::RefCell<Vec<Written>>,
+    done: std::cell::Cell<bool>,
+}
+
 impl Stage {
-    /// A new folder `.<name>.staging-<random>` in `parent`, made exclusively (an existing
-    /// one is never used), the person's own, exactly 0700.
-    fn create(parent: &Path, name: &str, me: u32) -> Result<Self, Refusal> {
+    /// A new folder `.<name>.staging-<random>` in the held `parent`, made with `mkdirat`
+    /// (an existing one is never used), opened without following a link, the person's
+    /// own, exactly 0700, with no access-control entry for anyone else.
+    fn create(
+        parent: OwnedFd,
+        parent_path: PathBuf,
+        name: &str,
+        me: u32,
+        top: Option<&Path>,
+    ) -> Result<Self, Refusal> {
+        let where_ = shown(&parent_path);
         let failed = |why: &str| {
             refuse(
                 "staging-failed",
-                format!("the staging folder in {} {why}", shown(parent)),
+                format!("the staging folder in {where_} {why}"),
             )
         };
+        let parent_id = id_of(&parent).map_err(|_| failed("could not be made"))?;
         for _ in 0..8 {
-            let path = parent.join(format!(
+            let stage_name = format!(
                 ".{name}.staging-{}",
                 random_hex().map_err(|_| failed("could not be named"))?
-            ));
-            match std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o700)
-                .create(&path)
-            {
-                Ok(()) => {}
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-                Err(_) => return Err(failed("could not be made")),
+            );
+            let c = CString::new(stage_name.as_str()).map_err(|_| failed("could not be named"))?;
+            // SAFETY: `c` is NUL-terminated and `parent` is open.
+            if unsafe { libc::mkdirat(parent.as_raw_fd(), c.as_ptr(), 0o700) } != 0 {
+                match io::Error::last_os_error().raw_os_error() {
+                    Some(libc::EEXIST) => continue,
+                    _ => return Err(failed("could not be made")),
+                }
             }
-            // From here on the folder is this run's: it is removed on any failure.
-            let opened = open_dir(&path);
-            let Ok(dir) = opened else {
-                let _ = std::fs::remove_dir(&path);
+            // From here on the name is this run's, until something else takes its place.
+            let opened = open_at(&parent, &stage_name, libc::O_RDONLY | libc::O_DIRECTORY, 0);
+            let (Ok(dir), Ok(Some(entry))) = (opened, entry_id(&parent, &stage_name)) else {
+                // An empty folder only: rmdir removes nothing else.
+                let _ = unlink_at(&parent, &stage_name, libc::AT_REMOVEDIR);
                 return Err(failed("could not be opened"));
             };
+            let dir = OwnedFd::from(dir);
+            let dir_id = id_of(&dir).map_err(|_| failed("could not be read"))?;
+            if dir_id != entry {
+                return Err(refuse(
+                    "identity-changed",
+                    format!("the staging folder in {where_} was replaced as it was made"),
+                ));
+            }
             let stage = Self {
-                path,
+                parent,
+                parent_path,
+                parent_id,
+                me,
+                top: top.map(Path::to_path_buf),
+                name: stage_name,
                 dir,
+                dir_id,
                 written: Default::default(),
                 done: Default::default(),
             };
@@ -479,7 +795,7 @@ impl Stage {
                 stage
                     .dir
                     .try_clone()
-                    .map_err(|_| failed("could not be opened"))?,
+                    .map_err(|_| failed("could not be read"))?,
             );
             file.set_permissions(std::fs::Permissions::from_mode(0o700))
                 .map_err(|_| failed("could not be made private"))?;
@@ -487,14 +803,26 @@ impl Stage {
             if !m.is_dir() || m.uid() != me || m.mode() & 0o7777 != 0o700 {
                 return Err(failed("is not private"));
             }
+            if let Err(why) = private_acl(&stage.dir, true, me) {
+                return Err(failed(&format!(
+                    "is not private ({why}; the folder above may pass one on)"
+                )));
+            }
             return Ok(stage);
         }
         Err(failed("could not be given a new name"))
     }
 
-    /// The two staged files copied in, from their opened descriptors, each written new
-    /// with its mode, then synced, and the folder synced.
-    fn fill(&self, staged: &Staged) -> Result<(), Refusal> {
+    fn path(&self) -> PathBuf {
+        self.parent_path.join(&self.name)
+    }
+
+    /// The two staged files copied in, read from the descriptors opened when they were
+    /// checked, each written new (`openat`, exclusive, no link) with its mode and no
+    /// access-control entry for anyone else, then synced, and the folder synced. Returns
+    /// the SHA-256 of exactly the bytes read and written, the program's and the notices'.
+    fn fill(&self, staged: &Staged) -> Result<([u8; 32], [u8; 32]), Refusal> {
+        let mut digests = Vec::new();
         for (name, source, len) in &staged.files {
             let mode = MEMBERS
                 .iter()
@@ -503,7 +831,7 @@ impl Stage {
             let failed = |why: &str| {
                 refuse(
                     "staging-failed",
-                    format!("{name} could not be {why} in {}", shown(&self.path)),
+                    format!("{name} could not be {why} in {}", shown(&self.path())),
                 )
             };
             let mut target = open_at(
@@ -513,52 +841,142 @@ impl Stage {
                 mode as libc::c_uint,
             )
             .map_err(|_| failed("written"))?;
-            self.written.borrow_mut().push(name);
+            let id = id_of(&target).map_err(|_| failed("read"))?;
+            self.written.borrow_mut().push((name, id, None));
             target
                 .set_permissions(std::fs::Permissions::from_mode(mode))
                 .map_err(|_| failed("made private"))?;
-            let mut from = source.try_clone().map_err(|_| failed("read"))?;
-            std::io::Seek::rewind(&mut from).map_err(|_| failed("read"))?;
-            let copied = io::copy(&mut (&from).take(MAX_MEMBER + 1), &mut target)
-                .map_err(|_| failed("copied"))?;
+            private_acl(&target, false, self.me).map_err(|_| failed("made private"))?;
+            let mut hash = Sha256::new();
+            let mut buf = vec![0u8; 1 << 16];
+            let mut copied: u64 = 0;
+            let mut from: &File = source;
+            loop {
+                let n = match from.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => n,
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(_) => return Err(failed("read")),
+                };
+                copied += n as u64;
+                if copied > MAX_MEMBER {
+                    return Err(failed("copied (it is too large)"));
+                }
+                hash.update(&buf[..n]);
+                target.write_all(&buf[..n]).map_err(|_| failed("copied"))?;
+            }
             if copied != *len {
                 return Err(failed("copied whole (its size changed)"));
             }
             target.sync_all().map_err(|_| failed("synced"))?;
+            let kept = open_at(&self.dir, name, libc::O_RDONLY | libc::O_NONBLOCK, 0)
+                .map_err(|_| failed("kept open"))?;
+            if id_of(&kept).ok() != Some(id) {
+                return Err(refuse(
+                    "identity-changed",
+                    format!(
+                        "{} was replaced while it ran",
+                        shown(&self.path().join(name))
+                    ),
+                ));
+            }
+            drop(target);
+            if let Some(last) = self.written.borrow_mut().last_mut() {
+                last.2 = Some(kept);
+            }
+            digests.push(<[u8; 32]>::from(hash.finalize()));
         }
         File::from(self.dir.try_clone().map_err(|_| {
             refuse(
                 "staging-failed",
-                format!("{} could not be synced", shown(&self.path)),
+                format!("{} could not be synced", shown(&self.path())),
             )
         })?)
         .sync_all()
         .map_err(|_| {
             refuse(
                 "staging-failed",
-                format!("{} could not be synced", shown(&self.path)),
+                format!("{} could not be synced", shown(&self.path())),
             )
-        })
+        })?;
+        match digests[..] {
+            [program, notices] => Ok((program, notices)),
+            _ => Err(refuse(
+                "staging-failed",
+                "the staged files were not both copied",
+            )),
+        }
     }
 
-    /// Published: the folder is the destination now, and nothing is removed.
-    fn published(&self) {
+    /// The staging folder's name in the held parent is still the folder held, its files
+    /// are still the ones written, and a fresh walk of the parent's path from `/` passes
+    /// the checks and reaches the folder held.
+    fn check_identity(&self) -> Result<(), Refusal> {
+        let changed = |what: &Path| {
+            refuse(
+                "identity-changed",
+                format!("{} was replaced while it ran", shown(what)),
+            )
+        };
+        if entry_id(&self.parent, &self.name).ok().flatten() != Some(self.dir_id) {
+            return Err(changed(&self.path()));
+        }
+        for (name, id, _) in self.written.borrow().iter() {
+            if entry_id(&self.dir, name).ok().flatten() != Some(*id) {
+                return Err(changed(&self.path().join(name)));
+            }
+        }
+        let fresh = open_parent(&self.parent_path, self.me, self.top.as_deref())?;
+        if id_of(&fresh).ok() != Some(self.parent_id) {
+            return Err(changed(&self.parent_path));
+        }
+        Ok(())
+    }
+
+    /// The staging folder becomes `dest_name` in the held parent, in one exclusive rename,
+    /// and the parent is synced.
+    fn publish(&self, dest_name: &str, to: &Path) -> Result<(), Refusal> {
+        rename_noreplace_at(&self.parent, &self.name, dest_name).map_err(|e| match e.kind() {
+            io::ErrorKind::AlreadyExists => refuse(
+                "destination-exists",
+                format!("{} exists now: nothing was replaced", shown(to)),
+            ),
+            io::ErrorKind::Unsupported => refuse(
+                "publish-failed",
+                "this system offers no rename that cannot replace",
+            ),
+            _ => refuse(
+                "publish-failed",
+                format!("the program could not be placed at {}", shown(to)),
+            ),
+        })?;
         self.done.set(true);
+        // The rename has happened; syncing makes it durable and changes nothing that was
+        // done, so a failure here is not a refusal.
+        if let Ok(parent) = self.parent.try_clone() {
+            let _ = File::from(parent).sync_all();
+        }
+        Ok(())
     }
 
-    /// Removes what this run made: the files it wrote, then its folder. Nothing else is
-    /// removed; a folder that holds anything else is left, and named.
+    /// Removes what this run made, by descriptor, and only while it is still what this run
+    /// made: each file it wrote, then its folder (empty, `AT_REMOVEDIR`). Anything that took
+    /// their place is left, and the folder is named.
     fn discard(&self) -> Result<(), PathBuf> {
         if self.done.replace(true) {
             return Ok(());
         }
-        for name in self.written.borrow().iter() {
-            if let Ok(c) = CString::new(*name) {
-                // SAFETY: `c` is NUL-terminated and the folder's descriptor is open.
-                unsafe { libc::unlinkat(self.dir.as_raw_fd(), c.as_ptr(), 0) };
+        for (name, id, _) in self.written.borrow().iter() {
+            if entry_id(&self.dir, name).ok().flatten() == Some(*id) {
+                let _ = unlink_at(&self.dir, name, 0);
             }
         }
-        std::fs::remove_dir(&self.path).map_err(|_| self.path.clone())
+        if entry_id(&self.parent, &self.name).ok().flatten() == Some(self.dir_id)
+            && unlink_at(&self.parent, &self.name, libc::AT_REMOVEDIR).is_ok()
+        {
+            return Ok(());
+        }
+        Err(self.path())
     }
 }
 
@@ -626,30 +1044,31 @@ pub fn smoke(program: &Path, limit: Duration) -> Result<(), Refusal> {
     Ok(())
 }
 
-/// One exclusive, atomic rename: it fails with `AlreadyExists` if `dst` exists, whatever it
-/// is. Linux: `renameat2` with `RENAME_NOREPLACE`; macOS: `renamex_np` with `RENAME_EXCL`.
-/// Where neither is available (an old kernel, a file system without it), it fails with
-/// `Unsupported` rather than rename in a way that could replace something.
-pub fn rename_noreplace(src: &Path, dst: &Path) -> io::Result<()> {
-    let s = CString::new(src.as_os_str().as_bytes())
-        .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
-    let d = CString::new(dst.as_os_str().as_bytes())
-        .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+/// One exclusive, atomic rename of `from` to `to`, both names in the folder `dir`: it fails
+/// with `AlreadyExists` if `to` exists, whatever it is. Linux: `renameat2` with
+/// `RENAME_NOREPLACE`; macOS: `renameatx_np` with `RENAME_EXCL`. Where neither is available
+/// (an old kernel, a file system without it), it fails with `Unsupported` rather than
+/// rename in a way that could replace something.
+pub fn rename_noreplace_at(dir: &impl AsFd, from: &str, to: &str) -> io::Result<()> {
+    let s = CString::new(from).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+    let d = CString::new(to).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+    let fd = dir.as_fd().as_raw_fd();
     #[cfg(target_os = "linux")]
-    // SAFETY: both paths are NUL-terminated; the system call reads them only.
+    // SAFETY: both names are NUL-terminated and `fd` is open; the call reads them only.
     let r = unsafe {
         libc::syscall(
             libc::SYS_renameat2,
-            libc::AT_FDCWD,
+            fd,
             s.as_ptr(),
-            libc::AT_FDCWD,
+            fd,
             d.as_ptr(),
             libc::RENAME_NOREPLACE,
         )
     };
     #[cfg(target_os = "macos")]
-    // SAFETY: both paths are NUL-terminated; the call reads them only.
-    let r = unsafe { libc::renamex_np(s.as_ptr(), d.as_ptr(), libc::RENAME_EXCL) } as libc::c_long;
+    // SAFETY: both names are NUL-terminated and `fd` is open; the call reads them only.
+    let r = unsafe { libc::renameatx_np(fd, s.as_ptr(), fd, d.as_ptr(), libc::RENAME_EXCL) }
+        as libc::c_long;
     if r == 0 {
         return Ok(());
     }
@@ -660,23 +1079,6 @@ pub fn rename_noreplace(src: &Path, dst: &Path) -> io::Result<()> {
             io::Error::from(io::ErrorKind::Unsupported)
         }
         _ => e,
-    })
-}
-
-fn publish(stage: &Path, to: &Path) -> Result<(), Refusal> {
-    rename_noreplace(stage, to).map_err(|e| match e.kind() {
-        io::ErrorKind::AlreadyExists => refuse(
-            "destination-exists",
-            format!("{} exists now: nothing was replaced", shown(to)),
-        ),
-        io::ErrorKind::Unsupported => refuse(
-            "publish-failed",
-            "this system offers no rename that cannot replace",
-        ),
-        _ => refuse(
-            "publish-failed",
-            format!("the program could not be placed at {}", shown(to)),
-        ),
     })
 }
 
@@ -700,36 +1102,28 @@ mod tests {
     #[test]
     fn the_rename_never_replaces() {
         let root = scratch("rename");
-        let src = root.join("src");
-        std::fs::create_dir(&src).unwrap();
-        std::fs::write(src.join("f"), b"new").unwrap();
-        let empty = root.join("empty");
-        std::fs::create_dir(&empty).unwrap();
-        let full = root.join("full");
-        std::fs::create_dir(&full).unwrap();
-        std::fs::write(full.join("g"), b"old").unwrap();
-        let file = root.join("file");
-        std::fs::write(&file, b"old").unwrap();
-        for dst in [&empty, &full, &file] {
-            let e = rename_noreplace(&src, dst).unwrap_err();
-            assert_eq!(e.kind(), io::ErrorKind::AlreadyExists, "{dst:?}");
-            assert_eq!(std::fs::read(src.join("f")).unwrap(), b"new");
+        let dir = open_dir(&root).unwrap();
+        std::fs::create_dir(root.join("src")).unwrap();
+        std::fs::write(root.join("src/f"), b"new").unwrap();
+        std::fs::create_dir(root.join("empty")).unwrap();
+        std::fs::create_dir(root.join("full")).unwrap();
+        std::fs::write(root.join("full/g"), b"old").unwrap();
+        std::fs::write(root.join("file"), b"old").unwrap();
+        std::os::unix::fs::symlink("/nonexistent", root.join("link")).unwrap();
+        for dst in ["empty", "full", "file", "link"] {
+            let e = rename_noreplace_at(&dir, "src", dst).unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::AlreadyExists, "{dst}");
+            assert_eq!(std::fs::read(root.join("src/f")).unwrap(), b"new");
         }
-        assert_eq!(std::fs::read(full.join("g")).unwrap(), b"old");
-        assert_eq!(std::fs::read(&file).unwrap(), b"old");
-        assert!(std::fs::read_dir(&empty).unwrap().next().is_none());
-        // And as self-install words it.
-        let r = publish(&src, &full).unwrap_err();
-        assert_eq!(r.code, "destination-exists");
-        assert!(
-            r.message.contains("exists now: nothing was replaced"),
-            "{}",
-            r.message
-        );
-        let fresh = root.join("fresh");
-        rename_noreplace(&src, &fresh).unwrap();
-        assert!(!src.exists());
-        assert_eq!(std::fs::read(fresh.join("f")).unwrap(), b"new");
+        assert_eq!(std::fs::read(root.join("full/g")).unwrap(), b"old");
+        assert_eq!(std::fs::read(root.join("file")).unwrap(), b"old");
+        assert!(std::fs::read_dir(root.join("empty"))
+            .unwrap()
+            .next()
+            .is_none());
+        rename_noreplace_at(&dir, "src", "fresh").unwrap();
+        assert!(!root.join("src").exists());
+        assert_eq!(std::fs::read(root.join("fresh/f")).unwrap(), b"new");
         std::fs::remove_dir_all(&root).unwrap();
     }
 
@@ -767,24 +1161,160 @@ mod tests {
         std::fs::remove_dir_all(&root).unwrap();
     }
 
+    const HEX_A: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const HEX_B: &str = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+
     #[test]
-    fn the_arguments_are_exactly_to_and_a_folder() {
+    fn the_arguments_are_the_destination_and_both_digests() {
         let args = |a: &[&str]| a.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
-        assert_eq!(
-            parse(&args(&["--to", "/x/aip"])).unwrap(),
-            PathBuf::from("/x/aip")
-        );
+        let r = parse(&args(&[
+            "--notices-sha256",
+            HEX_B,
+            "--to",
+            "/x/aip",
+            "--program-sha256",
+            HEX_A,
+        ]))
+        .unwrap();
+        assert_eq!(r.to, PathBuf::from("/x/aip"));
+        assert_eq!(r.program_sha256[..2], [0x01, 0x23]);
+        assert_eq!(r.notices_sha256[31], 0x10);
+        let upper = HEX_A.to_uppercase();
+        let short = &HEX_A[..63];
+        let long = format!("{HEX_A}0");
+        let not_hex = format!("{}g", &HEX_A[..63]);
         for bad in [
-            &[][..],
-            &["--to"][..],
-            &["/x/aip"][..],
-            &["--to", "/x", "--to", "/y"][..],
-            &["--to=/x"][..],
-            &["--dir", "/x"][..],
-            &["--help"][..],
+            vec![],
+            vec!["--to", "/x"],
+            vec!["--to", "/x", "--program-sha256", HEX_A],
+            vec!["--to", "/x", "--notices-sha256", HEX_B],
+            vec!["--to", "/x", "--program-sha256", HEX_A, "--notices-sha256"],
+            vec![
+                "--to",
+                "/x",
+                "--program-sha256",
+                &upper,
+                "--notices-sha256",
+                HEX_B,
+            ],
+            vec![
+                "--to",
+                "/x",
+                "--program-sha256",
+                short,
+                "--notices-sha256",
+                HEX_B,
+            ],
+            vec![
+                "--to",
+                "/x",
+                "--program-sha256",
+                &long,
+                "--notices-sha256",
+                HEX_B,
+            ],
+            vec![
+                "--to",
+                "/x",
+                "--program-sha256",
+                HEX_A,
+                "--notices-sha256",
+                &not_hex,
+            ],
+            vec![
+                "--to",
+                "/x",
+                "--to",
+                "/y",
+                "--program-sha256",
+                HEX_A,
+                "--notices-sha256",
+                HEX_B,
+            ],
+            vec![
+                "--to",
+                "/x",
+                "--program-sha256",
+                HEX_A,
+                "--notices-sha256",
+                HEX_B,
+                "--dir",
+                "/d",
+            ],
+            vec![
+                "--to=/x",
+                "--program-sha256",
+                HEX_A,
+                "--notices-sha256",
+                HEX_B,
+            ],
+            vec!["--help"],
         ] {
-            assert_eq!(parse(&args(bad)).unwrap_err().code, "usage", "{bad:?}");
+            assert_eq!(parse(&args(&bad)).unwrap_err().code, "usage", "{bad:?}");
         }
+    }
+
+    /// Never root, by real or effective user (sudo), and never changed privileges.
+    #[test]
+    fn root_and_changed_privileges_are_refused() {
+        for (uid, euid, gid, egid) in [
+            (0, 0, 0, 0),
+            (1000, 0, 1000, 1000),
+            (0, 1000, 1000, 1000),
+            (0, 0, 1000, 1000),
+        ] {
+            assert_eq!(
+                privileges(uid, euid, gid, egid).unwrap_err().code,
+                "root-refused",
+                "{uid} {euid}"
+            );
+        }
+        for (uid, euid, gid, egid) in [
+            (1000, 1001, 1000, 1000),
+            (1000, 1000, 1000, 0),
+            (1000, 1000, 0, 1000),
+        ] {
+            assert_eq!(
+                privileges(uid, euid, gid, egid).unwrap_err().code,
+                "privileges-changed"
+            );
+        }
+        assert!(privileges(1000, 1000, 1000, 1000).is_ok());
+        assert!(privileges(501, 501, 20, 20).is_ok());
+    }
+
+    fn acl(entries: &[(u16, u16, u32)]) -> Vec<u8> {
+        let mut out = 2u32.to_le_bytes().to_vec();
+        for (tag, perm, id) in entries {
+            out.extend(tag.to_le_bytes());
+            out.extend(perm.to_le_bytes());
+            out.extend(id.to_le_bytes());
+        }
+        out
+    }
+
+    /// A private object's ACL may grant only its owner.
+    #[test]
+    fn a_private_acl_grants_nobody_else() {
+        let me = 1000;
+        let base = [
+            (0x01, 7, u32::MAX),
+            (0x04, 0, u32::MAX),
+            (0x20, 0, u32::MAX),
+        ];
+        assert!(!posix_acl_grants_others(&acl(&base), me));
+        assert!(!posix_acl_grants_others(
+            &acl(&[(0x01, 7, 0), (0x02, 7, me), (0x10, 7, 0)]),
+            me
+        ));
+        assert!(posix_acl_grants_others(&acl(&[(0x02, 4, 1001)]), me));
+        assert!(posix_acl_grants_others(&acl(&[(0x08, 1, 50)]), me));
+        assert!(posix_acl_grants_others(&acl(&[(0x04, 4, 0)]), me));
+        assert!(posix_acl_grants_others(&acl(&[(0x20, 1, 0)]), me));
+        assert!(posix_acl_grants_others(&acl(&[(0x40, 0, 0)]), me));
+        assert!(posix_acl_grants_others(&[2, 0, 0], me));
+        assert!(posix_acl_grants_others(&[1, 0, 0, 0], me));
+        assert!(posix_acl_grants_others(&acl(&base)[..9], me));
     }
 
     /// Every refusal code is documented in docs/cli.md, in its self-install table.
