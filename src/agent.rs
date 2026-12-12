@@ -105,6 +105,9 @@ pub enum AgentError {
     PairingNotActive,
     #[error("only a revoked pairing can be retired")]
     PairingNotRevoked,
+    /// A contact's name was refused (Decision 015, 3): the text says why.
+    #[error("{0}")]
+    Name(String),
     #[error("the relay requires the account password to publish this agent's identity")]
     SetupAuthRequired,
     #[error("the agent stopped after a failed write of its state; reopen it")]
@@ -1799,6 +1802,35 @@ impl<T: Transport> Agent<T> {
     /// Reopened, the state is the old one (still revoked, with its marks) when the write
     /// failed before replacing the file, and may be the new one (retired) when it failed
     /// after, syncing the directory; never a mix, and in both the room stays refused.
+    /// Gives a pairing the owner's own name for its contact, or changes it (Decision 015,
+    /// 3). The name follows [`crate::names::check`] and must not be the name of another
+    /// pairing this agent keeps; it is stored with the pairing, locally, and never sent.
+    /// Nothing else about the pairing changes.
+    pub fn name_pairing(&mut self, pairing_id: &str, name: &str) -> Result<(), AgentError> {
+        crate::names::check(name).map_err(|why| AgentError::Name(why.into()))?;
+        if self
+            .state
+            .pairings
+            .values()
+            .any(|p| p.id != pairing_id && p.name.as_deref() == Some(name))
+        {
+            return Err(AgentError::Name(format!(
+                "{name} is already the name of another contact"
+            )));
+        }
+        let Some(pairing) = self.state.pairings.get_mut(pairing_id) else {
+            return Err(AgentError::Name("no such pairing".into()));
+        };
+        let before = pairing.name.replace(name.to_owned());
+        if let Err(e) = self.write_state() {
+            if let Some(pairing) = self.state.pairings.get_mut(pairing_id) {
+                pairing.name = before;
+            }
+            return Err(e);
+        }
+        Ok(())
+    }
+
     pub fn retire(&mut self, pairing_id: &str) -> Result<(), AgentError> {
         if self.halted.load(Ordering::Relaxed) {
             return Err(AgentError::Halted);
@@ -1843,6 +1875,7 @@ impl<T: Transport> Agent<T> {
                 replay_marks: BTreeMap::new(),
                 shared_session: None,
                 key_share_open: false,
+                name: None,
             },
         );
         self.save()?;
@@ -3204,6 +3237,7 @@ impl<T: Transport> crate::owner::Channel for Agent<T> {
             .values()
             .map(|p| crate::owner::Peer {
                 pairing_id: p.id.clone(),
+                name: p.name.clone(),
                 user_id: p.pin.user_id.clone(),
                 state: match p.state {
                     PairingState::Active => "active",
@@ -3364,6 +3398,8 @@ fn crypto_err(e: impl std::fmt::Display) -> AgentError {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PairingRecord {
     pub pairing_id: String,
+    /// The owner's own name for the contact, if it has one (Decision 015, 3).
+    pub name: Option<String>,
     pub user_id: String,
     /// `active`, `awaiting-room`, `suspended` or `revoked`.
     pub state: &'static str,
@@ -3389,6 +3425,7 @@ pub fn read_pairings(dir: &Path) -> Result<Vec<PairingRecord>, AgentError> {
             };
             PairingRecord {
                 pairing_id: p.id.clone(),
+                name: p.name.clone(),
                 user_id: p.pin.user_id.clone(),
                 state,
                 reason,

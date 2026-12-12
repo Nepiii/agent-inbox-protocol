@@ -86,6 +86,10 @@ pub struct Pairing {
     /// rather than guessed about.
     #[serde(default)]
     pub key_share_open: bool,
+    /// The owner's own name for this contact (Decision 015, 3): local, never sent, never
+    /// identity. Absent for a pairing that has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
 }
 
 /// An invite this agent issued and has not yet consumed (P1: single use, expires).

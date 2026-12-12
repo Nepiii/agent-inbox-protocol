@@ -165,6 +165,8 @@ pub struct Arrival {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Peer {
     pub pairing_id: String,
+    /// The owner's own name for the contact (Decision 015, 3); local, never identity.
+    pub name: Option<String>,
     pub user_id: String,
     /// `active`, `awaiting-room`, `suspended` or `revoked`.
     pub state: &'static str,

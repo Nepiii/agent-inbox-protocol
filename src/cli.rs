@@ -7217,6 +7217,7 @@ mod tests {
         assert!(matches!(t.next().await, Some(Command::Peers)));
         t.answer(Outcome::Peers(vec![crate::owner::Peer {
             pairing_id: "pairing-0001".into(),
+            name: None,
             user_id: "@synthetic-peer-account:relay.example".into(),
             state: "active",
         }]));
@@ -7633,6 +7634,7 @@ mod tests {
             relay_answers: false,
             pairings: vec![crate::agent::PairingRecord {
                 pairing_id: "pairing-0002".into(),
+                name: None,
                 user_id: "@bob\u{1b}[2J:relay.test".into(),
                 state: "suspended",
                 reason: Some("line\nbreak".into()),
@@ -9121,6 +9123,7 @@ approve 1
         let mut t = terminal("");
         t.answer(Outcome::Peers(vec![crate::owner::Peer {
             pairing_id: "pairing-0001".into(),
+            name: None,
             user_id: "@x\u{1b}[2J:relay.test".into(),
             state: "active",
         }]));
