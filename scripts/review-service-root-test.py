@@ -1,0 +1,454 @@
+#!/usr/bin/env python3
+"""Tests of scripts/review-service-root.sh in an isolated harness, as an ordinary user: no root,
+no systemd, no network. Each case runs a copy whose constants (paths, owners, pins) point into a
+throwaway folder, with fakes first on PATH: systemctl (a small state machine in a JSON file, with
+injected faults), runuser and journalctl (the service's replies and audit lines, including the
+shapes a false check would accept), id (root), and curl (synthetic files). Synthetic data only.
+Run: python3 -I scripts/review-service-root-test.py
+"""
+import grp
+import hashlib
+import json
+import os
+import pwd
+import re
+import shutil
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+ME = pwd.getpwuid(os.getuid()).pw_name
+MY_GROUP = grp.getgrgid(os.getgid()).gr_name
+CASES = []
+FILES = {"aip-gh-review-service.py": b"#!/usr/bin/python3 -IS\n# synthetic service\n",
+         "aip-gh-review.socket": b"[Socket]\n# synthetic socket\n",
+         "aip-gh-review.service": b"[Service]\n# synthetic service unit\n"}
+LAUNCHER = b"#!/usr/bin/python3\n# synthetic launcher\n"
+READ_ONLY = "this service only reads (pr, checks); posting a status is not supported"
+
+SYSTEMCTL = r'''#!/usr/bin/env python3
+import json, os, socket, sys
+state_path = os.environ["FAKE_STATE"]
+st = json.load(open(state_path))
+units, run_dir = st["units_dir"], st["run_dir"]
+args = sys.argv[1:]
+def save():
+    json.dump(st, open(state_path, "w"))
+def present(u):
+    return os.path.exists(os.path.join(units, u))
+def fail(op):
+    if op in st.get("fail", []):
+        sys.exit(1)
+if args[:1] == ["show"]:
+    prop, unit = args[2], args[4]
+    loaded = st["loaded"].get(unit, False)
+    eff = {"DynamicUser": "yes", "NoNewPrivileges": "yes", "PrivateTmp": "yes",
+           "ProtectSystem": "strict", "ProtectHome": "yes",
+           "ExecStart": "{ path=%s ; argv[]=%s ; ignore_errors=no }" % (st["svc"], st["svc"]),
+           "Listen": os.path.join(run_dir, "review.sock") + " (Stream)",
+           "SocketGroup": st["builder"], "SocketMode": "0660", "Accept": "no"}
+    eff.update(st.get("override", {}))
+    if prop == "FragmentPath":
+        print(os.path.join(units, unit) if loaded else "")
+    elif prop == "DropInPaths":
+        print(st.get("dropins", {}).get(unit, ""))
+    elif prop == "SourcePath":
+        print("")
+    elif prop == "UnitFileState":
+        if not loaded:
+            print(st.get("filestate", {}).get(unit, ""))
+        elif unit.endswith(".service"):
+            print(st.get("filestate", {}).get(unit, "static"))
+        else:
+            print(st.get("filestate", {}).get(unit, "enabled" if st["enabled"] else "disabled"))
+    elif prop == "ActiveState":
+        print(st["active"].get(unit, "inactive"))
+    else:
+        print(eff.get(prop, ""))
+elif args == ["daemon-reload"]:
+    fail("daemon-reload")
+    st["reloads"] = st.get("reloads", 0) + 1
+    st["loaded"] = {u: present(u) for u in ("aip-gh-review.socket", "aip-gh-review.service")}
+    save()
+elif args[:1] in (["enable"], ["disable"]):
+    fail(args[0])
+    st["enabled"] = args[0] == "enable"
+    st.setdefault("log", []).append(" ".join(args))
+    save()
+elif args[:1] == ["start"]:
+    fail("start")
+    os.makedirs(run_dir, exist_ok=True)
+    os.chmod(run_dir, 0o755)
+    path = os.path.join(run_dir, "review.sock")
+    if not os.path.exists(path):
+        s = socket.socket(socket.AF_UNIX)
+        s.bind(path)
+        s.close()
+    os.chmod(path, 0o660)
+    st["active"][args[1]] = "active"
+    st.setdefault("log", []).append(" ".join(args))
+    save()
+elif args[:1] == ["stop"]:
+    fail("stop")
+    for u in args[1:]:
+        st["active"][u] = "inactive"
+        if u.endswith(".socket"):
+            p = os.path.join(run_dir, "review.sock")
+            if os.path.exists(p):
+                os.unlink(p)
+    st.setdefault("log", []).append(" ".join(args))
+    save()
+else:
+    sys.exit(9)
+'''
+
+# Fake runuser: answers as the service would, by the request's argv, and writes the audit line
+# for its own PID; FAKE_SERVICE chooses a faulty shape.
+RUNUSER = r'''#!/usr/bin/env python3
+import json, os, sys
+argv = sys.argv[sys.argv.index("--") + 1:]
+req = argv[5:]
+mode = os.environ.get("FAKE_SERVICE", "good")
+pid, uid = os.getpid(), int(os.environ["FAKE_UID"])
+op = req[0]
+if op == "pr":
+    reply, audit = {"number": int(req[1]), "head_sha": os.environ["FAKE_HEAD"], "state": "closed"}, \
+        {"pid": pid, "uid": uid, "op": "pr", "args": req[1:], "outcome": "done"}
+elif op == "checks":
+    reply, audit = {"sha": req[1], "statuses": [], "check_runs": [{"name": "ci"}]}, \
+        {"pid": pid, "uid": uid, "op": "checks", "args": req[1:], "outcome": "done"}
+else:
+    ro = os.environ["FAKE_READ_ONLY"]
+    reply, audit = {"refused": ro}, {"pid": pid, "uid": uid, "op": "post", "args": req[1:],
+                                     "outcome": "refused: " + ro}
+    if mode == "post-parse-refused":
+        msg = "not one of: pr <number>, checks <sha>, post <number> <sha> <state> <review-row>"
+        reply, audit = {"refused": msg}, {"pid": pid, "uid": uid, "outcome": "refused: " + msg}
+lines = []
+if not (mode == "no-post-audit" and op == "post"):
+    lines.append(audit)
+if mode == "unrelated-refused" and op == "checks":
+    lines.append({"pid": pid + 100000, "uid": uid, "op": "checks", "args": ["0" * 40],
+                  "outcome": "refused: something"})
+if mode == "wrong-uid" and op == "pr":
+    lines[0]["uid"] = uid + 1
+with open(os.environ["FAKE_JOURNAL"], "a") as j:
+    for a in lines:
+        j.write("aip-gh-review-service: " + json.dumps(a, sort_keys=True) + "\n")
+print(pid, json.dumps(reply, sort_keys=True))
+'''
+
+JOURNALCTL = r'''#!/usr/bin/env python3
+import os, sys
+lines = open(os.environ["FAKE_JOURNAL"]).read().splitlines() if os.path.exists(os.environ["FAKE_JOURNAL"]) else []
+a = sys.argv[1:]
+if "--show-cursor" in a:
+    if lines:
+        print(lines[-1])
+        print("-- cursor: %d" % len(lines))
+elif "--after-cursor" in a:
+    for line in lines[int(a[a.index("--after-cursor") + 1]):]:
+        print(line)
+else:
+    for line in lines:
+        print(line)
+'''
+
+
+def sha(b):
+    return hashlib.sha256(b).hexdigest()
+
+
+def write_exec(path, text):
+    path.write_text(text)
+    path.chmod(0o755)
+
+
+class Case:
+    def __init__(self):
+        self.root = Path(tempfile.mkdtemp(prefix="aip-rsvc-"))
+        CASES.append(self.root)
+        r = self.root
+        self.bin, self.fix, self.units, self.lbin = r / "bin", r / "fixtures", r / "units", r / "localbin"
+        self.run_dir, self.record_dir, self.work = r / "run" / "aip-github", r / "lib" / "rec", r / "work"
+        for d in (self.bin, self.fix, self.units, self.lbin, r / "run", r / "lib", self.work):
+            d.mkdir(parents=True)
+        for d in (self.units, self.lbin):
+            d.chmod(0o755)
+        for name, data in FILES.items():
+            (self.fix / name).write_bytes(data)
+        self.launcher = self.lbin / "aip-gh-review"
+        self.launcher.write_bytes(LAUNCHER)
+        self.launcher.chmod(0o755)
+        self.svc = self.lbin / "aip-gh-review-service"
+        self.journal = r / "journal"
+        self.state = {"units_dir": str(self.units), "run_dir": str(self.run_dir), "svc": str(self.svc),
+                      "builder": MY_GROUP, "loaded": {}, "enabled": False, "active": {}}
+        self.save()
+        text = (HERE / "review-service-root.sh").read_text()
+        repl = {"OWNER": ME, "GROUP": MY_GROUP, "BUILDER": MY_GROUP, "LAUNCHER": str(self.launcher),
+                "SVC": str(self.svc), "UNITS": str(self.units), "RUN_DIR": str(self.run_dir),
+                "RECORD_DIR": str(self.record_dir), "WORK_PARENT": str(self.work),
+                "LAUNCHER_SHA": sha(LAUNCHER), "SVC_SHA": sha(FILES["aip-gh-review-service.py"]),
+                "SOCKET_SHA": sha(FILES["aip-gh-review.socket"]),
+                "SERVICE_SHA": sha(FILES["aip-gh-review.service"])}
+        for key, value in repl.items():
+            text, n = re.subn(rf"^{key}='[^']*'$", f"{key}='{value}'", text, flags=re.M)
+            assert n == 1, key
+        self.script = r / "review-service-root.sh"
+        self.script.write_text(text)
+        write_exec(self.bin / "systemctl", SYSTEMCTL)
+        write_exec(self.bin / "runuser", RUNUSER)
+        write_exec(self.bin / "journalctl", JOURNALCTL)
+        write_exec(self.bin / "id", "#!/bin/sh\nif [ \"$#\" = 1 ]; then echo 0; else echo 1103; fi\n")
+        write_exec(self.bin / "curl", "#!/bin/sh\ncase \"$*\" in *rate_limit) printf '{\"resources\": {\"core\":"
+                   " {\"remaining\": %s, \"reset\": %s}}}' \"$FAKE_LEFT\" \"$(( $(date +%s) + FAKE_RESET ))\"; exit 0;; esac\n"
+                   "out=''; url=''\nwhile [ $# -gt 0 ]; do case \"$1\" in"
+                   " -o) out=$2; shift 2;; --proto|--proto-redir) shift 2;; -*) shift;; *) url=$1; shift;;"
+                   " esac; done\nf=\"$FIX/${url##*/}\"; [ -f \"$f\" ] || exit 22; cp \"$f\" \"$out\"\n")
+
+    def save(self):
+        (self.root / "state.json").write_text(json.dumps(self.state))
+
+    def load(self):
+        self.state = json.loads((self.root / "state.json").read_text())
+        return self.state
+
+    def run(self, cmd, service="good", left=60, reset=600):
+        env = {"PATH": f"{self.bin}:/usr/bin:/bin", "FAKE_STATE": str(self.root / "state.json"),
+               "FIX": str(self.fix), "FAKE_JOURNAL": str(self.journal), "FAKE_SERVICE": service,
+               "FAKE_UID": "1103", "FAKE_HEAD": "5d309d2df0cb7f322ccea40cf78898752c551d2f",
+               "FAKE_READ_ONLY": READ_ONLY, "FAKE_LEFT": str(left), "FAKE_RESET": str(reset),
+               "LC_ALL": "C.UTF-8"}
+        return subprocess.run(["sh", str(self.script), cmd], env=env, capture_output=True, text=True, timeout=60)
+
+    def targets(self):
+        return [self.svc, self.units / "aip-gh-review.socket", self.units / "aip-gh-review.service"]
+
+    def adopt_all(self):
+        for name, path, mode in (("aip-gh-review-service.py", self.svc, 0o755),
+                                 ("aip-gh-review.socket", self.units / "aip-gh-review.socket", 0o644),
+                                 ("aip-gh-review.service", self.units / "aip-gh-review.service", 0o644)):
+            path.write_bytes(FILES[name])
+            path.chmod(mode)
+        self.state["loaded"] = {"aip-gh-review.socket": True, "aip-gh-review.service": True}
+        self.save()
+
+
+def tearDownModule():
+    for root in CASES:
+        shutil.rmtree(root, ignore_errors=True)
+
+
+class Install(unittest.TestCase):
+    def test_fresh_install_check_and_rollback(self):
+        c = Case()
+        r = c.run("install")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("effective configuration: ok", r.stdout)
+        self.assertTrue(all(p.exists() for p in c.targets()))
+        st = c.load()
+        self.assertTrue(st["enabled"])
+        self.assertEqual(st["active"]["aip-gh-review.socket"], "active")
+        r = c.run("check")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(r.stdout.splitlines(), ["pr: reply ok, audit ok", "checks: reply ok, audit ok",
+                                                 "post: reply ok, audit ok", "check: all ok"])
+        r = c.run("rollback")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertFalse(any(p.exists() for p in c.targets()))
+        st = c.load()
+        self.assertFalse(st["enabled"])
+        self.assertEqual(st["active"]["aip-gh-review.socket"], "inactive")
+        self.assertFalse((c.record_dir / "record").exists())
+        self.assertEqual(list(c.work.iterdir()), [])
+
+    def test_adopted_resources_are_left_as_they_were(self):
+        c = Case()
+        c.adopt_all()
+        c.state.update(enabled=True, active={"aip-gh-review.socket": "active", "aip-gh-review.service": "active"})
+        c.save()
+        c.run_dir.mkdir()
+        c.run_dir.chmod(0o755)
+        import socket
+        s = socket.socket(socket.AF_UNIX)
+        s.bind(str(c.run_dir / "review.sock"))
+        s.close()
+        (c.run_dir / "review.sock").chmod(0o660)
+        r = c.run("install")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(c.load().get("log", []), [])
+        r = c.run("rollback")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("kept: aip-gh-review.service (active, active before)", r.stdout)
+        self.assertIn("kept: aip-gh-review.socket", r.stdout)
+        self.assertTrue(all(p.exists() for p in c.targets()))
+        st = c.load()
+        self.assertTrue(st["enabled"])
+        self.assertEqual(st["active"]["aip-gh-review.service"], "active")
+
+
+class RefusesBeforeAnyChange(unittest.TestCase):
+    def refused(self, c, words):
+        r = c.run("install")
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn(words, r.stderr)
+        self.assertFalse((c.record_dir / "record").exists())
+        self.assertEqual(c.load().get("log", []), [])
+        return r
+
+    def test_an_unsupported_unit_state(self):
+        c = Case()
+        c.state["filestate"] = {"aip-gh-review.socket": "masked", "aip-gh-review.service": "masked"}
+        c.save()
+        self.refused(c, "unsupported unit file states")
+        self.assertFalse(c.svc.exists())
+
+    def test_a_service_active_without_its_socket(self):
+        c = Case()
+        c.adopt_all()
+        c.state["active"] = {"aip-gh-review.service": "active"}
+        c.save()
+        self.refused(c, "unsupported states")
+
+    def test_a_drop_in(self):
+        c = Case()
+        c.state["dropins"] = {"aip-gh-review.service": "/etc/systemd/system/service.d/10-x.conf"}
+        c.save()
+        self.refused(c, "has drop-ins")
+
+    def test_a_different_existing_file(self):
+        c = Case()
+        (c.units / "aip-gh-review.service").write_bytes(b"[Service]\nExecStart=/bin/other\n")
+        self.refused(c, "is not the pinned file")
+        self.assertEqual((c.units / "aip-gh-review.service").read_bytes(), b"[Service]\nExecStart=/bin/other\n")
+
+    def test_a_changed_launcher(self):
+        c = Case()
+        c.launcher.write_bytes(b"#!/bin/sh\n")
+        self.refused(c, "is not the reviewed launcher")
+
+    def test_a_record_from_an_earlier_run(self):
+        c = Case()
+        c.record_dir.mkdir(mode=0o700)
+        (c.record_dir / "record").write_text("baseline socket=none/inactive service=none/inactive\n")
+        r = c.run("install")
+        self.assertIn("run rollback first", r.stderr)
+
+    def test_another_run_holds_the_lock(self):
+        c = Case()
+        c.record_dir.mkdir(mode=0o700)
+        holder = subprocess.Popen(["flock", str(c.record_dir / "lock"), "sleep", "5"])
+        try:
+            import time
+            time.sleep(0.3)
+            r = c.run("install")
+            self.assertIn("holds the lock", r.stderr)
+        finally:
+            holder.kill()
+            holder.wait()
+
+    def test_a_linked_runtime_folder(self):
+        c = Case()
+        (c.root / "elsewhere").mkdir()
+        c.run_dir.symlink_to(c.root / "elsewhere")
+        self.refused(c, "is not a real")
+
+
+class FailuresAfterAChangeRollBack(unittest.TestCase):
+    def test_failed_start(self):
+        c = Case()
+        c.state["fail"] = ["start"]
+        c.save()
+        r = c.run("install")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("could not start the socket", r.stderr)
+        c.load()
+        c.state["fail"] = []
+        c.save()
+        r = c.run("rollback")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertFalse(any(p.exists() for p in c.targets()))
+        self.assertFalse(c.load()["enabled"])
+
+    def test_wrong_effective_configuration_stops_before_start(self):
+        c = Case()
+        c.state["override"] = {"ProtectHome": "no"}
+        c.save()
+        r = c.run("install")
+        self.assertIn("ProtectHome=yes is not set", r.stderr)
+        self.assertNotIn("start aip-gh-review.socket", c.load().get("log", []))
+        r = c.run("rollback")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertFalse(any(p.exists() for p in c.targets()))
+
+    def test_a_file_changed_after_install_is_kept_with_the_record(self):
+        c = Case()
+        self.assertEqual(c.run("install").returncode, 0)
+        (c.units / "aip-gh-review.service").write_bytes(b"[Service]\n# someone else's\n")
+        r = c.run("rollback")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("is no longer the file this run added", r.stderr)
+        self.assertTrue((c.units / "aip-gh-review.service").exists())
+        self.assertTrue((c.record_dir / "record").exists())
+
+    def test_no_record_changes_nothing(self):
+        c = Case()
+        c.adopt_all()
+        r = c.run("rollback")
+        self.assertEqual(r.returncode, 0)
+        self.assertIn("nothing was changed", r.stdout)
+        self.assertTrue(all(p.exists() for p in c.targets()))
+
+
+class Check(unittest.TestCase):
+    def failed(self, mode):
+        c = Case()
+        self.assertEqual(c.run("install").returncode, 0)
+        r = c.run("check", service=mode)
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("check failed: run rollback", r.stderr)
+        return r.stdout
+
+    def test_an_unrelated_refused_line_does_not_stand_in_for_the_post(self):
+        out = self.failed("no-post-audit")
+        self.assertIn("post: reply ok, audit FAILED", out)
+
+    def test_a_post_refused_for_another_reason(self):
+        out = self.failed("post-parse-refused")
+        self.assertIn("post: reply FAILED, audit FAILED", out)
+
+    def test_a_line_from_another_uid(self):
+        self.assertIn("pr: reply ok, audit FAILED", self.failed("wrong-uid"))
+
+    def test_other_traffic_does_not_matter(self):
+        c = Case()
+        self.assertEqual(c.run("install").returncode, 0)
+        r = c.run("check", service="unrelated-refused")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    def test_an_implausible_limit_answer_stops_before_reading(self):
+        c = Case()
+        self.assertEqual(c.run("install").returncode, 0)
+        r = c.run("check", left=0, reset=90000)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("limit answer is not as expected", r.stderr)
+        self.assertFalse(c.journal.exists())
+
+    def test_a_soon_reset_read_limit_is_waited_for(self):
+        c = Case()
+        self.assertEqual(c.run("install").returncode, 0)
+        r = c.run("check", left=1, reset=0)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("waiting 2 seconds", r.stdout)
+
+    def test_check_needs_a_completed_install(self):
+        c = Case()
+        r = c.run("check")
+        self.assertIn("no completed install is recorded", r.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()
