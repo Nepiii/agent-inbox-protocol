@@ -37,7 +37,14 @@ mod tests {
 
     #[test]
     fn names_follow_the_frozen_grammar() {
-        for good in ["a", "sam", "ana-2", "pairing-x", "pairing-", &"a".repeat(32)] {
+        for good in [
+            "a",
+            "sam",
+            "ana-2",
+            "pairing-x",
+            "pairing-",
+            &"a".repeat(32),
+        ] {
             assert_eq!(check(good), Ok(()), "{good}");
         }
         for bad in [

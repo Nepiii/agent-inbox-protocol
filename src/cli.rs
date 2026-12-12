@@ -36,7 +36,7 @@ use crate::{
         load_facts, AskedQuestion, MarkerStore, MemoryFacts, Rule, RuleTable, MAX_QUESTIONS_KEPT,
         MAX_QUESTION_PARTS, MAX_QUESTION_SHOWN,
     },
-    owner::{AgentEvent, Arrival, Command, Console, Outcome, Owner},
+    owner::{AgentEvent, Arrival, Command, Console, Outcome, Owner, Peer},
     release::{AlertSurface, HeldSummary, ItemKey, Released},
     requester::{GrantEnd, GrantSpec},
     transport::Method,
@@ -4011,6 +4011,11 @@ pub struct Terminal<R, W> {
     pairing: Option<PairStep>,
     /// Ends that step's wait for input, when the session stops meanwhile.
     pairing_cancel: Option<PasteCancel>,
+    /// The pairings and the owner's names for them, as the owner loop last told
+    /// ([`Console::names`]).
+    contacts: Vec<Peer>,
+    /// Whether the owner loop has told the pairings yet: the first time, they are listed.
+    contacts_known: bool,
 }
 
 enum Waiting {
@@ -4028,6 +4033,12 @@ enum Waiting {
     GrantPurpose(GrantSpec),
     /// The preview was shown; `yes` makes exactly this grant.
     GrantConfirm(GrantSpec),
+    /// The code matched: the owner's own name for the contact is asked before the pairing
+    /// is made (Decision 015, 3).
+    PairName {
+        kind: crate::pairfile::Kind,
+        bytes: Vec<u8>,
+    },
     /// `approve <n>` or `refuse <n>` asked about one shown revision; `y` or `yes`
     /// decides exactly this: the reply's stable key, that revision, that operation. The
     /// listing number is not looked up again.
@@ -4162,12 +4173,27 @@ pub const RUN_COMMANDS: &[RunCommand] = &[
         about: "paste the block your contact sent back, and compare its code",
     },
     RunCommand {
+        name: "rename",
+        args: &["<contact>", "<name>"],
+        machine: false,
+        about: "change your name for a contact (yours only, never sent)",
+    },
+    RunCommand {
         name: "quit",
         args: &[],
         machine: false,
         about: "stop (held replies are destroyed)",
     },
 ];
+
+/// `text` with its first letter capitalized, for a reason said as a sentence.
+fn capital(text: &str) -> String {
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => String::new(),
+    }
+}
 
 /// How long an invite made in the session stays valid, in minutes.
 const INVITE_MINUTES: u64 = 30;
@@ -4210,6 +4236,8 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
             paste_terminal: None,
             pairing: None,
             pairing_cancel: None,
+            contacts: Vec::new(),
+            contacts_known: false,
         }
     }
 
@@ -4290,6 +4318,36 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                     message,
                 });
             }
+            Some(Waiting::PairName { kind, bytes }) => {
+                let name = line.trim();
+                if name.is_empty() {
+                    self.say(format!("Nothing was done with this {}.", kind.word()));
+                    return None;
+                }
+                let refused = crate::names::check(name)
+                    .err()
+                    .map(str::to_owned)
+                    .or_else(|| {
+                        self.contacts
+                            .iter()
+                            .any(|p| p.name.as_deref() == Some(name))
+                            .then(|| format!("{name} is already the name of another contact"))
+                    });
+                if let Some(why) = refused {
+                    self.say(format!(
+                        "{}. What do you call this contact? (Return alone: stop)",
+                        capital(&why)
+                    ));
+                    self.waiting = Some(Waiting::PairName { kind, bytes });
+                    return None;
+                }
+                return match kind {
+                    crate::pairfile::Kind::Invite => crate::pairfile::parse_invite(&bytes)
+                        .map(|invite| Command::Accept(Box::new(invite), name.to_owned())),
+                    crate::pairfile::Kind::Acceptance => crate::pairfile::parse_acceptance(&bytes)
+                        .map(|acceptance| Command::Confirm(Box::new(acceptance), name.to_owned())),
+                };
+            }
             Some(Waiting::GrantPurpose(mut spec)) => {
                 spec.purpose = line.to_owned();
                 self.previewing = Some(spec.clone());
@@ -4362,8 +4420,36 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
             ["held"] => Some(Command::Summary),
             ["rules"] => Some(Command::Rules),
             ["peers"] => Some(Command::Peers),
-            ["revoke", peer] => Some(Command::Revoke((*peer).to_owned())),
-            ["retire", peer] => Some(Command::Retire((*peer).to_owned())),
+            ["revoke", peer] => match self.contact(peer) {
+                Ok(pairing_id) => Some(Command::Revoke(pairing_id)),
+                Err(why) => {
+                    self.say(why);
+                    None
+                }
+            },
+            ["retire", peer] => match self.contact(peer) {
+                Ok(pairing_id) => Some(Command::Retire(pairing_id)),
+                Err(why) => {
+                    self.say(why);
+                    None
+                }
+            },
+            ["rename", peer, name] => match self.contact(peer) {
+                Ok(pairing_id) => {
+                    if let Err(why) = crate::names::check(name) {
+                        self.say(format!("{}. Nothing was changed.", capital(why)));
+                        return None;
+                    }
+                    Some(Command::Rename {
+                        pairing_id,
+                        name: (*name).to_owned(),
+                    })
+                }
+                Err(why) => {
+                    self.say(why);
+                    None
+                }
+            },
             ["grants"] => Some(Command::Grants),
             ["ungrant", grant] => Some(Command::EndGrant((*grant).to_owned())),
             ["grant", peer, minutes, asks, templates] => {
@@ -4487,8 +4573,15 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                     self.say("A project name is at most 128 bytes. Nothing was asked.");
                     return None;
                 }
+                let pairing_id = match self.contact(peer) {
+                    Ok(pairing_id) => pairing_id,
+                    Err(why) => {
+                        self.say(format!("{why}. Nothing was asked."));
+                        return None;
+                    }
+                };
                 self.waiting = Some(Waiting::Question {
-                    pairing_id: (*peer).to_owned(),
+                    pairing_id,
                     request_type: (*request_type).to_owned(),
                     project: (*project).to_owned(),
                     minutes,
@@ -4517,7 +4610,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                 "{}. request {} from {}: {} / {}, revision {}, expires {}{}",
                 n + 1,
                 inert(&item.key.request_id),
-                inert(&item.key.pairing_id),
+                self.who(&item.key.pairing_id),
                 inert(&item.request_type),
                 inert(&item.project),
                 item.revision,
@@ -4706,6 +4799,33 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
         self.pairing = Some(PairStep::Answer(kind, bytes, task));
     }
 
+    /// How a pairing is shown: the owner's name for its contact, or its pairing ID when it
+    /// has none (Decision 015, 3). A name follows the frozen grammar, so it needs no
+    /// escaping; an ID is shown inert.
+    fn who(&self, pairing_id: &str) -> String {
+        self.contacts
+            .iter()
+            .find(|p| p.pairing_id == pairing_id)
+            .and_then(|p| p.name.clone())
+            .unwrap_or_else(|| inert(pairing_id))
+    }
+
+    /// The pairing a typed word means: the contact with that name, or else the pairing
+    /// with that ID. Nothing is guessed: anything else is refused, with what to type.
+    fn contact(&self, word: &str) -> Result<String, String> {
+        if let Some(p) = self
+            .contacts
+            .iter()
+            .find(|p| p.name.as_deref() == Some(word))
+        {
+            return Ok(p.pairing_id.clone());
+        }
+        if let Some(p) = self.contacts.iter().find(|p| p.pairing_id == word) {
+            return Ok(p.pairing_id.clone());
+        }
+        Err(format!("No contact is called {}. Type: peers", inert(word)))
+    }
+
     /// Ends a pairing step under way at once: its read is cancelled (no more input is
     /// needed), its task is waited for, and the paste terminal it holds is dropped, which
     /// puts the terminal back (paste marking off, the saved mode).
@@ -4729,12 +4849,12 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
         answer: Result<String, Failure>,
     ) -> Option<Command> {
         match answer {
-            Ok(answer) if matches!(answer.as_str(), "y" | "yes") => match kind {
-                crate::pairfile::Kind::Invite => crate::pairfile::parse_invite(&bytes)
-                    .map(|invite| Command::Accept(Box::new(invite))),
-                crate::pairfile::Kind::Acceptance => crate::pairfile::parse_acceptance(&bytes)
-                    .map(|acceptance| Command::Confirm(Box::new(acceptance))),
-            },
+            Ok(answer) if matches!(answer.as_str(), "y" | "yes") => {
+                if self.said("What do you call this contact?") {
+                    self.waiting = Some(Waiting::PairName { kind, bytes });
+                }
+                None
+            }
             Ok(_) => {
                 self.say(format!(
                     "The codes were not confirmed, so nothing was done with this {}.",
@@ -4766,18 +4886,30 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                     "Send this block to the person you are adding, and only to them, in any chat.\nSend the whole block, from AIP1-INVITE to AIP1-END, and nothing else.\nNever put the code below in that chat.\n\n{block}\nTell them to type  accept  in their inbox and paste the block.\nThen read them this code aloud, on the call:\n   {code}\nWhen they have sent you their block, type:  confirm"
                 ));
             }
-            Outcome::Accepted(pairing_id, acceptance) => {
+            Outcome::Accepted(pairing_id, name, acceptance) => {
                 let bytes = crate::pairfile::to_file(&*acceptance);
                 let bytes = crate::pairfile::significant(&bytes);
                 let code = crate::pairfile::code(crate::pairfile::Kind::Acceptance, bytes);
                 let block = crate::pairtext::encode(crate::pairfile::Kind::Acceptance, bytes);
+                let (named, who) = match &name {
+                    Some(name) => (format!("You named this contact {name}"), name.clone()),
+                    None => (
+                        format!(
+                            "Accepted as {pairing_id}; the name could not be kept (rename {pairing_id} <name>)"
+                        ),
+                        "them".to_owned(),
+                    ),
+                };
                 self.say(format!(
-                    "Accepted as {pairing_id}. Not paired yet: one more exchange.\n\nSend them this block, and only this block:\n\n{block}\nThen read them this second code aloud, on the call:\n   {code}"
+                    "{named}. Not paired yet: one more exchange.\n\nSend {who} this block, and only this block:\n\n{block}\nThen read {who} this second code aloud, on the call:\n   {code}"
                 ));
             }
-            Outcome::Confirmed(pairing_id) => {
-                self.say(format!("Paired: {pairing_id}."));
-            }
+            Outcome::Confirmed(pairing_id, name) => match name {
+                Some(name) => self.say(format!("Paired with {name}.")),
+                None => self.say(format!(
+                    "Paired as {pairing_id}; the name could not be kept (rename {pairing_id} <name>)."
+                )),
+            },
             Outcome::Summary(held) => {
                 if std::mem::take(&mut self.machine_listing) {
                     // Shown, but the owner's numbering stays the owner's last listing.
@@ -4795,7 +4927,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                 let mut complete = self.said(format!(
                     "Request {} from {}: {} / {}. Revision {}.",
                     inert(&review.key.request_id),
-                    inert(&review.key.pairing_id),
+                    self.who(&review.key.pairing_id),
                     inert(&review.request_type),
                     inert(&review.project),
                     review.revision
@@ -4804,7 +4936,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                 // part, each reading back exactly (A1). A question that was not kept (too
                 // long, or over the held replies' budget) is not shown at all, and the
                 // reply cannot be approved; once the reply is shown, it can be refused.
-                let pairing = inert(&review.key.pairing_id);
+                let pairing = self.who(&review.key.pairing_id);
                 let fits = match &review.question {
                     AskedQuestion::Kept(parts) => {
                         complete &= self.said(format!(
@@ -4891,8 +5023,12 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                     self.say("No pairings.");
                 }
                 for peer in peers {
+                    let name = match &peer.name {
+                        Some(name) => name.clone(),
+                        None => format!("no name yet (rename {} <name>)", inert(&peer.pairing_id)),
+                    };
                     self.say(format!(
-                        "{}: {} ({})",
+                        "{}: {name}, {} ({})",
                         inert(&peer.pairing_id),
                         inert(&peer.user_id),
                         peer.state
@@ -4913,7 +5049,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
             Outcome::Granted(grant) => self.say(format!(
                 "Granted {}: {} / {} with {}, {} ask(s), until {}.",
                 grant.id,
-                inert(&grant.peer),
+                self.who(&grant.peer),
                 inert(&grant.project),
                 inert(&grant.templates.join(",")),
                 grant.max_asks,
@@ -4927,7 +5063,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                     self.say(format!(
                         "{}: {} / {} / {} with {}, {} of {} ask(s) left, until {} ({})",
                         g.id,
-                        inert(&g.peer),
+                        self.who(&g.peer),
                         inert(&g.request_type),
                         inert(&g.project),
                         inert(&g.templates.join(",")),
@@ -5379,7 +5515,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
         self.say(format!(
             "* Reply to request {} from {}: {}.",
             inert(&key.request_id),
-            inert(&key.pairing_id),
+            self.who(&key.pairing_id),
             outcome_word(released)
         ));
     }
@@ -5389,7 +5525,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
         let Some(task) = arrival.task else {
             self.say(format!(
                 "* {} has received request {}.",
-                inert(&arrival.pairing_id),
+                self.who(&arrival.pairing_id),
                 inert(&arrival.in_reply_to)
             ));
             return;
@@ -5402,7 +5538,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
         self.say(format!(
             "* Reply to {} from {}: {outcome}",
             inert(&arrival.in_reply_to),
-            inert(&arrival.pairing_id)
+            self.who(&arrival.pairing_id)
         ));
         let artifact = &task["artifacts"][0];
         let provenance = artifact["metadata"][REPLY_EXT]["provenance"]
@@ -5431,24 +5567,53 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
             Some((request_type, project)) => self.say(format!(
                 "* Reply to request {} from {}: {} / {}, refused (the peer gets the uniform refusal).",
                 inert(&key.request_id),
-                inert(&key.pairing_id),
+                self.who(&key.pairing_id),
                 inert(request_type),
                 inert(project)
             )),
             // Nothing of an invalid request is shown, not even its ID.
             None => self.say(format!(
                 "* A request from {} was refused before your rules were consulted (the peer gets the uniform refusal).",
-                inert(&key.pairing_id)
+                self.who(&key.pairing_id)
             )),
         }
     }
 
     /// The reason is the agent's own text (a binding check or a bound); it is shown as
     /// inert text all the same, as it comes from the state file.
+    fn names(&mut self, peers: &[Peer]) {
+        if !self.contacts_known {
+            // Opening the inbox: who is in it, by name (Decision 015, 3).
+            let live: Vec<String> = peers
+                .iter()
+                .filter(|p| p.state != "revoked")
+                .map(|p| match (&p.name, p.state) {
+                    (Some(name), "awaiting-room") => {
+                        format!("{name} (waiting for them to confirm)")
+                    }
+                    (Some(name), _) => name.clone(),
+                    (None, _) => format!("{} (no name yet)", inert(&p.pairing_id)),
+                })
+                .collect();
+            if live.is_empty() {
+                self.say("No contacts yet. To add one, type:  invite");
+            } else {
+                self.say(format!("Your contacts: {}.", live.join(", ")));
+            }
+        }
+        self.contacts = peers.to_vec();
+        self.contacts_known = true;
+    }
+
+    fn joined(&mut self, pairing_id: &str) {
+        let who = self.who(pairing_id);
+        self.say(format!("* {who} confirmed. You are paired with {who}."));
+    }
+
     fn suspended(&mut self, pairing_id: &str, reason: &str) {
         self.say(format!(
             "* Pairing {} is suspended: {}. Nothing is sent to it or accepted from it any more. To use it again: revoke it, retire it, and pair again.",
-            inert(pairing_id),
+            self.who(pairing_id),
             inert(reason)
         ));
     }
@@ -5502,7 +5667,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
         self.say(format!(
             "* Request {} to {} is no longer tried, and whether it was sent is not known: {}",
             inert(request_id),
-            inert(pairing_id),
+            self.who(pairing_id),
             inert(why)
         ));
     }
@@ -5511,7 +5676,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
         self.say(format!(
             "* Request {} to {} was not sent: {}",
             inert(request_id),
-            inert(pairing_id),
+            self.who(pairing_id),
             inert(why)
         ));
     }
@@ -6921,8 +7086,18 @@ mod tests {
     }
     use crate::release::Review;
 
+    /// A console that knows one unnamed pairing, pairing-0001, as the owner loop would have
+    /// told it at the start (without the opening line).
     fn terminal(input: &'static str) -> Terminal<&'static [u8], Vec<u8>> {
-        Terminal::new(input.as_bytes(), Vec::new())
+        let mut t = Terminal::new(input.as_bytes(), Vec::new());
+        t.contacts = vec![Peer {
+            pairing_id: "pairing-0001".into(),
+            name: None,
+            user_id: "@bob:relay.test".into(),
+            state: "active",
+        }];
+        t.contacts_known = true;
+        t
     }
 
     fn printed(t: &Terminal<&'static [u8], Vec<u8>>) -> String {

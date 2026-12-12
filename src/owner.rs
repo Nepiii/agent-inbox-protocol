@@ -110,6 +110,16 @@ pub trait Channel: Outbox {
     ) -> impl Future<Output = Result<String, String>> {
         async { Err("this inbox cannot confirm acceptances".to_owned()) }
     }
+    /// Pairings whose peer joined their room since this was last called: the other side
+    /// confirmed (Decision 015, 3). A notice; nothing is decided by it.
+    fn joined(&mut self) -> Vec<String> {
+        Vec::new()
+    }
+    /// Gives a pairing the owner's own name for its contact (Decision 015, 3): local, never
+    /// sent.
+    fn name_pairing(&mut self, _pairing_id: &str, _name: &str) -> Result<(), String> {
+        Err("this inbox cannot name contacts".to_owned())
+    }
 }
 
 /// Why a request of this owner was not committed.
@@ -309,10 +319,17 @@ pub enum Command {
     EndGrant(String),
     /// Makes an invite valid for this many minutes (Decision 015, 1).
     Invite(u64),
-    /// Accepts an invite; the owner compared its code first.
-    Accept(Box<crate::pairing::Invite>),
-    /// Confirms an acceptance; the owner compared its code first.
-    Confirm(Box<crate::pairing::Acceptance>),
+    /// Accepts an invite; the owner compared its code first, and gave the contact this
+    /// name (Decision 015, 3).
+    Accept(Box<crate::pairing::Invite>, String),
+    /// Confirms an acceptance; the owner compared its code first, and gave the contact
+    /// this name.
+    Confirm(Box<crate::pairing::Acceptance>, String),
+    /// Gives a pairing the owner's own name for its contact, or changes it.
+    Rename {
+        pairing_id: String,
+        name: String,
+    },
     /// Ends [`Owner::run`].
     Stop,
 }
@@ -342,8 +359,11 @@ pub enum Outcome {
     /// A grant ended: what of it may still be delivered (G7).
     GrantEnded(GrantEnd),
     Invited(Box<crate::pairing::Invite>),
-    Accepted(String, Box<crate::pairing::Acceptance>),
-    Confirmed(String),
+    /// The pairing ID, the name it was given (`None` if naming it failed after the
+    /// pairing was made) and the acceptance to pass back.
+    Accepted(String, Option<String>, Box<crate::pairing::Acceptance>),
+    /// The pairing ID and the name it was given.
+    Confirmed(String, Option<String>),
 }
 
 /// One call of the agent harness, from the endpoint (agent requester section 6). It is
@@ -576,6 +596,11 @@ pub trait Console {
     fn refused(&mut self, _key: &ItemKey, _scope: Option<(&str, &str)>) {}
     /// Something the owner is told about the agent's use of its grants.
     fn agent_event(&mut self, _event: AgentEvent) {}
+    /// The pairings and the owner's names for them, at the start and after every command,
+    /// so that names are shown and resolved as they are now (Decision 015, 3).
+    fn names(&mut self, _peers: &[Peer]) {}
+    /// The other side of a pairing confirmed it: its peer joined the pairing's room.
+    fn joined(&mut self, _pairing_id: &str) {}
     /// A pairing is suspended: nothing is sent to it or accepted from it any more.
     /// `reason` is the agent's own text.
     fn suspended(&mut self, _pairing_id: &str, _reason: &str) {}
@@ -1189,6 +1214,7 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
             NotDelivered,
             Settled,
         }
+        console.names(&self.channel.peers());
         let line = self.line.clone();
         let mut held = self.desk.deadlines();
         let mut outcomes = self.desk.outcomes();
@@ -1376,6 +1402,7 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
                     // hand-overs that follow from it are made by `settle`, beside
                     // listening, on the next turn.
                     let outcome = self.execute(command).await;
+                    console.names(&self.channel.peers());
                     console.answer(outcome);
                 }
                 Woke::News(Err(_)) => listen_after = Some((self.clock)() + RELAY_PAUSE),
@@ -1467,6 +1494,12 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
                     for (pairing_id, reason) in self.channel.suspended() {
                         console.suspended(&pairing_id, &reason);
                     }
+                    // The pairings as they are now, then any whose other side has just
+                    // confirmed (Decision 015, 3: the person who accepted is told).
+                    console.names(&self.channel.peers());
+                    for pairing_id in self.channel.joined() {
+                        console.joined(&pairing_id);
+                    }
                     // What became of the owner's own questions is told before any
                     // answer to them: "Asked as" before the reply.
                     self.tell_asks(console);
@@ -1508,6 +1541,19 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
     }
 
     /// Carries out a command. Nothing here waits for the relay.
+    /// Why `name` cannot be given to a new pairing, checked before the pairing is made:
+    /// its grammar, or another contact has it. Nothing is done when it cannot.
+    fn name_refused(&self, name: &str) -> Option<String> {
+        if let Err(why) = crate::names::check(name) {
+            return Some(format!("{why}; nothing was done"));
+        }
+        self.channel
+            .peers()
+            .iter()
+            .any(|p| p.name.as_deref() == Some(name))
+            .then(|| format!("{name} is already the name of another contact; nothing was done"))
+    }
+
     async fn execute(&mut self, command: Command) -> Outcome {
         self.expire();
         let now = (self.clock)();
@@ -1620,14 +1666,36 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
                     Err(e) => Outcome::Failed(e),
                 }
             }
-            Command::Accept(invite) => match self.channel.accept(&invite).await {
-                Ok((pairing_id, acceptance)) => Outcome::Accepted(pairing_id, Box::new(acceptance)),
-                Err(e) => Outcome::Failed(e),
-            },
-            Command::Confirm(acceptance) => match self.channel.confirm(&acceptance).await {
-                Ok(pairing_id) => Outcome::Confirmed(pairing_id),
-                Err(e) => Outcome::Failed(e),
-            },
+            Command::Accept(invite, name) => {
+                if let Some(why) = self.name_refused(&name) {
+                    return Outcome::Failed(why);
+                }
+                match self.channel.accept(&invite).await {
+                    Ok((pairing_id, acceptance)) => {
+                        let named = self.channel.name_pairing(&pairing_id, &name).is_ok();
+                        Outcome::Accepted(pairing_id, named.then_some(name), Box::new(acceptance))
+                    }
+                    Err(e) => Outcome::Failed(e),
+                }
+            }
+            Command::Confirm(acceptance, name) => {
+                if let Some(why) = self.name_refused(&name) {
+                    return Outcome::Failed(why);
+                }
+                match self.channel.confirm(&acceptance).await {
+                    Ok(pairing_id) => {
+                        let named = self.channel.name_pairing(&pairing_id, &name).is_ok();
+                        Outcome::Confirmed(pairing_id, named.then_some(name))
+                    }
+                    Err(e) => Outcome::Failed(e),
+                }
+            }
+            Command::Rename { pairing_id, name } => {
+                match self.channel.name_pairing(&pairing_id, &name) {
+                    Ok(()) => Outcome::Done,
+                    Err(e) => Outcome::Failed(e),
+                }
+            }
             // Local: only a revoked pairing can be retired, so nothing is held for it.
             Command::Retire(pairing_id) => match self.channel.retire(&pairing_id) {
                 Ok(()) => Outcome::Done,

@@ -50,11 +50,11 @@ pub mod envelope;
 pub mod guided;
 pub mod inbox;
 pub mod lines;
-pub mod names;
 /// The seeded mutation generator of the parser tests (#49), shared with tests/.
 #[cfg(test)]
 #[path = "../tests/support/mutate.rs"]
 pub(crate) mod mutate;
+pub mod names;
 pub mod owner;
 pub(crate) mod ownerfile;
 pub mod pairfile;

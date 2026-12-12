@@ -871,6 +871,10 @@ pub struct Agent<T: Transport> {
     /// every pairing that is suspended when the store is opened, then each one that the
     /// agent suspends ([`crate::owner::Channel::suspended`]).
     suspensions: Vec<(String, String)>,
+    /// Pairings whose peer was seen joining their room since the owner was last told
+    /// ([`crate::owner::Channel::joined`]): for the person who accepted, the other side has
+    /// confirmed (Decision 015, 3). A notice only: nothing is decided by it.
+    joined: Vec<String>,
     /// Requests owed an `unsupported` answer, staged for the owner (see [`Staged`]).
     staged: Arc<Mutex<Staged>>,
     /// How long one [`crate::owner::Channel::wait`] asks the relay to wait for news.
@@ -1024,6 +1028,7 @@ impl<T: Transport> Agent<T> {
             outgoing,
             arrived: Vec::new(),
             suspensions,
+            joined: Vec::new(),
             staged: Arc::default(),
             wait_ms: Arc::new(AtomicU32::new(30_000)),
             refused_outgoing: AtomicUsize::new(0),
@@ -1863,6 +1868,9 @@ impl<T: Transport> Agent<T> {
                 "already paired with this user",
             ));
         }
+        // The side that accepted makes the room and starts active: it waits to see the
+        // other side join.
+        let awaiting_peer = state == PairingState::Active;
         self.state.counter += 1;
         let id = format!("pairing-{:04}", self.state.counter);
         self.state.pairings.insert(
@@ -1876,6 +1884,7 @@ impl<T: Transport> Agent<T> {
                 shared_session: None,
                 key_share_open: false,
                 name: None,
+                awaiting_peer,
             },
         );
         self.save()?;
@@ -2658,6 +2667,16 @@ impl<T: Transport> Agent<T> {
         );
         if present && member != self.user_id.as_str() && member != pairing.pin.user_id {
             self.suspend(pairing_id, "a third member appeared in the pairing room")?;
+        } else if pairing.awaiting_peer
+            && member == pairing.pin.user_id
+            && event["content"]["membership"].as_str() == Some("join")
+        {
+            // Told once: the mark is cleared and written before the owner hears of it.
+            if let Some(pairing) = self.state.pairings.get_mut(pairing_id) {
+                pairing.awaiting_peer = false;
+            }
+            self.write_state()?;
+            self.joined.push(pairing_id.to_owned());
         }
         Ok(())
     }
@@ -3077,6 +3096,10 @@ impl<T: Transport> crate::owner::Channel for Agent<T> {
             .map_err(|e| e.to_string())
     }
 
+    fn name_pairing(&mut self, pairing_id: &str, name: &str) -> Result<(), String> {
+        Agent::name_pairing(self, pairing_id, name).map_err(|e| e.to_string())
+    }
+
     fn line(&self) -> RelayLine<T> {
         Agent::line(self)
     }
@@ -3211,6 +3234,10 @@ impl<T: Transport> crate::owner::Channel for Agent<T> {
 
     fn suspended(&mut self) -> Vec<(String, String)> {
         std::mem::take(&mut self.suspensions)
+    }
+
+    fn joined(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.joined)
     }
 
     fn arrived(&mut self) -> Vec<crate::owner::Arrival> {
