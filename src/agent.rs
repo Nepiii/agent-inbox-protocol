@@ -105,6 +105,9 @@ pub enum AgentError {
     PairingNotActive,
     #[error("only a revoked pairing can be retired")]
     PairingNotRevoked,
+    /// A contact's name was refused (Decision 015, 3): the text says why.
+    #[error("{0}")]
+    Name(String),
     #[error("the relay requires the account password to publish this agent's identity")]
     SetupAuthRequired,
     #[error("the agent stopped after a failed write of its state; reopen it")]
@@ -868,6 +871,13 @@ pub struct Agent<T: Transport> {
     /// every pairing that is suspended when the store is opened, then each one that the
     /// agent suspends ([`crate::owner::Channel::suspended`]).
     suspensions: Vec<(String, String)>,
+    /// Pairings whose pinned account was seen joining their room in the batch being taken
+    /// in; settled once the batch is over ([`Agent::settle_joins`]).
+    join_seen: Vec<String>,
+    /// Pairings whose pinned account joined their room since the owner was last told
+    /// ([`crate::owner::Channel::joined`]), each still active when the batch ended. A
+    /// notice only: nothing is decided by it (Decision 015, 3).
+    joined: Vec<String>,
     /// Requests owed an `unsupported` answer, staged for the owner (see [`Staged`]).
     staged: Arc<Mutex<Staged>>,
     /// How long one [`crate::owner::Channel::wait`] asks the relay to wait for news.
@@ -1021,6 +1031,8 @@ impl<T: Transport> Agent<T> {
             outgoing,
             arrived: Vec::new(),
             suspensions,
+            join_seen: Vec::new(),
+            joined: Vec::new(),
             staged: Arc::default(),
             wait_ms: Arc::new(AtomicU32::new(30_000)),
             refused_outgoing: AtomicUsize::new(0),
@@ -1799,6 +1811,68 @@ impl<T: Transport> Agent<T> {
     /// Reopened, the state is the old one (still revoked, with its marks) when the write
     /// failed before replacing the file, and may be the new one (retired) when it failed
     /// after, syncing the directory; never a mix, and in both the room stays refused.
+    /// Gives a pairing the owner's own name for its contact, or changes it (Decision 015,
+    /// 3). The name follows [`crate::names::check`] and must not be the name of another
+    /// pairing this agent keeps; it is stored with the pairing, locally, and never sent.
+    /// Nothing else about the pairing changes.
+    pub fn name_pairing(&mut self, pairing_id: &str, name: &str) -> Result<(), AgentError> {
+        crate::names::check(name).map_err(|why| AgentError::Name(why.into()))?;
+        if self
+            .state
+            .pairings
+            .values()
+            .any(|p| p.id != pairing_id && p.name.as_deref() == Some(name))
+        {
+            return Err(AgentError::Name(format!(
+                "{name} is already the name of another contact"
+            )));
+        }
+        if self.halted.load(Ordering::Relaxed) {
+            return Err(AgentError::Halted);
+        }
+        let Some(pairing) = self.state.pairings.get_mut(pairing_id) else {
+            return Err(AgentError::Name("no such pairing".into()));
+        };
+        let before = pairing.name.replace(name.to_owned());
+        // As every state write: if it fails, the agent stops (save). The name it tried is
+        // taken back out of memory at once, so that it is never shown, resolved or written
+        // by a later write of this session: the owner was told it failed. What the file
+        // holds (the write may have got as far as replacing it) is what the inbox has when
+        // it is opened again.
+        if let Err(e) = self.save() {
+            if let Some(pairing) = self.state.pairings.get_mut(pairing_id) {
+                pairing.name = before;
+            }
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// After a batch was taken in: each pairing whose pinned account was seen joining its
+    /// room is told to the owner only if it still waits for its peer and is active now,
+    /// after the whole batch (a pairing the batch suspended, or one suspended or revoked
+    /// before, is not). Its mark is cleared with a state write first; if that write fails,
+    /// the agent stops (save) and nothing is told.
+    fn settle_joins(&mut self) {
+        for pairing_id in std::mem::take(&mut self.join_seen) {
+            let Some(pairing) = self.state.pairings.get_mut(&pairing_id) else {
+                continue;
+            };
+            if !pairing.awaiting_peer || pairing.state != PairingState::Active {
+                continue;
+            }
+            pairing.awaiting_peer = false;
+            if self.save().is_err() {
+                // Not told; the mark stays, so that no later write records it as told.
+                if let Some(pairing) = self.state.pairings.get_mut(&pairing_id) {
+                    pairing.awaiting_peer = true;
+                }
+                return;
+            }
+            self.joined.push(pairing_id);
+        }
+    }
+
     pub fn retire(&mut self, pairing_id: &str) -> Result<(), AgentError> {
         if self.halted.load(Ordering::Relaxed) {
             return Err(AgentError::Halted);
@@ -1831,6 +1905,9 @@ impl<T: Transport> Agent<T> {
                 "already paired with this user",
             ));
         }
+        // The side that accepted makes the room and starts active: it waits to see the
+        // other side join.
+        let awaiting_peer = state == PairingState::Active;
         self.state.counter += 1;
         let id = format!("pairing-{:04}", self.state.counter);
         self.state.pairings.insert(
@@ -1843,6 +1920,8 @@ impl<T: Transport> Agent<T> {
                 replay_marks: BTreeMap::new(),
                 shared_session: None,
                 key_share_open: false,
+                name: None,
+                awaiting_peer,
             },
         );
         self.save()?;
@@ -2426,6 +2505,13 @@ impl<T: Transport> Agent<T> {
         let _ = self.flush_outgoing().await;
         let news = self.sync_wait(timeout_ms).await?;
         let received = self.sync_apply(news).await;
+        // As for the owner's taking in: joins told only for pairings still active after
+        // the whole batch.
+        if received.is_ok() {
+            self.settle_joins();
+        } else {
+            self.join_seen.clear();
+        }
         // Without an owner, `unsupported` is answered here, after taking in, each under
         // the deadline it got when its request was seen: one that cannot be handed over
         // before that is not answered. A failure for one does not stop the others, and
@@ -2625,6 +2711,15 @@ impl<T: Transport> Agent<T> {
         );
         if present && member != self.user_id.as_str() && member != pairing.pin.user_id {
             self.suspend(pairing_id, "a third member appeared in the pairing room")?;
+        } else if pairing.awaiting_peer
+            && member == pairing.pin.user_id
+            && event["content"]["membership"].as_str() == Some("join")
+            && !self.join_seen.iter().any(|p| p == pairing_id)
+        {
+            // Only noted here: whether the owner is told is settled after the whole batch,
+            // from the pairing's state then (a third member in the same batch, before or
+            // after this, suspends it and nothing is told).
+            self.join_seen.push(pairing_id.to_owned());
         }
         Ok(())
     }
@@ -3044,6 +3139,10 @@ impl<T: Transport> crate::owner::Channel for Agent<T> {
             .map_err(|e| e.to_string())
     }
 
+    fn name_pairing(&mut self, pairing_id: &str, name: &str) -> Result<(), String> {
+        Agent::name_pairing(self, pairing_id, name).map_err(|e| e.to_string())
+    }
+
     fn line(&self) -> RelayLine<T> {
         Agent::line(self)
     }
@@ -3053,6 +3152,13 @@ impl<T: Transport> crate::owner::Channel for Agent<T> {
         // A pairing that was halted by this news loses its stored ciphertext now, in
         // the same call, whatever else went wrong.
         let _ = self.prune_outgoing().await;
+        // Joins seen in the batch, told only for pairings still active after all of it; a
+        // batch that failed tells none.
+        if applied.is_ok() {
+            self.settle_joins();
+        } else {
+            self.join_seen.clear();
+        }
         let received = applied.map_err(|e| e.to_string())?;
         let mut requests = Vec::new();
         for item in received {
@@ -3180,6 +3286,10 @@ impl<T: Transport> crate::owner::Channel for Agent<T> {
         std::mem::take(&mut self.suspensions)
     }
 
+    fn joined(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.joined)
+    }
+
     fn arrived(&mut self) -> Vec<crate::owner::Arrival> {
         std::mem::take(&mut self.arrived)
             .into_iter()
@@ -3204,6 +3314,7 @@ impl<T: Transport> crate::owner::Channel for Agent<T> {
             .values()
             .map(|p| crate::owner::Peer {
                 pairing_id: p.id.clone(),
+                name: p.name.clone(),
                 user_id: p.pin.user_id.clone(),
                 state: match p.state {
                     PairingState::Active => "active",
@@ -3364,6 +3475,8 @@ fn crypto_err(e: impl std::fmt::Display) -> AgentError {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PairingRecord {
     pub pairing_id: String,
+    /// The owner's own name for the contact, if it has one (Decision 015, 3).
+    pub name: Option<String>,
     pub user_id: String,
     /// `active`, `awaiting-room`, `suspended` or `revoked`.
     pub state: &'static str,
@@ -3389,6 +3502,7 @@ pub fn read_pairings(dir: &Path) -> Result<Vec<PairingRecord>, AgentError> {
             };
             PairingRecord {
                 pairing_id: p.id.clone(),
+                name: p.name.clone(),
                 user_id: p.pin.user_id.clone(),
                 state,
                 reason,

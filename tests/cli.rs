@@ -196,7 +196,7 @@ async fn two_owners_pair_ask_and_approve_through_the_program() {
 
         // 1. An authorised project question.
         let lines = format!(
-            "ask {pa} fact.lookup example-garden-app 30\nWhat deadline did we agree for the seed order?\n"
+            "ask {pa} --type fact.lookup --project example-garden-app --minutes 30\nWhat deadline did we agree for the seed order?\n"
         );
         keys_a.write_all(lines.as_bytes()).await.unwrap();
         let first = screen_a.asked(0, 30).await;
@@ -207,7 +207,7 @@ async fn two_owners_pair_ask_and_approve_through_the_program() {
 
         // 2. A billing question: held for Bob, who is told only that something waits.
         let lines = format!(
-            "ask {pa} billing.question example-garden-app 30\nWhat is the invoice amount for the seed order?\n"
+            "ask {pa} --type billing.question --project example-garden-app --minutes 30\nWhat is the invoice amount for the seed order?\n"
         );
         keys_a.write_all(lines.as_bytes()).await.unwrap();
         let second = screen_a.asked(1, 30).await;
@@ -281,7 +281,7 @@ async fn two_owners_pair_ask_and_approve_through_the_program() {
 
         // 3. A denied activity query: the uniform refusal, no fact.
         let lines = format!(
-            "ask {pa} activity.query example-garden-app 30\nWhat did the owner work on for the seed order?\n"
+            "ask {pa} --type activity.query --project example-garden-app --minutes 30\nWhat did the owner work on for the seed order?\n"
         );
         keys_a.write_all(lines.as_bytes()).await.unwrap();
         let third = screen_a.asked(2, 30).await;
@@ -909,7 +909,7 @@ async fn an_inbox_from_an_existing_account_pairs_and_answers() {
         // Alice's agent joins the pairing room on its first rounds with the relay.
         tokio::time::sleep(Duration::from_secs(3)).await;
         let lines = format!(
-            "ask {pa} fact.lookup example-garden-app 30\nWhat deadline did we agree for the seed order?\n"
+            "ask {pa} --type fact.lookup --project example-garden-app --minutes 30\nWhat deadline did we agree for the seed order?\n"
         );
         keys_a.write_all(lines.as_bytes()).await.unwrap();
         let asked = screen_a.asked(0, 30).await;
