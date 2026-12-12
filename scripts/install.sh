@@ -140,11 +140,24 @@ trusted_folder() {
     esac
     case "$mode" in
         ??????????+*)
+            # An access-control list: only on macOS, read successfully, holding at least one
+            # entry, every one a recognised deny record (" 0: group:everyone deny delete"). A
+            # failed read, an empty or unrecognised listing, and any grant all refuse.
             [ "$system" = Darwin ] || return 1
             # shellcheck disable=SC2012
-            ls -lde "$1" | tail -n +2 | while IFS= read -r entry; do
-                case "$entry" in *' deny '*) ;; *) echo grant ;; esac
-            done | grep -q grant && return 1
+            acl=$(ls -lde "$1") || return 1
+            printf '%s\n' "$acl" | {
+                IFS= read -r _ || exit 1
+                entries=0
+                while IFS= read -r entry; do
+                    case "$entry" in
+                        *' allow '* | *' allow') exit 1 ;;
+                        ' '*[0-9]': '?*' deny '?*) entries=$((entries + 1)) ;;
+                        *) exit 1 ;;
+                    esac
+                done
+                [ "$entries" -gt 0 ]
+            } || return 1
             ;;
     esac
     return 0

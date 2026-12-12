@@ -377,6 +377,37 @@ class Refuses(unittest.TestCase):
         self.assertFalse(c.log.exists())
         self.assertEqual(sorted(p.name for p in c.home.iterdir()), [".zprofile"])
 
+    def acl(self, kind):
+        """A macOS run whose home folder ls reports with an access-control list (a fake ls: real
+        ACLs cannot be made here); kind picks what 'ls -lde' then shows."""
+        c = Case("macos-arm64")
+        real = os.path.realpath(shutil.which("ls"))
+        write_exec(c.bin / "ls", "#!/bin/sh\n"
+                   "if [ \"$2\" = \"$FAKE_ACL_PATH\" ]; then case \"$1\" in\n"
+                   " -ldn) %s -ldn \"$2\" | sed 's/^\\([^ ]*\\)/\\1+/'; exit 0;;\n"
+                   " -lde) case \"$FAKE_ACL\" in fail) exit 1;; esac\n"
+                   "  %s -ld \"$2\" | sed 's/^\\([^ ]*\\)/\\1+/'\n"
+                   "  case \"$FAKE_ACL\" in deny) echo ' 0: group:everyone deny delete';;\n"
+                   "   allow) echo ' 0: group:staff allow add_file,delete_child';;\n"
+                   "   mixed) echo ' 0: group:everyone deny delete'; echo ' 1: user:other allow write';;\n"
+                   "   malformed) echo 'something else';; esac; exit 0;;\n"
+                   " esac; fi\nexec %s \"$@\"\n" % (real, real, real))
+        r = c.run(env_extra={"FAKE_ACL_PATH": os.path.realpath(c.home), "FAKE_ACL": kind})
+        return c, r
+
+    def test_a_deny_only_acl_on_an_ancestor_is_fine(self):
+        c, r = self.acl("deny")
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_acls_that_grant_or_cannot_be_read_refuse(self):
+        for kind in ("allow", "mixed", "malformed", "empty", "fail"):
+            with self.subTest(kind=kind):
+                c, r = self.acl(kind)
+                self.assertEqual(r.returncode, 1, r.stdout)
+                self.assertTrue(r.stderr.rstrip().endswith("[staging]"), r.stderr)
+                self.assertFalse(c.ran_program())
+                self.assertFalse(c.log.exists())
+
     def test_an_unsafe_tmpdir_is_not_used(self):
         """TMPDIR set to a private folder under a folder anyone may write to: the installer never
         uses TMPDIR, so it installs from its own folder in the home folder, and leaves TMPDIR empty."""
