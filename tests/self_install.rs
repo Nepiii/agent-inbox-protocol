@@ -805,7 +805,7 @@ fn the_real_program_installs_under_a_trusted_parent() {
     );
     assert_eq!(mode(&dest.join("agent-inbox")), 0o700);
     assert_eq!(mode(&dest.join("THIRD-PARTY-NOTICES")), 0o600);
-    assert_eq!(leftovers(&parent), [unique.clone()]);
+    assert_eq!(leftovers(&parent), std::slice::from_ref(&unique));
 
     // Again onto it: refused, and the install is as it was.
     let (code, stdout, stderr) = run(&dest, &good_program, &good_notices);
@@ -815,14 +815,14 @@ fn the_real_program_installs_under_a_trusted_parent() {
         "{stderr}"
     );
     assert_eq!(std::fs::read(dest.join("agent-inbox")).unwrap(), program);
-    assert_eq!(leftovers(&parent), [unique.clone()]);
+    assert_eq!(leftovers(&parent), std::slice::from_ref(&unique));
 
     // A digest that is not the bytes': refused, nothing made.
     let other = parent.join(format!("{unique}-digest"));
     let (code, _, stderr) = run(&other, &good_program, &hex(sha(b"other notices")));
     assert_eq!(code, Some(1), "{stderr}");
     assert!(stderr.trim_end().ends_with("[member-digest]"), "{stderr}");
-    assert_eq!(leftovers(&parent), [unique.clone()]);
+    assert_eq!(leftovers(&parent), std::slice::from_ref(&unique));
 
     // macOS: an entry that allows someone else on the staged folder, its mode still 700.
     #[cfg(target_os = "macos")]
@@ -836,7 +836,7 @@ fn the_real_program_installs_under_a_trusted_parent() {
         let (code, _, stderr) = run(&other, &good_program, &good_notices);
         assert_eq!(code, Some(1), "{stderr}");
         assert!(stderr.trim_end().ends_with("[not-staged]"), "{stderr}");
-        assert_eq!(leftovers(&parent), [unique.clone()]);
+        assert_eq!(leftovers(&parent), std::slice::from_ref(&unique));
     }
 
     std::fs::remove_dir_all(&dest).unwrap();
