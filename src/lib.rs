@@ -54,6 +54,7 @@ pub mod lines;
 #[cfg(test)]
 #[path = "../tests/support/mutate.rs"]
 pub(crate) mod mutate;
+pub mod names;
 pub mod owner;
 pub(crate) mod ownerfile;
 pub mod pairfile;

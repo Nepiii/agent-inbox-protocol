@@ -1621,6 +1621,7 @@ mod tests {
     fn pairing(id: &str, user: &str, state: &'static str) -> PairingRecord {
         PairingRecord {
             pairing_id: id.into(),
+            name: None,
             user_id: user.into(),
             state,
             reason: None,

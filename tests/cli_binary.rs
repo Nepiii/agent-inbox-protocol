@@ -405,7 +405,12 @@ fn the_built_program_pairs_asks_holds_and_releases_only_what_was_approved() {
     // 5. Revocation: at once, and a question on the revoked pairing is not sent.
     a.type_line("revoke pairing-0001");
     a.type_line("peers");
-    at = a.wait_for(at, "pairing-0001: @bob:relay.test (revoked)").1;
+    at = a
+        .wait_for(
+            at,
+            "pairing-0001: no name yet (rename pairing-0001 <name>), @bob:relay.test (revoked)",
+        )
+        .1;
     a.type_line("ask pairing-0001 fact.lookup example-garden-app");
     a.wait_for(at, "Your question (one line):");
     a.type_line("When is the seed order due?");
@@ -2217,19 +2222,28 @@ fn two_sessions_pair_by_pasted_blocks_and_ask() {
     b.type_raw("y\u{4}");
     bt = b.wait_for(bt, "Nothing was done: no answer was typed").1;
     assert!(!b.text().contains("Accepted as"), "{}", b.text());
-    // Again, and this time the y is typed.
+    // Again, and this time the y is typed. Then Bob names the contact (Decision 015,
+    // 3): a malformed name and the reserved form are refused and asked again.
     b.type_line("accept");
     bt = b.wait_for(bt, "Paste the block you were sent").1;
     paste(&mut b, &invite);
     bt = b.wait_for(bt, "Is it the same, every digit?").1;
     b.type_line("y");
+    bt = b.wait_for(bt, "What do you call this contact?").1;
+    b.type_line("Alice Smith");
+    bt = b.wait_for(bt, "A name starts with a lowercase letter").1;
+    b.type_line("pairing-0007");
+    bt = b.wait_for(bt, "is how a contact without a name is shown").1;
+    b.type_line("alice");
     let (acceptance, acceptance_code, next) = block_and_code(&b, bt, "AIP1-ACCEPTANCE");
     bt = next;
     assert!(
-        b.text().contains("Accepted as pairing-0001."),
+        b.text()
+            .contains("You named this contact alice. Not paired yet: one more exchange."),
         "{}",
         b.text()
     );
+    assert!(b.text().contains("Send alice this block"), "{}", b.text());
 
     // Alice confirms with the second code.
     a.type_line("confirm");
@@ -2239,21 +2253,42 @@ fn two_sessions_pair_by_pasted_blocks_and_ask() {
     assert!(a.text().contains("a second code"), "{}", a.text());
     assert!(a.text().contains(&acceptance_code), "{}", a.text());
     a.type_line("y");
-    at = a.wait_for(at, "Paired: pairing-0001.").1;
+    at = a.wait_for(at, "What do you call this contact?").1;
+    a.type_line("bob");
+    at = a.wait_for(at, "Paired with bob.").1;
+    // Bob, who accepted, is told once Alice's side has confirmed; Alice is not told that
+    // Bob "confirmed" (he accepted; she confirmed).
+    b.wait_for(
+        bt,
+        "* alice's inbox joined the pairing. You are paired with alice.",
+    );
 
-    // The same sessions: Alice asks and gets Bob's answer.
+    // The same sessions: Alice asks by name and gets Bob's answer, shown by name.
     at = until_active(&mut a, at, false);
-    a.type_line("ask pairing-0001 fact.lookup example-garden-app");
+    a.type_line("ask carol fact.lookup example-garden-app");
+    at = a.wait_for(at, "No contact is called carol").1;
+    a.type_line("ask bob fact.lookup example-garden-app");
     a.wait_for(at, "Your question (one line):");
     a.type_line("When is the seed order due?");
     let (_, next) = a.wait_for(at, "Asked as ");
-    a.wait_for(next, "from pairing-0001: answer");
-    let _ = bt;
+    at = a.wait_for(next, "from bob: answer").1;
+    assert!(!a.text().contains("* bob's inbox joined"), "{}", a.text());
+    // A rename changes only the name: the pairing ID still works, the new name too.
+    a.type_line("rename bob robert");
+    a.type_line("peers");
+    a.wait_for(at, "pairing-0001: robert,");
 
     for r in [&mut a, &mut b] {
         r.type_line("quit");
         r.wait_for(0, "Your inbox is closed.");
     }
+    // Reopened, an inbox says who is in it, by name.
+    let mut again = alice.run();
+    again.wait_for(0, "Your contacts: robert.");
+    again.type_line("quit");
+    again.wait_for(0, "Your inbox is closed.");
+    let _ = bt;
+
     relay.stop();
 }
 
@@ -2307,5 +2342,63 @@ fn a_session_stopped_during_pairing_puts_the_terminal_back() {
     }
     a.type_line("quit");
     a.wait_for(0, "Your inbox is closed.");
+    relay.stop();
+}
+
+/// Decision 015, 3: a name that cannot be written stops the inbox, as any failed write of its
+/// state does; no later name is taken in that session, and the inbox opened again has the
+/// mapping its file has (here: no name).
+#[test]
+fn a_name_that_cannot_be_saved_stops_the_inbox() {
+    use std::os::unix::fs::PermissionsExt;
+    if unsafe { libc::geteuid() } == 0 {
+        return; // root writes through a read-only folder
+    }
+    let root = scratch("cli-name-write");
+    let relay = DevRelay::start(&format!("t-{}-namewrite", std::process::id()));
+    let (alice, bob) = (Owner::new(&root, "alice"), Owner::new(&root, "bob"));
+    for (owner, name) in [(&alice, "alice"), (&bob, "bob")] {
+        owner.once(&["init", "--relay", &relay.url, "--user", name], "");
+    }
+    pair_by_code(&alice, &bob);
+    let mut a = alice.run();
+    let mut at = a.wait_for(0, "agent-inbox is running.").1;
+    // The inbox's folder can no longer be written: the next state write fails.
+    let mode = std::fs::metadata(&alice.dir).unwrap().permissions().mode();
+    std::fs::set_permissions(&alice.dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+    a.type_line("rename pairing-0001 sam");
+    at = a.wait_for(at, "Not done:").1;
+    a.type_line("rename pairing-0001 ann");
+    at = a
+        .wait_for(at, "the agent stopped after a failed write of its state")
+        .1;
+    std::fs::set_permissions(&alice.dir, std::fs::Permissions::from_mode(mode)).unwrap();
+    a.type_line("rename pairing-0001 ann");
+    at = a
+        .wait_for(at, "the agent stopped after a failed write of its state")
+        .1;
+    // In the same session, with the folder writable again: the name whose save failed is
+    // neither shown nor taken, and a later write does not record it.
+    a.type_line("peers");
+    at = a.wait_for(at, "pairing-0001: no name yet").1;
+    a.type_line("revoke sam");
+    at = a.wait_for(at, "No contact is called sam").1;
+    a.type_line("revoke pairing-0001");
+    a.type_line("peers");
+    a.wait_for(at, "(revoked)");
+    a.type_line("quit");
+    a.wait_for(0, "Your inbox is closed.");
+    let state = std::fs::read_to_string(alice.dir.join("state.json")).unwrap();
+    assert!(
+        !state.contains("\"sam\""),
+        "the failed name was written: {state}"
+    );
+    // Opened again: the file's mapping, which never got a name.
+    let mut again = alice.run();
+    let ot = again.wait_for(0, "agent-inbox is running.").1;
+    again.type_line("peers");
+    again.wait_for(ot, "pairing-0001: no name yet");
+    again.type_line("quit");
+    again.wait_for(0, "Your inbox is closed.");
     relay.stop();
 }
