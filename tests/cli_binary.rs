@@ -2374,12 +2374,30 @@ fn a_name_that_cannot_be_saved_stops_the_inbox() {
         .1;
     std::fs::set_permissions(&alice.dir, std::fs::Permissions::from_mode(mode)).unwrap();
     a.type_line("rename pairing-0001 ann");
-    a.wait_for(at, "the agent stopped after a failed write of its state");
+    at = a
+        .wait_for(at, "the agent stopped after a failed write of its state")
+        .1;
+    // In the same session, with the folder writable again: the name whose save failed is
+    // neither shown nor taken, and a later write does not record it.
+    a.type_line("peers");
+    at = a.wait_for(at, "pairing-0001: no name yet").1;
+    a.type_line("revoke sam");
+    at = a.wait_for(at, "No contact is called sam").1;
+    a.type_line("revoke pairing-0001");
+    a.type_line("peers");
+    a.wait_for(at, "(revoked)");
     a.type_line("quit");
     a.wait_for(0, "Your inbox is closed.");
+    let state = std::fs::read_to_string(alice.dir.join("state.json")).unwrap();
+    assert!(
+        !state.contains("\"sam\""),
+        "the failed name was written: {state}"
+    );
     // Opened again: the file's mapping, which never got a name.
     let mut again = alice.run();
-    again.wait_for(0, "Your contacts: pairing-0001 (no name yet).");
+    let ot = again.wait_for(0, "agent-inbox is running.").1;
+    again.type_line("peers");
+    again.wait_for(ot, "pairing-0001: no name yet");
     again.type_line("quit");
     again.wait_for(0, "Your inbox is closed.");
     relay.stop();

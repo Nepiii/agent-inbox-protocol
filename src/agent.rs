@@ -1833,11 +1833,19 @@ impl<T: Transport> Agent<T> {
         let Some(pairing) = self.state.pairings.get_mut(pairing_id) else {
             return Err(AgentError::Name("no such pairing".into()));
         };
-        pairing.name = Some(name.to_owned());
-        // As every state write: if it fails, what is in memory may be ahead of what is on
-        // disk, so the agent stops (save), and nothing more is done with either mapping
-        // until the inbox is opened again from its file.
-        self.save()
+        let before = pairing.name.replace(name.to_owned());
+        // As every state write: if it fails, the agent stops (save). The name it tried is
+        // taken back out of memory at once, so that it is never shown, resolved or written
+        // by a later write of this session: the owner was told it failed. What the file
+        // holds (the write may have got as far as replacing it) is what the inbox has when
+        // it is opened again.
+        if let Err(e) = self.save() {
+            if let Some(pairing) = self.state.pairings.get_mut(pairing_id) {
+                pairing.name = before;
+            }
+            return Err(e);
+        }
+        Ok(())
     }
 
     /// After a batch was taken in: each pairing whose pinned account was seen joining its
@@ -1855,6 +1863,10 @@ impl<T: Transport> Agent<T> {
             }
             pairing.awaiting_peer = false;
             if self.save().is_err() {
+                // Not told; the mark stays, so that no later write records it as told.
+                if let Some(pairing) = self.state.pairings.get_mut(&pairing_id) {
+                    pairing.awaiting_peer = true;
+                }
                 return;
             }
             self.joined.push(pairing_id);
