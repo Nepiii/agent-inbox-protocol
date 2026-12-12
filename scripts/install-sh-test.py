@@ -55,6 +55,9 @@ def tar_bytes(entries):
             if kind == "link":
                 info.type, info.linkname = tarfile.SYMTYPE, "/etc/passwd"
                 t.addfile(info)
+            elif kind == "hardlink":
+                info.type, info.linkname = tarfile.LNKTYPE, "agent-inbox"
+                t.addfile(info)
             elif kind == "dir":
                 info.type = tarfile.DIRTYPE
                 t.addfile(info)
@@ -105,8 +108,10 @@ class Case:
                    "while [ $# -gt 0 ]; do case \"$1\" in -o) out=$2; shift 2;; --proto|--proto-redir) shift 2;;"
                    " -*) shift;; *) url=$1; shift;; esac; done\n"
                    "f=\"$FIX/${url##*/}\"; [ -f \"$f\" ] || exit 22; cp \"$f\" \"$out\"\n")
+        # A github.com credential only when GH_COM is 1 (other hosts' credentials do not count).
         write_exec(self.bin / "gh", "#!/bin/sh\necho \"$*\" >> \"$GH_LOG\"\n"
-                   "case \"$1 $2\" in 'auth status') exit $GH_AUTH;; 'attestation verify') exit $GH_ATTEST;; esac\nexit 9\n")
+                   "case \"$*\" in 'auth token --hostname github.com') [ \"$GH_COM\" = 1 ] || exit 1; echo SYNTHETIC-TOKEN; exit 0;;"
+                   " 'attestation verify '*) exit $GH_ATTEST;; esac\nexit 9\n")
         self.sys = self.root / "sys"
         self.sys.mkdir(mode=0o700)
         for tool in TOOLS:
@@ -118,14 +123,15 @@ class Case:
         system, machine = PLATFORMS[platform]
         write_exec(self.bin / "uname", f"#!/bin/sh\ncase \"$1\" in -s) echo {system};; -m) echo {machine};; esac\n")
 
-    def run(self, *args, gh=None, self_install="ok", script=None):
-        """gh: None (not installed), 'out' (installed, not signed in), 'ok' or 'fail' (signed in)."""
+    def run(self, *args, gh=None, self_install="ok", script=None, env_extra=None):
+        """gh: None (not installed), 'other' (signed in to another host only), or, signed in to
+        github.com, 'ok' (the attestation verifies) or 'fail' (it does not, or cannot complete)."""
         if gh is None:
             (self.bin / "gh").unlink(missing_ok=True)
         env = {"PATH": f"{self.bin}:{self.sys}", "HOME": str(self.home), "TMPDIR": str(self.tmp),
                "FIX": str(self.fix), "RAN": str(self.ran), "CURL_LOG": str(self.log), "GH_LOG": str(self.ghlog),
-               "GH_AUTH": "1" if gh == "out" else "0", "GH_ATTEST": "0" if gh == "ok" else "1",
-               "FAKE_SELF": self_install, "LC_ALL": "C.UTF-8"}
+               "GH_COM": "1" if gh in ("ok", "fail") else "0", "GH_ATTEST": "0" if gh == "ok" else "1",
+               "FAKE_SELF": self_install, "LC_ALL": "C.UTF-8", **(env_extra or {})}
         sh = str(self.sys / "sh")
         argv = [sh, str(self.installer), *args] if script is None else [sh, "-c", script]
         return subprocess.run(argv, env=env, capture_output=True, text=True, cwd=self.root, timeout=60)
@@ -156,7 +162,7 @@ class Installs(unittest.TestCase):
         self.assertEqual(r.stdout.splitlines(), [
             "Agent Inbox 9.8.7 for Linux (x86_64)",
             "Downloaded. Checking it…",
-            f"Matches the SHA-256 this installer pins for {TAG}. (Build provenance not checked: no signed-in GitHub CLI.)",
+            f"Matches the SHA-256 this installer pins for {TAG}. (Build provenance not checked: no GitHub CLI signed in to github.com.)",
             "Installed.",
             "Next, in this window:  agent-inbox setup",
             "Another day, in a new window, this one line opens your inbox:",
@@ -181,19 +187,28 @@ class Installs(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn(f"Built by the project's release workflow from commit {COMMIT}, and matches the SHA-256 "
                       "this installer pins.", r.stdout.splitlines())
-        verify = [line for line in c.ghlog.read_text().splitlines() if line.startswith("attestation verify")]
+        calls = c.ghlog.read_text().splitlines()
+        self.assertEqual(calls[0], "auth token --hostname github.com")
+        verify = [line for line in calls if line.startswith("attestation verify")]
         self.assertEqual(len(verify), 1)
-        for part in ("--repo Nepiii/agent-inbox-protocol",
+        self.assertNotIn("SYNTHETIC-TOKEN", r.stdout + r.stderr)
+        for part in ("--hostname github.com", "--repo Nepiii/agent-inbox-protocol",
                      f"--cert-identity https://github.com/Nepiii/agent-inbox-protocol/.github/workflows/release.yml@refs/tags/{TAG}",
                      f"--source-ref refs/tags/{TAG}", f"--source-digest {COMMIT}", "--deny-self-hosted-runners"):
             self.assertIn(part, verify[0])
 
-    def test_with_the_github_cli_not_signed_in(self):
+    def test_with_the_github_cli_signed_in_to_another_host_only(self):
         c = Case()
-        r = c.run(gh="out")
+        r = c.run(gh="other")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("Build provenance not checked", r.stdout)
-        self.assertNotIn("attestation", c.ghlog.read_text())
+        self.assertIn("(Build provenance not checked: no GitHub CLI signed in to github.com.)", r.stdout)
+        self.assertEqual(c.ghlog.read_text().splitlines(), ["auth token --hostname github.com"])
+
+    def test_tars_ambient_options_are_ignored(self):
+        c = Case()
+        r = c.run(env_extra={"TAR_OPTIONS": "--exclude=agent-inbox", "TAPE": "/nonexistent"})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("Installed.", r.stdout)
 
     def test_every_platform(self):
         for platform, label in (("macos-arm64", "macOS (Apple silicon)"), ("linux-aarch64", "Linux (aarch64)")):
@@ -277,9 +292,12 @@ class Refuses(unittest.TestCase):
         self.assertFalse(c.ghlog.exists() and "attestation" in c.ghlog.read_text())
 
     def test_an_attestation_that_fails_stops_with_no_fallback(self):
+        """Signed in to github.com: a check that does not verify, or cannot complete (an invalid
+        or expired credential, no network), stops; it never falls back to the checksum alone."""
         c = Case()
         line = self.refused(c, "attestation", gh="fail")
         self.assertIn(COMMIT, line)
+        self.assertIn("signed in to github.com", line)
 
     def test_archives_with_other_members(self):
         p = PROGRAM.encode()
@@ -287,6 +305,7 @@ class Refuses(unittest.TestCase):
                         [("agent-inbox", p, "file"), ("THIRD-PARTY-NOTICES", b"n", "file"), ("extra", b"x", "file")],
                         [("agent-inbox", p, "file"), ("THIRD-PARTY-NOTICES", b"n", "file"), ("agent-inbox", b"evil", "file")],
                         [("agent-inbox", p, "file"), ("THIRD-PARTY-NOTICES", b"/etc/passwd", "link")],
+                        [("agent-inbox", p, "file"), ("THIRD-PARTY-NOTICES", b"", "hardlink")],
                         [("agent-inbox", p, "file"), ("../THIRD-PARTY-NOTICES", b"n", "file")],
                         [("./agent-inbox", p, "file"), ("THIRD-PARTY-NOTICES", b"n", "file")],
                         [("agent-inbox", b"", "dir"), ("THIRD-PARTY-NOTICES", b"n", "file")]):
@@ -302,41 +321,193 @@ class Refuses(unittest.TestCase):
         self.refused(Case(), "self-install", self_install="other", ran=True)
 
 
+def header(name, size=0, kind=b"0", linkname=b"", prefix=b"", magic=b"ustar\0", version=b"00", badsum=False):
+    """One raw 512-byte tar header, written by hand so the tests choose every field."""
+    h = bytearray(512)
+    h[0:len(name)] = name
+    h[100:108] = b"0000644\0"
+    h[108:116] = h[116:124] = b"0000000\0"
+    h[124:136] = b"%011o\0" % size
+    h[136:148] = b"00000000000\0"
+    h[156:157] = kind
+    h[157:157 + len(linkname)] = linkname
+    h[257:263], h[263:265] = magic, version
+    h[345:345 + len(prefix)] = prefix
+    h[148:156] = b" " * 8
+    h[148:156] = b"%06o\0 " % (sum(h) + (1 if badsum else 0))
+    return bytes(h)
+
+
+def raw_tar(members, tail=b""):
+    out = b""
+    for name, data, fields in members:
+        out += header(name, len(data), **fields) + data + b"\0" * (-len(data) % 512)
+    return out + b"\0" * 1024 + tail
+
+
+GOOD = [(b"THIRD-PARTY-NOTICES", b"notices\n", {}), (b"agent-inbox", PROGRAM.encode(), {})]
+
+
+class Composes(unittest.TestCase):
+    """scripts/install-compose.py: the release fills the pins only from strictly read archives."""
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp(prefix="aip-install-compose-"))
+        CASES.append(self.root)
+        self.arch = self.root / "archives"
+        self.arch.mkdir()
+
+    def archives(self, odd=None, platform="linux-aarch64"):
+        for p in PIN:
+            data = odd if (odd is not None and p == platform) else good_tar()
+            (self.arch / f"agent-inbox-{TAG}-{p}.tar").write_bytes(data)
+
+    def compose(self, tag=TAG, commit=COMMIT, out=None):
+        out = out or self.root / f"install-{TAG}"
+        return subprocess.run(["python3", "-I", str(HERE / "install-compose.py"), tag, commit, str(self.arch), str(out)],
+                              capture_output=True, text=True, timeout=60), out
+
+    def test_a_release(self):
+        self.archives()
+        r, out = self.compose()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        text = out.read_text()
+        self.assertIn(f"TAG='{TAG}'", text)
+        self.assertIn(f"COMMIT='{COMMIT}'", text)
+        digest = hashlib.sha256(good_tar()).hexdigest()
+        for key in PIN.values():
+            self.assertIn(f"{key}='{digest}'", text)
+        installer = hashlib.sha256(out.read_bytes()).hexdigest()
+        lines = r.stdout.splitlines()
+        self.assertIn(f"installer install-{TAG} sha256 {installer}", lines)
+        self.assertEqual(len([line for line in lines if line.startswith("archive ")]), 4)
+        mac = [line for line in lines if line.startswith("command Mac: ")]
+        self.assertEqual(len(mac), 1)
+        self.assertIn(f'echo "{installer}  $d/i" | shasum -a 256 -c -', mac[0])
+        self.assertIn(f"https://agentinboxprotocol.com/install-{TAG} ", mac[0])
+
+    def test_wellformed_raw_archives_pass(self):
+        self.archives(raw_tar(GOOD))
+        r, _ = self.compose()
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_refused_archives(self):
+        p = PROGRAM.encode()
+        notices = (b"THIRD-PARTY-NOTICES", b"n\n", {})
+        cases = {
+            "a pax extension record": raw_tar([(b"PaxHeader", b"30 path=THIRD-PARTY-NOTICES\n", {"kind": b"x"}),
+                                               notices, (b"agent-inbox", p, {})]),
+            "a global extension record": raw_tar([(b"pax_global", b"", {"kind": b"g"}), notices, (b"agent-inbox", p, {})]),
+            "a GNU long name": raw_tar([(b"././@LongLink", b"agent-inbox\0", {"kind": b"L"}), notices,
+                                        (b"agent-inbox", p, {})]),
+            "a hard link": raw_tar([(b"agent-inbox", p, {}), (b"THIRD-PARTY-NOTICES", b"", {"kind": b"1",
+                                                                                         "linkname": b"agent-inbox"})]),
+            "a symbolic link": raw_tar([(b"agent-inbox", p, {}), (b"THIRD-PARTY-NOTICES", b"",
+                                                                  {"kind": b"2", "linkname": b"/etc/passwd"})]),
+            "a folder": raw_tar([notices, (b"agent-inbox", b"", {"kind": b"5"})]),
+            "an old-style regular file": raw_tar([notices, (b"agent-inbox", p, {"kind": b"\0"})]),
+            "a name prefix": raw_tar([notices, (b"agent-inbox", p, {"prefix": b"x"})]),
+            "a link name on a file": raw_tar([notices, (b"agent-inbox", p, {"linkname": b"y"})]),
+            "an extra member": raw_tar(GOOD + [(b"extra", b"x", {})]),
+            "a duplicate": raw_tar(GOOD + [(b"agent-inbox", b"evil", {})]),
+            "a missing member": raw_tar(GOOD[:1]),
+            "a dot-slash name": raw_tar([notices, (b"./agent-inbox", p, {})]),
+            "an old GNU magic": raw_tar([notices, (b"agent-inbox", p, {"magic": b"ustar ", "version": b" \0"})]),
+            "a bad checksum": raw_tar([notices, (b"agent-inbox", p, {"badsum": True})]),
+            "data after the end": raw_tar(GOOD, tail=b"\0" * 100 + b"x" + b"\0" * 411),
+            "no end blocks": raw_tar(GOOD)[:-1024],
+            "a truncated member": raw_tar(GOOD)[:600],
+        }
+        for what, data in cases.items():
+            with self.subTest(what):
+                for f in self.arch.iterdir():
+                    f.unlink()
+                self.archives(data)
+                out = self.root / "out"
+                r, _ = self.compose(out=out)
+                self.assertEqual(r.returncode, 1, r.stdout)
+                self.assertIn("install-compose: stopped:", r.stderr)
+                self.assertFalse(out.exists())
+
+    def test_refused_inputs(self):
+        self.archives()
+        for tag, commit in (("9.8.7", COMMIT), ("v0.0.0", COMMIT), (TAG, COMMIT.upper()), (TAG, "0" * 40), (TAG, "abc")):
+            with self.subTest(tag=tag, commit=commit):
+                r, out = self.compose(tag, commit, self.root / "out")
+                self.assertEqual(r.returncode, 1)
+                self.assertFalse(out.exists())
+        (self.arch / f"agent-inbox-{TAG}-macos-arm64.tar").unlink()
+        r, _ = self.compose(out=self.root / "out")
+        self.assertEqual(r.returncode, 1)
+        (self.arch / f"agent-inbox-{TAG}-macos-arm64.tar").symlink_to(self.arch / f"agent-inbox-{TAG}-linux-aarch64.tar")
+        r, _ = self.compose(out=self.root / "out")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("plain file", r.stderr)
+
+    def test_an_existing_output_is_kept(self):
+        self.archives()
+        out = self.root / "out"
+        out.write_text("keep")
+        r, _ = self.compose(out=out)
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual(out.read_text(), "keep")
+
+
 class ThePastedCommand(unittest.TestCase):
-    """The one line from the release notes: it must run the installer only if its SHA-256 matches."""
+    """The command install-compose.py prints for the release notes: it runs the installer only if
+    its SHA-256 matches, removes its own folder either way, and sets PATH only after success."""
 
-    def command(self, c, digest, tool):
-        return (f'd=$(mktemp -d) && curl -q --proto =https --proto-redir =https -fsSL '
-                f'https://agentinboxprotocol.com/install-{TAG} -o "$d/i" && echo "{digest}  $d/i" | {tool} -c - '
-                f'&& sh "$d/i" && export PATH="$HOME/aip:$PATH" && echo "PATH=$PATH"')
+    def setUp(self):
+        self.c = Case()
+        arch = self.c.root / "archives"
+        arch.mkdir()
+        for p in PIN:
+            (arch / f"agent-inbox-{TAG}-{p}.tar").write_bytes(good_tar())
+        composed = self.c.root / "composed"
+        r = subprocess.run(["python3", "-I", str(HERE / "install-compose.py"), TAG, COMMIT, str(arch), str(composed)],
+                           capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.composed = composed
+        self.commands = {line.split(": ", 1)[0][len("command "):]: line.split(": ", 1)[1]
+                         for line in r.stdout.splitlines() if line.startswith("command ")}
+        self.assertEqual(sorted(self.commands), ["Linux", "Mac"])
 
-    def tools(self):
-        found = [t for t in ("sha256sum", "shasum -a 256") if shutil.which(t.split()[0])]
-        self.assertTrue(found)
-        return found
+    def systems(self):
+        return [s for s, tool in (("Linux", "sha256sum"), ("Mac", "shasum")) if shutil.which(tool)]
 
     def test_a_matching_installer_runs(self):
-        for tool in self.tools():
-            with self.subTest(tool=tool):
-                c = Case()
-                shutil.copy(c.installer, c.fix / f"install-{TAG}")
-                digest = hashlib.sha256(c.installer.read_bytes()).hexdigest()
-                r = c.run(script=self.command(c, digest, tool))
+        for system in self.systems():
+            with self.subTest(system=system):
+                self.setUp()
+                c = self.c
+                shutil.copy(self.composed, c.fix / f"install-{TAG}")
+                r = c.run(script=self.commands[system] + ' && echo "PATH=$PATH"')
                 self.assertEqual(r.returncode, 0, r.stderr)
                 self.assertIn("Installed.", r.stdout)
                 self.assertIn(f"PATH={c.home}/aip:", r.stdout)
+                self.assertEqual(list(c.tmp.iterdir()), [], "a folder was left behind")
 
     def test_a_different_installer_never_runs(self):
-        for tool in self.tools():
-            with self.subTest(tool=tool):
-                c = Case()
+        for system in self.systems():
+            with self.subTest(system=system):
+                self.setUp()
+                c = self.c
                 (c.fix / f"install-{TAG}").write_text("#!/bin/sh\necho ran > \"$RAN\"\n")
-                digest = hashlib.sha256(c.installer.read_bytes()).hexdigest()
-                r = c.run(script=self.command(c, digest, tool))
+                r = c.run(script=self.commands[system] + ' && echo "PATH=$PATH"')
                 self.assertNotEqual(r.returncode, 0)
                 self.assertFalse(c.ran_program())
                 self.assertFalse(c.dest.exists())
                 self.assertNotIn("PATH=", r.stdout)
+                self.assertEqual(list(c.tmp.iterdir()), [], "a folder was left behind")
+
+    def test_a_refusing_installer_sets_no_path(self):
+        c = self.c
+        shutil.copy(self.composed, c.fix / f"install-{TAG}")
+        c.dest.mkdir()
+        r = c.run(script=self.commands["Linux"] + ' && echo "PATH=$PATH"')
+        self.assertNotEqual(r.returncode, 0)
+        self.assertNotIn("PATH=", r.stdout)
+        self.assertEqual(list(c.tmp.iterdir()), [], "a folder was left behind")
 
 
 if __name__ == "__main__":

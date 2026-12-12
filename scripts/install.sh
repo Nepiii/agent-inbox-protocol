@@ -13,13 +13,16 @@
 #    happens. Nothing else is written or removed.
 # 4. The archive is downloaded over HTTPS only, redirects included (curl -q: no .curlrc).
 # 5. Its SHA-256 must equal the one pinned below for this release and platform.
-# 6. If the GitHub CLI is installed and signed in, the archive's build provenance attestation
-#    must also verify: this repository's release workflow at the tag, built from the commit, on
-#    a GitHub-hosted runner. If that check runs and fails, the install stops: there is no
-#    fallback to the checksum alone. Without a signed-in GitHub CLI the check is not attempted,
-#    and the screen says so.
-# 7. The archive must list exactly agent-inbox and THIRD-PARTY-NOTICES. Only those two names
-#    are extracted, into an empty folder that must then hold exactly those two regular files.
+# 6. If the GitHub CLI holds a github.com credential, the archive's build provenance
+#    attestation must also verify on github.com: this repository's release workflow at the tag,
+#    built from the commit, on a GitHub-hosted runner. If that check cannot complete or does not
+#    verify, the install stops: there is no fallback to the checksum alone. With no GitHub CLI,
+#    or none signed in to github.com, the check is not attempted, and the screen says so.
+# 7. The archives a release pins were read strictly when the release composed this file
+#    (scripts/install-compose.py): exactly two plain ustar members, agent-inbox and
+#    THIRD-PARTY-NOTICES, no links or extension records. Here, with tar's ambient options
+#    cleared, the listing must be exactly those two names; only they are extracted, into an
+#    empty folder that must then hold exactly those two regular files, not links to each other.
 # 8. The verified program is run by its exact staged path to install itself
 #    (agent-inbox self-install --to ~/aip): it checks the folders above ~/aip, runs itself once,
 #    and publishes ~/aip with one exclusive atomic rename, or stops with nothing installed.
@@ -28,6 +31,7 @@
 # the check's code in square brackets: "agent-inbox install: <what> Nothing was installed. [<code>]".
 set -u
 umask 077
+unset TAR_OPTIONS TAR_READER_OPTIONS TAR_WRITER_OPTIONS TAPE
 
 TAG='v0.0.0'
 COMMIT='0000000000000000000000000000000000000000'
@@ -106,15 +110,15 @@ have=$(sha256 "$archive" | cut -d ' ' -f 1)
 [ "$have" = "$want" ] \
     || stop checksum "The download does not match the SHA-256 this installer pins for $name."
 
-if command -v gh >/dev/null 2>&1 && gh auth status >/dev/null 2>&1; then
-    gh attestation verify "$archive" --repo "$REPO" \
+if command -v gh >/dev/null 2>&1 && gh auth token --hostname github.com >/dev/null 2>&1; then
+    gh attestation verify "$archive" --hostname github.com --repo "$REPO" \
         --cert-identity "https://github.com/$REPO/.github/workflows/release.yml@refs/tags/$TAG" \
         --source-ref "refs/tags/$TAG" --source-digest "$COMMIT" --deny-self-hosted-runners \
         >/dev/null 2>&1 \
-        || stop attestation "The build provenance check ran and did not verify $name for $TAG at $COMMIT."
+        || stop attestation "Your GitHub CLI is signed in to github.com, and the build provenance check with it did not verify $name for $TAG at $COMMIT."
     checked="Built by the project's release workflow from commit $COMMIT, and matches the SHA-256 this installer pins."
 else
-    checked="Matches the SHA-256 this installer pins for $TAG. (Build provenance not checked: no signed-in GitHub CLI.)"
+    checked="Matches the SHA-256 this installer pins for $TAG. (Build provenance not checked: no GitHub CLI signed in to github.com.)"
 fi
 
 listing=$(tar -tf "$archive" 2>/dev/null) || stop archive "The archive could not be read."
@@ -135,6 +139,9 @@ for member in agent-inbox THIRD-PARTY-NOTICES; do
         entries=0
     fi
 done
+if [ "$staged/agent-inbox" -ef "$staged/THIRD-PARTY-NOTICES" ]; then
+    entries=0
+fi
 if [ "$entries" -ne 2 ]; then
     stop archive "The archive's two members are not two regular files."
 fi
