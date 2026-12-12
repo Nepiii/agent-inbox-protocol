@@ -110,16 +110,21 @@ scope, removal and review.
 asked the passphrase and the relay password every day). With the generated password kept as
 above, opening the inbox asks one secret, the passphrase. Against what is possible today:
 
-- A copy of the inbox's folder, without the passphrase: no change. The password is inside the
-  store, under the same passphrase-protected encryption as the keys; the folder gives neither.
+- A copy of the inbox's folder, without the passphrase: no change. The device keys and the
+  generated password are inside the store, under the same passphrase-protected encryption;
+  the copy gives neither.
 - The passphrase alone, without the folder: no change. It opens nothing elsewhere.
 - The folder and the passphrase together (a stolen or copied disk, and a guessed or watched
-  passphrase): today this already gives the inbox's keys, so its encrypted history and its
-  device's identity towards its contacts, until they revoke it, but no relay login. With the
-  stored password it also gives a login to the inbox's relay account, from any computer, until
-  the password is changed: the attacker can then act as the inbox without this computer. The
-  account is one `setup` made for this inbox alone, so nothing else of the person is reached;
-  an account the person was given and may use elsewhere is never stored (Decision 009).
+  passphrase). Today this exposes the inbox's device keys: they can decrypt messages meant
+  for this device if the attacker also obtains their ciphertext, and they compromise the
+  device's identity towards its contacts. The keys alone do not fetch anything from the relay
+  or log in to it, and they do not make every past message recoverable; using the device
+  identity over the relay also needs relay access. With the stored password, the same
+  compromise also exposes the reusable password of the inbox's dedicated relay account: it
+  permits new logins to that account while it is valid, subject to the relay's own access
+  controls. Existing relay sessions and the compromised device keys still need their own
+  revocation or replacement. No existing or reused relay account password is stored
+  (Decision 009); the dedicated account's inbox, contacts and relay activity still matter.
 - What stays as today: no token at rest; the password is never in clear on disk, in a log or in
   an output; a mismatch of account or relay origin fails closed; `setup` says that unlocking
   the inbox also unlocks its relay account. A refreshable session token in place of the
