@@ -435,7 +435,14 @@ check_steps() {
 VALID_RECORD='
 import re, sys
 record, paths = sys.argv[1], sys.argv[2:]
-lines = open(record).read().splitlines()
+# Exactly the bytes note writes: printable ASCII lines, each ended by one LF, nothing else (the
+# shell tools that read the record after this split on LF only).
+data = open(record, "rb").read()
+if not data.endswith(b"\n") or any(b < 0x20 and b != 0x0A or b > 0x7E for b in data):
+    sys.exit(1)
+lines = data[:-1].decode("ascii").split("\n")
+if any(line == "" for line in lines):
+    sys.exit(1)
 alts = "|".join(re.escape(p) for p in paths)
 shapes = [r"baseline socket=(none|disabled|enabled)/(inactive|active) service=(none|static)/(inactive|active)",
           r"adding (%s) (%s)\.aip-new\.[A-Za-z0-9]{6}" % (alts, alts),
@@ -469,6 +476,8 @@ if ok and len(lines) > 1:
                 ok = ok and sum(1 for l in lines if l.startswith(m.group(1) + " " + m.group(2) + " ")) == 1
                 if m.group(1) == "placed":
                     ok = ok and any(l.startswith("adding " + m.group(2) + " ") for l in lines[:i])
+if ok:
+    print(len(lines))
 sys.exit(0 if ok else 1)
 '
 
@@ -492,9 +501,9 @@ rollback_steps() {
         echo 'rollback: no record of an install: nothing was changed'
         return 0
     fi
-    python3 -I -c "$VALID_RECORD" "$RECORD" "$SVC" "$SOCKET_UNIT" "$SERVICE_UNIT" \
+    entries=$(python3 -I -c "$VALID_RECORD" "$RECORD" "$SVC" "$SOCKET_UNIT" "$SERVICE_UNIT") \
         || stop "the record is not one this script writes; nothing was undone"
-    if [ "$(wc -l < "$RECORD")" -eq 1 ]; then
+    if [ "$entries" = 1 ]; then
         rm -f "$RECORD" || stop "could not remove $RECORD"
         echo 'rollback: the record shows no change: nothing was changed'
         return 0

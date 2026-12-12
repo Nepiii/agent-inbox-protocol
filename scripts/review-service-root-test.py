@@ -496,6 +496,25 @@ class Placement(unittest.TestCase):
                 self.assertTrue(rec.exists())
                 self.assertTrue(all(p.exists() for p in c.targets()))
 
+    def test_other_separators_or_no_final_newline_keep_everything(self):
+        for what, edit in (("CR separators", lambda b: b.replace(b"\n", b"\r")),
+                           ("CRLF separators", lambda b: b.replace(b"\n", b"\r\n")),
+                           ("no final newline", lambda b: b[:-1]),
+                           ("an empty line", lambda b: b + b"\n"),
+                           ("a NUL byte", lambda b: b.replace(b"\n", b"\0\n", 1))):
+            with self.subTest(what):
+                c = Case()
+                self.assertEqual(c.run("run").returncode, 0)
+                rec = c.record_dir / "record"
+                data = edit(rec.read_bytes())
+                rec.write_bytes(data)
+                r = c.run("rollback")
+                self.assertEqual(r.returncode, 1, r.stdout)
+                self.assertIn("not one this script writes", r.stderr)
+                self.assertEqual(rec.read_bytes(), data)
+                self.assertTrue(all(p.exists() for p in c.targets()))
+                self.assertEqual(c.load()["active"]["aip-gh-review.socket"], "active")
+
     def test_a_run_identifier_alone_is_a_clean_prefix(self):
         c = Case()
         c.record_dir.mkdir(mode=0o700)
