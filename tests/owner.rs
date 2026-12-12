@@ -450,6 +450,7 @@ struct Script {
     committed: Vec<(String, String)>,
     unsent: Vec<(String, String, String)>,
     uncertain: Vec<(String, String, String)>,
+    closed: Vec<(String, String)>,
     /// What the console was told, in order: `committed:`, `unsent:`, `uncertain:`,
     /// `arrived:` with the request ID, and `answer` for each command's outcome.
     order: Vec<String>,
@@ -466,6 +467,11 @@ impl Console for Script {
         self.order.push(format!("unsent:{request_id}"));
         self.unsent
             .push((pairing_id.to_owned(), request_id.to_owned(), why.to_owned()));
+    }
+    fn question_closed(&mut self, pairing_id: &str, request_id: &str) {
+        self.order.push(format!("closed:{request_id}"));
+        self.closed
+            .push((pairing_id.to_owned(), request_id.to_owned()));
     }
     fn uncertain(&mut self, pairing_id: &str, request_id: &str, why: &str) {
         self.order.push(format!("uncertain:{request_id}"));
@@ -522,6 +528,7 @@ struct Bench {
     unsent: Vec<(String, String, String)>,
     /// The owner's own requests reported as not known to be sent, in the last run.
     uncertain: Vec<(String, String, String)>,
+    closed: Vec<(String, String)>,
     /// What the console was told, in order, in the last run (see `Script::order`).
     order: Vec<String>,
 }
@@ -564,6 +571,7 @@ fn bench(name: &str) -> Bench {
         committed: Vec::new(),
         unsent: Vec::new(),
         uncertain: Vec::new(),
+        closed: Vec::new(),
         order: Vec::new(),
     }
 }
@@ -614,6 +622,7 @@ impl Bench {
             committed: Vec::new(),
             unsent: Vec::new(),
             uncertain: Vec::new(),
+            closed: Vec::new(),
             order: Vec::new(),
             clock,
         };
@@ -627,6 +636,7 @@ impl Bench {
         self.committed = script.committed;
         self.unsent = script.unsent;
         self.uncertain = script.uncertain;
+        self.closed.extend(script.closed);
         self.order = script.order;
         script.answers
     }
@@ -1354,6 +1364,63 @@ async fn a_question_is_reported_committed_only_once_it_is() {
     );
     b.run(vec![("2030-02-12T10:06:00Z", Command::Stop)]).await;
     assert!(b.committed.is_empty(), "told twice");
+}
+
+/// Decision 015, 5: a question that was sent and never answered goes at its deadline, and
+/// one whose pairing ends goes with it; the console is told each once, as closed (so that
+/// it forgets the text it kept), never as not sent or not known.
+#[tokio::test(start_paused = true)]
+async fn a_sent_question_that_goes_unanswered_is_closed_for_the_console() {
+    let mut b = bench("question-closed");
+    b.run(vec![
+        (
+            "2030-02-12T10:01:00Z",
+            Command::Ask {
+                pairing_id: PEER.into(),
+                message: question("req-c1", "2030-02-12T10:10:00Z"),
+            },
+        ),
+        ("2030-02-12T10:02:00Z", Command::Held),
+        ("2030-02-12T10:03:00Z", Command::Stop),
+    ])
+    .await;
+    assert_eq!(b.committed, [(PEER.to_owned(), "req-c1".to_owned())]);
+    // Past its deadline, with no answer: closed, once.
+    b.run(vec![
+        ("2030-02-12T10:20:00Z", Command::Held),
+        ("2030-02-12T10:21:00Z", Command::Stop),
+    ])
+    .await;
+    assert_eq!(b.closed, [(PEER.to_owned(), "req-c1".to_owned())]);
+    assert!(b.unsent.is_empty(), "{:?}", b.unsent);
+    assert!(b.uncertain.is_empty(), "{:?}", b.uncertain);
+    // A second one, sent, then its pairing is revoked: closed too.
+    b.run(vec![
+        (
+            "2030-02-12T10:22:00Z",
+            Command::Ask {
+                pairing_id: PEER.into(),
+                message: question("req-c2", "2030-02-12T12:00:00Z"),
+            },
+        ),
+        ("2030-02-12T10:23:00Z", Command::Held),
+        ("2030-02-12T10:24:00Z", Command::Revoke(PEER.into())),
+        ("2030-02-12T10:25:00Z", Command::Held),
+        ("2030-02-12T10:26:00Z", Command::Stop),
+    ])
+    .await;
+    assert!(
+        b.closed.iter().any(|(_, r)| r == "req-c2"),
+        "{:?}",
+        b.closed
+    );
+    assert_eq!(
+        b.closed.iter().filter(|(_, r)| r == "req-c1").count(),
+        1,
+        "told twice"
+    );
+    assert!(b.unsent.is_empty(), "{:?}", b.unsent);
+    assert!(b.uncertain.is_empty(), "{:?}", b.uncertain);
 }
 
 /// #111: a question still waiting to be committed goes at its deadline even while news

@@ -471,6 +471,7 @@ fn tell_asks_of(
     committed: &mut Vec<(String, String)>,
     unsent: &mut Vec<(String, String, String)>,
     uncertain: &mut Vec<(String, String, String)>,
+    closed: &mut Vec<(String, String)>,
     reported: &std::sync::atomic::AtomicBool,
 ) {
     reported.store(false, std::sync::atomic::Ordering::SeqCst);
@@ -482,6 +483,9 @@ fn tell_asks_of(
     }
     for (pairing_id, request_id, why) in std::mem::take(uncertain) {
         console.uncertain(&pairing_id, &request_id, &why);
+    }
+    for (pairing_id, request_id) in std::mem::take(closed) {
+        console.question_closed(&pairing_id, &request_id);
     }
 }
 
@@ -537,6 +541,8 @@ struct Questions<'a> {
     maybe_sent: &'a mut std::collections::BTreeSet<(String, String)>,
     unsent: &'a mut Vec<(String, String, String)>,
     uncertain: &'a mut Vec<(String, String, String)>,
+    /// Sent questions that went with their deadline or their pairing, unanswered.
+    closed: &'a mut Vec<(String, String)>,
     reported: &'a std::sync::atomic::AtomicBool,
 }
 
@@ -578,8 +584,26 @@ fn prune_questions(q: Questions<'_>, now: OffsetDateTime, gone: impl Fn(&str) ->
         told = true;
         false
     });
-    q.asked
-        .retain(|(pairing, _), until| live(pairing, Some(*until)));
+    // A question already sent that goes now (its deadline, or its pairing) is no longer
+    // open: the console is told, so that it lets go of what it kept of it. Nothing is said
+    // of whether it was sent: that was told when it was committed.
+    let pending: std::collections::BTreeSet<(String, String)> = q
+        .unsent
+        .iter()
+        .chain(q.uncertain.iter())
+        .map(|(p, r, _)| (p.clone(), r.clone()))
+        .collect();
+    q.asked.retain(|(pairing, request), until| {
+        if live(pairing, Some(*until)) {
+            return true;
+        }
+        let key = (pairing.clone(), request.clone());
+        if !pending.contains(&key) {
+            q.closed.push(key);
+            told = true;
+        }
+        false
+    });
     if told {
         q.reported.store(true, std::sync::atomic::Ordering::SeqCst);
     }
@@ -606,6 +630,9 @@ pub trait Console {
     /// is not known: a commit of it may have got past the queue (it was interrupted, or
     /// its outcome was uncertain) before it expired or its pairing went.
     fn uncertain(&mut self, _pairing_id: &str, _request_id: &str, _why: &str) {}
+    /// A question this owner sent is no longer open, unanswered: its deadline passed or its
+    /// pairing went. Nothing more will come for it; what was kept of it can go.
+    fn question_closed(&mut self, _pairing_id: &str, _request_id: &str) {}
     /// A request was refused without anything being composed: the uniform refusal is
     /// owed to the peer. `scope` is the type and project of a well-formed request (for
     /// example one the rules refuse), and `None` for an invalid one, of which nothing is
@@ -656,6 +683,8 @@ pub struct Owner<A: AlertSurface, C: Channel> {
     committed: Vec<(String, String)>,
     /// Requests no longer tried whose sending is not known, until the console is told.
     uncertain: Vec<(String, String, String)>,
+    /// Sent questions that went unanswered, until the console is told.
+    closed_asks: Vec<(String, String)>,
     /// Requests whose commit is under way, as (pairing, request ID). One still here when
     /// the next attempt starts was dropped mid-commit and may have got past the queue.
     in_commit: std::collections::BTreeSet<(String, String)>,
@@ -715,6 +744,7 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
             unsent: Vec::new(),
             committed: Vec::new(),
             uncertain: Vec::new(),
+            closed_asks: Vec::new(),
             in_commit: Default::default(),
             maybe_sent: Default::default(),
             asks_reported: Default::default(),
@@ -804,6 +834,7 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
             &mut self.committed,
             &mut self.unsent,
             &mut self.uncertain,
+            &mut self.closed_asks,
             &self.asks_reported,
         );
     }
@@ -825,6 +856,7 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
                 maybe_sent: &mut self.maybe_sent,
                 unsent: &mut self.unsent,
                 uncertain: &mut self.uncertain,
+                closed: &mut self.closed_asks,
                 reported: &self.asks_reported,
             },
             now,
@@ -1481,6 +1513,7 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
                                     maybe_sent: &mut self.maybe_sent,
                                     unsent: &mut self.unsent,
                                     uncertain: &mut self.uncertain,
+                                    closed: &mut self.closed_asks,
                                     reported: &self.asks_reported,
                                 },
                                 now,
@@ -1499,6 +1532,7 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
                                 &mut self.committed,
                                 &mut self.unsent,
                                 &mut self.uncertain,
+                                &mut self.closed_asks,
                                 &self.asks_reported,
                             );
                             for event in std::mem::take(&mut self.agent_events) {
