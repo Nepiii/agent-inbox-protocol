@@ -5,7 +5,9 @@ archives, as published:
 
     python3 -I scripts/install-compose.py <tag> <commit> <receipts> <folder with the four archives> <output file>
 
-1. The tag is vMAJOR.MINOR.PATCH and the commit 40 lowercase hex digits.
+1. The tag is vMAJOR.MINOR.PATCH, or vMAJOR.MINOR.PATCH-rc.N for a release candidate (a
+   pre-release, served from an unlisted path until its release), and the commit 40 lowercase
+   hex digits.
 2. <receipts> holds the four archives' SHA-256 as the tag's release run recorded them in its
    build log (the release notes' receipts), in sha256sum's form, one "<sha256>  <archive name>"
    line per archive and nothing else. Each archive must have exactly that digest: the shape
@@ -36,7 +38,8 @@ import sys
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-TAG_RE = re.compile(r"v[0-9]+\.[0-9]+\.[0-9]+")
+# A release (vX.Y.Z) or a release candidate (vX.Y.Z-rc.N), published as a pre-release.
+TAG_RE = re.compile(r"v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[1-9][0-9]*)?")
 COMMIT_RE = re.compile(r"[0-9a-f]{40}")
 PLATFORMS = {"macos-arm64": "SHA256_MACOS_ARM64", "linux-x86_64": "SHA256_LINUX_X86_64",
              "linux-aarch64": "SHA256_LINUX_AARCH64", "linux-x86_64-musl": "SHA256_LINUX_X86_64_MUSL"}
@@ -44,7 +47,8 @@ MEMBERS = ("agent-inbox", "THIRD-PARTY-NOTICES")
 MAX_MEMBER = 256 << 20
 MAX_ARCHIVE = 1 << 30
 BLOCK = 512
-RECEIPT_RE = re.compile(r"([0-9a-f]{64})  (agent-inbox-v[0-9]+\.[0-9]+\.[0-9]+-[a-z0-9_-]+\.tar)")
+# One receipt line; the name must then be exactly one of this tag's four archive names.
+RECEIPT_RE = re.compile(r"([0-9a-f]{64})  (\S+)")
 # The pasted command keeps the installer in memory: it downloads it into a shell variable,
 # checks the SHA-256 of exactly those bytes, and runs exactly those bytes, so there is no file
 # to swap between the check and the run, and no folder to trust or clean up. (A command
@@ -133,7 +137,7 @@ def receipts(path, tag):
 
 def compose(tag, commit, receipts_path, folder, out):
     if not TAG_RE.fullmatch(tag) or tag == "v0.0.0":
-        raise Stop("the tag must be vMAJOR.MINOR.PATCH")
+        raise Stop("the tag must be vMAJOR.MINOR.PATCH or vMAJOR.MINOR.PATCH-rc.N")
     if not COMMIT_RE.fullmatch(commit) or commit == "0" * 40:
         raise Stop("the commit must be 40 lowercase hex digits")
     try:

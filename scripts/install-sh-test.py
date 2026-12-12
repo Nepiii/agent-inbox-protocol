@@ -175,7 +175,7 @@ class Installs(unittest.TestCase):
         self.assertEqual(r.stdout.splitlines(), [
             "Agent Inbox 9.8.7 for Linux (x86_64)",
             "Downloaded. Checking it…",
-            f"Matches the SHA-256 this installer pins for {TAG}. (Build provenance not checked: no GitHub CLI.)",
+            f"Matches the SHA-256 this installer pins for {TAG}.",
             "Installed.",
             "Next, in this window:  agent-inbox setup",
             "Another day, in a new window, this one line opens your inbox:",
@@ -215,7 +215,8 @@ class Installs(unittest.TestCase):
         c = Case()
         r = c.run(gh="other")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("(Build provenance not checked: no GitHub CLI signed in to github.com.)", r.stdout)
+        self.assertIn(f"Matches the SHA-256 this installer pins for {TAG}.", r.stdout.splitlines())
+        self.assertNotIn("Built by", r.stdout)
         self.assertEqual(c.ghlog.read_text().splitlines(), ["--version", "auth token --hostname github.com"])
 
     def test_an_older_github_cli_without_a_github_com_sign_in(self):
@@ -550,6 +551,22 @@ class Composes(unittest.TestCase):
                 self.assertEqual(r.returncode, 1, r.stdout)
                 self.assertIn("install-compose: stopped:", r.stderr)
                 self.assertFalse(out.exists())
+
+    def test_a_release_candidate(self):
+        rc = "v9.8.7-rc.2"
+        for f in self.arch.iterdir():
+            f.unlink()
+        for p in PIN:
+            (self.arch / f"agent-inbox-{rc}-{p}.tar").write_bytes(good_tar())
+        r, out = self.compose(tag=rc, receipts=self.receipts(rc))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(f"TAG='{rc}'", out.read_text())
+        self.assertIn(f"https://agentinboxprotocol.com/install-{rc})", r.stdout)
+        for bad in ("v9.8.7-rc.0", "v9.8.7-beta.1", "v9.8.7-rc1", "v9.8.7-rc.1.2"):
+            with self.subTest(tag=bad):
+                r, o = self.compose(tag=bad, out=self.root / "out-bad", receipts=self.receipts(rc))
+                self.assertEqual(r.returncode, 1)
+                self.assertFalse(o.exists())
 
     def test_refused_inputs(self):
         self.archives()

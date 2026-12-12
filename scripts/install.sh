@@ -216,7 +216,7 @@ have=$(sha256 "$archive" | cut -d ' ' -f 1)
 
 pinned="Matches the SHA-256 this installer pins for $TAG."
 if ! command -v gh >/dev/null 2>&1; then
-    checked="$pinned (Build provenance not checked: no GitHub CLI.)"
+    checked="$pinned"
 else
     version=$(gh --version 2>/dev/null | sed -n '1s/^gh version \([0-9][0-9]*\)\.\([0-9][0-9]*\)\..*$/\1 \2/p')
     major=${version%% *}
@@ -230,7 +230,7 @@ else
                 || stop attestation "Your GitHub CLI is signed in to github.com, and the build provenance check with it did not verify $name for $TAG at $COMMIT."
             checked="Built by the project's release workflow from commit $COMMIT, and matches the SHA-256 this installer pins."
         else
-            checked="$pinned (Build provenance not checked: no GitHub CLI signed in to github.com.)"
+            checked="$pinned"
         fi
     else
         if [ -n "$version" ]; then
