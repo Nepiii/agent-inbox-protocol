@@ -4097,9 +4097,9 @@ pub const RUN_COMMANDS: &[RunCommand] = &[
     },
     RunCommand {
         name: "ask",
-        args: &["<contact>", "<type>", "<project>", "[minutes]"],
+        args: &["<contact>", "<question>"],
         machine: false,
-        about: "send a question; the text is asked for",
+        about: "send a question: ask sam When is the seed order due?",
     },
     RunCommand {
         name: "rules",
@@ -4195,6 +4195,11 @@ fn capital(text: &str) -> String {
     }
 }
 
+/// The request type of the guided path (Decision 015, 4): a person never types or reads one.
+pub const DEFAULT_TYPE: &str = "fact.lookup";
+/// The project of the guided path, on both sides, unless a person names one.
+pub const DEFAULT_PROJECT: &str = "general";
+
 /// How long an invite made in the session stays valid, in minutes.
 const INVITE_MINUTES: u64 = 30;
 
@@ -4289,34 +4294,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                 project,
                 minutes,
             }) => {
-                // A peer refuses a longer question (spec 5.1): say so instead of sending it.
-                if crate::envelope::chars_up_to(line, crate::envelope::MAX_TEXT_CHARS)
-                    > crate::envelope::MAX_TEXT_CHARS
-                {
-                    self.say("A question is at most 4000 characters. Nothing was sent.");
-                    return None;
-                }
-                let now = OffsetDateTime::now_utc().replace_nanosecond(0).ok()?;
-                let stamp = |t: OffsetDateTime| t.format(&Rfc3339).unwrap_or_default();
-                // "Asked as" is printed once the request is committed (`committed`), not
-                // here: until then it may still turn out not to be sent.
-                let id = format!("req-{}", ruma::TransactionId::new());
-                let message = json!({
-                    "messageId": id,
-                    "role": "ROLE_USER",
-                    "parts": [{ "text": line }],
-                    "extensions": [REQUEST_EXT],
-                    "metadata": { REQUEST_EXT: {
-                        "type": request_type,
-                        "project": project,
-                        "createdAt": stamp(now),
-                        "expiresAt": stamp(now + time::Duration::minutes(minutes)),
-                    }},
-                });
-                return Some(Command::Ask {
-                    pairing_id,
-                    message,
-                });
+                return self.question(pairing_id, &request_type, &project, minutes, line);
             }
             Some(Waiting::PairName { kind, bytes }) => {
                 let name = line.trim();
@@ -4568,19 +4546,40 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                 self.say("New text of the statement (one line):");
                 None
             }
-            ["ask", peer, request_type, project, rest @ ..] => {
-                let minutes = match rest {
-                    [] => Some(60),
-                    [m] => m
-                        .parse::<i64>()
-                        .ok()
-                        .filter(|m| (1..=7 * 24 * 60).contains(m)),
-                    _ => None,
-                };
-                let Some(minutes) = minutes else {
-                    self.say("The validity is a number of minutes, at most seven days.");
-                    return None;
-                };
+            ["ask", peer, rest @ ..] => {
+                // Decision 015, 4: the type is fact.lookup and the project general unless
+                // named; the question follows the contact on the line, or comes on the next.
+                let usage = "ask <contact> <question>   (options: --project <name>, --type <type>, --minutes <n>)";
+                let (mut request_type, mut project, mut minutes) =
+                    (DEFAULT_TYPE.to_owned(), DEFAULT_PROJECT.to_owned(), 60_i64);
+                let mut text: Vec<&str> = Vec::new();
+                let mut words = rest.iter();
+                while let Some(word) = words.next() {
+                    match *word {
+                        "--type" | "--project" | "--minutes" => {
+                            let Some(value) = words.next() else {
+                                self.say(usage);
+                                return None;
+                            };
+                            match *word {
+                                "--type" => request_type = (*value).to_owned(),
+                                "--project" => project = (*value).to_owned(),
+                                _ => match value.parse::<i64>() {
+                                    Ok(m) if (1..=7 * 24 * 60).contains(&m) => minutes = m,
+                                    _ => {
+                                        self.say("The validity is a number of minutes, at most seven days.");
+                                        return None;
+                                    }
+                                },
+                            }
+                        }
+                        other if other.starts_with("--") && text.is_empty() => {
+                            self.say(usage);
+                            return None;
+                        }
+                        other => text.push(other),
+                    }
+                }
                 // A peer refuses a longer project (spec 5.1). The name is not repeated.
                 if project.len() > crate::envelope::MAX_PROJECT_BYTES {
                     self.say("A project name is at most 128 bytes. Nothing was asked.");
@@ -4593,10 +4592,21 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                         return None;
                     }
                 };
+                if !text.is_empty() {
+                    // The question as typed after the contact, with its words as they were
+                    // (only the spaces between them made single), without enclosing quotes.
+                    let joined = text.join(" ");
+                    let question = joined
+                        .strip_prefix('"')
+                        .and_then(|q| q.strip_suffix('"'))
+                        .unwrap_or(&joined)
+                        .to_owned();
+                    return self.question(pairing_id, &request_type, &project, minutes, &question);
+                }
                 self.waiting = Some(Waiting::Question {
                     pairing_id,
-                    request_type: (*request_type).to_owned(),
-                    project: (*project).to_owned(),
+                    request_type,
+                    project,
                     minutes,
                 });
                 self.say("Your question (one line):");
@@ -4812,6 +4822,45 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
         self.pairing = Some(PairStep::Answer(kind, bytes, task));
     }
 
+    /// The request for a question of the owner (spec 5.1 limits), or nothing if it cannot
+    /// be sent. "Asked as" is printed once it is committed (`committed`), not here: until
+    /// then it may still turn out not to be sent.
+    fn question(
+        &mut self,
+        pairing_id: String,
+        request_type: &str,
+        project: &str,
+        minutes: i64,
+        text: &str,
+    ) -> Option<Command> {
+        // A peer refuses a longer question (spec 5.1): say so instead of sending it.
+        if crate::envelope::chars_up_to(text, crate::envelope::MAX_TEXT_CHARS)
+            > crate::envelope::MAX_TEXT_CHARS
+        {
+            self.say("A question is at most 4000 characters. Nothing was sent.");
+            return None;
+        }
+        let now = OffsetDateTime::now_utc().replace_nanosecond(0).ok()?;
+        let stamp = |t: OffsetDateTime| t.format(&Rfc3339).unwrap_or_default();
+        let id = format!("req-{}", ruma::TransactionId::new());
+        let message = json!({
+            "messageId": id,
+            "role": "ROLE_USER",
+            "parts": [{ "text": text }],
+            "extensions": [REQUEST_EXT],
+            "metadata": { REQUEST_EXT: {
+                "type": request_type,
+                "project": project,
+                "createdAt": stamp(now),
+                "expiresAt": stamp(now + time::Duration::minutes(minutes)),
+            }},
+        });
+        Some(Command::Ask {
+            pairing_id,
+            message,
+        })
+    }
+
     /// How a pairing is shown: the owner's name for its contact, or its pairing ID when it
     /// has none (Decision 015, 3). A name follows the frozen grammar, so it needs no
     /// escaping; an ID is shown inert.
@@ -4836,7 +4885,10 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
         if let Some(p) = self.contacts.iter().find(|p| p.pairing_id == word) {
             return Ok(p.pairing_id.clone());
         }
-        Err(format!("No contact is called {}. Type: peers", inert(word)))
+        Err(format!(
+            "No contact is called {} (peers lists them)",
+            inert(word)
+        ))
     }
 
     /// Ends a pairing step under way at once: its read is cancelled (no more input is
@@ -8704,7 +8756,7 @@ mod tests {
     #[tokio::test]
     async fn the_machine_input_reads_listings_only() {
         use tokio::io::AsyncWriteExt;
-        let denied = "approve 1 7\nrefuse 1 7\nedit 1 1\nask pairing-0001 billing.question p\nquit\n\
+        let denied = "approve 1 7\nrefuse 1 7\nedit 1 1\nask pairing-0001 --type billing.question --project p\nquit\n\
                       revoke pairing-0001\nungrant g-synthetic\ngrant pairing-0001 60 1 synthetic-template\n\
                       show 1\n{\"command\":\"approve\"}\n";
         let machine: &'static str = Box::leak(format!("{denied}held\nrules\n").into_boxed_str());
@@ -8896,12 +8948,48 @@ mod tests {
         assert_eq!(read(b"").unwrap(), "");
     }
 
+    /// Decision 015, 4: `ask <contact> <question>` sends the question on the line, as
+    /// fact.lookup in the project general unless an option names another.
+    #[tokio::test]
+    async fn a_plain_ask_has_the_question_on_the_line_and_the_fixed_defaults() {
+        let mut t = terminal(
+            "ask pairing-0001 When is the seed order due?\nask pairing-0001 --project garden-app \"Is it late?\"\nask nobody Hello\n",
+        );
+        let mut asked = Vec::new();
+        for _ in 0..2 {
+            let Some(Command::Ask {
+                pairing_id,
+                message,
+            }) = t.next().await
+            else {
+                panic!("{}", printed(&t))
+            };
+            assert_eq!(pairing_id, "pairing-0001");
+            asked.push(message);
+        }
+        let meta = |m: &Value| m["metadata"][REQUEST_EXT].clone();
+        assert_eq!(asked[0]["parts"][0]["text"], "When is the seed order due?");
+        assert_eq!(meta(&asked[0])["type"], DEFAULT_TYPE);
+        assert_eq!(meta(&asked[0])["project"], DEFAULT_PROJECT);
+        assert_eq!(asked[1]["parts"][0]["text"], "Is it late?");
+        assert_eq!(meta(&asked[1])["type"], DEFAULT_TYPE);
+        assert_eq!(meta(&asked[1])["project"], "garden-app");
+        // An unknown contact: nothing is asked, and nothing is guessed.
+        assert!(t.next().await.is_none());
+        assert!(
+            printed(&t)
+                .contains("No contact is called nobody (peers lists them). Nothing was asked."),
+            "{}",
+            printed(&t)
+        );
+    }
+
     /// `edit` and `ask` take their text on a line of its own, and that line is used as
     /// it is: it is never read as a command.
     #[tokio::test]
     async fn text_for_edit_and_ask_is_taken_from_the_next_line() {
         let mut t = terminal(
-            "held\nedit 1 1\nquit\nask pairing-0001 fact.lookup example-garden-app 30\nheld\n",
+            "held\nedit 1 1\nquit\nask pairing-0001 --type fact.lookup --project example-garden-app --minutes 30\nheld\n",
         );
         assert!(matches!(t.next().await, Some(Command::Summary)));
         t.answer(Outcome::Summary(vec![summary("req-b1")]));
@@ -8938,7 +9026,7 @@ mod tests {
         let over = "é".repeat(64) + "x";
         let at_limit = "é".repeat(64);
         let input = format!(
-            "ask pairing-0001 fact.lookup {over} 30\nask pairing-0001 fact.lookup {at_limit} 30\nq\n"
+            "ask pairing-0001 --type fact.lookup --project {over} --minutes 30\nask pairing-0001 --type fact.lookup --project {at_limit} --minutes 30\nq\n"
         );
         let mut t = terminal(Box::leak(input.into_boxed_str()));
         let Some(Command::Ask { message, .. }) = t.next().await else {
@@ -8958,7 +9046,7 @@ mod tests {
     /// and one at the limit is sent as typed, with a role and wire times a peer accepts.
     #[tokio::test]
     async fn a_question_over_the_limit_is_not_sent() {
-        let ask = "ask pairing-0001 fact.lookup example-garden-app 30";
+        let ask = "ask pairing-0001 --type fact.lookup --project example-garden-app --minutes 30";
         let over = "q".repeat(crate::envelope::MAX_TEXT_CHARS + 1);
         let at_limit = "é".repeat(crate::envelope::MAX_TEXT_CHARS);
         let input = format!("{ask}\n{over}\n{ask}\n{at_limit}\n");
