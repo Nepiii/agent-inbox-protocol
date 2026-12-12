@@ -106,6 +106,26 @@ program does not keep it. So it is still asked at each opening and never kept; o
 inboxes are not migrated. Remembering it would be a separate, explicit opt-in with its own
 scope, removal and review.
 
+**What one secret changes** (the Product Lead, 12-12, after design-ux's runs: reopening
+asked the passphrase and the relay password every day). With the generated password kept as
+above, opening the inbox asks one secret, the passphrase. Against what is possible today:
+
+- A copy of the inbox's folder, without the passphrase: no change. The password is inside the
+  store, under the same passphrase-protected encryption as the keys; the folder gives neither.
+- The passphrase alone, without the folder: no change. It opens nothing elsewhere.
+- The folder and the passphrase together (a stolen or copied disk, and a guessed or watched
+  passphrase): today this already gives the inbox's keys, so its encrypted history and its
+  device's identity towards its contacts, until they revoke it, but no relay login. With the
+  stored password it also gives a login to the inbox's relay account, from any computer, until
+  the password is changed: the attacker can then act as the inbox without this computer. The
+  account is one `setup` made for this inbox alone, so nothing else of the person is reached;
+  an account the person was given and may use elsewhere is never stored (Decision 009).
+- What stays as today: no token at rest; the password is never in clear on disk, in a log or in
+  an output; a mismatch of account or relay origin fails closed; `setup` says that unlocking
+  the inbox also unlocks its relay account. A refreshable session token in place of the
+  password is not proposed: it would be a credential at rest of its own, with its own expiry
+  and revocation to design.
+
 This credential storage is its own pull request, apart from the session's, so that the
 session does not wait for it.
 
