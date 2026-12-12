@@ -447,12 +447,28 @@ for line in lines[1:]:
 for line in lines:
     m = re.fullmatch(r"adding (\S+) (\S+)", line)
     ok = ok and (m is None or m.group(2).startswith(m.group(1) + ".aip-new."))
+# Anything after the run identifier needs the one baseline, directly after it.
 base = [l for l in lines if l.startswith("baseline ")]
-if base:
-    m = re.fullmatch(r"baseline socket=(\w+)/(\w+) service=(\w+)/(\w+)", base[0])
-    files, active = (m.group(1), m.group(3)), (m.group(2), m.group(4))
-    ok = ok and len(base) == 1 and files in (("none", "none"), ("disabled", "static"), ("enabled", "static")) \
-        and active in (("inactive", "inactive"), ("active", "inactive"), ("active", "active"))
+if ok and len(lines) > 1:
+    m = re.fullmatch(r"baseline socket=(\w+)/(\w+) service=(\w+)/(\w+)", lines[1])
+    ok = m is not None and len(base) == 1
+    if ok:
+        files, active = (m.group(1), m.group(3)), (m.group(2), m.group(4))
+        ok = files in (("none", "none"), ("disabled", "static"), ("enabled", "static")) \
+            and active in (("inactive", "inactive"), ("active", "inactive"), ("active", "active"))
+        # Each install phase at most once (a later check may repeat "checking" and "checked"),
+        # and only where that baseline lets install take it.
+        for word in ("reloading", "enabling the socket", "starting the socket", "installed"):
+            ok = ok and lines.count(word) <= 1
+        ok = ok and ("enabling the socket" not in lines or files[0] != "enabled")
+        ok = ok and ("starting the socket" not in lines or active[0] != "active")
+        # A placement only after its own "adding", each at most once.
+        for i, line in enumerate(lines):
+            m = re.fullmatch(r"(adding|placed) (\S+) \S+", line)
+            if m:
+                ok = ok and sum(1 for l in lines if l.startswith(m.group(1) + " " + m.group(2) + " ")) == 1
+                if m.group(1) == "placed":
+                    ok = ok and any(l.startswith("adding " + m.group(2) + " ") for l in lines[:i])
 sys.exit(0 if ok else 1)
 '
 
@@ -478,12 +494,12 @@ rollback_steps() {
     fi
     python3 -I -c "$VALID_RECORD" "$RECORD" "$SVC" "$SOCKET_UNIT" "$SERVICE_UNIT" \
         || stop "the record is not one this script writes; nothing was undone"
-    baseline=$(sed -n 's/^baseline //p' "$RECORD")
-    if [ -z "$baseline" ]; then
+    if [ "$(wc -l < "$RECORD")" -eq 1 ]; then
         rm -f "$RECORD" || stop "could not remove $RECORD"
         echo 'rollback: the record shows no change: nothing was changed'
         return 0
     fi
+    baseline=$(sed -n 's/^baseline //p' "$RECORD")
     svc_before=${baseline##*/}
     # The socket runs only if that run started it; the service can have been started by the
     # socket that run started, or by its check's requests.

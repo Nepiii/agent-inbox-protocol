@@ -467,6 +467,46 @@ class Placement(unittest.TestCase):
         self.assertIn("not one this script writes", r.stderr)
         self.assertTrue(all(p.exists() for p in c.targets()))
 
+    def test_changes_recorded_without_their_baseline_keep_the_record(self):
+        c = Case()
+        self.assertEqual(c.run("run").returncode, 0)
+        rec = c.record_dir / "record"
+        rec.write_text("".join(l for l in rec.read_text().splitlines(True) if not l.startswith("baseline ")))
+        r = c.run("rollback")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("not one this script writes", r.stderr)
+        self.assertTrue(rec.exists())
+        self.assertTrue(all(p.exists() for p in c.targets()))
+
+    def test_inconsistent_phases_keep_the_record(self):
+        for what, edit in (
+                ("a duplicate baseline", lambda t: t.replace("\n", "\n" + t.splitlines()[1] + "\n", 1)),
+                ("a second start", lambda t: t + "starting the socket\n"),
+                ("a placement without its adding", lambda t: "".join(
+                    l for l in t.splitlines(True) if not l.startswith("adding "))),
+                ("a start the baseline rules out", lambda t: t.replace("socket=none/inactive", "socket=enabled/active")
+                 .replace("service=none/inactive", "service=static/inactive"))):
+            with self.subTest(what):
+                c = Case()
+                self.assertEqual(c.run("run").returncode, 0)
+                rec = c.record_dir / "record"
+                rec.write_text(edit(rec.read_text()))
+                r = c.run("rollback")
+                self.assertEqual(r.returncode, 1, r.stdout)
+                self.assertTrue(rec.exists())
+                self.assertTrue(all(p.exists() for p in c.targets()))
+
+    def test_a_run_identifier_alone_is_a_clean_prefix(self):
+        c = Case()
+        c.record_dir.mkdir(mode=0o700)
+        rec = c.record_dir / "record"
+        rec.write_text("run 20261212T090000Z-1234\n")
+        rec.chmod(0o600)
+        r = c.run("rollback")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("the record shows no change", r.stdout)
+        self.assertFalse(rec.exists())
+
     def test_a_baseline_install_would_not_accept_is_refused(self):
         c = Case()
         self.assertEqual(c.run("run").returncode, 0)
