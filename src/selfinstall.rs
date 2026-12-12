@@ -997,15 +997,29 @@ pub fn smoke(program: &Path, limit: Duration) -> Result<(), Refusal> {
             format!("the copied program {} {why}", shown(program)),
         )
     };
-    let mut child = Command::new(program)
-        .arg("--help")
-        .env_clear()
-        .current_dir("/")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|_| failed("could not be started"))?;
+    // A file just written can be refused for a moment with "text file busy" (ETXTBSY):
+    // another thread of a process that forks may still hold the descriptor it was written
+    // through, in a child between its fork and its exec (close-on-exec closes it only at
+    // exec). That one error is retried, within the limit; any other refusal is final, and
+    // its error is named.
+    let started = Instant::now();
+    let mut child = loop {
+        let spawned = Command::new(program)
+            .arg("--help")
+            .env_clear()
+            .current_dir("/")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn();
+        match spawned {
+            Ok(child) => break child,
+            Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) && started.elapsed() < limit => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(e) => return Err(failed(&format!("could not be started ({e})"))),
+        }
+    };
     let stdout = child.stdout.take();
     let (send, receive) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
@@ -1084,6 +1098,43 @@ pub fn rename_noreplace_at(dir: &impl AsFd, from: &str, to: &str) -> io::Result<
 
 #[cfg(test)]
 mod tests {
+
+    /// "Text file busy" while a descriptor written through is still open elsewhere (another
+    /// thread's child between fork and exec) is waited out within the limit; a file busy for
+    /// the whole limit is refused, and the error is named.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_busy_program_is_waited_for_within_the_limit() {
+        use std::io::Write as _;
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = std::env::temp_dir().join(format!("si-busy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        let program = dir.join("agent-inbox");
+        let mut file = std::fs::File::create(&program).unwrap();
+        file.write_all(b"#!/bin/sh\necho 'Usage: agent-inbox setup'\n")
+            .unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+        // Held open for writing for 200 ms: the first attempts are busy, then it runs.
+        let holder = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            drop(file);
+        });
+        smoke(&program, Duration::from_secs(10)).unwrap();
+        holder.join().unwrap();
+        // Busy for longer than the limit: refused, with the error named.
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&program)
+            .unwrap();
+        let refusal = smoke(&program, Duration::from_millis(300)).unwrap_err();
+        drop(file);
+        let text = format!("{refusal:?}");
+        assert!(text.contains("smoke-failed"), "{text}");
+        assert!(text.contains("could not be started"), "{text}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     use super::*;
 
     fn scratch(name: &str) -> PathBuf {
