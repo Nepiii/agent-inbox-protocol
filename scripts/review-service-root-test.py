@@ -42,6 +42,7 @@ def fail(op):
     if op in st.get("fail", []):
         sys.exit(1)
 if args[:1] == ["show"]:
+    fail("show")
     prop, unit = args[2], args[4]
     loaded = st["loaded"].get(unit, False)
     eff = {"DynamicUser": "yes", "NoNewPrivileges": "yes", "PrivateTmp": "yes",
@@ -144,11 +145,14 @@ JOURNALCTL = r'''#!/usr/bin/env python3
 import os, sys
 lines = open(os.environ["FAKE_JOURNAL"]).read().splitlines() if os.path.exists(os.environ["FAKE_JOURNAL"]) else []
 a = sys.argv[1:]
+mode = os.environ.get("FAKE_JOURNALCTL", "good")
 if "--show-cursor" in a:
-    if lines:
-        print(lines[-1])
+    if mode != "no-cursor":
+        print("synthetic last line")
         print("-- cursor: %d" % len(lines))
 elif "--after-cursor" in a:
+    if mode == "export-fails":
+        sys.exit(1)
     for line in lines[int(a[a.index("--after-cursor") + 1]):]:
         print(line)
 else:
@@ -216,12 +220,12 @@ class Case:
         self.state = json.loads((self.root / "state.json").read_text())
         return self.state
 
-    def run(self, cmd, service="good", left=60, reset=600):
+    def run(self, cmd, service="good", left=60, reset=600, journal="good"):
         env = {"PATH": f"{self.bin}:/usr/bin:/bin", "FAKE_STATE": str(self.root / "state.json"),
                "FIX": str(self.fix), "FAKE_JOURNAL": str(self.journal), "FAKE_SERVICE": service,
                "FAKE_UID": "1103", "FAKE_HEAD": "5d309d2df0cb7f322ccea40cf78898752c551d2f",
                "FAKE_READ_ONLY": READ_ONLY, "FAKE_LEFT": str(left), "FAKE_RESET": str(reset),
-               "LC_ALL": "C.UTF-8"}
+               "FAKE_JOURNALCTL": journal, "LC_ALL": "C.UTF-8"}
         return subprocess.run(["sh", str(self.script), cmd], env=env, capture_output=True, text=True, timeout=60)
 
     def targets(self):
@@ -242,20 +246,28 @@ def tearDownModule():
         shutil.rmtree(root, ignore_errors=True)
 
 
-class Install(unittest.TestCase):
-    def test_fresh_install_check_and_rollback(self):
+def make_socket(c):
+    import socket
+    c.run_dir.mkdir()
+    c.run_dir.chmod(0o755)
+    sk = socket.socket(socket.AF_UNIX)
+    sk.bind(str(c.run_dir / "review.sock"))
+    sk.close()
+    (c.run_dir / "review.sock").chmod(0o660)
+
+
+class Run(unittest.TestCase):
+    def test_install_check_then_deliberate_rollback(self):
         c = Case()
-        r = c.run("install")
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("effective configuration: ok", r.stdout)
-        self.assertTrue(all(p.exists() for p in c.targets()))
-        st = c.load()
-        self.assertTrue(st["enabled"])
-        self.assertEqual(st["active"]["aip-gh-review.socket"], "active")
-        r = c.run("check")
+        r = c.run("run")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertEqual(r.stdout.splitlines(), ["pr: reply ok, audit ok", "checks: reply ok, audit ok",
-                                                 "post: reply ok, audit ok", "check: all ok"])
+        self.assertIn("effective configuration: ok", r.stdout)
+        self.assertIn("post: reply ok, audit ok", r.stdout)
+        self.assertIn("run: installed and checked", r.stdout)
+        self.assertTrue(all(p.exists() for p in c.targets()))
+        self.assertEqual(sorted(x.name for x in c.units.iterdir()),
+                         ["aip-gh-review.service", "aip-gh-review.socket"])
+        self.assertEqual(c.run("check").returncode, 0)
         r = c.run("rollback")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertFalse(any(p.exists() for p in c.targets()))
@@ -265,36 +277,86 @@ class Install(unittest.TestCase):
         self.assertFalse((c.record_dir / "record").exists())
         self.assertEqual(list(c.work.iterdir()), [])
 
+    def test_a_second_run_never_undoes_the_first(self):
+        c = Case()
+        self.assertEqual(c.run("run").returncode, 0)
+        r = c.run("run")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("exists from an earlier run: nothing was changed", r.stderr)
+        self.assertNotIn("rolling back", r.stdout)
+        self.assertTrue(all(p.exists() for p in c.targets()))
+        self.assertEqual(c.load()["active"]["aip-gh-review.socket"], "active")
+
+    def test_a_failed_start_rolls_back_this_run(self):
+        c = Case()
+        c.state["fail"] = ["start"]
+        c.save()
+        r = c.run("run")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("rolling back what this run changed", r.stdout)
+        self.assertFalse(any(p.exists() for p in c.targets()))
+        self.assertFalse(c.load()["enabled"])
+        self.assertFalse((c.record_dir / "record").exists())
+        self.assertEqual([x.name for x in c.units.iterdir()], [])
+
+    def test_a_wrong_effective_setting_stops_before_start_and_rolls_back(self):
+        c = Case()
+        c.state["override"] = {"ProtectHome": "no"}
+        c.save()
+        r = c.run("run")
+        self.assertIn("ProtectHome=yes is not set", r.stderr)
+        self.assertNotIn("start aip-gh-review.socket", c.load().get("log", []))
+        self.assertFalse(any(p.exists() for p in c.targets()))
+
+    def test_a_failed_check_rolls_back_this_run(self):
+        c = Case()
+        r = c.run("run", service="no-post-audit")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("post: reply ok, audit FAILED", r.stdout)
+        self.assertIn("rolling back what this run changed", r.stdout)
+        self.assertFalse(any(p.exists() for p in c.targets()))
+
     def test_adopted_resources_are_left_as_they_were(self):
         c = Case()
         c.adopt_all()
-        c.state.update(enabled=True, active={"aip-gh-review.socket": "active", "aip-gh-review.service": "active"})
+        c.state.update(enabled=True,
+                       active={"aip-gh-review.socket": "active", "aip-gh-review.service": "active"})
         c.save()
-        c.run_dir.mkdir()
-        c.run_dir.chmod(0o755)
-        import socket
-        s = socket.socket(socket.AF_UNIX)
-        s.bind(str(c.run_dir / "review.sock"))
-        s.close()
-        (c.run_dir / "review.sock").chmod(0o660)
-        r = c.run("install")
-        self.assertEqual(r.returncode, 0, r.stderr)
+        make_socket(c)
+        r = c.run("run")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(c.load().get("log", []), [])
         r = c.run("rollback")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("kept: aip-gh-review.service (active, active before)", r.stdout)
-        self.assertIn("kept: aip-gh-review.socket", r.stdout)
         self.assertTrue(all(p.exists() for p in c.targets()))
         st = c.load()
         self.assertTrue(st["enabled"])
         self.assertEqual(st["active"]["aip-gh-review.service"], "active")
 
+    def test_another_run_holds_the_lock(self):
+        c = Case()
+        c.record_dir.mkdir(mode=0o700)
+        (c.record_dir / "lock").touch(mode=0o600)
+        holder = subprocess.Popen(["flock", str(c.record_dir / "lock"), "sleep", "5"])
+        try:
+            import time
+            time.sleep(0.3)
+            for cmd in ("run", "check", "rollback"):
+                r = c.run(cmd)
+                self.assertIn("holds the lock", r.stderr, cmd)
+            self.assertFalse(any(p.exists() for p in c.targets()))
+        finally:
+            holder.kill()
+            holder.wait()
+
 
 class RefusesBeforeAnyChange(unittest.TestCase):
     def refused(self, c, words):
-        r = c.run("install")
+        r = c.run("run")
         self.assertEqual(r.returncode, 1, r.stdout)
         self.assertIn(words, r.stderr)
+        self.assertNotIn("rolling back", r.stdout)
         self.assertFalse((c.record_dir / "record").exists())
         self.assertEqual(c.load().get("log", []), [])
         return r
@@ -305,6 +367,12 @@ class RefusesBeforeAnyChange(unittest.TestCase):
         c.save()
         self.refused(c, "unsupported unit file states")
         self.assertFalse(c.svc.exists())
+
+    def test_a_systemd_query_that_fails(self):
+        c = Case()
+        c.state["fail"] = ["show"]
+        c.save()
+        self.refused(c, "systemd did not answer")
 
     def test_a_service_active_without_its_socket(self):
         c = Case()
@@ -323,32 +391,29 @@ class RefusesBeforeAnyChange(unittest.TestCase):
         c = Case()
         (c.units / "aip-gh-review.service").write_bytes(b"[Service]\nExecStart=/bin/other\n")
         self.refused(c, "is not the pinned file")
-        self.assertEqual((c.units / "aip-gh-review.service").read_bytes(), b"[Service]\nExecStart=/bin/other\n")
+        self.assertEqual((c.units / "aip-gh-review.service").read_bytes(),
+                         b"[Service]\nExecStart=/bin/other\n")
+
+    def test_a_folder_at_a_target(self):
+        c = Case()
+        (c.units / "aip-gh-review.service").mkdir()
+        self.refused(c, "is not the pinned file")
+        self.assertEqual(list((c.units / "aip-gh-review.service").iterdir()), [])
 
     def test_a_changed_launcher(self):
         c = Case()
         c.launcher.write_bytes(b"#!/bin/sh\n")
         self.refused(c, "is not the reviewed launcher")
 
-    def test_a_record_from_an_earlier_run(self):
+    def test_a_linked_record(self):
         c = Case()
         c.record_dir.mkdir(mode=0o700)
-        (c.record_dir / "record").write_text("baseline socket=none/inactive service=none/inactive\n")
-        r = c.run("install")
-        self.assertIn("run rollback first", r.stderr)
-
-    def test_another_run_holds_the_lock(self):
-        c = Case()
-        c.record_dir.mkdir(mode=0o700)
-        holder = subprocess.Popen(["flock", str(c.record_dir / "lock"), "sleep", "5"])
-        try:
-            import time
-            time.sleep(0.3)
-            r = c.run("install")
-            self.assertIn("holds the lock", r.stderr)
-        finally:
-            holder.kill()
-            holder.wait()
+        (c.root / "elsewhere").write_text("")
+        (c.record_dir / "record").symlink_to(c.root / "elsewhere")
+        r = c.run("run")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("is not a", r.stderr)
+        self.assertEqual((c.root / "elsewhere").read_text(), "")
 
     def test_a_linked_runtime_folder(self):
         c = Case()
@@ -357,42 +422,42 @@ class RefusesBeforeAnyChange(unittest.TestCase):
         self.refused(c, "is not a real")
 
 
-class FailuresAfterAChangeRollBack(unittest.TestCase):
-    def test_failed_start(self):
+class Placement(unittest.TestCase):
+    def test_a_folder_appearing_at_the_target_gets_no_child(self):
+        """Between the plan and the link a folder appears at a target: ln -T refuses, nothing is put
+        inside it, the run's own temporary file is removed, and the run rolls back."""
         c = Case()
-        c.state["fail"] = ["start"]
-        c.save()
-        r = c.run("install")
-        self.assertEqual(r.returncode, 1)
-        self.assertIn("could not start the socket", r.stderr)
-        c.load()
-        c.state["fail"] = []
-        c.save()
-        r = c.run("rollback")
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertFalse(any(p.exists() for p in c.targets()))
-        self.assertFalse(c.load()["enabled"])
-
-    def test_wrong_effective_configuration_stops_before_start(self):
-        c = Case()
-        c.state["override"] = {"ProtectHome": "no"}
-        c.save()
-        r = c.run("install")
-        self.assertIn("ProtectHome=yes is not set", r.stderr)
-        self.assertNotIn("start aip-gh-review.socket", c.load().get("log", []))
-        r = c.run("rollback")
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertFalse(any(p.exists() for p in c.targets()))
+        target = c.units / "aip-gh-review.socket"
+        write_exec(c.bin / "chmod", "#!/bin/sh\ncase \"$2\" in *aip-gh-review.socket.aip-new.*) mkdir -p \"%s\";; esac\n"
+                   "exec /bin/chmod \"$@\"\n" % target)
+        r = c.run("run")
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("could not be placed", r.stderr)
+        self.assertTrue(target.is_dir())
+        self.assertEqual(list(target.iterdir()), [])
+        self.assertEqual([x.name for x in c.units.iterdir()], ["aip-gh-review.socket"])
 
     def test_a_file_changed_after_install_is_kept_with_the_record(self):
         c = Case()
-        self.assertEqual(c.run("install").returncode, 0)
-        (c.units / "aip-gh-review.service").write_bytes(b"[Service]\n# someone else's\n")
+        self.assertEqual(c.run("run").returncode, 0)
+        (c.units / "aip-gh-review.service").write_bytes(b"[Service]\n# someone else\n")
         r = c.run("rollback")
         self.assertEqual(r.returncode, 1)
-        self.assertIn("is no longer the file this run added", r.stderr)
+        self.assertIn("not provably the file that run placed", r.stdout)
         self.assertTrue((c.units / "aip-gh-review.service").exists())
         self.assertTrue((c.record_dir / "record").exists())
+
+    def test_identical_bytes_under_another_identity_are_kept(self):
+        c = Case()
+        self.assertEqual(c.run("run").returncode, 0)
+        unit = c.units / "aip-gh-review.service"
+        data = unit.read_bytes()
+        unit.unlink()
+        unit.write_bytes(data)
+        unit.chmod(0o644)
+        r = c.run("rollback")
+        self.assertEqual(r.returncode, 1)
+        self.assertTrue(unit.exists())
 
     def test_no_record_changes_nothing(self):
         c = Case()
@@ -404,49 +469,49 @@ class FailuresAfterAChangeRollBack(unittest.TestCase):
 
 
 class Check(unittest.TestCase):
-    def failed(self, mode):
+    def installed(self):
         c = Case()
-        self.assertEqual(c.run("install").returncode, 0)
-        r = c.run("check", service=mode)
+        self.assertEqual(c.run("run").returncode, 0)
+        return c
+
+    def failed(self, **kw):
+        c = self.installed()
+        r = c.run("check", **kw)
         self.assertEqual(r.returncode, 1, r.stdout)
-        self.assertIn("check failed: run rollback", r.stderr)
-        return r.stdout
+        self.assertTrue(all(p.exists() for p in c.targets()), "a stand-alone check changes nothing")
+        return r
 
     def test_an_unrelated_refused_line_does_not_stand_in_for_the_post(self):
-        out = self.failed("no-post-audit")
-        self.assertIn("post: reply ok, audit FAILED", out)
+        self.assertIn("post: reply ok, audit FAILED", self.failed(service="no-post-audit").stdout)
 
     def test_a_post_refused_for_another_reason(self):
-        out = self.failed("post-parse-refused")
-        self.assertIn("post: reply FAILED, audit FAILED", out)
+        self.assertIn("post: reply FAILED, audit FAILED", self.failed(service="post-parse-refused").stdout)
 
     def test_a_line_from_another_uid(self):
-        self.assertIn("pr: reply ok, audit FAILED", self.failed("wrong-uid"))
+        self.assertIn("pr: reply ok, audit FAILED", self.failed(service="wrong-uid").stdout)
+
+    def test_no_journal_cursor(self):
+        self.assertIn("the journal gave no cursor", self.failed(journal="no-cursor").stderr)
+
+    def test_a_failed_journal_read(self):
+        self.assertIn("could not read the service's journal", self.failed(journal="export-fails").stderr)
 
     def test_other_traffic_does_not_matter(self):
-        c = Case()
-        self.assertEqual(c.run("install").returncode, 0)
-        r = c.run("check", service="unrelated-refused")
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        c = self.installed()
+        self.assertEqual(c.run("check", service="unrelated-refused").returncode, 0)
 
     def test_an_implausible_limit_answer_stops_before_reading(self):
-        c = Case()
-        self.assertEqual(c.run("install").returncode, 0)
-        r = c.run("check", left=0, reset=90000)
-        self.assertEqual(r.returncode, 1)
+        r = self.failed(left=0, reset=90000)
         self.assertIn("limit answer is not as expected", r.stderr)
-        self.assertFalse(c.journal.exists())
 
     def test_a_soon_reset_read_limit_is_waited_for(self):
-        c = Case()
-        self.assertEqual(c.run("install").returncode, 0)
+        c = self.installed()
         r = c.run("check", left=1, reset=0)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("waiting 2 seconds", r.stdout)
 
     def test_check_needs_a_completed_install(self):
-        c = Case()
-        r = c.run("check")
+        r = Case().run("check")
         self.assertIn("no completed install is recorded", r.stderr)
 
 

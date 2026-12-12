@@ -1,54 +1,60 @@
 #!/bin/sh
-# The owner's root steps for the read-only review service (#156, merged as 8f9150d): install it,
-# check it, and, on any failure, take back exactly what this script changed. Run as root,
-# downloaded by its own pinned SHA-256 (the owner's paste does that), as:
+# The owner's root steps for the read-only review service (#156, merged as 8f9150d). Run as root,
+# downloaded by its own pinned SHA-256 (the owner's paste checks that before running anything):
 #
-#   sh review-service-root.sh install && sh review-service-root.sh check \
-#       || sh review-service-root.sh rollback
+#   sh review-service-root.sh run        install, check, and on a failure of either, roll back
+#                                        exactly what this run changed; one transaction
+#   sh review-service-root.sh check      the functional check again, changing nothing
+#   sh review-service-root.sh rollback   deliberate undo of a recorded install
 #
-# so that a failed install (after a partial change) or a failed check is followed by rollback.
+# All three hold one lock (a regular file in the root-only record folder) for their whole run.
 #
-# install, in order, stopping at the first failure with one line "review-service: stopped: ...":
-#  1. Root only; one run at a time (a lock in its own root-only folder, also held by check and
-#     rollback). No record of an earlier run.
+# run, in order, stopping at the first failure with one line "review-service: stopped: ...":
+#  1. Root only; the lock; no record of an earlier run (an earlier record stops run before any
+#     change, and run then never rolls anything back).
 #  2. The launcher the service imports, /usr/local/bin/aip-gh-review, is a regular file,
 #     root:root 755, with its reviewed SHA-256.
-#  3. The baseline, as systemd resolves it: each unit either not found or loaded from exactly its
-#     file in /etc/systemd/system, with no drop-in of any kind (systemd's own DropInPaths, which
-#     include global type drop-ins); the socket disabled or enabled, the service static; each
-#     inactive or active, and the service never active without the socket. Anything else stops
-#     before any change. /run/aip-github, if present, is a real root:root 755 folder.
-#  4. Each target file is absent (it will be added) or already the pinned bytes, root:root and
-#     the pinned mode (adopted; never rewritten). Anything else stops before any change.
+#  3. The baseline, as systemd resolves it (a systemd query that fails stops; it is never read as
+#     "absent"): each unit either not found or loaded from exactly its file in
+#     /etc/systemd/system, with no drop-in of any kind (systemd's own DropInPaths, which include
+#     global type drop-ins); the socket disabled or enabled, the service static; each inactive or
+#     active, and the service never active without the socket. /run/aip-github, if present, is a
+#     real root:root 755 folder. Anything else stops before any change.
+#  4. Each target is absent (it will be added) or already the pinned bytes, root:root and the
+#     pinned mode (adopted; never rewritten). Anything else stops before any change.
 #  5. The three files come from the merged commit over HTTPS only, redirects included, with no
 #     .curlrc, into a private folder of this run (removed on every exit), each against its pin.
-#  6. Every change is written to the record before it is made: each file is placed under a new
-#     name and linked into place (a link never replaces an existing file); systemd is reloaded,
-#     and the effective configuration is checked before anything starts: the unit sources and
-#     no drop-ins again, and the service's and socket's settings that keep it read-only and
-#     reachable only by comms. Then the socket is enabled (if it was not) and started (if it was
-#     not), and must be active, /run/aip-github a real root:root 755 folder and the socket
+#  6. The record starts with this run's own identifier; every change is written to it before it
+#     is made. A file is written to a new temporary file created exclusively beside its target
+#     (its name recorded), linked to exactly the target name (never into a folder, never over an
+#     existing file), its temporary name removed (on every exit), and then its identity recorded:
+#     device, inode and change time to the nanosecond. systemd is reloaded and the effective configuration checked before anything starts:
+#     the unit sources and no drop-ins again, and the settings that keep the service read-only
+#     and the socket for comms only. Then the socket is enabled (if it was not) and started (if it
+#     was not), and must be active, /run/aip-github a real root:root 755 folder and the socket
 #     root:comms 660.
+#  7. The functional check (below). If 6 or 7 fails, run rolls back the record it started, and
+#     only that one.
 #
-# check is the functional test, run after install: the socket's identity again; GitHub's limit
-# for reads without a token (60 an hour for the machine, shared with anything else reading
-# that way) must leave room for its two reads, or it says so and waits for GitHub's reset (at
-# most an hour), since the paste rolls back on any failure; then, as comms
-# through the socket, pr and checks on fixed public targets, and a well-formed post that the
-# service's read-only policy must refuse; each reply judged exactly, and each request's own audit
-# line (bound to the client's PID, read after a journal cursor taken first) judged exactly. Its
-# 'checks' target is a merge commit with no commit statuses: a transport check. Functional
-# acceptance on a reviewed pull request head waits for the launcher's fix for statuses posted by
-# a GitHub App (the combined status answer gives no creator for them), and its new digest here.
+# check: the socket's identity again; GitHub's limit for reads without a token (60 an hour for
+# the machine, shared with anything else reading that way) must leave room for its reads, or it
+# says so and waits for GitHub's reset (at most an hour); a cursor of the whole system journal is
+# taken first (no cursor, no check); then, as comms through the socket, pr and checks on fixed
+# public targets, and a well-formed post that the service's read-only policy must refuse; each
+# reply judged exactly, and each request's own audit line (bound to the client's PID, read after
+# that cursor; a failed read fails the check) judged exactly. Its 'checks' target is a merge
+# commit with no commit statuses: a transport check only. Functional acceptance on a reviewed
+# pull request head waits for the launcher's fix for statuses posted by a GitHub App (the
+# combined status answer gives no creator for them), and its new digest here.
 #
-# rollback undoes, in reverse, only what the record says this run did, and only when the state
-# is provably this run's: it stops the service only if it was inactive before the session and
-# the socket only if this run started it, disables the socket only if this run enabled it, and
-# removes a file only if this run added it and it still has the pinned bytes, owner and mode.
-# When something cannot be proved, it stops and keeps the record. Without a record, it changes
-# nothing.
+# rollback undoes, in reverse, only what the record says that run did, and only what is provably
+# its own: it stops the socket only if the run started it and the service only if it was
+# inactive before, disables the socket only if the run enabled it, and removes a file only if
+# its recorded identity (device, inode, change time) still matches and it still has the pinned
+# bytes, owner and mode. A file whose placement was begun but not recorded as finished, or that
+# no longer matches, is left in place, with the record. Without a record, nothing.
 set -u
-umask 022
+umask 077
 
 # What a test copy may rewrite (scripts/review-service-root-test.py); nothing else does.
 OWNER='root'
@@ -75,9 +81,11 @@ READ_ONLY='this service only reads (pr, checks); posting a status is not support
 
 SOCK="$RUN_DIR/review.sock"
 RECORD="$RECORD_DIR/record"
+LOCK="$RECORD_DIR/lock"
 SOCKET_UNIT="$UNITS/aip-gh-review.socket"
 SERVICE_UNIT="$UNITS/aip-gh-review.service"
 work=''
+tmp=''
 
 stop() {
     printf 'review-service: stopped: %s\n' "$1" >&2
@@ -85,6 +93,9 @@ stop() {
 }
 
 cleanup() {
+    if [ -n "$tmp" ] && [ -f "$tmp" ] && [ ! -L "$tmp" ]; then
+        rm -f "$tmp"
+    fi
     if [ -n "$work" ] && [ -d "$work" ]; then
         rm -rf "$work"
     fi
@@ -96,6 +107,12 @@ sha_of() {
     sha256sum "$1" | cut -d ' ' -f 1
 }
 
+# identity: device, inode and the change time to the nanosecond (an inode number alone can be
+# reused by a file made after ours was removed).
+identity() {
+    stat -c '%d:%i:%.9Z' "$1"
+}
+
 # exact <path> <sha256> <mode>: a regular file, not a link, owned as expected, with that mode
 # and those bytes.
 exact() {
@@ -104,8 +121,9 @@ exact() {
         && [ "$(sha_of "$1")" = "$2" ]
 }
 
+# prop <unit> <property>: systemd's value; a failed query stops (it is never read as empty).
 prop() {
-    systemctl show -p "$2" --value "$1" 2>/dev/null
+    systemctl show -p "$2" --value "$1" || stop "systemd did not answer for $1 $2"
 }
 
 note() {
@@ -113,7 +131,11 @@ note() {
 }
 
 recorded() {
-    [ -f "$RECORD" ] && grep -qx "$1" "$RECORD"
+    grep -qx "$1" "$RECORD"
+}
+
+private_file() {
+    [ -f "$1" ] && [ ! -L "$1" ] && [ "$(stat -c '%U:%G %a' "$1")" = "$OWNER:$GROUP 600" ]
 }
 
 as_root_with_lock() {
@@ -126,8 +148,15 @@ as_root_with_lock() {
     else
         mkdir -m 700 "$RECORD_DIR" || stop "could not make $RECORD_DIR"
     fi
-    exec 9>>"$RECORD_DIR/lock" || stop "could not open the lock"
+    if [ -e "$LOCK" ] || [ -L "$LOCK" ]; then
+        private_file "$LOCK" || stop "$LOCK is not a $OWNER:$GROUP 600 file"
+    fi
+    exec 9>>"$LOCK" || stop "could not open the lock"
+    private_file "$LOCK" || stop "$LOCK is not a $OWNER:$GROUP 600 file"
     flock -n 9 || stop "another run of this script holds the lock"
+    if [ -e "$RECORD" ] || [ -L "$RECORD" ]; then
+        private_file "$RECORD" || stop "$RECORD is not a $OWNER:$GROUP 600 file"
+    fi
 }
 
 run_dir_ok() {
@@ -143,12 +172,12 @@ socket_ok() {
 # sources_ok <when>: each unit loaded from exactly its file here, with no drop-in at all.
 sources_ok() {
     for unit in aip-gh-review.socket aip-gh-review.service; do
-        [ "$(prop "$unit" FragmentPath)" = "$UNITS/$unit" ] \
-            || stop "$unit is not loaded from $UNITS/$unit ($1)"
-        [ -z "$(prop "$unit" DropInPaths)" ] \
-            || stop "$unit has drop-ins: $(prop "$unit" DropInPaths) ($1)"
-        [ -z "$(prop "$unit" SourcePath)" ] \
-            || stop "$unit is generated from $(prop "$unit" SourcePath) ($1)"
+        v=$(prop "$unit" FragmentPath) || exit 1
+        [ "$v" = "$UNITS/$unit" ] || stop "$unit is not loaded from $UNITS/$unit ($1)"
+        v=$(prop "$unit" DropInPaths) || exit 1
+        [ -z "$v" ] || stop "$unit has drop-ins: $v ($1)"
+        v=$(prop "$unit" SourcePath) || exit 1
+        [ -z "$v" ] || stop "$unit is generated from $v ($1)"
     done
 }
 
@@ -157,20 +186,20 @@ effective_ok() {
     sources_ok 'after reloading'
     for want in DynamicUser=yes NoNewPrivileges=yes PrivateTmp=yes ProtectSystem=strict \
         ProtectHome=yes; do
-        [ "$(prop aip-gh-review.service "${want%%=*}")" = "${want#*=}" ] \
-            || stop "the service's effective $want is not set"
+        v=$(prop aip-gh-review.service "${want%%=*}") || exit 1
+        [ "$v" = "${want#*=}" ] || stop "the service's effective $want is not set"
     done
-    case "$(prop aip-gh-review.service ExecStart)" in
+    v=$(prop aip-gh-review.service ExecStart) || exit 1
+    case "$v" in
         *"path=$SVC ; argv[]=$SVC ;"*) ;;
         *) stop "the service does not start exactly $SVC" ;;
     esac
-    [ "$(prop aip-gh-review.socket Listen)" = "$SOCK (Stream)" ] \
-        || stop "the socket does not listen on exactly $SOCK"
-    if ! { [ "$(prop aip-gh-review.socket SocketGroup)" = "$BUILDER" ] \
-        && [ "$(prop aip-gh-review.socket SocketMode)" = 0660 ] \
-        && [ "$(prop aip-gh-review.socket Accept)" = no ]; }; then
-        stop "the socket's group, mode or accept setting is not as reviewed"
-    fi
+    v=$(prop aip-gh-review.socket Listen) || exit 1
+    [ "$v" = "$SOCK (Stream)" ] || stop "the socket does not listen on exactly $SOCK"
+    for want in "SocketGroup=$BUILDER" SocketMode=0660 Accept=no; do
+        v=$(prop aip-gh-review.socket "${want%%=*}") || exit 1
+        [ "$v" = "${want#*=}" ] || stop "the socket's effective $want is not set"
+    done
 }
 
 # plan <path> <sha256> <mode>: "add" when absent, "adopt" when already exact; stops otherwise.
@@ -184,30 +213,33 @@ plan() {
     fi
 }
 
-# place <source> <path> <mode>: a new file under a temporary name, then linked into place (a
-# link never replaces an existing file).
+# place <source> <path> <mode>: a temporary file created exclusively beside the target, its
+# identity recorded, then linked to exactly the target name (ln -T: never into a folder, never
+# over an existing name).
 place() {
-    tmp="$2.aip-new.$$"
-    if [ -e "$tmp" ] || [ -L "$tmp" ]; then
-        stop "$tmp exists"
+    tmp=$(mktemp "$2.aip-new.XXXXXX") || stop "could not create a temporary file beside $2"
+    cat "$1" > "$tmp" || stop "could not write $tmp"
+    if ! { chown "$OWNER:$GROUP" "$tmp" && chmod "$3" "$tmp"; }; then
+        stop "could not set $tmp's owner and mode"
     fi
-    install -o "$OWNER" -g "$GROUP" -m "$3" "$1" "$tmp" || stop "could not write $tmp"
-    if ! ln "$tmp" "$2"; then
-        rm -f "$tmp"
-        stop "$2 appeared before it could be placed"
-    fi
+    note "adding $2 $tmp"
+    ln -T "$tmp" "$2" || stop "$2 could not be placed (something is there)"
     rm -f "$tmp" || stop "could not remove $tmp"
+    tmp=''
+    note "placed $2 $(identity "$2")"
 }
 
-install_cmd() {
-    as_root_with_lock
-    [ ! -e "$RECORD" ] || stop "$RECORD exists from an earlier run: run rollback first"
+# install_steps <run id>: steps 2 to 6; the caller holds the lock and has checked there is no
+# record.
+install_steps() {
+    trap cleanup EXIT
+    trap 'exit 1' HUP INT TERM
     exact "$LAUNCHER" "$LAUNCHER_SHA" 755 \
         || stop "$LAUNCHER is not the reviewed launcher ($OWNER:$GROUP 755, its SHA-256)"
-    sock_files=$(prop aip-gh-review.socket UnitFileState)
-    sock_active=$(prop aip-gh-review.socket ActiveState)
-    svc_files=$(prop aip-gh-review.service UnitFileState)
-    svc_active=$(prop aip-gh-review.service ActiveState)
+    sock_files=$(prop aip-gh-review.socket UnitFileState) || exit 1
+    sock_active=$(prop aip-gh-review.socket ActiveState) || exit 1
+    svc_files=$(prop aip-gh-review.service UnitFileState) || exit 1
+    svc_active=$(prop aip-gh-review.service ActiveState) || exit 1
     case "$sock_files/$svc_files" in
         / | disabled/static | enabled/static) ;;
         *) stop "unsupported unit file states: socket '$sock_files', service '$svc_files'" ;;
@@ -220,8 +252,8 @@ install_cmd() {
         sources_ok 'before any change'
     fi
     for unit in aip-gh-review.socket aip-gh-review.service; do
-        [ -z "$(prop "$unit" DropInPaths)" ] \
-            || stop "$unit has drop-ins: $(prop "$unit" DropInPaths)"
+        v=$(prop "$unit" DropInPaths) || exit 1
+        [ -z "$v" ] || stop "$unit has drop-ins: $v"
     done
     if [ -e "$RUN_DIR" ] || [ -L "$RUN_DIR" ]; then
         run_dir_ok || stop "$RUN_DIR is not a real $OWNER:$GROUP 755 folder"
@@ -242,13 +274,17 @@ install_cmd() {
         printf 'downloaded: %s ok\n' "$2"
     done
 
+    ( umask 077 && : > "$RECORD" ) || stop "could not create the record; nothing was changed"
+    if ! { chown "$OWNER:$GROUP" "$RECORD" && chmod 600 "$RECORD"; }; then
+        stop "could not make the record private"
+    fi
+    note "run $run_id"
     note "baseline socket=${sock_files:-none}/$sock_active service=${svc_files:-none}/$svc_active"
     for item in "$p_svc svc.py $SVC 755" "$p_socket socket $SOCKET_UNIT 644" \
         "$p_service service $SERVICE_UNIT 644"; do
         # shellcheck disable=SC2086
         set -- $item
         if [ "$1" = add ]; then
-            note "adding $3"
             place "$work/$2" "$3" "$4"
         fi
     done
@@ -271,7 +307,8 @@ install_cmd() {
         note "starting the socket"
         systemctl start aip-gh-review.socket || stop "could not start the socket"
     fi
-    [ "$(prop aip-gh-review.socket ActiveState)" = active ] || stop "the socket is not active"
+    v=$(prop aip-gh-review.socket ActiveState) || exit 1
+    [ "$v" = active ] || stop "the socket is not active"
     socket_ok || stop "$RUN_DIR or $SOCK is not as reviewed"
     note "installed"
     printf 'installed: socket active, %s %s:%s 660\n' "$SOCK" "$OWNER" "$BUILDER"
@@ -346,7 +383,7 @@ print(int(core["remaining"]), max(0, int(core["reset"] - time.time()) + 2))
 room_to_read() {
     rate=$(curl -q --proto =https --proto-redir =https --tlsv1.2 -fsS \
         https://api.github.com/rate_limit | python3 -I -c "$RATE") \
-        || stop "could not read GitHub's limit for reads without a token; run check again later"
+        || stop "could not read GitHub's limit for reads without a token"
     left=${rate%% *}
     wait_s=${rate##* }
     if [ "$left" -lt 3 ]; then
@@ -357,40 +394,41 @@ room_to_read() {
     fi
 }
 
-check_cmd() {
-    as_root_with_lock
+# check_steps: the functional check; the caller holds the lock.
+check_steps() {
+    trap cleanup EXIT
+    trap 'exit 1' HUP INT TERM
     recorded installed || stop "no completed install is recorded"
-    [ "$(prop aip-gh-review.socket ActiveState)" = active ] || stop "the socket is not active"
+    v=$(prop aip-gh-review.socket ActiveState) || exit 1
+    [ "$v" = active ] || stop "the socket is not active"
     socket_ok || stop "$RUN_DIR or $SOCK is not as reviewed"
     sources_ok 'at check'
     uid=$(id -u "$BUILDER") || stop "there is no $BUILDER account"
     room_to_read
-    work=$(mktemp -d "$WORK_PARENT/aip-review-svc.XXXXXX") || stop "could not make a private folder"
-    cursor=$(journalctl -u aip-gh-review.service -n 1 --show-cursor -o cat --no-pager 2>/dev/null \
-        | sed -n 's/^-- cursor: //p')
+    [ -n "$work" ] || work=$(mktemp -d "$WORK_PARENT/aip-review-svc.XXXXXX") \
+        || stop "could not make a private folder"
+    cursor=$(journalctl -n 1 --show-cursor -o cat --no-pager | sed -n 's/^-- cursor: //p') \
+        || stop "could not read the journal's cursor"
+    [ -n "$cursor" ] || stop "the journal gave no cursor"
     {
         ask pr "$CHECK_PR"
         ask checks "$CHECKS_SHA"
         ask post "$CHECK_PR" "$CHECK_SHA" pending "$CHECK_ROW"
     } > "$work/replies" 2>/dev/null
     sleep 1
-    if [ -n "$cursor" ]; then
-        journalctl -u aip-gh-review.service --after-cursor "$cursor" -o cat --no-pager \
-            > "$work/journal"
-    else
-        journalctl -u aip-gh-review.service -o cat --no-pager > "$work/journal"
-    fi
+    journalctl -u aip-gh-review.service --after-cursor "$cursor" -o cat --no-pager \
+        > "$work/journal" || stop "could not read the service's journal after the cursor"
     if python3 -I -c "$JUDGE" "$work/replies" "$work/journal" "$uid" "$CHECK_PR" "$CHECK_SHA" \
         "$CHECKS_SHA" "$CHECK_ROW" "$READ_ONLY"; then
         note "checked"
         echo 'check: all ok'
     else
-        stop "check failed: run rollback"
+        stop "the functional check failed"
     fi
 }
 
-rollback_cmd() {
-    as_root_with_lock
+# rollback_steps: undo what the record says; the caller holds the lock.
+rollback_steps() {
     if [ ! -f "$RECORD" ]; then
         echo 'rollback: no record of an install: nothing was changed'
         return 0
@@ -401,7 +439,15 @@ rollback_cmd() {
         echo 'rollback: the record shows no change: nothing was changed'
         return 0
     fi
+    case "$baseline" in
+        "socket="*"/"*" service="*"/"*) ;;
+        *) stop "the record's baseline is not readable; nothing was undone" ;;
+    esac
     svc_before=${baseline##*/}
+    case "$svc_before" in
+        active | inactive) ;;
+        *) stop "the record's baseline service state '$svc_before' is not one install accepts" ;;
+    esac
     if recorded 'starting the socket'; then
         systemctl stop aip-gh-review.socket || stop "could not stop the socket; the record is kept"
     fi
@@ -410,14 +456,14 @@ rollback_cmd() {
             || stop "could not stop the service; the record is kept"
     fi
     for unit in aip-gh-review.socket aip-gh-review.service; do
-        state=$(prop "$unit" ActiveState)
+        state=$(prop "$unit" ActiveState) || exit 1
         if [ "$unit" = aip-gh-review.service ] && [ "$svc_before" = active ]; then
             printf 'kept: %s (%s, active before)\n' "$unit" "$state"
         elif [ "$unit" = aip-gh-review.socket ] && ! recorded 'starting the socket'; then
-            printf 'kept: %s (%s, not started by this run)\n' "$unit" "$state"
+            printf 'kept: %s (%s, not started by that run)\n' "$unit" "$state"
         else
             case "$state" in
-                inactive | failed | '') printf 'stopped: %s\n' "$unit" ;;
+                inactive | failed) printf 'stopped: %s\n' "$unit" ;;
                 *) stop "$unit is still $state; the record is kept" ;;
             esac
         fi
@@ -427,30 +473,60 @@ rollback_cmd() {
             || stop "could not disable the socket; the record is kept"
         echo 'undone: enabling the socket'
     fi
+    kept=''
     for item in "$SERVICE_UNIT $SERVICE_SHA 644" "$SOCKET_UNIT $SOCKET_SHA 644" \
         "$SVC $SVC_SHA 755"; do
         # shellcheck disable=SC2086
         set -- $item
-        recorded "adding $1" || continue
+        grep -q "^adding $1 " "$RECORD" || continue
+        tmp_rec=$(sed -n "s|^adding $1 \\(.*\\)\$|\\1|p" "$RECORD")
+        case "$tmp_rec" in
+            "$1".aip-new.??????)
+                if [ -f "$tmp_rec" ] && [ ! -L "$tmp_rec" ]; then
+                    rm -f "$tmp_rec" && printf 'removed: %s (the temporary file of that run)\n' "$tmp_rec"
+                fi
+                ;;
+        esac
+        id_rec=$(sed -n "s|^placed $1 \\([0-9]*:[0-9]*:[0-9.]*\\)\$|\\1|p" "$RECORD")
         if [ ! -e "$1" ] && [ ! -L "$1" ]; then
             printf 'absent: %s\n' "$1"
-        elif exact "$1" "$2" "$3"; then
+        elif [ -n "$id_rec" ] && [ ! -L "$1" ] && [ "$(identity "$1")" = "$id_rec" ] \
+            && exact "$1" "$2" "$3"; then
             rm -f "$1" || stop "could not remove $1; the record is kept"
             printf 'removed: %s\n' "$1"
         else
-            stop "$1 is no longer the file this run added; it is kept, and so is the record"
+            printf 'kept: %s (not provably the file that run placed)\n' "$1"
+            kept=yes
         fi
     done
     if recorded 'reloading'; then
         systemctl daemon-reload || stop "systemctl daemon-reload failed; the record is kept"
     fi
+    [ -z "$kept" ] || stop "a file was kept; so is the record, for a person to decide"
     rm -f "$RECORD" || stop "could not remove $RECORD"
     echo 'rollback: done'
 }
 
+run_cmd() {
+    as_root_with_lock
+    if [ -e "$RECORD" ]; then
+        stop "$RECORD exists from an earlier run: nothing was changed (see 'rollback' to undo that run)"
+    fi
+    run_id="$(date -u +%Y%m%dT%H%M%SZ)-$$"
+    if ( install_steps ) && ( check_steps ); then
+        echo 'run: installed and checked'
+        return 0
+    fi
+    if [ -f "$RECORD" ] && [ "$(sed -n 1p "$RECORD")" = "run $run_id" ]; then
+        echo 'run: failed: rolling back what this run changed'
+        rollback_steps
+    fi
+    stop "the install was not completed"
+}
+
 case "${1-}:$#" in
-    install:1) install_cmd ;;
-    check:1) check_cmd ;;
-    rollback:1) rollback_cmd ;;
-    *) stop "usage: sh review-service-root.sh install | check | rollback" ;;
+    run:1) run_cmd ;;
+    check:1) as_root_with_lock; check_steps ;;
+    rollback:1) as_root_with_lock; rollback_steps ;;
+    *) stop "usage: sh review-service-root.sh run | check | rollback" ;;
 esac
