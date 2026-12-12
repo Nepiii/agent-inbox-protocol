@@ -6186,6 +6186,11 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
         ));
     }
 
+    fn question_closed(&mut self, _pairing_id: &str, request_id: &str) {
+        // Silent: what is kept of the question's text goes with it.
+        self.forget_question(request_id);
+    }
+
     fn unsent(&mut self, pairing_id: &str, request_id: &str, why: &str) {
         self.forget_question(request_id);
         self.say(format!(
@@ -7716,6 +7721,20 @@ mod tests {
         b.answer(Outcome::Review(Box::new(review())));
         assert!(b.waiting.is_none());
         assert!(b.next().await.is_none());
+    }
+
+    /// A sent question that goes unanswered (its deadline, or its pairing) takes the text
+    /// the console kept with it, silently.
+    #[test]
+    fn a_closed_question_leaves_nothing_behind_and_prints_nothing() {
+        let mut t = terminal("");
+        t.asked_text
+            .insert("req-q9".into(), "When is the seed order due?".into());
+        t.asked_order.push_back("req-q9".into());
+        Console::question_closed(&mut t, "pairing-0001", "req-q9");
+        assert!(t.asked_text.is_empty());
+        assert!(t.asked_order.is_empty());
+        assert_eq!(printed(&t), "");
     }
 
     /// `review` takes the earliest reply still waiting for a decision, by when it was taken
