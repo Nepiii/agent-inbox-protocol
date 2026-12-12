@@ -336,6 +336,7 @@ impl Channel for Recorder {
         };
         vec![agent_inbox::owner::Peer {
             pairing_id: PEER.into(),
+            name: None,
             user_id: "@agent-b:relay.example".into(),
             state,
         }]
