@@ -155,6 +155,26 @@ retry cannot work this way, and the choice comes back here.
   automatic retry is claimed, the next completed event is shown to reach the workflow;
   otherwise a person stays the fallback after the first retry.
 
+## The write trial (2026-12-11)
+
+The owner turned the switch on at about 13:46Z, supervised, with a cutoff of 20:00Z. What the
+reporter decided was read from each of its runs' logs:
+
+- Until 15:27Z, every reporter run that fired was for a `macos` run that had succeeded: each
+  decided "nothing to do" and its retry job was skipped. No write was made.
+- 15:28Z: reporter run 48813844954, for `macos` run 48810860996 (a pull request's run, not a
+  release), decided that the macOS job had got no runner (cancelled, no runner, no steps, 936
+  seconds from start to end) and asked for a retry. Its retry job (150084202449) made the one
+  call; the run's attempt 2 started at 15:28:17Z, started by `github-actions[bot]` within
+  that job's own minute. Its macOS job got a runner at 15:38:25Z and ended with success at
+  15:49:06Z.
+- The first outcome was reported to the Product Lead at 15:39Z, for the switch to be turned
+  off; the trial watcher stopped there.
+
+So a re-run requested with the built-in token does start, and its macOS job can get a runner:
+the condition in "Done" above is shown for one retry. A second automatic retry was not seen,
+so a person stays the fallback after the first.
+
 ## review-security's view (2026-12-11, on 712a3c5f and 21284ab6)
 
 Taken into this version: the job-scoped built-in token in a default-branch `workflow_run`
