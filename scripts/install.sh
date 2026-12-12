@@ -24,8 +24,8 @@
 #    (agent-inbox self-install --to ~/aip): it checks the folders above ~/aip, runs itself once,
 #    and publishes ~/aip with one exclusive atomic rename, or stops with nothing installed.
 #
-# No start-up file is changed. Any stop prints one line, naming the check in square brackets,
-# and ends with "Nothing was installed."
+# No start-up file is changed. Any stop prints one line in the program's own format, ending with
+# the check's code in square brackets: "agent-inbox install: <what> Nothing was installed. [<code>]".
 set -u
 umask 077
 
@@ -40,7 +40,7 @@ REPO='Nepiii/agent-inbox-protocol'
 stage=''
 
 stop() {
-    printf '[%s] %s Nothing was installed.\n' "$1" "$2" >&2
+    printf 'agent-inbox install: %s Nothing was installed. [%s]\n' "$2" "$1" >&2
     exit 1
 }
 
@@ -147,14 +147,9 @@ errors="$stage/self-install.err"
 if ! "$staged/agent-inbox" self-install --to "$dest" >/dev/null 2>"$errors"; then
     line=$(tail -n 1 "$errors")
     case "$line" in
-        '['*']'*) ;;
-        *) line='[self-install] The program did not install itself.' ;;
+        'agent-inbox: '*'['*']') printf '%s\n' "$line" >&2; exit 1 ;;
     esac
-    case "$line" in
-        *'othing was installed'*) printf '%s\n' "$line" >&2 ;;
-        *) printf '%s Nothing was installed.\n' "$line" >&2 ;;
-    esac
-    exit 1
+    stop self-install "The program did not install itself."
 fi
 
 reopen="$dest/agent-inbox"

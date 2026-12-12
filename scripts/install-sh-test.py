@@ -34,7 +34,7 @@ echo "run $*" >> "$RAN"
 [ "$1" = self-install ] && [ "$2" = --to ] || exit 2
 case "$FAKE_SELF" in
   ok) mkdir "$3" && cp "$(dirname "$0")/agent-inbox" "$(dirname "$0")/THIRD-PARTY-NOTICES" "$3/" ;;
-  bracket) echo "[parent-unsafe] a folder above $3 can be written by others" >&2; exit 1 ;;
+  bracket) echo "agent-inbox: a folder above $3 can be written by others; nothing was installed [parent-unsafe]" >&2; exit 1 ;;
   *) echo "something went wrong" >&2; exit 1 ;;
 esac
 """
@@ -222,8 +222,9 @@ class Refuses(unittest.TestCase):
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         lines = r.stderr.splitlines()
         self.assertEqual(len(lines), 1, r.stderr)
-        self.assertTrue(lines[0].startswith(f"[{check}] "), lines[0])
-        self.assertTrue(lines[0].endswith("Nothing was installed."), lines[0])
+        self.assertTrue(lines[0].startswith("agent-inbox"), lines[0])
+        self.assertTrue(lines[0].endswith(f" [{check}]"), lines[0])
+        self.assertIn("othing was installed", lines[0])
         self.assertNotIn("Installed.", r.stdout)
         self.assertFalse(c.dest.exists(), "something was installed")
         self.assertEqual(c.ran_program(), ran)
@@ -253,7 +254,7 @@ class Refuses(unittest.TestCase):
         (c.dest / "mine").write_text("keep")
         r = c.run()
         self.assertEqual(r.returncode, 1)
-        self.assertTrue(r.stderr.startswith("[destination-exists] "))
+        self.assertTrue(r.stderr.rstrip("\n").endswith(" [destination-exists]"), r.stderr)
         self.assertEqual((c.dest / "mine").read_text(), "keep")
         self.assertFalse(c.log.exists())
         self.assertFalse(c.ran_program())
@@ -262,7 +263,7 @@ class Refuses(unittest.TestCase):
         c = Case()
         (c.home / "aip").symlink_to(c.root / "elsewhere")
         r = c.run()
-        self.assertTrue(r.stderr.startswith("[destination-exists] "))
+        self.assertTrue(r.stderr.rstrip("\n").endswith(" [destination-exists]"), r.stderr)
         self.assertFalse((c.root / "elsewhere").exists())
 
     def test_a_failed_download(self):
