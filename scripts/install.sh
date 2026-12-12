@@ -13,11 +13,13 @@
 #    happens. Nothing else is written or removed.
 # 4. The archive is downloaded over HTTPS only, redirects included (curl -q: no .curlrc).
 # 5. Its SHA-256 must equal the one pinned below for this release and platform.
-# 6. If the GitHub CLI holds a github.com credential, the archive's build provenance
-#    attestation must also verify on github.com: this repository's release workflow at the tag,
-#    built from the commit, on a GitHub-hosted runner. If that check cannot complete or does not
-#    verify, the install stops: there is no fallback to the checksum alone. With no GitHub CLI,
-#    or none signed in to github.com, the check is not attempted, and the screen says so.
+# 6. If the GitHub CLI (2.49 or later, which the check needs) holds a github.com credential,
+#    the archive's build provenance attestation must also verify on github.com: this
+#    repository's release workflow at the tag, built from the commit, on a GitHub-hosted runner.
+#    If that check cannot complete or does not verify, the install stops: there is no fallback
+#    to the checksum alone. An older GitHub CLI (or one whose version cannot be read) that holds
+#    a detectable github.com credential stops too, asking for an update. With no GitHub CLI, or
+#    none signed in to github.com, the check is not attempted, and the screen says which.
 # 7. The archives a release pins were read strictly when the release composed this file
 #    (scripts/install-compose.py): exactly two plain ustar members, agent-inbox and
 #    THIRD-PARTY-NOTICES, no links or extension records. Here, with tar's ambient options
@@ -110,15 +112,29 @@ have=$(sha256 "$archive" | cut -d ' ' -f 1)
 [ "$have" = "$want" ] \
     || stop checksum "The download does not match the SHA-256 this installer pins for $name."
 
-if command -v gh >/dev/null 2>&1 && gh auth token --hostname github.com >/dev/null 2>&1; then
-    gh attestation verify "$archive" --hostname github.com --repo "$REPO" \
-        --cert-identity "https://github.com/$REPO/.github/workflows/release.yml@refs/tags/$TAG" \
-        --source-ref "refs/tags/$TAG" --source-digest "$COMMIT" --deny-self-hosted-runners \
-        >/dev/null 2>&1 \
-        || stop attestation "Your GitHub CLI is signed in to github.com, and the build provenance check with it did not verify $name for $TAG at $COMMIT."
-    checked="Built by the project's release workflow from commit $COMMIT, and matches the SHA-256 this installer pins."
+pinned="Matches the SHA-256 this installer pins for $TAG."
+if ! command -v gh >/dev/null 2>&1; then
+    checked="$pinned (Build provenance not checked: no GitHub CLI.)"
 else
-    checked="Matches the SHA-256 this installer pins for $TAG. (Build provenance not checked: no GitHub CLI signed in to github.com.)"
+    version=$(gh --version 2>/dev/null | sed -n '1s/^gh version \([0-9][0-9]*\)\.\([0-9][0-9]*\)\..*$/\1 \2/p')
+    major=${version%% *}
+    minor=${version##* }
+    if [ -n "$version" ] && { [ "$major" -gt 2 ] || { [ "$major" -eq 2 ] && [ "$minor" -ge 49 ]; }; }; then
+        if gh auth token --hostname github.com >/dev/null 2>&1; then
+            gh attestation verify "$archive" --hostname github.com --repo "$REPO" \
+                --cert-identity "https://github.com/$REPO/.github/workflows/release.yml@refs/tags/$TAG" \
+                --source-ref "refs/tags/$TAG" --source-digest "$COMMIT" --deny-self-hosted-runners \
+                >/dev/null 2>&1 \
+                || stop attestation "Your GitHub CLI is signed in to github.com, and the build provenance check with it did not verify $name for $TAG at $COMMIT."
+            checked="Built by the project's release workflow from commit $COMMIT, and matches the SHA-256 this installer pins."
+        else
+            checked="$pinned (Build provenance not checked: no GitHub CLI signed in to github.com.)"
+        fi
+    elif [ -n "${GH_TOKEN-}${GITHUB_TOKEN-}" ] || gh auth status --hostname github.com >/dev/null 2>&1; then
+        stop github-cli-too-old "Your GitHub CLI holds a github.com sign-in but is older than 2.49, which the build provenance check needs: update it and run the command again."
+    else
+        checked="$pinned (Build provenance not checked: this GitHub CLI is older than 2.49, which the check needs.)"
+    fi
 fi
 
 listing=$(tar -tf "$archive" 2>/dev/null) || stop archive "The archive could not be read."

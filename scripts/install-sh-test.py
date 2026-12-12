@@ -110,7 +110,9 @@ class Case:
                    "f=\"$FIX/${url##*/}\"; [ -f \"$f\" ] || exit 22; cp \"$f\" \"$out\"\n")
         # A github.com credential only when GH_COM is 1 (other hosts' credentials do not count).
         write_exec(self.bin / "gh", "#!/bin/sh\necho \"$*\" >> \"$GH_LOG\"\n"
-                   "case \"$*\" in 'auth token --hostname github.com') [ \"$GH_COM\" = 1 ] || exit 1; echo SYNTHETIC-TOKEN; exit 0;;"
+                   "case \"$*\" in --version) echo \"gh version $GH_VER (2026-01-01)\"; exit 0;;"
+                   " 'auth token --hostname github.com') [ \"$GH_COM\" = 1 ] || exit 1; echo SYNTHETIC-TOKEN; exit 0;;"
+                   " 'auth status --hostname github.com') [ \"$GH_COM\" = 1 ] || exit 1; exit 0;;"
                    " 'attestation verify '*) exit $GH_ATTEST;; esac\nexit 9\n")
         self.sys = self.root / "sys"
         self.sys.mkdir(mode=0o700)
@@ -123,14 +125,14 @@ class Case:
         system, machine = PLATFORMS[platform]
         write_exec(self.bin / "uname", f"#!/bin/sh\ncase \"$1\" in -s) echo {system};; -m) echo {machine};; esac\n")
 
-    def run(self, *args, gh=None, self_install="ok", script=None, env_extra=None):
+    def run(self, *args, gh=None, self_install="ok", script=None, env_extra=None, gh_version="2.60.0"):
         """gh: None (not installed), 'other' (signed in to another host only), or, signed in to
         github.com, 'ok' (the attestation verifies) or 'fail' (it does not, or cannot complete)."""
         if gh is None:
             (self.bin / "gh").unlink(missing_ok=True)
         env = {"PATH": f"{self.bin}:{self.sys}", "HOME": str(self.home), "TMPDIR": str(self.tmp),
                "FIX": str(self.fix), "RAN": str(self.ran), "CURL_LOG": str(self.log), "GH_LOG": str(self.ghlog),
-               "GH_COM": "1" if gh in ("ok", "fail") else "0", "GH_ATTEST": "0" if gh == "ok" else "1",
+               "GH_COM": "1" if gh in ("ok", "fail") else "0", "GH_VER": gh_version, "GH_ATTEST": "0" if gh == "ok" else "1",
                "FAKE_SELF": self_install, "LC_ALL": "C.UTF-8", **(env_extra or {})}
         sh = str(self.sys / "sh")
         argv = [sh, str(self.installer), *args] if script is None else [sh, "-c", script]
@@ -162,7 +164,7 @@ class Installs(unittest.TestCase):
         self.assertEqual(r.stdout.splitlines(), [
             "Agent Inbox 9.8.7 for Linux (x86_64)",
             "Downloaded. Checking it…",
-            f"Matches the SHA-256 this installer pins for {TAG}. (Build provenance not checked: no GitHub CLI signed in to github.com.)",
+            f"Matches the SHA-256 this installer pins for {TAG}. (Build provenance not checked: no GitHub CLI.)",
             "Installed.",
             "Next, in this window:  agent-inbox setup",
             "Another day, in a new window, this one line opens your inbox:",
@@ -188,7 +190,7 @@ class Installs(unittest.TestCase):
         self.assertIn(f"Built by the project's release workflow from commit {COMMIT}, and matches the SHA-256 "
                       "this installer pins.", r.stdout.splitlines())
         calls = c.ghlog.read_text().splitlines()
-        self.assertEqual(calls[0], "auth token --hostname github.com")
+        self.assertEqual(calls[:2], ["--version", "auth token --hostname github.com"])
         verify = [line for line in calls if line.startswith("attestation verify")]
         self.assertEqual(len(verify), 1)
         self.assertNotIn("SYNTHETIC-TOKEN", r.stdout + r.stderr)
@@ -202,7 +204,17 @@ class Installs(unittest.TestCase):
         r = c.run(gh="other")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("(Build provenance not checked: no GitHub CLI signed in to github.com.)", r.stdout)
-        self.assertEqual(c.ghlog.read_text().splitlines(), ["auth token --hostname github.com"])
+        self.assertEqual(c.ghlog.read_text().splitlines(), ["--version", "auth token --hostname github.com"])
+
+    def test_an_older_github_cli_without_a_github_com_sign_in(self):
+        for version in ("2.48.9", "1.14.0", "dev"):
+            with self.subTest(version=version):
+                c = Case()
+                r = c.run(gh="other", gh_version=version)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertIn("(Build provenance not checked: this GitHub CLI is older than 2.49, which the check "
+                              "needs.)", r.stdout)
+                self.assertNotIn("attestation", c.ghlog.read_text())
 
     def test_tars_ambient_options_are_ignored(self):
         c = Case()
@@ -312,6 +324,12 @@ class Refuses(unittest.TestCase):
             with self.subTest(entries=[e[0] + ":" + e[2] for e in entries]):
                 self.refused(Case(archive=tar_bytes(entries)), "archive")
 
+    def test_an_older_github_cli_holding_a_github_com_sign_in(self):
+        """A credential the installer can see is never downgraded to the checksum alone."""
+        self.refused(Case(), "github-cli-too-old", gh="ok", gh_version="2.40.1")
+        self.refused(Case(), "github-cli-too-old", gh="other", gh_version="2.40.1",
+                     env_extra={"GH_TOKEN": "synthetic"})
+
     def test_the_programs_own_refusal_is_passed_on(self):
         c = Case()
         line = self.refused(c, "parent-unsafe", self_install="bracket", ran=True)
@@ -362,10 +380,17 @@ class Composes(unittest.TestCase):
             data = odd if (odd is not None and p == platform) else good_tar()
             (self.arch / f"agent-inbox-{TAG}-{p}.tar").write_bytes(data)
 
-    def compose(self, tag=TAG, commit=COMMIT, out=None):
+    def receipts(self, tag=TAG):
+        path = self.root / "receipts"
+        path.write_text("".join(f"{hashlib.sha256(f.read_bytes()).hexdigest()}  {f.name}\n"
+                                for f in sorted(self.arch.iterdir())))
+        return path
+
+    def compose(self, tag=TAG, commit=COMMIT, out=None, receipts=None):
         out = out or self.root / f"install-{TAG}"
-        return subprocess.run(["python3", "-I", str(HERE / "install-compose.py"), tag, commit, str(self.arch), str(out)],
-                              capture_output=True, text=True, timeout=60), out
+        receipts = receipts or self.receipts(tag)
+        return subprocess.run(["python3", "-I", str(HERE / "install-compose.py"), tag, commit, str(receipts),
+                               str(self.arch), str(out)], capture_output=True, text=True, timeout=60), out
 
     def test_a_release(self):
         self.archives()
@@ -383,7 +408,7 @@ class Composes(unittest.TestCase):
         self.assertEqual(len([line for line in lines if line.startswith("archive ")]), 4)
         mac = [line for line in lines if line.startswith("command Mac: ")]
         self.assertEqual(len(mac), 1)
-        self.assertIn(f'echo "{installer}  $d/i" | shasum -a 256 -c -', mac[0])
+        self.assertIn(f"printf '%s  i\\n' {installer} | shasum -a 256 -c -", mac[0])
         self.assertIn(f"https://agentinboxprotocol.com/install-{TAG} ", mac[0])
 
     def test_wellformed_raw_archives_pass(self):
@@ -444,6 +469,41 @@ class Composes(unittest.TestCase):
         self.assertEqual(r.returncode, 1)
         self.assertIn("plain file", r.stderr)
 
+    def test_receipts_that_do_not_match_or_are_not_four_records(self):
+        self.archives()
+        good = self.receipts().read_text().splitlines()
+        other = hashlib.sha256(b"another build").hexdigest()
+        for what, lines in {"a different digest": [other + good[0][64:]] + good[1:],
+                            "a missing record": good[1:],
+                            "a duplicate record": good + good[:1],
+                            "an extra line": good + ["# a note"],
+                            "a record for another tag": good[1:] + [good[0].replace(TAG, "v9.8.8")],
+                            "one space": [good[0].replace("  ", " ")] + good[1:]}.items():
+            with self.subTest(what):
+                path = self.root / "receipts-odd"
+                path.write_text("\n".join(lines) + "\n")
+                out = self.root / "out"
+                r, _ = self.compose(out=out, receipts=path)
+                self.assertEqual(r.returncode, 1, r.stdout)
+                self.assertFalse(out.exists())
+
+    def test_an_unaligned_or_oversized_archive(self):
+        self.archives(good_tar() + b"\0" * 10)
+        r, _ = self.compose(out=self.root / "out")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("512-byte blocks", r.stderr)
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("compose", HERE / "install-compose.py")
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        mod.MAX_ARCHIVE = 1024
+        for f in self.arch.iterdir():
+            f.unlink()
+        self.archives()
+        with self.assertRaisesRegex(mod.Stop, "larger than 1024 bytes"):
+            mod.compose(TAG, COMMIT, str(self.receipts()), str(self.arch), str(self.root / "out2"))
+        self.assertFalse((self.root / "out2").exists())
+
     def test_an_existing_output_is_kept(self):
         self.archives()
         out = self.root / "out"
@@ -464,8 +524,11 @@ class ThePastedCommand(unittest.TestCase):
         for p in PIN:
             (arch / f"agent-inbox-{TAG}-{p}.tar").write_bytes(good_tar())
         composed = self.c.root / "composed"
-        r = subprocess.run(["python3", "-I", str(HERE / "install-compose.py"), TAG, COMMIT, str(arch), str(composed)],
-                           capture_output=True, text=True, timeout=60)
+        receipts = self.c.root / "receipts"
+        receipts.write_text("".join(f"{hashlib.sha256(f.read_bytes()).hexdigest()}  {f.name}\n"
+                                    for f in sorted(arch.iterdir())))
+        r = subprocess.run(["python3", "-I", str(HERE / "install-compose.py"), TAG, COMMIT, str(receipts), str(arch),
+                            str(composed)], capture_output=True, text=True, timeout=60)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.composed = composed
         self.commands = {line.split(": ", 1)[0][len("command "):]: line.split(": ", 1)[1]
@@ -481,8 +544,9 @@ class ThePastedCommand(unittest.TestCase):
                 self.setUp()
                 c = self.c
                 shutil.copy(self.composed, c.fix / f"install-{TAG}")
-                r = c.run(script=self.commands[system] + ' && echo "PATH=$PATH"')
+                r = c.run(script=self.commands[system] + ' && echo "PATH=$PATH"; echo "left: ${d-none} ${s-none}"')
                 self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertIn("left: none none", r.stdout)
                 self.assertIn("Installed.", r.stdout)
                 self.assertIn(f"PATH={c.home}/aip:", r.stdout)
                 self.assertEqual(list(c.tmp.iterdir()), [], "a folder was left behind")

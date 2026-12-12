@@ -3,21 +3,29 @@
 and prints the two pasted commands for the release notes. Run it on the release's four exact
 archives, as published:
 
-    python3 -I scripts/install-compose.py <tag> <commit> <folder with the four archives> <output file>
+    python3 -I scripts/install-compose.py <tag> <commit> <receipts> <folder with the four archives> <output file>
 
 1. The tag is vMAJOR.MINOR.PATCH and the commit 40 lowercase hex digits.
-2. Each archive, agent-inbox-<tag>-<platform>.tar for the four platforms, is a regular file
-   (not a link), and its raw records are read strictly, before anything else uses it: plain
+2. <receipts> holds the four archives' SHA-256 as the tag's release run recorded them in its
+   build log (the release notes' receipts), in sha256sum's form, one "<sha256>  <archive name>"
+   line per archive and nothing else. Each archive must have exactly that digest: the shape
+   checks below say what an archive holds, the receipts say it is the reviewed build's.
+3. Each archive, agent-inbox-<tag>-<platform>.tar for the four platforms, is a regular file
+   (not a link) of at most 1 GiB, read whole, its length a multiple of 512, and its raw records
+   are read strictly, before anything else uses it: plain
    POSIX ustar headers with valid checksums; exactly two members, the regular files
    agent-inbox and THIRD-PARTY-NOTICES, each once, by those exact names (no prefix, no link
    name, type '0'); no hard links, symbolic links, folders or extension records (pax 'x'/'g',
    GNU 'L'/'K'); and nothing after the two members but the zero blocks that end the archive.
    So the installer, which pins these bytes, only ever gives tar an archive already shown to
-   hold exactly those two plain files.
-3. The template's pin lines are each replaced once; the output is created new (never
+   hold exactly those two plain files, from the reviewed build. The digest pinned is that of
+   the very bytes checked.
+4. The template's pin lines are each replaced once; the output is created new (never
    overwritten), and must hold no placeholder.
-4. It prints the four archives' SHA-256, to compare with the release build log, the
-   installer's own SHA-256, and the pasted command for a Mac and for Linux.
+5. It prints the four archives' SHA-256, the installer's own SHA-256, and the pasted command
+   for a Mac and for Linux. Before either publication (the installer on the site, the command
+   in the release notes), the release checks the published installer's bytes against that
+   SHA-256, and the command in the notes against this output.
 """
 import hashlib
 import os
@@ -33,10 +41,15 @@ PLATFORMS = {"macos-arm64": "SHA256_MACOS_ARM64", "linux-x86_64": "SHA256_LINUX_
              "linux-aarch64": "SHA256_LINUX_AARCH64", "linux-x86_64-musl": "SHA256_LINUX_X86_64_MUSL"}
 MEMBERS = ("agent-inbox", "THIRD-PARTY-NOTICES")
 MAX_MEMBER = 256 << 20
+MAX_ARCHIVE = 1 << 30
 BLOCK = 512
-COMMAND = ('d=$(mktemp -d) && {{ curl -q --proto =https --proto-redir =https -fsSL '
-           'https://agentinboxprotocol.com/install-{tag} -o "$d/i" && echo "{sha}  $d/i" | {tool} -c - >/dev/null '
-           '&& sh "$d/i"; s=$?; rm -rf "$d"; [ "$s" = 0 ]; }} && export PATH="$HOME/aip:$PATH"')
+RECEIPT_RE = re.compile(r"([0-9a-f]{64})  (agent-inbox-v[0-9]+\.[0-9]+\.[0-9]+-[a-z0-9_-]+\.tar)")
+# A subshell owns its private folder and removes it on any exit; PATH is set in the person's
+# shell only after the subshell succeeded. The checksum line names a fixed file in that folder.
+COMMAND = ('( d=$(mktemp -d) || exit 1; trap \'rm -rf "$d"\' EXIT; trap \'exit 1\' HUP INT TERM; '
+           'cd "$d" && curl -q --proto =https --proto-redir =https -fsSL '
+           'https://agentinboxprotocol.com/install-{tag} -o i && printf \'%s  i\\n\' {sha} | {tool} -c - >/dev/null '
+           '&& sh i ) && export PATH="$HOME/aip:$PATH"')
 TOOLS = {"Mac": "shasum -a 256", "Linux": "sha256sum"}
 
 
@@ -94,11 +107,30 @@ def check_archive(data, label):
         raise Stop(f"{label}: the archive does not hold exactly agent-inbox and THIRD-PARTY-NOTICES")
 
 
-def compose(tag, commit, folder, out):
+def receipts(path, tag):
+    with open(path, encoding="ascii", errors="strict") as f:
+        lines = f.read().splitlines()
+    names = {f"agent-inbox-{tag}-{p}.tar" for p in PLATFORMS}
+    found = {}
+    for line in lines:
+        m = RECEIPT_RE.fullmatch(line)
+        if not m or m.group(2) not in names or m.group(2) in found:
+            raise Stop(f"the receipts hold a line that is not one archive's record: {line[:80]!r}")
+        found[m.group(2)] = m.group(1)
+    if set(found) != names:
+        raise Stop("the receipts do not hold exactly the four archives' records")
+    return found
+
+
+def compose(tag, commit, receipts_path, folder, out):
     if not TAG_RE.fullmatch(tag) or tag == "v0.0.0":
         raise Stop("the tag must be vMAJOR.MINOR.PATCH")
     if not COMMIT_RE.fullmatch(commit) or commit == "0" * 40:
         raise Stop("the commit must be 40 lowercase hex digits")
+    try:
+        expected = receipts(receipts_path, tag)
+    except (OSError, UnicodeError) as exc:
+        raise Stop(f"the receipts cannot be read ({exc.__class__.__name__})") from None
     pins = {"TAG": tag, "COMMIT": commit}
     sums = {}
     for platform, key in PLATFORMS.items():
@@ -111,9 +143,16 @@ def compose(tag, commit, folder, out):
         with os.fdopen(fd, "rb") as f:
             if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
                 raise Stop(f"{name} is not a regular file")
-            data = f.read(4 * MAX_MEMBER)
+            data = f.read(MAX_ARCHIVE + 1)
+        if len(data) > MAX_ARCHIVE:
+            raise Stop(f"{name} is larger than {MAX_ARCHIVE} bytes")
+        if len(data) % BLOCK:
+            raise Stop(f"{name}'s length is not a whole number of 512-byte blocks")
+        digest = hashlib.sha256(data).hexdigest()
+        if digest != expected[name]:
+            raise Stop(f"{name} does not match the release run's receipt")
         check_archive(data, name)
-        pins[key] = sums[name] = hashlib.sha256(data).hexdigest()
+        pins[key] = sums[name] = digest
     text = (HERE / "install.sh").read_text(encoding="utf-8")
     for key, value in pins.items():
         text, n = re.subn(rf"^{key}='(?:v0\.0\.0|0+)'$", f"{key}='{value}'", text, flags=re.M)
@@ -137,7 +176,7 @@ def compose(tag, commit, folder, out):
 
 
 def main(argv):
-    if len(argv) != 4:
+    if len(argv) != 5:
         print(__doc__.split("\n\n")[1].strip(), file=sys.stderr)
         return 2
     try:
