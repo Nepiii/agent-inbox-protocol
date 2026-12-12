@@ -407,9 +407,12 @@ check_steps() {
     room_to_read
     [ -n "$work" ] || work=$(mktemp -d "$WORK_PARENT/aip-review-svc.XXXXXX") \
         || stop "could not make a private folder"
-    cursor=$(journalctl -n 1 --show-cursor -o cat --no-pager | sed -n 's/^-- cursor: //p') \
+    cursor_out=$(journalctl -n 1 --show-cursor -o cat --no-pager) \
         || stop "could not read the journal's cursor"
-    [ -n "$cursor" ] || stop "the journal gave no cursor"
+    cursor=$(printf '%s\n' "$cursor_out" | sed -n 's/^-- cursor: //p')
+    [ -n "$cursor" ] && [ "$(printf '%s\n' "$cursor" | wc -l)" -eq 1 ] \
+        || stop "the journal gave no single cursor"
+    note "checking"
     {
         ask pr "$CHECK_PR"
         ask checks "$CHECKS_SHA"
@@ -427,47 +430,75 @@ check_steps() {
     fi
 }
 
+# The record, validated whole before anything is undone: the first line is a run's identifier,
+# the baseline one install accepts, and every other line one install writes, for these paths.
+VALID_RECORD='
+import re, sys
+record, paths = sys.argv[1], sys.argv[2:]
+lines = open(record).read().splitlines()
+alts = "|".join(re.escape(p) for p in paths)
+shapes = [r"baseline socket=(none|disabled|enabled)/(inactive|active) service=(none|static)/(inactive|active)",
+          r"adding (%s) (%s)\.aip-new\.[A-Za-z0-9]{6}" % (alts, alts),
+          r"placed (%s) [0-9]+:[0-9]+:[0-9]+\.[0-9]{9}" % alts,
+          r"reloading|enabling the socket|starting the socket|installed|checking|checked"]
+ok = bool(lines) and re.fullmatch(r"run [0-9]{8}T[0-9]{6}Z-[0-9]+", lines[0]) is not None
+for line in lines[1:]:
+    ok = ok and any(re.fullmatch(s, line) for s in shapes)
+for line in lines:
+    m = re.fullmatch(r"adding (\S+) (\S+)", line)
+    ok = ok and (m is None or m.group(2).startswith(m.group(1) + ".aip-new."))
+base = [l for l in lines if l.startswith("baseline ")]
+if base:
+    m = re.fullmatch(r"baseline socket=(\w+)/(\w+) service=(\w+)/(\w+)", base[0])
+    files, active = (m.group(1), m.group(3)), (m.group(2), m.group(4))
+    ok = ok and len(base) == 1 and files in (("none", "none"), ("disabled", "static"), ("enabled", "static")) \
+        and active in (("inactive", "inactive"), ("active", "inactive"), ("active", "active"))
+sys.exit(0 if ok else 1)
+'
+
+# stop_if_running <unit>: stops it only when it is running; a failed query keeps the record.
+stop_if_running() {
+    state=$(prop "$1" ActiveState) || stop "systemd did not answer for $1; the record is kept"
+    case "$state" in
+        inactive | failed) ;;
+        *) systemctl stop "$1" || stop "could not stop $1; the record is kept" ;;
+    esac
+    state=$(prop "$1" ActiveState) || stop "systemd did not answer for $1; the record is kept"
+    case "$state" in
+        inactive | failed) printf 'stopped: %s\n' "$1" ;;
+        *) stop "$1 is still $state; the record is kept" ;;
+    esac
+}
+
 # rollback_steps: undo what the record says; the caller holds the lock.
 rollback_steps() {
     if [ ! -f "$RECORD" ]; then
         echo 'rollback: no record of an install: nothing was changed'
         return 0
     fi
+    python3 -I -c "$VALID_RECORD" "$RECORD" "$SVC" "$SOCKET_UNIT" "$SERVICE_UNIT" \
+        || stop "the record is not one this script writes; nothing was undone"
     baseline=$(sed -n 's/^baseline //p' "$RECORD")
     if [ -z "$baseline" ]; then
         rm -f "$RECORD" || stop "could not remove $RECORD"
         echo 'rollback: the record shows no change: nothing was changed'
         return 0
     fi
-    case "$baseline" in
-        "socket="*"/"*" service="*"/"*) ;;
-        *) stop "the record's baseline is not readable; nothing was undone" ;;
-    esac
     svc_before=${baseline##*/}
-    case "$svc_before" in
-        active | inactive) ;;
-        *) stop "the record's baseline service state '$svc_before' is not one install accepts" ;;
-    esac
+    # The socket runs only if that run started it; the service can have been started by the
+    # socket that run started, or by its check's requests.
     if recorded 'starting the socket'; then
-        systemctl stop aip-gh-review.socket || stop "could not stop the socket; the record is kept"
+        stop_if_running aip-gh-review.socket
+    else
+        echo 'kept: aip-gh-review.socket (not started by that run)'
     fi
-    if [ "$svc_before" = inactive ]; then
-        systemctl stop aip-gh-review.service \
-            || stop "could not stop the service; the record is kept"
+    if [ "$svc_before" = active ]; then
+        echo 'kept: aip-gh-review.service (active before)'
+    elif recorded 'starting the socket' || recorded 'checking'; then
+        stop_if_running aip-gh-review.service
+    else
+        echo 'kept: aip-gh-review.service (that run never reached a step that could start it)'
     fi
-    for unit in aip-gh-review.socket aip-gh-review.service; do
-        state=$(prop "$unit" ActiveState) || exit 1
-        if [ "$unit" = aip-gh-review.service ] && [ "$svc_before" = active ]; then
-            printf 'kept: %s (%s, active before)\n' "$unit" "$state"
-        elif [ "$unit" = aip-gh-review.socket ] && ! recorded 'starting the socket'; then
-            printf 'kept: %s (%s, not started by that run)\n' "$unit" "$state"
-        else
-            case "$state" in
-                inactive | failed) printf 'stopped: %s\n' "$unit" ;;
-                *) stop "$unit is still $state; the record is kept" ;;
-            esac
-        fi
-    done
     if recorded 'enabling the socket'; then
         systemctl disable aip-gh-review.socket \
             || stop "could not disable the socket; the record is kept"

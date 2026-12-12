@@ -94,6 +94,9 @@ elif args[:1] == ["start"]:
 elif args[:1] == ["stop"]:
     fail("stop")
     for u in args[1:]:
+        if not st["loaded"].get(u):
+            sys.exit(5)
+    for u in args[1:]:
         st["active"][u] = "inactive"
         if u.endswith(".socket"):
             p = os.path.join(run_dir, "review.sock")
@@ -150,6 +153,8 @@ if "--show-cursor" in a:
     if mode != "no-cursor":
         print("synthetic last line")
         print("-- cursor: %d" % len(lines))
+    if mode == "cursor-exit-1":
+        sys.exit(1)
 elif "--after-cursor" in a:
     if mode == "export-fails":
         sys.exit(1)
@@ -328,7 +333,7 @@ class Run(unittest.TestCase):
         self.assertEqual(c.load().get("log", []), [])
         r = c.run("rollback")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("kept: aip-gh-review.service (active, active before)", r.stdout)
+        self.assertIn("kept: aip-gh-review.service (active before)", r.stdout)
         self.assertTrue(all(p.exists() for p in c.targets()))
         st = c.load()
         self.assertTrue(st["enabled"])
@@ -437,6 +442,39 @@ class Placement(unittest.TestCase):
         self.assertEqual(list(target.iterdir()), [])
         self.assertEqual([x.name for x in c.units.iterdir()], ["aip-gh-review.socket"])
 
+    def test_a_failure_before_the_units_are_loaded_removes_what_was_placed(self):
+        """The executable is placed, then placing the socket unit fails: the run rolls back without
+        stopping anything (nothing could have started), and removes the executable it placed."""
+        c = Case()
+        write_exec(c.bin / "chmod", "#!/bin/sh\ncase \"$2\" in *aip-gh-review.socket.aip-new.*) exit 1;; esac\n"
+                   "exec /bin/chmod \"$@\"\n")
+        r = c.run("run")
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("could not set", r.stderr)
+        self.assertIn("that run never reached a step that could start it", r.stdout)
+        self.assertNotIn("stop", " ".join(c.load().get("log", [])))
+        self.assertFalse(c.svc.exists())
+        self.assertEqual([x.name for x in c.units.iterdir()], [])
+        self.assertFalse((c.record_dir / "record").exists())
+
+    def test_a_record_not_written_by_this_script_is_refused(self):
+        c = Case()
+        self.assertEqual(c.run("run").returncode, 0)
+        rec = c.record_dir / "record"
+        rec.write_text(rec.read_text() + "adding /etc/passwd /etc/passwd.aip-new.AAAAAA\n")
+        r = c.run("rollback")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("not one this script writes", r.stderr)
+        self.assertTrue(all(p.exists() for p in c.targets()))
+
+    def test_a_baseline_install_would_not_accept_is_refused(self):
+        c = Case()
+        self.assertEqual(c.run("run").returncode, 0)
+        rec = c.record_dir / "record"
+        rec.write_text(rec.read_text().replace("service=none/inactive", "service=none/active"))
+        r = c.run("rollback")
+        self.assertIn("not one this script writes", r.stderr)
+
     def test_a_file_changed_after_install_is_kept_with_the_record(self):
         c = Case()
         self.assertEqual(c.run("run").returncode, 0)
@@ -491,7 +529,10 @@ class Check(unittest.TestCase):
         self.assertIn("pr: reply ok, audit FAILED", self.failed(service="wrong-uid").stdout)
 
     def test_no_journal_cursor(self):
-        self.assertIn("the journal gave no cursor", self.failed(journal="no-cursor").stderr)
+        self.assertIn("the journal gave no single cursor", self.failed(journal="no-cursor").stderr)
+
+    def test_a_cursor_command_that_fails_after_printing_one(self):
+        self.assertIn("could not read the journal's cursor", self.failed(journal="cursor-exit-1").stderr)
 
     def test_a_failed_journal_read(self):
         self.assertIn("could not read the service's journal", self.failed(journal="export-fails").stderr)
