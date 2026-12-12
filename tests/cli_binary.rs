@@ -1528,6 +1528,9 @@ fn setup_makes_an_inbox_by_asking() {
         "synthetic setup passphrase",
         "Password for",
         "synthetic setup password",
+        // Decision 015: setup ends by opening the inbox in this terminal.
+        "agent-inbox is running.",
+        "quit",
     ]);
     assert!(screen.contains("EXIT 0"), "{screen}");
     assert!(screen.contains("A relay answered."), "{screen}");
@@ -1535,11 +1538,16 @@ fn setup_makes_an_inbox_by_asking() {
         screen.contains(&format!("setup: done, inbox at {folder}")),
         "{screen}"
     );
-    assert!(screen.contains(&format!("  cd '{folder}'")), "{screen}");
+    // It says how to open it again, by the program's full path and this folder (not the
+    // default one here), when it opens and when it closes.
+    let program = env!("CARGO_BIN_EXE_agent-inbox");
+    let reopen = format!("  {program} --dir '{folder}'");
     assert!(
-        screen.contains("  agent-inbox --dir . pair invite --minutes 30 --out invite.aip"),
+        screen.contains("Closing this window stops your inbox."),
         "{screen}"
     );
+    assert!(screen.contains("Your inbox is closed."), "{screen}");
+    assert_eq!(screen.matches(&reopen).count(), 2, "{reopen} / {screen}");
     assert!(
         !screen.contains("synthetic setup pass"),
         "a secret was shown: {screen}"
@@ -1562,6 +1570,20 @@ fn setup_makes_an_inbox_by_asking() {
     );
     assert!(text.contains("answers"), "{text}");
     assert!(text.contains("status: 0 pairings"), "{text}");
+
+    // The line it printed opens it again, pasted as it is, from another folder.
+    let elsewhere = root.join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    let mut shell = Command::new("/bin/sh");
+    shell
+        .args(["-c", reopen.trim()])
+        .current_dir(&elsewhere)
+        .env("AGENT_INBOX_STORE_PASSPHRASE", "synthetic setup passphrase")
+        .env("AGENT_INBOX_ACCOUNT_PASSWORD", "synthetic setup password");
+    let mut again = Running::start_on_terminal(shell);
+    let at = again.wait_for(0, "agent-inbox is running.").1;
+    again.type_line("quit");
+    again.wait_for(at, "Your inbox is closed.");
 
     // Ctrl-D at a hidden prompt (the passphrase): setup stops, asks nothing again and
     // makes nothing.
@@ -1641,9 +1663,13 @@ fn setup_logs_in_to_an_account_made_for_the_inbox() {
             "synthetic setup passphrase",
             "Password of that account",
             password,
+            // Decision 015: setup ends by opening the inbox in this terminal.
+            "agent-inbox is running.",
+            "quit",
         ],
     );
     assert!(screen.contains("EXIT 0"), "{screen}");
+    assert!(screen.contains("Your inbox is closed."), "{screen}");
     assert!(screen.contains("Then choose another name."), "{screen}");
     assert_eq!(
         screen.matches("That is not the full Matrix ID of").count(),
@@ -1896,5 +1922,390 @@ fn a_changed_pairing_file_is_refused_and_changes_nothing() {
     );
     assert_eq!(status, Some(1), "{err}");
     assert_eq!(state(&alice), before);
+    relay.stop();
+}
+
+/// Runs the program with no argument on a pseudo-terminal, with `home` as its home folder
+/// and these variables: when the screen shows `wait_for`, `answer` is typed (`^D`: end of
+/// input). Returns the screen and the exit code.
+fn bare_on_a_terminal(
+    home: &Path,
+    env: &[(&str, &str)],
+    wait_for: &str,
+    answer: &str,
+) -> (String, i32) {
+    let helper = r#"
+import os, pty, select, sys, time
+program, wait_for, answer = sys.argv[1], sys.argv[2].encode(), sys.argv[3]
+pid, fd = pty.fork()
+if pid == 0:
+    os.execv(program, [program])
+seen, answered, status = b"", False, None
+end = time.monotonic() + 60
+while time.monotonic() < end:
+    r, _, _ = select.select([fd], [], [], 0.2)
+    if r:
+        try:
+            chunk = os.read(fd, 4096)
+        except OSError:
+            chunk = b""
+        seen += chunk
+    if not answered and wait_for in seen:
+        time.sleep(0.2)
+        os.write(fd, b"\x04" if answer == "^D" else answer.encode() + b"\n")
+        answered = True
+    done, st = os.waitpid(pid, os.WNOHANG)
+    if done:
+        status = st
+        break
+drain_end = time.monotonic() + 5
+while time.monotonic() < drain_end:
+    r, _, _ = select.select([fd], [], [], 0.3)
+    if not r:
+        break
+    try:
+        chunk = os.read(fd, 4096)
+    except OSError:
+        break
+    if not chunk:
+        break
+    seen += chunk
+if status is None:
+    os.kill(pid, 9)
+    os.waitpid(pid, 0)
+    code = -1
+else:
+    code = os.waitstatus_to_exitcode(status)
+sys.stdout.write(seen.decode("utf-8", "replace"))
+sys.stdout.write("\nEXIT %d\n" % code)
+"#;
+    let out = Command::new("python3")
+        .args([
+            "-I",
+            "-c",
+            helper,
+            env!("CARGO_BIN_EXE_agent-inbox"),
+            wait_for,
+            answer,
+        ])
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", home)
+        .envs(env.iter().copied())
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    let code = text
+        .rsplit("EXIT ")
+        .next()
+        .and_then(|c| c.trim().parse().ok())
+        .unwrap_or(-2);
+    (text, code)
+}
+
+/// Decision 015, 1: the program alone, with no inbox in the default folder, says so and
+/// starts setup; with one there, it opens it, and the line it gives to open it again is
+/// the program's full path alone (the default folder needs no --dir). --help still prints
+/// the usage.
+#[test]
+fn the_program_alone_opens_the_default_inbox_or_starts_setup() {
+    let root = scratch("cli-bare");
+    let home = root.join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let program = env!("CARGO_BIN_EXE_agent-inbox");
+
+    // No inbox yet: setup starts; Ctrl-D at its first question stops it, nothing made.
+    let (screen, code) = bare_on_a_terminal(&home, &[], "keep its files?", "^D");
+    assert!(
+        screen.contains("You have no inbox yet. Let's make one."),
+        "{screen}"
+    );
+    assert_eq!(code, 1, "{screen}");
+    assert!(
+        !home.join("agent-inbox").exists(),
+        "a folder was made: {screen}"
+    );
+
+    // Something at ~/agent-inbox that is not a finished inbox: refused before any
+    // question, with what to do; nothing is changed.
+    let refused = |home: &Path| {
+        let out = Command::new(program)
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("HOME", home)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert_eq!(out.status.code(), Some(1), "{err}");
+        assert!(!err.contains("Let's make one"), "{err}");
+        err
+    };
+    let partial = root.join("partial");
+    std::fs::create_dir_all(partial.join("agent-inbox/crypto")).unwrap();
+    let err = refused(&partial);
+    assert!(err.contains("not a finished inbox"), "{err}");
+    assert!(err.contains(&format!("{program} setup")), "{err}");
+    assert_eq!(
+        std::fs::read_dir(partial.join("agent-inbox"))
+            .unwrap()
+            .count(),
+        1
+    );
+    let file = root.join("file");
+    std::fs::create_dir_all(&file).unwrap();
+    std::fs::write(file.join("agent-inbox"), b"").unwrap();
+    assert!(refused(&file).contains("not a finished inbox"));
+    let directory_config = root.join("dirconfig");
+    std::fs::create_dir_all(directory_config.join("agent-inbox/config.json")).unwrap();
+    assert!(refused(&directory_config).contains("not a finished inbox"));
+    // A home folder that cannot be looked into: refused, not taken for an empty one.
+    let closed = root.join("closed");
+    std::fs::create_dir_all(closed.join("home")).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(closed.join("home"), std::fs::Permissions::from_mode(0o000)).unwrap();
+    let uncheckable = std::fs::metadata(closed.join("home/agent-inbox"))
+        .is_err_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied);
+    if uncheckable {
+        assert!(refused(&closed.join("home")).contains("could not be checked"));
+    }
+    std::fs::set_permissions(closed.join("home"), std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    // An inbox in the default folder: the program alone opens it.
+    let relay = DevRelay::start(&format!("t-{}-bare", std::process::id()));
+    let dir = home.join("agent-inbox");
+    let env = [
+        ("AGENT_INBOX_STORE_PASSPHRASE", "synthetic bare passphrase"),
+        ("AGENT_INBOX_ACCOUNT_PASSWORD", "synthetic-bare-password"),
+    ];
+    let made = Command::new(program)
+        .args(["--json", "--non-interactive", "--dir"])
+        .arg(&dir)
+        .args(["init", "--relay", &relay.url, "--user"])
+        .arg(format!("bare{}", std::process::id()))
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .envs(env.iter().copied())
+        .output()
+        .unwrap();
+    assert!(
+        made.status.success(),
+        "{}",
+        String::from_utf8_lossy(&made.stderr)
+    );
+    let (screen, code) = bare_on_a_terminal(&home, &env, "agent-inbox is running.", "quit");
+    assert_eq!(code, 0, "{screen}");
+    assert!(
+        screen.contains("Closing this window stops your inbox."),
+        "{screen}"
+    );
+    assert!(screen.contains("Your inbox is closed."), "{screen}");
+    let reopen = format!("  {program}\r\n");
+    assert_eq!(screen.matches(&reopen).count(), 2, "{reopen:?} / {screen}");
+    assert!(!screen.contains(" --dir "), "{screen}");
+
+    // --help: the usage, as before.
+    let help = Command::new(program).arg("--help").output().unwrap();
+    assert!(String::from_utf8_lossy(&help.stdout).contains("pair invite"));
+    relay.stop();
+}
+
+/// The block printed after `from` that starts with `header`, up to its AIP1-END line, as
+/// the lines a person copies; and the 25-digit code printed after it.
+fn block_and_code(r: &Running, from: usize, header: &str) -> (Vec<String>, String, usize) {
+    // The marker lines exactly: the instructions around the block name them too.
+    r.wait_for(from, "aloud");
+    let start = r
+        .seen(from, |l| l.trim() == header)
+        .expect("no block header");
+    let end = r
+        .seen(start, |l| l.trim() == "AIP1-END")
+        .expect("no block end");
+    let text = r.text();
+    let lines: Vec<&str> = text.lines().collect();
+    let block: Vec<String> = lines[start - 1..end]
+        .iter()
+        .map(|l| l.trim().to_owned())
+        .collect();
+    let at = r
+        .seen(end, |l| {
+            let digits: String = l.chars().filter(|c| !c.is_whitespace()).collect();
+            digits.len() == 25 && digits.chars().all(|c| c.is_ascii_digit())
+        })
+        .unwrap_or_else(|| {
+            r.wait_for(end, "aloud");
+            r.seen(end, |l| {
+                let d: String = l.chars().filter(|c| !c.is_whitespace()).collect();
+                d.len() == 25 && d.chars().all(|c| c.is_ascii_digit())
+            })
+            .expect("no code after the block")
+        });
+    let code = r.text().lines().nth(at - 1).unwrap().trim().to_owned();
+    (block, code, at)
+}
+
+/// Pastes `lines` at the terminal as a terminal with bracketed paste delivers a paste: at
+/// once, between its marks.
+fn paste(r: &mut Running, lines: &[String]) {
+    r.type_raw(&format!("\x1b[200~{}\n\x1b[201~", lines.join("\n")));
+}
+
+/// Decision 015, 1: two inboxes pair inside their open sessions, by pasted blocks, each
+/// code compared and confirmed, with no command run beside them; a line pasted with the
+/// block answers nothing; then a question is asked and answered in the same sessions.
+#[test]
+fn two_sessions_pair_by_pasted_blocks_and_ask() {
+    let root = scratch("cli-session-pair");
+    let relay = DevRelay::start(&format!("t-{}-sessionpair", std::process::id()));
+    let (alice, bob) = (Owner::new(&root, "alice"), Owner::new(&root, "bob"));
+    for (owner, name) in [(&alice, "alice"), (&bob, "bob")] {
+        owner.once(&["init", "--relay", &relay.url, "--user", name], "");
+    }
+    bob_records(&bob.dir, "pairing-0001");
+    let mut a = alice.run();
+    let mut at = a.wait_for(0, "agent-inbox is running.").1;
+    let mut b = bob.run();
+    let mut bt = b.wait_for(0, "agent-inbox is running.").1;
+
+    // Alice invites.
+    a.type_line("invite");
+    let (invite, invite_code, next) = block_and_code(&a, at, "AIP1-INVITE");
+    at = a.wait_for(next, "type:  confirm").1;
+
+    // Bob accepts. A y pasted with the block: the whole paste is refused, and nothing
+    // is asked.
+    b.type_line("accept");
+    bt = b.wait_for(bt, "Paste the block you were sent").1;
+    let mut pasted = invite.clone();
+    pasted.push("y".to_owned());
+    paste(&mut b, &pasted);
+    bt = b
+        .wait_for(bt, "Nothing was done: that is not an invite block")
+        .1;
+    assert!(!b.text().contains("Is it the same"), "{}", b.text());
+    // The block alone; the code shown is the one Alice's inbox printed; a y typed after
+    // the question accepts.
+    b.type_line("accept");
+    bt = b.wait_for(bt, "Paste the block you were sent").1;
+    paste(&mut b, &invite);
+    bt = b.wait_for(bt, "Is it the same, every digit?").1;
+    assert!(b.text().contains(&invite_code), "{}", b.text());
+    // When the question shows, the program still has the terminal marking pastes: its
+    // last bracketed-paste switch before it is "on".
+    let shown = b.text();
+    let question = shown.rfind("Is it the same, every digit?").unwrap();
+    let (on, off) = (
+        shown[..question].rfind("\x1b[?2004h"),
+        shown[..question].rfind("\x1b[?2004l"),
+    );
+    assert!(
+        on.is_some() && on > off,
+        "marking off at the question: {shown:?}"
+    );
+    // A pasted answer, sent well after the question: refused; nothing accepted.
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    b.type_raw("\x1b[200~y\n\x1b[201~");
+    bt = b
+        .wait_for(bt, "Nothing was done: the answer was pasted, not typed")
+        .1;
+    assert!(!b.text().contains("Accepted as"), "{}", b.text());
+    // An answer that is not a completed line (y, then Ctrl-D): nothing accepted.
+    b.type_line("accept");
+    bt = b.wait_for(bt, "Paste the block you were sent").1;
+    paste(&mut b, &invite);
+    bt = b.wait_for(bt, "Is it the same, every digit?").1;
+    b.type_raw("y\u{4}");
+    bt = b.wait_for(bt, "Nothing was done: no answer was typed").1;
+    assert!(!b.text().contains("Accepted as"), "{}", b.text());
+    // Again, and this time the y is typed.
+    b.type_line("accept");
+    bt = b.wait_for(bt, "Paste the block you were sent").1;
+    paste(&mut b, &invite);
+    bt = b.wait_for(bt, "Is it the same, every digit?").1;
+    b.type_line("y");
+    let (acceptance, acceptance_code, next) = block_and_code(&b, bt, "AIP1-ACCEPTANCE");
+    bt = next;
+    assert!(
+        b.text().contains("Accepted as pairing-0001."),
+        "{}",
+        b.text()
+    );
+
+    // Alice confirms with the second code.
+    a.type_line("confirm");
+    at = a.wait_for(at, "Paste the block you were sent").1;
+    paste(&mut a, &acceptance);
+    at = a.wait_for(at, "Is it the same, every digit?").1;
+    assert!(a.text().contains("a second code"), "{}", a.text());
+    assert!(a.text().contains(&acceptance_code), "{}", a.text());
+    a.type_line("y");
+    at = a.wait_for(at, "Paired: pairing-0001.").1;
+
+    // The same sessions: Alice asks and gets Bob's answer.
+    at = until_active(&mut a, at, false);
+    a.type_line("ask pairing-0001 fact.lookup example-garden-app");
+    a.wait_for(at, "Your question (one line):");
+    a.type_line("When is the seed order due?");
+    let (_, next) = a.wait_for(at, "Asked as ");
+    a.wait_for(next, "from pairing-0001: answer");
+    let _ = bt;
+
+    for r in [&mut a, &mut b] {
+        r.type_line("quit");
+        r.wait_for(0, "Your inbox is closed.");
+    }
+    relay.stop();
+}
+
+/// Decision 015, 1: a session stopped (SIGTERM) while `accept` waits for the pasted block,
+/// or for the typed answer to its code, ends at once with no more input; the terminal is
+/// put back (canonical input again, paste marking off) and nothing is paired.
+#[test]
+fn a_session_stopped_during_pairing_puts_the_terminal_back() {
+    let root = scratch("cli-session-stop");
+    let relay = DevRelay::start(&format!("t-{}-sessionstop", std::process::id()));
+    let (alice, bob) = (Owner::new(&root, "alice"), Owner::new(&root, "bob"));
+    for (owner, name) in [(&alice, "alice"), (&bob, "bob")] {
+        owner.once(&["init", "--relay", &relay.url, "--user", name], "");
+    }
+    let mut a = alice.run();
+    let at = a.wait_for(0, "agent-inbox is running.").1;
+    a.type_line("invite");
+    let (invite, _, _) = block_and_code(&a, at, "AIP1-INVITE");
+
+    for answer_step in [false, true] {
+        let mut command = bob.command(&["run"]);
+        command.env("PTY_BRIDGE_REPORT_MODE", "1");
+        let mut b = Running::start_on_terminal(command);
+        let mut bt = b.wait_for(0, "agent-inbox is running.").1;
+        b.type_line("accept");
+        bt = b.wait_for(bt, "Paste the block you were sent").1;
+        if answer_step {
+            paste(&mut b, &invite);
+            b.wait_for(bt, "Is it the same, every digit?");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        // SAFETY: kill sends a signal to the bridge this test started; it passes it on.
+        unsafe { libc::kill(b.child.id() as i32, libc::SIGTERM) };
+        let start = std::time::Instant::now();
+        let status = wait_exit(&mut b.child, "bob's session");
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(10),
+            "the session did not stop promptly"
+        );
+        assert!(status.success(), "{status} / {}", b.text());
+        // The mode report is the bridge's last line, after everything the terminal showed:
+        // waiting for it means the snapshot holds all of the session's output.
+        b.wait_for(0, "TTY-MODE");
+        let shown = b.text();
+        assert!(shown.contains("TTY-MODE icanon=1"), "{shown:?}");
+        let (on, off) = (shown.rfind("\x1b[?2004h"), shown.rfind("\x1b[?2004l"));
+        assert!(on.is_some() && off > on, "paste marking left on: {shown:?}");
+        assert!(!shown.contains("Accepted as"), "{shown}");
+        let (status, _) = bob.once(&["status"], "");
+        assert!(status.contains("status: 0 pairings"), "{status}");
+    }
+    a.type_line("quit");
+    a.wait_for(0, "Your inbox is closed.");
     relay.stop();
 }
