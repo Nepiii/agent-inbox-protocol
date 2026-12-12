@@ -3028,6 +3028,22 @@ impl<T: Transport> Agent<T> {
 impl<T: Transport> crate::owner::Channel for Agent<T> {
     type Line = RelayLine<T>;
 
+    async fn invite(&mut self, valid_for: Duration) -> Result<Invite, String> {
+        self.create_invite(valid_for)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    async fn accept(&mut self, invite: &Invite) -> Result<(String, Acceptance), String> {
+        self.accept_invite(invite).await.map_err(|e| e.to_string())
+    }
+
+    async fn confirm(&mut self, acceptance: &Acceptance) -> Result<String, String> {
+        Agent::confirm(self, acceptance)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
     fn line(&self) -> RelayLine<T> {
         Agent::line(self)
     }
