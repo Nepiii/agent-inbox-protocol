@@ -2273,6 +2273,48 @@ fn two_sessions_pair_by_pasted_blocks_and_ask() {
     let (_, next) = a.wait_for(at, "Asked as ");
     at = a.wait_for(next, "from bob: answer").1;
     assert!(!a.text().contains("* bob's inbox joined"), "{}", a.text());
+
+    // Decision 015, 4: Bob adds a fact and allows Alice inside his open inbox, with no
+    // request type or project asked; Alice asks in one line; Bob reviews the exact reply.
+    b.type_line("fact add");
+    bt = b.wait_for(bt, "The fact, in one line:").1;
+    b.type_line("The seed order is due on 2030-03-01.");
+    bt = b.wait_for(bt, "Source:").1;
+    b.type_line("order email");
+    bt = b.wait_for(bt, "The date of that source").1;
+    b.type_line("2029-12-01");
+    bt = b
+        .wait_for(bt, "Have you checked the fact against that source? [y/N]")
+        .1;
+    b.type_line("y");
+    bt = b.wait_for(bt, "source order email, recorded 2029-12-01").1;
+    b.type_line("y");
+    bt = b
+        .wait_for(bt, "Saved. This did not change who can receive answers.")
+        .1;
+    bt = b.wait_for(bt, "Next:  allow alice").1;
+    b.type_line("allow alice");
+    bt = b
+        .wait_for(bt, "Let alice receive answers from your facts?")
+        .1;
+    b.type_line("y");
+    bt = b.wait_for(bt, "alice may now ask you.").1;
+    a.type_line("ask bob When is the seed order due?");
+    at = a.wait_for(at, "Asked as ").1;
+    bt = b
+        .wait_for(bt, "* A reply is waiting for your review. Type: held")
+        .1;
+    b.type_line("held");
+    bt = b.wait_for(bt, "1. ").1;
+    b.type_line("show 1");
+    bt = b.wait_for(bt, "The seed order is due on 2030-03-01.").1;
+    b.type_line("approve 1");
+    bt = b.wait_for(bt, "[y/N]").1;
+    b.type_line("y");
+    let _ = bt;
+    at = a.wait_for(at, "from bob: answer").1;
+    a.wait_for(at, "The seed order is due on 2030-03-01.");
+
     // A rename changes only the name: the pairing ID still works, the new name too.
     a.type_line("rename bob robert");
     a.type_line("peers");
@@ -2287,6 +2329,11 @@ fn two_sessions_pair_by_pasted_blocks_and_ask() {
     again.wait_for(0, "Your contacts: robert.");
     again.type_line("quit");
     again.wait_for(0, "Your inbox is closed.");
+    // Bob's fact and rule were written: his inbox opened again loads one more of each.
+    let mut bob_again = bob.run();
+    bob_again.wait_for(0, "4 rule(s), 4 fact(s) loaded");
+    bob_again.type_line("quit");
+    bob_again.wait_for(0, "Your inbox is closed.");
     let _ = bt;
 
     relay.stop();

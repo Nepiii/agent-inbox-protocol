@@ -171,6 +171,15 @@ pub struct Arrival {
     pub task: Option<Value>,
 }
 
+/// Where the session writes what the owner adds to the inbox (Decision 015): the running
+/// inbox holds its lock, so it writes `facts.json` and `rules.json` itself.
+pub trait LocalFiles {
+    /// Writes `fact` (its ID chosen here) and returns it as it is to be used.
+    fn add_fact(&mut self, fact: crate::inbox::Fact) -> Result<ValidFact, String>;
+    /// Writes `rule` in place of any for the same pairing, type and project.
+    fn set_rule(&mut self, rule: Rule) -> Result<(), String>;
+}
+
 /// One pairing in a listing.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Peer {
@@ -330,6 +339,10 @@ pub enum Command {
         pairing_id: String,
         name: String,
     },
+    /// Adds a fact (its ID is chosen when it is written), written first, then used.
+    AddFact(Box<crate::inbox::Fact>),
+    /// Writes a rule in place of any for the same pairing, type and project, then uses it.
+    Allow(Rule),
     /// Ends [`Owner::run`].
     Stop,
 }
@@ -364,6 +377,10 @@ pub enum Outcome {
     Accepted(String, Option<String>, Box<crate::pairing::Acceptance>),
     /// The pairing ID and the name it was given.
     Confirmed(String, Option<String>),
+    /// A fact was written and is used from now on: its project.
+    FactAdded(String),
+    /// A rule was written and is used from now on.
+    Allowed(Rule),
 }
 
 /// One call of the agent harness, from the endpoint (agent requester section 6). It is
@@ -619,6 +636,9 @@ const RELAY_PAUSE: time::Duration = time::Duration::seconds(5);
 pub struct Owner<A: AlertSurface, C: Channel> {
     rules: RuleTable,
     facts: MemoryFacts,
+    /// Where a fact or a rule added in the session is written (Decision 015): without it,
+    /// those commands are refused.
+    files: Option<Box<dyn LocalFiles>>,
     markers: MarkerStore,
     desk: Desk,
     alerts: A,
@@ -709,7 +729,15 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
             in_take: std::cell::RefCell::new(None),
             agent_events: Vec::new(),
             agent_calls: None,
+            files: None,
         }
+    }
+
+    /// Lets the session add facts and rules: each is written with `files` first, and only
+    /// then used (Decision 015).
+    pub fn with_files(mut self, files: Box<dyn LocalFiles>) -> Self {
+        self.files = Some(files);
+        self
     }
 
     /// Serves the agent requester interface for `harness_uid`, with these templates,
@@ -1686,6 +1714,31 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
                     Ok(pairing_id) => {
                         let named = self.channel.name_pairing(&pairing_id, &name).is_ok();
                         Outcome::Confirmed(pairing_id, named.then_some(name))
+                    }
+                    Err(e) => Outcome::Failed(e),
+                }
+            }
+            Command::AddFact(fact) => {
+                let Some(files) = self.files.as_mut() else {
+                    return Outcome::Failed("this inbox cannot add facts here".into());
+                };
+                match files.add_fact(*fact) {
+                    Ok(valid) => {
+                        let project = valid.project.clone();
+                        self.facts.put(valid);
+                        Outcome::FactAdded(project)
+                    }
+                    Err(e) => Outcome::Failed(e),
+                }
+            }
+            Command::Allow(rule) => {
+                let Some(files) = self.files.as_mut() else {
+                    return Outcome::Failed("this inbox cannot add rules here".into());
+                };
+                match files.set_rule(rule.clone()) {
+                    Ok(()) => {
+                        self.rules.set(rule.clone());
+                        Outcome::Allowed(rule)
                     }
                     Err(e) => Outcome::Failed(e),
                 }
