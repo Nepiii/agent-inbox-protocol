@@ -4097,7 +4097,7 @@ pub const RUN_COMMANDS: &[RunCommand] = &[
     },
     RunCommand {
         name: "ask",
-        args: &["<peer>", "<type>", "<project>", "[minutes]"],
+        args: &["<contact>", "<type>", "<project>", "[minutes]"],
         machine: false,
         about: "send a question; the text is asked for",
     },
@@ -4115,20 +4115,20 @@ pub const RUN_COMMANDS: &[RunCommand] = &[
     },
     RunCommand {
         name: "revoke",
-        args: &["<peer>"],
+        args: &["<contact>"],
         machine: false,
         about: "revoke a pairing, now",
     },
     RunCommand {
         name: "retire",
-        args: &["<peer>"],
+        args: &["<contact>"],
         machine: false,
         about: "retire a revoked pairing: forget its replay marks, refuse its room forever",
     },
     RunCommand {
         name: "grant",
         args: &[
-            "<peer>",
+            "<contact>",
             "<minutes>",
             "<asks>",
             "<template>[,<template>...]",
@@ -4455,11 +4455,18 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
             ["grant", peer, minutes, asks, templates] => {
                 let (Ok(minutes), Ok(max_asks)) = (minutes.parse::<i64>(), asks.parse::<u32>())
                 else {
-                    self.say("grant <peer> <minutes> <asks> <template>[,<template>...]");
+                    self.say("grant <contact> <minutes> <asks> <template>[,<template>...]");
                     return None;
                 };
+                let peer = match self.contact(peer) {
+                    Ok(pairing_id) => pairing_id,
+                    Err(why) => {
+                        self.say(format!("{why}. Nothing was granted."));
+                        return None;
+                    }
+                };
                 self.waiting = Some(Waiting::GrantPurpose(GrantSpec {
-                    peer: (*peer).to_owned(),
+                    peer,
                     templates: templates.split(',').map(str::to_owned).collect(),
                     purpose: String::new(),
                     max_asks,

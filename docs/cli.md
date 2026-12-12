@@ -270,6 +270,16 @@ ends by opening the inbox it made, in the same terminal.
     `facts.json.bak`.
   - Nothing is sent. A change takes effect when `run` next starts.
 
+**Contact names** (Decision 015). In the session, each contact has the name you gave it when you
+accepted or confirmed the pairing: `ask sam …`, `revoke sam`, and every line that names a
+pairing shows it. The name is yours alone: it is kept in your inbox's `state.json`, never
+sent, and never proves who a message comes from (that is the pairing's pin). A name is 1 to 32
+lowercase letters, digits and `-`, starts with a letter, is not `pairing-` followed by digits,
+and no two contacts share one. A pairing made before names existed has none: it is shown by its
+pairing ID (`pairing-0001`), which still works wherever a contact is asked for; give it a name
+with `rename pairing-0001 sam`. When the inbox opens it lists its contacts by name, or says
+there are none yet.
+
 Inside `run`, type `help`. The commands are:
 
 | Command | What it does |
@@ -279,15 +289,16 @@ Inside `run`, type `help`. The commands are:
 | `approve <n> [<revision>]` | Approves exactly the revision you were shown in full with `show`. Without the revision, it names the one shown and asks: `Approve reply 1, revision 2, as shown above? [y/N]`; only `y` or `yes` approves, and anything else (or an empty line) decides nothing. That answer is taken from your terminal only. A revision that was only listed, or that an edit produced and you have not shown yet, cannot be decided: show it first. If the reply changed since, nothing is approved. |
 | `refuse <n> [<revision>]` | Declines it, under the same rule and with the same question when the revision is left out; the peer gets the uniform refusal. |
 | `edit <n> <statement>` | Changes the text of one statement; the new text is asked for on the next line. This makes a new revision and voids earlier approvals and earlier displays. |
-| `ask <peer> <type> <project> [minutes]` | Sends a question; its text is asked for on the next line. Valid for 60 minutes unless you say otherwise (at most seven days). At most 64 questions can be open at once. |
-| `rules`, `peers` | Lists the rules and the pairings. |
-| `revoke <peer>` | Revokes a pairing at once, on your side: from then on nothing more is handed over for it or accepted from it. It cannot take back a reply already handed over to encryption before it. The other owner's agent is not told and still lists the pairing as active. |
-| `retire <peer>` | Retires a revoked pairing: it leaves the list together with the replay record it kept, and its room is remembered so that it is never used again. This frees replay capacity (see Limits). It cannot be undone, and only a revoked pairing can be retired. |
-| `grant <peer> <minutes> <asks> <template>[,<template>...]` | Lets your AI agent ask that peer with these templates (see "An AI agent asking through the inbox"). The purpose is asked for next, then everything the grant allows is shown, and only `yes` makes it. At most 24 hours and 50 asks. |
+| `ask <contact> <type> <project> [minutes]` | Sends a question; its text is asked for on the next line. Valid for 60 minutes unless you say otherwise (at most seven days). At most 64 questions can be open at once. |
+| `rules`, `peers` | Lists the rules and the pairings: each pairing's ID, then your name for the contact (or `no name yet`), its account and its state. |
+| `rename <contact> <name>` | Changes your name for a contact (the contact given by its name or its pairing ID). Only the name changes: no rule, grant or decision. |
+| `revoke <contact>` | Revokes a pairing at once, on your side: from then on nothing more is handed over for it or accepted from it. It cannot take back a reply already handed over to encryption before it. The other owner's agent is not told and still lists the pairing as active. |
+| `retire <contact>` | Retires a revoked pairing: it leaves the list together with the replay record it kept, and its room is remembered so that it is never used again. This frees replay capacity (see Limits). It cannot be undone, and only a revoked pairing can be retired. |
+| `grant <contact> <minutes> <asks> <template>[,<template>...]` | Lets your AI agent ask that peer with these templates (see "An AI agent asking through the inbox"). The purpose is asked for next, then everything the grant allows is shown, and only `yes` makes it. At most 24 hours and 50 asks. |
 | `grants`, `ungrant <grant>` | Lists your agent's grants; ends one at once. Ending a grant says exactly how many of its questions are already encrypted and may still be delivered, until when, and that revoking the pairing stops them. |
 | `invite` | Adds a contact (Decision 015): prints a block to send them in any chat, and the code to read them on a call. The invite is valid for 30 minutes. |
-| `accept` | Takes an invite's block, pasted at this terminal and read as `pair accept --text` reads it: by the terminal's paste marks, as one paste holding exactly one block (anything pasted with it, a `y` included, refuses it; so does a block that was typed, or a terminal that does not mark pastes). Then its code is shown with `Is it the same, every digit? [y/N]`, the terminal still marking pastes, and only once that question was written in full is an answer read: only `y` or `yes`, typed and ended with Return, accepts; a pasted answer, an answer ended by Ctrl-D or a longer line is refused. It then prints the acceptance's block and its second code. Without this inbox's own terminal (machine input, or no controlling terminal), it is refused. |
-| `confirm` | Takes the acceptance's block the same way, with its second code and the same question; only `y` or `yes` pairs. |
+| `accept` | Takes an invite's block, pasted at this terminal and read as `pair accept --text` reads it: by the terminal's paste marks, as one paste holding exactly one block (anything pasted with it, a `y` included, refuses it; so does a block that was typed, or a terminal that does not mark pastes). Then its code is shown with `Is it the same, every digit? [y/N]`, the terminal still marking pastes, and only once that question was written in full is an answer read: only `y` or `yes`, typed and ended with Return, accepts; a pasted answer, an answer ended by Ctrl-D or a longer line is refused. Then it asks `What do you call this contact?`: your own name for them (see Contact names below), asked again until it is one the inbox can take; Return alone stops, with nothing done. It then prints the acceptance's block and its second code. When the other side has confirmed, your inbox says so: `* sam confirmed. You are paired with sam.` Without this inbox's own terminal (machine input, or no controlling terminal), it is refused. |
+| `confirm` | Takes the acceptance's block the same way, with its second code and the same question; only `y` or `yes` pairs., after which it asks for the contact's name the same way. |
 | `quit` | Stops, and says so on the terminal ("agent-inbox stopped."), then prints the one line that opens it again: the program by its full path, with `--dir` and the folder unless it is `~/agent-inbox`. Held replies are destroyed (see Limits). |
 
 The `<n>` of `show`, `approve`, `refuse` and `edit` is the number in the latest `held`
