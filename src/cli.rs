@@ -4025,6 +4025,10 @@ pub struct Terminal<R, W> {
     /// The owner's own questions by request ID, to name each in its answer (Decision 015,
     /// 5). Kept in memory only, as the questions are; bounded by the open questions.
     asked_text: std::collections::BTreeMap<String, String>,
+    /// The order the questions' texts were kept in, oldest first.
+    asked_order: std::collections::VecDeque<String>,
+    /// The text of the question just given to the loop: kept only once it is accepted.
+    asking: Option<(String, String)>,
     /// The next `Done` answers an `ask`, whose own lines follow: it is not printed.
     quiet_done: bool,
     /// `inbox> ` is shown when the inbox waits for a command (Decision 015): on the
@@ -4334,6 +4338,8 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
             reviewing: false,
             pending: std::collections::VecDeque::new(),
             asked_text: std::collections::BTreeMap::new(),
+            asked_order: std::collections::VecDeque::new(),
+            asking: None,
             quiet_done: false,
             prompt: false,
             prompted: false,
@@ -5133,11 +5139,10 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
         ));
         for (n, statement) in review.statements.iter().enumerate() {
             complete &= self.said(format!("   {}", inert(statement)));
+            // Exactly what would be sent with it: source, project and the full time, as
+            // `show` gives it, before the revision can count as shown.
             if let Some(entry) = review.provenance.get(n) {
-                let field = |name: &str| inert(entry[name].as_str().unwrap_or("?"));
-                let recorded = field("recordedAt");
-                let day = recorded.get(..10).unwrap_or(&recorded).to_owned();
-                complete &= self.said(format!("   source {}, recorded {day}", field("source")));
+                complete &= self.said(provenance_line(entry));
             }
         }
         if review.statements.is_empty() {
@@ -5195,19 +5200,19 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                 "expiresAt": stamp(now + time::Duration::minutes(minutes)),
             }},
         });
-        if self.asked_text.len() >= 64 {
-            // Bounded like the open questions; the oldest is forgotten first.
-            let first = self.asked_text.keys().next().cloned();
-            if let Some(first) = first {
-                self.asked_text.remove(&first);
-            }
-        }
-        self.asked_text.insert(id, text.to_owned());
+        // Kept once the loop has accepted the question (its `Done`), not before.
+        self.asking = Some((id, text.to_owned()));
         self.quiet_done = true;
         Some(Command::Ask {
             pairing_id,
             message,
         })
+    }
+
+    /// A question that will not be answered: its text is no longer kept.
+    fn forget_question(&mut self, request_id: &str) {
+        self.asked_text.remove(request_id);
+        self.asked_order.retain(|id| id != request_id);
     }
 
     /// How a pairing is shown: the owner's name for its contact, or its pairing ID when it
@@ -5354,7 +5359,17 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                     self.listed = listed;
                 } else if std::mem::take(&mut self.reviewing) {
                     // The oldest waiting reply, shown next in the review's form.
-                    match held.first() {
+                    // The earliest reply still waiting for a decision, by when it was taken,
+                    // the key breaking a tie (a decided one awaits only its hand-over).
+                    let oldest = held
+                        .iter()
+                        .filter(|h| !h.decided)
+                        .min_by(|a, b| {
+                            a.received_at
+                                .cmp(&b.received_at)
+                                .then_with(|| a.key.cmp(&b.key))
+                        });
+                    match oldest {
                         Some(first) => {
                             self.reviewing = true;
                             self.pending.push_back(Command::Review(first.key.clone()));
@@ -5519,11 +5534,27 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                 }
             }
             Outcome::GrantEnded(end) => self.say(grant_end_line(&end)),
-            Outcome::Done if std::mem::take(&mut self.quiet_done) => {}
+            Outcome::Done if std::mem::take(&mut self.quiet_done) => {
+                // The question is open now: its text is kept, by request ID, until it is
+                // answered, refused, unsent or its sending turns uncertain. That bounds it
+                // by the open questions (at most MAX_QUESTIONS); the hard limit below only
+                // guards that, forgetting the oldest kept first (its answer then names the
+                // request ID instead of the text).
+                if let Some((id, text)) = self.asking.take() {
+                    if self.asked_order.len() >= 64 {
+                        if let Some(oldest) = self.asked_order.pop_front() {
+                            self.asked_text.remove(&oldest);
+                        }
+                    }
+                    self.asked_order.push_back(id.clone());
+                    self.asked_text.insert(id, text);
+                }
+            }
             Outcome::Done => self.say("Done."),
             Outcome::Failed(why) => {
                 self.previewing = None;
                 self.quiet_done = false;
+                self.asking = None;
                 self.say(format!("Not done: {}", inert(&why)))
             }
         }
@@ -5986,6 +6017,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
         };
         let who = self.who(&arrival.pairing_id);
         // The question it answers, in the owner's own words (Decision 015, 5).
+        self.asked_order.retain(|id| id != &arrival.in_reply_to);
         let question = match self.asked_text.remove(&arrival.in_reply_to) {
             Some(text) => format!("your question \"{}\"", inert(&text)),
             None => format!("your question {}", inert(&arrival.in_reply_to)),
@@ -6145,6 +6177,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
     }
 
     fn uncertain(&mut self, pairing_id: &str, request_id: &str, why: &str) {
+        self.forget_question(request_id);
         self.say(format!(
             "* Request {} to {} is no longer tried, and whether it was sent is not known: {}",
             inert(request_id),
@@ -6154,6 +6187,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
     }
 
     fn unsent(&mut self, pairing_id: &str, request_id: &str, why: &str) {
+        self.forget_question(request_id);
         self.say(format!(
             "* Request {} to {} was not sent: {}",
             inert(request_id),
@@ -7630,6 +7664,79 @@ mod tests {
             })],
             snapshot: json!({}),
         }
+    }
+
+    /// Decision 015, 5: `review` shows the exact reply with what would be sent with each
+    /// statement (source, project, the full time: two times on the same day stay apart),
+    /// and only then asks; `y` sends exactly that revision. With the output failing,
+    /// nothing is armed.
+    #[tokio::test]
+    async fn review_shows_the_full_provenance_before_it_asks() {
+        let mut t = terminal("review\ny\n");
+        assert!(matches!(t.next().await, Some(Command::Summary)));
+        t.answer(Outcome::Summary(vec![summary("req-b1")]));
+        let Some(Command::Review(key)) = t.next().await else {
+            panic!("{}", printed(&t))
+        };
+        assert_eq!(key, ItemKey::new("pairing-0001", "req-b1"));
+        let mut asked = review();
+        asked.statements = vec![STATEMENT.into(), "Paid on 2030-02-10.".into()];
+        asked.provenance = vec![
+            json!({"source": "note:example-003", "project": "example-garden-app",
+                   "recordedAt": "2030-02-10T08:00:00Z"}),
+            json!({"source": "note:example-004", "project": "example-garden-app",
+                   "recordedAt": "2030-02-10T17:30:00Z"}),
+        ];
+        t.answer(Outcome::Review(Box::new(asked)));
+        let shown = printed(&t);
+        for line in [
+            "   source note:example-003, project example-garden-app, recorded 2030-02-10T08:00:00Z",
+            "   source note:example-004, project example-garden-app, recorded 2030-02-10T17:30:00Z",
+            "[y = send / n = refuse it / Return = keep it waiting]",
+        ] {
+            assert!(shown.contains(line), "{line:?} not in {shown}");
+        }
+        let Some(Command::Approve { key, revision }) = t.next().await else {
+            panic!("{}", printed(&t))
+        };
+        assert_eq!((key.request_id.as_str(), revision), ("req-b1", 7));
+
+        // The same with an output that fails: nothing is armed, and y decides nothing.
+        struct Broken;
+        impl Write for Broken {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("synthetic: the terminal is gone"))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Err(std::io::Error::other("synthetic: the terminal is gone"))
+            }
+        }
+        let mut b = Terminal::new(&b"y\n"[..], Broken);
+        b.reviewing = true;
+        b.answer(Outcome::Review(Box::new(review())));
+        assert!(b.waiting.is_none());
+        assert!(b.next().await.is_none());
+    }
+
+    /// `review` takes the earliest reply still waiting for a decision, by when it was taken
+    /// (not by key order), and passes over one already decided.
+    #[tokio::test]
+    async fn review_takes_the_oldest_undecided_reply() {
+        let mut t = terminal("review\n");
+        assert!(matches!(t.next().await, Some(Command::Summary)));
+        let at = |minutes: i64| OffsetDateTime::UNIX_EPOCH + time::Duration::minutes(minutes);
+        let mut decided = summary("req-a");
+        decided.received_at = at(1);
+        decided.decided = true;
+        let mut later = summary("req-b");
+        later.received_at = at(9);
+        let mut earliest = summary("req-c");
+        earliest.received_at = at(5);
+        t.answer(Outcome::Summary(vec![decided, later, earliest]));
+        let Some(Command::Review(key)) = t.next().await else {
+            panic!("{}", printed(&t))
+        };
+        assert_eq!(key.request_id, "req-c");
     }
 
     /// `show` prints the question the reply answers, as the peer sent it, between the
