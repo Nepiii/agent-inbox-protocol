@@ -21,6 +21,22 @@ fn main() -> ExitCode {
     // For every other command, first: the secret variables leave the environment, so
     // that nothing this process starts (the terminal's stty included) inherits them.
     let secrets = EnvOrTerminal::from_environment();
+    // Decision 015, 1: the program alone opens the inbox in the default folder, or, with no
+    // inbox there yet, starts setup. Usage stays under --help.
+    let args = if args.is_empty() {
+        match bare_invocation() {
+            Ok(args) => args,
+            Err(Failure(why, exit, _)) => {
+                let _ = std::io::Write::write_all(
+                    &mut std::io::stderr(),
+                    format!("agent-inbox: {why}\n").as_bytes(),
+                );
+                return ExitCode::from(exit as u8);
+            }
+        }
+    } else {
+        args
+    };
     if args.is_empty() || args.iter().any(|a| a == "--help" || a == "-h") {
         // With --json: the command line as data, from the parser's own tables.
         if args.iter().any(|a| a == "--json") {
@@ -139,6 +155,145 @@ fn pairing_input(
     }
     pairfile::read_bounded(std::io::stdin().lock())
         .map_err(|why| Failure::refused(format!("that is not an {what}: {why}")))
+}
+
+/// What the program alone does (Decision 015, 1): `run` on the inbox in the default folder
+/// when a finished one is there, `setup` only when nothing is there at all, and otherwise a
+/// refusal that says what to do, before any question is asked or the relay is contacted.
+/// Without a home folder, the usage as before.
+fn bare_invocation() -> Result<Vec<String>, Failure> {
+    let Some(dir) = cli::default_inbox_dir() else {
+        return Ok(Vec::new());
+    };
+    let shown = cli::inert_path(&dir);
+    let program = std::env::current_exe()
+        .ok()
+        .and_then(|p| cli::shell_word(&p))
+        .unwrap_or_else(|| "agent-inbox".to_owned());
+    let unfinished = || {
+        Failure::refused(format!(
+            "there is something at {shown}, but not a finished inbox. To finish it or start again, run: {program} setup"
+        ))
+    };
+    match std::fs::symlink_metadata(&dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            eprintln!("You have no inbox yet. Let's make one.");
+            return Ok(vec!["setup".into()]);
+        }
+        Err(e) => {
+            return Err(Failure::refused(format!(
+                "{shown} could not be checked ({}): nothing was done",
+                e.kind()
+            )))
+        }
+        Ok(found) if !found.is_dir() => return Err(unfinished()),
+        Ok(_) => {}
+    }
+    match std::fs::symlink_metadata(dir.join("config.json")) {
+        Ok(config) if config.is_file() => {}
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            return Err(Failure::refused(format!(
+                "{shown} could not be checked ({}): nothing was done",
+                e.kind()
+            )))
+        }
+        _ => return Err(unfinished()),
+    }
+    // The path as it is, never a lossy copy of it.
+    let Some(dir) = dir.to_str() else {
+        return Err(Failure::refused(format!(
+            "the path of {shown} cannot be used here: open it with {program} --dir <folder>"
+        )));
+    };
+    Ok(vec!["--dir".into(), dir.to_owned(), "run".into()])
+}
+
+/// The inbox's session in this terminal (`run`): what `setup` ends with, what the program
+/// alone opens, and `run` itself (Decision 015, 1).
+async fn run_session(
+    dir: &std::path::Path,
+    mode: cli::Mode,
+    agent_endpoint: Option<&std::path::Path>,
+    agent: bool,
+    secrets: &mut impl cli::Secrets,
+) -> Result<(), Failure> {
+    // Owner decisions, and every other command, are read from the controlling
+    // terminal only (#71). Standard input, when it is not a terminal, is read for
+    // listings only: as words, or with --json as one JSON request per line, each
+    // answered on standard output. Without a controlling terminal (or with
+    // --non-interactive, which never opens it) there is no owner input: run keeps
+    // serving until it is stopped by a signal.
+    use std::io::IsTerminal;
+    if mode.json && std::io::stdin().is_terminal() {
+        return Err(Failure::refused(
+            "with --json, standard input carries JSON requests: give it from a pipe or a file, not a terminal",
+        ));
+    }
+    let stop = stop_on_signal();
+    // --agent: the endpoint in the inbox folder itself, by its resolved path, which
+    // is the path connect prints for the bridge.
+    let in_inbox = if agent {
+        let inbox = std::fs::canonicalize(dir).map_err(|e| {
+            Failure::refused(format!(
+                "the inbox folder cannot be resolved ({})",
+                e.kind()
+            ))
+        })?;
+        Some(inbox.join(cli::AGENT_DIR))
+    } else {
+        None
+    };
+    let endpoint = in_inbox.as_deref().or(agent_endpoint);
+    let terminal = if mode.non_interactive {
+        None
+    } else {
+        owner_terminal()
+    };
+    let paste_terminal = terminal.as_ref().map(|(_, tty)| {
+        use std::os::fd::AsRawFd;
+        tty.0.as_raw_fd()
+    });
+    let extras = cli::RunExtras {
+        paste_terminal,
+        machine: machine_input(),
+        machine_json: mode.json,
+        stop: Some(stop),
+        // Without a terminal, the no-isolation warning goes to standard error too.
+        stderr_warning: match (&terminal, mode.json) {
+            (Some(_), _) => None,
+            (None, true) => Some(cli::StderrWarning::Json),
+            (None, false) => Some(cli::StderrWarning::Text),
+        },
+    };
+    match terminal {
+        // With a controlling terminal, the owner's output goes there too: every
+        // prompt, review and notice, and only a complete write there counts as
+        // shown. Standard output then carries the machine input's answers only.
+        Some((input, output)) => {
+            let mut said = output.clone();
+            cli::run_program(dir, secrets, input, output, endpoint, extras).await?;
+            // On the owner's terminal only, once run has stopped: never on
+            // standard output, with or without a terminal.
+            let _ = std::io::Write::write_all(&mut said, b"agent-inbox stopped.\n");
+            let closing = cli::closing_lines(dir).join("\n") + "\n";
+            let _ = std::io::Write::write_all(&mut said, closing.as_bytes());
+        }
+        // Without one, with --json: standard output carries JSON only, so run's
+        // own notices are not printed anywhere (nothing can be shown for a decision
+        // then, and no owner text goes to standard error).
+        None if mode.json => {
+            let never = tokio::io::BufReader::new(NoInput);
+            cli::run_program(dir, secrets, never, std::io::sink(), endpoint, extras).await?
+        }
+        // Without one, as text: run's notices go to standard output, through the
+        // same bounded buffer as the machine answers, and never wait for it.
+        None => {
+            let never = tokio::io::BufReader::new(NoInput);
+            let output = HeadlessOut::new();
+            cli::run_program(dir, secrets, never, output, endpoint, extras).await?
+        }
+    }
+    Ok(())
 }
 
 /// A block pasted at the terminal (`--text`, Decision 011, A): the whole paste read and
@@ -506,9 +661,13 @@ async fn command(args: &[String], secrets: EnvOrTerminal) -> Result<(), Failure>
                         )
                     })?;
             }
-            for line in cli::setup_done_lines(&dir) {
-                println!("{line}");
-            }
+            // Decision 015, 1: setup ends by opening the inbox here, with the secrets it
+            // already has; nothing is asked again.
+            println!("setup: done, inbox at {}", cli::inert_path(&dir));
+            // The answers' secrets move into a provider that gives each once; the answers
+            // themselves are gone before the session starts (Decision 015, 2).
+            let mut secrets = answers.into_session_secrets();
+            run_session(&dir, mode, None, false, &mut secrets).await?;
         }
         // Decision 007: at the owner's terminal only; the listings read only.
         Invocation::RuleAdd => {
@@ -617,78 +776,7 @@ async fn command(args: &[String], secrets: EnvOrTerminal) -> Result<(), Failure>
         Invocation::Run {
             agent_endpoint,
             agent,
-        } => {
-            // Owner decisions, and every other command, are read from the controlling
-            // terminal only (#71). Standard input, when it is not a terminal, is read for
-            // listings only: as words, or with --json as one JSON request per line, each
-            // answered on standard output. Without a controlling terminal (or with
-            // --non-interactive, which never opens it) there is no owner input: run keeps
-            // serving until it is stopped by a signal.
-            use std::io::IsTerminal;
-            if mode.json && std::io::stdin().is_terminal() {
-                return Err(Failure::refused(
-                    "with --json, standard input carries JSON requests: give it from a pipe or a file, not a terminal",
-                ));
-            }
-            let stop = stop_on_signal();
-            // --agent: the endpoint in the inbox folder itself, by its resolved path, which
-            // is the path connect prints for the bridge.
-            let in_inbox = if agent {
-                let inbox = std::fs::canonicalize(&dir).map_err(|e| {
-                    Failure::refused(format!(
-                        "the inbox folder cannot be resolved ({})",
-                        e.kind()
-                    ))
-                })?;
-                Some(inbox.join(cli::AGENT_DIR))
-            } else {
-                None
-            };
-            let endpoint = in_inbox.as_deref().or(agent_endpoint.as_deref());
-            let terminal = if mode.non_interactive {
-                None
-            } else {
-                owner_terminal()
-            };
-            let extras = cli::RunExtras {
-                machine: machine_input(),
-                machine_json: mode.json,
-                stop: Some(stop),
-                // Without a terminal, the no-isolation warning goes to standard error too.
-                stderr_warning: match (&terminal, mode.json) {
-                    (Some(_), _) => None,
-                    (None, true) => Some(cli::StderrWarning::Json),
-                    (None, false) => Some(cli::StderrWarning::Text),
-                },
-            };
-            match terminal {
-                // With a controlling terminal, the owner's output goes there too: every
-                // prompt, review and notice, and only a complete write there counts as
-                // shown. Standard output then carries the machine input's answers only.
-                Some((input, output)) => {
-                    let mut said = output.clone();
-                    cli::run_program(&dir, &mut secrets, input, output, endpoint, extras).await?;
-                    // On the owner's terminal only, once run has stopped: never on
-                    // standard output, with or without a terminal.
-                    let _ = std::io::Write::write_all(&mut said, b"agent-inbox stopped.\n");
-                }
-                // Without one, with --json: standard output carries JSON only, so run's
-                // own notices are not printed anywhere (nothing can be shown for a decision
-                // then, and no owner text goes to standard error).
-                None if mode.json => {
-                    let never = tokio::io::BufReader::new(NoInput);
-                    cli::run_program(&dir, &mut secrets, never, std::io::sink(), endpoint, extras)
-                        .await?
-                }
-                // Without one, as text: run's notices go to standard output, through the
-                // same bounded buffer as the machine answers, and never wait for it.
-                None => {
-                    let never = tokio::io::BufReader::new(NoInput);
-                    let output = HeadlessOut::new();
-                    cli::run_program(&dir, &mut secrets, never, output, endpoint, extras).await?
-                }
-            }
-        }
+        } => run_session(&dir, mode, agent_endpoint.as_deref(), agent, &mut secrets).await?,
     }
     Ok(())
 }
@@ -704,8 +792,11 @@ fn owner_terminal() -> Option<(tokio::io::BufReader<tokio::fs::File>, Tty)> {
         .open("/dev/tty")
         .ok()?;
     let reader = tokio::fs::File::from_std(tty.try_clone().ok()?);
+    // One byte at a time: the reader never takes input past the line it returns, so what
+    // follows a typed `accept` or `confirm` is still on the terminal for the pasted
+    // block's own reader (Decision 011 A). Typing is slow; a paste is read directly.
     Some((
-        tokio::io::BufReader::new(reader),
+        tokio::io::BufReader::with_capacity(1, reader),
         Tty(std::sync::Arc::new(tty)),
     ))
 }

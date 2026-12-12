@@ -41,6 +41,11 @@ agent-inbox --dir <directory> template remove <n>           # entry <n> of the l
 agent-inbox bridge --socket <dir>/inbox.sock --owner-uid <n>  # for an AI agent (below)
 ```
 
+The program alone, `agent-inbox`, opens the inbox in `~/agent-inbox`, or starts `setup` if
+nothing is there; if something is there that is not a finished inbox, it stops and says to
+run `setup`. With `--dir <folder>` and no command, it opens that inbox, as `run` does. `setup`
+ends by opening the inbox it made, in the same terminal.
+
 - `setup` is for a person setting up their first inbox. It asks one question at a time and
   checks each answer as it is given, asking again with the reason when one does not
   pass:
@@ -280,7 +285,10 @@ Inside `run`, type `help`. The commands are:
 | `retire <peer>` | Retires a revoked pairing: it leaves the list together with the replay record it kept, and its room is remembered so that it is never used again. This frees replay capacity (see Limits). It cannot be undone, and only a revoked pairing can be retired. |
 | `grant <peer> <minutes> <asks> <template>[,<template>...]` | Lets your AI agent ask that peer with these templates (see "An AI agent asking through the inbox"). The purpose is asked for next, then everything the grant allows is shown, and only `yes` makes it. At most 24 hours and 50 asks. |
 | `grants`, `ungrant <grant>` | Lists your agent's grants; ends one at once. Ending a grant says exactly how many of its questions are already encrypted and may still be delivered, until when, and that revoking the pairing stops them. |
-| `quit` | Stops, and says so on the terminal ("agent-inbox stopped."). Held replies are destroyed (see Limits). |
+| `invite` | Adds a contact (Decision 015): prints a block to send them in any chat, and the code to read them on a call. The invite is valid for 30 minutes. |
+| `accept` | Takes an invite's block, pasted at this terminal and read as `pair accept --text` reads it: by the terminal's paste marks, as one paste holding exactly one block (anything pasted with it, a `y` included, refuses it; so does a block that was typed, or a terminal that does not mark pastes). Then its code is shown with `Is it the same, every digit? [y/N]`, the terminal still marking pastes, and only once that question was written in full is an answer read: only `y` or `yes`, typed and ended with Return, accepts; a pasted answer, an answer ended by Ctrl-D or a longer line is refused. It then prints the acceptance's block and its second code. Without this inbox's own terminal (machine input, or no controlling terminal), it is refused. |
+| `confirm` | Takes the acceptance's block the same way, with its second code and the same question; only `y` or `yes` pairs. |
+| `quit` | Stops, and says so on the terminal ("agent-inbox stopped."), then prints the one line that opens it again: the program by its full path, with `--dir` and the folder unless it is `~/agent-inbox`. Held replies are destroyed (see Limits). |
 
 The `<n>` of `show`, `approve`, `refuse` and `edit` is the number in the latest `held`
 listing: after a new alert, type `held` again before using it.
