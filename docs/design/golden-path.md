@@ -297,7 +297,7 @@ This is what an answer would send:
    The seed order is due on 2030-03-01.
    source order email, recorded 2029-12-01
 Save this fact? [y/N] y
-Saved. This did not change who can receive answers.
+Saved. For now, you'll need to approve any reply that includes this fact.
 Next:  allow ana
 ```
 
@@ -320,6 +320,9 @@ Tell ana they can ask.
   (today they are run with the inbox stopped).
 - The source label is said to be sent with every answer where it is entered, and shown again
   in the preview.
+- After saving, one line says what holds: a reply that includes this fact needs the owner's
+  approval. `Next:  allow <contact>` follows only when no contact has permission yet; it is a
+  hint, and never a suggestion to change a permission that exists.
 - **Not on this path:** sending checked facts without asking. It is a separate, deliberate
   step outside the 15 minutes, written out under
   [After the path](#after-the-path-answering-without-asking-optional).
