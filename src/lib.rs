@@ -58,6 +58,7 @@ pub mod owner;
 pub(crate) mod ownerfile;
 pub mod pairfile;
 pub mod pairing;
+pub mod pairtext;
 mod queue;
 pub mod relay;
 pub mod release;

@@ -307,6 +307,385 @@ fn fail<T>(text: impl Into<String>) -> Result<T, Failure> {
     Err(Failure::refused(text))
 }
 
+/// `--text` (Decision 011, A) is for a person at a terminal, who pastes a block or gets one
+/// to paste: not with `--json` or `--non-interactive`, and not with a file in or out.
+fn pasted_text(text: bool, mode: Mode, out: bool, file_in: bool) -> Result<bool, Failure> {
+    if !text {
+        return Ok(false);
+    }
+    if mode.json || mode.non_interactive {
+        return fail("--text is for a person at a terminal; scripts give the file, or its bytes on standard input");
+    }
+    if out || file_in {
+        return fail("--text is instead of a file: give --text, or a file, not both");
+    }
+    Ok(true)
+}
+
+/// The marks a terminal puts around pasted text once bracketed paste is on.
+const PASTE_START: &[u8] = b"\x1b[200~";
+const PASTE_END: &[u8] = b"\x1b[201~";
+/// The longest typed answer to a code's question.
+const MAX_ANSWER: usize = 64;
+
+/// The controlling terminal for one pasted-block exchange (Decision 011, A), opened by
+/// this for reading and writing: its mode, every read, every write and every flush use
+/// this one descriptor, so the prompt, the block and the answer are on the same terminal.
+/// From before the block is pasted until the answer to its code's question is read,
+/// bracketed paste is on (the terminal marks every paste with [`PASTE_START`] and
+/// [`PASTE_END`]) and input is taken as it comes, not echoed. It is never switched off in
+/// between, so a paste at any moment of the exchange, the question's included, arrives
+/// marked. Everything is put back when this is dropped. If the terminal cannot be put in
+/// that mode, nothing is read.
+#[cfg(unix)]
+pub struct PasteTerminal {
+    saved: libc::termios,
+    tty: std::fs::File,
+    /// The same controlling terminal, opened again for reading only and without blocking:
+    /// a read after the terminal was found ready returns at once even if its input was
+    /// flushed meanwhile (Ctrl-C), and the wait goes back to both descriptors.
+    input: std::fs::File,
+    /// The read end of a pipe whose write end is a [`PasteCancel`]: every read waits on it
+    /// too, and ends as soon as it is readable.
+    cancel: std::fs::File,
+    cancel_write: Option<std::fs::File>,
+}
+
+/// Ends a [`PasteTerminal`]'s wait for input at once, from another thread: its read
+/// returns, the exchange is refused, and the terminal is put back when it is dropped.
+#[cfg(unix)]
+pub struct PasteCancel(std::fs::File);
+
+#[cfg(unix)]
+impl PasteCancel {
+    pub fn cancel(&self) {
+        let _ = (&self.0).write_all(b"x");
+    }
+}
+
+/// A pipe, both ends closed on exec.
+#[cfg(unix)]
+fn cancel_pipe() -> std::io::Result<(std::fs::File, std::fs::File)> {
+    use std::os::fd::FromRawFd;
+    let mut fds = [0; 2];
+    // SAFETY: pipe writes two descriptors into `fds` on success.
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    for fd in fds {
+        // SAFETY: fcntl on a descriptor pipe just made.
+        unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+    }
+    // SAFETY: each descriptor is new and owned by the File made from it alone.
+    Ok(unsafe {
+        (
+            std::fs::File::from_raw_fd(fds[0]),
+            std::fs::File::from_raw_fd(fds[1]),
+        )
+    })
+}
+
+#[cfg(unix)]
+impl PasteTerminal {
+    /// Opens the controlling terminal. `input`, if given, is the descriptor the caller
+    /// reads its owner's input from (standard input, or the session's terminal): unless it
+    /// is that same terminal device, nothing is opened, so another terminal can never
+    /// supply the answer to a question shown on this one.
+    pub fn open(input: Option<std::os::fd::RawFd>) -> Result<Self, Failure> {
+        use std::os::fd::AsRawFd;
+        let not_terminal =
+            || Failure::refused("a pasted block is read from a terminal only; nothing was done");
+        let tty = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/dev/tty")
+            .map_err(|_| not_terminal())?;
+        let fd = tty.as_raw_fd();
+        // `/dev/tty` is this process's controlling terminal. The caller's input must be that
+        // same terminal: tcgetpgrp answers only for the controlling terminal of the calling
+        // process, and fails (ENOTTY) for any other terminal or anything that is not one.
+        if let Some(input) = input {
+            // SAFETY: tcgetpgrp only queries the descriptor.
+            if unsafe { libc::tcgetpgrp(input) } < 0 {
+                return Err(Failure::refused(
+                    "the input is not this window's own terminal, so a pasted block is not read from it; nothing was done",
+                ));
+            }
+        }
+        // SAFETY: tcgetattr writes one termios into the zeroed value on success.
+        let mut saved: libc::termios = unsafe { std::mem::zeroed() };
+        if unsafe { libc::tcgetattr(fd, &mut saved) } != 0 {
+            return Err(not_terminal());
+        }
+        let mut raw = saved;
+        raw.c_lflag &= !(libc::ICANON | libc::ECHO);
+        raw.c_cc[libc::VMIN] = 1;
+        raw.c_cc[libc::VTIME] = 0;
+        // SAFETY: a valid termios for a descriptor tcgetattr accepted.
+        if unsafe { libc::tcsetattr(fd, libc::TCSANOW, &raw) } != 0 {
+            return Err(not_terminal());
+        }
+        let input = {
+            use std::os::unix::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open("/dev/tty")
+        };
+        let input = input.map_err(|_| {
+            // SAFETY: the termios tcgetattr gave for this descriptor.
+            unsafe { libc::tcsetattr(fd, libc::TCSANOW, &saved) };
+            not_terminal()
+        })?;
+        let (cancel, cancel_write) = cancel_pipe().map_err(|_| {
+            // SAFETY: the termios tcgetattr gave for this descriptor.
+            unsafe { libc::tcsetattr(fd, libc::TCSANOW, &saved) };
+            not_terminal()
+        })?;
+        let terminal = Self {
+            saved,
+            tty,
+            input,
+            cancel,
+            cancel_write: Some(cancel_write),
+        };
+        if !terminal.say("\x1b[?2004h") {
+            return Err(not_terminal());
+        }
+        Ok(terminal)
+    }
+
+    /// Writes `text` to the terminal; `true` only if all of it was written and flushed.
+    pub fn say(&self, text: &str) -> bool {
+        (&self.tty)
+            .write_all(text.as_bytes())
+            .and_then(|()| (&self.tty).flush())
+            .is_ok()
+    }
+
+    fn fd(&self) -> std::os::fd::RawFd {
+        use std::os::fd::AsRawFd;
+        self.tty.as_raw_fd()
+    }
+
+    /// What ends this terminal's wait for input from another thread. Given once.
+    pub fn canceller(&mut self) -> Option<PasteCancel> {
+        self.cancel_write.take().map(PasteCancel)
+    }
+
+    /// Reads what the terminal has, waiting for it, unless the [`PasteCancel`] fires first:
+    /// then nothing more is read from the terminal.
+    fn read(&self, chunk: &mut [u8]) -> std::io::Result<usize> {
+        use std::os::fd::AsRawFd;
+        loop {
+            let mut wait = [
+                libc::pollfd {
+                    fd: self.input.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: self.cancel.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+            ];
+            // SAFETY: two valid pollfds.
+            let ready = unsafe { libc::poll(wait.as_mut_ptr(), 2, -1) };
+            if ready < 0 {
+                let error = std::io::Error::last_os_error();
+                if error.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(error);
+            }
+            if wait[1].revents != 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Interrupted,
+                    "stopped",
+                ));
+            }
+            if wait[0].revents == 0 {
+                continue;
+            }
+            // Never blocks: if the input went away since it was ready, wait again for
+            // both the terminal and the cancel.
+            // SAFETY: `chunk` is a valid, writable buffer of its length.
+            let n = unsafe {
+                libc::read(
+                    self.input.as_raw_fd(),
+                    chunk.as_mut_ptr().cast(),
+                    chunk.len(),
+                )
+            };
+            if n >= 0 {
+                return Ok(n as usize);
+            }
+            let error = std::io::Error::last_os_error();
+            match error.kind() {
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted => continue,
+                _ => return Err(error),
+            }
+        }
+    }
+
+    /// The pasted block: it must arrive as one paste, between the marks, and be exactly one
+    /// block of `kind`. Anything typed before the paste, anything after its end mark, and
+    /// input with no marks (a terminal that does not mark pastes) refuse it: where a paste
+    /// cannot be told from typing, nothing is accepted. The read is bounded as it goes.
+    /// Afterwards, the terminal's waiting input is discarded.
+    pub fn block(&mut self, kind: crate::pairfile::Kind) -> Result<Vec<u8>, Failure> {
+        let refused = |why: String| {
+            Failure::refused(format!("that is not an {} block: {why}", kind.word()))
+                .code("pairing-file-invalid")
+        };
+        let mut got: Vec<u8> = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let read = loop {
+            let n = match self.read(&mut chunk) {
+                Ok(n) => n,
+                Err(e) => break Err(refused(format!("it could not be read ({e})"))),
+            };
+            if n == 0 {
+                break Err(refused("the input ended".into()));
+            }
+            got.extend_from_slice(&chunk[..n]);
+            // Line ends typed before the paste are let through; nothing else is.
+            let start = got
+                .iter()
+                .position(|b| !matches!(b, b'\r' | b'\n'))
+                .unwrap_or(got.len());
+            let head = &got[start..];
+            let seen = head.len().min(PASTE_START.len());
+            if head[..seen] != PASTE_START[..seen] {
+                break Err(if head.first() == Some(&0x04) {
+                    refused("nothing was pasted".into())
+                } else {
+                    refused("it was typed, or this terminal does not mark a paste: paste the whole block at once, in a terminal that marks pastes (macOS Terminal, iTerm2 and most Linux terminals do)".into())
+                });
+            }
+            if got.len() > crate::pairtext::MAX_TEXT + 64 {
+                break Err(refused(format!(
+                    "it is longer than {} bytes",
+                    crate::pairtext::MAX_TEXT
+                )));
+            }
+            if head.len() < PASTE_START.len() {
+                continue;
+            }
+            let inner = &head[PASTE_START.len()..];
+            let Some(end) = find(inner, PASTE_END) else {
+                continue;
+            };
+            if find(&inner[..end], PASTE_START).is_some() {
+                break Err(refused("it holds more than one paste".into()));
+            }
+            if !inner[end + PASTE_END.len()..].is_empty() {
+                break Err(refused("something came after the paste".into()));
+            }
+            break crate::pairtext::decode(kind, &inner[..end]).map_err(refused);
+        };
+        discard_pending_input(self.fd());
+        read
+    }
+
+    /// The typed answer to the code's question: one completed line of at most
+    /// [`MAX_ANSWER`] printable characters, echoed as it is typed. Anything else refuses it
+    /// and nothing is decided: the end of input, a read error or Ctrl-D before the line
+    /// ends; a paste or any escape sequence, however it is timed; a character that cannot be
+    /// typed here; a longer line. Afterwards, the terminal's waiting input is discarded.
+    pub fn answer(&mut self) -> Result<String, Failure> {
+        let refused = |why: &str| {
+            Failure::refused(format!("{why}, so nothing was done")).code("code-mismatch")
+        };
+        let mut line: Vec<u8> = Vec::new();
+        let mut byte = [0u8; 1];
+        let read = loop {
+            match self.read(&mut byte) {
+                Ok(1) => {}
+                _ => break Err(refused("no answer was typed")),
+            }
+            match byte[0] {
+                b'\r' | b'\n' => break Ok(String::from_utf8_lossy(&line).trim().to_owned()),
+                0x04 => break Err(refused("no answer was typed")),
+                0x1b => {
+                    break Err(refused(
+                        "the answer was pasted, not typed: type the answer yourself",
+                    ))
+                }
+                0x7f | 0x08 => {
+                    if line.pop().is_some() {
+                        self.say("\x08 \x08");
+                    }
+                }
+                b @ b' '..=b'~' => {
+                    if line.len() >= MAX_ANSWER {
+                        break Err(refused("the answer is too long"));
+                    }
+                    line.push(b);
+                    self.say(std::str::from_utf8(&[b]).unwrap_or_default());
+                }
+                _ => {
+                    break Err(refused(
+                        "the answer holds a character that cannot be typed here",
+                    ))
+                }
+            }
+        };
+        self.say("\n");
+        discard_pending_input(self.fd());
+        read
+    }
+
+    /// Asks `question` (written in full first, or nothing is read) and reads the typed
+    /// answer, for [`check_pairing`]. A refused answer is said, and counts as no.
+    pub fn ask(&mut self, question: &str) -> std::io::Result<String> {
+        if !self.say(question) {
+            return Err(std::io::Error::other("the question could not be shown"));
+        }
+        match self.answer() {
+            Ok(answer) => Ok(answer),
+            Err(Failure(why, ..)) => {
+                self.say(&format!("{why}\n"));
+                Ok(String::new())
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for PasteTerminal {
+    fn drop(&mut self) {
+        self.say("\x1b[?2004l");
+        // SAFETY: the termios tcgetattr gave for this descriptor.
+        unsafe {
+            libc::tcsetattr(self.fd(), libc::TCSANOW, &self.saved);
+        }
+    }
+}
+
+fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+/// Discards whatever input is waiting on `fd` and on the owner's terminal, so that nothing
+/// pasted can answer the next question.
+#[cfg(unix)]
+pub fn discard_pending_input(fd: std::os::fd::RawFd) {
+    // SAFETY: tcflush only discards queued input on a descriptor; errors are ignored
+    // (not a terminal).
+    unsafe {
+        libc::tcflush(fd, libc::TCIFLUSH);
+    }
+    if let Ok(tty) = std::fs::File::open("/dev/tty") {
+        use std::os::fd::AsRawFd;
+        // SAFETY: as above, on the terminal just opened.
+        unsafe {
+            libc::tcflush(tty.as_raw_fd(), libc::TCIFLUSH);
+        }
+    }
+}
+
 // ---- secrets ----------------------------------------------------------------------------
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2365,6 +2744,65 @@ impl Secrets for SetupAnswers {
     }
 }
 
+impl SetupAnswers {
+    /// The two secrets, moved into a provider that gives each once (Decision 015, 2): the
+    /// session `setup` opens takes them for its one store opening and its one login, and
+    /// nothing keeps them after that. The answers keep no copy.
+    pub fn into_session_secrets(mut self) -> SessionSecrets {
+        SessionSecrets {
+            passphrase: Some(std::mem::take(&mut self.passphrase)),
+            password: Some(std::mem::take(&mut self.password)),
+        }
+    }
+}
+
+impl Drop for SetupAnswers {
+    fn drop(&mut self) {
+        wipe(&mut self.passphrase);
+        wipe(&mut self.password);
+    }
+}
+
+/// Overwrites a secret's bytes before its memory is given back.
+fn wipe(secret: &mut String) {
+    // SAFETY: zero bytes are valid UTF-8.
+    unsafe { secret.as_mut_vec() }.fill(0);
+    secret.clear();
+}
+
+/// `setup`'s secrets for the session it opens: each is given out once, then gone. A second
+/// request for either fails closed: there is no second store opening and no second login.
+pub struct SessionSecrets {
+    passphrase: Option<String>,
+    password: Option<String>,
+}
+
+impl Secrets for SessionSecrets {
+    fn get(&mut self, secret: Secret) -> Result<String, Failure> {
+        let slot = match secret {
+            Secret::StorePassphrase => &mut self.passphrase,
+            Secret::AccountPassword => &mut self.password,
+            Secret::RegistrationToken => {
+                return Err(Failure::secret("no invitation is asked for in a session"))
+            }
+        };
+        slot.take().ok_or_else(|| {
+            Failure::secret("that secret was already used once: the session does not ask again")
+        })
+    }
+}
+
+impl Drop for SessionSecrets {
+    fn drop(&mut self) {
+        for secret in [&mut self.passphrase, &mut self.password]
+            .into_iter()
+            .flatten()
+        {
+            wipe(secret);
+        }
+    }
+}
+
 /// How many times a question is asked before `setup` stops.
 const SETUP_TRIES: usize = 5;
 
@@ -2604,6 +3042,56 @@ pub async fn setup_questions(
         passphrase,
         password,
     })
+}
+
+/// The folder an inbox lives in when nothing else is said: `~/agent-inbox` (Decision 015:
+/// the program with no arguments opens the inbox there, or starts `setup`).
+pub fn default_inbox_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME").map(|home| PathBuf::from(home).join("agent-inbox"))
+}
+
+/// The one line that opens the inbox at `dir` again, from any window (Decision 015, 1):
+/// the running program by its full path, read from the running executable and not from
+/// `PATH`, alone for the default folder and followed by `--dir <folder>` for another one.
+/// `None` when a path cannot be printed as one shell word.
+pub fn reopen_line(dir: &Path) -> Option<String> {
+    let program = std::env::current_exe().ok()?;
+    let program = shell_word(&program)?;
+    // Absolute, so that the line works from any folder; the folder as selected, without
+    // following its links.
+    let dir = std::path::absolute(dir).ok()?;
+    let dir = dir.as_path();
+    let default = default_inbox_dir();
+    if default.as_deref() == Some(dir) {
+        Some(program)
+    } else {
+        Some(format!("{program} --dir {}", shell_word(dir)?))
+    }
+}
+
+fn reopen_or_words(dir: &Path) -> String {
+    match reopen_line(dir) {
+        Some(line) => format!("  {line}"),
+        None => "  (the program, by its full path, with --dir and this inbox's folder: they cannot be shown as one line to paste)".to_owned(),
+    }
+}
+
+/// What the inbox says when it opens (Decision 015, 1; golden path, step 2).
+pub fn opening_lines(dir: &Path) -> Vec<String> {
+    vec![
+        "Closing this window stops your inbox. To open it again, in any window, paste this line:"
+            .to_owned(),
+        reopen_or_words(dir),
+    ]
+}
+
+/// What the inbox says whenever it closes (Decision 015, 1; golden path, step 2).
+pub fn closing_lines(dir: &Path) -> Vec<String> {
+    vec![
+        "Your inbox is closed. Nothing is answered until you open it again.".to_owned(),
+        "To open it, in any window, paste this line:".to_owned(),
+        reopen_or_words(dir),
+    ]
 }
 
 /// What `setup` prints when the inbox is made: the success line, then the next step as
@@ -3185,6 +3673,9 @@ pub struct RunExtras {
     /// Without a controlling terminal, the no-isolation warning also goes to standard
     /// error when an agent endpoint is served, in this form; `None` with a terminal.
     pub stderr_warning: Option<StderrWarning>,
+    /// The owner's controlling terminal, for a block pasted in the session (`accept`,
+    /// `confirm`); `None` refuses them.
+    pub paste_terminal: Option<std::os::fd::RawFd>,
 }
 
 /// How `run` writes the no-isolation warning to standard error when it serves an agent
@@ -3306,6 +3797,9 @@ async fn run_with_extras<R: AsyncBufRead + Unpin, W: Write + Clone + 'static>(
         facts.len(),
         rejected.len()
     );
+    for line in opening_lines(&dir) {
+        let _ = writeln!(output, "{line}");
+    }
     for bad in &rejected {
         // Position and reason only; the record itself is not printed.
         let _ = writeln!(
@@ -3414,6 +3908,9 @@ async fn run_with_extras<R: AsyncBufRead + Unpin, W: Write + Clone + 'static>(
     if let Some(stop) = extras.stop {
         terminal = terminal.with_stop(stop);
     }
+    if let Some(fd) = extras.paste_terminal {
+        terminal = terminal.with_paste_terminal(fd);
+    }
     OWNER_LOOP_STARTED.store(true, std::sync::atomic::Ordering::SeqCst);
     owner
         .run(&mut terminal, |when: OffsetDateTime| async move {
@@ -3423,6 +3920,47 @@ async fn run_with_extras<R: AsyncBufRead + Unpin, W: Write + Clone + 'static>(
         .await;
     drop(owner);
     Ok(())
+}
+
+/// A step of `accept` or `confirm` in the session (Decision 011 A, Decision 015 1), each
+/// read from the owner's controlling terminal on a blocking task that is kept here until
+/// it ends, so that a dropped `next` loses nothing.
+enum PairStep {
+    /// The block, read by the terminal's paste marks. The task gives the terminal back,
+    /// still marking pastes, for the question and its answer.
+    Block(
+        crate::pairfile::Kind,
+        tokio::task::JoinHandle<(PasteTerminal, Result<Vec<u8>, Failure>)>,
+    ),
+    /// The typed answer to the code's question, which was written in full to the owner's
+    /// terminal while it still marked pastes: only then is this step started. The terminal
+    /// is put back when it ends.
+    Answer(
+        crate::pairfile::Kind,
+        Vec<u8>,
+        tokio::task::JoinHandle<Result<String, Failure>>,
+    ),
+}
+
+/// A console dropped while a pairing step waits (the owner loop ended another way than a
+/// stop): the read is cancelled, and the step's task is given a moment to end, so that the
+/// paste terminal it holds is dropped and the terminal put back.
+impl<R, W> Drop for Terminal<R, W> {
+    fn drop(&mut self) {
+        if let Some(cancel) = self.pairing_cancel.take() {
+            cancel.cancel();
+        }
+        if let Some(step) = self.pairing.take() {
+            let task_done = || match &step {
+                PairStep::Block(_, task) => task.is_finished(),
+                PairStep::Answer(_, _, task) => task.is_finished(),
+            };
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !task_done() && std::time::Instant::now() < until {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+    }
 }
 
 /// The terminal as the owner's console.
@@ -3466,6 +4004,13 @@ pub struct Terminal<R, W> {
     waiting: Option<Waiting>,
     /// The grant whose preview was asked for, until it is shown.
     previewing: Option<GrantSpec>,
+    /// The owner's controlling terminal, read directly for a pasted block (`accept`,
+    /// `confirm`). Without it, those commands are refused.
+    paste_terminal: Option<std::os::fd::RawFd>,
+    /// `accept` or `confirm` under way, read from [`Terminal::paste_terminal`].
+    pairing: Option<PairStep>,
+    /// Ends that step's wait for input, when the session stops meanwhile.
+    pairing_cancel: Option<PasteCancel>,
 }
 
 enum Waiting {
@@ -3599,12 +4144,33 @@ pub const RUN_COMMANDS: &[RunCommand] = &[
         about: "this list",
     },
     RunCommand {
+        name: "invite",
+        args: &[],
+        machine: false,
+        about: "add a contact: a block to send them, and a code to read them",
+    },
+    RunCommand {
+        name: "accept",
+        args: &[],
+        machine: false,
+        about: "paste an invite you were sent, and compare its code",
+    },
+    RunCommand {
+        name: "confirm",
+        args: &[],
+        machine: false,
+        about: "paste the block your contact sent back, and compare its code",
+    },
+    RunCommand {
         name: "quit",
         args: &[],
         machine: false,
         about: "stop (held replies are destroyed)",
     },
 ];
+
+/// How long an invite made in the session stays valid, in minutes.
+const INVITE_MINUTES: u64 = 30;
 
 /// `help` inside `run`: the table, one command per line (a long one on two).
 fn run_help() -> String {
@@ -3641,6 +4207,9 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
             shown: std::collections::BTreeMap::new(),
             waiting: None,
             previewing: None,
+            paste_terminal: None,
+            pairing: None,
+            pairing_cancel: None,
         }
     }
 
@@ -3780,6 +4349,16 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                 None
             }
             ["quit"] => Some(Command::Stop),
+            ["invite"] => Some(Command::Invite(INVITE_MINUTES)),
+            ["accept"] | ["confirm"] => {
+                let kind = if words[0] == "accept" {
+                    crate::pairfile::Kind::Invite
+                } else {
+                    crate::pairfile::Kind::Acceptance
+                };
+                self.start_paste(kind);
+                None
+            }
             ["held"] => Some(Command::Summary),
             ["rules"] => Some(Command::Rules),
             ["peers"] => Some(Command::Peers),
@@ -4036,6 +4615,140 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
     }
 
     /// Stops the loop, as `quit` does, when `stop` fires or its sender is dropped.
+    /// Lets `accept` and `confirm` read a pasted block from `fd`, the owner's controlling
+    /// terminal, which must be the terminal the owner's lines come from, read through a
+    /// reader that never reads past the line it returns.
+    pub fn with_paste_terminal(mut self, fd: std::os::fd::RawFd) -> Self {
+        self.paste_terminal = Some(fd);
+        self
+    }
+
+    /// `accept` or `confirm`: the block is read from the controlling terminal by its paste
+    /// marks, as `pair accept --text` reads it (Decision 011 A). Nothing else reads that
+    /// terminal meanwhile.
+    fn start_paste(&mut self, kind: crate::pairfile::Kind) {
+        let Some(fd) = self.paste_terminal else {
+            self.say(format!(
+                "{} needs this inbox's own terminal, to read the pasted block from it. Nothing was done.",
+                match kind {
+                    crate::pairfile::Kind::Invite => "accept",
+                    crate::pairfile::Kind::Acceptance => "confirm",
+                }
+            ));
+            return;
+        };
+        // Marking pastes from before the prompt until the answer (Decision 011 A).
+        // The controlling terminal, read and written through its own descriptor; the
+        // session's owner input must be that same terminal.
+        let mut terminal = match PasteTerminal::open(Some(fd)) {
+            Ok(terminal) => terminal,
+            Err(Failure(why, ..)) => {
+                self.say(format!("Nothing was done: {why}."));
+                return;
+            }
+        };
+        if !self.said("Paste the block you were sent (Ctrl-D to stop):") {
+            return;
+        }
+        self.pairing_cancel = terminal.canceller();
+        let task = tokio::task::spawn_blocking(move || {
+            let read = terminal.block(kind);
+            (terminal, read)
+        });
+        self.pairing = Some(PairStep::Block(kind, task));
+    }
+
+    /// The pasted block, read: its code question, written in full, and then the typed
+    /// answer read; or why nothing was done. If the question cannot be written in full,
+    /// nothing waits for an answer.
+    fn pasted(
+        &mut self,
+        kind: crate::pairfile::Kind,
+        terminal: Option<PasteTerminal>,
+        read: Result<Vec<u8>, Failure>,
+    ) {
+        let bytes = match read {
+            Ok(bytes) => bytes,
+            Err(Failure(why, ..)) => {
+                self.say(format!("Nothing was done: {why}."));
+                return;
+            }
+        };
+        let parsed = match kind {
+            crate::pairfile::Kind::Invite => crate::pairfile::parse_invite(&bytes).is_some(),
+            crate::pairfile::Kind::Acceptance => {
+                crate::pairfile::parse_acceptance(&bytes).is_some()
+            }
+        };
+        if !parsed {
+            self.say(format!("That is not an {}. Nothing was done.", kind.word()));
+            return;
+        }
+        let code = crate::pairfile::code(kind, &bytes);
+        let first = match kind {
+            crate::pairfile::Kind::Invite => "The code of this invite:",
+            crate::pairfile::Kind::Acceptance => {
+                "The code of this acceptance (a second code, for the block you were just sent):"
+            }
+        };
+        let question = format!(
+            "{first}\n   {code}\nWait for the other person to read you their code on the call. Do not read yours first.\nIs it the same, every digit? [y/N]"
+        );
+        // Written while the terminal still marks pastes; only a complete write arms the
+        // answer. Otherwise the terminal is put back here and nothing waits.
+        if !self.said(question) {
+            return;
+        }
+        let Some(mut terminal) = terminal else {
+            return;
+        };
+        let task = tokio::task::spawn_blocking(move || terminal.answer());
+        self.pairing = Some(PairStep::Answer(kind, bytes, task));
+    }
+
+    /// Ends a pairing step under way at once: its read is cancelled (no more input is
+    /// needed), its task is waited for, and the paste terminal it holds is dropped, which
+    /// puts the terminal back (paste marking off, the saved mode).
+    async fn end_pairing(&mut self) {
+        if let Some(cancel) = self.pairing_cancel.take() {
+            cancel.cancel();
+        }
+        match self.pairing.take() {
+            Some(PairStep::Block(_, task)) => drop(task.await),
+            Some(PairStep::Answer(_, _, task)) => drop(task.await),
+            None => {}
+        }
+    }
+
+    /// The typed answer: `y` or `yes` accepts (or confirms) exactly the bytes whose code was
+    /// shown; anything else, or a pasted answer, does nothing.
+    fn answered(
+        &mut self,
+        kind: crate::pairfile::Kind,
+        bytes: Vec<u8>,
+        answer: Result<String, Failure>,
+    ) -> Option<Command> {
+        match answer {
+            Ok(answer) if matches!(answer.as_str(), "y" | "yes") => match kind {
+                crate::pairfile::Kind::Invite => crate::pairfile::parse_invite(&bytes)
+                    .map(|invite| Command::Accept(Box::new(invite))),
+                crate::pairfile::Kind::Acceptance => crate::pairfile::parse_acceptance(&bytes)
+                    .map(|acceptance| Command::Confirm(Box::new(acceptance))),
+            },
+            Ok(_) => {
+                self.say(format!(
+                    "The codes were not confirmed, so nothing was done with this {}.",
+                    kind.word()
+                ));
+                None
+            }
+            Err(Failure(why, ..)) => {
+                self.say(format!("Nothing was done: {why}."));
+                None
+            }
+        }
+    }
+
     pub fn with_stop(mut self, stop: tokio::sync::oneshot::Receiver<()>) -> Self {
         self.stop = Some(stop);
         self
@@ -4044,6 +4757,27 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
     /// The answer to a command, written where `writing_to_machine` says.
     fn answer_now(&mut self, outcome: Outcome) {
         match outcome {
+            Outcome::Invited(invite) => {
+                let bytes = crate::pairfile::to_file(&*invite);
+                let bytes = crate::pairfile::significant(&bytes);
+                let code = crate::pairfile::code(crate::pairfile::Kind::Invite, bytes);
+                let block = crate::pairtext::encode(crate::pairfile::Kind::Invite, bytes);
+                self.say(format!(
+                    "Send this block to the person you are adding, and only to them, in any chat.\nSend the whole block, from AIP1-INVITE to AIP1-END, and nothing else.\nNever put the code below in that chat.\n\n{block}\nTell them to type  accept  in their inbox and paste the block.\nThen read them this code aloud, on the call:\n   {code}\nWhen they have sent you their block, type:  confirm"
+                ));
+            }
+            Outcome::Accepted(pairing_id, acceptance) => {
+                let bytes = crate::pairfile::to_file(&*acceptance);
+                let bytes = crate::pairfile::significant(&bytes);
+                let code = crate::pairfile::code(crate::pairfile::Kind::Acceptance, bytes);
+                let block = crate::pairtext::encode(crate::pairfile::Kind::Acceptance, bytes);
+                self.say(format!(
+                    "Accepted as {pairing_id}. Not paired yet: one more exchange.\n\nSend them this block, and only this block:\n\n{block}\nThen read them this second code aloud, on the call:\n   {code}"
+                ));
+            }
+            Outcome::Confirmed(pairing_id) => {
+                self.say(format!("Paired: {pairing_id}."));
+            }
             Outcome::Summary(held) => {
                 if std::mem::take(&mut self.machine_listing) {
                     // Shown, but the owner's numbering stays the owner's last listing.
@@ -4534,6 +5268,55 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
             Stop,
         }
         loop {
+            // accept or confirm under way: nothing else reads the terminal until its step
+            // ends. A stop still ends the session.
+            if self.pairing.is_some() {
+                let stop = &mut self.stop;
+                let step = self.pairing.as_mut().expect("checked");
+                let wait = async {
+                    match step {
+                        PairStep::Block(_, task) => Ok(task.await),
+                        PairStep::Answer(_, _, task) => Err(task.await),
+                    }
+                };
+                let ended = tokio::select! {
+                    biased;
+                    _ = async {
+                        match stop.as_mut() {
+                            Some(stop) => { let _ = stop.await; }
+                            None => std::future::pending::<()>().await,
+                        }
+                    } => None,
+                    ended = wait => Some(ended),
+                };
+                let Some(ended) = ended else {
+                    // Stopped while waiting for the paste or the typed answer: the read
+                    // ends now, without more input, and the terminal is put back before
+                    // the session goes on to stop. Nothing is accepted.
+                    self.stop = None;
+                    self.end_pairing().await;
+                    return Some(Command::Stop);
+                };
+                let unread = || Failure::refused("the terminal could not be read");
+                match (self.pairing.take().expect("checked"), ended) {
+                    (PairStep::Block(kind, _), Ok(joined)) => match joined {
+                        Ok((terminal, read)) => self.pasted(kind, Some(terminal), read),
+                        Err(_) => self.pasted(kind, None, Err(unread())),
+                    },
+                    (PairStep::Answer(kind, bytes, _), Err(answer)) => {
+                        self.pairing_cancel = None;
+                        let answer = answer.unwrap_or_else(|_| Err(unread()));
+                        if let Some(command) = self.answered(kind, bytes, answer) {
+                            return Some(command);
+                        }
+                    }
+                    _ => {}
+                }
+                if self.pairing.is_none() {
+                    self.pairing_cancel = None;
+                }
+                continue;
+            }
             // `next_line` may be dropped and called again without losing input.
             let got = {
                 let (lines, machine, stop) = (&mut self.lines, &mut self.machine, &mut self.stop);
@@ -4793,6 +5576,9 @@ For scripts and agent harnesses:
   terminal (--json, --non-interactive), give them --code <25 digits> (the code the
   sender gave over a channel that authenticates them) or --trust-channel (the file's
   own channel does; nothing is compared).
+  With --text, pair invite and pair accept print a block to paste into a chat instead
+  of a file, and pair accept and pair confirm take such a block pasted at the terminal;
+  the codes are compared on a call exactly as for a file.
   A secret manager may put the two secrets into this process's environment as
   AGENT_INBOX_STORE_PASSPHRASE and AGENT_INBOX_ACCOUNT_PASSWORD, and a relay operator's
   invitation, when the relay asks for one, as AGENT_INBOX_REGISTRATION_TOKEN. They are
@@ -4918,6 +5704,7 @@ pub const COMMANDS: &[CliCommand] = &[
         options: &[
             CliOption { flag: "--minutes", value: Some("<n>"), required: false, endpoint_only: false },
             CliOption { flag: "--out", value: Some("<file>"), required: false, endpoint_only: false },
+            CliOption { flag: "--text", value: None, required: false, endpoint_only: false },
         ],
         modes: true,
         stdin: None,
@@ -4933,6 +5720,7 @@ pub const COMMANDS: &[CliCommand] = &[
             CliOption { flag: "--out", value: Some("<file>"), required: false, endpoint_only: false },
             CliOption { flag: "--code", value: Some("<25 digits>"), required: false, endpoint_only: false },
             CliOption { flag: "--trust-channel", value: None, required: false, endpoint_only: false },
+            CliOption { flag: "--text", value: None, required: false, endpoint_only: false },
         ],
         modes: true,
         stdin: Some(
@@ -4949,6 +5737,7 @@ pub const COMMANDS: &[CliCommand] = &[
         options: &[
             CliOption { flag: "--code", value: Some("<25 digits>"), required: false, endpoint_only: false },
             CliOption { flag: "--trust-channel", value: None, required: false, endpoint_only: false },
+            CliOption { flag: "--text", value: None, required: false, endpoint_only: false },
         ],
         modes: true,
         stdin: Some(
@@ -5285,15 +6074,21 @@ pub enum Invocation {
     PairInvite {
         minutes: u64,
         out: Option<PathBuf>,
+        /// `--text`: the invite as a text block to paste (Decision 011, A).
+        text: bool,
     },
     PairAccept {
         input: Option<PathBuf>,
         out: Option<PathBuf>,
         check: PairCheck,
+        /// `--text`: the invite pasted as a text block, and the acceptance given as one.
+        text: bool,
     },
     PairConfirm {
         input: Option<PathBuf>,
         check: PairCheck,
+        /// `--text`: the acceptance pasted as a text block.
+        text: bool,
     },
     Run {
         agent_endpoint: Option<PathBuf>,
@@ -5385,6 +6180,20 @@ pub fn parse(args: &[String]) -> Result<(PathBuf, Invocation, Mode), Failure> {
                 ))
             }
             word => words.push(word),
+        }
+    }
+    // The line that reopens an inbox (Decision 015, 1): `--dir <folder>` and nothing else
+    // opens its session, as `run` does.
+    if words.is_empty() && options.is_empty() && !mode.json && !mode.non_interactive {
+        if let Some(dir) = dir {
+            return Ok((
+                dir,
+                Invocation::Run {
+                    agent_endpoint: None,
+                    agent: false,
+                },
+                mode,
+            ));
         }
     }
     // The command and its options must be in the table. A command that takes an
@@ -5484,27 +6293,39 @@ pub fn parse(args: &[String]) -> Result<(PathBuf, Invocation, Mode), Failure> {
                 .ok_or_else(|| Failure::refused("relay-ca replace needs the CA's file"))?,
             relay_ca_sha256: take("--relay-ca-sha256"),
         },
-        ["pair", "invite"] => Invocation::PairInvite {
-            minutes: match take("--minutes") {
+        ["pair", "invite"] => {
+            let minutes = match take("--minutes") {
                 Some(m) => m
                     .parse()
                     .map_err(|_| Failure::refused("--minutes is a number"))?,
                 None => 10,
-            },
-            out: take("--out").map(PathBuf::from),
-        },
+            };
+            let out = take("--out").map(PathBuf::from);
+            let text = pasted_text(take("--text").is_some(), mode, out.is_some(), false)?;
+            Invocation::PairInvite { minutes, out, text }
+        }
         ["pair", "accept"] => {
             let check = check()?;
+            let out = take("--out").map(PathBuf::from);
+            let text = take("--text").is_some();
+            let text = pasted_text(text, mode, out.is_some(), operand.is_some())?;
             Invocation::PairAccept {
                 input: operand,
-                out: take("--out").map(PathBuf::from),
+                out,
                 check,
+                text,
             }
         }
-        ["pair", "confirm"] => Invocation::PairConfirm {
-            input: operand,
-            check: check()?,
-        },
+        ["pair", "confirm"] => {
+            let check = check()?;
+            let text = take("--text").is_some();
+            let text = pasted_text(text, mode, false, operand.is_some())?;
+            Invocation::PairConfirm {
+                input: operand,
+                check,
+                text,
+            }
+        }
         ["status"] => Invocation::Status,
         ["setup"] => Invocation::Setup,
         ["run"] => {
@@ -7263,6 +8084,75 @@ mod tests {
 
     /// What setup prints when it is done: the success line, then the next step, each
     /// command on its own line, with the folder quoted when it needs to be.
+    /// Decision 015, 1: `accept` in the session asks nothing it could not show. If the
+    /// owner's output fails, neither the paste prompt nor the code's question arms a read:
+    /// nothing waits for an answer, and no Accept command can follow.
+    #[tokio::test]
+    async fn a_code_question_not_shown_waits_for_nothing() {
+        struct Broken;
+        impl Write for Broken {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("synthetic: the terminal is gone"))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Err(std::io::Error::other("synthetic: the terminal is gone"))
+            }
+        }
+        let invite = serde_json::to_vec(&json!({
+            "aip": "0.1",
+            "kind": "invite",
+            "inviteId": "0123456789abcdef0123456789abcdef",
+            "inviter": {
+                "userId": "@sam:relay.test",
+                "deviceId": "AGENTINBOX",
+                "masterKey": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                "deviceKey": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            },
+            "expiresAt": "2026-12-11T16:18:08Z",
+        }))
+        .unwrap();
+        assert!(crate::pairfile::parse_invite(&invite).is_some());
+        let input = tokio::io::BufReader::new(&b""[..]);
+        // -1: never read, since nothing may start.
+        let mut terminal = Terminal::new(input, Broken).with_paste_terminal(-1);
+        terminal.start_paste(crate::pairfile::Kind::Invite);
+        assert!(terminal.pairing.is_none());
+        terminal.pasted(crate::pairfile::Kind::Invite, None, Ok(invite));
+        assert!(terminal.pairing.is_none());
+        assert!(terminal.waiting.is_none());
+    }
+
+    /// Decision 015, 2: setup's secrets reach the session once each; a second request,
+    /// or an invitation, fails closed, and nothing is asked again.
+    #[test]
+    fn session_secrets_are_given_once() {
+        let answers = SetupAnswers {
+            dir: PathBuf::from("/synthetic/inbox"),
+            relay: "http://127.0.0.1:1".into(),
+            user: "sam".into(),
+            existing_account: None,
+            passphrase: "synthetic passphrase".into(),
+            password: "synthetic-password".into(),
+        };
+        let mut secrets = answers.into_session_secrets();
+        assert_eq!(
+            secrets.get(Secret::StorePassphrase).unwrap(),
+            "synthetic passphrase"
+        );
+        assert_eq!(
+            secrets.get(Secret::AccountPassword).unwrap(),
+            "synthetic-password"
+        );
+        for secret in [
+            Secret::StorePassphrase,
+            Secret::AccountPassword,
+            Secret::RegistrationToken,
+        ] {
+            let Failure(_, exit, _) = secrets.get(secret).unwrap_err();
+            assert_eq!(exit, Exit::Secret);
+        }
+    }
+
     #[test]
     fn setup_done_lines_can_be_copied() {
         assert_eq!(
@@ -7332,7 +8222,8 @@ mod tests {
             let required: Vec<&CliOption> = c.options.iter().filter(|o| o.required).collect();
             // --code and --trust-channel exclude each other, as do --agent and
             // --agent-endpoint, and --existing-account and --device: each is tried with the
-            // rest, and both together are refused.
+            // rest, and both together are refused. --text is instead of a file and only at a
+            // terminal: the parse test tries it.
             let every: Vec<&CliOption> = c
                 .options
                 .iter()
@@ -7340,6 +8231,7 @@ mod tests {
                     o.flag != "--trust-channel"
                         && o.flag != "--agent"
                         && o.flag != "--existing-account"
+                        && o.flag != "--text"
                 })
                 .collect();
             if c.options.iter().any(|o| o.flag == "--existing-account") {
@@ -7366,8 +8258,11 @@ mod tests {
             assert!(parse(&base(&required, &[])).is_ok(), "{:?}", c.path);
             assert!(parse(&base(&every, &[])).is_ok(), "{:?}", c.path);
             if c.options.iter().any(|o| o.flag == "--trust-channel") {
-                let trusting: Vec<&CliOption> =
-                    c.options.iter().filter(|o| o.flag != "--code").collect();
+                let trusting: Vec<&CliOption> = c
+                    .options
+                    .iter()
+                    .filter(|o| o.flag != "--code" && o.flag != "--text")
+                    .collect();
                 assert!(parse(&base(&trusting, &[])).is_ok(), "{:?}", c.path);
                 let both: Vec<&CliOption> = c.options.iter().collect();
                 let e = parse(&base(&both, &[])).unwrap_err();
@@ -8398,9 +9293,25 @@ approve 1
             parse(&args("--dir a pair invite --minutes 5")).unwrap().1,
             Invocation::PairInvite {
                 minutes: 5,
-                out: None
+                out: None,
+                text: false
             }
         );
+        // --text (Decision 011, A): a person's, at a terminal, and instead of a file.
+        assert!(matches!(
+            parse(&args("--dir a pair invite --text")).unwrap().1,
+            Invocation::PairInvite { text: true, .. }
+        ));
+        for refused in [
+            "--dir a --json pair invite --text",
+            "--dir a --non-interactive pair accept --text --trust-channel",
+            "--dir a pair invite --text --out x.aip",
+            "--dir a pair accept --text invite.aip",
+            "--dir a pair accept --text --out a.aip",
+            "--dir a pair confirm --text acceptance.aip",
+        ] {
+            assert!(parse(&args(refused)).is_err(), "{refused}");
+        }
         assert!(matches!(
             parse(&args("--dir a init --relay http://127.0.0.1:1 --user bob")).unwrap().1,
             Invocation::Init { device, .. } if device == "AGENTINBOX"

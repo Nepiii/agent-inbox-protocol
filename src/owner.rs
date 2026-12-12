@@ -88,6 +88,28 @@ pub trait Channel: Outbox {
     }
     /// The pairings of this channel and the state of each, for a listing.
     fn peers(&self) -> Vec<Peer>;
+    /// Makes an invite with this session's login (Decision 015, 1). Not every channel can.
+    fn invite(
+        &mut self,
+        _valid_for: std::time::Duration,
+    ) -> impl Future<Output = Result<crate::pairing::Invite, String>> {
+        async { Err("this inbox cannot make invites".to_owned()) }
+    }
+    /// Accepts an invite whose code the owner confirmed: the local pairing ID and the
+    /// acceptance to pass back (Decision 015, 1).
+    fn accept(
+        &mut self,
+        _invite: &crate::pairing::Invite,
+    ) -> impl Future<Output = Result<(String, crate::pairing::Acceptance), String>> {
+        async { Err("this inbox cannot accept invites".to_owned()) }
+    }
+    /// Confirms an acceptance whose code the owner confirmed: the local pairing ID.
+    fn confirm(
+        &mut self,
+        _acceptance: &crate::pairing::Acceptance,
+    ) -> impl Future<Output = Result<String, String>> {
+        async { Err("this inbox cannot confirm acceptances".to_owned()) }
+    }
 }
 
 /// Why a request of this owner was not committed.
@@ -283,6 +305,12 @@ pub enum Command {
     Grants,
     /// Ends a grant at once.
     EndGrant(String),
+    /// Makes an invite valid for this many minutes (Decision 015, 1).
+    Invite(u64),
+    /// Accepts an invite; the owner compared its code first.
+    Accept(Box<crate::pairing::Invite>),
+    /// Confirms an acceptance; the owner compared its code first.
+    Confirm(Box<crate::pairing::Acceptance>),
     /// Ends [`Owner::run`].
     Stop,
 }
@@ -311,6 +339,9 @@ pub enum Outcome {
     Grants(Vec<Grant>),
     /// A grant ended: what of it may still be delivered (G7).
     GrantEnded(GrantEnd),
+    Invited(Box<crate::pairing::Invite>),
+    Accepted(String, Box<crate::pairing::Acceptance>),
+    Confirmed(String),
 }
 
 /// One call of the agent harness, from the endpoint (agent requester section 6). It is
@@ -1577,6 +1608,24 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
                     Err(e) => Outcome::Failed(e),
                 }
             }
+            Command::Invite(minutes) => {
+                match self
+                    .channel
+                    .invite(std::time::Duration::from_secs(minutes.saturating_mul(60)))
+                    .await
+                {
+                    Ok(invite) => Outcome::Invited(Box::new(invite)),
+                    Err(e) => Outcome::Failed(e),
+                }
+            }
+            Command::Accept(invite) => match self.channel.accept(&invite).await {
+                Ok((pairing_id, acceptance)) => Outcome::Accepted(pairing_id, Box::new(acceptance)),
+                Err(e) => Outcome::Failed(e),
+            },
+            Command::Confirm(acceptance) => match self.channel.confirm(&acceptance).await {
+                Ok(pairing_id) => Outcome::Confirmed(pairing_id),
+                Err(e) => Outcome::Failed(e),
+            },
             // Local: only a revoked pairing can be retired, so nothing is held for it.
             Command::Retire(pairing_id) => match self.channel.retire(&pairing_id) {
                 Ok(()) => Outcome::Done,
