@@ -113,7 +113,8 @@ class Case:
         write_exec(self.bin / "curl", "#!/bin/sh\necho \"$*\" >> \"$CURL_LOG\"\nout=\"\"; url=\"\"\n"
                    "while [ $# -gt 0 ]; do case \"$1\" in -o) out=$2; shift 2;; --proto|--proto-redir) shift 2;;"
                    " -*) shift;; *) url=$1; shift;; esac; done\n"
-                   "f=\"$FIX/${url##*/}\"; [ -f \"$f\" ] || exit 22; cp \"$f\" \"$out\"\n")
+                   "f=\"$FIX/${url##*/}\"; [ -f \"$f\" ] || exit 22\n"
+                   "if [ -n \"$out\" ]; then cp \"$f\" \"$out\"; else cat \"$f\"; fi\n")
         # A github.com credential only when GH_COM is 1 (other hosts' credentials do not count).
         write_exec(self.bin / "gh", "#!/bin/sh\necho \"$*\" >> \"$GH_LOG\"\n"
                    "case \"$*\" in --version) echo \"gh version $GH_VER (2026-01-01)\"; exit 0;;"
@@ -162,9 +163,10 @@ def tearDownModule():
 
 class Installs(unittest.TestCase):
     def assert_clean(self, c):
-        self.assertEqual(list(c.tmp.iterdir()), [], "the staging folder was left behind")
+        self.assertEqual(list(c.tmp.iterdir()), [], "something was put in TMPDIR")
         self.assertEqual((c.home / ".zprofile").read_text(), c.profile)
-        self.assertEqual(sorted(p.name for p in c.home.iterdir() if p.name != "aip"), [".zprofile"])
+        self.assertEqual(sorted(p.name for p in c.home.iterdir() if p.name != "aip"), [".zprofile"],
+                         "the staging folder was left behind")
 
     def test_without_the_github_cli(self):
         c = Case()
@@ -268,7 +270,9 @@ class Refuses(unittest.TestCase):
         self.assertFalse(c.dest.exists(), "something was installed")
         self.assertEqual(c.ran_program(), ran)
         self.assertEqual(c.log.exists(), downloaded)
-        self.assertEqual(list(c.tmp.iterdir()), [], "the staging folder was left behind")
+        self.assertEqual(list(c.tmp.iterdir()), [], "something was put in TMPDIR")
+        self.assertEqual(sorted(p.name for p in c.home.iterdir() if p.name != "aip"), [".zprofile"],
+                         "the staging folder was left behind")
         self.assertEqual((c.home / ".zprofile").read_text(), c.profile)
         return lines[0]
 
@@ -355,24 +359,36 @@ class Refuses(unittest.TestCase):
             with self.subTest(pin=pin):
                 self.refused(Case(pins={pin: "ab" * 32}), "member-digest", ran=False)
 
-    def test_a_temporary_folder_others_can_write_to(self):
+    def test_a_home_under_a_folder_others_can_write_to(self):
+        """A private home folder inside a folder anyone may write to (not sticky): another account
+        could rename the home itself, so nothing is downloaded and nothing runs."""
         c = Case()
-        open_tmp = c.root / "open"
-        open_tmp.mkdir()
-        open_tmp.chmod(0o777)
-        r = c.run(env_extra={"TMPDIR": str(open_tmp)})
+        open_dir = c.root / "open"
+        open_dir.mkdir()
+        open_dir.chmod(0o777)
+        moved = open_dir / "sam"
+        c.home.rename(moved)
+        c.home = moved
+        r = c.run()
         self.assertEqual(r.returncode, 1)
         self.assertTrue(r.stderr.rstrip().endswith("[staging]"), r.stderr)
+        self.assertIn("a folder above it", r.stderr)
         self.assertFalse(c.ran_program())
         self.assertFalse(c.log.exists())
+        self.assertEqual(sorted(p.name for p in c.home.iterdir()), [".zprofile"])
 
-    def test_a_sticky_shared_temporary_folder_is_fine(self):
+    def test_an_unsafe_tmpdir_is_not_used(self):
+        """TMPDIR set to a private folder under a folder anyone may write to: the installer never
+        uses TMPDIR, so it installs from its own folder in the home folder, and leaves TMPDIR empty."""
         c = Case()
-        sticky = c.root / "sticky"
-        sticky.mkdir()
-        sticky.chmod(0o1777)
-        r = c.run(env_extra={"TMPDIR": str(sticky)})
+        open_dir = c.root / "open-tmp"
+        open_dir.mkdir()
+        open_dir.chmod(0o777)
+        private = open_dir / "mine"
+        private.mkdir(mode=0o700)
+        r = c.run(env_extra={"TMPDIR": str(private)})
         self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(list(private.iterdir()), [])
 
     def test_the_programs_own_refusal_is_passed_on(self):
         c = Case()
@@ -454,11 +470,12 @@ class Composes(unittest.TestCase):
         self.assertEqual(len([line for line in lines if line.startswith("archive ")]), 4)
         mac = [line for line in lines if line.startswith("command Mac: ")]
         self.assertEqual(len(mac), 1)
-        self.assertIn(f"printf '%s  i\\n' {installer} | shasum -a 256 -c -", mac[0])
-        self.assertIn('chmod -N "$d" && cd "$d"', mac[0])
+        self.assertIn(f"| shasum -a 256 | cut -c 1-64)\" = {installer} ]", mac[0])
         linux = [line for line in lines if line.startswith("command Linux: ")][0]
-        self.assertNotIn("chmod -N", linux)
-        self.assertIn(f"https://agentinboxprotocol.com/install-{TAG} ", mac[0])
+        self.assertIn(f"| sha256sum | cut -c 1-64)\" = {installer} ]", linux)
+        for command in (mac[0], linux):
+            self.assertNotIn("mktemp", command)
+            self.assertIn(f"https://agentinboxprotocol.com/install-{TAG})", command)
 
     def test_wellformed_raw_archives_pass(self):
         self.archives(raw_tar(GOOD))
@@ -563,8 +580,22 @@ class Composes(unittest.TestCase):
 
 
 class ThePastedCommand(unittest.TestCase):
-    """The command install-compose.py prints for the release notes: it runs the installer only if
-    its SHA-256 matches, removes its own folder either way, and sets PATH only after success."""
+    """The command install-compose.py prints for the release notes: it keeps the installer in
+    memory, runs exactly the bytes it checked and only if their SHA-256 matches, makes no folder,
+    and sets PATH only after success. An unsafe TMPDIR changes nothing."""
+
+    def unsafe_tmpdir(self, c):
+        open_dir = c.root / "open-tmp"
+        open_dir.mkdir()
+        open_dir.chmod(0o777)
+        private = open_dir / "mine"
+        private.mkdir(mode=0o700)
+        return private
+
+    def nothing_left(self, c, tmp):
+        self.assertEqual(list(c.tmp.iterdir()), [], "something was left in TMPDIR")
+        self.assertEqual(list(tmp.iterdir()), [], "something was left in the unsafe TMPDIR")
+        self.assertEqual(sorted(p.name for p in c.home.iterdir() if p.name != "aip"), [".zprofile"])
 
     def setUp(self):
         self.c = Case()
@@ -593,12 +624,14 @@ class ThePastedCommand(unittest.TestCase):
                 self.setUp()
                 c = self.c
                 shutil.copy(self.composed, c.fix / f"install-{TAG}")
-                r = c.run(script=self.commands[system] + ' && echo "PATH=$PATH"; echo "left: ${d-none} ${s-none}"')
+                tmp = self.unsafe_tmpdir(c)
+                r = c.run(script=self.commands[system] + ' && echo "PATH=$PATH"; echo "left: ${s-none}"',
+                          env_extra={"TMPDIR": str(tmp)})
                 self.assertEqual(r.returncode, 0, r.stderr)
-                self.assertIn("left: none none", r.stdout)
+                self.assertIn("left: none", r.stdout)
                 self.assertIn("Installed.", r.stdout)
                 self.assertIn(f"PATH={c.home}/aip:", r.stdout)
-                self.assertEqual(list(c.tmp.iterdir()), [], "a folder was left behind")
+                self.nothing_left(c, tmp)
 
     def test_a_different_installer_never_runs(self):
         for system in self.systems():
@@ -606,12 +639,15 @@ class ThePastedCommand(unittest.TestCase):
                 self.setUp()
                 c = self.c
                 (c.fix / f"install-{TAG}").write_text("#!/bin/sh\necho ran > \"$RAN\"\n")
-                r = c.run(script=self.commands[system] + ' && echo "PATH=$PATH"')
+                tmp = self.unsafe_tmpdir(c)
+                r = c.run(script=self.commands[system] + ' && echo "PATH=$PATH"', env_extra={"TMPDIR": str(tmp)})
                 self.assertNotEqual(r.returncode, 0)
+                self.assertEqual(r.stderr.strip().splitlines()[-1], "agent-inbox install: the installer did not download, "
+                                 "or does not match its SHA-256. Nothing was run. [installer]")
                 self.assertFalse(c.ran_program())
                 self.assertFalse(c.dest.exists())
                 self.assertNotIn("PATH=", r.stdout)
-                self.assertEqual(list(c.tmp.iterdir()), [], "a folder was left behind")
+                self.nothing_left(c, tmp)
 
     def test_a_refusing_installer_sets_no_path(self):
         c = self.c
@@ -620,7 +656,14 @@ class ThePastedCommand(unittest.TestCase):
         r = c.run(script=self.commands["Linux"] + ' && echo "PATH=$PATH"')
         self.assertNotEqual(r.returncode, 0)
         self.assertNotIn("PATH=", r.stdout)
-        self.assertEqual(list(c.tmp.iterdir()), [], "a folder was left behind")
+        self.assertEqual(list(c.tmp.iterdir()), [], "something was left in TMPDIR")
+
+    def test_a_failed_download_runs_nothing(self):
+        c = self.c
+        r = c.run(script=self.commands["Linux"] + ' && echo "PATH=$PATH"')
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("[installer]", r.stderr)
+        self.assertNotIn("PATH=", r.stdout)
 
 
 if __name__ == "__main__":

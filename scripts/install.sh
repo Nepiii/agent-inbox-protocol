@@ -9,9 +9,11 @@
 #    build, Linux x86_64 only). Anything else stops before any download.
 # 2. The destination, ~/aip, must not exist (checked here for a clear message; the program's
 #    own exclusive publish is the check that counts).
-# 3. A private staging folder of its own (mktemp -d, 700, any ACL removed on macOS), checked to
-#    be owned by the person, exactly drwx------, in a parent no other account can rename it in
-#    (not writable by group or others, or sticky), and removed when it ends, whatever
+# 3. A private staging folder of its own, made in the person's home folder (never in TMPDIR) only
+#    after the home folder and every folder above it are shown to be real folders owned by root
+#    or the person, not writable by others unless sticky, with no access-control entry that
+#    grants anything; then made 700 (ACLs removed on macOS) and shown to be exactly drwx------
+#    and the person's. Only from then on is it removed when the installer ends, whatever
 #    happens. Nothing else is written or removed.
 # 4. The archive is downloaded over HTTPS only, redirects included (curl -q: no .curlrc).
 # 5. Its SHA-256 must equal the one pinned below for this release and platform.
@@ -121,25 +123,71 @@ else
     stop no-hash-tool "Neither shasum nor sha256sum is available to check the download."
 fi
 
-stage=$(mktemp -d) || stop staging "Could not make a private folder to download into."
-chmod 700 "$stage" || stop staging "Could not make the download folder private."
-if [ "$system" = Darwin ]; then
-    chmod -N "$stage" || stop staging "Could not remove access-control entries from the download folder."
-fi
-# private_folder <path>: owned by this user, exactly drwx------ (no ACL marker; a macOS '@' for
-# extended attributes grants no access), and its parent not open to others unless sticky.
-private_folder() {
-    me=$(id -u)
+me=$(id -u)
+# trusted_folder <physical path>: a real folder owned by root or this user, not writable by group
+# or others unless sticky, and with no access-control entry that grants anything (a macOS ACL
+# holding only deny entries is allowed). The installer uses it for every folder from its staging
+# folder up to /, so no other account can rename, replace or enter any of them.
+trusted_folder() {
     # shellcheck disable=SC2012
-    set -- "$1" "$(ls -ldn "$1" | cut -d ' ' -f 1)" "$(ls -ldn "$1" | tr -s ' ' | cut -d ' ' -f 3)" \
-        "$(ls -ldn "$(dirname "$1")" | cut -d ' ' -f 1)"
-    case "$2" in drwx------ | drwx------@) ;; *) return 1 ;; esac
-    [ "$3" = "$me" ] || return 1
-    case "$4" in
-        ?????w* | ????????w*) case "$4" in ?????????[tT]*) ;; *) return 1 ;; esac ;;
+    line=$(ls -ldn "$1") || return 1
+    mode=$(printf '%s\n' "$line" | cut -d ' ' -f 1)
+    owner=$(printf '%s\n' "$line" | tr -s ' ' | cut -d ' ' -f 3)
+    case "$mode" in d*) ;; *) return 1 ;; esac
+    [ "$owner" = 0 ] || [ "$owner" = "$me" ] || return 1
+    case "$mode" in
+        ?????w* | ????????w*) case "$mode" in ?????????[tT]*) ;; *) return 1 ;; esac ;;
     esac
+    case "$mode" in
+        ??????????+*)
+            [ "$system" = Darwin ] || return 1
+            # shellcheck disable=SC2012
+            ls -lde "$1" | tail -n +2 | while IFS= read -r entry; do
+                case "$entry" in *' deny '*) ;; *) echo grant ;; esac
+            done | grep -q grant && return 1
+            ;;
+    esac
+    return 0
 }
-private_folder "$stage" || stop staging "The download folder is not private to you, or its parent is open to others; set TMPDIR to a folder only you can write to."
+
+# trusted_chain <path>: its physical path and every folder above it, up to /.
+trusted_chain() {
+    p=$(cd -P "$1" 2>/dev/null && pwd -P) || return 1
+    while :; do
+        trusted_folder "$p" || return 1
+        [ "$p" = / ] && return 0
+        p=$(dirname "$p")
+    done
+}
+
+# The staging folder is made in the person's own home folder, never in TMPDIR, and only once
+# the home folder and every folder above it are trusted; cleanup is armed only once the new
+# folder itself is shown to be private.
+home=$(cd -P "$HOME" 2>/dev/null && pwd -P) || stop staging "Your home folder could not be read."
+trusted_chain "$home" \
+    || stop staging "Your home folder, or a folder above it, can be changed by another account."
+fresh=$(mktemp -d "$home/.aip-install.XXXXXX") || stop staging "Could not make a private folder to download into."
+if ! chmod 700 "$fresh"; then
+    rmdir "$fresh"
+    stop staging "Could not make the download folder private."
+fi
+if [ "$system" = Darwin ] && ! chmod -N "$fresh"; then
+    rmdir "$fresh"
+    stop staging "Could not remove access-control entries from the download folder."
+fi
+# private_leaf <path>: owned by this user and exactly drwx------ (a macOS '@' for extended
+# attributes grants no access), in a trusted chain.
+private_leaf() {
+    # shellcheck disable=SC2012
+    case "$(ls -ldn "$1" | cut -d ' ' -f 1)" in drwx------ | drwx------@) ;; *) return 1 ;; esac
+    # shellcheck disable=SC2012
+    [ "$(ls -ldn "$1" | tr -s ' ' | cut -d ' ' -f 3)" = "$me" ] && trusted_chain "$1"
+}
+if ! private_leaf "$fresh"; then
+    rmdir "$fresh"
+    stop staging "The download folder is not private to you."
+fi
+stage=$fresh
 
 name="agent-inbox-$TAG-$platform.tar"
 archive="$stage/$name"
@@ -219,7 +267,7 @@ if [ "$(sha256 "$staged/agent-inbox" | cut -d ' ' -f 1)" != "$program_sha" ] \
     || [ "$(sha256 "$staged/THIRD-PARTY-NOTICES" | cut -d ' ' -f 1)" != "$notices_sha" ]; then
     stop member-digest "An extracted file does not match the SHA-256 this installer pins for it."
 fi
-private_folder "$stage" || stop staging "The download folder changed while installing."
+private_leaf "$stage" || stop staging "The download folder changed while installing."
 printf '%s\n' "$checked"
 
 errors="$stage/self-install.err"

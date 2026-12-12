@@ -45,15 +45,18 @@ MAX_MEMBER = 256 << 20
 MAX_ARCHIVE = 1 << 30
 BLOCK = 512
 RECEIPT_RE = re.compile(r"([0-9a-f]{64})  (agent-inbox-v[0-9]+\.[0-9]+\.[0-9]+-[a-z0-9_-]+\.tar)")
-# A subshell owns its private folder and removes it on any exit; PATH is set in the person's
-# shell only after the subshell succeeded. The checksum line names a fixed file in that folder.
-COMMAND = ('( d=$(mktemp -d) || exit 1; trap \'rm -rf "$d"\' EXIT; trap \'exit 1\' HUP INT TERM; '
-           '{acl}cd "$d" && curl -q --proto =https --proto-redir =https -fsSL '
-           'https://agentinboxprotocol.com/install-{tag} -o i && printf \'%s  i\\n\' {sha} | {tool} -c - >/dev/null '
-           '&& sh i ) && export PATH="$HOME/aip:$PATH"')
+# The pasted command keeps the installer in memory: it downloads it into a shell variable,
+# checks the SHA-256 of exactly those bytes, and runs exactly those bytes, so there is no file
+# to swap between the check and the run, and no folder to trust or clean up. (A command
+# substitution drops trailing newlines and printf adds one back, so the composed installer must
+# end with exactly one newline; compose() checks that.) PATH is set in the person's shell only
+# after the subshell succeeded.
+COMMAND = ('( s=$(curl -q --proto =https --proto-redir =https -fsSL https://agentinboxprotocol.com/install-{tag}) '
+           '&& [ "$(printf \'%s\\n\' "$s" | {tool} | cut -c 1-64)" = {sha} ] '
+           '|| {{ echo \'agent-inbox install: the installer did not download, or does not match its SHA-256. '
+           'Nothing was run. [installer]\' >&2; exit 1; }}; sh -c "$s" aip-install ) '
+           '&& export PATH="$HOME/aip:$PATH"')
 TOOLS = {"Mac": "shasum -a 256", "Linux": "sha256sum"}
-# On a Mac the bootstrap's folder loses any inherited access-control entry before it is used.
-ACL = {"Mac": 'chmod -N "$d" && ', "Linux": ""}
 
 
 class Stop(Exception):
@@ -169,6 +172,8 @@ def compose(tag, commit, receipts_path, folder, out):
     if re.search(r"^(?:TAG|COMMIT|SHA256_\w+)='(?:v0\.0\.0|0+)'$", text, flags=re.M):
         raise Stop("a placeholder is left in the composed installer")
     body = text.encode("utf-8")
+    if not body.endswith(b"\n") or body.endswith(b"\n\n") or b"\0" in body:
+        raise Stop("the composed installer must end with exactly one newline and hold no NUL byte")
     try:
         fd = os.open(out, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
     except FileExistsError:
@@ -179,7 +184,7 @@ def compose(tag, commit, receipts_path, folder, out):
     lines = [f"archive {name} sha256 {digest}" for name, digest in sums.items()]
     lines.append(f"installer install-{tag} sha256 {installer}")
     for system, tool in TOOLS.items():
-        lines.append(f"command {system}: {COMMAND.format(tag=tag, sha=installer, tool=tool, acl=ACL[system])}")
+        lines.append(f"command {system}: {COMMAND.format(tag=tag, sha=installer, tool=tool)}")
     return lines
 
 
