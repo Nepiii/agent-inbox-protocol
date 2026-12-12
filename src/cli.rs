@@ -341,6 +341,10 @@ const MAX_ANSWER: usize = 64;
 pub struct PasteTerminal {
     saved: libc::termios,
     tty: std::fs::File,
+    /// The same controlling terminal, opened again for reading only and without blocking:
+    /// a read after the terminal was found ready returns at once even if its input was
+    /// flushed meanwhile (Ctrl-C), and the wait goes back to both descriptors.
+    input: std::fs::File,
     /// The read end of a pipe whose write end is a [`PasteCancel`]: every read waits on it
     /// too, and ends as soon as it is readable.
     cancel: std::fs::File,
@@ -421,6 +425,18 @@ impl PasteTerminal {
         if unsafe { libc::tcsetattr(fd, libc::TCSANOW, &raw) } != 0 {
             return Err(not_terminal());
         }
+        let input = {
+            use std::os::unix::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open("/dev/tty")
+        };
+        let input = input.map_err(|_| {
+            // SAFETY: the termios tcgetattr gave for this descriptor.
+            unsafe { libc::tcsetattr(fd, libc::TCSANOW, &saved) };
+            not_terminal()
+        })?;
         let (cancel, cancel_write) = cancel_pipe().map_err(|_| {
             // SAFETY: the termios tcgetattr gave for this descriptor.
             unsafe { libc::tcsetattr(fd, libc::TCSANOW, &saved) };
@@ -429,6 +445,7 @@ impl PasteTerminal {
         let terminal = Self {
             saved,
             tty,
+            input,
             cancel,
             cancel_write: Some(cancel_write),
         };
@@ -463,7 +480,7 @@ impl PasteTerminal {
         loop {
             let mut wait = [
                 libc::pollfd {
-                    fd: self.fd(),
+                    fd: self.input.as_raw_fd(),
                     events: libc::POLLIN,
                     revents: 0,
                 },
@@ -488,16 +505,27 @@ impl PasteTerminal {
                     "stopped",
                 ));
             }
-            if wait[0].revents != 0 {
-                break;
+            if wait[0].revents == 0 {
+                continue;
             }
-        }
-        // SAFETY: `chunk` is a valid, writable buffer of its length.
-        let n = unsafe { libc::read(self.fd(), chunk.as_mut_ptr().cast(), chunk.len()) };
-        if n < 0 {
-            Err(std::io::Error::last_os_error())
-        } else {
-            Ok(n as usize)
+            // Never blocks: if the input went away since it was ready, wait again for
+            // both the terminal and the cancel.
+            // SAFETY: `chunk` is a valid, writable buffer of its length.
+            let n = unsafe {
+                libc::read(
+                    self.input.as_raw_fd(),
+                    chunk.as_mut_ptr().cast(),
+                    chunk.len(),
+                )
+            };
+            if n >= 0 {
+                return Ok(n as usize);
+            }
+            let error = std::io::Error::last_os_error();
+            match error.kind() {
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted => continue,
+                _ => return Err(error),
+            }
         }
     }
 

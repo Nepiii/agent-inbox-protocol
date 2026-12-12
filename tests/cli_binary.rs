@@ -2294,6 +2294,9 @@ fn a_session_stopped_during_pairing_puts_the_terminal_back() {
             "the session did not stop promptly"
         );
         assert!(status.success(), "{status} / {}", b.text());
+        // The mode report is the bridge's last line, after everything the terminal showed:
+        // waiting for it means the snapshot holds all of the session's output.
+        b.wait_for(0, "TTY-MODE");
         let shown = b.text();
         assert!(shown.contains("TTY-MODE icanon=1"), "{shown:?}");
         let (on, off) = (shown.rfind("\x1b[?2004h"), shown.rfind("\x1b[?2004l"));
