@@ -88,6 +88,38 @@ pub trait Channel: Outbox {
     }
     /// The pairings of this channel and the state of each, for a listing.
     fn peers(&self) -> Vec<Peer>;
+    /// Makes an invite with this session's login (Decision 015, 1). Not every channel can.
+    fn invite(
+        &mut self,
+        _valid_for: std::time::Duration,
+    ) -> impl Future<Output = Result<crate::pairing::Invite, String>> {
+        async { Err("this inbox cannot make invites".to_owned()) }
+    }
+    /// Accepts an invite whose code the owner confirmed: the local pairing ID and the
+    /// acceptance to pass back (Decision 015, 1).
+    fn accept(
+        &mut self,
+        _invite: &crate::pairing::Invite,
+    ) -> impl Future<Output = Result<(String, crate::pairing::Acceptance), String>> {
+        async { Err("this inbox cannot accept invites".to_owned()) }
+    }
+    /// Confirms an acceptance whose code the owner confirmed: the local pairing ID.
+    fn confirm(
+        &mut self,
+        _acceptance: &crate::pairing::Acceptance,
+    ) -> impl Future<Output = Result<String, String>> {
+        async { Err("this inbox cannot confirm acceptances".to_owned()) }
+    }
+    /// Pairings whose peer joined their room since this was last called: the other side
+    /// confirmed (Decision 015, 3). A notice; nothing is decided by it.
+    fn joined(&mut self) -> Vec<String> {
+        Vec::new()
+    }
+    /// Gives a pairing the owner's own name for its contact (Decision 015, 3): local, never
+    /// sent.
+    fn name_pairing(&mut self, _pairing_id: &str, _name: &str) -> Result<(), String> {
+        Err("this inbox cannot name contacts".to_owned())
+    }
 }
 
 /// Why a request of this owner was not committed.
@@ -139,10 +171,21 @@ pub struct Arrival {
     pub task: Option<Value>,
 }
 
+/// Where the session writes what the owner adds to the inbox (Decision 015): the running
+/// inbox holds its lock, so it writes `facts.json` and `rules.json` itself.
+pub trait LocalFiles {
+    /// Writes `fact` (its ID chosen here) and returns it as it is to be used.
+    fn add_fact(&mut self, fact: crate::inbox::Fact) -> Result<ValidFact, String>;
+    /// Writes `rule` in place of any for the same pairing, type and project.
+    fn set_rule(&mut self, rule: Rule) -> Result<(), String>;
+}
+
 /// One pairing in a listing.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Peer {
     pub pairing_id: String,
+    /// The owner's own name for the contact (Decision 015, 3); local, never identity.
+    pub name: Option<String>,
     pub user_id: String,
     /// `active`, `awaiting-room`, `suspended` or `revoked`.
     pub state: &'static str,
@@ -283,6 +326,23 @@ pub enum Command {
     Grants,
     /// Ends a grant at once.
     EndGrant(String),
+    /// Makes an invite valid for this many minutes (Decision 015, 1).
+    Invite(u64),
+    /// Accepts an invite; the owner compared its code first, and gave the contact this
+    /// name (Decision 015, 3).
+    Accept(Box<crate::pairing::Invite>, String),
+    /// Confirms an acceptance; the owner compared its code first, and gave the contact
+    /// this name.
+    Confirm(Box<crate::pairing::Acceptance>, String),
+    /// Gives a pairing the owner's own name for its contact, or changes it.
+    Rename {
+        pairing_id: String,
+        name: String,
+    },
+    /// Adds a fact (its ID is chosen when it is written), written first, then used.
+    AddFact(Box<crate::inbox::Fact>),
+    /// Writes a rule in place of any for the same pairing, type and project, then uses it.
+    Allow(Rule),
     /// Ends [`Owner::run`].
     Stop,
 }
@@ -311,6 +371,16 @@ pub enum Outcome {
     Grants(Vec<Grant>),
     /// A grant ended: what of it may still be delivered (G7).
     GrantEnded(GrantEnd),
+    Invited(Box<crate::pairing::Invite>),
+    /// The pairing ID, the name it was given (`None` if naming it failed after the
+    /// pairing was made) and the acceptance to pass back.
+    Accepted(String, Option<String>, Box<crate::pairing::Acceptance>),
+    /// The pairing ID and the name it was given.
+    Confirmed(String, Option<String>),
+    /// A fact was written and is used from now on: its project.
+    FactAdded(String),
+    /// A rule was written and is used from now on.
+    Allowed(Rule),
 }
 
 /// One call of the agent harness, from the endpoint (agent requester section 6). It is
@@ -543,6 +613,11 @@ pub trait Console {
     fn refused(&mut self, _key: &ItemKey, _scope: Option<(&str, &str)>) {}
     /// Something the owner is told about the agent's use of its grants.
     fn agent_event(&mut self, _event: AgentEvent) {}
+    /// The pairings and the owner's names for them, at the start and after every command,
+    /// so that names are shown and resolved as they are now (Decision 015, 3).
+    fn names(&mut self, _peers: &[Peer]) {}
+    /// The other side of a pairing confirmed it: its peer joined the pairing's room.
+    fn joined(&mut self, _pairing_id: &str) {}
     /// A pairing is suspended: nothing is sent to it or accepted from it any more.
     /// `reason` is the agent's own text.
     fn suspended(&mut self, _pairing_id: &str, _reason: &str) {}
@@ -561,6 +636,9 @@ const RELAY_PAUSE: time::Duration = time::Duration::seconds(5);
 pub struct Owner<A: AlertSurface, C: Channel> {
     rules: RuleTable,
     facts: MemoryFacts,
+    /// Where a fact or a rule added in the session is written (Decision 015): without it,
+    /// those commands are refused.
+    files: Option<Box<dyn LocalFiles>>,
     markers: MarkerStore,
     desk: Desk,
     alerts: A,
@@ -651,7 +729,15 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
             in_take: std::cell::RefCell::new(None),
             agent_events: Vec::new(),
             agent_calls: None,
+            files: None,
         }
+    }
+
+    /// Lets the session add facts and rules: each is written with `files` first, and only
+    /// then used (Decision 015).
+    pub fn with_files(mut self, files: Box<dyn LocalFiles>) -> Self {
+        self.files = Some(files);
+        self
     }
 
     /// Serves the agent requester interface for `harness_uid`, with these templates,
@@ -1156,6 +1242,7 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
             NotDelivered,
             Settled,
         }
+        console.names(&self.channel.peers());
         let line = self.line.clone();
         let mut held = self.desk.deadlines();
         let mut outcomes = self.desk.outcomes();
@@ -1343,6 +1430,7 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
                     // hand-overs that follow from it are made by `settle`, beside
                     // listening, on the next turn.
                     let outcome = self.execute(command).await;
+                    console.names(&self.channel.peers());
                     console.answer(outcome);
                 }
                 Woke::News(Err(_)) => listen_after = Some((self.clock)() + RELAY_PAUSE),
@@ -1434,6 +1522,12 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
                     for (pairing_id, reason) in self.channel.suspended() {
                         console.suspended(&pairing_id, &reason);
                     }
+                    // The pairings as they are now, then any whose other side has just
+                    // confirmed (Decision 015, 3: the person who accepted is told).
+                    console.names(&self.channel.peers());
+                    for pairing_id in self.channel.joined() {
+                        console.joined(&pairing_id);
+                    }
                     // What became of the owner's own questions is told before any
                     // answer to them: "Asked as" before the reply.
                     self.tell_asks(console);
@@ -1475,6 +1569,19 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
     }
 
     /// Carries out a command. Nothing here waits for the relay.
+    /// Why `name` cannot be given to a new pairing, checked before the pairing is made:
+    /// its grammar, or another contact has it. Nothing is done when it cannot.
+    fn name_refused(&self, name: &str) -> Option<String> {
+        if let Err(why) = crate::names::check(name) {
+            return Some(format!("{why}; nothing was done"));
+        }
+        self.channel
+            .peers()
+            .iter()
+            .any(|p| p.name.as_deref() == Some(name))
+            .then(|| format!("{name} is already the name of another contact; nothing was done"))
+    }
+
     async fn execute(&mut self, command: Command) -> Outcome {
         self.expire();
         let now = (self.clock)();
@@ -1573,6 +1680,85 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
                 self.requester.pairing_gone(&pairing_id);
                 self.expire();
                 match revoked {
+                    Ok(()) => Outcome::Done,
+                    Err(e) => Outcome::Failed(e),
+                }
+            }
+            Command::Invite(minutes) => {
+                match self
+                    .channel
+                    .invite(std::time::Duration::from_secs(minutes.saturating_mul(60)))
+                    .await
+                {
+                    Ok(invite) => Outcome::Invited(Box::new(invite)),
+                    Err(e) => Outcome::Failed(e),
+                }
+            }
+            Command::Accept(invite, name) => {
+                if let Some(why) = self.name_refused(&name) {
+                    return Outcome::Failed(why);
+                }
+                match self.channel.accept(&invite).await {
+                    Ok((pairing_id, acceptance)) => {
+                        let named = self.channel.name_pairing(&pairing_id, &name).is_ok();
+                        Outcome::Accepted(pairing_id, named.then_some(name), Box::new(acceptance))
+                    }
+                    Err(e) => Outcome::Failed(e),
+                }
+            }
+            Command::Confirm(acceptance, name) => {
+                if let Some(why) = self.name_refused(&name) {
+                    return Outcome::Failed(why);
+                }
+                match self.channel.confirm(&acceptance).await {
+                    Ok(pairing_id) => {
+                        let named = self.channel.name_pairing(&pairing_id, &name).is_ok();
+                        Outcome::Confirmed(pairing_id, named.then_some(name))
+                    }
+                    Err(e) => Outcome::Failed(e),
+                }
+            }
+            Command::AddFact(fact) => {
+                // A fact added here must never go out without the owner because of a rule
+                // made before it (the consent of an automatic rule is bound to the facts
+                // it was given for): with an automatic rule that would reach it, nothing
+                // is written (Decision 015, 2b; the automatic step is 2c's).
+                if self.rules.rules().iter().any(|r| {
+                    r.decision == crate::inbox::Decision::Auto
+                        && r.project == fact.project
+                        && fact.answers.contains(&r.request_type)
+                }) {
+                    return Outcome::Failed(format!(
+                        "a rule answers questions about the project {} automatically, so this fact could be sent without asking you; nothing was saved",
+                        fact.project
+                    ));
+                }
+                let Some(files) = self.files.as_mut() else {
+                    return Outcome::Failed("this inbox cannot add facts here".into());
+                };
+                match files.add_fact(*fact) {
+                    Ok(valid) => {
+                        let project = valid.project.clone();
+                        self.facts.put(valid);
+                        Outcome::FactAdded(project)
+                    }
+                    Err(e) => Outcome::Failed(e),
+                }
+            }
+            Command::Allow(rule) => {
+                let Some(files) = self.files.as_mut() else {
+                    return Outcome::Failed("this inbox cannot add rules here".into());
+                };
+                match files.set_rule(rule.clone()) {
+                    Ok(()) => {
+                        self.rules.set(rule.clone());
+                        Outcome::Allowed(rule)
+                    }
+                    Err(e) => Outcome::Failed(e),
+                }
+            }
+            Command::Rename { pairing_id, name } => {
+                match self.channel.name_pairing(&pairing_id, &name) {
                     Ok(()) => Outcome::Done,
                     Err(e) => Outcome::Failed(e),
                 }
