@@ -64,7 +64,7 @@ pub struct Unsafe {
 /// checked through its own descriptor. So the file checked is the one below the
 /// directories checked: none of them is looked up again by name.
 pub fn check_program(path: &Path, me: u32) -> Result<(), Unsafe> {
-    check_path_below(path, me, None, true)
+    check_path_below(path, me, None, true).map(drop)
 }
 
 /// [`check_program`]'s walk for a directory: `path` and every directory above it, from
@@ -72,19 +72,39 @@ pub fn check_program(path: &Path, me: u32) -> Result<(), Unsafe> {
 /// line to copy into `~/.local/bin` only when the home directory passes this, since a
 /// private folder in a home that others may write is not private.
 pub fn check_directory(path: &Path, me: u32) -> Result<(), Unsafe> {
-    check_path_below(path, me, None, false)
+    check_path_below(path, me, None, false).map(drop)
+}
+
+/// [`check_directory`], keeping the checked directory: the descriptor of `path` itself,
+/// opened at the end of the same walk (each step through the one above it, no link), so
+/// that what the caller then does through it is in the directory that was checked. The
+/// directories are checked from `top` down only when `top` is given (the walk itself
+/// still starts at `/`): `self-install`'s destination parent, whose tests build their
+/// chains inside a private directory. The program passes `None`.
+pub(crate) fn open_checked_directory(
+    path: &Path,
+    me: u32,
+    top: Option<&Path>,
+) -> Result<std::os::fd::OwnedFd, Unsafe> {
+    check_path_below(path, me, top, false)
 }
 
 /// [`check_program`] for tests: the directories checked from `top` down only.
 #[cfg(test)]
 fn check_program_below(path: &Path, me: u32, top: Option<&Path>) -> Result<(), Unsafe> {
-    check_path_below(path, me, top, true)
+    check_path_below(path, me, top, true).map(drop)
 }
 
 /// [`check_program`], with the directories checked from `top` down only (tests build their
 /// chains inside a private directory); `None` checks every directory from `/`. The walk
-/// itself always starts at `/`.
-fn check_path_below(path: &Path, me: u32, top: Option<&Path>, file: bool) -> Result<(), Unsafe> {
+/// itself always starts at `/`. Returns the descriptor of the last step checked: the
+/// directory `path`, or the file.
+fn check_path_below(
+    path: &Path,
+    me: u32,
+    top: Option<&Path>,
+    file: bool,
+) -> Result<std::os::fd::OwnedFd, Unsafe> {
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::os::unix::ffi::OsStrExt;
     let fail = |at: &Path, why| Unsafe {
@@ -195,7 +215,7 @@ fn check_path_below(path: &Path, me: u32, top: Option<&Path>, file: bool) -> Res
             check_dir(&fd, &at)?;
             parent = fd;
         }
-        return Ok(());
+        return Ok(parent);
     }
     let Some((last, dirs)) = names.split_last() else {
         return Err(fail(path, "it is not a regular file"));
@@ -251,7 +271,7 @@ fn check_path_below(path: &Path, me: u32, top: Option<&Path>, file: bool) -> Res
             "an access-control entry lets someone else write it",
         ));
     }
-    Ok(())
+    Ok(file)
 }
 
 /// Linux: whether the POSIX access-control list of the open file `fd` has a named user
@@ -863,7 +883,10 @@ mod tests {
         );
         // A directory chain: the private scratch passes from its top; one that others may
         // write in is named.
-        assert_eq!(check_path_below(&bin, me(), Some(&root), false), Ok(()));
+        assert_eq!(
+            check_path_below(&bin, me(), Some(&root), false).map(drop),
+            Ok(())
+        );
         set(&bin, 0o775);
         assert_eq!(
             check_path_below(&bin.join(".."), me(), Some(&root), false)

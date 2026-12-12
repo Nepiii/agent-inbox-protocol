@@ -32,6 +32,10 @@ name = "cli_machine"
 required-features = ["test-support"]
 
 [[test]]
+name = "self_install"
+required-features = ["test-support"]
+
+[[test]]
 name = "soak"
 required-features = ["test-support", "soak"]
 
