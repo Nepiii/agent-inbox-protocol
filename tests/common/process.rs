@@ -145,6 +145,14 @@ impl Running {
         self.type_line(&format!("M {line}"));
     }
 
+    /// Text written to the terminal as it is, with no line end added: what a paste
+    /// delivers, marks included.
+    pub fn type_raw(&mut self, text: &str) {
+        let stdin = self.stdin.as_mut().unwrap();
+        write!(stdin, "{text}").unwrap();
+        stdin.flush().unwrap();
+    }
+
     pub fn type_line(&mut self, line: &str) {
         let stdin = self.stdin.as_mut().unwrap();
         writeln!(stdin, "{line}").unwrap();

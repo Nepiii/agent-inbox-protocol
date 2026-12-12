@@ -209,6 +209,29 @@ while time.monotonic() < end:
     if done:
         status = st
         break
+# What the program wrote before it ended may still be in the terminal: read all of it.
+# (Stopping at the exit lost the end of a message once, leaving only "agent-inbox: ".)
+# Bounded: a writer that kept the terminal busy would otherwise hold this past its
+# deadline, so the drain stops after 5 seconds and says so, never passing a partial
+# transcript off as complete. The end of input (EOF, or EIO, as a Linux pseudo-terminal
+# gives when the program has closed it) ends it normally.
+drained = "complete"
+if status is not None:
+    drain_end = time.monotonic() + 5
+    while True:
+        if time.monotonic() >= drain_end:
+            drained = "exhausted"
+            break
+        r, _, _ = select.select([fd], [], [], 0.2)
+        if not r:
+            break
+        try:
+            chunk = os.read(fd, 4096)
+        except OSError:
+            break
+        if not chunk:
+            break
+        seen += chunk
 if status is None:
     try:
         os.kill(pid, 9)
@@ -221,6 +244,7 @@ if status is None:
 code = os.waitstatus_to_exitcode(status) if status is not None else -1
 print(repr(seen.decode(errors="replace")))
 print(code)
+print(drained)
 "#;
     let mut full = vec![BIN];
     full.extend_from_slice(args);
@@ -234,6 +258,11 @@ print(code)
     let mut lines = text.lines();
     let screen = lines.next().unwrap_or_default().to_owned();
     let code: i32 = lines.next().unwrap_or("-1").parse().unwrap_or(-1);
+    let drained = lines.next().unwrap_or_default();
+    assert_eq!(
+        drained, "complete",
+        "the terminal was still being written to after the program ended: {screen}"
+    );
     (screen, code)
 }
 
@@ -1026,6 +1055,623 @@ fn an_invitation_makes_the_account_and_is_never_shown() {
     }
 }
 
+/// Runs a future to its end. The helpers that stand in for the relay's operator, and for
+/// another client of an account, are asynchronous; these tests are not.
+fn wait<T>(f: impl std::future::Future<Output = T>) -> T {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(f)
+}
+
+/// `init --existing-account` as a script runs it, for `user` on the relay at `relay`.
+fn init_existing(
+    folder: &str,
+    relay: &str,
+    user: &str,
+    env: &[(&str, &str)],
+    extra: &[&str],
+) -> Ran {
+    let mut args = vec![
+        "--json",
+        "--non-interactive",
+        "--dir",
+        folder,
+        "init",
+        "--relay",
+        relay,
+        "--user",
+        user,
+        "--existing-account",
+    ];
+    args.extend_from_slice(extra);
+    run(&args, env, "")
+}
+
+/// Whether `id` is a device ID the program makes for an existing account: `AGENTINBOX-`
+/// and 26 base32 characters.
+fn is_made_device(id: &str) -> bool {
+    id.strip_prefix("AGENTINBOX-").is_some_and(|rest| {
+        rest.len() == 26
+            && rest
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || (b'2'..=b'7').contains(&b))
+    })
+}
+
+/// Decision 009, 2b, with the built program and the pinned relay. An account made for the
+/// inbox (no device, no identity), named by its full Matrix ID, gives an inbox, on a new
+/// random device. An account that holds anything else is refused as account-in-use, with
+/// nothing uploaded and only the device this run made logged out, as the relay itself
+/// then shows: an account with a device and an identity (the same account again), one
+/// with an identity and no device, and one with a device that never uploaded keys.
+#[test]
+fn an_existing_account_is_used_only_when_it_is_the_inboxs_alone() {
+    let relay = &relay().base;
+    let id = std::process::id();
+    let s = secrets("existing");
+    let password = s[1].1.clone();
+    let env = env_of(&s);
+    let refused = |r: &Ran, reason: &str| {
+        assert_eq!(r.code, 1, "{}", r.stderr);
+        let error = json_error(r);
+        assert_eq!(error["code"], "account-in-use", "{error}");
+        let text = error["error"].as_str().unwrap().to_owned();
+        assert!(
+            text.contains(reason)
+                && text.contains("; nothing was uploaded; the device this made (AGENTINBOX-")
+                && text.ends_with(") was logged out"),
+            "{text}"
+        );
+        // Neither secret is in a refusal.
+        assert!(
+            !text.contains(&password) && !text.contains(&s[0].1),
+            "{text}"
+        );
+    };
+
+    // Made for the inbox, with no device: the inbox is made, on a new random device.
+    let dedicated = format!("exdedicated{id}");
+    let user_id = wait(register_without_device(relay, &dedicated, &password));
+    let r = init_existing(&dir("existing-dedicated"), relay, &user_id, &env, &[]);
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    assert!(r.stderr.is_empty(), "{}", r.stderr);
+    let made: Value = serde_json::from_str(r.stdout.trim()).unwrap();
+    let device = made["deviceId"].as_str().unwrap().to_owned();
+    assert!(is_made_device(&device), "{device}");
+    assert_eq!(made["userId"], user_id.as_str(), "{made}");
+
+    // The account is named by its full ID. Its bare name is refused when the arguments are
+    // read: no folder is made and nothing is sent.
+    let folder = dir("existing-bare");
+    let r = init_existing(&folder, relay, &dedicated, &env, &[]);
+    assert_eq!(r.code, 1, "{}", r.stderr);
+    assert!(json_error(&r)["error"]
+        .as_str()
+        .unwrap()
+        .contains("full Matrix ID (@name:server)"));
+    assert!(!Path::new(&folder).exists(), "a folder was made");
+
+    // The same account again, from another folder: it now holds that inbox's device and
+    // its identity. Afterwards the relay shows the first inbox's device and its identity
+    // as they were, and no second device.
+    let r = init_existing(&dir("existing-again"), relay, &user_id, &env, &[]);
+    refused(&r, "another device");
+    let (observer, observing) = wait(login_as_another_client(relay, &dedicated, &password));
+    let mut expected = vec![device.clone(), observing.clone()];
+    expected.sort();
+    assert_eq!(wait(devices_of(relay, &observer)), expected);
+    let keys = wait(keys_of(relay, &observer, &user_id));
+    let identity = keys["master_keys"][user_id.as_str()].clone();
+    assert!(
+        identity.is_object(),
+        "the first inbox's identity is gone: {keys}"
+    );
+    assert_eq!(
+        keys["device_keys"][user_id.as_str()]
+            .as_object()
+            .unwrap()
+            .keys()
+            .collect::<Vec<_>>(),
+        [&device],
+        "{keys}"
+    );
+
+    // An identity and no device: every device of the account is logged out (as its owner
+    // could), which leaves its cross-signing keys. Refused for the identity; afterwards the
+    // relay shows that identity unchanged and no device of the refused run.
+    wait(logout_all(relay, &observer));
+    let r = init_existing(&dir("existing-identity"), relay, &user_id, &env, &[]);
+    refused(&r, "cross-signing identity");
+    let (observer, observing) = wait(login_as_another_client(relay, &dedicated, &password));
+    assert_eq!(wait(devices_of(relay, &observer)), [observing]);
+    let keys = wait(keys_of(relay, &observer, &user_id));
+    assert_eq!(keys["master_keys"][user_id.as_str()], identity, "{keys}");
+    assert!(
+        keys["device_keys"][user_id.as_str()]
+            .as_object()
+            .unwrap()
+            .is_empty(),
+        "{keys}"
+    );
+
+    // A device that never uploaded keys, which only the device list shows. Afterwards the
+    // relay shows that device alone, no keys and no identity.
+    let used = wait(register(
+        common::relay(),
+        &format!("exused{id}"),
+        "OTHERDEVICE",
+    ));
+    let used_env = [
+        ("AGENT_INBOX_STORE_PASSPHRASE", s[0].1.as_str()),
+        ("AGENT_INBOX_ACCOUNT_PASSWORD", used.password.as_str()),
+    ];
+    let used_folder = dir("existing-used");
+    let r = init_existing(&used_folder, relay, &used.user_id, &used_env, &[]);
+    assert_eq!(r.code, 1, "{}", r.stderr);
+    let error = json_error(&r);
+    assert_eq!(error["code"], "account-in-use", "{error}");
+    let text = error["error"].as_str().unwrap();
+    assert!(
+        text.contains("another device")
+            && text.contains("; nothing was uploaded; the device this made (AGENTINBOX-")
+            && text.ends_with(") was logged out"),
+        "{text}"
+    );
+    assert_eq!(wait(devices_of(relay, &used.token)), ["OTHERDEVICE"]);
+    let keys = wait(keys_of(relay, &used.token, &used.user_id));
+    assert!(
+        keys["device_keys"][used.user_id.as_str()]
+            .as_object()
+            .unwrap()
+            .is_empty(),
+        "{keys}"
+    );
+    assert!(
+        keys["master_keys"].get(used.user_id.as_str()).is_none(),
+        "{keys}"
+    );
+
+    // #214's form for an existing account: once the operator removes that other device,
+    // init run again in the folder of the refused attempt (its lock and an empty crypto/)
+    // makes the inbox there.
+    let mut left: Vec<String> = std::fs::read_dir(&used_folder)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    left.sort();
+    assert_eq!(left, ["agent.lock", "crypto"]);
+    wait(logout_all(relay, &used.token));
+    let r = init_existing(&used_folder, relay, &used.user_id, &used_env, &[]);
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    let made: Value = serde_json::from_str(r.stdout.trim()).unwrap();
+    assert_eq!(made["userId"], used.user_id.as_str(), "{made}");
+    assert!(Path::new(&used_folder).join("config.json").exists());
+
+    // A wrong password: refused by the relay, nothing changed. Without --json the program
+    // first says, once, what an existing account means; with --json it does not.
+    let wrong = format!("exwrong{id}");
+    let wrong_id = wait(register_without_device(
+        relay,
+        &wrong,
+        "synthetic-other-password",
+    ));
+    let r = init_existing(&dir("existing-wrong"), relay, &wrong_id, &env, &[]);
+    assert_eq!(r.code, 1, "{}", r.stderr);
+    let error = json_error(&r);
+    assert_eq!(error["code"], "other", "{error}");
+    assert!(error["error"]
+        .as_str()
+        .unwrap()
+        .contains("did not accept this account's name and password"));
+    let folder = dir("existing-wrong-said");
+    let r = run(
+        &[
+            "--non-interactive",
+            "--dir",
+            &folder,
+            "init",
+            "--relay",
+            relay,
+            "--user",
+            &wrong_id,
+            "--existing-account",
+        ],
+        &env,
+        "",
+    );
+    assert_eq!(r.code, 1, "{}", r.stderr);
+    let lines: Vec<&str> = r.stderr.lines().collect();
+    assert_eq!(lines.len(), 2, "{}", r.stderr);
+    assert!(
+        lines[0].contains("adds a device to it and publishes its identity")
+            && lines[0].contains("never your own Matrix account"),
+        "{}",
+        r.stderr
+    );
+    assert!(
+        lines[1].contains("did not accept this account's name and password"),
+        "{}",
+        r.stderr
+    );
+
+    // --existing-account makes its own device.
+    let r = init_existing(
+        &dir("existing-device"),
+        relay,
+        &user_id,
+        &env,
+        &["--device", "MINE"],
+    );
+    assert_ne!(r.code, 0, "{}", r.stderr);
+    assert!(json_error(&r)["error"]
+        .as_str()
+        .unwrap()
+        .contains("--device goes with a new account"));
+}
+
+/// Decision 009, 2b, when the account changes while its inbox is being made, the relay
+/// answers for someone else, or making the inbox fails. A front before the pinned relay
+/// plays that (tests/common/front.rs); what the relay holds afterwards is then read from
+/// the relay itself.
+/// - A device that appears, an identity that appears, or keys under this device's ID that
+///   are not its own, after the first check: refused as account-in-use before the identity
+///   is uploaded (or before its retry), saying that it was not published; the device this
+///   run made is logged out.
+/// - A login answered for another user, or for the same name on another server: refused,
+///   the token never used, nothing logged out.
+/// - A failure before, during or after the identity's upload, and in the last local step:
+///   the device this run made is logged out, and the refusal says whether the identity is
+///   not, may be, or is on the account, as the relay then shows.
+#[test]
+fn an_account_that_changes_while_its_inbox_is_made_is_left_alone() {
+    use common::front::{Front, Rule};
+    let relay = &relay().base;
+    let id = std::process::id();
+    let s = secrets("changing");
+    let password = s[1].1.clone();
+    let env = env_of(&s);
+    // An account made for an inbox: its name and its full ID.
+    let account = |name: &str| {
+        let name = format!("ex{name}{id}");
+        let user_id = wait(register_without_device(relay, &name, &password));
+        (name, user_id)
+    };
+    // What the relay holds for the account now, read by another client of it: its devices
+    // other than that client's own, and its keys.
+    let held = |name: &str, user_id: &str| {
+        let (observer, observing) = wait(login_as_another_client(relay, name, &password));
+        let devices: Vec<String> = wait(devices_of(relay, &observer))
+            .into_iter()
+            .filter(|d| *d != observing)
+            .collect();
+        (devices, wait(keys_of(relay, &observer, user_id)))
+    };
+    let has_identity = |keys: &Value, user_id: &str| keys["master_keys"][user_id].is_object();
+    let uploads = |front: &Front| front.count("/keys/device_signing/upload");
+    const NOT_PUBLISHED: &str = "; the inbox was not made, and its identity was not published; the device this made (AGENTINBOX-";
+    const LOGGED_OUT: &str =
+        "), which may have had its keys on the account by then, was logged out";
+
+    // Controls: through the front, unchanged, the inbox is made; and so it is on a relay
+    // that asks for the account's password before it takes the identity. The account is
+    // asked about before anything is uploaded, again before the identity's upload, and
+    // again before that upload's retry.
+    for (case, asks_password) in [("front", false), ("asking", true)] {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let (name, user_id) = account(case);
+        let front = Front::start(
+            relay,
+            Rule {
+                asks_password_for_identity: asks_password,
+                ..Rule::default()
+            },
+        );
+        // The folder is there already, private, with files of its owner's in it: init may
+        // use it, and leaves them as they were, whatever their names.
+        let folder = dir(&format!("changing-{case}"));
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let theirs = [
+            Path::new(&folder).join("config.json.new"),
+            Path::new(&folder).join("notes.txt"),
+        ];
+        let seen_of = |file: &Path| {
+            let meta = std::fs::symlink_metadata(file).unwrap();
+            (
+                meta.ino(),
+                meta.mtime(),
+                meta.mtime_nsec(),
+                std::fs::read(file).unwrap(),
+            )
+        };
+        for file in &theirs {
+            std::fs::write(file, b"the owner's own file").unwrap();
+            std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let before: Vec<_> = theirs.iter().map(|f| seen_of(f)).collect();
+        let r = init_existing(&folder, &front.base, &user_id, &env, &[]);
+        assert_eq!(r.code, 0, "{case}: {}\n{:?}", r.stderr, front.seen());
+        assert_eq!(
+            theirs.iter().map(|f| seen_of(f)).collect::<Vec<_>>(),
+            before,
+            "{case}: a file that was in the folder was changed"
+        );
+        let config = std::fs::symlink_metadata(Path::new(&folder).join("config.json")).unwrap();
+        assert!(
+            config.is_file() && config.nlink() == 1,
+            "{case}: {config:?}"
+        );
+        let staging_left: Vec<String> = std::fs::read_dir(&folder)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with("config.json.new-"))
+            .collect();
+        assert!(staging_left.is_empty(), "{case}: {staging_left:?}");
+        let (asked, uploaded) = if asks_password { (3, 2) } else { (2, 1) };
+        assert_eq!(uploads(&front), uploaded, "{case}: {:?}", front.seen());
+        assert_eq!(
+            front.count("GET /_matrix/client/v3/devices"),
+            asked,
+            "{case}: {:?}",
+            front.seen()
+        );
+        assert_eq!(front.count("/logout"), 0, "{case}: {:?}", front.seen());
+        let seen = front.seen();
+        let first = |fragment: &str| seen.iter().position(|l| l.contains(fragment)).unwrap();
+        assert!(
+            first("GET /_matrix/client/v3/devices") < first("/keys/upload"),
+            "{case}: something was uploaded before the account was asked about: {seen:?}"
+        );
+        let (devices, keys) = held(&name, &user_id);
+        assert!(
+            devices.len() == 1 && is_made_device(&devices[0]),
+            "{case}: {devices:?}"
+        );
+        assert!(has_identity(&keys, &user_id), "{case}: {keys}");
+    }
+
+    // The account changes after the first check: at the check before the identity's
+    // upload, or at the one before its retry on a relay that asks for the password. A
+    // device appears; keys that are not this device's own are filed under its ID; or an
+    // identity appears, in the first answer about keys after the first check.
+    let asking = Rule {
+        asks_password_for_identity: true,
+        ..Rule::default()
+    };
+    let cases = [
+        (
+            "device",
+            Rule {
+                device_appears_from: Some(2),
+                ..Rule::default()
+            },
+            "another device",
+            0,
+        ),
+        (
+            "device-at-retry",
+            Rule {
+                device_appears_from: Some(3),
+                ..asking
+            },
+            "another device",
+            1,
+        ),
+        (
+            "keys",
+            Rule {
+                own_keys_replaced_after_device_list: Some(2),
+                ..Rule::default()
+            },
+            "the keys filed for this device are not its own",
+            0,
+        ),
+        (
+            "keys-at-retry",
+            Rule {
+                own_keys_replaced_after_device_list: Some(3),
+                ..asking
+            },
+            "the keys filed for this device are not its own",
+            1,
+        ),
+        (
+            "identity",
+            Rule {
+                identity_appears_from: Some(2),
+                ..Rule::default()
+            },
+            "identity",
+            0,
+        ),
+    ];
+    for (case, rule, reason, uploads_asked) in cases {
+        let (name, user_id) = account(case);
+        let front = Front::start(relay, rule);
+        let r = init_existing(
+            &dir(&format!("changing-{case}")),
+            &front.base,
+            &user_id,
+            &env,
+            &[],
+        );
+        assert_eq!(r.code, 1, "{case}: {}", r.stderr);
+        let error = json_error(&r);
+        assert_eq!(error["code"], "account-in-use", "{case}: {error}");
+        let text = error["error"].as_str().unwrap();
+        assert!(
+            text.contains(reason) && text.contains(NOT_PUBLISHED) && text.ends_with(LOGGED_OUT),
+            "{case}: {text}"
+        );
+        // The identity's upload: never made, or (at the retry) asked once, answered with
+        // the request for the password, and not made again.
+        assert_eq!(uploads(&front), uploads_asked, "{case}: {:?}", front.seen());
+        assert_eq!(front.count("/logout"), 1, "{case}: {:?}", front.seen());
+        let (devices, keys) = held(&name, &user_id);
+        assert!(devices.is_empty(), "{case}: {devices:?}");
+        assert!(!has_identity(&keys, &user_id), "{case}: {keys}");
+        assert!(
+            keys["device_keys"][user_id.as_str()]
+                .as_object()
+                .unwrap()
+                .is_empty(),
+            "{case}: {keys}"
+        );
+    }
+
+    // The login is answered for another user, or for the same name on another server
+    // (each with the device asked for): refused, and that was the only request. The
+    // device the relay made for that login is still there, since nothing may be logged
+    // out with a token that was not checked.
+    for (case, rule) in [
+        (
+            "other-user",
+            Rule {
+                login_names_another_user: true,
+                ..Rule::default()
+            },
+        ),
+        (
+            "other-server",
+            Rule {
+                login_names_another_server: true,
+                ..Rule::default()
+            },
+        ),
+    ] {
+        let (name, user_id) = account(case);
+        let front = Front::start(relay, rule);
+        let r = init_existing(
+            &dir(&format!("changing-{case}")),
+            &front.base,
+            &user_id,
+            &env,
+            &[],
+        );
+        assert_eq!(r.code, 1, "{case}: {}", r.stderr);
+        let error = json_error(&r);
+        assert_eq!(error["code"], "other", "{case}: {error}");
+        let text = error["error"].as_str().unwrap();
+        assert!(
+            text.contains("another account or device") && text.contains("nothing was logged out"),
+            "{case}: {text}"
+        );
+        assert_eq!(
+            front.seen(),
+            ["POST /_matrix/client/v3/login -> 200"],
+            "{case}"
+        );
+        let (devices, keys) = held(&name, &user_id);
+        assert!(
+            devices.len() == 1 && is_made_device(&devices[0]),
+            "{case}: {devices:?}"
+        );
+        assert!(
+            keys["device_keys"][user_id.as_str()]
+                .as_object()
+                .unwrap()
+                .is_empty(),
+            "{case}: {keys}"
+        );
+    }
+
+    // Making the inbox fails. Each time the device this run made is logged out, no
+    // config.json is left, and the refusal says what the relay then shows of the identity:
+    // - before the identity's upload (the relay fails the device's key upload): not
+    //   published;
+    // - the upload's answer is lost (the relay took it): it may have been published;
+    // - after the upload (the relay fails the upload of its signatures): published;
+    // - in a last local step (a marker store that is already there): published.
+    const MAY_BE: &str = "; the inbox was not made; its identity may have been published on the account (no answer said), and stays there if it was";
+    const PUBLISHED: &str =
+        "; the inbox was not made; its identity was published on the account and stays there";
+    let failures = [
+        (
+            "before",
+            Rule {
+                fail: Some("/keys/upload"),
+                ..Rule::default()
+            },
+            NOT_PUBLISHED,
+            false,
+        ),
+        (
+            "lost",
+            Rule {
+                identity_upload_answer_lost: true,
+                ..Rule::default()
+            },
+            MAY_BE,
+            true,
+        ),
+        (
+            "after",
+            Rule {
+                fail: Some("/keys/signatures/upload"),
+                ..Rule::default()
+            },
+            PUBLISHED,
+            true,
+        ),
+        ("local", Rule::default(), PUBLISHED, true),
+    ];
+    for (case, rule, said, on_the_relay) in failures {
+        let (name, user_id) = account(case);
+        let front = Front::start(relay, rule);
+        let folder = dir(&format!("changing-{case}"));
+        if case == "local" {
+            // The folder as init makes it, with a marker store already in it: making the
+            // inbox's own then fails, after the identity is on the relay.
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o700)).unwrap();
+            std::fs::write(Path::new(&folder).join("markers.json"), b"{}").unwrap();
+        }
+        let r = init_existing(&folder, &front.base, &user_id, &env, &[]);
+        assert_ne!(r.code, 0, "{case}: {}", r.stderr);
+        let error = json_error(&r);
+        let text = error["error"].as_str().unwrap();
+        assert!(
+            text.contains(said) && text.ends_with(LOGGED_OUT),
+            "{case}: {text}"
+        );
+        if case == "local" {
+            // The reason it failed is kept, before what is said of the account.
+            assert!(
+                text.starts_with(
+                    "the marker store is missing or unreadable: a marker store already exists; "
+                ),
+                "{case}: {text}"
+            );
+            // Nothing was logged out before the identity was published.
+            let seen = front.seen();
+            let at = |fragment: &str| seen.iter().position(|l| l.contains(fragment)).unwrap();
+            assert!(
+                at("/keys/signatures/upload") < at("/logout"),
+                "{case}: {seen:?}"
+            );
+        }
+        assert_eq!(front.count("/logout"), 1, "{case}: {:?}", front.seen());
+        assert!(
+            !Path::new(&folder).join("config.json").exists(),
+            "{case}: a config.json was left"
+        );
+        let (devices, keys) = held(&name, &user_id);
+        assert!(devices.is_empty(), "{case}: {devices:?}");
+        assert_eq!(
+            has_identity(&keys, &user_id),
+            on_the_relay,
+            "{case}: {keys}"
+        );
+        // A folder without config.json is not an inbox: the next command says so.
+        let r = run(&["--json", "--dir", &folder, "status"], &[], "");
+        assert_eq!(r.code, 1, "{case}: {}", r.stderr);
+        assert_eq!(json_error(&r)["code"], "no-inbox-here", "{case}");
+    }
+}
+
 /// What `init` left in `folder`, by name.
 fn left_in(folder: &str) -> Vec<String> {
     let mut names: Vec<String> = std::fs::read_dir(folder)
@@ -1395,4 +2041,318 @@ fn a_front_that_refuses_this_address_is_said_to_refuse_it() {
         );
         assert!(!Path::new(&folder).join("config.json").exists(), "{case}");
     }
+}
+
+/// Runs the program on a pseudo-terminal with these variables: when it asks for a pasted
+/// block, `paste` is written in one go (as a terminal paste arrives); when it asks
+/// `[y/N]`, `answer` is typed. Returns the screen and the exit code (-1 if it had to be
+/// stopped).
+fn pasting_on_terminal(
+    args: &[&str],
+    env: &[(&str, &str)],
+    paste: &str,
+    answer: &str,
+) -> (String, i32) {
+    let helper = r#"
+import os, pty, select, sys, time
+# A terminal, as far as pasting goes: it follows the program's own output, turning
+# bracketed paste on at ESC[?2004h and off at ESC[?2004l, and marks a paste only while it is
+# on (TERM_MARKS=0: a terminal that never marks pastes). The block is pasted. The answer is
+# typed ("y" is sent as y and Return), or with "paste:" pasted, or with "raw:" sent as it is.
+paste, answer = sys.argv[1].encode(), sys.argv[2]
+args = sys.argv[3:]
+marks = os.environ.get("TERM_MARKS", "1") == "1"
+pid, fd = pty.fork()
+if pid == 0:
+    if os.environ.get("OTHER_STDIN") == "1":
+        # Standard input another terminal than the controlling one.
+        # Its other end stays open across exec, so it stays a working terminal.
+        master, other = os.openpty()
+        os.set_inheritable(master, True)
+        os.dup2(other, 0)
+    os.execv(args[0], args)
+def marking(out):
+    on, off = out.rfind(b"\x1b[?2004h"), out.rfind(b"\x1b[?2004l")
+    return marks and on > off
+def as_paste(text):
+    return b"\x1b[200~" + text + b"\x1b[201~" if marking(seen) else text
+seen, pasted, answered, status, at_question = b"", False, False, None, None
+end = time.monotonic() + 30
+while time.monotonic() < end:
+    r, _, _ = select.select([fd], [], [], 0.2)
+    if r:
+        try:
+            chunk = os.read(fd, 4096)
+        except OSError:
+            break
+        if not chunk:
+            break
+        seen += chunk
+        if not pasted and b"to the line AIP1-END:" in seen:
+            time.sleep(0.2)
+            os.write(fd, as_paste(paste))
+            pasted = True
+        if pasted and not answered and b"[y/N]" in seen:
+            at_question = marking(seen)
+            if answer.startswith("paste:"):
+                # Pasted at once, the moment the question is shown.
+                os.write(fd, as_paste(answer[6:].encode() + b"\n"))
+            elif answer.startswith("raw:"):
+                time.sleep(0.2)
+                os.write(fd, answer[4:].encode())
+            else:
+                time.sleep(0.2)
+                os.write(fd, answer.encode() + b"\n")
+            answered = True
+    done, st = os.waitpid(pid, os.WNOHANG)
+    if done:
+        status = st
+        break
+grace = time.monotonic() + 3
+while status is None and time.monotonic() < grace:
+    done, st = os.waitpid(pid, os.WNOHANG)
+    if done:
+        status = st
+    else:
+        time.sleep(0.05)
+while True:
+    r, _, _ = select.select([fd], [], [], 0.2)
+    if not r:
+        break
+    try:
+        chunk = os.read(fd, 4096)
+    except OSError:
+        break
+    if not chunk:
+        break
+    seen += chunk
+if status is None:
+    try:
+        os.kill(pid, 9)
+    except ProcessLookupError:
+        pass
+    os.waitpid(pid, 0)
+    code = -1
+else:
+    code = os.waitstatus_to_exitcode(status)
+sys.stdout.write(seen.decode("utf-8", "replace"))
+sys.stdout.write("\nMARKING-AT-QUESTION %s\n" % {True: "on", False: "off", None: "none"}[at_question])
+sys.stdout.write("\nEXIT %d\n" % code)
+"#;
+    let program = env!("CARGO_BIN_EXE_agent-inbox");
+    let mut all = vec!["-I", "-c", helper, paste, answer, program];
+    all.extend_from_slice(args);
+    let out = Command::new("python3")
+        .args(&all)
+        .env_remove("AGENT_INBOX_STORE_PASSPHRASE")
+        .env_remove("AGENT_INBOX_ACCOUNT_PASSWORD")
+        .envs(env.iter().copied())
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    let code = text
+        .rsplit("EXIT ")
+        .next()
+        .and_then(|c| c.trim().parse().ok())
+        .unwrap_or(-2);
+    (text, code)
+}
+
+/// The block in a screen: from its opening line to `AIP1-END`, as printed.
+fn block_in(screen: &str, header: &str) -> String {
+    let start = screen
+        .find(header)
+        .unwrap_or_else(|| panic!("no {header} in {screen}"));
+    let end = screen[start..].find("AIP1-END").unwrap() + start + "AIP1-END".len();
+    screen[start..end].replace('\r', "")
+}
+
+/// Decision 011, A: pairing with blocks pasted at a terminal, as two people would through
+/// a chat, with the two codes compared as for files. And what must not happen: text
+/// pasted after a block refuses it, and cannot answer the question about the code.
+#[test]
+fn pairing_by_pasted_blocks() {
+    let relay = &relay().base;
+    let id = std::process::id();
+    let (a, b, c) = (dir("text-a"), dir("text-b"), dir("text-c"));
+    let (sa, sb, sc) = (secrets("text-a"), secrets("text-b"), secrets("text-c"));
+    for (d, user, s) in [(&a, "texta", &sa), (&b, "textb", &sb), (&c, "textc", &sc)] {
+        let r = run(
+            &[
+                "--json",
+                "--non-interactive",
+                "--dir",
+                d,
+                "init",
+                "--relay",
+                relay,
+                "--user",
+                &format!("{user}{id}"),
+            ],
+            &env_of(s),
+            "",
+        );
+        assert_eq!(r.code, 0, "{}", r.stderr);
+    }
+
+    // Alice's invite, as a block on standard output, its code on standard error.
+    let r = run(&["--dir", &a, "pair", "invite", "--text"], &env_of(&sa), "");
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    let invite = block_in(&r.stdout, "AIP1-INVITE");
+    assert!(r.stderr.contains("not in the chat"), "{}", r.stderr);
+    let invite_code: String = r.stderr.lines().last().unwrap().trim().to_owned();
+
+    // --text reads only a terminal: from a pipe it is refused, before anything is read.
+    let r = run(
+        &["--dir", &c, "pair", "accept", "--text"],
+        &env_of(&sc),
+        &invite,
+    );
+    assert_ne!(r.code, 0, "{}", r.stdout);
+    assert!(r.stderr.contains("pasted at a terminal"), "{}", r.stderr);
+
+    // The helper is a terminal that marks a paste only while the program has bracketed
+    // paste on. One that never marks pastes: refused before any question, since there a
+    // paste cannot be told from typing.
+    let unmarked: Vec<(&str, &str)> = env_of(&sc)
+        .into_iter()
+        .chain([("TERM_MARKS", "0")])
+        .collect();
+    // Standard input a terminal, but not the controlling one: refused before any prompt,
+    // so another terminal can never supply the answer.
+    let elsewhere: Vec<(&str, &str)> = env_of(&sc)
+        .into_iter()
+        .chain([("OTHER_STDIN", "1")])
+        .collect();
+    let (screen, code) = pasting_on_terminal(
+        &["--dir", &c, "pair", "accept", "--text"],
+        &elsewhere,
+        &format!("{invite}\n"),
+        "y",
+    );
+    assert_ne!(code, 0, "{screen}");
+    assert!(
+        screen.contains("the input is not this window's own terminal"),
+        "{screen}"
+    );
+    assert!(!screen.contains("Paste the invite block"), "{screen}");
+    assert!(!screen.contains("[y/N]"), "{screen}");
+    assert!(!screen.contains("pair: accepted"), "{screen}");
+    let (screen, code) = pasting_on_terminal(
+        &["--dir", &c, "pair", "accept", "--text"],
+        &unmarked,
+        &format!("{invite}\n"),
+        "y",
+    );
+    assert_ne!(code, 0, "{screen}");
+    assert!(
+        screen.contains("this terminal does not mark a paste"),
+        "{screen}"
+    );
+    assert!(!screen.contains("[y/N]"), "{screen}");
+    // Text pasted with the block: refused as a whole, and the "y" answers nothing.
+    let (screen, code) = pasting_on_terminal(
+        &["--dir", &c, "pair", "accept", "--text"],
+        &env_of(&sc),
+        &format!("{invite}\ny\n"),
+        "y",
+    );
+    assert_ne!(code, 0, "{screen}");
+    assert!(screen.contains("that is not an invite block"), "{screen}");
+    assert!(!screen.contains("[y/N]"), "{screen}");
+    assert!(!screen.contains("pair: accepted"), "{screen}");
+    // A second block after the first: the same.
+    let (screen, code) = pasting_on_terminal(
+        &["--dir", &c, "pair", "accept", "--text"],
+        &env_of(&sc),
+        &format!("{invite}\n{invite}\n"),
+        "y",
+    );
+    assert_ne!(code, 0, "{screen}");
+    assert!(!screen.contains("[y/N]"), "{screen}");
+    // The block, then an answer pasted the moment the question shows: the terminal still
+    // marks it (bracketed paste stays on from the block to the answer), so it is refused.
+    // Nothing is accepted.
+    let (screen, code) = pasting_on_terminal(
+        &["--dir", &c, "pair", "accept", "--text"],
+        &env_of(&sc),
+        &format!("{invite}\n"),
+        "paste:y",
+    );
+    assert_ne!(code, 0, "{screen}");
+    assert!(screen.contains("[y/N]"), "{screen}");
+    assert!(screen.contains("MARKING-AT-QUESTION on"), "{screen}");
+    assert!(
+        screen.contains("the answer was pasted, not typed"),
+        "{screen}"
+    );
+    assert!(!screen.contains("pair: accepted"), "{screen}");
+    // An answer that is not a completed line (y, then Ctrl-D): nothing is accepted.
+    let (screen, code) = pasting_on_terminal(
+        &["--dir", &c, "pair", "accept", "--text"],
+        &env_of(&sc),
+        &format!("{invite}\n"),
+        "raw:y\u{4}",
+    );
+    assert_ne!(code, 0, "{screen}");
+    assert!(screen.contains("no answer was typed"), "{screen}");
+    assert!(!screen.contains("pair: accepted"), "{screen}");
+    // A longer line than any answer: refused, not cut.
+    let (screen, code) = pasting_on_terminal(
+        &["--dir", &c, "pair", "accept", "--text"],
+        &env_of(&sc),
+        &format!("{invite}\n"),
+        &format!("y{}", " ".repeat(80)),
+    );
+    assert_ne!(code, 0, "{screen}");
+    assert!(screen.contains("the answer is too long"), "{screen}");
+    assert!(!screen.contains("pair: accepted"), "{screen}");
+
+    // Bob pastes it, wrapped as a chat app may (another width, line ends with \r\n);
+    // the code he is shown is Alice's, and his yes accepts.
+    let wrapped: String = {
+        let lines: Vec<&str> = invite.lines().collect();
+        let body: String = lines[1..lines.len() - 1].concat();
+        let chunks: Vec<String> = body
+            .as_bytes()
+            .chunks(37)
+            .map(|c| String::from_utf8(c.to_vec()).unwrap())
+            .collect();
+        format!("AIP1-INVITE\r\n{}\r\nAIP1-END\r\n", chunks.join(" \r\n"))
+    };
+    let (screen, code) = pasting_on_terminal(
+        &["--dir", &b, "pair", "accept", "--text"],
+        &env_of(&sb),
+        &wrapped,
+        "y",
+    );
+    assert_eq!(code, 0, "{screen}");
+    assert!(screen.contains(&invite_code), "{invite_code} / {screen}");
+    assert!(screen.contains("pair: accepted"), "{screen}");
+    let acceptance = block_in(&screen, "AIP1-ACCEPTANCE");
+
+    // Alice pastes Bob's block back; her yes pairs them.
+    let (screen, code) = pasting_on_terminal(
+        &["--dir", &a, "pair", "confirm", "--text"],
+        &env_of(&sa),
+        &format!("{acceptance}\n"),
+        "y",
+    );
+    assert_eq!(code, 0, "{screen}");
+    assert!(screen.contains("pair: paired with"), "{screen}");
+    assert!(screen.contains("(code matched)"), "{screen}");
+
+    // The other kind's block is refused before any question.
+    let (screen, code) = pasting_on_terminal(
+        &["--dir", &c, "pair", "confirm", "--text"],
+        &env_of(&sc),
+        &format!("{invite}\n"),
+        "y",
+    );
+    assert_ne!(code, 0, "{screen}");
+    assert!(
+        screen.contains("it is an invite, not an acceptance"),
+        "{screen}"
+    );
+    assert!(!screen.contains("[y/N]"), "{screen}");
 }
