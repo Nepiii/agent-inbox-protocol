@@ -4077,7 +4077,10 @@ enum Waiting {
     },
     /// `review` showed this revision in full and asked: `y` sends exactly it, `n` refuses
     /// it, anything else decides nothing (Decision 015, 5).
-    ReviewDecision { key: ItemKey, revision: u64 },
+    ReviewDecision {
+        key: ItemKey,
+        revision: u64,
+    },
     /// `allow <contact>` asked its question; `y` or `yes` writes exactly this rule.
     AllowConfirm(crate::inbox::Rule),
     /// `approve <n>` or `refuse <n>` asked about one shown revision; `y` or `yes`
@@ -5149,7 +5152,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
         let question = if fits {
             format!("\nSend this exact reply to {who}? [y = send / n = refuse it / Return = keep it waiting]")
         } else {
-            format!("\nRefuse it? [n = refuse it / Return = keep it waiting]")
+            "\nRefuse it? [n = refuse it / Return = keep it waiting]".to_owned()
         };
         if self.said(question) {
             self.waiting = Some(Waiting::ReviewDecision {
@@ -5901,8 +5904,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
             }
             // The prompt, once for each wait for a command (not inside a question).
             if self.prompt && !self.prompted && self.waiting.is_none() {
-                self.prompted =
-                    write!(self.out, "inbox> ").is_ok() && self.out.flush().is_ok();
+                self.prompted = write!(self.out, "inbox> ").is_ok() && self.out.flush().is_ok();
             }
             // `next_line` may be dropped and called again without losing input.
             let got = {
@@ -6018,7 +6020,10 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
             .flatten()
             .enumerate()
         {
-            self.say(format!("   {}", inert(part["text"].as_str().unwrap_or("?"))));
+            self.say(format!(
+                "   {}",
+                inert(part["text"].as_str().unwrap_or("?"))
+            ));
             if let Some(entry) = provenance.get(n) {
                 let field = |name: &str| inert(entry[name].as_str().unwrap_or("?"));
                 let recorded = field("recordedAt");
@@ -6026,7 +6031,9 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
                 self.say(format!("   source {}, recorded {day}", field("source")));
             }
         }
-        self.say(format!("  This is {who}'s data. Agent Inbox has not checked it."));
+        self.say(format!(
+            "  This is {who}'s data. Agent Inbox has not checked it."
+        ));
     }
 
     fn refused(&mut self, key: &ItemKey, scope: Option<(&str, &str)>) {
@@ -9519,8 +9526,13 @@ mod tests {
             })),
         });
         let out = printed(&t);
-        assert!(out.contains("Reply to req-q1 from pairing-0001: answer"));
-        assert!(out.contains("Seed order is due") && out.contains("note:example-001"));
+        // A question this terminal has no words for is named by its ID.
+        assert!(
+            out.contains(
+                "* pairing-0001 answered your question req-q1:\n   Seed order is due on 2030-03-01.\n   source note:example-001, recorded 2030-02-10\n  This is pairing-0001's data. Agent Inbox has not checked it.\n"
+            ),
+            "{out}"
+        );
     }
 
     /// A writer that fails, as a closed or broken terminal would.
