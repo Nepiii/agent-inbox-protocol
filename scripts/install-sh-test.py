@@ -111,7 +111,7 @@ class Case:
         # A github.com credential only when GH_COM is 1 (other hosts' credentials do not count).
         write_exec(self.bin / "gh", "#!/bin/sh\necho \"$*\" >> \"$GH_LOG\"\n"
                    "case \"$*\" in --version) echo \"gh version $GH_VER (2026-01-01)\"; exit 0;;"
-                   " 'auth token --hostname github.com') [ \"$GH_COM\" = 1 ] || exit 1; echo SYNTHETIC-TOKEN; exit 0;;"
+                   " 'auth token --hostname github.com') [ \"${GH_PROBE:-$GH_COM}\" = 1 ] || exit 1; echo SYNTHETIC-TOKEN; exit 0;;"
                    " 'auth status --hostname github.com') [ \"$GH_COM\" = 1 ] || exit 1; exit 0;;"
                    " 'attestation verify '*) exit $GH_ATTEST;; esac\nexit 9\n")
         self.sys = self.root / "sys"
@@ -207,12 +207,13 @@ class Installs(unittest.TestCase):
         self.assertEqual(c.ghlog.read_text().splitlines(), ["--version", "auth token --hostname github.com"])
 
     def test_an_older_github_cli_without_a_github_com_sign_in(self):
-        for version in ("2.48.9", "1.14.0", "dev"):
+        for version, why in (("2.48.9", "is older than 2.49"), ("1.14.0", "is older than 2.49"),
+                             ("dev", "could not be confirmed as 2.49 or later")):
             with self.subTest(version=version):
                 c = Case()
                 r = c.run(gh="other", gh_version=version)
                 self.assertEqual(r.returncode, 0, r.stderr)
-                self.assertIn("(Build provenance not checked: this GitHub CLI is older than 2.49, which the check "
+                self.assertIn(f"(Build provenance not checked: this GitHub CLI's version {why}, which the check "
                               "needs.)", r.stdout)
                 self.assertNotIn("attestation", c.ghlog.read_text())
 
@@ -329,6 +330,9 @@ class Refuses(unittest.TestCase):
         self.refused(Case(), "github-cli-too-old", gh="ok", gh_version="2.40.1")
         self.refused(Case(), "github-cli-too-old", gh="other", gh_version="2.40.1",
                      env_extra={"GH_TOKEN": "synthetic"})
+        # A stored credential the client shows locally, while its network status check fails.
+        line = self.refused(Case(), "github-cli-too-old", gh="other", gh_version="dev", env_extra={"GH_PROBE": "1"})
+        self.assertIn("could not be confirmed as 2.49 or later", line)
 
     def test_the_programs_own_refusal_is_passed_on(self):
         c = Case()

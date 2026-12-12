@@ -130,10 +130,18 @@ else
         else
             checked="$pinned (Build provenance not checked: no GitHub CLI signed in to github.com.)"
         fi
-    elif [ -n "${GH_TOKEN-}${GITHUB_TOKEN-}" ] || gh auth status --hostname github.com >/dev/null 2>&1; then
-        stop github-cli-too-old "Your GitHub CLI holds a github.com sign-in but is older than 2.49, which the build provenance check needs: update it and run the command again."
     else
-        checked="$pinned (Build provenance not checked: this GitHub CLI is older than 2.49, which the check needs.)"
+        if [ -n "$version" ]; then
+            why='is older than 2.49'
+        else
+            why='could not be confirmed as 2.49 or later'
+        fi
+        if gh auth token --hostname github.com >/dev/null 2>&1 \
+            || [ -n "${GH_TOKEN-}${GITHUB_TOKEN-}" ] \
+            || gh auth status --hostname github.com >/dev/null 2>&1; then
+            stop github-cli-too-old "Your GitHub CLI holds a github.com sign-in, but its version $why, which the build provenance check needs: update it and run the command again."
+        fi
+        checked="$pinned (Build provenance not checked: this GitHub CLI's version $why, which the check needs.)"
     fi
 fi
 
