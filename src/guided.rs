@@ -279,6 +279,55 @@ fn check_rules(items: &[Value]) -> Result<Vec<Rule>, Failure> {
     Ok(rules)
 }
 
+/// Decision 015 (the session): adds `fact` to `facts.json` in `dir`, whose lock the caller
+/// (the running inbox) already holds, and returns it as the session will use it. Its ID is
+/// chosen here. The checks are `fact add`'s: the fact must be valid, the file must still
+/// load as it does now with only this fact added, and it is written as `fact add` writes
+/// it (staged, then replacing the file, the previous one kept as the backup). On any
+/// refusal nothing is written.
+pub fn session_add_fact(dir: &Path, mut fact: Fact) -> Result<ValidFact, Failure> {
+    let before = read_snapshot(dir, FACTS)?;
+    let facts = load_fact_file(&before)?;
+    fact.id = next_fact_id(&facts.items);
+    let valid = ValidFact::new(fact.clone())
+        .map_err(|why| Failure::refused(format!("this fact cannot be used: {why}")))?;
+    let mut items = facts.items.clone();
+    items.push(serde_json::to_value(&fact)?);
+    let after = classify_facts(items);
+    let mut wanted = facts.accepted_ids();
+    wanted.insert(fact.id.clone());
+    if after.accepted_ids() != wanted || after.rejected != facts.rejected {
+        return refused(format!(
+            "{FACTS} would not load as it does now with this fact added; nothing was written"
+        ));
+    }
+    commit(dir, FACTS, &before, &after.items)?;
+    Ok(valid)
+}
+
+/// Decision 015 (the session): writes `rule` to `rules.json` in `dir`, whose lock the
+/// caller already holds, in place of any rule for the same contact, type and project. The
+/// file must load as it does now, and still load after; it is written as `rule add` writes
+/// it. On any refusal nothing is written.
+pub fn session_set_rule(dir: &Path, rule: Rule) -> Result<(), Failure> {
+    let before = read_snapshot(dir, RULES)?;
+    let (items, rules) = load_rules(&before)?;
+    let mut kept: Vec<Value> = items
+        .into_iter()
+        .zip(rules)
+        .filter(|(_, r)| {
+            !(r.peer == rule.peer
+                && r.request_type == rule.request_type
+                && r.project == rule.project)
+        })
+        .map(|(item, _)| item)
+        .collect();
+    kept.push(serde_json::to_value(&rule)?);
+    check_rules(&kept)?;
+    commit(dir, RULES, &before, &kept)?;
+    Ok(())
+}
+
 /// A file `run` needs beside the one being changed: it must be there, or `run` would not
 /// start after the change.
 fn companion(dir: &Path, name: &str) -> Result<Snapshot, Failure> {
@@ -959,7 +1008,7 @@ pub fn fact_add(dir: &Path, io: &mut dyn SetupIo, pairings: Pairings) -> Result<
 }
 
 /// `YYYY-MM-DD`, as midnight UTC.
-fn parse_date(text: &str) -> Option<OffsetDateTime> {
+pub fn parse_date(text: &str) -> Option<OffsetDateTime> {
     let mut parts = text.split('-');
     let (y, m, d) = (parts.next()?, parts.next()?, parts.next()?);
     if parts.next().is_some() || y.len() != 4 || m.len() != 2 || d.len() != 2 {
@@ -1621,6 +1670,7 @@ mod tests {
     fn pairing(id: &str, user: &str, state: &'static str) -> PairingRecord {
         PairingRecord {
             pairing_id: id.into(),
+            name: None,
             user_id: user.into(),
             state,
             reason: None,

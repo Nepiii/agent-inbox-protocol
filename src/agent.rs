@@ -75,6 +75,15 @@ pub enum AgentError {
     /// Another process holds the inbox's lock: `run`, or another command (#189).
     #[error("run is using this inbox (or another command is): stop it, or use the agent")]
     StoreBusy,
+    /// The existing account is not unused (Decision 009, 2b): it has another device or
+    /// identity material (error code `account-in-use`).
+    #[error("this account is not one made for this inbox alone ({0}): an inbox needs an account of its own; ask the relay's operator for one")]
+    AccountInUse(&'static str),
+    /// The relay's answer about the existing account was missing, partial or malformed:
+    /// refused all the same, since nothing shows the account to be unused (error code
+    /// `account-in-use` too).
+    #[error("this account could not be shown to be this inbox's alone ({0}), so it was not used: an inbox needs an account of its own; try again, or ask the relay's operator")]
+    AccountUnclear(&'static str),
     #[error("local state: {0}")]
     State(String),
     /// The directory named for the store holds no agent (error code `no-inbox-here`).
@@ -96,6 +105,9 @@ pub enum AgentError {
     PairingNotActive,
     #[error("only a revoked pairing can be retired")]
     PairingNotRevoked,
+    /// A contact's name was refused (Decision 015, 3): the text says why.
+    #[error("{0}")]
+    Name(String),
     #[error("the relay requires the account password to publish this agent's identity")]
     SetupAuthRequired,
     #[error("the agent stopped after a failed write of its state; reopen it")]
@@ -652,6 +664,189 @@ impl<T: Transport> Loaded<T> {
         agent.start_inner(setup_password).await?;
         Ok(agent)
     }
+
+    /// [`Loaded::start`] for an inbox being made from an account that already existed
+    /// (Decision 009, 2b). The store's first identity is published only while the account
+    /// still holds nothing but this device and its own keys: that is asked again right
+    /// before the identity is uploaded, and before that upload's password retry. An
+    /// identity the relay shows for the account before then, which this new store cannot
+    /// hold, is the same refusal. In each case the identity is not uploaded.
+    ///
+    /// A failure says how far the identity had come by then, so that the caller can say
+    /// what is on the account.
+    pub async fn start_on_existing_account(
+        self,
+        setup_password: Option<&str>,
+    ) -> Result<Agent<T>, ExistingAccountFailure> {
+        let mut agent = self.0;
+        agent.on_existing_account = Some(IdentityOnAccount::NotPublished);
+        match agent.start_inner(setup_password).await {
+            Ok(()) => {
+                agent.on_existing_account = None;
+                Ok(agent)
+            }
+            Err(error) => Err(ExistingAccountFailure {
+                error,
+                identity: agent
+                    .on_existing_account
+                    .unwrap_or(IdentityOnAccount::NotPublished),
+            }),
+        }
+    }
+}
+
+/// What is known of a new inbox's identity on an account that existed before, at the
+/// moment making the inbox stopped (Decision 009, 2b).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IdentityOnAccount {
+    /// Its upload was not sent, or the relay asked for the password instead of taking it.
+    NotPublished,
+    /// Its upload was sent, and no answer said that the relay took it or refused it.
+    MaybePublished,
+    /// The relay took it.
+    Published,
+}
+
+/// Why [`Loaded::start_on_existing_account`] stopped, and what is known of the identity
+/// on the account by then.
+#[derive(Debug)]
+pub struct ExistingAccountFailure {
+    pub error: AgentError,
+    pub identity: IdentityOnAccount,
+}
+
+/// Decision 009, 2b, the first check, before this device has uploaded anything: whether
+/// `user_id`'s account holds nothing but the device `device_id` just logged in. Two
+/// answers, both required:
+/// - the authenticated device inventory lists exactly that device (this also catches
+///   devices that never uploaded keys, which keys/query cannot show);
+/// - a complete keys/query answer: no `failures`, the user present, no cross-signing keys
+///   (master, self-signing or user-signing) and no device keys at all. Keys filed under
+///   this new device's own ID are not its own: it has uploaded none.
+///
+/// It fails closed. Another device, identity material or such keys are
+/// [`AgentError::AccountInUse`]; an answer that is missing, partial or malformed is
+/// [`AgentError::AccountUnclear`]. The checks before the identity is published ask the
+/// same, and there this device's keys must be exactly its own
+/// (`Agent::account_still_unused`).
+pub async fn account_unused<T: Transport>(
+    transport: &T,
+    user_id: &str,
+    device_id: &str,
+) -> Result<(), AgentError> {
+    let keys = account_inventory(transport, user_id, device_id).await?;
+    if keys["device_keys"][user_id].get(device_id).is_some() {
+        return Err(AgentError::AccountInUse(
+            "keys are already filed for this new device",
+        ));
+    }
+    Ok(())
+}
+
+/// What a keys/query answer files for one device, against the public keys that device
+/// holds locally.
+#[derive(Debug, PartialEq, Eq)]
+enum OwnEntry {
+    /// Nothing is filed for the device.
+    Absent,
+    /// What is filed does not parse as device keys, or names another account or device.
+    Malformed,
+    /// Device keys, but with other public keys than the device's, or without a valid
+    /// signature by the device's own key.
+    NotItsOwn,
+    /// Exactly the device's own signed keys.
+    ItsOwn,
+}
+
+/// What `answer` files for `device_id` of `user`, whose own public keys are `ed25519` and
+/// `curve25519` (unpadded base64, as the encryption library gives them).
+fn own_device_entry(
+    answer: &Value,
+    user: &UserId,
+    device_id: &str,
+    ed25519: &str,
+    curve25519: &str,
+) -> OwnEntry {
+    let filed = answer["device_keys"]
+        .get(user.as_str())
+        .and_then(|devices| devices.get(device_id));
+    if filed.is_none() {
+        return OwnEntry::Absent;
+    }
+    let Some(device) = KeyAnswer::parse(answer, user, device_id).device else {
+        return OwnEntry::Malformed;
+    };
+    let its_own = device.ed25519_key().map(|k| k.to_base64()).as_deref() == Some(ed25519)
+        && device.curve25519_key().map(|k| k.to_base64()).as_deref() == Some(curve25519)
+        && device.check_self_signature().is_ok();
+    if its_own {
+        OwnEntry::ItsOwn
+    } else {
+        OwnEntry::NotItsOwn
+    }
+}
+
+/// The part of the account check that is the same before and after this device uploaded
+/// its keys (Decision 009, 2b): exactly this device in the device inventory; a complete
+/// keys/query answer about the user; no cross-signing keys; no keys of another device.
+/// Returns the keys answer, for the caller to judge what it files for this device.
+async fn account_inventory<T: Transport>(
+    transport: &T,
+    user_id: &str,
+    device_id: &str,
+) -> Result<Value, AgentError> {
+    use AgentError::{AccountInUse as InUse, AccountUnclear as Unclear};
+    let devices = transport
+        .call(Method::Get, &format!("{CS}/devices"), None)
+        .await
+        .map_err(|_| Unclear("its devices could not be listed"))?;
+    let listed: Option<Vec<&str>> = devices["devices"]
+        .as_array()
+        .and_then(|list| list.iter().map(|d| d["device_id"].as_str()).collect());
+    let Some(listed) = listed else {
+        return Err(Unclear("its device list is malformed"));
+    };
+    if listed.iter().any(|d| *d != device_id) {
+        return Err(InUse("it has another device"));
+    }
+    if listed.len() != 1 {
+        return Err(Unclear(
+            "its device list does not show exactly this inbox's device",
+        ));
+    }
+    let keys = transport
+        .call(
+            Method::Post,
+            &format!("{CS}/keys/query"),
+            Some(json!({ "device_keys": { user_id: [] } })),
+        )
+        .await
+        .map_err(|_| Unclear("its keys could not be read"))?;
+    // Complete: nothing failed, and the answer is about this user.
+    let failures_empty = match keys.get("failures") {
+        None => true,
+        Some(f) => f.as_object().is_some_and(|f| f.is_empty()),
+    };
+    let by_device = keys["device_keys"].get(user_id).and_then(Value::as_object);
+    let (true, Some(by_device)) = (failures_empty, by_device) else {
+        return Err(Unclear("the answer about its keys is incomplete"));
+    };
+    // No identity: each section absent, or an object that does not name this user.
+    for section in ["master_keys", "self_signing_keys", "user_signing_keys"] {
+        match keys.get(section) {
+            None => {}
+            Some(Value::Object(by_user)) if !by_user.contains_key(user_id) => {}
+            Some(Value::Object(_)) => {
+                return Err(InUse("it already has a cross-signing identity"));
+            }
+            Some(_) => return Err(Unclear("the answer about its keys is malformed")),
+        }
+    }
+    // No other device's keys. What is filed for this device is the caller's to judge.
+    if by_device.keys().any(|device| device != device_id) {
+        return Err(InUse("another device has keys on it"));
+    }
+    Ok(keys)
 }
 
 pub struct Agent<T: Transport> {
@@ -676,11 +871,23 @@ pub struct Agent<T: Transport> {
     /// every pairing that is suspended when the store is opened, then each one that the
     /// agent suspends ([`crate::owner::Channel::suspended`]).
     suspensions: Vec<(String, String)>,
+    /// Pairings whose pinned account was seen joining their room in the batch being taken
+    /// in; settled once the batch is over ([`Agent::settle_joins`]).
+    join_seen: Vec<String>,
+    /// Pairings whose pinned account joined their room since the owner was last told
+    /// ([`crate::owner::Channel::joined`]), each still active when the batch ended. A
+    /// notice only: nothing is decided by it (Decision 015, 3).
+    joined: Vec<String>,
     /// Requests owed an `unsupported` answer, staged for the owner (see [`Staged`]).
     staged: Arc<Mutex<Staged>>,
     /// How long one [`crate::owner::Channel::wait`] asks the relay to wait for news.
     wait_ms: Arc<AtomicU32>,
     refused_outgoing: AtomicUsize,
+    /// Set only while [`Loaded::start_on_existing_account`] runs: this new store's first
+    /// identity is going onto an account that existed before (Decision 009, 2b), and this
+    /// is how far it has come. Until its upload is sent, the account must still be this
+    /// inbox's alone, and an identity the relay shows for it is another's.
+    on_existing_account: Option<IdentityOnAccount>,
 }
 
 impl<T: Transport> Agent<T> {
@@ -824,9 +1031,12 @@ impl<T: Transport> Agent<T> {
             outgoing,
             arrived: Vec::new(),
             suspensions,
+            join_seen: Vec::new(),
+            joined: Vec::new(),
             staged: Arc::default(),
             wait_ms: Arc::new(AtomicU32::new(30_000)),
             refused_outgoing: AtomicUsize::new(0),
+            on_existing_account: None,
         };
         // Before anything else, and before the relay is asked anything: ciphertext that
         // fell due, or whose pairing went, while no agent was running is deleted.
@@ -946,15 +1156,15 @@ impl<T: Transport> Agent<T> {
         match self.own_identity_in(answer).await? {
             OwnAnswer::Absent | OwnAnswer::Matches => {}
             OwnAnswer::Differs => {
-                return Err(AgentError::State(
+                return Err(self.or_account_in_use(AgentError::State(
                     "the relay shows a different identity for this account than this agent's store"
                         .into(),
-                ));
+                )));
             }
             OwnAnswer::Malformed => {
-                return Err(AgentError::Protocol(
+                return Err(self.or_account_unclear(AgentError::Protocol(
                     "the relay's keys for this agent's own account are malformed or partial",
-                ));
+                )));
             }
         }
         let response: get_keys::v3::Response = typed(answer)?;
@@ -979,9 +1189,9 @@ impl<T: Transport> Agent<T> {
             Publication::Missing | Publication::DeviceUnsigned if established => {}
             Publication::Missing if !established => {}
             _ => {
-                return Err(AgentError::State(
+                return Err(self.or_account_in_use(AgentError::State(
                     "the relay holds an identity for this account that is not the one in this agent's store".into(),
-                ));
+                )));
             }
         }
         // A store that never had an identity creates one; otherwise the existing one is
@@ -1034,6 +1244,14 @@ impl<T: Transport> Agent<T> {
             "user_signing_key": keys.user_signing_key,
         });
         let path = format!("{CS}/keys/device_signing/upload");
+        // On an account that existed before, the identity is published only if the account
+        // is still this inbox's alone (Decision 009, 2b): asked again right before the
+        // upload. From the moment the upload is sent until an answer says what became of
+        // it, the identity may be on the account.
+        if self.guards_existing_account() {
+            self.account_still_unused().await?;
+        }
+        self.identity_reached(IdentityOnAccount::MaybePublished);
         match self
             .transport
             .call(Method::Post, &path, Some(body.clone()))
@@ -1044,20 +1262,30 @@ impl<T: Transport> Agent<T> {
                 status: 401,
                 body: challenge,
             }) => {
+                // The relay did not take it: it asks for the account's password first.
+                self.identity_reached(IdentityOnAccount::NotPublished);
                 let (Some(password), Some(session)) = (setup_password, challenge.get("session"))
                 else {
                     return Err(AgentError::SetupAuthRequired);
                 };
+                // And again before the password retry.
+                if self.guards_existing_account() {
+                    self.account_still_unused().await?;
+                }
                 body["auth"] = json!({
                     "type": "m.login.password",
                     "identifier": { "type": "m.id.user", "user": self.user_id },
                     "password": password,
                     "session": session,
                 });
+                self.identity_reached(IdentityOnAccount::MaybePublished);
                 self.transport.call(Method::Post, &path, Some(body)).await?;
             }
             Err(e) => return Err(e.into()),
         }
+        // The identity is on the account now: what the relay shows from here on is judged
+        // as for any established store.
+        self.identity_reached(IdentityOnAccount::Published);
         let signatures = serde_json::to_value(&bootstrap.upload_signatures_req.signed_keys)
             .map_err(crypto_err)?;
         self.upload_signatures(signatures).await?;
@@ -1066,6 +1294,72 @@ impl<T: Transport> Agent<T> {
             _ => Err(AgentError::Protocol(
                 "the relay does not show this agent's identity after publishing it",
             )),
+        }
+    }
+
+    /// The account check before the identity is published (Decision 009, 2b), and before
+    /// that upload's password retry. As [`account_unused`]: still no other device and no
+    /// identity. This device's keys were uploaded by now, so the answer must file them,
+    /// and they must be exactly its own: the public keys this store holds, signed by this
+    /// device. Anything else filed under its ID is not this inbox's.
+    async fn account_still_unused(&self) -> Result<(), AgentError> {
+        let device_id = self.machine.device_id().as_str();
+        let keys =
+            account_inventory(self.transport.as_ref(), self.user_id.as_str(), device_id).await?;
+        let local = self.machine.identity_keys();
+        match own_device_entry(
+            &keys,
+            &self.user_id,
+            device_id,
+            &local.ed25519.to_base64(),
+            &local.curve25519.to_base64(),
+        ) {
+            OwnEntry::ItsOwn => Ok(()),
+            OwnEntry::Absent => Err(AgentError::AccountUnclear(
+                "the answer about its keys does not show this device's",
+            )),
+            OwnEntry::Malformed => Err(AgentError::AccountUnclear(
+                "the keys filed for this device are malformed",
+            )),
+            OwnEntry::NotItsOwn => Err(AgentError::AccountInUse(
+                "the keys filed for this device are not its own",
+            )),
+        }
+    }
+
+    /// Whether this new store's first identity is going onto an account that existed
+    /// before, and has not been sent yet (Decision 009, 2b).
+    fn guards_existing_account(&self) -> bool {
+        self.on_existing_account == Some(IdentityOnAccount::NotPublished)
+    }
+
+    /// Records how far the identity has come, for an inbox being made from an existing
+    /// account; nothing for any other store.
+    fn identity_reached(&mut self, reached: IdentityOnAccount) {
+        if self.on_existing_account.is_some() {
+            self.on_existing_account = Some(reached);
+        }
+    }
+
+    /// While this new store's first identity is going onto an account that existed before
+    /// (Decision 009, 2b), an identity the relay shows for the account cannot be this
+    /// store's, which holds none yet: it is the account's refusal, in place of
+    /// `otherwise`.
+    fn or_account_in_use(&self, otherwise: AgentError) -> AgentError {
+        if self.guards_existing_account() {
+            AgentError::AccountInUse("an identity appeared on it")
+        } else {
+            otherwise
+        }
+    }
+
+    /// The same for an identity the relay shows malformed or in part: nothing then shows
+    /// the account to be unused.
+    fn or_account_unclear(&self, otherwise: AgentError) -> AgentError {
+        if self.guards_existing_account() {
+            AgentError::AccountUnclear("the relay's keys for it are malformed or partial")
+        } else {
+            otherwise
         }
     }
 
@@ -1119,12 +1413,13 @@ impl<T: Transport> Agent<T> {
         // one about this device; it does not show that the relay is not withholding an
         // identity it holds.
         let local_keys = self.machine.identity_keys();
-        let own_device = KeyAnswer::parse(&v, &user, self.machine.device_id().as_str()).device;
-        let describes_this_device = own_device.as_ref().is_some_and(|device| {
-            device.ed25519_key() == Some(local_keys.ed25519)
-                && device.curve25519_key() == Some(local_keys.curve25519)
-                && device.check_self_signature().is_ok()
-        });
+        let describes_this_device = own_device_entry(
+            &v,
+            &user,
+            self.machine.device_id().as_str(),
+            &local_keys.ed25519.to_base64(),
+            &local_keys.curve25519.to_base64(),
+        ) == OwnEntry::ItsOwn;
         if !describes_this_device {
             return Err(AgentError::Protocol(
                 "the relay's answer about this agent's own account does not contain this device's signed keys",
@@ -1135,9 +1430,9 @@ impl<T: Transport> Agent<T> {
             OwnAnswer::Differs => return Ok(Publication::Different),
             // Not "missing": a malformed or partial answer must never lead to an upload.
             OwnAnswer::Malformed => {
-                return Err(AgentError::Protocol(
+                return Err(self.or_account_unclear(AgentError::Protocol(
                     "the relay's keys for this agent's own account are malformed or partial",
-                ));
+                )));
             }
             OwnAnswer::Matches => {}
         }
@@ -1516,6 +1811,68 @@ impl<T: Transport> Agent<T> {
     /// Reopened, the state is the old one (still revoked, with its marks) when the write
     /// failed before replacing the file, and may be the new one (retired) when it failed
     /// after, syncing the directory; never a mix, and in both the room stays refused.
+    /// Gives a pairing the owner's own name for its contact, or changes it (Decision 015,
+    /// 3). The name follows [`crate::names::check`] and must not be the name of another
+    /// pairing this agent keeps; it is stored with the pairing, locally, and never sent.
+    /// Nothing else about the pairing changes.
+    pub fn name_pairing(&mut self, pairing_id: &str, name: &str) -> Result<(), AgentError> {
+        crate::names::check(name).map_err(|why| AgentError::Name(why.into()))?;
+        if self
+            .state
+            .pairings
+            .values()
+            .any(|p| p.id != pairing_id && p.name.as_deref() == Some(name))
+        {
+            return Err(AgentError::Name(format!(
+                "{name} is already the name of another contact"
+            )));
+        }
+        if self.halted.load(Ordering::Relaxed) {
+            return Err(AgentError::Halted);
+        }
+        let Some(pairing) = self.state.pairings.get_mut(pairing_id) else {
+            return Err(AgentError::Name("no such pairing".into()));
+        };
+        let before = pairing.name.replace(name.to_owned());
+        // As every state write: if it fails, the agent stops (save). The name it tried is
+        // taken back out of memory at once, so that it is never shown, resolved or written
+        // by a later write of this session: the owner was told it failed. What the file
+        // holds (the write may have got as far as replacing it) is what the inbox has when
+        // it is opened again.
+        if let Err(e) = self.save() {
+            if let Some(pairing) = self.state.pairings.get_mut(pairing_id) {
+                pairing.name = before;
+            }
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// After a batch was taken in: each pairing whose pinned account was seen joining its
+    /// room is told to the owner only if it still waits for its peer and is active now,
+    /// after the whole batch (a pairing the batch suspended, or one suspended or revoked
+    /// before, is not). Its mark is cleared with a state write first; if that write fails,
+    /// the agent stops (save) and nothing is told.
+    fn settle_joins(&mut self) {
+        for pairing_id in std::mem::take(&mut self.join_seen) {
+            let Some(pairing) = self.state.pairings.get_mut(&pairing_id) else {
+                continue;
+            };
+            if !pairing.awaiting_peer || pairing.state != PairingState::Active {
+                continue;
+            }
+            pairing.awaiting_peer = false;
+            if self.save().is_err() {
+                // Not told; the mark stays, so that no later write records it as told.
+                if let Some(pairing) = self.state.pairings.get_mut(&pairing_id) {
+                    pairing.awaiting_peer = true;
+                }
+                return;
+            }
+            self.joined.push(pairing_id);
+        }
+    }
+
     pub fn retire(&mut self, pairing_id: &str) -> Result<(), AgentError> {
         if self.halted.load(Ordering::Relaxed) {
             return Err(AgentError::Halted);
@@ -1548,6 +1905,9 @@ impl<T: Transport> Agent<T> {
                 "already paired with this user",
             ));
         }
+        // The side that accepted makes the room and starts active: it waits to see the
+        // other side join.
+        let awaiting_peer = state == PairingState::Active;
         self.state.counter += 1;
         let id = format!("pairing-{:04}", self.state.counter);
         self.state.pairings.insert(
@@ -1560,6 +1920,8 @@ impl<T: Transport> Agent<T> {
                 replay_marks: BTreeMap::new(),
                 shared_session: None,
                 key_share_open: false,
+                name: None,
+                awaiting_peer,
             },
         );
         self.save()?;
@@ -2143,6 +2505,13 @@ impl<T: Transport> Agent<T> {
         let _ = self.flush_outgoing().await;
         let news = self.sync_wait(timeout_ms).await?;
         let received = self.sync_apply(news).await;
+        // As for the owner's taking in: joins told only for pairings still active after
+        // the whole batch.
+        if received.is_ok() {
+            self.settle_joins();
+        } else {
+            self.join_seen.clear();
+        }
         // Without an owner, `unsupported` is answered here, after taking in, each under
         // the deadline it got when its request was seen: one that cannot be handed over
         // before that is not answered. A failure for one does not stop the others, and
@@ -2342,6 +2711,15 @@ impl<T: Transport> Agent<T> {
         );
         if present && member != self.user_id.as_str() && member != pairing.pin.user_id {
             self.suspend(pairing_id, "a third member appeared in the pairing room")?;
+        } else if pairing.awaiting_peer
+            && member == pairing.pin.user_id
+            && event["content"]["membership"].as_str() == Some("join")
+            && !self.join_seen.iter().any(|p| p == pairing_id)
+        {
+            // Only noted here: whether the owner is told is settled after the whole batch,
+            // from the pairing's state then (a third member in the same batch, before or
+            // after this, suspends it and nothing is told).
+            self.join_seen.push(pairing_id.to_owned());
         }
         Ok(())
     }
@@ -2745,6 +3123,26 @@ impl<T: Transport> Agent<T> {
 impl<T: Transport> crate::owner::Channel for Agent<T> {
     type Line = RelayLine<T>;
 
+    async fn invite(&mut self, valid_for: Duration) -> Result<Invite, String> {
+        self.create_invite(valid_for)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    async fn accept(&mut self, invite: &Invite) -> Result<(String, Acceptance), String> {
+        self.accept_invite(invite).await.map_err(|e| e.to_string())
+    }
+
+    async fn confirm(&mut self, acceptance: &Acceptance) -> Result<String, String> {
+        Agent::confirm(self, acceptance)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    fn name_pairing(&mut self, pairing_id: &str, name: &str) -> Result<(), String> {
+        Agent::name_pairing(self, pairing_id, name).map_err(|e| e.to_string())
+    }
+
     fn line(&self) -> RelayLine<T> {
         Agent::line(self)
     }
@@ -2754,6 +3152,13 @@ impl<T: Transport> crate::owner::Channel for Agent<T> {
         // A pairing that was halted by this news loses its stored ciphertext now, in
         // the same call, whatever else went wrong.
         let _ = self.prune_outgoing().await;
+        // Joins seen in the batch, told only for pairings still active after all of it; a
+        // batch that failed tells none.
+        if applied.is_ok() {
+            self.settle_joins();
+        } else {
+            self.join_seen.clear();
+        }
         let received = applied.map_err(|e| e.to_string())?;
         let mut requests = Vec::new();
         for item in received {
@@ -2881,6 +3286,10 @@ impl<T: Transport> crate::owner::Channel for Agent<T> {
         std::mem::take(&mut self.suspensions)
     }
 
+    fn joined(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.joined)
+    }
+
     fn arrived(&mut self) -> Vec<crate::owner::Arrival> {
         std::mem::take(&mut self.arrived)
             .into_iter()
@@ -2905,6 +3314,7 @@ impl<T: Transport> crate::owner::Channel for Agent<T> {
             .values()
             .map(|p| crate::owner::Peer {
                 pairing_id: p.id.clone(),
+                name: p.name.clone(),
                 user_id: p.pin.user_id.clone(),
                 state: match p.state {
                     PairingState::Active => "active",
@@ -3065,6 +3475,8 @@ fn crypto_err(e: impl std::fmt::Display) -> AgentError {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PairingRecord {
     pub pairing_id: String,
+    /// The owner's own name for the contact, if it has one (Decision 015, 3).
+    pub name: Option<String>,
     pub user_id: String,
     /// `active`, `awaiting-room`, `suspended` or `revoked`.
     pub state: &'static str,
@@ -3090,6 +3502,7 @@ pub fn read_pairings(dir: &Path) -> Result<Vec<PairingRecord>, AgentError> {
             };
             PairingRecord {
                 pairing_id: p.id.clone(),
+                name: p.name.clone(),
                 user_id: p.pin.user_id.clone(),
                 state,
                 reason,
@@ -3104,6 +3517,327 @@ fn state_err(e: impl std::fmt::Display) -> AgentError {
 
 #[cfg(test)]
 mod tests {
+    /// A transport with one canned answer for the device list and one for keys/query;
+    /// `None` is a request that fails.
+    struct Canned(Option<serde_json::Value>, Option<serde_json::Value>);
+    impl super::Transport for Canned {
+        fn call(
+            &self,
+            method: super::Method,
+            path: &str,
+            _: Option<serde_json::Value>,
+        ) -> impl std::future::Future<Output = Result<serde_json::Value, super::TransportError>> + Send
+        {
+            let answer = match (method, path.ends_with("/devices")) {
+                (super::Method::Get, true) => self.0.clone(),
+                _ => self.1.clone(),
+            };
+            async move {
+                answer.ok_or_else(|| super::TransportError::Unreachable("synthetic".to_owned()))
+            }
+        }
+    }
+
+    /// Decision 009, 2b, the first check, before the new device has uploaded anything:
+    /// account_unused accepts only a device list of exactly this device and a complete
+    /// keys answer with the user present, no identity and no device keys at all, not even
+    /// under the new device's own ID. Another device, identity material or any such keys
+    /// are "in use"; an answer that is missing, partial or malformed is "unclear". Both
+    /// are refusals.
+    #[tokio::test]
+    async fn an_account_is_unused_only_when_every_answer_says_so() {
+        use serde_json::{json, Value};
+        #[derive(Debug, PartialEq)]
+        enum Want {
+            Unused,
+            InUse(&'static str),
+            Unclear(&'static str),
+        }
+        use Want::{InUse, Unclear, Unused};
+        let me = "@alice:relay.test";
+        let mine = || Some(json!({ "devices": [{ "device_id": "NEW" }] }));
+        let keys = |device_keys: Value| Some(json!({ "device_keys": { me: device_keys } }));
+        let clean = || keys(json!({}));
+        let own = json!({ "user_id": me, "device_id": "NEW", "keys": { "ed25519:NEW": "k" } });
+        let with = |section: &str, value: Value| {
+            let mut answer = clean().unwrap();
+            answer[section] = value;
+            Some(answer)
+        };
+        let cases: Vec<(&str, Option<Value>, Option<Value>, Want)> = vec![
+            ("clean", mine(), clean(), Unused),
+            (
+                "clean, with every optional part present and empty",
+                mine(),
+                Some(json!({
+                    "device_keys": { me: {} }, "failures": {}, "master_keys": {},
+                    "self_signing_keys": {}, "user_signing_keys": {},
+                })),
+                Unused,
+            ),
+            // Another device, with or without keys, and identity material.
+            (
+                "another device listed",
+                Some(json!({ "devices": [{ "device_id": "NEW" }, { "device_id": "OLD" }] })),
+                clean(),
+                InUse("another device"),
+            ),
+            (
+                "only another device listed",
+                Some(json!({ "devices": [{ "device_id": "OLD" }] })),
+                clean(),
+                InUse("another device"),
+            ),
+            (
+                "another device's keys",
+                mine(),
+                keys(json!({ "OLD": { "user_id": me, "device_id": "OLD", "keys": {} } })),
+                InUse("another device has keys"),
+            ),
+            (
+                "keys under this device's ID and another device's",
+                mine(),
+                keys(json!({ "NEW": own, "OLD": {} })),
+                InUse("another device has keys"),
+            ),
+            (
+                "a master key",
+                mine(),
+                with("master_keys", json!({ me: {} })),
+                InUse("identity"),
+            ),
+            (
+                "a self-signing key alone",
+                mine(),
+                with("self_signing_keys", json!({ me: {} })),
+                InUse("identity"),
+            ),
+            (
+                "a user-signing key alone",
+                mine(),
+                with("user_signing_keys", json!({ me: {} })),
+                InUse("identity"),
+            ),
+            // Keys under the new device's own ID: it has uploaded none, so they are not
+            // its own, whatever they look like.
+            (
+                "keys under this device's ID",
+                mine(),
+                keys(json!({ "NEW": own })),
+                InUse("already filed"),
+            ),
+            (
+                "an empty entry under this device's ID",
+                mine(),
+                keys(json!({ "NEW": {} })),
+                InUse("already filed"),
+            ),
+            (
+                "a null entry under this device's ID",
+                mine(),
+                keys(json!({ "NEW": null })),
+                InUse("already filed"),
+            ),
+            // Missing, partial or malformed answers.
+            (
+                "the device list fails",
+                None,
+                clean(),
+                Unclear("could not be listed"),
+            ),
+            (
+                "no device listed",
+                Some(json!({ "devices": [] })),
+                clean(),
+                Unclear("exactly"),
+            ),
+            (
+                "this device listed twice",
+                Some(json!({ "devices": [{ "device_id": "NEW" }, { "device_id": "NEW" }] })),
+                clean(),
+                Unclear("exactly"),
+            ),
+            (
+                "a device list that is no list",
+                Some(json!({ "devices": "x" })),
+                clean(),
+                Unclear("malformed"),
+            ),
+            (
+                "a device without an ID",
+                Some(json!({ "devices": [{ "id": "NEW" }] })),
+                clean(),
+                Unclear("malformed"),
+            ),
+            (
+                "no device list",
+                Some(json!({})),
+                clean(),
+                Unclear("malformed"),
+            ),
+            (
+                "the keys query fails",
+                mine(),
+                None,
+                Unclear("could not be read"),
+            ),
+            (
+                "failures",
+                mine(),
+                with("failures", json!({ "relay.test": {} })),
+                Unclear("incomplete"),
+            ),
+            (
+                "failures that are no object",
+                mine(),
+                with("failures", Value::Null),
+                Unclear("incomplete"),
+            ),
+            (
+                "no device_keys",
+                mine(),
+                Some(json!({})),
+                Unclear("incomplete"),
+            ),
+            (
+                "the user absent",
+                mine(),
+                Some(json!({ "device_keys": {} })),
+                Unclear("incomplete"),
+            ),
+            (
+                "the user's keys no object",
+                mine(),
+                keys(json!([])),
+                Unclear("incomplete"),
+            ),
+            (
+                "an identity section that is no object",
+                mine(),
+                with("master_keys", json!("x")),
+                Unclear("malformed"),
+            ),
+            (
+                "an identity section that is null",
+                mine(),
+                with("user_signing_keys", Value::Null),
+                Unclear("malformed"),
+            ),
+        ];
+        for (case, devices, keys, want) in cases {
+            let got = match super::account_unused(&Canned(devices, keys), me, "NEW").await {
+                Ok(()) => Unused,
+                Err(super::AgentError::AccountInUse(why)) => InUse(why),
+                Err(super::AgentError::AccountUnclear(why)) => Unclear(why),
+                Err(other) => panic!("{case}: {other:?}"),
+            };
+            let same = match (&got, &want) {
+                (Unused, Unused) => true,
+                (InUse(why), InUse(part)) | (Unclear(why), Unclear(part)) => why.contains(part),
+                _ => false,
+            };
+            assert!(same, "{case}: got {got:?}, wanted {want:?}");
+        }
+    }
+
+    /// The signed device keys a new in-memory device would upload, and its two public
+    /// keys as the store gives them.
+    async fn new_device(user: &ruma::UserId, device: &str) -> (serde_json::Value, String, String) {
+        let machine = super::OlmMachine::new(user, device.into()).await;
+        let local = machine.identity_keys();
+        for request in machine.outgoing_requests().await.unwrap() {
+            if let super::AnyOutgoingRequest::KeysUpload(upload) = request.request() {
+                if let Some(keys) = &upload.device_keys {
+                    return (
+                        serde_json::to_value(keys).unwrap(),
+                        local.ed25519.to_base64(),
+                        local.curve25519.to_base64(),
+                    );
+                }
+            }
+        }
+        panic!("a new device has no keys to upload")
+    }
+
+    /// Decision 009, 2b, the checks before the identity is published: what the relay files
+    /// under this device's ID must be exactly its own signed keys. Real keys of two devices
+    /// with the same account and device ID stand for this device and for another's
+    /// material filed in its place.
+    #[tokio::test]
+    async fn a_devices_own_keys_are_told_from_others_filed_under_its_id() {
+        use super::OwnEntry::{Absent, ItsOwn, Malformed, NotItsOwn};
+        use serde_json::{json, Value};
+        let me = <&ruma::UserId>::try_from("@alice:relay.test").unwrap();
+        let (mine, ed25519, curve25519) = new_device(me, "NEW").await;
+        let (others, _, others_curve25519) = new_device(me, "NEW").await;
+        assert_ne!(mine, others);
+        let filed = |entry: Value| json!({ "device_keys": { me.as_str(): { "NEW": entry } } });
+        let altered = |change: &dyn Fn(&mut Value)| {
+            let mut entry = mine.clone();
+            change(&mut entry);
+            filed(entry)
+        };
+        let cases: Vec<(&str, Value, super::OwnEntry)> = vec![
+            ("its own signed keys", filed(mine.clone()), ItsOwn),
+            (
+                "nothing filed",
+                json!({ "device_keys": { me.as_str(): {} } }),
+                Absent,
+            ),
+            ("the user absent", json!({ "device_keys": {} }), Absent),
+            (
+                "its keys filed under another device's ID only",
+                json!({ "device_keys": { me.as_str(): { "OLD": mine.clone() } } }),
+                Absent,
+            ),
+            ("an empty entry", filed(json!({})), Malformed),
+            ("an entry that is no object", filed(json!("x")), Malformed),
+            ("a null entry", filed(Value::Null), Malformed),
+            (
+                "an entry naming another user",
+                altered(&|e| e["user_id"] = json!("@bob:relay.test")),
+                Malformed,
+            ),
+            (
+                "an entry naming another device",
+                altered(&|e| e["device_id"] = json!("OLD")),
+                Malformed,
+            ),
+            (
+                "an entry without keys",
+                altered(&|e| e["keys"] = json!({})),
+                NotItsOwn,
+            ),
+            // Another device's keys, validly signed by that device, filed under this ID.
+            (
+                "another device's signed keys",
+                filed(others.clone()),
+                NotItsOwn,
+            ),
+            // Its own entry with one key replaced: the signature no longer covers it.
+            (
+                "its entry with another encryption key",
+                altered(&|e| e["keys"]["curve25519:NEW"] = json!(others_curve25519)),
+                NotItsOwn,
+            ),
+            // Its own public keys, but not as it signed them.
+            (
+                "its keys with something it did not sign",
+                altered(&|e| e["algorithms"] = json!(["m.olm.v1.curve25519-aes-sha2"])),
+                NotItsOwn,
+            ),
+            (
+                "its keys without their signature",
+                altered(&|e| e["signatures"] = json!({})),
+                NotItsOwn,
+            ),
+        ];
+        for (case, answer, want) in cases {
+            let got = super::own_device_entry(&answer, me, "NEW", &ed25519, &curve25519);
+            assert_eq!(got, want, "{case}");
+        }
+    }
+
     /// #189: an inbox that fails the store check only because of what run put in it (its
     /// agent socket) is reported as in use while its lock is held, and as before once the
     /// lock is free. A lock file that is a link is never followed.

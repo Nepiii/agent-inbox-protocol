@@ -160,4 +160,12 @@ if separate and out_r in sources and not paused:
 
 _, status = os.waitpid(pid, 0)
 code = os.waitstatus_to_exitcode(status)
+if os.environ.get("PTY_BRIDGE_REPORT_MODE") == "1":
+    # The terminal's input mode as the program left it (read from this side of the pair).
+    try:
+        lflag = termios.tcgetattr(fd)[3]
+        sys.stdout.write("TTY-MODE icanon=%d\n" % (1 if lflag & termios.ICANON else 0))
+    except termios.error:
+        sys.stdout.write("TTY-MODE unknown\n")
+    sys.stdout.flush()
 sys.exit(code if code >= 0 else 128 - code)

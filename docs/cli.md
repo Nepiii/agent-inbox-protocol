@@ -14,10 +14,12 @@ scripts/dev-relay.sh [--port <n>]                           # the local relay (s
 agent-inbox setup                                           # a new inbox, asking one question at a time
 agent-inbox --dir <directory> init --relay http://127.0.0.1:<port> --user <name> [--device <ID>]
 agent-inbox --dir <directory> init --relay https://<relay> --user <name> [--relay-ca <file> [--relay-ca-sha256 <64 hex digits>]]  # over HTTPS (below)
+agent-inbox --dir <directory> init --relay <relay> --user <@name:server> --existing-account  # an account made for this inbox (below)
 agent-inbox --dir <directory> relay-ca replace <file> [--relay-ca-sha256 <64 hex digits>]  # a rotated pinned CA (below)
 agent-inbox --dir <directory> pair invite [--minutes <n>] [--out <file>]  # an invite and its code
 agent-inbox --dir <directory> pair accept [<file>] [--out <file>]           # after comparing its code
 agent-inbox --dir <directory> pair confirm [<file>]                         # after comparing its code
+agent-inbox --dir <directory> pair invite --text                          # also accept and confirm: blocks pasted in a chat (below)
 agent-inbox --dir <directory> --non-interactive pair accept [<file>] --code <25 digits>   # scripts (below)
 agent-inbox --dir <directory> --non-interactive pair accept [<file>] --trust-channel      # scripts (below)
 agent-inbox --dir <directory> --non-interactive pair confirm [<file>] --code <25 digits>  # scripts (below)
@@ -39,6 +41,11 @@ agent-inbox --dir <directory> template remove <n>           # entry <n> of the l
 agent-inbox bridge --socket <dir>/inbox.sock --owner-uid <n>  # for an AI agent (below)
 ```
 
+The program alone, `agent-inbox`, opens the inbox in `~/agent-inbox`, or starts `setup` if
+nothing is there; if something is there that is not a finished inbox, it stops and says to
+run `setup`. With `--dir <folder>` and no command, it opens that inbox, as `run` does. `setup`
+ends by opening the inbox it made, in the same terminal.
+
 - `setup` is for a person setting up their first inbox. It asks one question at a time and
   checks each answer as it is given, asking again with the reason when one does not
   pass:
@@ -48,6 +55,13 @@ agent-inbox bridge --socket <dir>/inbox.sock --owner-uid <n>  # for an AI agent 
   - your name on the relay: lowercase letters, digits, `.`, `_` and `-`, not taken (if
     the relay does not say, `setup` says it could not check, and a taken name is then
     refused when the account is made);
+    If the name is taken, `setup` asks `That name is taken on this relay. Is it an
+    account made for this inbox, with its password? [y/N]`. Only `y` makes the inbox log
+    in to it, as `init --existing-account` does (below), instead of registering. `setup`
+    then says what that means and asks for the account's full Matrix ID as you were
+    given it (`@name:server`, of the name you typed), so that the login is for exactly
+    that account; where it would ask for a new password it asks for that account's own.
+    Any other answer asks for another name.
   - the passphrase for your inbox's keys, twice, and the relay account's password,
     neither shown as you type.
 
@@ -60,6 +74,72 @@ agent-inbox bridge --socket <dir>/inbox.sock --owner-uid <n>  # for an AI agent 
   If it stops after the relay registered your name (the connection broke, for example),
   that name stays taken: run `setup` again with a new folder and another name. Scripts
   use `init`.
+- `init --existing-account` (Decision 009) makes the inbox from an account that already
+  exists on the relay, instead of registering one: for a relay whose operator made an
+  account for you, because you cannot register there. Use it only with an account **made
+  for this inbox alone**, never your own Matrix account that another app uses: making the
+  inbox logs in, adds a device to the account and publishes the account's cross-signing
+  identity. `init` says so once before it logs in (with `--json` it does not: this text
+  and `--help` say it).
+  - **The account, by its full ID.** With this flag, `--user` is the account's full
+    Matrix ID, `@name:server`, as its operator gave it to you. A bare name is refused
+    before anything is touched. The server's name is never taken from the relay's
+    address: the two can differ.
+  - **A new device, checked.** The device is new each time: `AGENTINBOX-` and 26 random
+    characters (128 bits from the system's random source; `--device` is refused with
+    this flag). The relay's answer to the login must name exactly the account you gave,
+    server name included, and exactly this device, and carry a token. If it does not,
+    the token is used for nothing and nothing is logged out, since that could remove
+    someone else's device. A login the relay refuses is the name or the password, unless
+    the relay refuses your address altogether (`relay-access-refused`).
+  - **An unused account, or nothing.** Before anything is uploaded, two answers must
+    both show that the account holds nothing but this device. Its device list must show
+    exactly this device (this catches a device that never uploaded keys). Its keys must
+    be a complete answer about this account, with no cross-signing identity and no
+    device keys at all: keys filed under the new device's own ID are not its own, since
+    it has uploaded none yet. Any of these is refused as `account-in-use` ("is not one
+    made for this inbox alone"); so is an answer that is missing, partial or malformed
+    ("could not be shown to be this inbox's alone"). There is no option to go on anyway.
+  - **Asked again before the identity is published.** Right before the identity is
+    uploaded, and again before that upload is retried with the account's password on a
+    relay that asks for it, both answers are asked for again. By then this device has
+    uploaded its keys, and what the relay files under its ID must be exactly those: its
+    own public keys, signed by it. A device that appeared, keys under its ID that are not
+    its own, or an identity the relay shows for the account in any answer by then, is the
+    same refusal: the identity is not published.
+  - **Only its own device is ever logged out, and the refusal says what is left.**
+    Whenever making the inbox stops after the login was checked (the account is in use,
+    the relay fails, or a last local step fails), the program logs out the one device it
+    logged in, with that device's own token. A Matrix server then removes that device
+    and the keys it uploaded; if the logout fails, the refusal names the device for the
+    relay's operator to remove. The refusal keeps its reason, and then says what is known
+    of the identity on the account: not published; perhaps published (no answer said
+    whether the relay took it); or published. A published identity stays on the account,
+    which can then hold no other inbox as it is: ask the relay's operator for a new one.
+  - **An inbox, or none.** `config.json` is what makes the folder an inbox, and it is
+    the last thing made, for a new account too. It is written and synced under a name of
+    this run's own beside it (`config.json.new-` and 32 random hexadecimal digits, made
+    new), and then given its name in one step, by a hard link, which is refused if a
+    `config.json` is there. So the name never shows an unfinished file and never
+    replaces one, and nothing that was in the folder already is replaced or removed,
+    whatever it is called. Until that step the folder is not an inbox, whatever else is
+    in it, and every command says so; after it, nothing of this `init` is undone. The
+    folder must be on a file system that can hard-link a file, as every usual Linux and
+    macOS disk can.
+  - **If `init` is cut off at that very step** (the machine stops between its two
+    halves), `config.json` can be left with a second name, the staging name of that run.
+    The inbox was made, but the next command refuses the folder, because a file in it
+    has another name, and names it. Put it right by removing only that leftover name:
+    the `config.json.new-...` file that is the same file as `config.json` (`ls -li`
+    shows the same number before both). `config.json` and the inbox's device stay as
+    they are. The program does not remove it by itself, and its check for second names
+    makes no exception for it.
+  - **What this cannot promise.** These checks cannot stop another app from setting up
+    the same account at the very same moment: the account must be used by the inbox
+    alone. The program does not claim that it can never overwrite an identity on a
+    server that accepts a second one.
+  - **Tested so far** against the project's pinned relay only. It has not been run
+    against Synapse or another Matrix server yet.
 - `init` creates the account on the local relay, the Matrix crypto store with
   passphrase-protected values, and the
   agent's identity, and writes `config.json` (relay, user ID, device ID: nothing secret)
@@ -115,6 +195,27 @@ agent-inbox bridge --socket <dir>/inbox.sock --owner-uid <n>  # for an AI agent 
     they first ask for the line to paste ("Paste the invite, then press Enter:"), and
     only then for the secrets. A file or input over 16 KiB, or one that is not one JSON
     object of the expected kind, is refused.
+- Pairing, by text pasted in a chat (Decision 011, A): the same invite and acceptance,
+  as a block of letters and digits that chat apps leave alone, instead of a file.
+  - `pair invite --text` prints a block from the line `AIP1-INVITE` to the line
+    `AIP1-END`, and its code. Paste the whole block into your chat with the other person;
+    read them the code on a call, never in the chat.
+  - The other person runs `pair accept --text` and pastes the block when asked. It is read
+    by the terminal's own paste marks (bracketed paste, which the program turns on from
+    the moment it asks for the block until the code's question is answered): it must
+    arrive as one paste, and be exactly one block. A line break or a
+    space a chat app added inside it is fine, but any other text in the paste, or a second
+    block, refuses it; so does a block that was typed, or a terminal that does not mark
+    pastes (macOS Terminal, iTerm2 and most Linux terminals do), since there a paste
+    cannot be told from typing. Then the code is compared exactly as for a file, and the
+    answer to `[y/N]` must be typed, as one line ended with Return: an answer that is
+    itself pasted, that ends without Return (Ctrl-D, or the input closing), or that is
+    longer than an answer is refused, and nothing is done. The acceptance is printed as a block (`AIP1-ACCEPTANCE`), with its
+    code, to paste back the same way.
+  - The inviter runs `pair confirm --text` and pastes that block.
+  - The block holds the same bytes a file would, so its code is the file's. `--text` is
+    for a person at a terminal: not with `--json` or `--non-interactive`, and not with a
+    file in or `--out`.
 - `status` says where the inbox is, whether its relay answers, and lists its pairings
   with each one's peer and state (with the agent's reason for a suspended one):
 
@@ -169,6 +270,16 @@ agent-inbox bridge --socket <dir>/inbox.sock --owner-uid <n>  # for an AI agent 
     `facts.json.bak`.
   - Nothing is sent. A change takes effect when `run` next starts.
 
+**Contact names** (Decision 015). In the session, each contact has the name you gave it when you
+accepted or confirmed the pairing: `ask sam …`, `revoke sam`, and every line that names a
+pairing shows it. The name is yours alone: it is kept in your inbox's `state.json`, never
+sent, and never proves who a message comes from (that is the pairing's pin). A name is 1 to 32
+lowercase letters, digits and `-`, starts with a letter, is not `pairing-` followed by digits,
+and no two contacts share one. A pairing made before names existed has none: it is shown by its
+pairing ID (`pairing-0001`), which still works wherever a contact is asked for; give it a name
+with `rename pairing-0001 sam`. If a name cannot be saved, the inbox stops (as for any failed write of its state): quit, open it again, and give the name then. When the inbox opens it lists its contacts by name, or says
+there are none yet.
+
 Inside `run`, type `help`. The commands are:
 
 | Command | What it does |
@@ -178,13 +289,19 @@ Inside `run`, type `help`. The commands are:
 | `approve <n> [<revision>]` | Approves exactly the revision you were shown in full with `show`. Without the revision, it names the one shown and asks: `Approve reply 1, revision 2, as shown above? [y/N]`; only `y` or `yes` approves, and anything else (or an empty line) decides nothing. That answer is taken from your terminal only. A revision that was only listed, or that an edit produced and you have not shown yet, cannot be decided: show it first. If the reply changed since, nothing is approved. |
 | `refuse <n> [<revision>]` | Declines it, under the same rule and with the same question when the revision is left out; the peer gets the uniform refusal. |
 | `edit <n> <statement>` | Changes the text of one statement; the new text is asked for on the next line. This makes a new revision and voids earlier approvals and earlier displays. |
-| `ask <peer> <type> <project> [minutes]` | Sends a question; its text is asked for on the next line. Valid for 60 minutes unless you say otherwise (at most seven days). At most 64 questions can be open at once. |
-| `rules`, `peers` | Lists the rules and the pairings. |
-| `revoke <peer>` | Revokes a pairing at once, on your side: from then on nothing more is handed over for it or accepted from it. It cannot take back a reply already handed over to encryption before it. The other owner's agent is not told and still lists the pairing as active. |
-| `retire <peer>` | Retires a revoked pairing: it leaves the list together with the replay record it kept, and its room is remembered so that it is never used again. This frees replay capacity (see Limits). It cannot be undone, and only a revoked pairing can be retired. |
-| `grant <peer> <minutes> <asks> <template>[,<template>...]` | Lets your AI agent ask that peer with these templates (see "An AI agent asking through the inbox"). The purpose is asked for next, then everything the grant allows is shown, and only `yes` makes it. At most 24 hours and 50 asks. |
+| `ask <contact> <question>` | Sends a question: everything after the contact is the question (enclosing quotes are dropped); with nothing after the contact, it is asked for on the next line. It is sent as `fact.lookup` in the project `general` (Decision 015): `--project <name>`, `--type <type>` and `--minutes <n>` change that, for those who keep several projects or types. Valid for 60 minutes unless you say otherwise (at most seven days). At most 64 questions can be open at once. |
+| `rules`, `peers` | Lists the rules and the pairings: each pairing's ID, then your name for the contact (or `no name yet`), its account and its state. |
+| `rename <contact> <name>` | Changes your name for a contact (the contact given by its name or its pairing ID). Only the name changes: no rule, grant or decision. |
+| `fact add` | Adds a fact your inbox may answer from (Decision 015), one question at a time: the fact in one line, where it comes from (a short source label, sent with every answer), the date of that source, whether you checked the fact against it, then what an answer would send, and `Save this fact? [y/N]`. It may answer `fact.lookup` questions in the project `general` (with --project and a name, for another). The session writes it to `facts.json` itself, as `fact add` beside a stopped inbox does, and uses it at once. It changes no one's permission. If a rule already answers that project automatically, the fact is not saved: it would go out without asking you. Every question is shown in full before its answer counts. |
+| `allow <contact>` | Lets that contact receive answers from your facts (in `general`, or `--project <name>`), after `Allow this? [y/N]`. Each reply waits for you: you see the exact reply before it is sent (a rule with the decision `needsApproval`). Written to `rules.json` by the session, in place of any rule for the same contact, type and project, and used at once. |
+| `revoke <contact>` | Revokes a pairing at once, on your side: from then on nothing more is handed over for it or accepted from it. It cannot take back a reply already handed over to encryption before it. The other owner's agent is not told and still lists the pairing as active. |
+| `retire <contact>` | Retires a revoked pairing: it leaves the list together with the replay record it kept, and its room is remembered so that it is never used again. This frees replay capacity (see Limits). It cannot be undone, and only a revoked pairing can be retired. |
+| `grant <contact> <minutes> <asks> <template>[,<template>...]` | Lets your AI agent ask that peer with these templates (see "An AI agent asking through the inbox"). The purpose is asked for next, then everything the grant allows is shown, and only `yes` makes it. At most 24 hours and 50 asks. |
 | `grants`, `ungrant <grant>` | Lists your agent's grants; ends one at once. Ending a grant says exactly how many of its questions are already encrypted and may still be delivered, until when, and that revoking the pairing stops them. |
-| `quit` | Stops, and says so on the terminal ("agent-inbox stopped."). Held replies are destroyed (see Limits). |
+| `invite` | Adds a contact (Decision 015): prints a block to send them in any chat, and the code to read them on a call. The invite is valid for 30 minutes. |
+| `accept` | Takes an invite's block, pasted at this terminal and read as `pair accept --text` reads it: by the terminal's paste marks, as one paste holding exactly one block (anything pasted with it, a `y` included, refuses it; so does a block that was typed, or a terminal that does not mark pastes). Then its code is shown with `Is it the same, every digit? [y/N]`, the terminal still marking pastes, and only once that question was written in full is an answer read: only `y` or `yes`, typed and ended with Return, accepts; a pasted answer, an answer ended by Ctrl-D or a longer line is refused. Then it asks `What do you call this contact?`: your own name for them (see Contact names below), asked again until it is one the inbox can take; Return alone stops, with nothing done. It then prints the acceptance's block and its second code. When the other side's inbox joins the pairing (after its owner compared the second code and confirmed), your inbox says so once: `* sam's inbox joined the pairing. You are paired with sam.` It says what it saw, the other account joining; it is not proof of anything, and nothing is decided by it. A pairing suspended in the meantime (for example because a third account appeared in it) gets no such line. Without this inbox's own terminal (machine input, or no controlling terminal), it is refused. |
+| `confirm` | Takes the acceptance's block the same way, with its second code and the same question; only `y` or `yes` pairs., after which it asks for the contact's name the same way. |
+| `quit` | Stops, and says so on the terminal ("agent-inbox stopped."), then prints the one line that opens it again: the program by its full path, with `--dir` and the folder unless it is `~/agent-inbox`. Held replies are destroyed (see Limits). |
 
 The `<n>` of `show`, `approve`, `refuse` and `edit` is the number in the latest `held`
 listing: after a new alert, type `held` again before using it.
@@ -549,6 +666,7 @@ program's `--help --json` gives it as `usage`.
 | registration-closed | the relay does not let the program create an account now (ask its operator for an invitation) |
 | invitation-refused | the relay did not accept the invitation (it may be used, expired or revoked) |
 | relay-access-refused | the relay refused this address (it may not be open to it yet) |
+| account-in-use | the existing account is not one made for this inbox alone (another device, an identity, or an unclear answer) |
 | store-passphrase-wrong | the passphrase does not open the inbox's store |
 | secret-missing | a secret was not given, or was empty |
 | store-in-use | another process has the inbox open |
@@ -615,10 +733,12 @@ operator gives it to you; it is single-use and expires.
   `--json` answer or an error.
 - A relay that registers no one now (`registration-closed`) or refuses your address
   (`relay-access-refused`) is said to be so; opening public sign-up on a relay is never
-  the way around it. A refusal of your address is an HTTP 403 to the relay's versions
-  question, whatever comes with it: the relay's own answer, or, from a front before the
-  relay that does not serve your address, no body at all or a page. Nothing of such a
-  body is kept or shown.
+  the way around it. The first names the two ways forward: an invitation from the relay's
+  operator, or an account its operator made for this inbox (`init --existing-account`,
+  above). A refusal of your address is an HTTP 403 to the relay's versions question,
+  whatever comes with it: the relay's own answer, or, from a front before the relay that
+  does not serve your address, no body at all or a page. Nothing of such a body is kept
+  or shown.
 
 ## The local relay
 
