@@ -159,28 +159,28 @@ install forms to send.
 
 ### Message 3: install (the form for their computer)
 
-For a Mac:
-
 ````
-Paste this one line into Terminal, all of it, then press Return. It is long and may wrap on
-your screen; it is still one line.
+Paste this one line into Terminal, all of it, then press Return. It is long and wraps on your
+screen; it is still one line.
 
-  d=$(mktemp -d) && curl -q --proto =https --proto-redir =https -fsSL https://agentinboxprotocol.com/install-<tag> -o "$d/i" && echo "<the installer's SHA-256>  $d/i" | shasum -a 256 -c - && sh "$d/i" && export PATH="$HOME/aip:$PATH"
+  <the release's install line for this person's computer, exactly as scripts/install-compose.py printed it>
 
 It prints a few lines. It worked if it says "Installed." and then shows two more things: what
 to type next in this window (agent-inbox setup), and one line that opens your inbox another day.
-If it ends any other way, don't run it again: reply only "message 3 stopped".
+If it ends any other way, don't run it again. If the last line ends with a word in square
+brackets, send only that word and "message 3"; otherwise reply only "message 3 stopped".
 Reply: installed
 
 The same line is in the release's notes; this message is where you should take it from.
 Your next private message contains a single-use relay invitation. Don't forward it or post it.
 ````
 
-For Linux: the same message, with `sha256sum -c -` in place of `shasum -a 256 -c -`.
-
-The operator fills `<tag>` and the installer's SHA-256 for the release, as Decision 016 says:
-this message is the authenticated channel the checksum comes through. The launch check matters
-most here: the line has `--`, `=`, quotes and `$`, which a chat app can change.
+The line is not written here on purpose: it is composed for each release, in a Mac form and a
+Linux form, by `scripts/install-compose.py` (Decision 016), which pins the installer's SHA-256
+in it. The operator pastes that output unchanged; this message is the authenticated channel the
+checksum comes through. If the installer does not download or does not match, the person sees
+one line ending `[installer]` and nothing is run. The launch check matters most here: the line
+has quotes, `$`, `=` and `--`, which a chat app can change.
 
 ### Message 4: the relay invitation (only after gate 9)
 
