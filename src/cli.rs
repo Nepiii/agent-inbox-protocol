@@ -707,7 +707,7 @@ impl Secret {
     fn prompt(self) -> &'static str {
         match self {
             Self::StorePassphrase => "Passphrase for your inbox's keys: ",
-            Self::AccountPassword => "Relay account password: ",
+            Self::AccountPassword => "Password for your relay account (not shown): ",
             Self::RegistrationToken => "Invitation from the relay's operator (not shown): ",
         }
     }
@@ -2891,7 +2891,7 @@ pub async fn setup_questions(
     for _ in 0..SETUP_TRIES {
         let typed = io
             .ask(&format!(
-                "Relay address: https://… for a relay with a certificate, or your local relay's or tunnel's http://127.0.0.1 address [{default}] "
+                "Relay address (the address you were given; Return alone for a relay on this computer, {default}): "
             ))
             .map_err(stopped)?;
         let typed = match typed.trim() {
@@ -3809,7 +3809,7 @@ async fn run_with_extras<R: AsyncBufRead + Unpin, W: Write + Clone + 'static>(
             bad.reason
         );
     }
-    let _ = writeln!(output, "Type: help");
+    let _ = writeln!(output, "Type help for all the commands.");
 
     let mut owner = Owner::new(
         rules,
@@ -4027,6 +4027,11 @@ pub struct Terminal<R, W> {
     asked_text: std::collections::BTreeMap<String, String>,
     /// The next `Done` answers an `ask`, whose own lines follow: it is not printed.
     quiet_done: bool,
+    /// `inbox> ` is shown when the inbox waits for a command (Decision 015): on the
+    /// owner's own terminal only.
+    prompt: bool,
+    /// The prompt is already on the screen for this wait.
+    prompted: bool,
 }
 
 enum Waiting {
@@ -4236,7 +4241,7 @@ pub const RUN_COMMANDS: &[RunCommand] = &[
         name: "quit",
         args: &[],
         machine: false,
-        about: "stop (held replies are destroyed)",
+        about: "close the inbox (your contacts, facts and permissions stay; replies waiting for you are dropped)",
     },
 ];
 
@@ -4327,6 +4332,8 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
             pending: std::collections::VecDeque::new(),
             asked_text: std::collections::BTreeMap::new(),
             quiet_done: false,
+            prompt: false,
+            prompted: false,
         }
     }
 
@@ -5000,6 +5007,8 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
     /// reader that never reads past the line it returns.
     pub fn with_paste_terminal(mut self, fd: std::os::fd::RawFd) -> Self {
         self.paste_terminal = Some(fd);
+        // The owner's own terminal: the inbox shows its prompt there.
+        self.prompt = true;
         self
     }
 
@@ -5027,7 +5036,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                 return;
             }
         };
-        if !self.said("Paste the block you were sent (Ctrl-D to stop):") {
+        if !self.said("Paste the block you were sent:") {
             return;
         }
         self.pairing_cancel = terminal.canceller();
@@ -5062,6 +5071,9 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
         };
         if !parsed {
             self.say(format!("That is not an {}. Nothing was done.", kind.word()));
+            return;
+        }
+        if !self.said("Block received.") {
             return;
         }
         let code = crate::pairfile::code(kind, &bytes);
@@ -5324,7 +5336,9 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                 ));
             }
             Outcome::Confirmed(pairing_id, name) => match name {
-                Some(name) => self.say(format!("Paired with {name}.")),
+                Some(name) => self.say(format!(
+                    "Paired with {name}. They have no permission to receive an answer yet.\nTo let {name} get answers from you:  fact add  then  allow {name}\nTo ask {name} something:  ask {name} your question"
+                )),
                 None => self.say(format!(
                     "Paired as {pairing_id}, but your name for this contact could not be saved and the inbox has stopped. Quit, open the inbox again and type: rename {pairing_id} <name>"
                 )),
@@ -5454,16 +5468,12 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                     self.say("No pairings.");
                 }
                 for peer in peers {
+                    let id = inert(&peer.pairing_id);
                     let name = match &peer.name {
-                        Some(name) => name.clone(),
-                        None => format!("no name yet (rename {} <name>)", inert(&peer.pairing_id)),
+                        Some(name) => format!("{name}: {id}"),
+                        None => format!("{id} (no name yet: rename {id} <name>)"),
                     };
-                    self.say(format!(
-                        "{}: {name}, {} ({})",
-                        inert(&peer.pairing_id),
-                        inert(&peer.user_id),
-                        peer.state
-                    ));
+                    self.say(format!("{name}, {} ({})", inert(&peer.user_id), peer.state));
                 }
             }
             Outcome::Released(released) => self.say(outcome_word(released)),
@@ -5889,6 +5899,11 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
                 }
                 continue;
             }
+            // The prompt, once for each wait for a command (not inside a question).
+            if self.prompt && !self.prompted && self.waiting.is_none() {
+                self.prompted =
+                    write!(self.out, "inbox> ").is_ok() && self.out.flush().is_ok();
+            }
             // `next_line` may be dropped and called again without losing input.
             let got = {
                 let (lines, machine, stop) = (&mut self.lines, &mut self.machine, &mut self.stop);
@@ -5917,6 +5932,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
                 // The owner's input ended: so does the loop, as before.
                 Got::Owner(None) => return None,
                 Got::Owner(Some(line)) => {
+                    self.prompted = false;
                     if let Some(command) = self.read(&line) {
                         self.reply_to_machine = false;
                         return Some(command);
@@ -6061,7 +6077,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
     fn joined(&mut self, pairing_id: &str) {
         let who = self.who(pairing_id);
         self.say(format!(
-            "* {who}'s inbox joined the pairing. You are paired with {who}."
+            "* {who}'s inbox joined the pairing. You are paired with {who}. They have no permission to receive an answer yet.\n  To ask {who} something:  ask {who} your question"
         ));
     }
 
