@@ -9,7 +9,9 @@
 #    build, Linux x86_64 only). Anything else stops before any download.
 # 2. The destination, ~/aip, must not exist (checked here for a clear message; the program's
 #    own exclusive publish is the check that counts).
-# 3. A private staging folder of its own (mktemp -d, 700), removed when it ends, whatever
+# 3. A private staging folder of its own (mktemp -d, 700, any ACL removed on macOS), checked to
+#    be owned by the person, exactly drwx------, in a parent no other account can rename it in
+#    (not writable by group or others, or sticky), and removed when it ends, whatever
 #    happens. Nothing else is written or removed.
 # 4. The archive is downloaded over HTTPS only, redirects included (curl -q: no .curlrc).
 # 5. Its SHA-256 must equal the one pinned below for this release and platform.
@@ -121,6 +123,23 @@ fi
 
 stage=$(mktemp -d) || stop staging "Could not make a private folder to download into."
 chmod 700 "$stage" || stop staging "Could not make the download folder private."
+if [ "$system" = Darwin ]; then
+    chmod -N "$stage" || stop staging "Could not remove access-control entries from the download folder."
+fi
+# private_folder <path>: owned by this user, exactly drwx------ (no ACL marker; a macOS '@' for
+# extended attributes grants no access), and its parent not open to others unless sticky.
+private_folder() {
+    me=$(id -u)
+    # shellcheck disable=SC2012
+    set -- "$1" "$(ls -ldn "$1" | cut -d ' ' -f 1)" "$(ls -ldn "$1" | tr -s ' ' | cut -d ' ' -f 3)" \
+        "$(ls -ldn "$(dirname "$1")" | cut -d ' ' -f 1)"
+    case "$2" in drwx------ | drwx------@) ;; *) return 1 ;; esac
+    [ "$3" = "$me" ] || return 1
+    case "$4" in
+        ?????w* | ????????w*) case "$4" in ?????????[tT]*) ;; *) return 1 ;; esac ;;
+    esac
+}
+private_folder "$stage" || stop staging "The download folder is not private to you, or its parent is open to others; set TMPDIR to a folder only you can write to."
 
 name="agent-inbox-$TAG-$platform.tar"
 archive="$stage/$name"
@@ -194,6 +213,13 @@ fi
 if ! chmod 700 "$staged/agent-inbox" || ! chmod 600 "$staged/THIRD-PARTY-NOTICES"; then
     stop staging "Could not set the staged files' modes."
 fi
+# The two members against their pins before anything from them runs (self-install checks the
+# bytes it copies again).
+if [ "$(sha256 "$staged/agent-inbox" | cut -d ' ' -f 1)" != "$program_sha" ] \
+    || [ "$(sha256 "$staged/THIRD-PARTY-NOTICES" | cut -d ' ' -f 1)" != "$notices_sha" ]; then
+    stop member-digest "An extracted file does not match the SHA-256 this installer pins for it."
+fi
+private_folder "$stage" || stop staging "The download folder changed while installing."
 printf '%s\n' "$checked"
 
 errors="$stage/self-install.err"

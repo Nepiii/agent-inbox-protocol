@@ -42,7 +42,7 @@ CASES = []
 # The only system tools the installer (and the pasted command) may use: the tests' PATH holds
 # links to these and to the fakes, nothing else, so a call to git, python3 or the machine's own
 # gh fails. shasum is optional (Linux may lack it; a Mac has it).
-TOOLS = ("sh", "id", "mktemp", "chmod", "cut", "tar", "sort", "ls", "mkdir", "rm", "tail", "sed", "sha256sum",
+TOOLS = ("sh", "id", "tr", "mktemp", "chmod", "cut", "tar", "sort", "ls", "mkdir", "rm", "tail", "sed", "sha256sum",
          "shasum", "cp", "dirname", "cat")
 
 
@@ -128,6 +128,9 @@ class Case:
                 raise AssertionError(f"this machine lacks {tool}")
             if real is not None:
                 (self.sys / tool).symlink_to(real)
+        # chmod -N exists only on macOS: the fake accepts it (and logs it), the rest is the real chmod.
+        write_exec(self.bin / "chmod", "#!/bin/sh\nif [ \"$1\" = -N ]; then echo \"$2\" >> \"%s\"; exit 0; fi\n"
+                   "exec %s \"$@\"\n" % (self.root / "acl.log", shutil.which("chmod")))
         system, machine = PLATFORMS[platform]
         write_exec(self.bin / "uname", f"#!/bin/sh\ncase \"$1\" in -s) echo {system};; -m) echo {machine};; esac\n")
 
@@ -236,6 +239,7 @@ class Installs(unittest.TestCase):
             r = c.run()
             self.assertEqual(r.returncode, 0, r.stderr)
             self.assertEqual(r.stdout.splitlines()[0], f"Agent Inbox 9.8.7 for {label}")
+            self.assertEqual((c.root / "acl.log").exists(), platform == "macos-arm64")
         c = Case("linux-x86_64-musl")
         r = c.run("--musl")
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -346,6 +350,30 @@ class Refuses(unittest.TestCase):
         line = self.refused(Case(), "github-cli-too-old", gh="other", gh_version="dev", env_extra={"GH_PROBE": "1"})
         self.assertIn("could not be confirmed as 2.49 or later", line)
 
+    def test_a_wrong_member_pin_never_runs_the_program(self):
+        for pin in ("SHA256_LINUX_X86_64_PROGRAM", "SHA256_LINUX_X86_64_NOTICES"):
+            with self.subTest(pin=pin):
+                self.refused(Case(pins={pin: "ab" * 32}), "member-digest", ran=False)
+
+    def test_a_temporary_folder_others_can_write_to(self):
+        c = Case()
+        open_tmp = c.root / "open"
+        open_tmp.mkdir()
+        open_tmp.chmod(0o777)
+        r = c.run(env_extra={"TMPDIR": str(open_tmp)})
+        self.assertEqual(r.returncode, 1)
+        self.assertTrue(r.stderr.rstrip().endswith("[staging]"), r.stderr)
+        self.assertFalse(c.ran_program())
+        self.assertFalse(c.log.exists())
+
+    def test_a_sticky_shared_temporary_folder_is_fine(self):
+        c = Case()
+        sticky = c.root / "sticky"
+        sticky.mkdir()
+        sticky.chmod(0o1777)
+        r = c.run(env_extra={"TMPDIR": str(sticky)})
+        self.assertEqual(r.returncode, 0, r.stderr)
+
     def test_the_programs_own_refusal_is_passed_on(self):
         c = Case()
         line = self.refused(c, "parent-unsafe", self_install="bracket", ran=True)
@@ -427,6 +455,9 @@ class Composes(unittest.TestCase):
         mac = [line for line in lines if line.startswith("command Mac: ")]
         self.assertEqual(len(mac), 1)
         self.assertIn(f"printf '%s  i\\n' {installer} | shasum -a 256 -c -", mac[0])
+        self.assertIn('chmod -N "$d" && cd "$d"', mac[0])
+        linux = [line for line in lines if line.startswith("command Linux: ")][0]
+        self.assertNotIn("chmod -N", linux)
         self.assertIn(f"https://agentinboxprotocol.com/install-{TAG} ", mac[0])
 
     def test_wellformed_raw_archives_pass(self):
