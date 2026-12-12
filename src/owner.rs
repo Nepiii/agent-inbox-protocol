@@ -1719,6 +1719,20 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
                 }
             }
             Command::AddFact(fact) => {
+                // A fact added here must never go out without the owner because of a rule
+                // made before it (the consent of an automatic rule is bound to the facts
+                // it was given for): with an automatic rule that would reach it, nothing
+                // is written (Decision 015, 2b; the automatic step is 2c's).
+                if self.rules.rules().iter().any(|r| {
+                    r.decision == crate::inbox::Decision::Auto
+                        && r.project == fact.project
+                        && fact.answers.contains(&r.request_type)
+                }) {
+                    return Outcome::Failed(format!(
+                        "a rule answers questions about the project {} automatically, so this fact could be sent without asking you; nothing was saved",
+                        fact.project
+                    ));
+                }
                 let Some(files) = self.files.as_mut() else {
                     return Outcome::Failed("this inbox cannot add facts here".into());
                 };

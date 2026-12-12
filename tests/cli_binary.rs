@@ -2276,6 +2276,26 @@ fn two_sessions_pair_by_pasted_blocks_and_ask() {
 
     // Decision 015, 4: Bob adds a fact and allows Alice inside his open inbox, with no
     // request type or project asked; Alice asks in one line; Bob reviews the exact reply.
+    // A fact for a project an automatic rule already answers (Bob's example rules) is
+    // refused before anything is written: it would go out without asking him.
+    b.type_line("fact add --project example-garden-app");
+    bt = b.wait_for(bt, "The fact, in one line:").1;
+    b.type_line("The seed order was paid on 2029-11-02.");
+    bt = b.wait_for(bt, "Source:").1;
+    b.type_line("bank statement");
+    bt = b.wait_for(bt, "The date of that source").1;
+    b.type_line("2029-11-02");
+    bt = b.wait_for(bt, "[y/N]").1;
+    b.type_line("y");
+    bt = b.wait_for(bt, "about the project example-garden-app:").1;
+    b.type_line("y");
+    bt = b
+        .wait_for(
+            bt,
+            "answers questions about the project example-garden-app automatically",
+        )
+        .1;
+    // The same steps for the project general, which no automatic rule reaches: saved.
     b.type_line("fact add");
     bt = b.wait_for(bt, "The fact, in one line:").1;
     b.type_line("The seed order is due on 2030-03-01.");

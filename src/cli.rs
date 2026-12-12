@@ -4393,7 +4393,9 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                     self.say("Nothing was saved.");
                     return None;
                 }
-                self.say("Where does it come from? A short label, like \"order email\". It is sent with every answer.\nSource:");
+                if !self.said("Where does it come from? A short label, like \"order email\". It is sent with every answer.\nSource:") {
+                    return None;
+                }
                 self.waiting = Some(Waiting::FactSource {
                     project,
                     statement: statement.to_owned(),
@@ -4406,7 +4408,9 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                     self.say("Nothing was saved.");
                     return None;
                 }
-                self.say("The date of that source (year-month-day, like 2029-12-01):");
+                if !self.said("The date of that source (year-month-day, like 2029-12-01):") {
+                    return None;
+                }
                 self.waiting = Some(Waiting::FactDate {
                     project,
                     statement,
@@ -4420,7 +4424,9 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                 source,
             }) => {
                 let Some(recorded_at) = crate::guided::parse_date(line.trim()) else {
-                    self.say("Answer with a date such as 2029-12-01:");
+                    if !self.said("Answer with a date such as 2029-12-01:") {
+                        return None;
+                    }
                     self.waiting = Some(Waiting::FactDate {
                         project,
                         statement,
@@ -4428,7 +4434,9 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                     });
                     return None;
                 };
-                self.say("Have you checked the fact against that source? [y/N]");
+                if !self.said("Have you checked the fact against that source? [y/N]") {
+                    return None;
+                }
                 self.waiting = Some(Waiting::FactChecked {
                     fact: Box::new(crate::inbox::Fact {
                         id: String::new(),
@@ -4454,11 +4462,15 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                     u8::from(at.month()),
                     at.day()
                 );
-                self.say(format!(
-                    "This is what an answer would send:\n   {}\n   source {}, recorded {date}\nSave this fact? [y/N]",
+                // Only a preview shown in full arms the save (as for a reply's approval).
+                if !self.said(format!(
+                    "This is what an answer would send, about the project {}:\n   {}\n   source {}, recorded {date}\nSave this fact? [y/N]",
+                    inert(&fact.project),
                     inert(&fact.statement),
                     inert(&fact.provenance.source)
-                ));
+                )) {
+                    return None;
+                }
                 self.waiting = Some(Waiting::FactSave { fact });
                 return None;
             }
@@ -4574,7 +4586,9 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                         return None;
                     }
                 };
-                self.say("The fact, in one line:");
+                if !self.said("The fact, in one line:") {
+                    return None;
+                }
                 self.waiting = Some(Waiting::FactText { project });
                 None
             }
@@ -4596,9 +4610,12 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                 } else {
                     format!(" about {}", inert(&project))
                 };
-                self.say(format!(
+                // Only a question shown in full arms the yes.
+                if !self.said(format!(
                     "Let {who} receive answers from your facts{about}?\nEach reply will wait for you: you see the exact reply before it is sent.\nAllow this? [y/N]"
-                ));
+                )) {
+                    return None;
+                }
                 self.waiting = Some(Waiting::AllowConfirm(crate::inbox::Rule {
                     peer: pairing_id,
                     request_type: DEFAULT_TYPE.to_owned(),
@@ -5166,8 +5183,13 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                 ));
             }
             Outcome::FactAdded(_project) => {
-                let next = match self.contacts.iter().filter(|p| p.state != "revoked").count() {
-                    1 => self.who(&self.contacts[0].pairing_id.clone()),
+                let live: Vec<&Peer> = self
+                    .contacts
+                    .iter()
+                    .filter(|p| p.state != "revoked")
+                    .collect();
+                let next = match live.as_slice() {
+                    [only] => self.who(&only.pairing_id),
                     _ => "<contact>".to_owned(),
                 };
                 self.say(format!(
@@ -8577,6 +8599,34 @@ mod tests {
         terminal.pasted(crate::pairfile::Kind::Invite, None, Ok(invite));
         assert!(terminal.pairing.is_none());
         assert!(terminal.waiting.is_none());
+    }
+
+    /// Decision 015, 4: `allow` and `fact add` arm their yes only after their question (or
+    /// preview) was written in full: with the owner's output failing, a later `y` makes
+    /// neither a rule nor a fact.
+    #[tokio::test]
+    async fn allow_and_fact_add_ask_nothing_they_could_not_show() {
+        struct Broken;
+        impl Write for Broken {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("synthetic: the terminal is gone"))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Err(std::io::Error::other("synthetic: the terminal is gone"))
+            }
+        }
+        let input = tokio::io::BufReader::new(
+            &b"allow pairing-0001\ny\nfact add\nThe seed order is due on 2030-03-01.\norder email\n2029-12-01\ny\ny\n"[..],
+        );
+        let mut t = Terminal::new(input, Broken);
+        t.contacts = vec![Peer {
+            pairing_id: "pairing-0001".into(),
+            name: Some("bob".into()),
+            user_id: "@bob:relay.test".into(),
+            state: "active",
+        }];
+        t.contacts_known = true;
+        assert!(t.next().await.is_none(), "an action was issued");
     }
 
     /// Decision 015, 2: setup's secrets reach the session once each; a second request,
