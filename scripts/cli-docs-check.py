@@ -239,14 +239,17 @@ def check(help_, repo):
             problems.append(f"{REFERENCE}: {flag} is not documented")
 
     # The commands typed inside run: the reference's table, names and arguments.
+    real_run = {c["name"]: c["args"] for c in help_["runCommands"]}
     table = {}
     for row in re.findall(r"^\| (`[^|]+`) \|", reference, re.M):
         for cell in SPAN.findall(row):
             parts = cell.split()
-            if parts[0] in table:
-                problems.append(f"{REFERENCE}: run's '{parts[0]}' is in the table twice")
-            table[parts[0]] = parts[1:]
-    real_run = {c["name"]: c["args"] for c in help_["runCommands"]}
+            # A command named with two words (`fact add`) is matched as such.
+            width = 2 if " ".join(parts[:2]) in real_run else 1
+            name = " ".join(parts[:width])
+            if name in table:
+                problems.append(f"{REFERENCE}: run's '{name}' is in the table twice")
+            table[name] = parts[width:]
     for name, args in real_run.items():
         if name == "help":
             if not re.search(r"type `help`", reference):

@@ -3822,7 +3822,8 @@ async fn run_with_extras<R: AsyncBufRead + Unpin, W: Write + Clone + 'static>(
         agent,
         OffsetDateTime::now_utc,
         || format!("task-{}", ruma::TransactionId::new()),
-    );
+    )
+    .with_files(Box::new(SessionFiles(dir.clone())));
     // The endpoint is served only once everything else has started; it ends with `run`.
     // Off Linux and macOS there is no endpoint (#68): only `None` is possible, so the type
     // is named.
@@ -4039,6 +4040,28 @@ enum Waiting {
         kind: crate::pairfile::Kind,
         bytes: Vec<u8>,
     },
+    /// `fact add` (Decision 015): the fact's line, then its source, its date, whether it
+    /// was checked, and the yes that saves it, one question at a time.
+    FactText {
+        project: String,
+    },
+    FactSource {
+        project: String,
+        statement: String,
+    },
+    FactDate {
+        project: String,
+        statement: String,
+        source: String,
+    },
+    FactChecked {
+        fact: Box<crate::inbox::Fact>,
+    },
+    FactSave {
+        fact: Box<crate::inbox::Fact>,
+    },
+    /// `allow <contact>` asked its question; `y` or `yes` writes exactly this rule.
+    AllowConfirm(crate::inbox::Rule),
     /// `approve <n>` or `refuse <n>` asked about one shown revision; `y` or `yes`
     /// decides exactly this: the reply's stable key, that revision, that operation. The
     /// listing number is not looked up again.
@@ -4097,9 +4120,9 @@ pub const RUN_COMMANDS: &[RunCommand] = &[
     },
     RunCommand {
         name: "ask",
-        args: &["<contact>", "<type>", "<project>", "[minutes]"],
+        args: &["<contact>", "<question>"],
         machine: false,
-        about: "send a question; the text is asked for",
+        about: "send a question: ask sam When is the seed order due?",
     },
     RunCommand {
         name: "rules",
@@ -4173,6 +4196,18 @@ pub const RUN_COMMANDS: &[RunCommand] = &[
         about: "paste the block your contact sent back, and compare its code",
     },
     RunCommand {
+        name: "fact add",
+        args: &[],
+        machine: false,
+        about: "add a fact your inbox may answer from (asked one question at a time)",
+    },
+    RunCommand {
+        name: "allow",
+        args: &["<contact>"],
+        machine: false,
+        about: "let a contact receive answers from your facts; each reply waits for you",
+    },
+    RunCommand {
         name: "rename",
         args: &["<contact>", "<name>"],
         machine: false,
@@ -4192,6 +4227,37 @@ fn capital(text: &str) -> String {
     match chars.next() {
         Some(first) => first.to_uppercase().chain(chars).collect(),
         None => String::new(),
+    }
+}
+
+/// The session's own writes of `facts.json` and `rules.json` (Decision 015): the running
+/// inbox holds the lock, and writes as `fact add` and `rule add` write.
+struct SessionFiles(PathBuf);
+
+impl crate::owner::LocalFiles for SessionFiles {
+    fn add_fact(&mut self, fact: crate::inbox::Fact) -> Result<crate::inbox::ValidFact, String> {
+        crate::guided::session_add_fact(&self.0, fact).map_err(|Failure(why, ..)| why)
+    }
+
+    fn set_rule(&mut self, rule: crate::inbox::Rule) -> Result<(), String> {
+        crate::guided::session_set_rule(&self.0, rule).map_err(|Failure(why, ..)| why)
+    }
+}
+
+/// The request type of the guided path (Decision 015, 4): a person never types or reads one.
+pub const DEFAULT_TYPE: &str = "fact.lookup";
+/// The project of the guided path, on both sides, unless a person names one.
+pub const DEFAULT_PROJECT: &str = "general";
+
+/// `--project <name>` among a command's words, or the default project; `Err` for any
+/// other word, or a project longer than a peer accepts.
+fn project_option(words: &[&str]) -> Result<String, ()> {
+    match words {
+        [] => Ok(DEFAULT_PROJECT.to_owned()),
+        ["--project", project] if project.len() <= crate::envelope::MAX_PROJECT_BYTES => {
+            Ok((*project).to_owned())
+        }
+        _ => Err(()),
     }
 }
 
@@ -4289,34 +4355,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                 project,
                 minutes,
             }) => {
-                // A peer refuses a longer question (spec 5.1): say so instead of sending it.
-                if crate::envelope::chars_up_to(line, crate::envelope::MAX_TEXT_CHARS)
-                    > crate::envelope::MAX_TEXT_CHARS
-                {
-                    self.say("A question is at most 4000 characters. Nothing was sent.");
-                    return None;
-                }
-                let now = OffsetDateTime::now_utc().replace_nanosecond(0).ok()?;
-                let stamp = |t: OffsetDateTime| t.format(&Rfc3339).unwrap_or_default();
-                // "Asked as" is printed once the request is committed (`committed`), not
-                // here: until then it may still turn out not to be sent.
-                let id = format!("req-{}", ruma::TransactionId::new());
-                let message = json!({
-                    "messageId": id,
-                    "role": "ROLE_USER",
-                    "parts": [{ "text": line }],
-                    "extensions": [REQUEST_EXT],
-                    "metadata": { REQUEST_EXT: {
-                        "type": request_type,
-                        "project": project,
-                        "createdAt": stamp(now),
-                        "expiresAt": stamp(now + time::Duration::minutes(minutes)),
-                    }},
-                });
-                return Some(Command::Ask {
-                    pairing_id,
-                    message,
-                });
+                return self.question(pairing_id, &request_type, &project, minutes, line);
             }
             Some(Waiting::PairName { kind, bytes }) => {
                 let name = line.trim();
@@ -4347,6 +4386,107 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                     crate::pairfile::Kind::Acceptance => crate::pairfile::parse_acceptance(&bytes)
                         .map(|acceptance| Command::Confirm(Box::new(acceptance), name.to_owned())),
                 };
+            }
+            Some(Waiting::FactText { project }) => {
+                let statement = line.trim();
+                if statement.is_empty() {
+                    self.say("Nothing was saved.");
+                    return None;
+                }
+                if !self.said("Where does it come from? A short label, like \"order email\". It is sent with every answer.\nSource:") {
+                    return None;
+                }
+                self.waiting = Some(Waiting::FactSource {
+                    project,
+                    statement: statement.to_owned(),
+                });
+                return None;
+            }
+            Some(Waiting::FactSource { project, statement }) => {
+                let source = line.trim();
+                if source.is_empty() {
+                    self.say("Nothing was saved.");
+                    return None;
+                }
+                if !self.said("The date of that source (year-month-day, like 2029-12-01):") {
+                    return None;
+                }
+                self.waiting = Some(Waiting::FactDate {
+                    project,
+                    statement,
+                    source: source.to_owned(),
+                });
+                return None;
+            }
+            Some(Waiting::FactDate {
+                project,
+                statement,
+                source,
+            }) => {
+                let Some(recorded_at) = crate::guided::parse_date(line.trim()) else {
+                    if !self.said("Answer with a date such as 2029-12-01:") {
+                        return None;
+                    }
+                    self.waiting = Some(Waiting::FactDate {
+                        project,
+                        statement,
+                        source,
+                    });
+                    return None;
+                };
+                if !self.said("Have you checked the fact against that source? [y/N]") {
+                    return None;
+                }
+                self.waiting = Some(Waiting::FactChecked {
+                    fact: Box::new(crate::inbox::Fact {
+                        id: String::new(),
+                        project,
+                        answers: vec![DEFAULT_TYPE.to_owned()],
+                        statement,
+                        provenance: crate::inbox::Provenance {
+                            source,
+                            recorded_at,
+                        },
+                        synonyms: Vec::new(),
+                        reviewed: false,
+                    }),
+                });
+                return None;
+            }
+            Some(Waiting::FactChecked { mut fact }) => {
+                fact.reviewed = matches!(line.trim(), "y" | "yes");
+                let at = fact.provenance.recorded_at;
+                let date = format!(
+                    "{:04}-{:02}-{:02}",
+                    at.year(),
+                    u8::from(at.month()),
+                    at.day()
+                );
+                // Only a preview shown in full arms the save (as for a reply's approval).
+                if !self.said(format!(
+                    "This is what an answer would send, about the project {}:\n   {}\n   source {}, recorded {date}\nSave this fact? [y/N]",
+                    inert(&fact.project),
+                    inert(&fact.statement),
+                    inert(&fact.provenance.source)
+                )) {
+                    return None;
+                }
+                self.waiting = Some(Waiting::FactSave { fact });
+                return None;
+            }
+            Some(Waiting::FactSave { fact }) => {
+                if !matches!(line.trim(), "y" | "yes") {
+                    self.say("Nothing was saved.");
+                    return None;
+                }
+                return Some(Command::AddFact(fact));
+            }
+            Some(Waiting::AllowConfirm(rule)) => {
+                if !matches!(line.trim(), "y" | "yes") {
+                    self.say("Nothing was allowed.");
+                    return None;
+                }
+                return Some(Command::Allow(rule));
             }
             Some(Waiting::GrantPurpose(mut spec)) => {
                 spec.purpose = line.to_owned();
@@ -4398,7 +4538,11 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
         let unknown_item = "No such item in the last listing. Type: held";
         match words.as_slice() {
             [] => None,
-            [word, ..] if !RUN_COMMANDS.iter().any(|c| c.name == *word) => {
+            [word, ..]
+                if !RUN_COMMANDS
+                    .iter()
+                    .any(|c| c.name.split(' ').next() == Some(*word)) =>
+            {
                 self.say("Not a command. Type: help");
                 None
             }
@@ -4434,6 +4578,53 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                     None
                 }
             },
+            ["fact", "add", rest @ ..] => {
+                let project = match project_option(rest) {
+                    Ok(project) => project,
+                    Err(()) => {
+                        self.say("fact add   (option: --project <name>)");
+                        return None;
+                    }
+                };
+                if !self.said("The fact, in one line:") {
+                    return None;
+                }
+                self.waiting = Some(Waiting::FactText { project });
+                None
+            }
+            ["allow", peer, rest @ ..] => {
+                let Ok(project) = project_option(rest) else {
+                    self.say("allow <contact>   (option: --project <name>)");
+                    return None;
+                };
+                let pairing_id = match self.contact(peer) {
+                    Ok(pairing_id) => pairing_id,
+                    Err(why) => {
+                        self.say(format!("{why}. Nothing was allowed."));
+                        return None;
+                    }
+                };
+                let who = self.who(&pairing_id);
+                let about = if project == DEFAULT_PROJECT {
+                    String::new()
+                } else {
+                    format!(" about {}", inert(&project))
+                };
+                // Only a question shown in full arms the yes.
+                if !self.said(format!(
+                    "Let {who} receive answers from your facts{about}?\nEach reply will wait for you: you see the exact reply before it is sent.\nAllow this? [y/N]"
+                )) {
+                    return None;
+                }
+                self.waiting = Some(Waiting::AllowConfirm(crate::inbox::Rule {
+                    peer: pairing_id,
+                    request_type: DEFAULT_TYPE.to_owned(),
+                    project,
+                    decision: crate::inbox::Decision::NeedsApproval,
+                    require_reviewed: false,
+                }));
+                None
+            }
             ["rename", ..] if words.len() != 3 => {
                 self.say(
                     "rename takes a contact and one new name with no spaces: rename ana ana-ruiz",
@@ -4568,19 +4759,40 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                 self.say("New text of the statement (one line):");
                 None
             }
-            ["ask", peer, request_type, project, rest @ ..] => {
-                let minutes = match rest {
-                    [] => Some(60),
-                    [m] => m
-                        .parse::<i64>()
-                        .ok()
-                        .filter(|m| (1..=7 * 24 * 60).contains(m)),
-                    _ => None,
-                };
-                let Some(minutes) = minutes else {
-                    self.say("The validity is a number of minutes, at most seven days.");
-                    return None;
-                };
+            ["ask", peer, rest @ ..] => {
+                // Decision 015, 4: the type is fact.lookup and the project general unless
+                // named; the question follows the contact on the line, or comes on the next.
+                let usage = "ask <contact> <question>   (options: --project <name>, --type <type>, --minutes <n>)";
+                let (mut request_type, mut project, mut minutes) =
+                    (DEFAULT_TYPE.to_owned(), DEFAULT_PROJECT.to_owned(), 60_i64);
+                let mut text: Vec<&str> = Vec::new();
+                let mut words = rest.iter();
+                while let Some(word) = words.next() {
+                    match *word {
+                        "--type" | "--project" | "--minutes" => {
+                            let Some(value) = words.next() else {
+                                self.say(usage);
+                                return None;
+                            };
+                            match *word {
+                                "--type" => request_type = (*value).to_owned(),
+                                "--project" => project = (*value).to_owned(),
+                                _ => match value.parse::<i64>() {
+                                    Ok(m) if (1..=7 * 24 * 60).contains(&m) => minutes = m,
+                                    _ => {
+                                        self.say("The validity is a number of minutes, at most seven days.");
+                                        return None;
+                                    }
+                                },
+                            }
+                        }
+                        other if other.starts_with("--") && text.is_empty() => {
+                            self.say(usage);
+                            return None;
+                        }
+                        other => text.push(other),
+                    }
+                }
                 // A peer refuses a longer project (spec 5.1). The name is not repeated.
                 if project.len() > crate::envelope::MAX_PROJECT_BYTES {
                     self.say("A project name is at most 128 bytes. Nothing was asked.");
@@ -4593,10 +4805,21 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                         return None;
                     }
                 };
+                if !text.is_empty() {
+                    // The question as typed after the contact, with its words as they were
+                    // (only the spaces between them made single), without enclosing quotes.
+                    let joined = text.join(" ");
+                    let question = joined
+                        .strip_prefix('"')
+                        .and_then(|q| q.strip_suffix('"'))
+                        .unwrap_or(&joined)
+                        .to_owned();
+                    return self.question(pairing_id, &request_type, &project, minutes, &question);
+                }
                 self.waiting = Some(Waiting::Question {
                     pairing_id,
-                    request_type: (*request_type).to_owned(),
-                    project: (*project).to_owned(),
+                    request_type,
+                    project,
                     minutes,
                 });
                 self.say("Your question (one line):");
@@ -4812,6 +5035,45 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
         self.pairing = Some(PairStep::Answer(kind, bytes, task));
     }
 
+    /// The request for a question of the owner (spec 5.1 limits), or nothing if it cannot
+    /// be sent. "Asked as" is printed once it is committed (`committed`), not here: until
+    /// then it may still turn out not to be sent.
+    fn question(
+        &mut self,
+        pairing_id: String,
+        request_type: &str,
+        project: &str,
+        minutes: i64,
+        text: &str,
+    ) -> Option<Command> {
+        // A peer refuses a longer question (spec 5.1): say so instead of sending it.
+        if crate::envelope::chars_up_to(text, crate::envelope::MAX_TEXT_CHARS)
+            > crate::envelope::MAX_TEXT_CHARS
+        {
+            self.say("A question is at most 4000 characters. Nothing was sent.");
+            return None;
+        }
+        let now = OffsetDateTime::now_utc().replace_nanosecond(0).ok()?;
+        let stamp = |t: OffsetDateTime| t.format(&Rfc3339).unwrap_or_default();
+        let id = format!("req-{}", ruma::TransactionId::new());
+        let message = json!({
+            "messageId": id,
+            "role": "ROLE_USER",
+            "parts": [{ "text": text }],
+            "extensions": [REQUEST_EXT],
+            "metadata": { REQUEST_EXT: {
+                "type": request_type,
+                "project": project,
+                "createdAt": stamp(now),
+                "expiresAt": stamp(now + time::Duration::minutes(minutes)),
+            }},
+        });
+        Some(Command::Ask {
+            pairing_id,
+            message,
+        })
+    }
+
     /// How a pairing is shown: the owner's name for its contact, or its pairing ID when it
     /// has none (Decision 015, 3). A name follows the frozen grammar, so it needs no
     /// escaping; an ID is shown inert.
@@ -4836,7 +5098,10 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
         if let Some(p) = self.contacts.iter().find(|p| p.pairing_id == word) {
             return Ok(p.pairing_id.clone());
         }
-        Err(format!("No contact is called {}. Type: peers", inert(word)))
+        Err(format!(
+            "No contact is called {} (peers lists them)",
+            inert(word)
+        ))
     }
 
     /// Ends a pairing step under way at once: its read is cancelled (no more input is
@@ -4915,6 +5180,26 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                 };
                 self.say(format!(
                     "{named}. Not paired yet: one more exchange.\n\nSend {who} this block, and only this block:\n\n{block}\nThen read {who} this second code aloud, on the call:\n   {code}"
+                ));
+            }
+            Outcome::FactAdded(_project) => {
+                let live: Vec<&Peer> = self
+                    .contacts
+                    .iter()
+                    .filter(|p| p.state != "revoked")
+                    .collect();
+                let next = match live.as_slice() {
+                    [only] => self.who(&only.pairing_id),
+                    _ => "<contact>".to_owned(),
+                };
+                self.say(format!(
+                    "Saved. This did not change who can receive answers.\nNext:  allow {next}"
+                ));
+            }
+            Outcome::Allowed(rule) => {
+                let who = self.who(&rule.peer);
+                self.say(format!(
+                    "{who} may now ask you. Each reply waits for you: a line appears here when one does.\nTell {who} they can ask."
                 ));
             }
             Outcome::Confirmed(pairing_id, name) => match name {
@@ -8316,6 +8601,34 @@ mod tests {
         assert!(terminal.waiting.is_none());
     }
 
+    /// Decision 015, 4: `allow` and `fact add` arm their yes only after their question (or
+    /// preview) was written in full: with the owner's output failing, a later `y` makes
+    /// neither a rule nor a fact.
+    #[tokio::test]
+    async fn allow_and_fact_add_ask_nothing_they_could_not_show() {
+        struct Broken;
+        impl Write for Broken {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("synthetic: the terminal is gone"))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Err(std::io::Error::other("synthetic: the terminal is gone"))
+            }
+        }
+        let input = tokio::io::BufReader::new(
+            &b"allow pairing-0001\ny\nfact add\nThe seed order is due on 2030-03-01.\norder email\n2029-12-01\ny\ny\n"[..],
+        );
+        let mut t = Terminal::new(input, Broken);
+        t.contacts = vec![Peer {
+            pairing_id: "pairing-0001".into(),
+            name: Some("bob".into()),
+            user_id: "@bob:relay.test".into(),
+            state: "active",
+        }];
+        t.contacts_known = true;
+        assert!(t.next().await.is_none(), "an action was issued");
+    }
+
     /// Decision 015, 2: setup's secrets reach the session once each; a second request,
     /// or an invitation, fails closed, and nothing is asked again.
     #[test]
@@ -8704,7 +9017,7 @@ mod tests {
     #[tokio::test]
     async fn the_machine_input_reads_listings_only() {
         use tokio::io::AsyncWriteExt;
-        let denied = "approve 1 7\nrefuse 1 7\nedit 1 1\nask pairing-0001 billing.question p\nquit\n\
+        let denied = "approve 1 7\nrefuse 1 7\nedit 1 1\nask pairing-0001 --type billing.question --project p\nquit\n\
                       revoke pairing-0001\nungrant g-synthetic\ngrant pairing-0001 60 1 synthetic-template\n\
                       show 1\n{\"command\":\"approve\"}\n";
         let machine: &'static str = Box::leak(format!("{denied}held\nrules\n").into_boxed_str());
@@ -8896,12 +9209,48 @@ mod tests {
         assert_eq!(read(b"").unwrap(), "");
     }
 
+    /// Decision 015, 4: `ask <contact> <question>` sends the question on the line, as
+    /// fact.lookup in the project general unless an option names another.
+    #[tokio::test]
+    async fn a_plain_ask_has_the_question_on_the_line_and_the_fixed_defaults() {
+        let mut t = terminal(
+            "ask pairing-0001 When is the seed order due?\nask pairing-0001 --project garden-app \"Is it late?\"\nask nobody Hello\n",
+        );
+        let mut asked = Vec::new();
+        for _ in 0..2 {
+            let Some(Command::Ask {
+                pairing_id,
+                message,
+            }) = t.next().await
+            else {
+                panic!("{}", printed(&t))
+            };
+            assert_eq!(pairing_id, "pairing-0001");
+            asked.push(message);
+        }
+        let meta = |m: &Value| m["metadata"][REQUEST_EXT].clone();
+        assert_eq!(asked[0]["parts"][0]["text"], "When is the seed order due?");
+        assert_eq!(meta(&asked[0])["type"], DEFAULT_TYPE);
+        assert_eq!(meta(&asked[0])["project"], DEFAULT_PROJECT);
+        assert_eq!(asked[1]["parts"][0]["text"], "Is it late?");
+        assert_eq!(meta(&asked[1])["type"], DEFAULT_TYPE);
+        assert_eq!(meta(&asked[1])["project"], "garden-app");
+        // An unknown contact: nothing is asked, and nothing is guessed.
+        assert!(t.next().await.is_none());
+        assert!(
+            printed(&t)
+                .contains("No contact is called nobody (peers lists them). Nothing was asked."),
+            "{}",
+            printed(&t)
+        );
+    }
+
     /// `edit` and `ask` take their text on a line of its own, and that line is used as
     /// it is: it is never read as a command.
     #[tokio::test]
     async fn text_for_edit_and_ask_is_taken_from_the_next_line() {
         let mut t = terminal(
-            "held\nedit 1 1\nquit\nask pairing-0001 fact.lookup example-garden-app 30\nheld\n",
+            "held\nedit 1 1\nquit\nask pairing-0001 --type fact.lookup --project example-garden-app --minutes 30\nheld\n",
         );
         assert!(matches!(t.next().await, Some(Command::Summary)));
         t.answer(Outcome::Summary(vec![summary("req-b1")]));
@@ -8938,7 +9287,7 @@ mod tests {
         let over = "é".repeat(64) + "x";
         let at_limit = "é".repeat(64);
         let input = format!(
-            "ask pairing-0001 fact.lookup {over} 30\nask pairing-0001 fact.lookup {at_limit} 30\nq\n"
+            "ask pairing-0001 --type fact.lookup --project {over} --minutes 30\nask pairing-0001 --type fact.lookup --project {at_limit} --minutes 30\nq\n"
         );
         let mut t = terminal(Box::leak(input.into_boxed_str()));
         let Some(Command::Ask { message, .. }) = t.next().await else {
@@ -8958,7 +9307,7 @@ mod tests {
     /// and one at the limit is sent as typed, with a role and wire times a peer accepts.
     #[tokio::test]
     async fn a_question_over_the_limit_is_not_sent() {
-        let ask = "ask pairing-0001 fact.lookup example-garden-app 30";
+        let ask = "ask pairing-0001 --type fact.lookup --project example-garden-app --minutes 30";
         let over = "q".repeat(crate::envelope::MAX_TEXT_CHARS + 1);
         let at_limit = "é".repeat(crate::envelope::MAX_TEXT_CHARS);
         let input = format!("{ask}\n{over}\n{ask}\n{at_limit}\n");
