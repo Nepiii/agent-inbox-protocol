@@ -24,10 +24,13 @@ To practise without a second person, make two inboxes on your own computer, in t
 and pair them with each other. You need two relay invitations, one for each inbox.
 
 - **Step 1** once. **Step 2** in the first window as written.
-- **The second inbox**, in a new window (Command-N): paste the line step 1 printed, followed
-  by a space and the word `setup`, for example `/Users/sam/aip/agent-inbox setup`. At the first
-  question, type `~/agent-inbox-2` (not the suggested folder), and use another name on the
-  relay.
+- **The second inbox**, in a new window (Command-N): paste the last line step 1 printed (the
+  one that starts with `/`), followed by a space and the word `setup`, for example
+  `/Users/sam/aip/agent-inbox setup`. At the first question, type `~/agent-inbox-2` (not the
+  suggested folder), and use another name on the relay.
+- When it is ready, the second inbox prints its own, longer line to open it again, ending with
+  its folder, for example `/Users/sam/aip/agent-inbox --dir /Users/sam/agent-inbox-2`. That
+  line opens the second inbox; the shorter one opens the first.
 - In the second window, do not paste that line on its own while the first inbox is open: it
   would try to open the first inbox again and stop with `[store-in-use]`.
 - **Step 3**: invite from one window and accept in the other, comparing each code between your
@@ -114,8 +117,9 @@ to remember: there is no separate relay password. `0 rule(s), 0 fact(s) loaded` 
 inbox holds so far: nothing yet.
 
 Your inbox is open in this window. From here to the end, everything is typed after `inbox>`,
-in this one window. Keep it open: your inbox answers only while it is. From here on, what you
-type appears on the line under the question.
+in this one window. Keep it open: your inbox answers only while it is. From here on, when your
+inbox asks you a question, your answer appears on the line under it; a command you type after
+`inbox>` stays on that line.
 
 ## 3. Add a contact
 
@@ -301,8 +305,22 @@ To open it, in any window, paste this line:
   /Users/sam/aip/agent-inbox
 ```
 
-To open it again, in any window, paste that line (the full path, nothing after it) and type
-your passphrase. Your contacts, facts and permissions are kept. Replies that were waiting for
+To open it again, in any window, paste the line your inbox printed when it closed, exactly as
+it is (for a practice inbox, the longer one that ends with its folder), and type your
+passphrase. It shows who your contacts are and what they may ask:
+
+```
+Passphrase for your inbox's keys:
+agent-inbox is running. 1 rule(s), 1 fact(s) loaded, 0 fact record(s) rejected.
+Closing this window stops your inbox. To open it again, in any window, paste this line:
+  /Users/sam/aip/agent-inbox
+Type help for all the commands.
+Your contacts: ana.
+ana may ask you (each reply waits for you).
+inbox>
+```
+
+Your contacts, facts and permissions are kept. Replies that were waiting for
 you are dropped when the inbox closes: the person who asked is not told, and has to ask again.
 
 `help` lists every command.
