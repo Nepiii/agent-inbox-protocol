@@ -118,6 +118,7 @@ agent-inbox setup
 Sees, one question at a time, and types the part after each colon:
 
 ```
+Where should your inbox keep its files? [/Users/sam/agent-inbox]
 Your relay is the service that carries your sealed messages. Its operator gave you
 the relay's address and, for most relays, a relay invitation that works once.
 Relay address: https://relay.example.org
@@ -127,7 +128,7 @@ Your name on the relay: sam
 A passphrase for your inbox (not shown; you will need it each time you open your inbox):
 Again, to check:
 Creating your account and your keys…
-Unlocking your inbox also unlocks its relay account.
+Your passphrase also opens your relay account: there is no second password to remember.
 Your inbox is ready and open in this window.
 Closing this window stops your inbox. To open it again, in any window, paste this line:
   /Users/sam/aip/agent-inbox
@@ -144,13 +145,17 @@ From here to the end, everything is typed at the `inbox>` prompt, in this one wi
   invitation is asked before the name and the passphrase, not after them. It is kept only in
   memory and sent only if this relay's registration asks for one, since `setup` cannot know
   that earlier. A relay that wanted one and got none stops `setup` with
-  `[registration-closed] This relay needs a relay invitation. Ask its operator for one, then run setup again.`
-  The folder is not asked (the suggested folder is used, and `--dir` chooses another). If a
+  `agent-inbox: This relay needs a relay invitation. Ask its operator for one, then run setup again. [registration-closed]`
+  (the word in square brackets comes last, as on every failure line).
+  Return alone at `Relay address:` chooses nothing: it says
+  `Type the address you were given, like https://relay.example.org.` and asks again.
+  The folder is asked first, with the suggested one in brackets, and Return takes it; a
+  second inbox on the same computer is made by typing another folder there. If a
   finished inbox is already there, `setup` makes nothing and says
   `You already have an inbox here. Opening it.` before asking for its passphrase. If an earlier
   `setup` stopped after making keys, its files are kept and never deleted, and `setup` says
   `A setup that did not finish left files in ~/agent-inbox. They are kept.` then asks
-  `Where should your new inbox keep its files?`, the one case where the folder is asked; `setup` ends by opening the inbox in the same
+  `Where should your new inbox keep its files?`; `setup` ends by opening the inbox in the same
   terminal, where today a person opens a second terminal and runs `run`.
 - "Relay invitation" is always said in full, so that it is not taken for the contact's
   `invite` of step 3.
@@ -161,8 +166,9 @@ From here to the end, everything is typed at the `inbox>` prompt, in this one wi
   passphrase and a relay password. Under Decision 015 as reviewed so far, when `setup` itself
   registers the account, the program makes the relay password and keeps it inside the
   encrypted inbox, so the person remembers one passphrase; the screen says so in one line:
-  `Unlocking your inbox also unlocks its relay account.` An inbox made from an existing
-  account still asks for that account's password each time and never keeps it, and inboxes
+  `Your passphrase also opens your relay account: there is no second password to remember.`
+  An inbox made from an existing account says `Logging in to your account and making your keys…`,
+  has no such line, still asks for that account's password each time and never keeps it, and inboxes
   made before this are not changed. The requirement is one terminal and one authenticated
   owner session, not a particular number of secrets.
 - `status` says which relay the inbox reaches and lists the contacts by name. `help` lists
@@ -180,10 +186,39 @@ From here to the end, everything is typed at the `inbox>` prompt, in this one wi
   inbox in the suggested folder; if there is none it says
   `You have no inbox yet. Let's make one.` and starts `setup`. The same closing lines are
   printed if a person stops during `setup` once an inbox exists.
-  Two exceptions, same sentence: an inbox kept in another folder (only after the unfinished
-  setup case above) gets that folder on the line,
+  Two exceptions, same sentence: an inbox kept in another folder (one typed at the folder
+  question, or after the unfinished setup case above) gets that folder on the line,
   `/Users/sam/aip/agent-inbox --dir /Users/sam/agent-inbox-2`; and a path that cannot be
   written as one word to paste is given in words, as `setup` does today.
+- **`quit` with a reply waiting asks first,** because closing drops it and the person who
+  asked is not told:
+
+  ```
+  A reply to ana is waiting and will be dropped; ana will not be told.
+    Review it first, or quit anyway? [y = quit / Return = stay]
+  ```
+
+  With several, the first line counts them and names the contacts
+  (`2 replies to ana are waiting and will be dropped; ana will not be told.`). The question
+  is asked only when `quit` is typed. A closed window, or the end of input, stops the inbox
+  at once, since nothing can be asked then.
+- **Opening it again, as the program prints it in v0.2.0:**
+
+  ```
+  Passphrase for your inbox's keys:
+  agent-inbox is running. 1 rule(s), 1 fact(s) loaded, 0 fact record(s) rejected.
+  Closing this window stops your inbox. To open it again, in any window, paste this line:
+    /Users/sam/aip/agent-inbox
+  Type help for all the commands.
+  Your contacts: ana.
+  ana may ask you (each reply waits for you).
+  inbox>
+  ```
+
+  The first two lines are older words than the rest of this page ("keys", "rule(s)", a count
+  of rejected records). They are to become `A passphrase for your inbox` and
+  `Your inbox is open in this window.` after v0.2.0; they stay for this release because its
+  tests and pages are fixed on them.
 
 ### 3. Add a contact: **small change** on #229, with one **new** part
 
@@ -340,8 +375,7 @@ ask sam When is the seed order due?
 and sees:
 
 ```
-Asked sam. No answer yet: sam may need to approve it, which can take a while.
-The answer will appear here. You can go on typing.
+Asked sam. No answer yet: sam may need to approve it. It stays open for 60 minutes. The answer will appear here.
 inbox>
 ```
 
@@ -361,6 +395,28 @@ A refusal reads:
   No answer was sent. A refusal never says why.
 ```
 
+If no answer comes before the question's time is over, Ana's window says so, and nothing
+about why (not opened, not approved and closed look the same to her, and should):
+
+```
+* Your question to sam "When is the seed order due?" got no answer before its time ran out (60 minutes).
+  Ask again if you still need it.
+```
+
+If Ana asks before Sam has allowed her, she gets the refusal above, and Sam's window says
+what to do, without the question's words, which he was never asked to review:
+
+```
+* A question from ana was refused: you have not allowed ana to get answers.
+  To allow it, with each reply waiting for you:  allow ana
+```
+
+- A command's own line ("Asked sam…", and in step 6 "Sent to ana.") is printed before the
+  next `inbox>`. What arrives later (a waiting reply, an answer, a refusal) starts on a new
+  line under the prompt, never erases what is being typed, and the prompt is drawn again
+  after the next command.
+- The time a question stays open is said when it is asked, with that question's own number
+  (60 minutes unless the person chose another).
 - **small change:** a name in place of the pairing ID; no request type; the question on the
   line, where today it is asked on the next line; everything after the name is the question,
   with or without quotation marks; the answer names the question it answers.
@@ -389,8 +445,11 @@ The exact reply that would be sent, revision 1:
    source order email, recorded 2029-12-01
 
 Send this exact reply to ana? [y = send / n = refuse it / Return = keep it waiting] y
-Sent revision 1 to ana.
+Sent to ana.
 ```
+
+After `n`: `Refused. ana gets a refusal that does not say why.` After Return:
+`Nothing was decided: it is still waiting. Type review to see it again.`
 
 - What is kept from today: the decision is typed at the terminal that runs the inbox; the
   question is shown as the other person's words; the reply is shown in full before any
@@ -404,6 +463,11 @@ Sent revision 1 to ana.
   cursor, clear the screen or pass for the program's own lines.
 - **small change:** one command, `review`, in place of `held`, `show 1`, `approve 1` and `y`.
   With several replies waiting, `review` shows them one at a time, oldest first.
+- When no fact matches the question, the owner is still asked, and the reply shown is
+  `(No fact of yours matches this question. The reply would say only that.)`
+- A reply that waited and can no longer be sent (its question's time ran out, or the contact
+  is gone) leaves one line, with no reason, since the program cannot always tell which:
+  `* The reply to ana was dropped. Nothing was sent.`
 - A person who has closed the window answers nothing, and is not told that someone asked.
   That is the cost of this gate's choice.
 
