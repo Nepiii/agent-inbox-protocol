@@ -8,6 +8,7 @@
 
 use std::{cell::RefCell, collections::VecDeque, path::PathBuf, rc::Rc};
 
+use agent_inbox::owner::Answering;
 use agent_inbox::{
     inbox::{load_facts, Decision, MarkerStore, MemoryFacts, ReadLog, Rule, RuleTable, ValidFact},
     owner::{
@@ -3799,7 +3800,10 @@ async fn an_offer_knows_what_already_goes_out_without_asking() {
         ])
         .await;
     assert!(
-        matches!(&answers[0].1, Outcome::WithoutAskingOffer(_, true)),
+        matches!(
+            &answers[0].1,
+            Outcome::WithoutAskingOffer(_, Answering::SomeWithoutAsking)
+        ),
         "{answers:?}"
     );
     assert_eq!(*files.rules.borrow(), written);
@@ -3814,7 +3818,7 @@ async fn an_offer_knows_what_already_goes_out_without_asking() {
             ("2030-02-12T10:01:01Z", Command::Stop),
         ])
         .await;
-    let Outcome::WithoutAskingOffer(offer, true) = &answers[0].1 else {
+    let Outcome::WithoutAskingOffer(offer, Answering::SomeWithoutAsking) = &answers[0].1 else {
         panic!("{answers:?}");
     };
     let mut changed = (**offer).clone();
@@ -3836,7 +3840,7 @@ async fn an_offer_knows_what_already_goes_out_without_asking() {
         matches!(
             &answers[0].1,
             Outcome::NotBound {
-                unasked_already: true,
+                answering: Answering::SomeWithoutAsking,
                 ..
             }
         ),

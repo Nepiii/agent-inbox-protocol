@@ -2438,7 +2438,7 @@ fn two_sessions_pair_by_pasted_blocks_and_ask() {
     bt = b
         .wait_for(
             bt,
-            "alice's inbox now gets automatic replies about general, from these 1 fact(s) only.",
+            "alice's inbox now gets automatic replies about general, from this 1 fact only.",
         )
         .1;
     a.type_line("ask bob When is the seed order due?");

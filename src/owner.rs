@@ -366,6 +366,18 @@ pub enum Command {
     Stop,
 }
 
+/// How a contact is answered now, over all its rules in every project: what a choice
+/// that changes nothing can truthfully say about it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Answering {
+    /// No rule lets it ask: its questions are refused.
+    Not,
+    /// Every reply to it waits for the owner.
+    ReviewFirst,
+    /// Some replies to it go out without asking (an automatic rule, or a binding).
+    SomeWithoutAsking,
+}
+
 /// The answer to a [`Command`]. `Review` is the only one that carries reply text.
 #[derive(Debug)]
 pub enum Outcome {
@@ -401,10 +413,9 @@ pub enum Outcome {
     /// A rule was written and is used from now on.
     Allowed(Rule),
     /// What answering without asking would allow (the screen's list). Nothing is allowed.
-    /// The offer to show, and whether some replies to this contact already go out
-    /// without asking (an automatic rule or a valid binding, in any project), so that
-    /// what the screen says about the other choices is true.
-    WithoutAskingOffer(Box<crate::unasked::Offer>, bool),
+    /// The offer to show, and how this contact is answered now, so that what the screen
+    /// says about the other choices is true.
+    WithoutAskingOffer(Box<crate::unasked::Offer>, Answering),
     /// Replies to this contact about this project now go out without asking, from these
     /// many facts only.
     AllowedWithoutAsking {
@@ -418,8 +429,8 @@ pub enum Outcome {
         pairing_id: String,
         project: String,
         why: String,
-        /// Whether some replies to this contact go out without asking, unchanged.
-        unasked_already: bool,
+        /// How this contact is answered now, unchanged.
+        answering: Answering,
     },
     /// Replies to this contact about this project wait for the owner again.
     BackToReview {
@@ -1665,14 +1676,9 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
         }
     }
 
-    /// Whether some replies to this contact go out without asking now: an automatic rule,
-    /// or a rule with a valid binding, in any project.
-    fn sends_unasked(&self, pairing_id: &str) -> bool {
-        self.rules.rules().iter().any(|rule| {
-            rule.peer == pairing_id
-                && (rule.decision == crate::inbox::Decision::Auto
-                    || crate::unasked::Binding::of_rule(rule).is_some())
-        })
+    /// How this contact is answered now, over all its rules in every project.
+    fn answering(&self, pairing_id: &str) -> Answering {
+        answering_of(self.rules.rules(), pairing_id)
     }
 
     /// Carries out a command. Nothing here waits for the relay.
@@ -1874,14 +1880,14 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
                         "that contact is not paired now; nothing was allowed".into(),
                     );
                 }
-                let unasked_already = self.sends_unasked(&pairing_id);
+                let answering = self.answering(&pairing_id);
                 match crate::unasked::Offer::of(&pairing_id, &request_type, &project, &self.facts) {
-                    Ok(offer) => Outcome::WithoutAskingOffer(Box::new(offer), unasked_already),
+                    Ok(offer) => Outcome::WithoutAskingOffer(Box::new(offer), answering),
                     Err(why) => Outcome::NotBound {
                         pairing_id,
                         project,
                         why,
-                        unasked_already,
+                        answering,
                     },
                 }
             }
@@ -1892,7 +1898,7 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
                     facts,
                 },
                 Err(why) => Outcome::NotBound {
-                    unasked_already: self.sends_unasked(&offer.pairing_id),
+                    answering: self.answering(&offer.pairing_id),
                     pairing_id: offer.pairing_id,
                     project: offer.project,
                     why,
@@ -2271,5 +2277,63 @@ async fn reached<L: Line, S: Future<Output = ()>>(
         if fired {
             return;
         }
+    }
+}
+
+/// [`Owner::answering`], from the rules alone.
+fn answering_of(rules: &[crate::inbox::Rule], pairing_id: &str) -> Answering {
+    use crate::inbox::Decision;
+    let mine: Vec<_> = rules
+        .iter()
+        .filter(|rule| rule.peer == pairing_id)
+        .collect();
+    if mine.iter().any(|rule| {
+        rule.decision == Decision::Auto || crate::unasked::Binding::of_rule(rule).is_some()
+    }) {
+        Answering::SomeWithoutAsking
+    } else if mine
+        .iter()
+        .any(|rule| rule.decision == Decision::NeedsApproval)
+    {
+        Answering::ReviewFirst
+    } else {
+        Answering::Not
+    }
+}
+
+#[cfg(test)]
+mod answering_tests {
+    use super::{answering_of, Answering};
+    use crate::inbox::{Decision, Rule};
+
+    fn rule(peer: &str, project: &str, decision: Decision) -> Rule {
+        Rule {
+            peer: peer.into(),
+            request_type: "fact.lookup".into(),
+            project: project.into(),
+            decision,
+            require_reviewed: false,
+            without_asking: None,
+        }
+    }
+
+    /// The state a choice that changes nothing reports, over every project's rules: none
+    /// (or only refusals) is Not; a waiting rule is ReviewFirst; any automatic rule, in
+    /// any project, is SomeWithoutAsking.
+    #[test]
+    fn how_a_contact_is_answered_counts_every_project() {
+        let rules = [
+            rule("pairing-ana", "general", Decision::NeedsApproval),
+            rule("pairing-bo", "general", Decision::NeedsApproval),
+            rule("pairing-bo", "garden", Decision::Auto),
+            rule("pairing-cy", "general", Decision::Refuse),
+        ];
+        assert_eq!(answering_of(&rules, "pairing-ana"), Answering::ReviewFirst);
+        assert_eq!(
+            answering_of(&rules, "pairing-bo"),
+            Answering::SomeWithoutAsking
+        );
+        assert_eq!(answering_of(&rules, "pairing-cy"), Answering::Not);
+        assert_eq!(answering_of(&rules, "pairing-di"), Answering::Not);
     }
 }
