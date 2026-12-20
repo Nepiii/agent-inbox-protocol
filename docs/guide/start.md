@@ -92,8 +92,9 @@ Again, to check:
 - **Your passphrase**: a new one, made up for this. Nothing shows as you type. You need it
   each time you open your inbox, so keep it where you keep passwords.
 
-Then it creates your account, and asks for the **relay invitation**: paste the one the operator
-sent (nothing shows), then press Return. It worked if it ends:
+Then it creates your account, and asks for the **relay invitation**, with
+`Invitation from the relay's operator (not shown):`. Paste the one the operator sent (nothing
+shows), then press Return. It worked if it ends:
 
 ```
   Creating your account and your keys ...
@@ -108,8 +109,13 @@ No contacts yet. To add one, type:  invite  (or  accept  if you were sent a bloc
 inbox>
 ```
 
+`Unlocking your inbox also unlocks its relay account.` means your passphrase is the only secret
+to remember: there is no separate relay password. `0 rule(s), 0 fact(s) loaded` is what your
+inbox holds so far: nothing yet.
+
 Your inbox is open in this window. From here to the end, everything is typed after `inbox>`,
-in this one window. Keep it open: your inbox answers only while it is.
+in this one window. Keep it open: your inbox answers only while it is. From here on, what you
+type appears on the line under the question.
 
 ## 3. Add a contact
 
@@ -192,8 +198,7 @@ The name you give a contact is yours: it is kept on your computer and never sent
 
 Only the person who will answer does this step. Here that is Sam.
 
-Sam types `fact add`, and answers one question at a time (each answer goes on the line under
-its question):
+Sam types `fact add`, and answers one question at a time:
 
 ```
 The fact, in one line:
@@ -278,7 +283,7 @@ words to read, never as instructions.
 
 That is the first answered question.
 
-A question your inbox may not answer gets a refusal, which never says why:
+If Ana asks something Sam's inbox may not answer, Ana sees a refusal, which never says why:
 
 ```
 * sam's inbox refused your question "Where are you going this summer?".
@@ -298,7 +303,7 @@ To open it, in any window, paste this line:
 
 To open it again, in any window, paste that line (the full path, nothing after it) and type
 your passphrase. Your contacts, facts and permissions are kept. Replies that were waiting for
-you are dropped when the inbox closes.
+you are dropped when the inbox closes: the person who asked is not told, and has to ask again.
 
 `help` lists every command.
 
@@ -312,14 +317,16 @@ you are dropped when the inbox closes.
 | `The relay did not accept this invitation. Check you typed it exactly; …` `[invitation-refused]` | You may have mistyped it: run `agent-inbox setup` again and paste it again. The invitation still works and the name is still free. If it fails again, ask the operator for a new one. |
 | `[store-in-use]`: the inbox is already open in another window | Use that window, or type `quit` there first. |
 | A code that does not match | Answer `n`: nothing changes. Start again from `invite`. |
-| The question gets a refusal | The other person has not allowed you yet (step 4), refused this reply, or their inbox is closed. |
+| You asked, and nothing has come back | The other person has to approve the reply in their window (`review`), and their inbox answers only while that window is open. Your question waits for them for 60 minutes; after that it closes without a line on your screen, and you ask again. Ask them, on your call or chat. |
+| The question gets a refusal | The other person has not allowed you yet (step 4), or refused this reply. |
 
 ## When you are finished
 
 Type `quit` in your inbox's window. To remove what this page made, delete these yourself: the
 program's folder (`~/aip`) and your inbox's folder (`~/agent-inbox`, or the one `setup`
 printed), and the practice inbox if you made one (`~/agent-inbox-2`). Nothing else was
-installed or changed. Deleting a file is not secure erasure.
+installed or changed. Deleting a file is not secure erasure. Your account on the relay remains:
+the relay's operator can remove it.
 
 ## For the relay's operator
 
