@@ -295,6 +295,15 @@ Inside `run`, type `help`. The commands are:
 | `rules`, `peers` | Lists the rules and the pairings: each pairing's ID, then your name for the contact (or `no name yet`), its account and its state. |
 | `rename <contact> <name>` | Changes your name for a contact (the contact given by its name or its pairing ID). Only the name changes: no rule, grant or decision. |
 | `fact add` | Adds a fact your inbox may answer from (Decision 015), one question at a time: the fact in one line, where it comes from (a short source label, sent with every answer), the date of that source, whether you checked the fact against it, then what an answer would send, and `Save this fact? [y/N]`. It may answer `fact.lookup` questions in the project `general` (with --project and a name, for another). The session writes it to `facts.json` itself, as `fact add` beside a stopped inbox does, and uses it at once. It changes no one's permission. If a rule already answers that project automatically, the fact is not saved: it would go out without asking you. Every question is shown in full before its answer counts. |
+
+**Which facts answer a question.** A fact answers a question in its project when the question
+contains one of the fact's synonyms, or when the question and the fact's statement share at
+least two different words of four or more letters. Two words count as the same when they are
+equal after removing one ending, `-ing`, `-ed` or `-s` (not `-ss`), if at least three letters
+remain: `open`, `opens`, `opened` and `opening` meet, as do `order` and `orders`. Case does not
+matter; nothing else (no dictionary, no synonyms of its own) is used. So word a fact with the
+words a question would use: "The greenhouse opens at 08:00." answers "When does the
+greenhouse open?", while "When does the shop open?" shares only one word and gets no fact.
 | `allow <contact>` | Lets that contact receive answers from your facts (in `general`, or `--project <name>`), after `Allow this? [y/N]`. Each reply waits for you: you see the exact reply before it is sent (a rule with the decision `needsApproval`). Written to `rules.json` by the session, in place of any rule for the same contact, type and project, and used at once. |
 | `revoke <contact>` | Revokes a pairing at once, on your side: from then on nothing more is handed over for it or accepted from it. It cannot take back a reply already handed over to encryption before it. The other owner's agent is not told and still lists the pairing as active. |
 | `retire <contact>` | Retires a revoked pairing: it leaves the list together with the replay record it kept, and its room is remembered so that it is never used again. This frees replay capacity (see Limits). It cannot be undone, and only a revoked pairing can be retired. |
