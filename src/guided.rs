@@ -607,6 +607,9 @@ fn decision_words(rule: &Rule) -> &'static str {
     match (rule.decision, rule.require_reviewed) {
         (Decision::Auto, true) => "auto, from checked facts only",
         (Decision::Auto, false) => "auto, from any fact, checked or not",
+        (Decision::NeedsApproval, _) if crate::unasked::Binding::of_rule(rule).is_some() => {
+            "needs-approval, except replies from the facts allowed without asking"
+        }
         (Decision::NeedsApproval, _) => "needs-approval",
         (Decision::Refuse, _) => "refuse",
     }
@@ -708,6 +711,7 @@ pub fn rule_add(dir: &Path, io: &mut dyn SetupIo, pairings: Pairings) -> Result<
         project,
         decision,
         require_reviewed: false,
+        without_asking: None,
     };
 
     let same = |r: &Rule| {

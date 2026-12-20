@@ -364,6 +364,13 @@ pub struct Rule {
     pub decision: Decision,
     #[serde(default)]
     pub require_reviewed: bool,
+    /// Answering without asking (Decision 015, after the path): the owner's yes, bound to
+    /// exactly the fact versions shown on its screen. Kept as the JSON read, and checked
+    /// only at the release gate ([`crate::unasked::Binding::parse`]): a record that does
+    /// not check out there sends nothing without asking, and nothing else. Only a
+    /// `needs-approval` rule carries one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub without_asking: Option<Value>,
 }
 
 /// Exact match on (peer, request type, project); no wildcards. No rule means refuse.
@@ -792,6 +799,9 @@ pub struct Responder<'a, F: FactSource, R: Rules> {
     pub markers: &'a mut MarkerStore,
 }
 
+/// The type and project of a request that reached the rule table, or `None`.
+pub type Reached = Option<(String, String)>;
+
 impl<F: FactSource, R: Rules> Responder<'_, F, R> {
     /// Steps 2 to 5 of spec 8.2 for a request that the transport authenticated and whose
     /// ID, version and extension the envelope layer already accepted. `message` is the
@@ -804,23 +814,32 @@ impl<F: FactSource, R: Rules> Responder<'_, F, R> {
         task_id: &str,
     ) -> Result<Handled, InboxError> {
         self.handle_admitted(pairing_id, message, now, task_id)
-            .map(|(handled, _)| handled)
+            .map(|(handled, ..)| handled)
     }
 
     /// [`Responder::handle`], and also the type and project of the request if it
     /// passed step 2 (format, validity, the replay barrier and the claim) and so
     /// reached the rule table. `None` for a request refused before that: nothing of it
-    /// is to be shown to the owner.
+    /// is to be shown to the owner. The last value says whether it was refused because no
+    /// rule covers it (not a refusing rule, nor any later step).
     pub fn handle_admitted(
         &mut self,
         pairing_id: &str,
         message: &Value,
         now: OffsetDateTime,
         task_id: &str,
-    ) -> Result<(Handled, Option<(String, String)>), InboxError> {
+    ) -> Result<(Handled, Reached, bool), InboxError> {
         let mut admitted = None;
-        let handled = self.handle_steps(pairing_id, message, now, task_id, &mut admitted)?;
-        Ok((handled, admitted))
+        let mut no_rule = false;
+        let handled = self.handle_steps(
+            pairing_id,
+            message,
+            now,
+            task_id,
+            &mut admitted,
+            &mut no_rule,
+        )?;
+        Ok((handled, admitted, no_rule))
     }
 
     fn handle_steps(
@@ -830,6 +849,7 @@ impl<F: FactSource, R: Rules> Responder<'_, F, R> {
         now: OffsetDateTime,
         task_id: &str,
         admitted: &mut Option<(String, String)>,
+        no_rule: &mut bool,
     ) -> Result<Handled, InboxError> {
         // Step 2: required metadata and format, validity, then the claim.
         let Some(request) = Request::parse(message) else {
@@ -858,6 +878,7 @@ impl<F: FactSource, R: Rules> Responder<'_, F, R> {
             .rules
             .lookup(pairing_id, &request.request_type, &request.project)
         else {
+            *no_rule = true;
             return Ok(Handled::Refuse);
         };
         if rule.decision == Decision::Refuse {
@@ -911,21 +932,10 @@ impl<F: FactSource, R: Rules> Responder<'_, F, R> {
             // written with: the owner's clock offset is not something a reply discloses.
             let mut provenance = Vec::new();
             for fact in &used {
-                // `checked_to_offset`: a time so close to the end of the representable range
-                // that its UTC form does not exist is refused like any other provenance
-                // that cannot be written out. The unchecked conversion would panic.
-                let utc = fact
-                    .provenance
-                    .recorded_at
-                    .checked_to_offset(UtcOffset::UTC);
-                let Some(Ok(recorded_at)) = utc.map(|t| t.format(&Rfc3339)) else {
+                let Some(entry) = sent_provenance(fact) else {
                     return Ok(Handled::Refuse);
                 };
-                provenance.push(json!({
-                    "source": fact.provenance.source,
-                    "project": fact.project,
-                    "recordedAt": recorded_at,
-                }));
+                provenance.push(entry);
             }
             task["artifacts"] = json!([{
                 "artifactId": format!("{task_id}-a1"),
@@ -958,6 +968,26 @@ impl<F: FactSource, R: Rules> Responder<'_, F, R> {
             question: request.asked,
         }))
     }
+}
+
+/// The provenance entry a reply carries for `fact`, exactly as it is sent, or `None` if it
+/// cannot be written out (then the fact is never used). The time is sent in UTC (section
+/// 7), whatever offset the record was written with: the owner's clock offset is not
+/// something a reply discloses.
+pub fn sent_provenance(fact: &Fact) -> Option<Value> {
+    // `checked_to_offset`: a time so close to the end of the representable range that its
+    // UTC form does not exist is refused like any other provenance that cannot be written
+    // out. The unchecked conversion would panic.
+    let utc = fact
+        .provenance
+        .recorded_at
+        .checked_to_offset(UtcOffset::UTC)?;
+    let recorded_at = utc.format(&Rfc3339).ok()?;
+    Some(json!({
+        "source": fact.provenance.source,
+        "project": fact.project,
+        "recordedAt": recorded_at,
+    }))
 }
 
 /// How long a refusal or an `unsupported` answer is kept for the transport when the
