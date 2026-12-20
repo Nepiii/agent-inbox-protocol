@@ -460,6 +460,8 @@ struct Script {
     unasked: Vec<ItemKey>,
     /// What the console was last told goes out without asking, as (pairing, project).
     bound: Vec<(String, String)>,
+    /// The contacts the console was told may ask with each reply waiting.
+    may_ask: Vec<String>,
     clock: Clock,
 }
 
@@ -502,6 +504,9 @@ impl Console for Script {
     }
     fn without_asking(&mut self, bound: &[(String, String)]) {
         self.bound = bound.to_vec();
+    }
+    fn may_ask(&mut self, pairing_ids: &[String]) {
+        self.may_ask = pairing_ids.to_vec();
     }
     fn refused(&mut self, key: &ItemKey, scope: Option<(&str, &str)>) {
         self.refused.push((
@@ -547,6 +552,8 @@ struct Bench {
     unasked: Vec<ItemKey>,
     /// What the loop last reported as going out without asking, in the last run.
     bound: Vec<(String, String)>,
+    /// The contacts the loop said may ask with each reply waiting, in the last run.
+    may_ask: Vec<String>,
 }
 
 fn bench(name: &str) -> Bench {
@@ -591,6 +598,7 @@ fn bench(name: &str) -> Bench {
         order: Vec::new(),
         unasked: Vec::new(),
         bound: Vec::new(),
+        may_ask: Vec::new(),
     }
 }
 
@@ -644,6 +652,7 @@ impl Bench {
             order: Vec::new(),
             unasked: Vec::new(),
             bound: Vec::new(),
+            may_ask: Vec::new(),
             clock,
         };
         self.owner
@@ -660,6 +669,7 @@ impl Bench {
         self.order = script.order;
         self.unasked = script.unasked;
         self.bound = script.bound;
+        self.may_ask = script.may_ask;
         script.answers
     }
 }
@@ -3851,4 +3861,56 @@ async fn an_offer_knows_what_already_goes_out_without_asking() {
         "the older rule is untouched"
     );
     assert!(b.bound.is_empty());
+}
+
+/// Reopened with a binding in force, a named active contact is not said to have each reply
+/// wait (#253's opening line): its bound replies go out without asking. Before the binding,
+/// and after going back to review-first, the line is true and is said.
+#[tokio::test(start_paused = true)]
+async fn reopened_with_a_binding_no_one_is_said_to_wait_for_each_reply() {
+    let (mut b, _files) = bench_with_files("unasked-reopen");
+    // The example rules answer fact.lookup automatically: make it review-first, so that
+    // the binding (on billing.question) is what decides.
+    let waiting = Rule {
+        peer: PEER.into(),
+        request_type: "fact.lookup".into(),
+        project: PROJECT.into(),
+        decision: Decision::NeedsApproval,
+        require_reviewed: false,
+        without_asking: None,
+    };
+    let _ = b
+        .run(vec![
+            ("2030-02-12T10:00:10Z", Command::Allow(waiting)),
+            ("2030-02-12T10:00:11Z", Command::Stop),
+        ])
+        .await;
+    let _ = b.run(vec![("2030-02-12T10:00:20Z", Command::Stop)]).await;
+    assert_eq!(
+        b.may_ask,
+        [PEER.to_owned()],
+        "review-first: the line is true"
+    );
+
+    allow_without_asking(&mut b).await;
+    let _ = b.run(vec![("2030-02-12T10:05:00Z", Command::Stop)]).await;
+    assert_eq!(b.bound, [(PEER.to_owned(), PROJECT.to_owned())]);
+    assert!(b.may_ask.is_empty(), "bound, yet said: {:?}", b.may_ask);
+
+    let _ = b
+        .run(vec![
+            (
+                "2030-02-12T10:06:00Z",
+                Command::BackToReview {
+                    pairing_id: PEER.into(),
+                    request_type: "billing.question".into(),
+                    project: PROJECT.into(),
+                },
+            ),
+            ("2030-02-12T10:06:01Z", Command::Stop),
+        ])
+        .await;
+    let _ = b.run(vec![("2030-02-12T10:07:00Z", Command::Stop)]).await;
+    assert!(b.bound.is_empty());
+    assert_eq!(b.may_ask, [PEER.to_owned()], "back to review-first");
 }

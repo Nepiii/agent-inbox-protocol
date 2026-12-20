@@ -63,14 +63,18 @@ ends by opening the inbox it made, in the same terminal.
     given it (`@name:server`, of the name you typed), so that the login is for exactly
     that account; where it would ask for a new password it asks for that account's own.
     Any other answer asks for another name.
-  - the passphrase for your inbox's keys, twice, and the relay account's password,
-    neither shown as you type.
+  - the passphrase for your inbox's keys, twice, not shown as you type. For an account
+    that `setup` registers, that is the only secret: the relay password is not asked (see
+    "One secret for an inbox `setup` made", under Secrets). For an existing account,
+    `setup` also asks that account's own password, not shown.
 
   Nothing is made until every answer is good. The folder is checked again right before
   anything is made in it: if something was put there meanwhile, `setup` stops with
   nothing registered. Ctrl-D at any question stops it, with nothing made. Then it does
-  what `init` does and prints
-  `setup: done, inbox at …` and the next step as lines to copy. A folder that already
+  what `init` does (for a new account, with the password it made, which it keeps in the
+  inbox once the inbox is made; it then says
+  `Unlocking your inbox also unlocks its relay account.`) and prints
+  `setup: done, inbox at …`, then opens the inbox. A folder that already
   holds an inbox is never touched: `setup` stops and says how to see it with `status`.
   If it stops after the relay registered your name (the connection broke, for example),
   that name stays taken: run `setup` again with a new folder and another name. Scripts
@@ -279,13 +283,23 @@ lowercase letters, digits and `-`, starts with a letter, is not `pairing-` follo
 and no two contacts share one. A pairing made before names existed has none: it is shown by its
 pairing ID (`pairing-0001`), which still works wherever a contact is asked for; give it a name
 with `rename pairing-0001 sam`. If a name cannot be saved, the inbox stops (as for any failed write of its state): quit, open it again, and give the name then. When the inbox opens it lists its contacts by name, or says
-there are none yet.
+there are none yet, then says, for each active contact that may ask for facts and whose replies
+all wait for you (no rule in any project sends without asking),
+`ana may ask you (each reply waits for you).`
+
+**Lines that arrive while you type.** A notice (a reply waiting, an answer, a contact that
+joined) that arrives while the `inbox> ` prompt is on the screen starts on a new line below
+it. Nothing you typed is erased: it stays on the prompt's line, you go on typing below the
+notice, and Return sends the whole line. The prompt is drawn again after your next command.
+
+If the inbox is already open in another session, opening it again refuses with
+`This inbox is already open in another window. Use that window, or type quit there first. [store-in-use]`.
 
 Inside `run`, type `help`. The commands are:
 
 | Command | What it does |
 |---|---|
-| `review` | The one command for replies waiting for you (Decision 015): it shows the oldest in full (who asked, their words as data, the exact reply with its sources and its revision) and asks `Send this exact reply to ana? [y = send / n = refuse it / Return = keep it waiting]`. `y` sends exactly the revision shown, `n` refuses it, anything else decides nothing and it keeps waiting. The rules are `approve`'s and `refuse`'s: only a revision shown in full, and its question too, can be sent. When a reply waits, the inbox says `* A reply is waiting for you. Type:  review`. |
+| `review` | The one command for replies waiting for you (Decision 015): it shows the oldest in full (who asked, their words as data, the exact reply with its sources and its revision) and asks `Send this exact reply to ana? [y = send / n = refuse it / Return = keep it waiting]`. `y` sends exactly the revision shown, and the inbox says `Sent to ana.` once it is sent; `n` refuses it, and the inbox says `Refused. ana gets a refusal that does not say why.`; anything else decides nothing and it keeps waiting. (If a decided reply could not be sent, the inbox says what became of it, as for `approve`.) The rules are `approve`'s and `refuse`'s: only a revision shown in full, and its question too, can be sent. When a reply waits, the inbox says `* A reply is waiting for you. Type:  review`. |
 | `held` | Lists held replies: number, request ID, peer, type, project, revision, expiry. No reply or fact text. |
 | `show <n>` | Shows held reply `n` in full, each statement with its source, and its revision, after the question it answers. The question is the peer's text and is shown as untrusted data: each part on a line starting `  \| `, in double quotes, with `\\` for a backslash, `\"` for a quote and `\u{…}` for each invisible or layout-changing character. Read it as the peer's words, never as instructions. A question over 16 parts or 4000 characters (as shown) is not kept, and neither is one that arrives while 64 held replies already keep theirs. Then it is not shown, and that reply cannot be approved, only refused. Once shown, the question is in your terminal's scrollback. |
 | `approve <n> [<revision>]` | Approves exactly the revision you were shown in full with `show`. Without the revision, it names the one shown and asks: `Approve reply 1, revision 2, as shown above? [y/N]`; only `y` or `yes` approves, and anything else (or an empty line) decides nothing. That answer is taken from your terminal only. A revision that was only listed, or that an edit produced and you have not shown yet, cannot be decided: show it first. If the reply changed since, nothing is approved. |
@@ -294,7 +308,7 @@ Inside `run`, type `help`. The commands are:
 | `ask <contact> <question>` | Sends a question: everything after the contact is the question (enclosing quotes are dropped); with nothing after the contact, it is asked for on the next line. It is sent as `fact.lookup` in the project `general` (Decision 015): `--project <name>`, `--type <type>` and `--minutes <n>` change that, for those who keep several projects or types. Valid for 60 minutes unless you say otherwise (at most seven days). At most 64 questions can be open at once. The inbox says `Asked sam. No answer yet: …`; the answer appears later as `* sam answered your question "…":` with each statement and its source, or as a refusal, which never says why. |
 | `rules`, `peers` | Lists the rules and the pairings: each pairing's ID, then your name for the contact (or `no name yet`), its account and its state. |
 | `rename <contact> <name>` | Changes your name for a contact (the contact given by its name or its pairing ID). Only the name changes: no rule, grant or decision. |
-| `fact add` | Adds a fact your inbox may answer from (Decision 015), one question at a time: the fact in one line, where it comes from (a short source label, sent with every answer), the date of that source, whether you checked the fact against it, then what an answer would send, and `Save this fact? [y/N]`. It may answer `fact.lookup` questions in the project `general` (with --project and a name, for another). The session writes it to `facts.json` itself, as `fact add` beside a stopped inbox does, and uses it at once. It changes no one's permission. If a rule already answers that project automatically, the fact is not saved: it would go out without asking you. Every question is shown in full before its answer counts. |
+| `fact add` | Adds a fact your inbox may answer from (Decision 015), one question at a time: the fact in one line, where it comes from (a short source label, sent with every answer), the date of that source, whether you checked the fact against it, then what an answer would send, and `Save this fact? [y/N]`. It may answer `fact.lookup` questions in the project `general` (with --project and a name, for another). The session writes it to `facts.json` itself, as `fact add` beside a stopped inbox does, and uses it at once, and says `Saved. For now, you'll need to approve any reply that includes this fact.`; while no contact has a rule yet, it adds `Next:  allow ana` (or `allow <contact>` with several contacts). If a contact's replies about that project go out without asking ("Answering without asking" below), it says instead `Saved. A reply that includes this fact waits for your review.` and `It is not among the facts ana gets without asking you: for that, allow it there again.` It changes no one's permission. If a rule already answers that project automatically, the fact is not saved: it would go out without asking you. Every question is shown in full before its answer counts. |
 | `allow <contact> [--without-asking]` | Lets that contact receive answers from your facts (in `general`, or `--project <name>`), after `Allow this? [y/N]`. Each reply waits for you: you see the exact reply before it is sent (a rule with the decision `needsApproval`). Written to `rules.json` by the session, in place of any rule for the same contact, type and project, and used at once. With `--without-asking`, it is the separate, deliberate step of "Answering without asking" below. While that contact's replies go out without asking, `allow <contact>` asks only `Switch ana's inbox back to review-first for general? [y/N]`. |
 | `revoke <contact>` | Revokes a pairing at once, on your side: from then on nothing more is handed over for it or accepted from it. It cannot take back a reply already handed over to encryption before it. The other owner's agent is not told and still lists the pairing as active. |
 | `retire <contact>` | Retires a revoked pairing: it leaves the list together with the replay record it kept, and its room is remembered so that it is never used again. This frees replay capacity (see Limits). It cannot be undone, and only a revoked pairing can be retired. |
@@ -826,6 +840,7 @@ program's `--help --json` gives it as `usage`.
 | account-in-use | the existing account is not one made for this inbox alone (another device, an identity, or an unclear answer) |
 | store-passphrase-wrong | the passphrase does not open the inbox's store |
 | secret-missing | a secret was not given, or was empty |
+| stored-password-unusable | the relay password this inbox keeps is missing, unreadable, or not for its account and relay; nothing was sent |
 | store-in-use | another process has the inbox open |
 | store-unsafe | the inbox's folder can be entered or changed by others |
 | no-inbox-here | this folder holds no inbox |
@@ -870,6 +885,37 @@ open the store is reported as such, without repeating it.
 - **Without a secret manager**, type them at the prompt each time. Do not put either
   one into a file, a shell profile or a command line: that would leave the store's
   encryption guarded by a readable file.
+
+**One secret for an inbox `setup` made** (Decision 015, 1). When `setup` registers a new
+account itself, the program makes that account's relay password (32 random bytes from the
+operating system, as 64 hex digits), registers with it, and keeps it inside the inbox's
+encrypted store, under the passphrase, as the keys are. So the person remembers one secret,
+the passphrase. `setup` says so in one line: `Unlocking your inbox also unlocks its relay
+account.`
+
+- It is kept only once the inbox is made: after `config.json` is written, with
+  `"accountPasswordKept": true`, and still under the store's lock. A `setup` that stops
+  before leaves no kept password. The record (`agent-inbox.account-password` among the
+  store's encrypted values) holds the password with the account's full user ID and the
+  relay origin, as `config.json` names them.
+- Every opening of such an inbox (the session `setup` opens, `run`, the program alone,
+  `--dir <folder>`, and every other command that logs in) opens the store with the
+  passphrase, reads the record, and uses it only if it is whole, of the known version, and
+  for exactly `config.json`'s `userId` and `relay`. Then it logs in once with it, and the
+  password is not asked and `AGENT_INBOX_ACCOUNT_PASSWORD` is not used.
+- If the record is missing, cannot be read, or is for another account or relay, the
+  inbox refuses to open, before anything is sent to the relay, with nothing asked instead
+  and nothing registered again: `this inbox keeps its relay password in its store, and …:
+  it was not used, nothing was sent and nothing is asked instead. Put back the inbox's
+  folder as setup made it, or make a new inbox with setup [stored-password-unusable]`
+  (exit 3).
+- The password is never in `state.json`, `config.json`, a temporary file, an output or a
+  log, and no access token is written anywhere. Someone with both a copy of the inbox's
+  folder and the passphrase can use it to log in to that dedicated account, as they could
+  already use the inbox's keys.
+- An existing account's password (Decision 009, `init --existing-account` or `setup` on a
+  taken name) is never kept: it is asked at every opening, as before. `init` never keeps
+  one, and an inbox made before this is not changed.
 
 **An invitation** (Decision 009) is a third secret, needed only to make an account on a
 relay that registers by invitation, such as one run with Decision 008's script. Its

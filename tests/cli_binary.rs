@@ -223,9 +223,14 @@ fn the_owner_terminal_and_standard_input_are_kept_apart() {
     let status = wait_exit(&mut a.child, "alice's run");
     assert!(status.success(), "alice's run ended with {status}");
     assert!(start.elapsed() < std::time::Duration::from_secs(10));
-    // It says so on the terminal, and only there.
+    // It says so on the terminal, and only there (after the prompt, which a notice drew
+    // again, when nothing echoed the typed quit).
     let text = a.text();
-    assert!(text.contains("T| agent-inbox stopped."), "{text}");
+    assert!(
+        text.lines()
+            .any(|l| common::process::without_prompt(l) == "T| agent-inbox stopped."),
+        "{text}"
+    );
     assert!(!text.contains("O| agent-inbox stopped."), "{text}");
     relay.stop();
 }
@@ -1580,9 +1585,8 @@ fn setup_makes_an_inbox_by_asking() {
         "synthetic setup passphrase",
         "Again, to check",
         "synthetic setup passphrase",
-        "Password for",
-        "synthetic setup password",
-        // Decision 015: setup ends by opening the inbox in this terminal.
+        // Decision 015: setup ends by opening the inbox in this terminal; a new account's
+        // relay password is not asked (Decision 015, 1).
         "agent-inbox is running.",
         "quit",
     ]);
@@ -1592,6 +1596,7 @@ fn setup_makes_an_inbox_by_asking() {
         screen.contains(&format!("setup: done, inbox at {folder}")),
         "{screen}"
     );
+    assert!(!screen.contains("Password"), "{screen}");
     // It says how to open it again, by the program's full path and this folder (not the
     // default one here), when it opens and when it closes.
     let program = env!("CARGO_BIN_EXE_agent-inbox");
@@ -1632,8 +1637,7 @@ fn setup_makes_an_inbox_by_asking() {
     shell
         .args(["-c", reopen.trim()])
         .current_dir(&elsewhere)
-        .env("AGENT_INBOX_STORE_PASSPHRASE", "synthetic setup passphrase")
-        .env("AGENT_INBOX_ACCOUNT_PASSWORD", "synthetic setup password");
+        .env("AGENT_INBOX_STORE_PASSPHRASE", "synthetic setup passphrase");
     let mut again = Running::start_on_terminal(shell);
     let at = again.wait_for(0, "agent-inbox is running.").1;
     again.type_line("quit");
@@ -1667,6 +1671,289 @@ fn setup_makes_an_inbox_by_asking() {
     assert!(screen.contains("EXIT 1"), "{screen}");
     assert!(screen.contains("an inbox exists at"), "{screen}");
     assert_eq!(std::fs::read(inbox.join("config.json")).unwrap(), config);
+    relay.stop();
+}
+
+/// The kept password's record in the inbox at `dir`, as JSON, read with the passphrase.
+fn kept_record(dir: &Path, passphrase: &str) -> Option<serde_json::Value> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(agent_inbox::agent::account_password_record_in(
+            dir, passphrase,
+        ))
+        .unwrap()
+        .map(|bytes| serde_json::from_slice(&bytes).unwrap())
+}
+
+/// Replaces the kept password's record in the inbox at `dir` (`None`: removes it).
+fn replace_kept_record(dir: &Path, passphrase: &str, record: Option<Vec<u8>>) {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(agent_inbox::agent::replace_account_password_record(
+            dir, passphrase, record,
+        ))
+        .unwrap()
+}
+
+/// Every file under `dir`, recursively, that holds `needle`.
+fn files_holding(dir: &Path, needle: &[u8]) -> Vec<std::path::PathBuf> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            found.extend(files_holding(&path, needle));
+        } else if std::fs::read(&path)
+            .is_ok_and(|bytes| bytes.windows(needle.len()).any(|w| w == needle))
+        {
+            found.push(path);
+        }
+    }
+    found
+}
+
+/// Decision 015, 1, "One secret": `setup` for a new account asks no relay password, makes
+/// one, and keeps it in the encrypted store only, bound to the account and the relay.
+/// Reopening asks only the passphrase (the password variable is not read) and logs in
+/// once. A missing, corrupt or mismatched record refuses with stored-password-unusable
+/// before any request reaches the relay, with nothing asked or registered instead, even
+/// with the right password in the environment. Synthetic secrets only; the relay is
+/// reached through a counting front.
+#[test]
+fn setup_keeps_one_secret_for_a_new_account() {
+    use common::front::{Front, Rule};
+    let root = scratch("cli-one-secret");
+    let relay = DevRelay::start(&format!("t-{}-onesecret", std::process::id()));
+    let front = Front::start(&relay.url, Rule::default());
+    let inbox = root.join("erin inbox");
+    let folder = inbox.to_str().unwrap();
+    let name = format!("erin{}", std::process::id());
+    let passphrase = "synthetic one-secret passphrase";
+    let screen = setup_on_a_terminal(
+        &root,
+        &[
+            "keep its files?",
+            folder,
+            "Relay address",
+            &front.base,
+            "name on the relay",
+            &name,
+            "Passphrase for",
+            passphrase,
+            "Again, to check",
+            passphrase,
+            "agent-inbox is running.",
+            "quit",
+        ],
+    );
+    assert!(screen.contains("EXIT 0"), "{screen}");
+    assert!(!screen.contains("Password"), "{screen}");
+    assert_eq!(
+        screen
+            .matches("Unlocking your inbox also unlocks its relay account.")
+            .count(),
+        1,
+        "{screen}"
+    );
+    // The session setup opened logged in once (the registration gave init its own token).
+    assert_eq!(front.count("/login"), 1, "{:?}", front.seen());
+    let registrations = || {
+        front
+            .seen()
+            .iter()
+            .filter(|l| l.starts_with("POST ") && l.contains("/register"))
+            .count()
+    };
+    let registered = registrations();
+    assert!(registered >= 1, "{:?}", front.seen());
+
+    // config.json says the password is kept; the record is bound to its account and relay.
+    let config: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(inbox.join("config.json")).unwrap()).unwrap();
+    assert_eq!(config["accountPasswordKept"], true, "{config}");
+    let record = kept_record(&inbox, passphrase).expect("no kept password");
+    assert_eq!(record["version"], 1, "the record's version");
+    assert_eq!(record["userId"], config["userId"]);
+    assert_eq!(record["relayOrigin"], config["relay"]);
+    assert_eq!(config["relay"], front.base.as_str());
+    let password = record["password"].as_str().unwrap().to_owned();
+    assert!(
+        password.len() == 64 && password.bytes().all(|b| b.is_ascii_hexdigit()),
+        "not a generated password"
+    );
+    // Never in clear on disk (the store holds it encrypted), nor on the screen.
+    assert_eq!(
+        files_holding(&inbox, password.as_bytes()),
+        Vec::<std::path::PathBuf>::new()
+    );
+    assert!(!screen.contains(&password));
+
+    // Reopened with the passphrase alone: a command that logs in needs no password, and
+    // never asks for one (--non-interactive would refuse a missing one by name).
+    let command = |args: &[&str], password_variable: Option<&str>| {
+        let mut command = Command::new(program());
+        command
+            .arg("--dir")
+            .arg(&inbox)
+            .args(args)
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("AGENT_INBOX_STORE_PASSPHRASE", passphrase)
+            .stdin(Stdio::null());
+        if let Some(value) = password_variable {
+            command.env("AGENT_INBOX_ACCOUNT_PASSWORD", value);
+        }
+        command
+    };
+    let out = command(
+        &[
+            "--json",
+            "--non-interactive",
+            "pair",
+            "invite",
+            "--minutes",
+            "5",
+        ],
+        None,
+    )
+    .current_dir(&root)
+    .output()
+    .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(front.count("/login"), 2, "{:?}", front.seen());
+
+    // The session, as the program opens it, with a wrong password in the environment: it
+    // is not read, the kept one logs in, once.
+    let mut session =
+        Running::start_on_terminal(command(&["run"], Some("synthetic-wrong-relay-password")));
+    let at = session.wait_for(0, "agent-inbox is running.").1;
+    session.type_line("quit");
+    session.wait_for(at, "Your inbox is closed.");
+    assert!(!session.text().contains("Password"), "{}", session.text());
+    drop(session);
+    assert_eq!(front.count("/login"), 3, "{:?}", front.seen());
+
+    // Each unusable record refuses, before any request, with the right password in the
+    // environment all the same: nothing falls back to it.
+    let original = serde_json::to_vec(&record).unwrap();
+    let changed = |field: &str, value: serde_json::Value| {
+        let mut v = record.clone();
+        v[field] = value;
+        Some(serde_json::to_vec(&v).unwrap())
+    };
+    for (what, replacement, args) in [
+        ("no record", None, vec!["run"]),
+        (
+            "no record",
+            None,
+            vec!["--json", "--non-interactive", "pair", "invite"],
+        ),
+        (
+            "a corrupt record",
+            Some(b"synthetic corrupt record".to_vec()),
+            vec!["--json", "--non-interactive", "pair", "invite"],
+        ),
+        (
+            "another account",
+            changed(
+                "userId",
+                serde_json::json!(format!("@other{name}:relay.test")),
+            ),
+            vec!["--json", "--non-interactive", "pair", "invite"],
+        ),
+        (
+            "another relay",
+            changed("relayOrigin", serde_json::json!("http://127.0.0.1:9")),
+            vec!["--json", "--non-interactive", "pair", "invite"],
+        ),
+        (
+            "another relay",
+            changed("relayOrigin", serde_json::json!("http://127.0.0.1:9")),
+            vec!["run"],
+        ),
+    ] {
+        replace_kept_record(&inbox, passphrase, replacement);
+        // A long poll of the session that closed may still end at the front meanwhile;
+        // anything else, a login first of all, would be this command's.
+        let theirs = || {
+            front
+                .seen()
+                .into_iter()
+                .filter(|l| !l.starts_with("GET /_matrix/client/v3/sync"))
+                .collect::<Vec<_>>()
+        };
+        let before = theirs().len();
+        let out = command(&args, Some(&password))
+            .current_dir(&root)
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(3), "{what} {args:?}: {err}");
+        assert!(err.contains("stored-password-unusable"), "{what}: {err}");
+        assert!(err.contains("nothing was sent"), "{what}: {err}");
+        assert!(!err.contains(&password), "{what}: the password was shown");
+        assert!(
+            !String::from_utf8_lossy(&out.stdout).contains(&password),
+            "{what}: the password was shown"
+        );
+        assert_eq!(
+            theirs().len(),
+            before,
+            "{what}: the relay was contacted: {:?}",
+            &theirs()[before..]
+        );
+        replace_kept_record(&inbox, passphrase, Some(original.clone()));
+    }
+    assert_eq!(registrations(), registered, "registered again");
+    // Restored: it opens again.
+    let out = command(&["--json", "--non-interactive", "pair", "invite"], None)
+        .current_dir(&root)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // An older inbox (made by init, no flag): nothing is kept, and the password is still
+    // needed: without it, --non-interactive refuses by the variable's name.
+    let older = Owner::new(&root, "older");
+    older.once(
+        &[
+            "init",
+            "--relay",
+            &relay.url,
+            "--user",
+            &format!("older{}", std::process::id()),
+        ],
+        "",
+    );
+    let config: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(older.dir.join("config.json")).unwrap()).unwrap();
+    assert!(config.get("accountPasswordKept").is_none(), "{config}");
+    assert!(kept_record(&older.dir, older.secrets()[0]).is_none());
+    let out = older
+        .command(&["--json", "--non-interactive", "pair", "invite"])
+        .env_remove("AGENT_INBOX_ACCOUNT_PASSWORD")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(3), "{err}");
+    assert!(
+        err.contains("AGENT_INBOX_ACCOUNT_PASSWORD is not set"),
+        "{err}"
+    );
+    // With it, as before.
+    older.once(&["--json", "--non-interactive", "pair", "invite"], "");
     relay.stop();
 }
 
@@ -1757,6 +2044,40 @@ fn setup_logs_in_to_an_account_made_for_the_inbox() {
     let config: serde_json::Value =
         serde_json::from_slice(&std::fs::read(inbox.join("config.json")).unwrap()).unwrap();
     assert_eq!(config["userId"], user_id.as_str(), "{config}");
+    // Decision 015, 1: an existing account's password is never kept, and still asked.
+    assert!(!screen.contains("Unlocking your inbox"), "{screen}");
+    assert!(config.get("accountPasswordKept").is_none(), "{config}");
+    assert!(kept_record(&inbox, "synthetic setup passphrase").is_none());
+    assert!(files_holding(&inbox, password.as_bytes()).is_empty());
+    let asks = |password_variable: Option<&str>| {
+        let mut command = Command::new(program());
+        command
+            .arg("--dir")
+            .arg(&inbox)
+            .args(["--json", "--non-interactive", "pair", "invite"])
+            .current_dir(&root)
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("AGENT_INBOX_STORE_PASSPHRASE", "synthetic setup passphrase")
+            .stdin(Stdio::null());
+        if let Some(value) = password_variable {
+            command.env("AGENT_INBOX_ACCOUNT_PASSWORD", value);
+        }
+        command.output().unwrap()
+    };
+    let out = asks(None);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(3), "{err}");
+    assert!(
+        err.contains("AGENT_INBOX_ACCOUNT_PASSWORD is not set"),
+        "{err}"
+    );
+    let out = asks(Some(password));
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let device = config["deviceId"].as_str().unwrap();
     assert!(
         device.starts_with("AGENTINBOX-") && device.len() == 37,
@@ -2361,9 +2682,15 @@ fn two_sessions_pair_by_pasted_blocks_and_ask() {
     bt = b.wait_for(bt, "source order email, recorded 2029-12-01").1;
     b.type_line("y");
     bt = b
-        .wait_for(bt, "Saved. This did not change who can receive answers.")
+        .wait_for(
+            bt,
+            "Saved. For now, you'll need to approve any reply that includes this fact.",
+        )
         .1;
-    bt = b.wait_for(bt, "Next:  allow alice").1;
+    // Bob's example rules already name alice's pairing: no hint to allow her.
+    b.type_line("help");
+    bt = b.wait_for(bt, "Commands:").1;
+    assert!(!b.text().contains("Next:  allow"), "{}", b.text());
     b.type_line("allow alice");
     bt = b
         .wait_for(bt, "Let alice receive answers from your facts?")
@@ -2373,14 +2700,15 @@ fn two_sessions_pair_by_pasted_blocks_and_ask() {
     a.type_line("ask bob When is the seed order due?");
     at = a.wait_for(at, &asked("bob")).1;
     bt = b.wait_for(bt, WAITING).1;
-    b.type_line("held");
-    bt = b.wait_for(bt, "1. ").1;
-    b.type_line("show 1");
+    // Golden path, step 6: review, y, and the inbox says it was sent, by name, in place
+    // of "Recorded." and the settled line.
+    b.type_line("review");
     bt = b.wait_for(bt, "The seed order is due on 2030-03-01.").1;
-    b.type_line("approve 1");
-    bt = b.wait_for(bt, "[y/N]").1;
+    bt = b
+        .wait_for(bt, "[y = send / n = refuse it / Return = keep it waiting]")
+        .1;
     b.type_line("y");
-    let _ = bt;
+    bt = b.wait_for(bt, "Sent to alice.").1;
     let (lines, next) = answer_lines(&a, at, "bob", "When is the seed order due?");
     assert_eq!(
         lines,
@@ -2522,8 +2850,17 @@ fn two_sessions_pair_by_pasted_blocks_and_ask() {
     // Bob's fact and rule were written: his inbox opened again loads one more of each.
     let mut bob_again = bob.run();
     bob_again.wait_for(0, "4 rule(s), 5 fact(s) loaded");
+    // Who may ask, after the contacts: not alice. `allow` gave her a rule whose replies
+    // wait, but Bob's example rules also answer her without asking in another project, so
+    // "each reply waits for you" would not be true of her and is not said.
+    bob_again.wait_for(0, "Your contacts: alice.");
     bob_again.type_line("quit");
     bob_again.wait_for(0, "Your inbox is closed.");
+    assert!(
+        !bob_again.text().contains("may ask you"),
+        "{}",
+        bob_again.text()
+    );
     let _ = bt;
 
     relay.stop();

@@ -408,8 +408,10 @@ pub enum Outcome {
     Accepted(String, Option<String>, Box<crate::pairing::Acceptance>),
     /// The pairing ID and the name it was given.
     Confirmed(String, Option<String>),
-    /// A fact was written and is used from now on: its project.
-    FactAdded(String),
+    /// A fact was written and is used from now on: its project, and whether any contact
+    /// that is not revoked has a rule (golden path, step 4: the hint to allow one is given
+    /// only while none has).
+    FactAdded(String, bool),
     /// A rule was written and is used from now on.
     Allowed(Rule),
     /// What answering without asking would allow (the screen's list). Nothing is allowed.
@@ -699,6 +701,10 @@ pub trait Console {
     /// The pairings and the owner's names for them, at the start and after every command,
     /// so that names are shown and resolved as they are now (Decision 015, 3).
     fn names(&mut self, _peers: &[Peer]) {}
+    /// When the inbox opens, after the pairings: those that may ask for facts with each
+    /// reply waiting for the owner (a needs-approval `fact.lookup` rule), once each, in
+    /// the rules' order.
+    fn may_ask(&mut self, _pairing_ids: &[String]) {}
     /// The other side of a pairing confirmed it: its peer joined the pairing's room.
     fn joined(&mut self, _pairing_id: &str) {}
     /// A pairing is suspended: nothing is sent to it or accepted from it any more.
@@ -1352,6 +1358,7 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
         }
         console.names(&self.channel.peers());
         console.without_asking(&self.bound_without_asking());
+        console.may_ask(&self.askers());
         let line = self.line.clone();
         let mut held = self.desk.deadlines();
         let mut outcomes = self.desk.outcomes();
@@ -1681,6 +1688,14 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
         answering_of(self.rules.rules(), pairing_id)
     }
 
+    /// The pairings for which "each reply waits for you" is true: a needs-approval
+    /// `fact.lookup` rule, and nothing, in any project, that can send without asking (an
+    /// automatic rule, or a binding of `--without-asking`). Once each, in the rules' order
+    /// ([`Console::may_ask`], which also names only active contacts).
+    fn askers(&self) -> Vec<String> {
+        askers(self.rules.rules())
+    }
+
     /// Carries out a command. Nothing here waits for the relay.
     /// Why `name` cannot be given to a new pairing, checked before the pairing is made:
     /// its grammar, or another contact has it. Nothing is done when it cannot.
@@ -1853,7 +1868,15 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
                     Ok(valid) => {
                         let project = valid.project.clone();
                         self.facts.put(valid);
-                        Outcome::FactAdded(project)
+                        let live: Vec<String> = self
+                            .channel
+                            .peers()
+                            .into_iter()
+                            .filter(|p| p.state != "revoked")
+                            .map(|p| p.pairing_id)
+                            .collect();
+                        let any_rule = self.rules.rules().iter().any(|r| live.contains(&r.peer));
+                        Outcome::FactAdded(project, any_rule)
                     }
                     Err(e) => Outcome::Failed(e),
                 }
@@ -2301,9 +2324,26 @@ fn answering_of(rules: &[crate::inbox::Rule], pairing_id: &str) -> Answering {
     }
 }
 
+/// [`Owner::askers`], from the rules alone: the contacts answered review-first only
+/// ([`answering_of`]) with a needs-approval `fact.lookup` rule.
+fn askers(rules: &[crate::inbox::Rule]) -> Vec<String> {
+    use crate::inbox::Decision;
+    let mut askers: Vec<String> = Vec::new();
+    for rule in rules {
+        if rule.decision == Decision::NeedsApproval
+            && rule.request_type == "fact.lookup"
+            && !askers.contains(&rule.peer)
+            && answering_of(rules, &rule.peer) == Answering::ReviewFirst
+        {
+            askers.push(rule.peer.clone());
+        }
+    }
+    askers
+}
+
 #[cfg(test)]
-mod answering_tests {
-    use super::{answering_of, Answering};
+mod tests {
+    use super::{answering_of, askers, Answering};
     use crate::inbox::{Decision, Rule};
 
     fn rule(peer: &str, project: &str, decision: Decision) -> Rule {
@@ -2335,5 +2375,48 @@ mod answering_tests {
         );
         assert_eq!(answering_of(&rules, "pairing-cy"), Answering::Not);
         assert_eq!(answering_of(&rules, "pairing-di"), Answering::Not);
+    }
+
+    /// "each reply waits for you" is said only of a contact for whom it is true: a
+    /// contact with an automatic rule in another project is not named, nor is one with
+    /// only automatic or refusing rules, nor one with a binding of `--without-asking`
+    /// (which lives on a needs-approval rule), in any project.
+    #[test]
+    fn only_contacts_whose_replies_all_wait_may_ask() {
+        // A real binding, made as `allow ed --without-asking` makes one.
+        let fact = crate::inbox::ValidFact::new(crate::inbox::Fact {
+            id: "fact-0001".into(),
+            project: "garden".into(),
+            answers: vec!["fact.lookup".into()],
+            statement: "The greenhouse opens at 08:00.".into(),
+            provenance: crate::inbox::Provenance {
+                source: "site notice".into(),
+                recorded_at: time::OffsetDateTime::UNIX_EPOCH,
+            },
+            synonyms: Vec::new(),
+            reviewed: true,
+        })
+        .unwrap();
+        let offer = crate::unasked::Offer::of(
+            "pairing-ed",
+            "fact.lookup",
+            "garden",
+            &crate::inbox::MemoryFacts::new(vec![fact]),
+        )
+        .unwrap();
+        let mut bound = rule("pairing-ed", "garden", Decision::NeedsApproval);
+        bound.without_asking = offer.binding();
+        assert!(crate::unasked::Binding::of_rule(&bound).is_some());
+        let rules = [
+            rule("pairing-ana", "general", Decision::NeedsApproval),
+            rule("pairing-ana", "garden", Decision::NeedsApproval),
+            rule("pairing-bo", "general", Decision::NeedsApproval),
+            rule("pairing-bo", "garden", Decision::Auto),
+            rule("pairing-cy", "general", Decision::Auto),
+            rule("pairing-di", "general", Decision::Refuse),
+            rule("pairing-ed", "general", Decision::NeedsApproval),
+            bound,
+        ];
+        assert_eq!(askers(&rules), vec!["pairing-ana".to_owned()]);
     }
 }
