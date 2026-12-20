@@ -122,7 +122,7 @@ inbox>
 Your inbox is open in this window. From here to the end, everything is typed after `inbox>`,
 in this one window. Keep it open: your inbox answers only while it is. From here on, when your
 inbox asks you a question, your answer appears on the line under it; a command you type after
-`inbox>` stays on that line. When a line starting with * appears, no new `inbox>` follows it:
+`inbox>` stays on that line. When a line starting with `*` appears, no new `inbox>` follows it:
 just type your next command, and `inbox>` comes back after you press Return.
 
 ## 3. Add a contact
