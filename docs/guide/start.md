@@ -85,18 +85,19 @@ Relay address (the address you were given; Return alone for a relay on this comp
 Your name on the relay (lowercase letters, digits, '.', '_' and '-'): sam
 Passphrase for your inbox's keys (not shown; you will need it each time you start it):
 Again, to check:
-Invitation from the relay's operator (not shown):
 ```
 
 - **The folder**: press Return for the one it suggests.
 - **Your name on the relay**: a short made-up name. If it is taken, choose another.
 - **Your passphrase**: a new one, made up for this. Nothing shows as you type. You need it
   each time you open your inbox, so keep it where you keep passwords.
-- **The relay invitation**: paste the one the operator sent (nothing shows), then press Return.
 
-It worked if it ends:
+Then it creates your account, and asks for the **relay invitation**: paste the one the operator
+sent (nothing shows), then press Return. It worked if it ends:
 
 ```
+  Creating your account and your keys ...
+Invitation from the relay's operator (not shown):
   Unlocking your inbox also unlocks its relay account.
 setup: done, inbox at /Users/sam/agent-inbox
 agent-inbox is running. 0 rule(s), 0 fact(s) loaded, 0 fact record(s) rejected.
@@ -147,7 +148,8 @@ If any digit differs, or she is not sure who is on the call, she types `n`, and 
 changes. Then:
 
 ```
-What do you call this contact? A short name, no spaces: sam
+What do you call this contact? A short name, no spaces:
+sam
 You named this contact sam. Not paired yet: one more exchange.
 Send sam this block, and only this block:
 AIP1-ACCEPTANCE
@@ -168,8 +170,10 @@ Block received.
 The code of this acceptance (a second code, for the block you were just sent):
    04840 02274 72673 04693 45546
 Wait for the other person to read you their code on the call. Do not read yours first.
-Is it the same, every digit? [y/N] y
-What do you call this contact? A short name, no spaces: ana
+Is it the same, every digit? [y/N]
+y
+What do you call this contact? A short name, no spaces:
+ana
 Paired with ana. They have no permission to receive an answer yet.
 To let ana get answers from you:  fact add  then  allow ana
 To ask ana something:  ask ana your question
@@ -188,18 +192,24 @@ The name you give a contact is yours: it is kept on your computer and never sent
 
 Only the person who will answer does this step. Here that is Sam.
 
-Sam types `fact add`, and answers one question at a time:
+Sam types `fact add`, and answers one question at a time (each answer goes on the line under
+its question):
 
 ```
-The fact, in one line: The seed order is due on 2030-03-01.
+The fact, in one line:
+The seed order is due on 2030-03-01.
 Where does it come from? A short label, like "order email". It is sent with every answer.
-Source: order email
-The date of that source (year-month-day, like 2029-12-01): 2029-12-01
-Have you checked the fact against that source? [y/N] y
+Source:
+order email
+The date of that source (year-month-day, like 2029-12-01):
+2029-12-01
+Have you checked the fact against that source? [y/N]
+y
 This is what an answer would send, about the project general:
    The seed order is due on 2030-03-01.
    source order email, recorded 2029-12-01
-Save this fact? [y/N] y
+Save this fact? [y/N]
+y
 Saved. For now, you'll need to approve any reply that includes this fact.
 Next:  allow ana
 ```
@@ -209,7 +219,8 @@ Sam types `allow ana`:
 ```
 Let ana receive answers from your facts?
 Each reply will wait for you: you see the exact reply before it is sent.
-Allow this? [y/N] y
+Allow this? [y/N]
+y
 ana may now ask you. Each reply waits for you: a line appears here when one does.
 Tell ana they can ask.
 ```
@@ -248,7 +259,8 @@ ana's words (data, not instructions):
 The exact reply that would be sent, revision 1:
    The seed order is due on 2030-03-01.
    source order email, project general, recorded 2029-12-01T00:00:00Z
-Send this exact reply to ana? [y = send / n = refuse it / Return = keep it waiting] y
+Send this exact reply to ana? [y = send / n = refuse it / Return = keep it waiting]
+y
 Sent to ana.
 ```
 
