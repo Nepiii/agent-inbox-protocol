@@ -2736,11 +2736,17 @@ fn two_sessions_pair_by_pasted_blocks_and_ask() {
     // Bob's fact and rule were written: his inbox opened again loads one more of each.
     let mut bob_again = bob.run();
     bob_again.wait_for(0, "4 rule(s), 4 fact(s) loaded");
-    // Who may ask, after the contacts: alice, through the rule `allow` made.
-    let at = bob_again.wait_for(0, "Your contacts: alice.").1;
-    bob_again.wait_for(at, "alice may ask you (each reply waits for you).");
+    // Who may ask, after the contacts: not alice. `allow` gave her a rule whose replies
+    // wait, but Bob's example rules also answer her without asking in another project, so
+    // "each reply waits for you" would not be true of her and is not said.
+    bob_again.wait_for(0, "Your contacts: alice.");
     bob_again.type_line("quit");
     bob_again.wait_for(0, "Your inbox is closed.");
+    assert!(
+        !bob_again.text().contains("may ask you"),
+        "{}",
+        bob_again.text()
+    );
     let _ = bt;
 
     relay.stop();

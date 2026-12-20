@@ -1064,7 +1064,7 @@ impl Local {
             Some(kept) => kept,
             None => Plain(secrets.get(Secret::AccountPassword)?),
         };
-        *self.password.lock().unwrap_or_else(|e| e.into_inner()) = Some(password.0.clone());
+        *self.password.lock().unwrap_or_else(|e| e.into_inner()) = Some(Plain(password.0.clone()));
         Ok(self.loaded.start(Some(&password.0)).await?)
     }
 }
@@ -1181,12 +1181,14 @@ pub struct LoginOnUse {
     user_id: String,
     device_id: String,
     /// Filled when the password is known, which is after the local start-up.
-    password: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+    password: PasswordSlot,
     session: tokio::sync::OnceCell<HttpTransport>,
 }
 
 /// Where the account password goes once it is known (see [`LoginOnUse`]).
-type PasswordSlot = std::sync::Arc<std::sync::Mutex<Option<String>>>;
+/// The text is a [`Plain`], so it is overwritten however the slot ends: taken by the login
+/// or dropped with the transport before any login.
+type PasswordSlot = std::sync::Arc<std::sync::Mutex<Option<Plain>>>;
 
 impl LoginOnUse {
     /// The transport, and the slot to put the account password into before the agent
@@ -1205,15 +1207,14 @@ impl LoginOnUse {
 
     async fn login(&self) -> Result<HttpTransport, TransportError> {
         // Taken out of the slot: one login, and no second try with the same password.
-        let password = Plain(
-            self.password
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .take()
-                .ok_or(TransportError::NotApproved(
-                    "no account password for the relay",
-                ))?,
-        );
+        let password = self
+            .password
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            .ok_or(TransportError::NotApproved(
+                "no account password for the relay",
+            ))?;
         let anonymous = HttpTransport::for_relay(&self.relay, "")?;
         let body = json!({
             "type": "m.login.password",
@@ -3801,8 +3802,8 @@ impl ReservedFile {
 
 // ---- the live process ------------------------------------------------------------------------
 
-/// The alert surface of the terminal: one fixed line, whatever is held. Written over the
-/// `inbox> ` prompt when it is on the screen, which is then drawn again.
+/// The alert surface of the terminal: one fixed line, whatever is held. Written below the
+/// `inbox> ` prompt when it is on the screen, without touching what was typed there.
 pub struct Notice<W: Write>(pub W, pub PromptOnScreen);
 
 impl<W: Write> AlertSurface for Notice<W> {
@@ -3815,33 +3816,49 @@ impl<W: Write> AlertSurface for Notice<W> {
 
 /// The prompt `inbox> ` itself.
 pub const PROMPT: &str = "inbox> ";
-/// What returns to the start of the line and clears it, before a notice is written over
-/// the prompt.
-const CLEAR_LINE: &str = "\r\x1b[2K";
-
 /// Whether the `inbox> ` prompt is on the owner's screen now, waiting for a command: shared
-/// by the console and the notice of a waiting reply, which both write to that screen. A
-/// line written meanwhile starts on its own line, and the prompt is drawn again after it.
+/// by the console and the notice of a waiting reply, which both write to that screen.
+///
+/// The program cannot know what the owner has typed after the prompt (the terminal holds
+/// a partial line until Return), so nothing written meanwhile clears or redraws it: the
+/// first line written below a prompt starts on a new line, leaving the prompt and any
+/// typed text as they are, and the prompt is drawn again only after the next command is
+/// read.
 #[derive(Clone, Default)]
-pub struct PromptOnScreen(std::sync::Arc<std::sync::atomic::AtomicBool>);
+pub struct PromptOnScreen(std::sync::Arc<std::sync::atomic::AtomicU8>);
+
+/// No prompt on the screen.
+const PROMPT_NONE: u8 = 0;
+/// The prompt is on the screen, with the cursor after it.
+const PROMPT_SHOWN: u8 = 1;
+/// The prompt is on the screen, and lines were written below it since.
+const PROMPT_LEFT: u8 = 2;
 
 impl PromptOnScreen {
     fn get(&self) -> bool {
-        self.0.load(std::sync::atomic::Ordering::SeqCst)
+        self.0.load(std::sync::atomic::Ordering::SeqCst) != PROMPT_NONE
     }
 
     fn set(&self, shown: bool) {
-        self.0.store(shown, std::sync::atomic::Ordering::SeqCst)
+        let state = if shown { PROMPT_SHOWN } else { PROMPT_NONE };
+        self.0.store(state, std::sync::atomic::Ordering::SeqCst)
     }
 
-    /// Writes `line` and its end to `out`: over the prompt, which is drawn again after it,
-    /// when the prompt is on the screen. Whether all of it was written.
+    /// Writes `line` and its end to `out`, starting a new line first if the cursor is
+    /// after the prompt. Erases nothing and does not redraw the prompt. Whether all of it
+    /// was written.
     fn write_line(&self, out: &mut impl Write, line: &str) -> bool {
-        if self.get() {
-            write!(out, "{CLEAR_LINE}{line}\n{PROMPT}").is_ok() && out.flush().is_ok()
-        } else {
-            writeln!(out, "{line}").is_ok() && out.flush().is_ok()
-        }
+        let after_prompt = self
+            .0
+            .compare_exchange(
+                PROMPT_SHOWN,
+                PROMPT_LEFT,
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+            )
+            .is_ok();
+        let lead = if after_prompt { "\n" } else { "" };
+        writeln!(out, "{lead}{line}").is_ok() && out.flush().is_ok()
     }
 }
 
@@ -6399,7 +6416,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
             let live = self
                 .contacts
                 .iter()
-                .any(|p| &p.pairing_id == pairing_id && p.state != "revoked");
+                .any(|p| &p.pairing_id == pairing_id && p.state == "active");
             if live {
                 let who = self.who(pairing_id);
                 self.say(format!("{who} may ask you (each reply waits for you)."));
@@ -8140,26 +8157,36 @@ mod tests {
             &[
                 peer("pairing-0001", "ana", "active"),
                 peer("pairing-0002", "sam", "revoked"),
+                peer("pairing-0003", "bo", "suspended"),
+                peer("pairing-0004", "cy", "awaiting-room"),
             ],
         );
+        // Only an active contact may ask now: a suspended one, or one whose room is not
+        // there yet, is not said to.
         Console::may_ask(
             &mut t,
             &[
                 "pairing-0001".into(),
                 "pairing-0002".into(),
+                "pairing-0003".into(),
+                "pairing-0004".into(),
                 "pairing-0009".into(),
             ],
         );
-        assert_eq!(
-            String::from_utf8(t.out.clone()).unwrap(),
-            "Your contacts: ana.\nana may ask you (each reply waits for you).\n"
+        let shown = String::from_utf8(t.out.clone()).unwrap();
+        assert!(
+            shown.ends_with("\nana may ask you (each reply waits for you).\n"),
+            "{shown}"
         );
+        assert_eq!(shown.matches("may ask you").count(), 1, "{shown}");
     }
 
-    /// A notice while the prompt is on the screen starts on its own line, and the prompt
-    /// is drawn again after it; without the prompt, a line is just a line.
+    /// A notice while the prompt is on the screen starts on a new line and erases
+    /// nothing: no clearing, no redrawn prompt that would look empty while the terminal
+    /// still holds what was typed. Later lines follow plainly; once a command is read, the
+    /// next prompt is the console's own.
     #[test]
-    fn a_notice_over_the_prompt_redraws_it() {
+    fn a_notice_below_the_prompt_erases_nothing() {
         let on_screen = PromptOnScreen::default();
         let mut out = Vec::new();
         assert!(on_screen.write_line(&mut out, "* one"));
@@ -8167,14 +8194,20 @@ mod tests {
         assert!(on_screen.write_line(&mut out, "* two"));
         let mut notice = Notice(Vec::new(), on_screen.clone());
         notice.notify(b"");
+        assert_eq!(String::from_utf8(out.clone()).unwrap(), "* one\n\n* two\n");
         assert_eq!(
-            String::from_utf8(out).unwrap(),
-            "* one\n\r\x1b[2K* two\ninbox> "
+            String::from_utf8(notice.0.clone()).unwrap(),
+            "* A reply is waiting for you. Type:  review\n"
         );
-        assert_eq!(
-            String::from_utf8(notice.0).unwrap(),
-            "\r\x1b[2K* A reply is waiting for you. Type:  review\ninbox> "
-        );
+        assert!(on_screen.get(), "the prompt is still the one on the screen");
+        on_screen.set(false);
+        on_screen.set(true);
+        let mut again = Vec::new();
+        assert!(on_screen.write_line(&mut again, "* three"));
+        assert_eq!(String::from_utf8(again.clone()).unwrap(), "\n* three\n");
+        for written in [&out[..], &notice.0[..], &again[..]] {
+            assert!(!written.contains(&0x1b) && !written.contains(&b'\r'));
+        }
     }
 
     /// Decision 015, 1: the kept password's record round-trips for its own account and
@@ -11667,7 +11700,7 @@ approve 1
             };
             let relay = system_relay(&config.relay).unwrap();
             let (transport, slot) = LoginOnUse::new(&config, relay);
-            *slot.lock().unwrap() = Some("synthetic-secret".into());
+            *slot.lock().unwrap() = Some(Plain("synthetic-secret".into()));
             assert!(
                 matches!(transport.login().await, Err(TransportError::NotApproved(_))),
                 "{what}: logged in"
@@ -11685,7 +11718,7 @@ approve 1
         };
         let relay = system_relay(&config.relay).unwrap();
         let (transport, slot) = LoginOnUse::new(&config, relay);
-        *slot.lock().unwrap() = Some("synthetic-secret".into());
+        *slot.lock().unwrap() = Some(Plain("synthetic-secret".into()));
         assert!(transport.login().await.is_ok());
     }
 

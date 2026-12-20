@@ -283,13 +283,14 @@ lowercase letters, digits and `-`, starts with a letter, is not `pairing-` follo
 and no two contacts share one. A pairing made before names existed has none: it is shown by its
 pairing ID (`pairing-0001`), which still works wherever a contact is asked for; give it a name
 with `rename pairing-0001 sam`. If a name cannot be saved, the inbox stops (as for any failed write of its state): quit, open it again, and give the name then. When the inbox opens it lists its contacts by name, or says
-there are none yet, then says, for each contact with a rule that lets it ask for facts with
-each reply waiting for you, `ana may ask you (each reply waits for you).`
+there are none yet, then says, for each active contact that may ask for facts and whose replies
+all wait for you (no rule in any project sends without asking),
+`ana may ask you (each reply waits for you).`
 
 **Lines that arrive while you type.** A notice (a reply waiting, an answer, a contact that
-joined) that arrives while the `inbox> ` prompt is on the screen starts on its own line: the
-inbox clears the prompt's line first, writes the notice, then draws `inbox> ` again. What you
-had typed is still taken when you press Return, though it is no longer shown.
+joined) that arrives while the `inbox> ` prompt is on the screen starts on a new line below
+it. Nothing you typed is erased: it stays on the prompt's line, you go on typing below the
+notice, and Return sends the whole line. The prompt is drawn again after your next command.
 
 If the inbox is already open in another session, opening it again refuses with
 `This inbox is already open in another window. Use that window, or type quit there first. [store-in-use]`.

@@ -235,27 +235,15 @@ impl Running {
 
 /// An output line without `run`'s `inbox> ` prompt: on a terminal, `run` prints the prompt
 /// with no line end while it waits for a command, so the next line it prints starts with
-/// it ("inbox> ..." or, in separate mode, "T| inbox> ..."). A notice written while the
-/// prompt is on the screen starts with what clears that line ("\r\x1b[2K"; the pty
-/// bridge passes the line on without its "\r"), which goes too. Any other line is
-/// unchanged.
+/// it ("inbox> ..." or, in separate mode, "T| inbox> ..."). Any other line is unchanged.
 pub fn without_prompt(line: &str) -> String {
     const PROMPT: &str = "inbox> ";
-    const CLEAR_LINE: &str = "\x1b[2K";
     let (channel, mut rest) = match line.strip_prefix("T| ") {
         Some(rest) => ("T| ", rest),
         None => ("", line),
     };
-    loop {
-        if let Some(after) = rest.strip_prefix(PROMPT) {
-            rest = after;
-        } else if let Some(after) = rest.strip_prefix('\r') {
-            rest = after;
-        } else if let Some(after) = rest.strip_prefix(CLEAR_LINE) {
-            rest = after;
-        } else {
-            break;
-        }
+    while let Some(after) = rest.strip_prefix(PROMPT) {
+        rest = after;
     }
     format!("{channel}{rest}")
 }

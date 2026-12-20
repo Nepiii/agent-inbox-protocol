@@ -1609,19 +1609,12 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
         }
     }
 
-    /// The pairings with a needs-approval `fact.lookup` rule, once each, in the rules'
-    /// order ([`Console::may_ask`]).
+    /// The pairings for which "each reply waits for you" is true: a needs-approval
+    /// `fact.lookup` rule, and no rule of any kind, in any project, that sends without
+    /// asking. Once each, in the rules' order ([`Console::may_ask`], which also names only
+    /// active contacts).
     fn askers(&self) -> Vec<String> {
-        let mut askers: Vec<String> = Vec::new();
-        for rule in self.rules.rules() {
-            if rule.decision == crate::inbox::Decision::NeedsApproval
-                && rule.request_type == "fact.lookup"
-                && !askers.contains(&rule.peer)
-            {
-                askers.push(rule.peer.clone());
-            }
-        }
-        askers
+        askers(self.rules.rules())
     }
 
     /// Carries out a command. Nothing here waits for the relay.
@@ -2119,5 +2112,55 @@ async fn reached<L: Line, S: Future<Output = ()>>(
         if fired {
             return;
         }
+    }
+}
+
+/// [`Owner::askers`], from the rules alone.
+fn askers(rules: &[crate::inbox::Rule]) -> Vec<String> {
+    use crate::inbox::Decision;
+    let mut askers: Vec<String> = Vec::new();
+    for rule in rules {
+        if rule.decision == Decision::NeedsApproval
+            && rule.request_type == "fact.lookup"
+            && !askers.contains(&rule.peer)
+            && !rules
+                .iter()
+                .any(|other| other.peer == rule.peer && other.decision == Decision::Auto)
+        {
+            askers.push(rule.peer.clone());
+        }
+    }
+    askers
+}
+
+#[cfg(test)]
+mod tests {
+    use super::askers;
+    use crate::inbox::{Decision, Rule};
+
+    fn rule(peer: &str, project: &str, decision: Decision) -> Rule {
+        Rule {
+            peer: peer.into(),
+            request_type: "fact.lookup".into(),
+            project: project.into(),
+            decision,
+            require_reviewed: false,
+        }
+    }
+
+    /// "each reply waits for you" is said only of a contact for whom it is true: a
+    /// contact with an automatic rule in another project is not named, nor is one with
+    /// only automatic or refusing rules.
+    #[test]
+    fn only_contacts_whose_replies_all_wait_may_ask() {
+        let rules = [
+            rule("pairing-ana", "general", Decision::NeedsApproval),
+            rule("pairing-ana", "garden", Decision::NeedsApproval),
+            rule("pairing-bo", "general", Decision::NeedsApproval),
+            rule("pairing-bo", "garden", Decision::Auto),
+            rule("pairing-cy", "general", Decision::Auto),
+            rule("pairing-di", "general", Decision::Refuse),
+        ];
+        assert_eq!(askers(&rules), vec!["pairing-ana".to_owned()]);
     }
 }
