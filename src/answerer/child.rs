@@ -382,12 +382,45 @@ fn report_fds(to: &Path) -> Result<(), String> {
         .map_err(|_| "could not list the descriptors")?
         .flatten()
     {
-        let target = std::fs::read_link(e.path())
-            .map(|t| t.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        out.push_str(&format!("{}\t{target}\n", e.file_name().to_string_lossy()));
+        let name = e.file_name().to_string_lossy().into_owned();
+        let target = if cfg!(target_os = "linux") {
+            std::fs::read_link(e.path())
+                .map(|t| t.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        } else {
+            // /dev/fd entries are not links off Linux: say what each one is, by fstat.
+            name.parse::<i32>().map(described).unwrap_or_default()
+        };
+        out.push_str(&format!("{name}\t{target}\n"));
     }
     std::fs::write(to, out).map_err(|_| "could not write the descriptor report".into())
+}
+
+/// Test-only, off Linux: what descriptor `fd` is, in the words the Linux report uses
+/// ("socket:", "/dev/null"), or "dir" (the listing's own) or "other".
+#[cfg(all(feature = "test-support", not(target_os = "linux")))]
+fn described(fd: i32) -> String {
+    // SAFETY: all-zero stat values are valid to be overwritten.
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    let mut null: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `st` and `null` are writable; the path is NUL-terminated.
+    let ok = unsafe { libc::fstat(fd, &mut st) } == 0;
+    let null_ok = unsafe { libc::stat(c"/dev/null".as_ptr(), &mut null) } == 0;
+    if !ok {
+        return "other".into();
+    }
+    match st.st_mode & libc::S_IFMT {
+        libc::S_IFSOCK => "socket:".into(),
+        libc::S_IFDIR => "dir".into(),
+        libc::S_IFCHR if null_ok && st.st_rdev == null.st_rdev => "/dev/null".into(),
+        _ => "other".into(),
+    }
+}
+
+/// Linux reads link targets instead.
+#[cfg(all(feature = "test-support", target_os = "linux"))]
+fn described(_fd: i32) -> String {
+    String::new()
 }
 
 /// Closes every descriptor above 2 except `keep`.

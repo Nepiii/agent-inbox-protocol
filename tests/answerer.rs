@@ -1316,7 +1316,7 @@ impl Drop for SoftLimit {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn no_descriptor_but_the_socket_crosses_exec() {
     use std::os::fd::{AsRawFd, RawFd};
@@ -1370,9 +1370,14 @@ fn no_descriptor_but_the_socket_crosses_exec() {
     );
     assert!(took < Duration::from_secs(10), "{took:?}");
     // What the answerer held at its first instruction, before it closed anything, less
-    // the listing's own descriptor of /proc/<pid>/fd.
+    // the listing's own descriptor (of /proc/<pid>/fd on Linux; a directory of /dev/fd on
+    // macOS, where the report says what each descriptor is by fstat).
     let pid = run.pid.unwrap();
-    let listing = format!("/proc/{pid}/fd");
+    let listing = if cfg!(target_os = "linux") {
+        format!("/proc/{pid}/fd")
+    } else {
+        "dir".to_owned()
+    };
     let report = std::fs::read_to_string(&report).unwrap();
     let held: Vec<(RawFd, &str)> = report
         .lines()
