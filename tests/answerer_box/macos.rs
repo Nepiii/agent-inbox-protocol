@@ -22,6 +22,8 @@ use agent_inbox::answerer::{
 };
 use sha2::{Digest, Sha256};
 
+use super::SoftLimit;
+
 const PROGRAM: &str = env!("CARGO_BIN_EXE_agent-inbox");
 const QUESTION: &str = "How long do refunds take?";
 const REFUNDS: &str =
@@ -270,6 +272,49 @@ fn the_answerer_holds_only_standard_descriptors_and_its_socket_and_no_environmen
     }
     // No variable at all (no bubblewrap here to set PWD).
     assert_eq!(report(&run(&acting("env", &["env"]))), "env []");
+}
+
+#[test]
+fn no_descriptor_but_the_socket_crosses_exec_into_the_box() {
+    use std::os::fd::{AsRawFd, RawFd};
+    require_box();
+    let _one = one_at_a_time();
+    let file = std::fs::File::open(PROGRAM).unwrap();
+    // A descriptor of this process that is not close-on-exec, at the lowest free number.
+    // SAFETY: dup of an open descriptor; the copy has no close-on-exec flag.
+    let low = unsafe { libc::dup(file.as_raw_fd()) };
+    assert!(low > 2);
+    // And one numbered above the soft limit this test then sets: it was opened before the
+    // limit was lowered, so no scan up to the soft limit would find it.
+    let high: RawFd = 900;
+    let hard = SoftLimit::get().rlim_max;
+    assert!(
+        hard > 1024,
+        "the hard limit leaves no room for the test: {hard}"
+    );
+    let raised = SoftLimit::set(1024);
+    // SAFETY: dup2 of an open descriptor to a free number; the copy has no close-on-exec
+    // flag.
+    assert_eq!(unsafe { libc::dup2(file.as_raw_fd(), high) }, high);
+    let lowered = SoftLimit::set(512);
+    // What the answerer holds at its first instruction (/dev/fd), before it closes
+    // anything and before Seatbelt: the inbox's side alone.
+    let asked = run(&acting("exec-fds", &["fds-at-start"]));
+    drop(lowered);
+    drop(raised);
+    // SAFETY: closing the descriptors duplicated above.
+    unsafe {
+        libc::close(low);
+        libc::close(high);
+    }
+    assert!(asked.took < Duration::from_secs(10), "{:?}", asked.took);
+    let r = report(&asked);
+    let fds: Vec<&str> = r.trim_start_matches("fds ").split(',').collect();
+    // 0, 1, 2 and the socket: neither leaked descriptor.
+    assert_eq!(fds.len(), 4, "{r}");
+    assert_eq!(fds[..3], ["0", "1", "2"], "{r}");
+    assert!(!fds.contains(&low.to_string().as_str()), "{r}");
+    assert!(!fds.contains(&high.to_string().as_str()), "{r}");
 }
 
 #[test]

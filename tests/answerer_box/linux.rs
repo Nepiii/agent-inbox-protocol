@@ -19,6 +19,8 @@ use agent_inbox::answerer::{
 };
 use sha2::{Digest, Sha256};
 
+use super::SoftLimit;
+
 const PROGRAM: &str = env!("CARGO_BIN_EXE_agent-inbox");
 const QUESTION: &str = "How long do refunds take?";
 const REFUNDS: &str =
@@ -327,37 +329,6 @@ fn the_answerer_holds_only_standard_descriptors_and_its_socket_and_no_environmen
         let fds: Vec<&str> = r.trim_start_matches("fds ").split(',').collect();
         assert_eq!(fds.len(), 4, "{act}: {r}");
         assert_eq!(fds[..3], ["0", "1", "2"], "{act}: {r}");
-    }
-}
-
-/// The soft descriptor limit of this process, set for the life of the value.
-struct SoftLimit(libc::rlimit);
-
-impl SoftLimit {
-    fn get() -> libc::rlimit {
-        // SAFETY: an all-zero rlimit is a valid value to be overwritten.
-        let mut l: libc::rlimit = unsafe { std::mem::zeroed() };
-        // SAFETY: `l` is writable.
-        assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut l) }, 0);
-        l
-    }
-
-    fn set(soft: libc::rlim_t) -> SoftLimit {
-        let saved = Self::get();
-        let l = libc::rlimit {
-            rlim_cur: soft,
-            rlim_max: saved.rlim_max,
-        };
-        // SAFETY: `l` is a valid rlimit.
-        assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &l) }, 0);
-        SoftLimit(saved)
-    }
-}
-
-impl Drop for SoftLimit {
-    fn drop(&mut self) {
-        // SAFETY: restoring the limit read before.
-        unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &self.0) };
     }
 }
 
