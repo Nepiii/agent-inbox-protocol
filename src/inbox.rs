@@ -799,6 +799,9 @@ pub struct Responder<'a, F: FactSource, R: Rules> {
     pub markers: &'a mut MarkerStore,
 }
 
+/// The type and project of a request that reached the rule table, or `None`.
+pub type Reached = Option<(String, String)>;
+
 impl<F: FactSource, R: Rules> Responder<'_, F, R> {
     /// Steps 2 to 5 of spec 8.2 for a request that the transport authenticated and whose
     /// ID, version and extension the envelope layer already accepted. `message` is the
@@ -811,23 +814,32 @@ impl<F: FactSource, R: Rules> Responder<'_, F, R> {
         task_id: &str,
     ) -> Result<Handled, InboxError> {
         self.handle_admitted(pairing_id, message, now, task_id)
-            .map(|(handled, _)| handled)
+            .map(|(handled, ..)| handled)
     }
 
     /// [`Responder::handle`], and also the type and project of the request if it
     /// passed step 2 (format, validity, the replay barrier and the claim) and so
     /// reached the rule table. `None` for a request refused before that: nothing of it
-    /// is to be shown to the owner.
+    /// is to be shown to the owner. The last value says whether it was refused because no
+    /// rule covers it (not a refusing rule, nor any later step).
     pub fn handle_admitted(
         &mut self,
         pairing_id: &str,
         message: &Value,
         now: OffsetDateTime,
         task_id: &str,
-    ) -> Result<(Handled, Option<(String, String)>), InboxError> {
+    ) -> Result<(Handled, Reached, bool), InboxError> {
         let mut admitted = None;
-        let handled = self.handle_steps(pairing_id, message, now, task_id, &mut admitted)?;
-        Ok((handled, admitted))
+        let mut no_rule = false;
+        let handled = self.handle_steps(
+            pairing_id,
+            message,
+            now,
+            task_id,
+            &mut admitted,
+            &mut no_rule,
+        )?;
+        Ok((handled, admitted, no_rule))
     }
 
     fn handle_steps(
@@ -837,6 +849,7 @@ impl<F: FactSource, R: Rules> Responder<'_, F, R> {
         now: OffsetDateTime,
         task_id: &str,
         admitted: &mut Option<(String, String)>,
+        no_rule: &mut bool,
     ) -> Result<Handled, InboxError> {
         // Step 2: required metadata and format, validity, then the claim.
         let Some(request) = Request::parse(message) else {
@@ -865,6 +878,7 @@ impl<F: FactSource, R: Rules> Responder<'_, F, R> {
             .rules
             .lookup(pairing_id, &request.request_type, &request.project)
         else {
+            *no_rule = true;
             return Ok(Handled::Refuse);
         };
         if rule.decision == Decision::Refuse {

@@ -340,7 +340,7 @@ fn the_built_program_pairs_asks_holds_and_releases_only_what_was_approved() {
         lines,
         [
             format!("   {DEADLINE}"),
-            "   source note:example-001, recorded 2030-02-10".to_owned()
+            "   source note:example-001, recorded 2030-02-10T09:00:00Z".to_owned()
         ]
     );
     at = next;
@@ -405,7 +405,7 @@ fn the_built_program_pairs_asks_holds_and_releases_only_what_was_approved() {
         lines,
         [
             format!("   {EDITED}"),
-            "   source note:example-003, recorded 2026-11-01".to_owned()
+            "   source note:example-003, recorded 2026-11-01T12:00:00Z".to_owned()
         ]
     );
     at = next;
@@ -1577,30 +1577,74 @@ fn setup_makes_an_inbox_by_asking() {
     let screen = run_setup(&[
         "keep its files?",
         folder,
-        "Relay address",
+        "Relay address: ",
         &relay.url,
-        "name on the relay",
+        // This relay asks for none: Return.
+        "Relay invitation (not shown",
+        "",
+        "Your name on the relay: ",
         &name,
-        "Passphrase for",
+        "A passphrase for your inbox",
         "synthetic setup passphrase",
         "Again, to check",
         "synthetic setup passphrase",
         // Decision 015: setup ends by opening the inbox in this terminal; a new account's
         // relay password is not asked (Decision 015, 1).
-        "agent-inbox is running.",
+        "if you were sent a block, type      accept",
         "quit",
     ]);
     assert!(screen.contains("EXIT 0"), "{screen}");
-    assert!(screen.contains("A relay answered."), "{screen}");
-    assert!(
-        screen.contains(&format!("setup: done, inbox at {folder}")),
-        "{screen}"
-    );
     assert!(!screen.contains("Password"), "{screen}");
     // It says how to open it again, by the program's full path and this folder (not the
     // default one here), when it opens and when it closes.
     let program = env!("CARGO_BIN_EXE_agent-inbox");
     let reopen = format!("  {program} --dir '{folder}'");
+    // Golden path, step 2: the questions in its order and words, then its last lines, in
+    // one block, then the prompt.
+    let lines: Vec<&str> = screen.lines().map(|l| l.trim_end_matches('\r')).collect();
+    let mut at = 0;
+    for expected in [
+        "Your relay is the service that carries your sealed messages. Its operator gave you",
+        "the relay's address and, for most relays, a relay invitation that works once.",
+        &format!("Relay address: {}", relay.url),
+        "A relay answered.",
+        "Relay invitation (not shown as you paste it; press Return if you were given none): ",
+        &format!("Your name on the relay: {name}"),
+        "A passphrase for your inbox (not shown; you will need it each time you open your inbox): ",
+        "Again, to check: ",
+    ] {
+        let found = lines[at..]
+            .iter()
+            .position(|l| l.starts_with(expected.trim_end()))
+            .unwrap_or_else(|| panic!("{expected:?} not in order in {screen}"));
+        at += found + 1;
+    }
+    let last = [
+        "Creating your account and your keys…",
+        "Your passphrase also opens your relay account: there is no second password to remember.",
+        "Your inbox is ready and open in this window.",
+        "Closing this window stops your inbox. To open it again, in any window, paste this line:",
+        reopen.as_str(),
+        "",
+        "To add a contact:",
+        "  if you are the one inviting, type   invite",
+        "  if you were sent a block, type      accept",
+    ];
+    let first = lines[at..]
+        .iter()
+        .position(|l| *l == last[0])
+        .unwrap_or_else(|| panic!("no last lines in {screen}"))
+        + at;
+    assert_eq!(&lines[first..first + last.len()], last, "{screen}");
+    assert!(lines[first + last.len()].starts_with("inbox> "), "{screen}");
+    for gone in [
+        "setup: done",
+        "agent-inbox is running.",
+        "Type help for all the commands.",
+        "No contacts yet.",
+    ] {
+        assert!(!screen.contains(gone), "{gone}: {screen}");
+    }
     assert!(
         screen.contains("Closing this window stops your inbox."),
         "{screen}"
@@ -1649,17 +1693,19 @@ fn setup_makes_an_inbox_by_asking() {
     let screen = run_setup(&[
         "keep its files?",
         other.to_str().unwrap(),
-        "Relay address",
+        "Relay address: ",
         &relay.url,
-        "name on the relay",
+        "Relay invitation (not shown",
+        "",
+        "Your name on the relay: ",
         &format!("dora{}", std::process::id()),
-        "Passphrase for",
+        "A passphrase for your inbox",
         "^D",
     ]);
     assert!(screen.contains("EXIT 1"), "{screen}");
     assert!(screen.contains("nothing was made"), "{screen}");
     assert_eq!(
-        screen.matches("Passphrase for").count(),
+        screen.matches("A passphrase for your inbox").count(),
         1,
         "asked again: {screen}"
     );
@@ -1737,15 +1783,17 @@ fn setup_keeps_one_secret_for_a_new_account() {
         &[
             "keep its files?",
             folder,
-            "Relay address",
+            "Relay address: ",
             &front.base,
-            "name on the relay",
+            "Relay invitation (not shown",
+            "",
+            "Your name on the relay: ",
             &name,
-            "Passphrase for",
+            "A passphrase for your inbox",
             passphrase,
             "Again, to check",
             passphrase,
-            "agent-inbox is running.",
+            "if you were sent a block, type      accept",
             "quit",
         ],
     );
@@ -1753,7 +1801,9 @@ fn setup_keeps_one_secret_for_a_new_account() {
     assert!(!screen.contains("Password"), "{screen}");
     assert_eq!(
         screen
-            .matches("Unlocking your inbox also unlocks its relay account.")
+            .matches(
+                "Your passphrase also opens your relay account: there is no second password to remember."
+            )
             .count(),
         1,
         "{screen}"
@@ -1982,14 +2032,17 @@ fn setup_logs_in_to_an_account_made_for_the_inbox() {
         &[
             "keep its files?",
             folder,
-            "Relay address",
+            "Relay address: ",
             &relay.url,
-            "name on the relay",
+            // Asked before the name; never sent, as nothing is registered.
+            "Relay invitation (not shown",
+            "synthetic-relay-invitation",
+            "Your name on the relay: ",
             &name,
             // Not theirs: another name is asked for. The same name again, and a yes.
             question,
             "n",
-            "name on the relay",
+            "Your name on the relay: ",
             &name,
             question,
             "y",
@@ -1998,14 +2051,14 @@ fn setup_logs_in_to_an_account_made_for_the_inbox() {
             &name,
             "Its full Matrix ID",
             &user_id,
-            "Passphrase for",
+            "A passphrase for your inbox",
             "synthetic setup passphrase",
             "Again, to check",
             "synthetic setup passphrase",
             "Password of that account",
             password,
             // Decision 015: setup ends by opening the inbox in this terminal.
-            "agent-inbox is running.",
+            "if you were sent a block, type      accept",
             "quit",
         ],
     );
@@ -2034,18 +2087,21 @@ fn setup_logs_in_to_an_account_made_for_the_inbox() {
         "{screen}"
     );
     assert!(
-        screen.contains(&format!("setup: done, inbox at {folder}")),
+        screen.contains("Logging in to your account and making your keys…")
+            && screen.contains("Your inbox is ready and open in this window."),
         "{screen}"
     );
     assert!(
-        !screen.contains("synthetic setup pass") && !screen.contains(password),
+        !screen.contains("synthetic setup pass")
+            && !screen.contains(password)
+            && !screen.contains("synthetic-relay-invitation"),
         "a secret was shown: {screen}"
     );
     let config: serde_json::Value =
         serde_json::from_slice(&std::fs::read(inbox.join("config.json")).unwrap()).unwrap();
     assert_eq!(config["userId"], user_id.as_str(), "{config}");
     // Decision 015, 1: an existing account's password is never kept, and still asked.
-    assert!(!screen.contains("Unlocking your inbox"), "{screen}");
+    assert!(!screen.contains("there is no second password"), "{screen}");
     assert!(config.get("accountPasswordKept").is_none(), "{config}");
     assert!(kept_record(&inbox, "synthetic setup passphrase").is_none());
     assert!(files_holding(&inbox, password.as_bytes()).is_empty());
@@ -2691,6 +2747,31 @@ fn two_sessions_pair_by_pasted_blocks_and_ask() {
     b.type_line("help");
     bt = b.wait_for(bt, "Commands:").1;
     assert!(!b.text().contains("Next:  allow"), "{}", b.text());
+    // Before Bob allows her, Alice's question in general is refused: no rule covers it.
+    // Bob's line names her and the command that allows her, and nothing of the question.
+    a.type_line("ask bob When is the seed order due?");
+    at = a
+        .wait_for(
+            at,
+            "Asked bob. No answer yet: bob may need to approve it. It stays open for 60 minutes. The answer will appear here.",
+        )
+        .1;
+    let (refused, next) = b.wait_for(
+        bt,
+        "* A question from alice was refused: you have not allowed alice to get answers.",
+    );
+    let next = b
+        .wait_for(
+            next,
+            "  To allow it, with each reply waiting for you:  allow alice",
+        )
+        .1;
+    assert!(
+        !refused.contains("req-") && !refused.contains("seed") && !refused.contains("fact.lookup"),
+        "{refused}"
+    );
+    bt = next;
+    at = refusal(&a, at, "bob", "When is the seed order due?");
     b.type_line("allow alice");
     bt = b
         .wait_for(bt, "Let alice receive answers from your facts?")
@@ -2729,6 +2810,8 @@ fn two_sessions_pair_by_pasted_blocks_and_ask() {
             "Let alice's inbox receive automatic replies about general?",
         )
         .1;
+    // Bob's example rules also answer alice without asking in another project: Return
+    // leaves permissions as they are, and the screen says so.
     let screen = b
         .wait_for(first, "Press Return to leave permissions unchanged:")
         .1;
@@ -2834,15 +2917,48 @@ fn two_sessions_pair_by_pasted_blocks_and_ask() {
         b.text()
     );
 
+    // A question with a short validity that Bob does not review closes unanswered: Alice
+    // is told, with her question and its validity.
+    a.type_line("ask bob --minutes 1 When is the seed harvest due?");
+    at = a
+        .wait_for(
+            at,
+            "Asked bob. No answer yet: bob may need to approve it. It stays open for 1 minute. The answer will appear here.",
+        )
+        .1;
+    bt = b.wait_for(bt, WAITING).1;
+    at = a
+        .wait_for(
+            at,
+            "* Your question to bob \"When is the seed harvest due?\" got no answer before its time ran out (1 minute).",
+        )
+        .1;
+    at = a.wait_for(at, "  Ask again if you still need it.").1;
+
     // A rename changes only the name: the pairing ID still works, the new name too.
     a.type_line("rename bob robert");
     a.type_line("peers");
     a.wait_for(at, "robert: pairing-0001,");
 
-    for r in [&mut a, &mut b] {
-        r.type_line("quit");
-        r.wait_for(0, "Your inbox is closed.");
-    }
+    a.type_line("quit");
+    a.wait_for(0, "Your inbox is closed.");
+    // Bob quits with two replies waiting for him (the seed delivery and the last seed
+    // order question): asked first. Return stays; y quits.
+    let quit_question =
+        "2 replies to alice are waiting and will be dropped; alice will not be told.";
+    let quit_choice = "  Review them first, or quit anyway? [y = quit / Return = stay]";
+    b.type_line("quit");
+    bt = b.wait_for(bt, quit_question).1;
+    bt = b.wait_for(bt, quit_choice).1;
+    b.type_line("");
+    b.type_line("peers");
+    bt = b.wait_for(bt, "alice: pairing-").1;
+    assert!(!b.text().contains("Your inbox is closed."), "{}", b.text());
+    b.type_line("quit");
+    bt = b.wait_for(bt, quit_question).1;
+    bt = b.wait_for(bt, quit_choice).1;
+    b.type_line("y");
+    b.wait_for(bt, "Your inbox is closed.");
     // Reopened, an inbox says who is in it, by name.
     let mut again = alice.run();
     again.wait_for(0, "Your contacts: robert.");
