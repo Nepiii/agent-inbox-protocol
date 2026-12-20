@@ -1002,7 +1002,9 @@ pub fn smoke(program: &Path, limit: Duration) -> Result<(), Refusal> {
     // through, in a child between its fork and its exec (close-on-exec closes it only at
     // exec). That one error is retried, within the limit; any other refusal is final, and
     // its error is named.
-    let started = Instant::now();
+    // One budget for the whole smoke run: the start (with its retries), the run and its
+    // output all end at this deadline; a late start gets no fresh time.
+    let deadline = Instant::now() + limit;
     let mut child = loop {
         let spawned = Command::new(program)
             .arg("--help")
@@ -1014,7 +1016,7 @@ pub fn smoke(program: &Path, limit: Duration) -> Result<(), Refusal> {
             .spawn();
         match spawned {
             Ok(child) => break child,
-            Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) && started.elapsed() < limit => {
+            Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) && Instant::now() < deadline => {
                 std::thread::sleep(Duration::from_millis(20));
             }
             Err(e) => return Err(failed(&format!("could not be started ({e})"))),
@@ -1029,7 +1031,6 @@ pub fn smoke(program: &Path, limit: Duration) -> Result<(), Refusal> {
         }
         let _ = send.send(out);
     });
-    let deadline = Instant::now() + limit;
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
@@ -1047,9 +1048,9 @@ pub fn smoke(program: &Path, limit: Duration) -> Result<(), Refusal> {
         }
     };
     // Whatever it started may still hold its output open: the output is waited for only
-    // until the limit.
+    // until the same deadline.
     let out = receive
-        .recv_timeout(deadline.saturating_duration_since(Instant::now()) + Duration::from_secs(1))
+        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
         .map_err(|_| failed("did not finish its output in time"))?;
     let first = out.split(|b| *b == b'\n').next().unwrap_or_default();
     if !status.success() || first != SMOKE_ANSWER.as_bytes() {
@@ -1122,6 +1123,29 @@ mod tests {
         });
         smoke(&program, Duration::from_secs(10)).unwrap();
         holder.join().unwrap();
+        // One budget: busy for most of a 1 s limit, then a program that needs longer than
+        // what is left: refused in time, with no fresh budget after the late start.
+        let slow = dir.join("slow");
+        let mut file = std::fs::File::create(&slow).unwrap();
+        file.write_all(b"#!/bin/sh\nsleep 0.6\necho 'Usage: agent-inbox setup'\n")
+            .unwrap();
+        std::fs::set_permissions(&slow, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let holder = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(700));
+            drop(file);
+        });
+        let started = Instant::now();
+        let refusal = smoke(&slow, Duration::from_secs(1)).unwrap_err();
+        holder.join().unwrap();
+        let took = started.elapsed();
+        assert!(
+            format!("{refusal:?}").contains("smoke-failed"),
+            "{refusal:?}"
+        );
+        assert!(
+            took < Duration::from_millis(1600),
+            "took {took:?}: a fresh budget was given"
+        );
         // Busy for longer than the limit: refused, with the error named.
         let file = std::fs::OpenOptions::new()
             .write(true)
