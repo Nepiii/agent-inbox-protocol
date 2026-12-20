@@ -127,3 +127,87 @@ cmp -s "$out/check/THIRD-PARTY-NOTICES" THIRD-PARTY-NOTICES \
 echo "agent-inbox sha256: $sha"
 echo "THIRD-PARTY-NOTICES sha256: $(shasum -a 256 THIRD-PARTY-NOTICES | cut -d' ' -f1)"
 echo "commit: $head"
+
+# The one-command installer (Decision 016) on this Mac, with the program just checked: a
+# synthetic release made from this very tar (the same bytes for the four names), composed by
+# scripts/install-compose.py, and the composer's own Mac command run under zsh, as a person
+# pastes it. Only /usr/bin and /bin are on PATH (no GitHub CLI, no developer tools beyond the
+# system's), with a curl stand-in that serves the composed files from disk (no network). HOME is
+# a fresh private folder under this account's real home, so the installer's trusted-chain check
+# meets this machine's real /Users folder and its ACL. Checked: the success lines and the
+# reopen path; a second paste refused [destination-exists]; a wrong program pin refused before
+# the program runs [member-digest]; a home inside a folder anyone may write to refused before
+# any download [staging].
+echo "== installer"
+inst="$(mktemp -d "$HOME/aip-installer-check.XXXXXX")"
+trap 'rm -rf "$inst"' EXIT
+chmod 700 "$inst"
+mkdir -m 700 "$inst/archives" "$inst/site" "$inst/fake"
+for p in macos-arm64 linux-x86_64 linux-aarch64 linux-x86_64-musl; do
+  cp "$out/agent-inbox-macos-arm64.tar" "$inst/archives/agent-inbox-v9.9.9-$p.tar"
+done
+( cd "$inst/archives" && for f in agent-inbox-v9.9.9-*.tar; do shasum -a 256 "$f"; done ) > "$inst/receipts"
+python3 -I scripts/install-compose.py v9.9.9 "$head" "$inst/receipts" "$inst/archives" \
+  "$inst/site/install-v9.9.9" > "$inst/composed" || fail "the installer could not be composed"
+cp "$inst/archives/"*.tar "$inst/site/"
+mac_command="$(sed -n 's/^command Mac: //p' "$inst/composed")"
+[ -n "$mac_command" ] || fail "the composer printed no Mac command"
+cat > "$inst/fake/curl" <<FAKE
+#!/bin/sh
+out=''; url=''
+while [ \$# -gt 0 ]; do case "\$1" in -o) out=\$2; shift 2;; --proto|--proto-redir) shift 2;; -*) shift;; *) url=\$1; shift;; esac; done
+f="$inst/site/\${url##*/}"; [ -f "\$f" ] || exit 22
+case "\$f" in *.tar) if [ -n "\${SLOW_CURL-}" ]; then : > "$inst/download-started"; sleep 60; fi ;; esac
+if [ -n "\$out" ]; then cp "\$f" "\$out"; else cat "\$f"; fi
+FAKE
+chmod 755 "$inst/fake/curl"
+paste_as() { # paste_as <home> <command> [SLOW_CURL=1]: the line a person pastes, in zsh, then PATH
+  env -i HOME="$1" PATH="$inst/fake:/usr/bin:/bin" TERM=dumb LANG=en_US.UTF-8 ${3:+"$3"} \
+    /bin/zsh -f -c "$2 && echo \"PATH-NOW=\$PATH\""
+}
+has() { grep -q -- "$2" <<<"$1"; }        # has <text> <pattern>
+last_ends() { [[ "$(tail -n 1 <<<"$1")" == *"$2" ]]; }
+home="$inst/sam"
+mkdir -m 700 "$home"
+result="$(paste_as "$home" "$mac_command")" || fail "the pasted command failed: $result"
+echo "$result"
+grep -qx 'Installed.' <<<"$result" || fail "no 'Installed.' line"
+grep -qxF "  $home/aip/agent-inbox" <<<"$result" || fail "no reopen line"
+grep -qF "PATH-NOW=$home/aip:" <<<"$result" || fail "PATH not set after success"
+[ "$("$home/aip/agent-inbox" --help 2>&1 | head -1)" = "Usage: agent-inbox setup" ] \
+  || fail "the installed program does not answer by its full path"
+[ "$(ls -A "$home")" = aip ] || fail "the install left something else in the home folder"
+again="$(paste_as "$home" "$mac_command" 2>&1)" && fail "a second paste succeeded"
+last_ends "$again" '[destination-exists]' || fail "second paste: $again"
+sed -E "s/^(SHA256_[A-Z0-9_]+_PROGRAM)='[0-9a-f]{64}'$/\1='$(printf 'ab%.0s' $(seq 32))'/" \
+  "$inst/site/install-v9.9.9" > "$inst/edited"
+grep -q "^SHA256_MACOS_ARM64_PROGRAM='abab" "$inst/edited" || fail "the program pin was not edited"
+home2="$inst/sam2"
+mkdir -m 700 "$home2"
+bad="$(env -i HOME="$home2" PATH="$inst/fake:/usr/bin:/bin" LANG=en_US.UTF-8 /bin/sh "$inst/edited" 2>&1)" \
+  && fail "a wrong program pin installed"
+last_ends "$bad" '[member-digest]' || fail "wrong pin: $bad"
+[ ! -e "$home2/aip" ] || fail "a wrong program pin left ~/aip"
+mkdir -m 777 "$inst/open"
+chmod 777 "$inst/open"
+mkdir -m 700 "$inst/open/sam"
+unsafe="$(paste_as "$inst/open/sam" "$mac_command" 2>&1)" && fail "a home under a 777 folder installed"
+last_ends "$unsafe" '[staging]' || fail "unsafe home: $unsafe"
+# An interrupt, as Control-C sends it to the whole foreground job: the pasted command in a
+# process group of its own (perl's setpgrp; macOS has no setsid), with SIGINT's default
+# restored first (a background command of a script starts with SIGINT ignored, and an ignored
+# signal stays ignored across exec), SIGINT to that group once the archive's download has
+# started. Nothing may be left: no ~/aip, no staging folder.
+home3="$inst/sam3"
+mkdir -m 700 "$home3"
+perl -e '$SIG{INT} = "DEFAULT"; setpgrp(0, 0); exec @ARGV' env -i HOME="$home3" PATH="$inst/fake:/usr/bin:/bin" \
+  LANG=en_US.UTF-8 SLOW_CURL=1 /bin/zsh -f -c "$mac_command" > "$inst/interrupted.out" 2>&1 &
+pid=$!
+for _ in $(seq 100); do [ -e "$inst/download-started" ] && break; sleep 0.2; done
+[ -e "$inst/download-started" ] || fail "the interrupted install never reached its download"
+kill -INT -- "-$pid"
+wait "$pid" && fail "an interrupted install exited 0"
+sleep 1
+[ -z "$(ls -A "$home3")" ] || fail "an interrupted install left: $(ls -A "$home3")"
+echo "installer: installs, reopens, refuses a second paste, a wrong pin and an unsafe home;"
+echo "installer: an interrupt during the download leaves nothing"
