@@ -6796,21 +6796,13 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
                 _ => {}
             }
         }
-        // A reply dropped unsent: its question ran out of time while the contact is still
-        // paired, or the pairing went. In plain words, and no request ID.
+        // A reply dropped unsent. The release layer does not say why (its question ran out
+        // of time, or its pairing went), so neither does this line; no request ID.
         if released == Released::Discarded {
             let who = self.who(&key.pairing_id);
-            let paired = self
-                .contacts
-                .iter()
-                .any(|p| p.pairing_id == key.pairing_id && p.state == "active");
-            return self.say(if !paired {
-                format!("* {who}'s question was dropped: {who} is no longer paired with you. Nothing was sent.")
-            } else if decided {
-                format!("* {who}'s question ran out of time before the reply could be sent. Nothing was sent.")
-            } else {
-                format!("* {who}'s question ran out of time before you decided. Nothing was sent.")
-            });
+            return self.say(format!(
+                "* The reply to {who} was dropped. Nothing was sent."
+            ));
         }
         self.say(format!(
             "* Reply to request {} from {}: {}.",
@@ -10691,31 +10683,27 @@ mod tests {
         assert_eq!(out.text(), "inbox> ");
     }
 
-    /// A reply dropped unsent says why in plain words, with no request ID: its question
-    /// ran out of time (before a decision, or after one), or the pairing went.
+    /// A reply dropped unsent is said in plain words, with no request ID, and no reason
+    /// the release layer did not give.
     #[test]
-    fn a_dropped_reply_says_why_in_plain_words() {
+    fn a_dropped_reply_says_so_in_plain_words() {
         let key = ItemKey::new("pairing-0001", "req-0001");
-        let peer = |state: &'static str| Peer {
+        let mut t = Terminal::new(&b""[..], Vec::new());
+        t.contacts = vec![Peer {
             pairing_id: "pairing-0001".into(),
             name: Some("ana".into()),
             user_id: "@ana:relay.test".into(),
-            state,
+            state: "active",
             paired_on: None,
-        };
-        let mut t = Terminal::new(&b""[..], Vec::new());
-        t.contacts = vec![peer("active")];
+        }];
         t.contacts_known = true;
         t.settled(&key, Released::Discarded);
         t.reviewed.insert(key.clone());
         t.settled(&key, Released::Discarded);
-        t.contacts = vec![peer("revoked")];
-        t.settled(&key, Released::Discarded);
         assert_eq!(
             String::from_utf8(t.out.clone()).unwrap(),
-            "* ana's question ran out of time before you decided. Nothing was sent.\n\
-             * ana's question ran out of time before the reply could be sent. Nothing was sent.\n\
-             * ana's question was dropped: ana is no longer paired with you. Nothing was sent.\n"
+            "* The reply to ana was dropped. Nothing was sent.\n\
+             * The reply to ana was dropped. Nothing was sent.\n"
         );
     }
 

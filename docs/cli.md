@@ -360,10 +360,9 @@ listing: after a new alert, type `held` again before using it.
 
 A command's own result comes before the next `inbox> `: after `review`'s `y` or `n`, and
 after `ask`, the prompt waits for that line ("Sent to ana.", "Asked sam. …"), at most 2
-seconds, so that it is never printed under an empty prompt. A reply dropped unsent says
-why, with no request ID: `* ana's question ran out of time before you decided. Nothing was
-sent.` (or `… before the reply could be sent.` after a decision), or `* ana's question was
-dropped: ana is no longer paired with you. Nothing was sent.`
+seconds, so that it is never printed under an empty prompt. A reply dropped unsent (its
+question ran out of time, or its pairing went) says so with no request ID: `* The reply to
+ana was dropped. Nothing was sent.`
 
 What becomes of each reply is printed when it happens: sent, refused, destroyed
 (expired, or its pairing is gone), or "handed over, but not confirmed" (see Limits). A
