@@ -73,7 +73,7 @@ today and later.
 
 If it ends with a word in square brackets instead, the program was not installed. Do not run it
 again: send that word to whoever gave you the line. If the line names a folder that was left
-behind, say so too, and leave the folder as it is.
+behind, say that it does (not its path), and leave the folder as it is.
 
 ## 2. Your inbox
 
@@ -333,7 +333,7 @@ you are dropped when the inbox closes: the person who asked is not told, and has
 
 | You see | What to do |
 |---|---|
-| A line of the install that ends with a word in square brackets | The program was not installed. Do not run it again: send the word to whoever gave you the line, and any folder the line names. |
+| A line of the install that ends with a word in square brackets | The program was not installed. Do not run it again: send the word to whoever gave you the line, and say whether the line names a folder that was left behind (not its path). |
 | `agent-inbox: command not found` | You are in another window than the install's: paste the full line it printed instead. |
 | `That name is taken on this relay. Is it an account made for this inbox, with its password? [y/N]` | Answer `n`, then choose another name. |
 | `The relay did not accept this invitation. Check you typed it exactly; …` `[invitation-refused]` | Check that you pasted the invitation you were given, exactly, then run `agent-inbox setup` again with it. If it still fails, it may be used or expired: ask the operator privately for a new one. Never send an invitation to anyone to troubleshoot it. |
