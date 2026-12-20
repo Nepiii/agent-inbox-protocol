@@ -2758,8 +2758,14 @@ fn two_sessions_pair_by_pasted_blocks_and_ask() {
         .1;
     let (refused, next) = b.wait_for(
         bt,
-        "* A question from alice was refused: you have not allowed alice to get answers. To allow it, with each reply waiting for you:  allow alice",
+        "* A question from alice was refused: you have not allowed alice to get answers.",
     );
+    let next = b
+        .wait_for(
+            next,
+            "  To allow it, with each reply waiting for you:  allow alice",
+        )
+        .1;
     assert!(
         !refused.contains("req-") && !refused.contains("seed") && !refused.contains("fact.lookup"),
         "{refused}"
@@ -2924,9 +2930,10 @@ fn two_sessions_pair_by_pasted_blocks_and_ask() {
     at = a
         .wait_for(
             at,
-            "* Your question to bob \"When is the seed harvest due?\" got no answer before its time ran out (1 minute). Ask again if you still need it.",
+            "* Your question to bob \"When is the seed harvest due?\" got no answer before its time ran out (1 minute).",
         )
         .1;
+    at = a.wait_for(at, "  Ask again if you still need it.").1;
 
     // A rename changes only the name: the pairing ID still works, the new name too.
     a.type_line("rename bob robert");
@@ -2937,15 +2944,19 @@ fn two_sessions_pair_by_pasted_blocks_and_ask() {
     a.wait_for(0, "Your inbox is closed.");
     // Bob quits with two replies waiting for him (the seed delivery and the last seed
     // order question): asked first. Return stays; y quits.
-    let quit_question = "2 replies to alice are waiting and will be dropped; alice will not be told. Review them first, or quit anyway? [y = quit / Return = stay]";
+    let quit_question =
+        "2 replies to alice are waiting and will be dropped; alice will not be told.";
+    let quit_choice = "  Review them first, or quit anyway? [y = quit / Return = stay]";
     b.type_line("quit");
     bt = b.wait_for(bt, quit_question).1;
+    bt = b.wait_for(bt, quit_choice).1;
     b.type_line("");
     b.type_line("peers");
     bt = b.wait_for(bt, "alice: pairing-").1;
     assert!(!b.text().contains("Your inbox is closed."), "{}", b.text());
     b.type_line("quit");
     bt = b.wait_for(bt, quit_question).1;
+    bt = b.wait_for(bt, quit_choice).1;
     b.type_line("y");
     b.wait_for(bt, "Your inbox is closed.");
     // Reopened, an inbox says who is in it, by name.

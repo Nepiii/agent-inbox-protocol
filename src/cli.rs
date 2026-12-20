@@ -4414,6 +4414,12 @@ pub struct Terminal<R, W> {
     /// The reply a `review` decision was just given for: its `Decided` says nothing, and
     /// its outcome is said in the review's words when it is settled.
     deciding: Option<ItemKey>,
+    /// Questions accepted by `ask` whose own line ("Asked sam. …") is not said yet.
+    asks_pending: std::collections::BTreeSet<String>,
+    /// Until when the prompt waits for a command's own result line (a review decision's
+    /// "Sent to ana.", an ask's "Asked sam. …"), so that it comes before the prompt. Bounded,
+    /// so that a slow relay never leaves the window without a prompt.
+    hold_prompt_until: Option<tokio::time::Instant>,
     /// Replies decided by `review`, until their outcome is said.
     reviewed: std::collections::BTreeSet<ItemKey>,
     /// The contacts and projects whose replies go out without asking now, as (pairing,
@@ -4742,6 +4748,8 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
             prompt: false,
             prompted: PromptOnScreen::default(),
             deciding: None,
+            asks_pending: std::collections::BTreeSet::new(),
+            hold_prompt_until: None,
             reviewed: std::collections::BTreeSet::new(),
             bound: Vec::new(),
         }
@@ -5765,15 +5773,15 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
         }
         let first = match (waiting.len(), whos.as_slice()) {
             (1, [who]) => format!(
-                "A reply to {who} is waiting and will be dropped; {who} will not be told. Review it first"
+                "A reply to {who} is waiting and will be dropped; {who} will not be told.\n  Review it first"
             ),
             (n, [who]) => format!(
-                "{n} replies to {who} are waiting and will be dropped; {who} will not be told. Review them first"
+                "{n} replies to {who} are waiting and will be dropped; {who} will not be told.\n  Review them first"
             ),
             (n, _) => {
                 let (last, rest) = whos.split_last().expect("not empty");
                 format!(
-                    "{n} replies, to {} and {last}, are waiting and will be dropped; they will not be told. Review them first",
+                    "{n} replies, to {} and {last}, are waiting and will be dropped; they will not be told.\n  Review them first",
                     rest.join(", ")
                 )
             }
@@ -5943,6 +5951,24 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
         });
         if self.said(lines.join("\n")) {
             self.waiting = Some(Waiting::WithoutAskingConfirm(Box::new(offer), answering));
+        }
+    }
+
+    /// Lets the prompt wait, at most 2 seconds, for the last command's own result line.
+    fn hold_prompt(&mut self) {
+        self.hold_prompt_until =
+            Some(tokio::time::Instant::now() + std::time::Duration::from_secs(2));
+    }
+
+    /// Whether the prompt waits now: a result line is on its way and its time is not up.
+    fn holding_prompt(&mut self) -> bool {
+        let pending = !self.reviewed.is_empty() || !self.asks_pending.is_empty();
+        match self.hold_prompt_until {
+            Some(until) if pending && tokio::time::Instant::now() < until => true,
+            _ => {
+                self.hold_prompt_until = None;
+                false
+            }
         }
     }
 
@@ -6261,6 +6287,8 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                 // guards that, forgetting the oldest kept first (its answer then names the
                 // request ID instead of the text).
                 if let Some((id, text, minutes)) = self.asking.take() {
+                    self.asks_pending.insert(id.clone());
+                    self.hold_prompt();
                     if self.asked_order.len() >= 64 {
                         if let Some(oldest) = self.asked_order.pop_front() {
                             self.asked_text.remove(&oldest);
@@ -6609,6 +6637,8 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
             Owner(Option<String>),
             Machine(Option<MachineLine>),
             Stop,
+            /// The time the prompt waited for a result line is up.
+            Tick,
         }
         loop {
             // accept or confirm under way: nothing else reads the terminal until its step
@@ -6660,12 +6690,19 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
                 }
                 continue;
             }
-            // The prompt, once for each wait for a command (not inside a question).
-            if self.prompt && !self.prompted.get() && self.waiting.is_none() {
+            // The prompt, once for each wait for a command (not inside a question), after the
+            // last command's own result line when that line is on its way.
+            let holding = self.holding_prompt();
+            if self.prompt && !self.prompted.get() && self.waiting.is_none() && !holding {
                 self.prompted
                     .set(write!(self.out, "{PROMPT}").is_ok() && self.out.flush().is_ok());
             }
             // `next_line` may be dropped and called again without losing input.
+            let hold = if holding {
+                self.hold_prompt_until
+            } else {
+                None
+            };
             let got = {
                 let (lines, machine, stop) = (&mut self.lines, &mut self.machine, &mut self.stop);
                 tokio::select! {
@@ -6677,6 +6714,12 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
                         }
                     } => Got::Stop,
                     line = lines.next_line() => Got::Owner(line.ok().flatten()),
+                    _ = async {
+                        match hold {
+                            Some(until) => tokio::time::sleep_until(until).await,
+                            None => std::future::pending::<()>().await,
+                        }
+                    } => Got::Tick,
                     line = async {
                         match machine.as_mut() {
                             Some(machine) => machine.next_line().await.ok().flatten(),
@@ -6686,6 +6729,10 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
                 }
             };
             match got {
+                Got::Tick => {
+                    self.hold_prompt_until = None;
+                    continue;
+                }
                 Got::Stop => {
                     self.stop = None;
                     return Some(Command::Stop);
@@ -6717,6 +6764,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
         if let Some(key) = self.deciding.take() {
             if matches!(outcome, Outcome::Decided) {
                 self.reviewed.insert(key);
+                self.hold_prompt();
                 return;
             }
         }
@@ -6735,7 +6783,8 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
         self.shown.retain(|(shown, _), _| shown != key);
         // A reply decided by `review`: its outcome in the review's words (golden path,
         // step 6), when it is one of the two the decision asked for.
-        if self.reviewed.remove(key) {
+        let decided = self.reviewed.remove(key);
+        if decided {
             let who = self.who(&key.pairing_id);
             match released {
                 Released::Sent => return self.say(format!("Sent to {who}.")),
@@ -6746,6 +6795,22 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
                 }
                 _ => {}
             }
+        }
+        // A reply dropped unsent: its question ran out of time while the contact is still
+        // paired, or the pairing went. In plain words, and no request ID.
+        if released == Released::Discarded {
+            let who = self.who(&key.pairing_id);
+            let paired = self
+                .contacts
+                .iter()
+                .any(|p| p.pairing_id == key.pairing_id && p.state == "active");
+            return self.say(if !paired {
+                format!("* {who}'s question was dropped: {who} is no longer paired with you. Nothing was sent.")
+            } else if decided {
+                format!("* {who}'s question ran out of time before the reply could be sent. Nothing was sent.")
+            } else {
+                format!("* {who}'s question ran out of time before you decided. Nothing was sent.")
+            });
         }
         self.say(format!(
             "* Reply to request {} from {}: {}.",
@@ -6846,7 +6911,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
             format!("allow {who} --project {}", inert(project))
         };
         self.say(format!(
-            "* A question from {who} was refused: you have not allowed {who} to get answers. To allow it, with each reply waiting for you:  {allow}"
+            "* A question from {who} was refused: you have not allowed {who} to get answers.\n  To allow it, with each reply waiting for you:  {allow}"
         ));
     }
 
@@ -6961,6 +7026,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
     }
 
     fn committed(&mut self, pairing_id: &str, request_id: &str) {
+        self.asks_pending.remove(request_id);
         let who = self.who(pairing_id);
         // How long it stays open: its validity as asked (kept with its text, or still
         // being accepted).
@@ -6984,6 +7050,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
     }
 
     fn uncertain(&mut self, pairing_id: &str, request_id: &str, why: &str) {
+        self.asks_pending.remove(request_id);
         self.forget_question(request_id);
         self.say(format!(
             "* Request {} to {} is no longer tried, and whether it was sent is not known: {}",
@@ -6994,6 +7061,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
     }
 
     fn question_closed(&mut self, pairing_id: &str, request_id: &str, timed_out: bool) {
+        self.asks_pending.remove(request_id);
         // What is kept of the question goes with it. Its time ran out: said, with its text
         // if it was kept (golden path, step 5). Gone with its pairing: nothing is said here.
         let kept = self.asked_text.get(request_id).cloned();
@@ -7004,18 +7072,19 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
         let who = self.who(pairing_id);
         let line = match kept {
             Some((text, minutes)) => format!(
-                "* Your question to {who} \"{}\" got no answer before its time ran out ({}). Ask again if you still need it.",
+                "* Your question to {who} \"{}\" got no answer before its time ran out ({}).\n  Ask again if you still need it.",
                 inert(&text),
                 minutes_said(minutes)
             ),
             None => format!(
-                "* Your question to {who} got no answer before its time ran out. Ask again if you still need it."
+                "* Your question to {who} got no answer before its time ran out.\n  Ask again if you still need it."
             ),
         };
         self.say(line);
     }
 
     fn unsent(&mut self, pairing_id: &str, request_id: &str, why: &str) {
+        self.asks_pending.remove(request_id);
         self.forget_question(request_id);
         self.say(format!(
             "* Request {} to {} was not sent: {}",
@@ -8819,7 +8888,7 @@ mod tests {
         assert!(t.asked_order.is_empty());
         assert_eq!(
             printed(&t),
-            "* Your question to sam \"When is the seed order due?\\u{1b}[2J\" got no answer before its time ran out (60 minutes). Ask again if you still need it.\n"
+            "* Your question to sam \"When is the seed order due?\\u{1b}[2J\" got no answer before its time ran out (60 minutes).\n  Ask again if you still need it.\n"
         );
 
         // Its text not kept (forgotten past the bound): said without it.
@@ -8828,7 +8897,7 @@ mod tests {
         Console::question_closed(&mut t, "pairing-0001", "req-q7", true);
         assert_eq!(
             printed(&t),
-            "* Your question to sam got no answer before its time ran out. Ask again if you still need it.\n"
+            "* Your question to sam got no answer before its time ran out.\n  Ask again if you still need it.\n"
         );
     }
 
@@ -10573,7 +10642,7 @@ mod tests {
             Console::question_closed(&mut t, "pairing-0001", &id, true);
             assert!(
                 printed(&t).ends_with(&format!(
-                    "* Your question to sam \"When is the seed order due?\" got no answer before its time ran out ({minutes}). Ask again if you still need it.\n"
+                    "* Your question to sam \"When is the seed order due?\" got no answer before its time ran out ({minutes}).\n  Ask again if you still need it.\n"
                 )),
                 "{}",
                 printed(&t)
@@ -10582,6 +10651,74 @@ mod tests {
     }
 
     /// Golden path, step 6: a reply that no fact matches is said as such in `review`.
+    /// A command's own result comes before the next prompt: after a review decision, the
+    /// prompt waits for "Sent to ana." (at most 2 seconds), so the window never shows an
+    /// empty prompt with the result printed under it.
+    #[tokio::test(start_paused = true)]
+    async fn a_commands_own_result_comes_before_the_prompt() {
+        let key = ItemKey::new("pairing-0001", "req-0001");
+        let out = Shared::default();
+        let mut t = Terminal::new(
+            tokio::io::BufReader::new(&b"peers\npeers\n"[..]),
+            out.clone(),
+        );
+        t.prompt = true;
+        t.contacts = vec![Peer {
+            pairing_id: "pairing-0001".into(),
+            name: Some("ana".into()),
+            user_id: "@ana:relay.test".into(),
+            state: "active",
+            paired_on: None,
+        }];
+        t.contacts_known = true;
+        t.deciding = Some(key.clone());
+        t.answer(Outcome::Decided);
+        assert!(t.next().await.is_some());
+        assert!(!out.text().contains("inbox> "), "{}", out.text());
+        t.settled(&key, Released::Sent);
+        assert!(t.next().await.is_some());
+        assert_eq!(out.text(), "Sent to ana.\ninbox> ");
+
+        // A result that does not come within 2 seconds does not keep the prompt away.
+        let (input, _keep) = tokio::io::duplex(64);
+        let out = Shared::default();
+        let mut t = Terminal::new(tokio::io::BufReader::new(input), out.clone());
+        t.prompt = true;
+        t.deciding = Some(key.clone());
+        t.answer(Outcome::Decided);
+        let waited = tokio::time::timeout(std::time::Duration::from_secs(3), t.next()).await;
+        assert!(waited.is_err(), "no command was typed");
+        assert_eq!(out.text(), "inbox> ");
+    }
+
+    /// A reply dropped unsent says why in plain words, with no request ID: its question
+    /// ran out of time (before a decision, or after one), or the pairing went.
+    #[test]
+    fn a_dropped_reply_says_why_in_plain_words() {
+        let key = ItemKey::new("pairing-0001", "req-0001");
+        let peer = |state: &'static str| Peer {
+            pairing_id: "pairing-0001".into(),
+            name: Some("ana".into()),
+            user_id: "@ana:relay.test".into(),
+            state,
+            paired_on: None,
+        };
+        let mut t = Terminal::new(&b""[..], Vec::new());
+        t.contacts = vec![peer("active")];
+        t.contacts_known = true;
+        t.settled(&key, Released::Discarded);
+        t.reviewed.insert(key.clone());
+        t.settled(&key, Released::Discarded);
+        t.contacts = vec![peer("revoked")];
+        t.settled(&key, Released::Discarded);
+        assert_eq!(
+            String::from_utf8(t.out.clone()).unwrap(),
+            "* ana's question ran out of time before you decided. Nothing was sent.\n\
+             * ana's question ran out of time before the reply could be sent. Nothing was sent.\n\
+             * ana's question was dropped: ana is no longer paired with you. Nothing was sent.\n"
+        );
+    }
+
     #[test]
     fn review_says_when_no_fact_matches() {
         let mut t = named("", "ana");
@@ -10610,8 +10747,8 @@ mod tests {
         Console::refused_without_rule(&mut t, &key, "billing.question", DEFAULT_PROJECT);
         assert_eq!(
             printed(&t),
-            "* A question from ana was refused: you have not allowed ana to get answers. To allow it, with each reply waiting for you:  allow ana\n\
-             * A question from ana was refused: you have not allowed ana to get answers. To allow it, with each reply waiting for you:  allow ana --project garden-app\n\
+            "* A question from ana was refused: you have not allowed ana to get answers.\n  To allow it, with each reply waiting for you:  allow ana\n\
+             * A question from ana was refused: you have not allowed ana to get answers.\n  To allow it, with each reply waiting for you:  allow ana --project garden-app\n\
              * Reply to request req-synthetic1 from ana: billing.question / general, refused (the peer gets the uniform refusal).\n"
         );
     }
@@ -10620,7 +10757,7 @@ mod tests {
     /// none waiting (or only decided ones), it quits at once.
     #[tokio::test]
     async fn quit_asks_first_while_a_reply_waits() {
-        let question = "A reply to ana is waiting and will be dropped; ana will not be told. Review it first, or quit anyway? [y = quit / Return = stay]\n";
+        let question = "A reply to ana is waiting and will be dropped; ana will not be told.\n  Review it first, or quit anyway? [y = quit / Return = stay]\n";
         let mut t = named("quit\n\nquit\ny\n", "ana");
         assert!(matches!(t.next().await, Some(Command::Summary)));
         t.answer(Outcome::Summary(vec![summary("req-w1")]));
@@ -10659,7 +10796,7 @@ mod tests {
         ]));
         assert_eq!(
             printed(&t),
-            "3 replies, to ana and sam, are waiting and will be dropped; they will not be told. Review them first, or quit anyway? [y = quit / Return = stay]\n"
+            "3 replies, to ana and sam, are waiting and will be dropped; they will not be told.\n  Review them first, or quit anyway? [y = quit / Return = stay]\n"
         );
         // Anything but y stays.
         assert!(t.next().await.is_none());
@@ -10668,7 +10805,7 @@ mod tests {
         t.answer(Outcome::Summary(vec![summary("req-w6"), summary("req-w7")]));
         assert_eq!(
             printed(&t),
-            "2 replies to ana are waiting and will be dropped; ana will not be told. Review them first, or quit anyway? [y = quit / Return = stay]\n"
+            "2 replies to ana are waiting and will be dropped; ana will not be told.\n  Review them first, or quit anyway? [y = quit / Return = stay]\n"
         );
     }
 
