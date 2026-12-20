@@ -344,7 +344,7 @@ you are dropped when the inbox closes: the person who asked is not told, and has
 | `[store-in-use]`: the inbox is already open in another window | Use that window, or type `quit` there first. |
 | A code that does not match | Answer `n`: nothing changes. Start again from `invite`. |
 | You asked, and nothing has come back | The other person has to approve the reply in their window (`review`), and their inbox answers only while that window is open. Your question waits for them for 60 minutes; after that it closes without a line on your screen, and you ask again. Ask them, on your call or chat. |
-| `* sam's inbox has no fact that answers your question "…".` | The question and the fact share too few words. Ask again with the fact's own words, or ask the other person to add the fact in plainer words. For example, `When does the greenhouse open?` finds `The greenhouse opens at 08:00.`, while `When does the shop open?` shares one word and gets no fact. |
+| `* sam's inbox has no fact that answers your question "…".` | The other person has no fact about this, or the question and the fact share too few words. Ask again with the fact's own words, or ask the other person to add the fact in plainer words. For example, `When does the greenhouse open?` finds `The greenhouse opens at 08:00.`, while `When does the shop open?` shares one word and gets no fact. |
 | The question gets a refusal | The other person has not allowed you yet (step 4), or refused this reply. |
 
 ## When you are finished
