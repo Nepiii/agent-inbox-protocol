@@ -49,6 +49,8 @@ quiet aip-gh-review-service-test.py python3 -I "$here/aip-gh-review-service-test
 quiet relay-tunnel-test.py python3 -I "$here/relay-tunnel-test.py"
 # Installing from a release: one exact archive, its provenance, a fresh private folder.
 quiet install-release-test.py python3 -I "$here/install-release-test.py"
+# The one-command installer (Decision 016) and its release composition: synthetic releases, strict archives.
+quiet install-sh-test.py python3 -I "$here/install-sh-test.py"
 # Your own relay in one command (Decision 008): rendering, faults, the real front and relay.
 quiet own-relay-test.py python3 -I "$here/own-relay-test.py"
 # The retry of a macOS job that got no runner (Decision 012): its decision, and the one call it may make.
