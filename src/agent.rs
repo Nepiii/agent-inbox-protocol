@@ -236,6 +236,10 @@ const OUTGOING: &str = "agent-inbox.outgoing";
 /// The relay this inbox's account is on, with its trust mode (Decision 004): kept with the
 /// store's encrypted values, so only the passphrase's holder can change it.
 const RELAY_BINDING: &str = "agent-inbox.relay-binding";
+/// The relay password `setup` generated for an account it registered itself (Decision 015,
+/// 1, "One secret"): kept with the store's encrypted values, under the passphrase, as a
+/// record bound to the account and the relay origin it was made for. Never anywhere else.
+const ACCOUNT_PASSWORD: &str = "agent-inbox.account-password";
 /// How long an event that answers no request and carries no deadline of its own waits
 /// for the relay.
 const UNDELIVERED_GRACE: time::Duration = time::Duration::minutes(5);
@@ -300,6 +304,44 @@ pub async fn plant_stored_ciphertext(
         .set_custom_value(OUTGOING, bytes)
         .await
         .map_err(crypto_err)
+}
+
+/// For tests: the kept account password's record in the encrypted store in `dir`, read
+/// from the store itself and without an agent.
+#[cfg(feature = "test-support")]
+pub async fn account_password_record_in(
+    dir: &Path,
+    passphrase: &str,
+) -> Result<Option<Vec<u8>>, AgentError> {
+    use matrix_sdk_crypto::store::IntoCryptoStore;
+    let store = SqliteCryptoStore::open(dir.join("crypto"), Some(passphrase))
+        .await
+        .map_err(crypto_err)?
+        .into_crypto_store();
+    store
+        .get_custom_value(ACCOUNT_PASSWORD)
+        .await
+        .map_err(crypto_err)
+}
+
+/// For tests: replaces the kept account password's record in the encrypted store in
+/// `dir` with `record`, or removes it (`None`), as a damaged or changed store would hold it.
+#[cfg(feature = "test-support")]
+pub async fn replace_account_password_record(
+    dir: &Path,
+    passphrase: &str,
+    record: Option<Vec<u8>>,
+) -> Result<(), AgentError> {
+    use matrix_sdk_crypto::store::IntoCryptoStore;
+    let store = SqliteCryptoStore::open(dir.join("crypto"), Some(passphrase))
+        .await
+        .map_err(crypto_err)?
+        .into_crypto_store();
+    match record {
+        Some(bytes) => store.set_custom_value(ACCOUNT_PASSWORD, bytes).await,
+        None => store.remove_custom_value(ACCOUNT_PASSWORD).await,
+    }
+    .map_err(crypto_err)
 }
 
 /// Requests seen while taking in that are owed an `unsupported` answer, until an owner
@@ -657,6 +699,12 @@ impl<T: Transport> Loaded<T> {
         self.0.set_relay_binding(record).await
     }
 
+    /// The kept account password's record (Decision 015, 1), as the store holds it:
+    /// `None` if there is none.
+    pub async fn account_password_record(&self) -> Result<Option<Vec<u8>>, AgentError> {
+        self.0.account_password_record().await
+    }
+
     /// Checks the store's own identity (and publishes it if it is not published yet);
     /// only then is the agent handed out.
     pub async fn start(self, setup_password: Option<&str>) -> Result<Agent<T>, AgentError> {
@@ -905,6 +953,26 @@ impl<T: Transport> Agent<T> {
         self.machine
             .store()
             .set_custom_value(RELAY_BINDING, record)
+            .await
+            .map_err(crypto_err)
+    }
+
+    /// The kept account password's record (Decision 015, 1), if any: read from the
+    /// store's encrypted values only.
+    pub async fn account_password_record(&self) -> Result<Option<Vec<u8>>, AgentError> {
+        self.machine
+            .store()
+            .get_custom_value(ACCOUNT_PASSWORD)
+            .await
+            .map_err(crypto_err)
+    }
+
+    /// Keeps the account password's record in the store's encrypted values, under the
+    /// passphrase (Decision 015, 1). Only `setup`, for an account it registered.
+    pub async fn set_account_password_record(&self, record: Vec<u8>) -> Result<(), AgentError> {
+        self.machine
+            .store()
+            .set_custom_value(ACCOUNT_PASSWORD, record)
             .await
             .map_err(crypto_err)
     }
@@ -1922,6 +1990,7 @@ impl<T: Transport> Agent<T> {
                 key_share_open: false,
                 name: None,
                 awaiting_peer,
+                paired_on: Some(today()),
             },
         );
         self.save()?;
@@ -3316,6 +3385,7 @@ impl<T: Transport> crate::owner::Channel for Agent<T> {
                 pairing_id: p.id.clone(),
                 name: p.name.clone(),
                 user_id: p.pin.user_id.clone(),
+                paired_on: p.paired_on.clone(),
                 state: match p.state {
                     PairingState::Active => "active",
                     PairingState::AwaitingRoom => "awaiting-room",
@@ -3509,6 +3579,12 @@ pub fn read_pairings(dir: &Path) -> Result<Vec<PairingRecord>, AgentError> {
             }
         })
         .collect())
+}
+
+/// Today, in UTC, as year-month-day.
+fn today() -> String {
+    let d = OffsetDateTime::now_utc().date();
+    format!("{:04}-{:02}-{:02}", d.year(), u8::from(d.month()), d.day())
 }
 
 fn state_err(e: impl std::fmt::Display) -> AgentError {

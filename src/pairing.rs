@@ -95,6 +95,10 @@ pub struct Pairing {
     /// confirmed (Decision 015, 3). A notice only: nothing is decided by it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub awaiting_peer: bool,
+    /// The day this pairing was made (UTC, year-month-day), for the owner's screens. Local,
+    /// never sent. Absent for a pairing made before it was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paired_on: Option<String>,
 }
 
 /// An invite this agent issued and has not yet consumed (P1: single use, expires).
