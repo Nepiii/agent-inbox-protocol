@@ -452,7 +452,7 @@ struct Script {
     committed: Vec<(String, String)>,
     unsent: Vec<(String, String, String)>,
     uncertain: Vec<(String, String, String)>,
-    closed: Vec<(String, String)>,
+    closed: Vec<(String, String, bool)>,
     /// What the console was told, in order: `committed:`, `unsent:`, `uncertain:`,
     /// `arrived:` with the request ID, and `answer` for each command's outcome.
     order: Vec<String>,
@@ -476,10 +476,10 @@ impl Console for Script {
         self.unsent
             .push((pairing_id.to_owned(), request_id.to_owned(), why.to_owned()));
     }
-    fn question_closed(&mut self, pairing_id: &str, request_id: &str) {
+    fn question_closed(&mut self, pairing_id: &str, request_id: &str, timed_out: bool) {
         self.order.push(format!("closed:{request_id}"));
         self.closed
-            .push((pairing_id.to_owned(), request_id.to_owned()));
+            .push((pairing_id.to_owned(), request_id.to_owned(), timed_out));
     }
     fn uncertain(&mut self, pairing_id: &str, request_id: &str, why: &str) {
         self.order.push(format!("uncertain:{request_id}"));
@@ -545,7 +545,7 @@ struct Bench {
     unsent: Vec<(String, String, String)>,
     /// The owner's own requests reported as not known to be sent, in the last run.
     uncertain: Vec<(String, String, String)>,
-    closed: Vec<(String, String)>,
+    closed: Vec<(String, String, bool)>,
     /// What the console was told, in order, in the last run (see `Script::order`).
     order: Vec<String>,
     /// Replies the loop reported as sent without asking, in the last run.
@@ -1424,7 +1424,8 @@ async fn a_sent_question_that_goes_unanswered_is_closed_for_the_console() {
         ("2030-02-12T10:21:00Z", Command::Stop),
     ])
     .await;
-    assert_eq!(b.closed, [(PEER.to_owned(), "req-c1".to_owned())]);
+    // Its deadline passed while the pairing was there: told as timed out.
+    assert_eq!(b.closed, [(PEER.to_owned(), "req-c1".to_owned(), true)]);
     assert!(b.unsent.is_empty(), "{:?}", b.unsent);
     assert!(b.uncertain.is_empty(), "{:?}", b.uncertain);
     // A second one, sent, then its pairing is revoked: closed too.
@@ -1442,13 +1443,16 @@ async fn a_sent_question_that_goes_unanswered_is_closed_for_the_console() {
         ("2030-02-12T10:26:00Z", Command::Stop),
     ])
     .await;
+    // Gone with its pairing: not told as timed out.
     assert!(
-        b.closed.iter().any(|(_, r)| r == "req-c2"),
+        b.closed
+            .iter()
+            .any(|(_, r, timed_out)| r == "req-c2" && !timed_out),
         "{:?}",
         b.closed
     );
     assert_eq!(
-        b.closed.iter().filter(|(_, r)| r == "req-c1").count(),
+        b.closed.iter().filter(|(_, r, _)| r == "req-c1").count(),
         1,
         "told twice"
     );

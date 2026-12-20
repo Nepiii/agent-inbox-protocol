@@ -529,7 +529,7 @@ fn tell_asks_of(
     committed: &mut Vec<(String, String)>,
     unsent: &mut Vec<(String, String, String)>,
     uncertain: &mut Vec<(String, String, String)>,
-    closed: &mut Vec<(String, String)>,
+    closed: &mut Vec<(String, String, bool)>,
     reported: &std::sync::atomic::AtomicBool,
 ) {
     reported.store(false, std::sync::atomic::Ordering::SeqCst);
@@ -542,8 +542,8 @@ fn tell_asks_of(
     for (pairing_id, request_id, why) in std::mem::take(uncertain) {
         console.uncertain(&pairing_id, &request_id, &why);
     }
-    for (pairing_id, request_id) in std::mem::take(closed) {
-        console.question_closed(&pairing_id, &request_id);
+    for (pairing_id, request_id, timed_out) in std::mem::take(closed) {
+        console.question_closed(&pairing_id, &request_id, timed_out);
     }
 }
 
@@ -599,8 +599,9 @@ struct Questions<'a> {
     maybe_sent: &'a mut std::collections::BTreeSet<(String, String)>,
     unsent: &'a mut Vec<(String, String, String)>,
     uncertain: &'a mut Vec<(String, String, String)>,
-    /// Sent questions that went with their deadline or their pairing, unanswered.
-    closed: &'a mut Vec<(String, String)>,
+    /// Sent questions that went with their deadline or their pairing, unanswered, and
+    /// whether it was the deadline (the pairing is still there).
+    closed: &'a mut Vec<(String, String, bool)>,
     reported: &'a std::sync::atomic::AtomicBool,
 }
 
@@ -657,13 +658,28 @@ fn prune_questions(q: Questions<'_>, now: OffsetDateTime, gone: impl Fn(&str) ->
         }
         let key = (pairing.clone(), request.clone());
         if !pending.contains(&key) {
-            q.closed.push(key);
+            q.closed.push((key.0, key.1, !gone(pairing)));
             told = true;
         }
         false
     });
     if told {
         q.reported.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Tells the console of one refusal, in the form its cause calls for.
+fn tell_refused(
+    console: &mut impl Console,
+    key: &ItemKey,
+    scope: Option<(String, String)>,
+    no_rule: bool,
+) {
+    match scope {
+        Some((request_type, project)) if no_rule => {
+            console.refused_without_rule(key, &request_type, &project)
+        }
+        scope => console.refused(key, scope.as_ref().map(|(t, p)| (t.as_str(), p.as_str()))),
     }
 }
 
@@ -690,12 +706,18 @@ pub trait Console {
     fn uncertain(&mut self, _pairing_id: &str, _request_id: &str, _why: &str) {}
     /// A question this owner sent is no longer open, unanswered: its deadline passed or its
     /// pairing went. Nothing more will come for it; what was kept of it can go.
-    fn question_closed(&mut self, _pairing_id: &str, _request_id: &str) {}
+    /// `timed_out`: its deadline passed while its pairing was still there.
+    fn question_closed(&mut self, _pairing_id: &str, _request_id: &str, _timed_out: bool) {}
     /// A request was refused without anything being composed: the uniform refusal is
     /// owed to the peer. `scope` is the type and project of a well-formed request (for
     /// example one the rules refuse), and `None` for an invalid one, of which nothing is
     /// to be shown but the pairing.
     fn refused(&mut self, _key: &ItemKey, _scope: Option<(&str, &str)>) {}
+    /// As [`Console::refused`], for a well-formed request that no rule covers: the owner
+    /// has not allowed this contact this type and project.
+    fn refused_without_rule(&mut self, key: &ItemKey, request_type: &str, project: &str) {
+        self.refused(key, Some((request_type, project)));
+    }
     /// Something the owner is told about the agent's use of its grants.
     fn agent_event(&mut self, _event: AgentEvent) {}
     /// The pairings and the owner's names for them, at the start and after every command,
@@ -766,7 +788,7 @@ pub struct Owner<A: AlertSurface, C: Channel> {
     /// Requests no longer tried whose sending is not known, until the console is told.
     uncertain: Vec<(String, String, String)>,
     /// Sent questions that went unanswered, until the console is told.
-    closed_asks: Vec<(String, String)>,
+    closed_asks: Vec<(String, String, bool)>,
     /// Requests whose commit is under way, as (pairing, request ID). One still here when
     /// the next attempt starts was dropped mid-commit and may have got past the queue.
     in_commit: std::collections::BTreeSet<(String, String)>,
@@ -776,7 +798,8 @@ pub struct Owner<A: AlertSurface, C: Channel> {
     /// Set when a report about the owner's own requests is waiting for the console, so
     /// that the loop takes a turn and tells it at once.
     asks_reported: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    refused: Vec<(ItemKey, Option<(String, String)>)>,
+    /// With each, whether it was refused because no rule covers it.
+    refused: Vec<(ItemKey, crate::inbox::Reached, bool)>,
     clock: Box<dyn Fn() -> OffsetDateTime>,
     task_ids: Box<dyn FnMut() -> String>,
     /// The agent requester interface: templates, grants, handles (in memory only).
@@ -1387,8 +1410,8 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
                 console.suspended(&pairing_id, &reason);
             }
             self.tell_asks(console);
-            for (key, scope) in std::mem::take(&mut self.refused) {
-                console.refused(&key, scope.as_ref().map(|(t, p)| (t.as_str(), p.as_str())));
+            for (key, scope, no_rule) in std::mem::take(&mut self.refused) {
+                tell_refused(console, &key, scope, no_rule);
             }
             for event in std::mem::take(&mut self.agent_events) {
                 console.agent_event(event);
@@ -1524,9 +1547,8 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
                 Woke::Command(None | Some(Command::Stop)) => {
                     tell_settled(&mut self.desk, console);
                     self.tell_asks(console);
-                    for (key, scope) in std::mem::take(&mut self.refused) {
-                        console
-                            .refused(&key, scope.as_ref().map(|(t, p)| (t.as_str(), p.as_str())));
+                    for (key, scope, no_rule) in std::mem::take(&mut self.refused) {
+                        tell_refused(console, &key, scope, no_rule);
                     }
                     for event in std::mem::take(&mut self.agent_events) {
                         console.agent_event(event);
@@ -2098,7 +2120,7 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
         }
         let now = (self.clock)();
         let task_id = (self.task_ids)();
-        let (handled, admitted) = {
+        let (handled, admitted, no_rule) = {
             let mut responder = Responder {
                 facts: &self.facts,
                 rules: &self.rules,
@@ -2126,7 +2148,7 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
                         self.refused.remove(0);
                     }
                     self.refused
-                        .push((ItemKey::new(pairing_id, request_id), admitted));
+                        .push((ItemKey::new(pairing_id, request_id), admitted, no_rule));
                 }
                 Admitted::Refused
             }

@@ -246,6 +246,7 @@ async fn run_session(
     mode: cli::Mode,
     agent_endpoint: Option<&std::path::Path>,
     agent: bool,
+    from_setup: bool,
     secrets: &mut impl cli::Secrets,
 ) -> Result<(), Failure> {
     // Owner decisions, and every other command, are read from the controlling
@@ -285,6 +286,7 @@ async fn run_session(
         tty.0.as_raw_fd()
     });
     let extras = cli::RunExtras {
+        from_setup,
         paste_terminal,
         machine: machine_input(),
         machine_json: mode.json,
@@ -675,17 +677,20 @@ async fn command(args: &[String], secrets: EnvOrTerminal) -> Result<(), Failure>
                 // The account exists (Decision 009, 2b): nothing is registered, the login
                 // is for exactly the ID the person gave, and a refusal says itself what
                 // became of the device it logged in.
-                eprintln!("  Logging in to your account and making your keys ...");
+                eprintln!("Logging in to your account and making your keys…");
                 let relay = cli::system_relay(&relay)?;
                 cli::init_existing_account(&dir, &relay, &account, &mut answers, true).await?;
             } else {
-                eprintln!("  Creating your account and your keys ...");
+                eprintln!("Creating your account and your keys…");
                 cli::init_fresh(&dir, &relay, &user, "AGENTINBOX", &mut answers)
                     .await
                     .map_err(|Failure(why, exit, code)| {
-                        // Made, but its password not kept: that refusal says itself
-                        // what to do.
-                        if code == "stored-password-unusable" {
+                        // Made, but its password not kept, or no relay invitation for a
+                        // relay that needs one (nothing was registered): that refusal says
+                        // itself what to do.
+                        if code == "stored-password-unusable"
+                            || why == cli::SETUP_NEEDS_INVITATION
+                        {
                             return Failure(why, exit, code);
                         }
                         let end = if why.ends_with('.') { "" } else { "." };
@@ -699,15 +704,14 @@ async fn command(args: &[String], secrets: EnvOrTerminal) -> Result<(), Failure>
                     })?;
                 // Decision 015, 1: its relay password was made here and is kept in the
                 // inbox, under the passphrase.
-                eprintln!("  Unlocking your inbox also unlocks its relay account.");
+                eprintln!("{}", cli::ONE_SECRET_LINE);
             }
             // Decision 015, 1: setup ends by opening the inbox here, with the secrets it
-            // already has; nothing is asked again.
-            println!("setup: done, inbox at {}", cli::inert_path(&dir));
+            // already has; nothing is asked again. The session says the inbox is ready.
             // The answers' secrets move into a provider that gives each once; the answers
             // themselves are gone before the session starts (Decision 015, 2).
             let mut secrets = answers.into_session_secrets();
-            run_session(&dir, mode, None, false, &mut secrets).await?;
+            run_session(&dir, mode, None, false, true, &mut secrets).await?;
         }
         // Decision 007: at the owner's terminal only; the listings read only.
         Invocation::RuleAdd => {
@@ -816,7 +820,17 @@ async fn command(args: &[String], secrets: EnvOrTerminal) -> Result<(), Failure>
         Invocation::Run {
             agent_endpoint,
             agent,
-        } => run_session(&dir, mode, agent_endpoint.as_deref(), agent, &mut secrets).await?,
+        } => {
+            run_session(
+                &dir,
+                mode,
+                agent_endpoint.as_deref(),
+                agent,
+                false,
+                &mut secrets,
+            )
+            .await?
+        }
     }
     Ok(())
 }
