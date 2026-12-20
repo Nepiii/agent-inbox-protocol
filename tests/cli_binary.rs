@@ -28,12 +28,58 @@ mod owners;
 use owners::*;
 
 const EDITED: &str = "Invoice 7 for the seed order is 120 euros, payable on delivery.";
-/// The request ID in an "Asked as ..." line.
-fn request_id(line: &str) -> String {
-    line.trim()
-        .trim_start_matches("Asked as ")
-        .trim_end_matches('.')
-        .to_owned()
+/// The asker's line once a question to `who` is committed (the ID is not shown there).
+fn asked(who: &str) -> String {
+    format!("Asked {who}. No answer yet: {who} may need to approve it")
+}
+
+/// The answerer's notice that a reply waits for a decision.
+const WAITING: &str = "* A reply is waiting for you. Type:  review";
+
+/// The request ID in a `held` listing line ("1. request req-... from ...").
+fn held_request_id(line: &str) -> String {
+    let id = line
+        .split_whitespace()
+        .skip_while(|word| *word != "request")
+        .nth(1)
+        .unwrap_or_default()
+        .to_owned();
+    assert!(id.starts_with("req-"), "no request ID in {line:?}");
+    id
+}
+
+/// Waits from `from` for `who`'s answer to `question` on the asker's screen, and returns
+/// the lines between its header and its closing line (each statement and its source), and
+/// the position after the closing line.
+fn answer_lines(r: &Running, from: usize, who: &str, question: &str) -> (Vec<String>, usize) {
+    let (_, first) = r.wait_for(
+        from,
+        &format!("* {who} answered your question \"{question}\":"),
+    );
+    let (_, after) = r.wait_for(
+        first,
+        &format!("  This is {who}'s data. Agent Inbox has not checked it."),
+    );
+    let lines = r
+        .text()
+        .lines()
+        .skip(first)
+        .take(after - 1 - first)
+        .map(common::process::without_prompt)
+        .collect();
+    (lines, after)
+}
+
+/// Waits from `from` for `who`'s refusal of `question` on the asker's screen, and returns
+/// the position after it.
+fn refusal(r: &Running, from: usize, who: &str, question: &str) -> usize {
+    let (_, next) = r.wait_for(
+        from,
+        &format!("* {who}'s inbox refused your question \"{question}\"."),
+    );
+    let (said, next) = r.wait_for(next, "No answer was sent.");
+    assert_eq!(said, "  No answer was sent. A refusal never says why.");
+    next
 }
 
 /// The revision number in a `show` header line ("... Revision 3.").
@@ -69,10 +115,8 @@ fn the_owner_terminal_and_standard_input_are_kept_apart() {
     a.type_terminal("ask pairing-0001 --type billing.question --project example-garden-app");
     a.wait_for(at, "T| Your question (one line):");
     a.type_terminal("What is the invoice amount for the seed order?");
-    at = a.wait_for(at, "T| Asked as ").1;
-    bt = b
-        .wait_for(bt, "T| * A reply is waiting for your review. Type: held")
-        .1;
+    at = a.wait_for(at, &format!("T| {}", asked("pairing-0001"))).1;
+    bt = b.wait_for(bt, &format!("T| {WAITING}")).1;
 
     // Standard input lists (on standard output), but cannot show or approve.
     b.type_machine("held");
@@ -101,17 +145,20 @@ fn the_owner_terminal_and_standard_input_are_kept_apart() {
     bt = b.wait_for(next, &format!("T| 1. {BILLING}")).1;
     b.type_terminal(&format!("approve 1 {}", revision(&header)));
     bt = b.wait_for(bt, ": sent.").1;
-    at = a.wait_for(at, "T| * Reply to ").1;
+    at = a
+        .wait_for(
+            at,
+            "T| * pairing-0001 answered your question \"What is the invoice amount for the seed order?\":",
+        )
+        .1;
 
     // A second question in the same scope, which no fact answers: its review shows its own
     // question, not the first one.
     a.type_terminal("ask pairing-0001 --type billing.question --project example-garden-app");
     a.wait_for(at, "T| Your question (one line):");
     a.type_terminal("What colour is the synthetic barn?");
-    a.wait_for(at, "T| Asked as ");
-    bt = b
-        .wait_for(bt, "T| * A reply is waiting for your review. Type: held")
-        .1;
+    a.wait_for(at, &format!("T| {}", asked("pairing-0001")));
+    bt = b.wait_for(bt, &format!("T| {WAITING}")).1;
     b.type_terminal("held");
     bt = b.wait_for(bt, "T| 1. request ").1;
     b.type_terminal("show 1");
@@ -227,7 +274,7 @@ fn a_stalled_standard_output_never_holds_up_the_owner() {
         .1;
     // The terminal still answers.
     a.type_terminal("peers");
-    a.wait_for(at, "T| pairing-0001:");
+    a.wait_for(at, "T| pairing-0001 (no name yet");
 
     // The first SIGTERM ends run at once, with standard output still full and unread.
     let start = std::time::Instant::now();
@@ -282,33 +329,32 @@ fn the_built_program_pairs_asks_holds_and_releases_only_what_was_approved() {
     a.type_line("ask pairing-0001 --type fact.lookup --project example-garden-app");
     a.wait_for(at, "Your question (one line):");
     a.type_line("When is the seed order due?");
-    let (asked, next) = a.wait_for(at, "Asked as ");
-    let first = request_id(&asked);
-    at = a
-        .wait_for(next, &format!("Reply to {first} from pairing-0001: answer"))
-        .1;
-    let (statement, next) = a.wait_for(at, "1. ");
-    assert_eq!(statement.trim(), format!("1. {DEADLINE}"));
-    a.wait_for(next, "source note:example-001, project example-garden-app");
+    let next = a.wait_for(at, &asked("pairing-0001")).1;
+    let (lines, next) = answer_lines(&a, next, "pairing-0001", "When is the seed order due?");
+    assert_eq!(
+        lines,
+        [
+            format!("   {DEADLINE}"),
+            "   source note:example-001, recorded 2030-02-10".to_owned()
+        ]
+    );
+    at = next;
 
     // 2. A billing question: held for Bob, with nothing sent and only the fixed alert.
     let mut bt = b.count();
     a.type_line("ask pairing-0001 --type billing.question --project example-garden-app");
     a.wait_for(at, "Your question (one line):");
     a.type_line("What is the invoice amount for the seed order?");
-    let (asked, next) = a.wait_for(at, "Asked as ");
-    let billing = request_id(&asked);
-    at = next;
-    bt = b
-        .wait_for(bt, "* A reply is waiting for your review. Type: held")
-        .1;
+    at = a.wait_for(at, &asked("pairing-0001")).1;
+    bt = b.wait_for(bt, WAITING).1;
     b.type_line("held");
-    bt = b
-        .wait_for(
-            bt,
-            &format!("1. request {billing} from pairing-0001: billing.question"),
-        )
-        .1;
+    let (listed, next) = b.wait_for(bt, "1. request ");
+    assert!(
+        listed.contains(" from pairing-0001: billing.question"),
+        "{listed}"
+    );
+    let billing = held_request_id(&listed);
+    bt = next;
     b.type_line("show 1");
     let (header, next) = b.wait_for(bt, "Revision ");
     let shown = revision(&header);
@@ -344,11 +390,19 @@ fn the_built_program_pairs_asks_holds_and_releases_only_what_was_approved() {
             &format!("Reply to request {billing} from pairing-0001: sent."),
         )
         .1;
-    at = a
-        .wait_for(at, &format!("Reply to {billing} from pairing-0001: answer"))
-        .1;
-    let (statement, next) = a.wait_for(at, "1. ");
-    assert_eq!(statement.trim(), format!("1. {EDITED}"));
+    let (lines, next) = answer_lines(
+        &a,
+        at,
+        "pairing-0001",
+        "What is the invoice amount for the seed order?",
+    );
+    assert_eq!(
+        lines,
+        [
+            format!("   {EDITED}"),
+            "   source note:example-003, recorded 2026-11-01".to_owned()
+        ]
+    );
     at = next;
 
     // 3. A denied activity query: the uniform refusal, and the activity fact never
@@ -356,37 +410,36 @@ fn the_built_program_pairs_asks_holds_and_releases_only_what_was_approved() {
     a.type_line("ask pairing-0001 --type activity.query --project example-garden-app --minutes 30");
     a.wait_for(at, "Your question (one line):");
     a.type_line("What did the owner work on for the seed order?");
-    let (asked, next) = a.wait_for(at, "Asked as ");
-    let denied = request_id(&asked);
-    at = a
-        .wait_for(
-            next,
-            &format!("Reply to {denied} from pairing-0001: refused"),
-        )
-        .1;
+    let next = a.wait_for(at, &asked("pairing-0001")).1;
+    at = refusal(
+        &a,
+        next,
+        "pairing-0001",
+        "What did the owner work on for the seed order?",
+    );
     // Bob's screen says so, with identifiers only.
-    bt = b
-        .wait_for(
-            bt,
-            &format!("* Reply to request {denied} from pairing-0001: activity.query / example-garden-app, refused (the peer gets the uniform refusal)"),
-        )
-        .1;
+    let (denied, next) = b.wait_for(
+        bt,
+        " from pairing-0001: activity.query / example-garden-app, refused (the peer gets the uniform refusal)",
+    );
+    assert!(denied.starts_with("* Reply to request req-"), "{denied}");
+    bt = next;
 
     // 4. Bob refuses a held reply: Alice gets the same uniform refusal.
     a.type_line("ask pairing-0001 --type billing.question --project example-garden-app");
     a.wait_for(at, "Your question (one line):");
     a.type_line("Is invoice 7 paid?");
-    let (asked, next) = a.wait_for(at, "Asked as ");
-    let refused = request_id(&asked);
-    at = next;
-    bt = b
-        .wait_for(bt, "* A reply is waiting for your review. Type: held")
-        .1;
+    at = a.wait_for(at, &asked("pairing-0001")).1;
+    bt = b.wait_for(bt, WAITING).1;
     // `n` refers to the latest `held` listing, so the owner lists first.
     b.type_line("held");
-    bt = b
-        .wait_for(bt, &format!("1. request {refused} from pairing-0001"))
-        .1;
+    let (listed, next) = b.wait_for(bt, "1. request ");
+    assert!(
+        listed.contains(" from pairing-0001: billing.question"),
+        "{listed}"
+    );
+    let refused = held_request_id(&listed);
+    bt = next;
     b.type_line("show 1");
     let (header, next) = b.wait_for(bt, "Revision ");
     bt = next;
@@ -395,12 +448,7 @@ fn the_built_program_pairs_asks_holds_and_releases_only_what_was_approved() {
         bt,
         &format!("Reply to request {refused} from pairing-0001: refused (the peer gets the uniform refusal)."),
     );
-    at = a
-        .wait_for(
-            at,
-            &format!("Reply to {refused} from pairing-0001: refused"),
-        )
-        .1;
+    at = refusal(&a, at, "pairing-0001", "Is invoice 7 paid?");
 
     // 5. Revocation: at once, and a question on the revoked pairing is not sent.
     a.type_line("revoke pairing-0001");
@@ -408,7 +456,7 @@ fn the_built_program_pairs_asks_holds_and_releases_only_what_was_approved() {
     at = a
         .wait_for(
             at,
-            "pairing-0001: no name yet (rename pairing-0001 <name>), @bob:relay.test (revoked)",
+            "pairing-0001 (no name yet: rename pairing-0001 <name>), @bob:relay.test (revoked)",
         )
         .1;
     a.type_line("ask pairing-0001 --type fact.lookup --project example-garden-app");
@@ -812,10 +860,8 @@ fn run_json_lists_on_standard_output_and_decisions_stay_on_the_terminal() {
     a.type_terminal("ask pairing-0001 --type billing.question --project example-garden-app");
     a.wait_for(at, "T| Your question (one line):");
     a.type_terminal("What is the synthetic run-json invoice amount?");
-    let at = a.wait_for(at, "T| Asked as ").1;
-    let bt = b
-        .wait_for(bt, "T| * A reply is waiting for your review. Type: held")
-        .1;
+    let at = a.wait_for(at, &format!("T| {}", asked("pairing-0001"))).1;
+    let bt = b.wait_for(bt, &format!("T| {WAITING}")).1;
 
     let json_line = |line: &str| -> serde_json::Value {
         serde_json::from_str(line.strip_prefix("O| ").unwrap()).unwrap()
@@ -880,7 +926,10 @@ fn run_json_lists_on_standard_output_and_decisions_stay_on_the_terminal() {
     let bt = b.wait_for(next, "T| To send exactly this").1;
     b.type_terminal(&format!("approve 1 {held_revision}"));
     let bt = b.wait_for(bt, ": sent.").1;
-    a.wait_for(at, "T| * Reply to ");
+    a.wait_for(
+        at,
+        "T| * pairing-0001 answered your question \"What is the synthetic run-json invoice amount?\":",
+    );
 
     // A malformed request closes the machine channel; the owner is told.
     b.type_machine("synthetic-not-json");
@@ -1092,7 +1141,7 @@ fn the_owners_files_are_owner_only_under_a_loose_umask() {
 
 /// #111, with the built program: Alice asks the moment her `run` has started, without
 /// waiting for her pairing to join Bob's room (`until_active` is deliberately not used).
-/// The question is not lost: it waits until the room is joined, "Asked as" is printed
+/// The question is not lost: it waits until the room is joined, "Asked" is printed
 /// only once it is committed, the answer comes, and Alice is never told it was not sent.
 /// Whether the question falls inside the window is a race, and on a fast machine it
 /// usually does not. The test prints the pairing's state at a `peers` sample just before
@@ -1120,9 +1169,9 @@ fn a_question_asked_at_once_after_pairing_is_answered() {
     a.type_line("ask pairing-0001 --type fact.lookup --project example-garden-app");
     a.wait_for(at, "Your question (one line):");
     a.type_line("When is the seed order due?");
-    let (asked, next) = a.wait_for(at, "Asked as ");
-    let id = request_id(&asked);
-    a.wait_for(next, &format!("Reply to {id} from pairing-0001: answer"));
+    let next = a.wait_for(at, &asked("pairing-0001")).1;
+    let (lines, _) = answer_lines(&a, next, "pairing-0001", "When is the seed order due?");
+    assert_eq!(lines[0], format!("   {DEADLINE}"), "{lines:?}");
     let text = a.text();
     assert!(!text.contains("was not sent"), "{text}");
     let sampled = if text.contains("(awaiting-room)") {
@@ -2270,8 +2319,10 @@ fn two_sessions_pair_by_pasted_blocks_and_ask() {
     a.type_line("ask bob --type fact.lookup --project example-garden-app");
     a.wait_for(at, "Your question (one line):");
     a.type_line("When is the seed order due?");
-    let (_, next) = a.wait_for(at, "Asked as ");
-    at = a.wait_for(next, "from bob: answer").1;
+    let next = a.wait_for(at, &asked("bob")).1;
+    let (lines, next) = answer_lines(&a, next, "bob", "When is the seed order due?");
+    assert_eq!(lines[0], format!("   {DEADLINE}"), "{lines:?}");
+    at = next;
     assert!(!a.text().contains("* bob's inbox joined"), "{}", a.text());
 
     // Decision 015, 4: Bob adds a fact and allows Alice inside his open inbox, with no
@@ -2320,10 +2371,8 @@ fn two_sessions_pair_by_pasted_blocks_and_ask() {
     b.type_line("y");
     bt = b.wait_for(bt, "alice may now ask you.").1;
     a.type_line("ask bob When is the seed order due?");
-    at = a.wait_for(at, "Asked as ").1;
-    bt = b
-        .wait_for(bt, "* A reply is waiting for your review. Type: held")
-        .1;
+    at = a.wait_for(at, &asked("bob")).1;
+    bt = b.wait_for(bt, WAITING).1;
     b.type_line("held");
     bt = b.wait_for(bt, "1. ").1;
     b.type_line("show 1");
@@ -2332,13 +2381,20 @@ fn two_sessions_pair_by_pasted_blocks_and_ask() {
     bt = b.wait_for(bt, "[y/N]").1;
     b.type_line("y");
     let _ = bt;
-    at = a.wait_for(at, "from bob: answer").1;
-    a.wait_for(at, "The seed order is due on 2030-03-01.");
+    let (lines, next) = answer_lines(&a, at, "bob", "When is the seed order due?");
+    assert_eq!(
+        lines,
+        [
+            "   The seed order is due on 2030-03-01.",
+            "   source order email, recorded 2029-12-01"
+        ]
+    );
+    at = next;
 
     // A rename changes only the name: the pairing ID still works, the new name too.
     a.type_line("rename bob robert");
     a.type_line("peers");
-    a.wait_for(at, "pairing-0001: robert,");
+    a.wait_for(at, "robert: pairing-0001,");
 
     for r in [&mut a, &mut b] {
         r.type_line("quit");
@@ -2447,7 +2503,9 @@ fn a_name_that_cannot_be_saved_stops_the_inbox() {
     // In the same session, with the folder writable again: the name whose save failed is
     // neither shown nor taken, and a later write does not record it.
     a.type_line("peers");
-    at = a.wait_for(at, "pairing-0001: no name yet").1;
+    at = a
+        .wait_for(at, "pairing-0001 (no name yet: rename pairing-0001 <name>)")
+        .1;
     a.type_line("revoke sam");
     at = a.wait_for(at, "No contact is called sam").1;
     a.type_line("revoke pairing-0001");
@@ -2464,7 +2522,7 @@ fn a_name_that_cannot_be_saved_stops_the_inbox() {
     let mut again = alice.run();
     let ot = again.wait_for(0, "agent-inbox is running.").1;
     again.type_line("peers");
-    again.wait_for(ot, "pairing-0001: no name yet");
+    again.wait_for(ot, "pairing-0001 (no name yet: rename pairing-0001 <name>)");
     again.type_line("quit");
     again.wait_for(0, "Your inbox is closed.");
     relay.stop();

@@ -1,0 +1,1143 @@
+#!/usr/bin/env python3
+"""Tests of scripts/own-relay.py (Decision 008), with synthetic data only.
+
+Unit tests always run. With AIP_TEST_TUWUNEL and AIP_TEST_CADDY naming the pinned binaries
+(tuwunel 2.1.0 and caddy 2.11.9 for this machine), the relay's own configuration check, its
+console, and the front's access rules are also run for real, on loopback and throwaway data.
+What only a real server shows (the certificate, the firewall, reboots, systemd) is the
+rehearsal's: Decision 008, "What must be shown before it is published".
+"""
+import http.client
+import http.server
+import importlib.util
+import json
+import os
+import socket
+import ssl
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+import urllib.request
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+SCRATCH = Path(tempfile.mkdtemp(prefix="aip-own-relay-test-"))
+os.environ["AIP_RELAY_TEST_ROOT"] = str(SCRATCH / "root")
+spec = importlib.util.spec_from_file_location("own_relay", HERE / "own-relay.py")
+r = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(r)
+
+TUWUNEL = os.environ.get("AIP_TEST_TUWUNEL")
+CADDY = os.environ.get("AIP_TEST_CADDY")
+
+
+def tearDownModule():
+    import shutil
+    shutil.rmtree(SCRATCH, ignore_errors=True)
+
+
+class Rendering(unittest.TestCase):
+    def test_relay_configuration_holds_every_setting_of_the_card(self):
+        t = r.render_relay_toml("relay.example.org", "a" * 64, False)
+        for line in ('server_name = "relay.example.org"', 'ip_source = "rightmost_x_forwarded_for"',
+                     'address = ["127.0.0.1"]', "enable = false",
+                     "yes_i_am_very_very_sure_i_want_an_open_registration_server_prone_to_abuse = false",
+                     "grant_admin_to_first_user = false", "federate_by_default = false",
+                     "save_unredacted_events = false", "allow_local = false", "allow_incoming = false",
+                     "allow_outgoing = false", "domain_contains_allowlist = []",
+                     "domain_explicit_allowlist = []", "url_contains_allowlist = []", 'filter = "warn"'):
+            self.assertIn(line, t)
+        self.assertIn("[global.registration.guests]\nenable = false", t)
+        self.assertIn("[global.federation]\nenable = false", t)
+        self.assertIn("[global.registration]\nenable = true", r.render_relay_toml("relay.example.org", "a" * 64, True))
+        with self.assertRaises(r.Stop):
+            r.render_relay_toml('evil"name', "a", True)
+
+    def test_front_restricted_and_open(self):
+        restricted = r.render_caddyfile("relay.example.org", {"mode": "restricted", "allow": ["192.0.2.7/32"]})
+        self.assertIn("@outsider not remote_ip 192.0.2.7/32", restricted)
+        self.assertIn('"errcode":"M_FORBIDDEN"', restricted)
+        self.assertIn("header @outsider Content-Type application/json", restricted)
+        self.assertLess(restricted.index("respond @outsider"), restricted.index("reverse_proxy @client"))
+        self.assertIn("route {", restricted)
+        self.assertNotIn("client_ip", restricted)
+        self.assertNotIn("trusted_proxies", restricted)
+        self.assertIn("disable_http_challenge", restricted)
+        self.assertIn("auto_https disable_redirects", restricted)
+        self.assertIn("admin off", restricted)
+        self.assertIn("@media path /_matrix/media/* /_matrix/client/v1/media/*", restricted)
+        self.assertNotIn("\tlog", restricted)
+        opened = r.render_caddyfile("relay.example.org", {"mode": "open", "allow": []})
+        self.assertNotIn("remote_ip", opened)
+
+    def test_firewall(self):
+        t = r.render_nft(["192.0.2.0/24", "2001:db8::/32"])
+        self.assertIn("policy drop;", t)
+        self.assertIn("tcp dport 22 ip saddr { 192.0.2.0/24 } accept", t)
+        self.assertIn("tcp dport 22 ip6 saddr { 2001:db8::/32 } accept", t)
+        self.assertIn("tcp dport 443 accept", t)
+        self.assertIn("udp sport 67 udp dport 68 accept", t)
+        self.assertNotIn("dport 80", t)
+        self.assertTrue(t.splitlines()[2].startswith("delete table"), "the load replaces the table")
+
+    def test_units_hold_the_interlock(self):
+        units = r.render_units("/usr/sbin/nft")
+        for unit in ("aip-relay.service", "aip-relay-front.service"):
+            self.assertIn(f"ConditionPathExists=!{r.MARK_STOPPED}", units[unit])
+            self.assertIn(f"ConditionPathExists=!{r.MARK_INCOMPLETE}", units[unit])
+            self.assertIn("LogNamespace=aip-relay", units[unit])
+            self.assertIn("NoNewPrivileges=yes", units[unit])
+        self.assertIn("CapabilityBoundingSet=CAP_NET_BIND_SERVICE", units["aip-relay-front.service"])
+        self.assertIn("CapabilityBoundingSet=\n", units["aip-relay.service"])
+        self.assertIn("MaxRetentionSec=7day", r.render_journal_conf())
+        self.assertIn("SystemMaxUse=200M", r.render_journal_conf())
+
+
+class Checks(unittest.TestCase):
+    def test_addresses(self):
+        self.assertEqual(r.parse_addresses(["192.0.2.7", "192.0.2.7/32"], "x"), ["192.0.2.7/32"])
+        for bad in (["0.0.0.0/0"], ["::/0"], ["10.0.0.0/7"], ["192.0.2.1/24"], ["nope"], []):
+            with self.subTest(bad), self.assertRaises(r.Stop):
+                r.parse_addresses(bad, "x")
+
+    def test_names(self):
+        self.assertEqual(r.check_name("relay.example.org"), "relay.example.org")
+        for bad in ("Relay.example.org", "relay", "relay.example.org.", "xn--x.example.org", "a_b.example.org", "a.b/c"):
+            with self.subTest(bad), self.assertRaises(r.Stop):
+                r.check_name(bad)
+
+    def test_handles(self):
+        tokens = ["tok-one", "tok-two"]
+        self.assertEqual(r.resolve_handle(tokens, r.handle("tok-two")), "tok-two")
+        with self.assertRaises(r.Stop):
+            r.resolve_handle(tokens, "deadbeef")
+        with self.assertRaises(r.Stop):
+            r.resolve_handle(tokens, "xyz")
+        # Two tokens sharing an 8-digit handle (found by the birthday bound): refused; a
+        # longer handle resolves.
+        import hashlib
+        seen, i = {}, 0
+        while True:
+            t = f"tok{i}"
+            h = hashlib.sha256(t.encode()).hexdigest()[:8]
+            if h in seen:
+                a, b = seen[h], t
+                break
+            seen[h] = t
+            i += 1
+        with self.assertRaises(r.Stop) as cm:
+            r.resolve_handle([a, b], h)
+        self.assertIn("share the handle", str(cm.exception))
+        self.assertEqual(r.resolve_handle([a, b], hashlib.sha256(a.encode()).hexdigest()[:16]), a)
+
+    def test_token_parsing_and_expiry(self):
+        text = ("Found 2 registration tokens:\n• AbC123 --- Token used 0 times. Expires after 1 uses or in 6.99 days \n"
+                "  (2099-12-17 09:44:51).\n• ZzZ999 --- Token used 1 times. Expires after 1 uses or in 2 days (2099-01-01 00:00:00).")
+        entries = r.parse_tokens(text)
+        self.assertEqual([e["token"] for e in entries], ["AbC123", "ZzZ999"])
+        self.assertTrue(r.usable(entries[0]))
+        self.assertFalse(r.usable(entries[1]), "used up")
+        self.assertFalse(r.usable(dict(entries[0], expires="2000-01-01 00:00:00")), "expired")
+        self.assertFalse(r.usable(entries[0], now=4102444800 + 10**9), "past its time, read as UTC")
+
+
+class FakeHost:
+    """Records every command; answers by the first matching rule (a tuple prefix -> result)."""
+
+    def __init__(self, rules=None):
+        self.calls, self.rules = [], dict(rules or {})
+
+    def run(self, cmd, check=True, **kw):
+        self.calls.append(tuple(cmd))
+        for prefix, answer in self.rules.items():
+            if tuple(cmd[:len(prefix)]) == prefix:
+                code, out = answer() if callable(answer) else answer
+                if check and code != 0:
+                    raise r.Stop(f"{cmd[0]} failed")
+                return subprocess.CompletedProcess(cmd, code, out, "")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    def systemctl(self, *args, check=True):
+        return self.run(["systemctl", *args], check=check)
+
+    inventory = []  # sequence of process_inventory answers; [] when empty means "none left"
+
+    def process_inventory(self):
+        self.calls.append(("inventory",))
+        return self.inventory.pop(0) if self.inventory else []
+
+    def signal_managed(self, pid, sig):
+        self.calls.append(("signal", pid, sig))
+
+    def is_root(self):
+        return True
+
+
+class Faults(unittest.TestCase):
+    """Fault paths, on a scratch root with a fake host: nothing here needs root or systemd."""
+
+    def setUp(self):
+        import shutil
+        shutil.rmtree(r.ROOT, ignore_errors=True)
+        r.ROOT.mkdir(parents=True)
+
+    def test_a_stop_that_fails_or_is_not_proven_raises(self):
+        for rules in ({("systemctl", "stop"): (1, ""), ("systemctl", "is-active"): (0, "deactivating\n")},
+                      {("systemctl", "is-active", "aip-relay.service"): (0, "active\n")}):
+            with self.subTest(rules), self.assertRaises(r.Stop):
+                r.stop_services(FakeHost(rules))
+        r.stop_services(FakeHost({("systemctl", "is-active"): (3, "inactive\n")}))
+        # A first install: the units are not loaded, so 'stop' fails, yet they are inactive.
+        r.stop_services(FakeHost({("systemctl", "stop"): (5, ""), ("systemctl", "is-active"): (3, "inactive\n")}))
+
+    def test_activation_never_swaps_after_a_failed_stop(self):
+        host = FakeHost({("systemctl", "stop"): (1, ""), ("systemctl", "is-active"): (0, "active\n")})
+        m = r.Manifest()
+        target = f"{r.ETC}/relay.toml"
+        with self.assertRaises(r.Stop):
+            r.activate(host, m, {target: ("new", 0o640, None, None)}, r.ROOT, binaries=False)
+        self.assertFalse(r.at(target).exists(), "nothing was written")
+        self.assertTrue(r.incomplete(), "the mark stays: systemd starts nothing")
+
+    def test_activation_refuses_a_path_it_does_not_own(self):
+        foreign = f"{r.ETC}/relay.toml"
+        r.at(foreign).parent.mkdir(parents=True)
+        r.at(foreign).write_text("someone else's")
+        with self.assertRaises(r.Stop):
+            r.activate(FakeHost(), r.Manifest(), {foreign: ("new", 0o640, None, None)}, r.ROOT, binaries=False)
+        self.assertEqual(r.at(foreign).read_text(), "someone else's")
+        self.assertFalse(r.incomplete(), "refused before anything was marked")
+
+    def test_conflicts_refuse_foreign_paths_users_and_tables(self):
+        r.at(r.ETC).mkdir(parents=True)
+        host = FakeHost({("id", "-u", "aip-relay"): (0, "999\n"),
+                         ("nft", "-j", "list", "ruleset"): (0, json.dumps({"nftables": [
+                             {"chain": {"family": "inet", "table": "filter", "name": "input", "hook": "input"}}]}))})
+        with self.assertRaises(r.Stop) as cm:
+            r.check_conflicts(host, r.Manifest())
+        text = str(cm.exception)
+        self.assertIn(f"{r.ETC} exists and is not this command's", text)
+        self.assertIn("a user named aip-relay exists", text)
+        self.assertIn("another firewall chain is attached to the network (inet filter input", text)
+        r.at(r.STATE).mkdir(parents=True)
+        with self.assertRaises(r.Stop) as cm:
+            r.check_conflicts(FakeHost(), r.Manifest())
+        self.assertIn("without this command's manifest", str(cm.exception))
+
+    def test_a_missing_program_is_a_failed_command_not_a_crash(self):
+        host = r.Host()
+        out = host.run(["aip-no-such-program-xyz"], check=False)
+        self.assertEqual(out.returncode, 127)
+        with self.assertRaises(r.Stop):
+            host.run(["aip-no-such-program-xyz"])
+
+    def test_prerequisites_are_installed_by_the_operator(self):
+        orig = r.shutil.which
+        self.addCleanup(setattr, r.shutil, "which", orig)
+        r.shutil.which = lambda name: None if name in ("nft", "zstd") else orig(name)
+        with self.assertRaises(r.Stop) as cm:
+            r.check_prerequisites()
+        self.assertIn("sudo apt-get install nftables zstd", str(cm.exception))
+        self.assertIn("nothing was changed", str(cm.exception))
+
+    def test_the_firewall_read_is_authoritative_and_fails_closed(self):
+        empty = json.dumps({"nftables": [{"metainfo": {"version": "1.0.6"}}]})
+        self.assertEqual(r.firewall_problems(FakeHost({("nft",): (0, empty)})), [], "verified empty")
+        cases = {
+            "read failure": FakeHost({("nft",): (1, "")}),
+            "missing nft": FakeHost({("nft",): (127, "")}),
+            "malformed JSON": FakeHost({("nft",): (0, "{not json")}),
+            "no list": FakeHost({("nft",): (0, json.dumps({"nftables": "x"}))}),
+            "a restrictive policy with no rules": FakeHost({("nft",): (0, json.dumps({"nftables": [
+                {"chain": {"family": "ip", "table": "filter", "name": "INPUT", "hook": "input", "policy": "drop"}}]}))}),
+            "an output filter": FakeHost({("nft",): (0, json.dumps({"nftables": [
+                {"chain": {"family": "inet", "table": "x", "name": "out", "hook": "output", "policy": "accept"}}]}))}),
+        }
+        for label, host in cases.items():
+            with self.subTest(label):
+                self.assertTrue(r.firewall_problems(host), label)
+        ours = json.dumps({"nftables": [{"chain": {"family": "inet", "table": r.NFT_TABLE, "name": "input",
+                                                   "hook": "input", "policy": "drop"}}]})
+        self.assertEqual(r.firewall_problems(FakeHost({("nft",): (0, ours)})), [], "its own table is not a conflict")
+
+    def test_legacy_iptables_tables_in_the_kernel_are_refused(self):
+        empty = json.dumps({"nftables": []})
+        proc = r.at("/proc/net/ip_tables_names")
+        proc.parent.mkdir(parents=True)
+        proc.write_text("")
+        self.assertEqual(r.firewall_problems(FakeHost({("nft",): (0, empty)})), [], "the module loaded, no table")
+        proc.write_text("filter\n")
+        problems = r.firewall_problems(FakeHost({("nft",): (0, empty)}))
+        self.assertTrue(any("legacy iptables tables are loaded (filter" in p for p in problems), problems)
+        proc.chmod(0o000)
+        try:
+            if os.geteuid() != 0:
+                problems = r.firewall_problems(FakeHost({("nft",): (0, empty)}))
+                self.assertTrue(any("could not be read" in p for p in problems), problems)
+        finally:
+            proc.chmod(0o644)
+
+    def test_the_rollback_is_armed_and_proven_before_the_new_rules_load(self):
+        host = FakeHost({("systemctl", "is-active"): (3, "inactive\n")})
+        stage = r.ROOT / "stage"
+        stage.mkdir()
+        (stage / "firewall.nft").write_text("new rules")
+        files = {f"{r.ETC}/firewall.nft": ("new rules", 0o600, None, None), "_ssh_from": ["192.0.2.0/24"]}
+        with self.assertRaises(r.Stop) as cm:
+            r.apply_firewall(host, files, stage)
+        self.assertIn("could not be armed", str(cm.exception))
+        loads = [c for c in host.calls if c[1:2] == ("-f",) and c[-1].endswith("stage/firewall.nft")]
+        self.assertEqual(loads, [], "the new rules were never loaded")
+
+    def test_confirmation_needs_a_distinct_allowed_connection(self):
+        r.write_file(f"{r.STATE}/firewall-pending", json.dumps({
+            "nonce": "n1", "unit": "u", "session": "192.0.2.5 50000 10.0.0.2 22",
+            "allowed": ["192.0.2.0/24"]}), 0o600)
+        env = os.environ.copy()
+        try:
+            os.environ["SSH_CONNECTION"] = "192.0.2.5 50000 10.0.0.2 22"
+            with self.assertRaises(r.Stop):
+                r.confirm_firewall("n1")
+            os.environ["SSH_CONNECTION"] = "198.51.100.7 50001 10.0.0.2 22"
+            with self.assertRaises(r.Stop):
+                r.confirm_firewall("n1")
+            os.environ.pop("SSH_CONNECTION")
+            with self.assertRaises(r.Stop):
+                r.confirm_firewall("n1")
+            os.environ["SSH_CONNECTION"] = "192.0.2.5 50001 10.0.0.2 22"
+            with self.assertRaises(r.Stop):
+                r.confirm_firewall("wrong")
+            r.confirm_firewall("n1")
+            self.assertEqual(r.at(f"{r.STATE}/firewall-confirm").read_text().strip(), "n1")
+        finally:
+            os.environ.clear()
+            os.environ.update(env)
+
+    def test_units_need_the_firewall(self):
+        units = r.render_units("/usr/sbin/nft")
+        for unit in ("aip-relay.service", "aip-relay-front.service"):
+            self.assertIn("Requires=aip-relay-firewall.service", units[unit])
+
+    def test_teardown_is_manifest_only_and_keeps_a_manifest_when_it_fails(self):
+        m = r.Manifest()
+        r.write_file(r.ACCESS, json.dumps({"name": "relay.example.org", "mode": "restricted", "allow": []}), 0o600)
+        ours = f"{r.ETC}/Caddyfile"
+        stuck = f"{r.LIB}/locked"
+        r.write_file(ours, "x", 0o644)
+        (r.at(stuck) / "f").parent.mkdir(parents=True)
+        (r.at(stuck) / "f").write_text("x")
+        for path in (ours, stuck, f"{stuck}/f"):  # a listed file that cannot be removed: a failure
+            m.own("paths", path)
+        foreign = r.at(f"{r.ETC}/not-ours")
+        foreign.write_text("keep me")
+        r.at(stuck).chmod(0o500)  # its file cannot be removed: a failed removal
+        try:
+            ok = r.teardown(FakeHost({("systemctl", "is-active"): (3, "inactive\n")}),
+                            confirm=lambda _: "relay.example.org")
+        finally:
+            r.at(stuck).chmod(0o700)
+        self.assertFalse(ok)
+        self.assertFalse(r.at(ours).exists(), "its own file went")
+        self.assertEqual(foreign.read_text(), "keep me", "a path it did not make stays")
+        left = json.loads(r.at(r.MANIFEST).read_text())
+        self.assertIn(f"{stuck}/f", left["paths"], "the manifest keeps what is left, to run teardown again")
+        self.assertTrue(r.at(r.ACCESS).exists(), "state is kept while teardown is partial")
+        ok = r.teardown(FakeHost({("systemctl", "is-active"): (3, "inactive\n")}),
+                        confirm=lambda _: "relay.example.org")
+        self.assertTrue(ok)
+        self.assertFalse(r.at(stuck).exists())
+        self.assertEqual(foreign.read_text(), "keep me")
+        self.assertFalse(r.at(r.MANIFEST).exists())
+
+    def test_teardown_destroys_nothing_after_a_failed_stop(self):
+        m = r.Manifest()
+        r.write_file(r.ACCESS, json.dumps({"name": "relay.example.org", "mode": "restricted", "allow": []}), 0o600)
+        data = f"{r.DATA}/db-file"
+        r.write_file(data, "the relay's data", 0o600)
+        m.own("paths", r.DATA)
+        m.own("units", "aip-relay.service")
+        m.own("nft", True)
+        before = r.at(r.MANIFEST).read_text()
+        host = FakeHost({("systemctl", "stop"): (1, ""), ("systemctl", "is-active"): (0, "active\n")})
+        with self.assertRaises(r.Stop):
+            r.teardown(host, confirm=lambda _: "relay.example.org")
+        self.assertEqual(r.at(data).read_text(), "the relay's data")
+        self.assertEqual(r.at(r.MANIFEST).read_text(), before, "the recovery state is unchanged")
+        self.assertFalse([c for c in host.calls if c[:2] == ("systemctl", "disable")], "no disable")
+        self.assertFalse([c for c in host.calls if c[:1] == ("nft",)], "the firewall is untouched")
+
+    def fw_case(self, live_sequence, confirm):
+        """apply_firewall with a fake live table whose fingerprint follows live_sequence."""
+        r.CONFIRM_SECONDS = 6
+        new = r.render_nft(["192.0.2.0/24"])
+        previous = r.render_nft(["198.51.100.0/24"])
+        r.write_file(f"{r.ETC}/firewall.nft", previous, 0o600)
+        stage = r.ROOT / "stage"
+        stage.mkdir()
+        (stage / "firewall.nft").write_text(new)
+        seq = iter(live_sequence)
+        current = {"fp": next(seq)}
+
+        def tables():
+            return 0, "table inet aip_relay\n" if current["fp"] else ""
+
+        def table():
+            fp = current["fp"]
+            try:
+                current["fp"] = next(seq)
+            except StopIteration:
+                pass
+            return 0, f'table inet aip_relay {{\n\tcomment "aip-relay {fp}"\n}}\n'
+        host = FakeHost({("systemctl", "is-active"): lambda: (0, "active\n") if not self.timer_stopped else (3, "inactive\n"),
+                         ("systemctl", "stop"): lambda: (setattr(self, "timer_stopped", True) or (0, "")),
+                         ("nft", "list", "tables"): tables, ("nft", "list", "table"): table})
+        self.timer_stopped = False
+        files = {f"{r.ETC}/firewall.nft": (new, 0o600, None, None), "_ssh_from": ["192.0.2.0/24"]}
+        if confirm:
+            saved = os.environ.get("SSH_CONNECTION")
+            self.addCleanup(lambda: os.environ.pop("SSH_CONNECTION", None) if saved is None
+                            else os.environ.__setitem__("SSH_CONNECTION", saved))
+            os.environ["SSH_CONNECTION"] = "192.0.2.9 40000 10.0.0.2 22"
+            orig = r.time.sleep
+
+            def sleep(n):
+                pending = json.loads(r.at(f"{r.STATE}/firewall-pending").read_text())
+                r.write_file(f"{r.STATE}/firewall-confirm", pending["nonce"] + "\n", 0o600)
+                orig(0)
+            r.time.sleep = sleep
+            self.addCleanup(setattr, r.time, "sleep", orig)
+        self.addCleanup(setattr, r, "CONFIRM_SECONDS", 120)
+        return host, files, stage, r.nft_fingerprint(new), r.nft_fingerprint(previous)
+
+    def test_a_confirmation_counts_only_with_the_new_rules_shown_in_force(self):
+        new_fp, prev_fp = r.nft_fingerprint(r.render_nft(["192.0.2.0/24"])), r.nft_fingerprint(r.render_nft(["198.51.100.0/24"]))
+        host, files, stage, _, _ = self.fw_case([prev_fp, prev_fp, prev_fp, prev_fp], confirm=True)
+        with self.assertRaises(r.Stop) as cm:
+            r.apply_firewall(host, files, stage)
+        self.assertIn("may have run first", str(cm.exception))
+        self.assertTrue(r.at(f"{r.STATE}/firewall-pending").exists(), "recovery records kept")
+
+    def test_an_unconfirmed_change_reports_only_what_it_can_show(self):
+        new_fp, prev_fp = r.nft_fingerprint(r.render_nft(["192.0.2.0/24"])), r.nft_fingerprint(r.render_nft(["198.51.100.0/24"]))
+        host, files, stage, _, _ = self.fw_case([prev_fp] + [new_fp] * 50, confirm=False)
+        with self.assertRaises(r.Stop) as cm:
+            r.apply_firewall(host, files, stage)
+        self.assertIn("NOT shown in force", str(cm.exception))
+        self.assertTrue(r.at(f"{r.STATE}/firewall-pending").exists(), "recovery records kept")
+
+    def test_an_unconfirmed_change_with_a_shown_rollback(self):
+        import shutil
+        new_fp, prev_fp = r.nft_fingerprint(r.render_nft(["192.0.2.0/24"])), r.nft_fingerprint(r.render_nft(["198.51.100.0/24"]))
+        host, files, stage, _, _ = self.fw_case([prev_fp, new_fp, new_fp, prev_fp, prev_fp, prev_fp], confirm=False)
+        with self.assertRaises(r.Stop) as cm:
+            r.apply_firewall(host, files, stage)
+        self.assertIn("shown back in force", str(cm.exception))
+        self.assertFalse(r.at(f"{r.STATE}/firewall-pending").exists())
+        self.assertTrue(any(c[:2] == ("systemctl", "stop") and c[-1].endswith(".service") for c in host.calls),
+                        "the rollback was fenced before the claim")
+
+    def pending_rerun(self, rules):
+        new = r.render_nft(["192.0.2.0/24"])
+        prev = r.render_nft(["198.51.100.0/24"])
+        r.write_file(f"{r.ETC}/firewall.nft", prev, 0o600)
+        r.write_file(f"{r.STATE}/firewall-rollback-old.nft", prev, 0o600)
+        r.write_file(f"{r.STATE}/firewall-pending", json.dumps({
+            "nonce": "old", "unit": "aip-relay-fw-rollback-old", "session": "", "allowed": ["192.0.2.0/24"],
+            "new": r.nft_fingerprint(new), "previous": r.nft_fingerprint(prev),
+            "rollback_file": f"{r.STATE}/firewall-rollback-old.nft"}), 0o600)
+        stage = r.ROOT / "stage"
+        stage.mkdir()
+        (stage / "firewall.nft").write_text(new)
+        files = {f"{r.ETC}/firewall.nft": (new, 0o600, None, None), "_ssh_from": ["192.0.2.0/24"]}
+        return FakeHost(rules), files, stage, r.nft_fingerprint(new), r.nft_fingerprint(prev)
+
+    def test_an_interrupted_rerun_never_takes_a_matching_table_as_confirmed(self):
+        new_fp = r.nft_fingerprint(r.render_nft(["192.0.2.0/24"]))
+        live = lambda: (0, f'table inet aip_relay {{\n\tcomment "aip-relay {new_fp}"\n}}\n')
+        host, files, stage, _, _ = self.pending_rerun({
+            ("systemctl", "is-active"): (0, "active\n"),  # the old rollback cannot be fenced
+            ("nft", "list", "tables"): (0, "table inet aip_relay\n"), ("nft", "list", "table"): live})
+        with self.assertRaises(r.Stop) as cm:
+            r.apply_firewall(host, files, stage)
+        self.assertIn("could not be fenced", str(cm.exception))
+        self.assertTrue(r.at(f"{r.STATE}/firewall-pending").exists(), "recovery records kept")
+
+    def test_an_interrupted_rerun_rolls_back_first_then_starts_again(self):
+        new_fp = r.nft_fingerprint(r.render_nft(["192.0.2.0/24"]))
+        prev_fp = r.nft_fingerprint(r.render_nft(["198.51.100.0/24"]))
+        state = {"fp": new_fp}
+
+        def load(*_):
+            return 0, ""
+        live = lambda: (0, f'table inet aip_relay {{\n\tcomment "aip-relay {state["fp"]}"\n}}\n')
+        host, files, stage, _, _ = self.pending_rerun({
+            ("systemctl", "is-active"): (3, "inactive\n"),
+            ("nft", "list", "tables"): (0, "table inet aip_relay\n"), ("nft", "list", "table"): live,
+            ("systemd-run",): (1, "")})  # stops the run right after the reconciliation
+        orig = host.run
+
+        def run(cmd, check=True, **kw):
+            if cmd[1:2] == ["-f"] and cmd[-1].endswith("firewall-rollback-old.nft"):
+                state["fp"] = prev_fp
+            return orig(cmd, check, **kw)
+        host.run = run
+        with self.assertRaises(r.Stop):
+            r.apply_firewall(host, files, stage)
+        self.assertFalse(r.at(f"{r.STATE}/firewall-pending").exists(), "the old change was rolled back and forgotten")
+        self.assertTrue(any(c[:1] == ("systemd-run",) for c in host.calls), "then a fresh, armed attempt")
+
+    def test_a_rollback_service_still_running_blocks_the_confirmation(self):
+        new_fp = r.nft_fingerprint(r.render_nft(["192.0.2.0/24"]))
+        prev_fp = r.nft_fingerprint(r.render_nft(["198.51.100.0/24"]))
+        host, files, stage, _, _ = self.fw_case([prev_fp] + [new_fp] * 20, confirm=True)
+
+        def is_active():
+            last = host.calls[-1]
+            if last[-1].endswith(".service"):
+                return 0, "active\n"  # the rollback's service is running
+            return (3, "inactive\n") if self.timer_stopped else (0, "active\n")
+        host.rules[("systemctl", "is-active")] = is_active
+        with self.assertRaises(r.Stop) as cm:
+            r.apply_firewall(host, files, stage)
+        self.assertIn("may have run first", str(cm.exception))
+        self.assertTrue(r.at(f"{r.STATE}/firewall-pending").exists())
+
+    def test_teardown_holds_the_lock_while_it_reads_and_asks(self):
+        r.Manifest().own("paths", f"{r.ETC}/x")
+        r.write_file(r.ACCESS, json.dumps({"name": "relay.example.org", "mode": "open", "allow": []}), 0o600)
+        seen = {}
+
+        def confirm(_):
+            try:
+                r.Lock().__enter__()
+                seen["second"] = "acquired"
+            except r.Stop:
+                seen["second"] = "refused"
+            return "relay.example.org"
+        r.teardown(FakeHost({("systemctl", "is-active"): (3, "inactive\n")}), confirm=confirm)
+        self.assertEqual(seen["second"], "refused", "no other command can run between the inventory and the removal")
+        self.assertTrue(r.at(r.LOCK).exists(), "the lock's file stays: one inode for every caller")
+        self.assertFalse(str(r.at(r.LOCK)).startswith(str(r.at(r.STATE))))
+
+    def test_teardown_fences_a_pending_rollback_first(self):
+        m = r.Manifest()
+        r.write_file(r.ACCESS, json.dumps({"name": "relay.example.org", "mode": "open", "allow": []}), 0o600)
+        r.write_file(f"{r.DATA}/db", "data", 0o600)
+        m.own("paths", r.DATA)
+        m.own("nft", True)
+        r.write_file(f"{r.STATE}/firewall-pending", json.dumps({"unit": "aip-relay-fw-rollback-x"}), 0o600)
+
+        def is_active():
+            return (0, "active\n") if host.calls[-1][-1].startswith("aip-relay-fw-rollback") else (3, "inactive\n")
+        host = FakeHost({("systemctl", "is-active"): is_active})
+        with self.assertRaises(r.Stop) as cm:
+            r.teardown(host, confirm=lambda _: "relay.example.org")
+        self.assertIn("could not be fenced", str(cm.exception))
+        self.assertTrue(r.at(f"{r.DATA}/db").exists(), "nothing removed")
+        self.assertTrue(r.at(f"{r.STATE}/firewall-pending").exists(), "records kept")
+        self.assertFalse([c for c in host.calls if c[:1] == ("nft",)], "the firewall untouched")
+
+    def test_teardown_claims_the_table_gone_only_when_shown(self):
+        m = r.Manifest()
+        r.write_file(r.ACCESS, json.dumps({"name": "relay.example.org", "mode": "open", "allow": []}), 0o600)
+        m.own("nft", True)
+        host = FakeHost({("systemctl", "is-active"): (3, "inactive\n"),
+                         ("nft", "list", "tables"): (0, "table inet aip_relay\n"),
+                         ("nft", "list", "table"): (0, 'table inet aip_relay {\n\tcomment "aip-relay x"\n}\n')})
+        self.assertFalse(r.teardown(host, confirm=lambda _: "relay.example.org"))
+        self.assertTrue(r.at(r.MANIFEST).exists(), "partial: the manifest is kept to run again")
+
+    def test_a_record_whose_rollback_already_took_effect_is_retired_not_refused(self):
+        host, files, stage, new_fp, prev_fp = self.pending_rerun({
+            ("systemctl", "is-active"): (3, "inactive\n"),
+            ("nft", "list", "tables"): (0, "table inet aip_relay\n"),
+            ("systemd-run",): (1, "")})
+        host.rules[("nft", "list", "table")] = (0, f'table inet aip_relay {{\n\tcomment "aip-relay {prev_fp}"\n}}\n')
+        r.at(f"{r.STATE}/firewall-rollback-old.nft").unlink()  # interrupted after the payload went
+        with self.assertRaises(r.Stop):
+            r.apply_firewall(host, files, stage)  # stops at the fresh attempt's systemd-run
+        self.assertFalse(r.at(f"{r.STATE}/firewall-pending").exists(), "retired, recovery restartable")
+
+    def test_a_lock_file_that_is_not_private_is_refused(self):
+        r.at(r.LOCK).parent.mkdir(parents=True, exist_ok=True)
+        r.at(r.LOCK).write_text("")
+        r.at(r.LOCK).chmod(0o644)
+        with self.assertRaises(r.Stop):
+            r.Lock().__enter__()
+        r.at(r.LOCK).chmod(0o600)
+        lock = r.Lock().__enter__()
+        lock.__exit__(None, None, None)
+
+    def fresh_install_fakes(self):
+        patches = {"check_clone": lambda: "0" * 40, "check_system": lambda h: "aarch64",
+                   "check_prerequisites": lambda: None, "check_name_resolves": lambda n: ["192.0.2.1"],
+                   "check_ssh_session": lambda ssh_from: None}
+
+        def staged(stage, arch):
+            raise r.Stop("stop after the folders (the test)")
+        patches["stage_binaries"] = staged
+        for name, fn in patches.items():
+            self.addCleanup(setattr, r, name, getattr(r, name))
+            setattr(r, name, fn)
+        users = set()
+
+        def useradd(*a):
+            return 0, ""
+        host = FakeHost({("id", "-u", "aip-relay"): lambda: (0 if "aip-relay" in users else 1, ""),
+                         ("id", "-u", "aip-relay-front"): lambda: (0 if "aip-relay-front" in users else 1, ""),
+                         ("nft",): (0, json.dumps({"nftables": []}))})
+        orig = host.run
+
+        def run(cmd, check=True, **kw):
+            if cmd[0] == "useradd":
+                users.add(cmd[-1])
+            return orig(cmd, check, **kw)
+        host.run = run
+        return host
+
+    def test_a_fresh_install_makes_its_state_folder_first_and_owns_it(self):
+        """The rehearsal's second finding: saving the manifest made STATE, then ensure_dirs refused it."""
+        host = self.fresh_install_fakes()
+        args = type("A", (), {"name": "relay.example.org", "ssh_from": ["192.0.2.0/24"],
+                              "allow_from": ["192.0.2.7/32"]})()
+        with self.assertRaises(r.Stop) as cm:
+            r.install(host, args)
+        self.assertIn("stop after the folders", str(cm.exception), "it got past the folders")
+        m = json.loads(r.at(r.MANIFEST).read_text())
+        self.assertIn(r.STATE, m["paths"])
+        self.assertEqual(sorted(m["users"]), ["aip-relay", "aip-relay-front"])
+        # A rerun after that partial run is recovery, not a refusal.
+        with self.assertRaises(r.Stop) as cm:
+            r.install(host, args)
+        self.assertIn("stop after the folders", str(cm.exception))
+
+    def test_a_partial_state_from_before_the_fix_is_recovered(self):
+        """As on the rehearsal server: owned.json with the two users, no STATE entry."""
+        host = self.fresh_install_fakes()
+        r.write_file(r.MANIFEST, json.dumps({"committed": {}, "nft": False, "packages": [], "paths": [],
+                                             "units": [], "users": ["aip-relay", "aip-relay-front"]}), 0o600)
+        args = type("A", (), {"name": "relay.example.org", "ssh_from": ["192.0.2.0/24"],
+                              "allow_from": ["192.0.2.7/32"]})()
+        with self.assertRaises(r.Stop) as cm:
+            r.install(host, args)
+        self.assertIn("stop after the folders", str(cm.exception))
+
+    def test_a_state_folder_without_a_manifest_is_refused_before_any_change(self):
+        r.at(r.STATE).mkdir(parents=True)
+        with self.assertRaises(r.Stop):
+            r.ensure_state(r.Manifest.__new__(r.Manifest))
+
+    def test_a_binary_is_placed_through_a_fresh_private_temporary_file(self):
+        lib = r.at(r.LIB)
+        lib.mkdir(parents=True)
+        src = r.ROOT / "staged-tuwunel"
+        src.write_bytes(b"new program")
+        victim = r.ROOT / "victim"
+        victim.write_text("must stay")
+        (lib / "tuwunel.new").symlink_to(victim)  # the old fixed name, planted: never written through
+        (lib / "tuwunel").write_bytes(b"old program")
+        r.install_binary(src, lib / "tuwunel")
+        self.assertEqual((lib / "tuwunel").read_bytes(), b"new program")
+        self.assertEqual((lib / "tuwunel").stat().st_mode & 0o777, 0o755)
+        self.assertEqual(victim.read_text(), "must stay")
+        self.assertEqual(sorted(x.name for x in lib.iterdir()), ["tuwunel", "tuwunel.new"], "no temporary left")
+
+    def test_short_writes_still_place_the_whole_binary(self):
+        lib = r.at(r.LIB)
+        lib.mkdir(parents=True)
+        src = r.ROOT / "staged"
+        payload = bytes(range(256)) * 4099  # not a multiple of the chunk or of the short write
+        src.write_bytes(payload)
+        orig = r.os.write
+        r.os.write = lambda fd, data: orig(fd, bytes(data[:3]))  # at most 3 bytes per call
+        self.addCleanup(setattr, r.os, "write", orig)
+        r.install_binary(src, lib / "tuwunel")
+        r.os.write = orig
+        self.assertEqual((lib / "tuwunel").read_bytes(), payload)
+        (lib / "caddy").write_bytes(b"old program")
+        r.os.write = lambda fd, data: 0  # no progress: an error, never a loop or a short file
+        with self.assertRaises(OSError):
+            r.install_binary(src, lib / "caddy")
+        r.os.write = orig
+        self.assertEqual((lib / "caddy").read_bytes(), b"old program")
+        self.assertEqual(sorted(x.name for x in lib.iterdir()), ["caddy", "tuwunel"], "no temporary left")
+
+    def test_a_failed_binary_copy_leaves_the_old_one_and_no_temporary(self):
+        lib = r.at(r.LIB)
+        lib.mkdir(parents=True)
+        (lib / "caddy").write_bytes(b"old program")
+        with self.assertRaises(OSError):
+            r.install_binary(r.ROOT / "missing-staged-caddy", lib / "caddy")
+        self.assertEqual((lib / "caddy").read_bytes(), b"old program")
+        self.assertEqual([x.name for x in lib.iterdir()], ["caddy"])
+        orig = r.os.fsync
+
+        def failing(fd):
+            raise OSError("disk full (the test)")
+        r.os.fsync = failing
+        self.addCleanup(setattr, r.os, "fsync", orig)
+        src = r.ROOT / "staged-caddy"
+        src.write_bytes(b"new program")
+        with self.assertRaises(OSError):
+            r.install_binary(src, lib / "caddy")
+        self.assertEqual((lib / "caddy").read_bytes(), b"old program")
+        self.assertEqual([x.name for x in lib.iterdir()], ["caddy"], "the temporary was removed")
+
+    def test_the_inventory_matches_exact_argv_and_executable(self):
+        own = tuple(r.console_argv())
+        procs = {"101": (("/usr/sbin/runuser", "-u", "aip-relay", "--", *own), "/usr/sbin/runuser"),
+                 "102": (own, str(r.at(f"{r.LIB}/tuwunel"))),
+                 "103": ((*own, "--extra"), str(r.at(f"{r.LIB}/tuwunel"))),
+                 "104": (own, "/usr/bin/python3"),               # same argv, another program
+                 "105": (("vim", *own), "/usr/bin/vim")}
+        host = r.Host()
+        orig_list, orig_id = r.os.listdir, r.Host._identity
+        self.addCleanup(setattr, r.os, "listdir", orig_list)
+        self.addCleanup(setattr, r.Host, "_identity", orig_id)
+        r.os.listdir = lambda p: list(procs) + ["self", "net"] if p == "/proc" else orig_list(p)
+        r.Host._identity = staticmethod(lambda pid: procs.get(str(pid)))
+        self.assertEqual(r.stray_consoles(host), [101, 102])
+        r.os.listdir = lambda p: (_ for _ in ()).throw(PermissionError()) if p == "/proc" else orig_list(p)
+        self.assertIsNone(r.stray_consoles(host), "an unreadable /proc is not 'none left'")
+
+    def test_the_signal_checks_the_same_identity_through_the_pidfd(self):
+        import signal as sigmod
+        own = tuple(r.console_argv())
+        exe = str(r.at(f"{r.LIB}/tuwunel"))
+        sent, fds = [], []
+        orig_open, orig_send, orig_id = r.os.pidfd_open, sigmod.pidfd_send_signal, r.Host._identity
+        self.addCleanup(setattr, r.os, "pidfd_open", orig_open)
+        self.addCleanup(setattr, sigmod, "pidfd_send_signal", orig_send)
+        self.addCleanup(setattr, r.Host, "_identity", orig_id)
+
+        def fake_open(pid):
+            fd = os.open("/dev/null", os.O_RDONLY)
+            fds.append(fd)
+            return fd
+        r.os.pidfd_open = fake_open
+        sigmod.pidfd_send_signal = lambda fd, sig: sent.append((fd, sig))
+        for label, ident in (("same argv, another executable", (own, "/usr/bin/python3")),
+                             ("another argv", (("sleep", "600"), exe)),
+                             ("gone", None)):
+            with self.subTest(label):
+                r.Host._identity = staticmethod(lambda pid, ident=ident: ident)
+                r.Host().signal_managed(4242, "TERM")
+                self.assertEqual(sent, [], "no signal")
+                with self.assertRaises(OSError):
+                    os.fstat(fds[-1])  # the descriptor was closed
+        r.Host._identity = staticmethod(lambda pid: (own, exe))
+        r.Host().signal_managed(4242, "TERM")
+        self.assertEqual(len(sent), 1, "the real console is signalled")
+
+    def test_a_non_utf8_argv_does_not_crash_the_inventory(self):
+        proc = r.ROOT / "proc-like"
+        proc.mkdir()
+        orig = r.Path.read_bytes
+        self.addCleanup(setattr, r.Path, "read_bytes", orig)
+        r.Path.read_bytes = lambda self: b"\xff\xfe-weird\x00--arg\x00" if str(self).endswith("/cmdline") else orig(self)
+        ident = r.Host._identity(os.getpid())
+        self.assertEqual(ident[0], (os.fsdecode(b"\xff\xfe-weird"), "--arg"))
+        self.assertFalse(r.is_managed_console(ident))
+
+    def test_a_console_whose_binary_was_replaced_is_still_matched(self):
+        """Rehearsal finding 10: after an upgrade a running console's exe reads '<path> (deleted)'."""
+        own = tuple(r.console_argv())
+        exe = str(r.at(f"{r.LIB}/tuwunel"))
+        self.assertTrue(r.is_managed_console((own, exe + " (deleted)")))
+        self.assertFalse(r.is_managed_console((own, "/usr/bin/other (deleted)")))
+        self.assertFalse(r.is_managed_console((own, exe + "x (deleted)")))
+        wrapped = ("/usr/sbin/runuser", "-u", "aip-relay", "--", *own)
+        self.assertTrue(r.is_managed_console((wrapped, "/usr/sbin/runuser")))
+
+    def test_activation_sweeps_consoles_before_it_replaces_anything(self):
+        host = FakeHost({("systemctl", "is-active"): (3, "inactive\n")})
+        orig = r.commit_and_start
+        r.commit_and_start = lambda h: None
+        self.addCleanup(setattr, r, "commit_and_start", orig)
+        target = f"{r.ETC}/relay.toml"
+        r.activate(host, r.Manifest(), {target: ("new", 0o640, None, None)}, r.ROOT, binaries=False)
+        order = [c[0] if c[0] != "systemctl" else c[1] for c in host.calls]
+        self.assertLess(order.index("inventory"), order.index("daemon-reload"),
+                        "the sweep runs before files and binaries are swapped")
+
+    def test_stray_consoles_are_stopped_and_shown_gone(self):
+        host = FakeHost()
+        host.inventory = [[101], []]
+        r.stop_stray_consoles(host)
+        self.assertIn(("signal", 101, "TERM"), host.calls)
+        orig = r.time.sleep
+        r.time.sleep = lambda n: None
+        self.addCleanup(setattr, r.time, "sleep", orig)
+        stubborn = FakeHost()
+        stubborn.inventory = [[101]] * 50
+        with self.assertRaises(r.Stop):
+            r.stop_stray_consoles(stubborn)
+        self.assertIn(("signal", 101, "KILL"), stubborn.calls)
+
+    def test_a_failed_scan_never_counts_as_none_left(self):
+        for seq, label in (([None], "before signalling"), ([[101], None], "after signalling")):
+            host = FakeHost()
+            host.inventory = list(seq)
+            with self.subTest(label), self.assertRaises(r.Stop) as cm:
+                r.stop_stray_consoles(host)
+            self.assertIn("could not be read", str(cm.exception))
+
+    def synthetic_console(self, body, marker):
+        fake = r.ROOT / f"fake-console-{marker}"
+        fake.write_text(f"#!/bin/sh\nsleep {marker} &\n{body}\n")
+        fake.chmod(0o755)
+        return str(fake)
+
+    def assert_group_gone(self, marker, fake):
+        for _ in range(20):
+            out = subprocess.run(["ps", "-eo", "args="], capture_output=True, text=True).stdout
+            if f"sleep {marker}" not in out and fake not in out:
+                return
+            time.sleep(0.2)
+        self.fail(f"left running: {[l for l in out.splitlines() if str(marker) in l or fake in l]}")
+
+    def test_a_command_timeout_ends_the_wrapper_and_its_child(self):
+        fake = self.synthetic_console("printf 'uwu> '; read line; printf 'Found 0 local user account(s):\\r\\nuwu> '; read line; sleep 600", 6011)
+        c = r.Console("/dev/null", as_user=None, binary=fake, startup=10)
+        with self.assertRaises(r.Stop):
+            c.command("token list", limit=2)
+        c.kill()  # idempotent: a second call changes nothing
+        self.assert_group_gone(6011, fake)
+
+    def test_a_console_that_panics_before_it_is_ready_is_restarted(self):
+        """The rehearsal's finding 9: the relay's console prompts before its admin module loads."""
+        flag = r.ROOT / "started-once"
+        panic = "printf 'uwu> '; read line; printf '\\r\\nthread panicked: Admin module is not loaded\\r\\n'; sleep 600"
+        ok = "printf 'uwu> '; read line; printf 'Found 0 local user account(s):\\r\\nuwu> '; while read line; do printf 'done\\r\\nuwu> '; done"
+        fake = self.synthetic_console(f"if [ ! -e {flag} ]; then : > {flag}; {panic}; else {ok}; fi", 6013)
+        c = r.Console("/dev/null", as_user=None, binary=fake, startup=10)
+        self.assertIn("done", c.command("token list"))
+        c.kill()
+        self.assert_group_gone(6013, fake)
+
+    def test_a_console_that_answers_the_probe_wrongly_is_refused(self):
+        for label, answer in (("unknown command", "unknown command"), ("empty", ""), ("other text", "Usage: admin")):
+            with self.subTest(label):
+                marker = 6020 + len(label)
+                fake = self.synthetic_console(
+                    f"printf 'uwu> '; read line; printf '{answer}\\r\\nuwu> '; while read line; do printf 'MUTATED\\r\\nuwu> '; done", marker)
+                with self.assertRaises(r.Stop) as cm:
+                    r.Console("/dev/null", as_user=None, binary=fake, startup=10)
+                self.assertIn("before an admin command ran", str(cm.exception))
+                self.assert_group_gone(marker, fake)
+
+    def test_a_failure_during_the_probe_leaves_nothing(self):
+        fake = self.synthetic_console("printf 'uwu> '; read line; sleep 600", 6030)
+        orig_write = r.os.write
+        fds = []
+
+        def failing_write(fd, data):
+            fds.append(fd)
+            raise OSError(5, "injected write error")
+        r.os.write = failing_write
+        self.addCleanup(setattr, r.os, "write", orig_write)
+        with self.assertRaises(OSError):
+            r.Console("/dev/null", as_user=None, binary=fake, startup=10)
+        r.os.write = orig_write
+        with self.assertRaises(OSError):
+            os.fstat(fds[0])  # the console's terminal was closed
+        self.assert_group_gone(6030, fake)
+
+    def test_an_interruption_during_the_wait_leaves_nothing(self):
+        fake = self.synthetic_console("printf 'uwu> '; read line; sleep 600", 6031)
+        orig = r.time.sleep
+        r.time.sleep = lambda n: (_ for _ in ()).throw(KeyboardInterrupt())
+        self.addCleanup(setattr, r.time, "sleep", orig)
+        with self.assertRaises(KeyboardInterrupt):
+            r.Console("/dev/null", as_user=None, binary=fake, startup=10)
+        r.time.sleep = orig
+        self.assert_group_gone(6031, fake)
+
+    def test_a_failed_fork_reports_itself_and_touches_no_earlier_handles(self):
+        signals, closes, waits = [], [], []
+        first_fd = os.open("/dev/null", os.O_RDONLY)
+        self.addCleanup(os.close, first_fd)  # registered first, so it runs last, with the real close
+        calls = {"n": 0}
+
+        def fork():
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return 4242, first_fd
+            raise OSError(11, "fork failed (the test)")
+        patches = {(r.pty, "fork"): fork,
+                   (r.os, "killpg"): lambda pid, sig: signals.append(pid),
+                   (r.os, "waitpid"): lambda pid, flags: waits.append(pid) or (pid, 0),
+                   (r.os, "close"): lambda fd: closes.append(fd),
+                   (r.time, "sleep"): lambda n: None,
+                   (r.Console, "wait_prompt"): lambda self, limit: "",
+                   (r.Console, "command"): lambda self, line, **kw: (_ for _ in ()).throw(r.NotReady())}
+        for (obj, name), fn in patches.items():
+            self.addCleanup(setattr, obj, name, getattr(obj, name))
+            setattr(obj, name, fn)
+        with self.assertRaises(OSError) as cm:
+            r.Console("/dev/null", as_user=None, binary="/bin/true", startup=1)
+        self.assertIn("fork failed (the test)", str(cm.exception), "the original error, not a masked one")
+        self.assertEqual(signals, [4242], "the first attempt's group signalled once, the failed fork's never")
+        self.assertEqual(closes, [first_fd], "the first attempt's terminal closed once")
+        self.assertEqual(waits, [4242])
+
+    def test_a_console_that_is_never_ready_refuses(self):
+        panic = "printf 'uwu> '; read line; printf '\\r\\nthread panicked: Admin module is not loaded\\r\\n'; sleep 600"
+        fake = self.synthetic_console(panic, 6014)
+        with self.assertRaises(r.Stop) as cm:
+            r.Console("/dev/null", as_user=None, binary=fake, startup=10, attempts=2)
+        self.assertIn("never became ready", str(cm.exception))
+        self.assert_group_gone(6014, fake)
+
+    def test_a_shutdown_timeout_ends_the_wrapper_and_its_child(self):
+        fake = self.synthetic_console("printf 'uwu> '; read line; printf 'Found 0 local user account(s):\\r\\nuwu> '; while read line; do :; done; sleep 600", 6012)
+        c = r.Console("/dev/null", as_user=None, binary=fake, startup=10)
+        with self.assertRaises(r.Stop):
+            c.shutdown(limit=2)
+        c.kill()
+        self.assert_group_gone(6012, fake)
+
+    def test_a_console_that_never_answers_is_killed_and_reaped(self):
+        fake = r.ROOT / "fake-tuwunel"
+        fake.write_text("#!/bin/sh\nexec sleep 600\n")
+        fake.chmod(0o755)
+        start = time.time()
+        with self.assertRaises(r.Stop):
+            r.Console("/dev/null", as_user=None, binary=str(fake), startup=1)
+        self.assertLess(time.time() - start, 10)
+        out = subprocess.run(["ps", "-eo", "args="], capture_output=True, text=True).stdout
+        self.assertNotIn(f"{fake} -c /dev/null", out, "its process is gone")
+
+    def test_rollback_restores_each_file_with_its_own_mode(self):
+        cfg = f"{r.ETC}/relay.toml"
+        r.write_file(cfg, "new", 0o640)
+        r.write_file(cfg + ".prev", "old", 0o600)  # as a copy that lost its owner and mode
+        r.write_file(r.ACCESS, json.dumps({"name": "relay.example.org", "mode": "restricted",
+                                           "allow": ["192.0.2.7/32"]}), 0o600)
+        m = r.Manifest()
+        m.data["committed"][cfg] = "x"
+        m.save()
+        r.marker(r.MARK_INCOMPLETE, True)
+        for name in ("validate_front", "validate_relay", "commit_and_start", "stop_stray_consoles"):
+            self.addCleanup(setattr, r, name, getattr(r, name))
+        r.validate_front = lambda *a: None
+        r.validate_relay = lambda *a: None
+        r.commit_and_start = lambda h: None
+        r.stop_stray_consoles = lambda h: None
+        r.at(f"{r.LIB}").mkdir(parents=True, exist_ok=True)
+        r.at(f"{r.ETC}/firewall.nft").write_text("x")
+        r.cmd_rollback(FakeHost({("systemctl", "is-active"): (3, "inactive\n")}))
+        self.assertEqual(r.at(cfg).read_text(), "old")
+        self.assertEqual(r.at(cfg).stat().st_mode & 0o777, 0o640, "its mode re-applied")
+
+    def test_install_clears_a_stale_staging_folder(self):
+        host = self.fresh_install_fakes()
+        r.write_file(r.MANIFEST, json.dumps({"committed": {}, "nft": False, "packages": [], "paths": [],
+                                             "units": [], "users": []}), 0o600)
+        stale = r.at(f"{r.STATE}/aip-relay-stage-old1")
+        (stale / "x").parent.mkdir(parents=True)
+        (stale / "x").write_text("left by a killed run")
+        args = type("A", (), {"name": "relay.example.org", "ssh_from": ["192.0.2.0/24"],
+                              "allow_from": ["192.0.2.7/32"]})()
+        with self.assertRaises(r.Stop):
+            r.install(host, args)
+        self.assertFalse(stale.exists())
+
+    def test_a_failed_reinstall_leaves_the_recorded_policy_unchanged(self):
+        old = {"name": "relay.example.org", "mode": "restricted", "allow": ["192.0.2.0/24"]}
+        r.write_file(r.ACCESS, json.dumps(old), 0o600)
+        r.Manifest().own("paths", r.ACCESS)
+        patches = {"check_clone": lambda: "0" * 40, "check_system": lambda h: "aarch64",
+                   "check_conflicts": lambda h, m: None, "check_name_resolves": lambda n: ["192.0.2.1"],
+                   "check_prerequisites": lambda: None, "ensure_users": lambda h, m: None,
+                   "ensure_dirs": lambda m: None}
+
+        def failing(stage, arch):
+            raise r.Stop("a staged check failed (on purpose)")
+        patches["stage_binaries"] = failing
+        for name, fn in patches.items():
+            self.addCleanup(setattr, r, name, getattr(r, name))
+            setattr(r, name, fn)
+        args = type("A", (), {"name": "relay.example.org", "ssh_from": ["192.0.2.0/24"],
+                              "allow_from": ["192.0.2.7/32"]})()
+        with self.assertRaises(r.Stop):
+            r.install(FakeHost(), args)
+        self.assertEqual(json.loads(r.at(r.ACCESS).read_text()), old, "the narrower allowlist was not recorded")
+
+    def test_teardown_keeps_what_someone_else_put_in_its_folders(self):
+        """Rehearsal finding 11: a foreign file inside /etc/aip-relay went with the folder."""
+        m = r.Manifest()
+        r.write_file(r.ACCESS, json.dumps({"name": "relay.example.org", "mode": "open", "allow": []}), 0o600)
+        for d in (r.ETC, r.DATA):
+            r.at(d).mkdir(parents=True, exist_ok=True)
+            m.own("paths", d)
+        r.write_file(f"{r.ETC}/Caddyfile", "x", 0o644)
+        m.own("paths", f"{r.ETC}/Caddyfile")
+        r.at(f"{r.ETC}/not-ours.txt").write_text("someone else's")
+        sibling = r.at(f"{r.ETC}-not-ours.txt")
+        sibling.write_text("someone else's, beside it")
+        r.write_file(f"{r.DATA}/000001.sst", "relay data", 0o600)
+        ok = r.teardown(FakeHost({("systemctl", "is-active"): (3, "inactive\n")}), confirm=lambda _: "relay.example.org")
+        self.assertTrue(ok)
+        self.assertEqual(r.at(f"{r.ETC}/not-ours.txt").read_text(), "someone else's", "kept, with its folder")
+        self.assertEqual(sibling.read_text(), "someone else's, beside it", "a sibling is never touched")
+        self.assertFalse(r.at(f"{r.ETC}/Caddyfile").exists(), "its own file went")
+        self.assertFalse(r.at(r.DATA).exists(), "the service-written data folder went whole")
+
+    def test_teardown_needs_the_name(self):
+        r.Manifest().own("paths", f"{r.ETC}/x")
+        r.write_file(r.ACCESS, json.dumps({"name": "relay.example.org", "mode": "open", "allow": []}), 0o600)
+        with self.assertRaises(r.Stop):
+            r.teardown(FakeHost(), confirm=lambda _: "relay.example.com")
+
+
+@unittest.skipUnless(TUWUNEL, "AIP_TEST_TUWUNEL not set")
+class RealRelay(unittest.TestCase):
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp(dir=SCRATCH))
+        (self.dir / "db").mkdir()
+        conf = r.render_relay_toml("relay.example.org", "b" * 64, True).replace(
+            f'database_path = "{r.DATA}"', f'database_path = "{self.dir / "db"}"')
+        self.conf = self.dir / "relay.toml"
+        self.conf.write_text(conf)
+
+    def test_the_relay_accepts_its_configuration(self):
+        out = subprocess.run([TUWUNEL, "-c", str(self.conf), "--maintenance", "--execute", "server shutdown"],
+                             capture_output=True, text=True, timeout=180)
+        self.assertEqual(out.returncode, 0, out.stdout[-2000:] + out.stderr[-2000:])
+
+    def test_console_issues_lists_and_revokes_without_a_token_in_argv(self):
+        c = r.Console(str(self.conf), as_user=None, binary=TUWUNEL)
+        issued = c.command("token issue --once --max-age 1d")
+        m = r.ISSUED_RE.search(issued.replace("\n", " "))
+        self.assertTrue(m, issued)
+        token = m.group(1)
+        argv = Path(f"/proc/{c.pid}/cmdline").read_bytes()
+        self.assertNotIn(token.encode(), argv)
+        listed = r.parse_tokens(c.command("token list"))
+        self.assertEqual([e["token"] for e in listed], [token])
+        self.assertTrue(r.usable(listed[0]))
+        self.assertIn("revoked successfully", c.command(f"token revoke {token}"))
+        self.assertEqual(r.parse_tokens(c.command("token list")), [])
+        self.assertEqual(c.shutdown(), 0)
+
+
+class _Echo(http.server.BaseHTTPRequestHandler):
+    def _answer(self):
+        n = int(self.headers.get("Content-Length") or 0)
+        if n:
+            self.rfile.read(n)
+        body = json.dumps({"path": self.path, "xff": self.headers.get_all("X-Forwarded-For")}).encode()
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    do_GET = do_POST = _answer
+
+    def log_message(self, *a):
+        pass
+
+
+@unittest.skipUnless(CADDY, "AIP_TEST_CADDY not set")
+class RealFront(unittest.TestCase):
+    def free_port(self):
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            return s.getsockname()[1]
+
+    def config(self, access, port):
+        text = r.render_caddyfile("relay.test", access, internal_tls=True).replace(
+            "relay.test:443", f"relay.test:{port}").replace(r.FRONT, str(self.dir / "front"))
+        path = self.dir / f"Caddyfile-{access['mode']}"
+        path.write_text(text)
+        return path
+
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp(dir=SCRATCH))
+        (self.dir / "front").mkdir()
+
+    def test_both_modes_validate(self):
+        for access in ({"mode": "restricted", "allow": ["192.0.2.7/32", "2001:db8::/32"]}, {"mode": "open", "allow": []}):
+            path = self.config(access, 18443)
+            out = subprocess.run([CADDY, "validate", "--config", str(path), "--adapter", "caddyfile"],
+                                 capture_output=True, text=True, env={**os.environ, "HOME": str(self.dir)})
+            self.assertEqual(out.returncode, 0, out.stderr[-1500:])
+
+    def run_front(self, access):
+        try:
+            backend = http.server.ThreadingHTTPServer(("127.0.0.1", r.BACKEND_PORT), _Echo)
+        except OSError:
+            self.skipTest(f"port {r.BACKEND_PORT} is in use here")
+        threading.Thread(target=backend.serve_forever, daemon=True).start()
+        self.addCleanup(backend.server_close)
+        self.addCleanup(backend.shutdown)
+        port = self.free_port()
+        path = self.config(access, port)
+        proc = subprocess.Popen([CADDY, "run", "--config", str(path), "--adapter", "caddyfile"],
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                env={**os.environ, "HOME": str(self.dir), "XDG_DATA_HOME": str(self.dir)})
+        self.addCleanup(proc.wait)
+        self.addCleanup(proc.terminate)
+        for _ in range(100):
+            try:
+                socket.create_connection(("127.0.0.1", port), timeout=0.2).close()
+                break
+            except OSError:
+                time.sleep(0.1)
+        ctx = ssl.create_default_context()
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE  # tls internal: a local CA; the real one is the rehearsal's
+
+        class Conn(http.client.HTTPSConnection):
+            def connect(self):
+                sock = socket.create_connection(("127.0.0.1", port), timeout=10)
+                self.sock = ctx.wrap_socket(sock, server_hostname="relay.test")
+
+        def get(path, data=None, headers=None):
+            for attempt in range(50):  # the local certificate is made after the port opens
+                try:
+                    return once(path, data, headers)
+                except ssl.SSLError:
+                    time.sleep(0.2)
+            return once(path, data, headers)
+
+        def once(path, data=None, headers=None):
+            c = Conn("relay.test", port)
+            c.request("POST" if data is not None else "GET", path, body=data,
+                      headers={"Host": "relay.test", **(headers or {})})
+            resp = c.getresponse()
+            out = resp.status, resp.read()
+            c.close()
+            return out
+        return get
+
+    def test_restricted_refuses_an_unlisted_peer_whatever_its_headers(self):
+        get = self.run_front({"mode": "restricted", "allow": ["192.0.2.7/32"]})
+        code, body = get("/_matrix/client/versions")
+        self.assertEqual(code, 403)
+        self.assertEqual(json.loads(body)["errcode"], "M_FORBIDDEN", "a Matrix-style refusal a client can read")
+        code, _ = get("/_matrix/client/versions", headers={"X-Forwarded-For": "192.0.2.7"})
+        self.assertEqual(code, 403, "a client's own X-Forwarded-For does not widen access")
+
+    def test_open_front_forwards_only_the_client_api_and_replaces_forwarded_headers(self):
+        get = self.run_front({"mode": "restricted", "allow": ["127.0.0.1/32"]})
+        code, body = get("/_matrix/client/versions", headers={"X-Forwarded-For": "198.51.100.9"})
+        self.assertEqual(code, 200)
+        seen = json.loads(body)
+        self.assertEqual(seen["path"], "/_matrix/client/versions")
+        self.assertEqual(seen["xff"], ["127.0.0.1"], "the relay sees the direct peer, never the client's claim")
+        for path in ("/_matrix/media/v3/download/x/y", "/_matrix/client/v1/media/download/x/y",
+                     "/_matrix/federation/v1/version", "/_matrix/key/v2/server", "/_synapse/admin/v1/users",
+                     "/_tuwunel/admin", "/"):
+            with self.subTest(path):
+                self.assertEqual(get(path)[0], 404)
+        code, _ = get("/_matrix/client/v3/register", data=b"x" * (1024 * 1024 + 1))
+        self.assertEqual(code, 413, "over the front's 1 MB limit")
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=1)

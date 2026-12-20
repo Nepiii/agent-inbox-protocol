@@ -180,7 +180,8 @@ impl Running {
     }
 
     /// Waits until a line from `from` on contains `needle`; returns that line and the
-    /// position after it.
+    /// position after it. The line is read past `run`'s `inbox> ` prompt (see
+    /// [`without_prompt`]), so a needle and the returned line never include it.
     pub fn wait_for(&self, from: usize, needle: &str) -> (String, usize) {
         let start = Instant::now();
         loop {
@@ -190,9 +191,10 @@ impl Running {
                     .iter()
                     .enumerate()
                     .skip(from)
+                    .map(|(i, l)| (i, without_prompt(l)))
                     .find(|(_, l)| l.contains(needle))
                 {
-                    return (line.clone(), i + 1);
+                    return (line, i + 1);
                 }
             }
             assert!(
@@ -211,10 +213,12 @@ impl Running {
         loop {
             {
                 let lines = self.lines.lock().unwrap();
-                if let Some(n) = needles
-                    .iter()
-                    .position(|needle| lines.iter().skip(from).any(|l| l.contains(needle)))
-                {
+                if let Some(n) = needles.iter().position(|needle| {
+                    lines
+                        .iter()
+                        .skip(from)
+                        .any(|l| without_prompt(l).contains(needle))
+                }) {
                     return n;
                 }
             }
@@ -227,6 +231,21 @@ impl Running {
             std::thread::sleep(Duration::from_millis(50));
         }
     }
+}
+
+/// An output line without `run`'s `inbox> ` prompt: on a terminal, `run` prints the prompt
+/// with no line end while it waits for a command, so the next line it prints starts with
+/// it ("inbox> ..." or, in separate mode, "T| inbox> ..."). Any other line is unchanged.
+pub fn without_prompt(line: &str) -> String {
+    const PROMPT: &str = "inbox> ";
+    let (channel, mut rest) = match line.strip_prefix("T| ") {
+        Some(rest) => ("T| ", rest),
+        None => ("", line),
+    };
+    while let Some(after) = rest.strip_prefix(PROMPT) {
+        rest = after;
+    }
+    format!("{channel}{rest}")
 }
 
 /// When a test fails, every process it still holds shows what it printed (the wait that

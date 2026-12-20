@@ -84,27 +84,37 @@ impl Screen {
             self.text()
         );
     }
-    /// The request ID of the `n`-th question asked (counting from 0), waiting at most
-    /// `seconds` for its complete `Asked as` line. That line is printed once the question
-    /// is committed, which can be after the `Done.` that acknowledges it.
-    async fn asked(&self, n: usize, seconds: u64) -> String {
+    /// Waits at most `seconds` for the complete `Asked <who>.` line of the `n`-th question
+    /// asked (counting from 0). That line is printed once the question is committed; it
+    /// does not show the request ID.
+    async fn asked(&self, n: usize, who: &str, seconds: u64) {
+        let start = format!("Asked {who}. No answer yet:");
         for _ in 0..seconds * 10 {
             let text = self.text();
             let complete = text
                 .split_inclusive('\n')
-                .filter(|l| l.ends_with('\n') && l.starts_with("Asked as "))
+                .filter(|l| l.ends_with('\n') && l.starts_with(&start))
                 .nth(n);
-            if let Some(line) = complete {
-                return line
-                    .trim_end()
-                    .trim_start_matches("Asked as ")
-                    .trim_end_matches('.')
-                    .to_owned();
+            if complete.is_some() {
+                return;
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         panic!("question {n} was not asked:\n{}", self.text());
     }
+}
+
+/// An answer from `who` to `question` as the asker's screen shows it: its header, each
+/// statement with its source line, and the closing line.
+fn answer_block(who: &str, question: &str, lines: &[&str]) -> String {
+    let mut block = format!("* {who} answered your question \"{question}\":\n");
+    for line in lines {
+        block.push_str(&format!("   {line}\n"));
+    }
+    block.push_str(&format!(
+        "  This is {who}'s data. Agent Inbox has not checked it.\n"
+    ));
+    block
 }
 
 const BILLING: &str = "Invoice 7 for the seed order is 120 euros.";
@@ -189,8 +199,12 @@ async fn two_owners_pair_ask_and_approve_through_the_program() {
     );
 
     let script = async {
-        screen_a.wait_for("Type: help", 30).await;
-        screen_b.wait_for("Type: help", 30).await;
+        screen_a
+            .wait_for("Type help for all the commands.", 30)
+            .await;
+        screen_b
+            .wait_for("Type help for all the commands.", 30)
+            .await;
         // Alice's agent joins the pairing room on its first rounds with the relay.
         tokio::time::sleep(Duration::from_secs(3)).await;
 
@@ -199,20 +213,26 @@ async fn two_owners_pair_ask_and_approve_through_the_program() {
             "ask {pa} --type fact.lookup --project example-garden-app --minutes 30\nWhat deadline did we agree for the seed order?\n"
         );
         keys_a.write_all(lines.as_bytes()).await.unwrap();
-        let first = screen_a.asked(0, 30).await;
-        let shown = screen_a
-            .wait_for(&format!("* Reply to {first} from {pa}: answer"), 30)
+        screen_a.asked(0, &pa, 30).await;
+        screen_a
+            .wait_for(
+                &answer_block(
+                    &pa,
+                    "What deadline did we agree for the seed order?",
+                    &[DEADLINE, "source note:example-001, recorded 2030-02-10"],
+                ),
+                30,
+            )
             .await;
-        assert!(shown.contains(DEADLINE) && shown.contains("source note:example-001"));
 
         // 2. A billing question: held for Bob, who is told only that something waits.
         let lines = format!(
             "ask {pa} --type billing.question --project example-garden-app --minutes 30\nWhat is the invoice amount for the seed order?\n"
         );
         keys_a.write_all(lines.as_bytes()).await.unwrap();
-        let second = screen_a.asked(1, 30).await;
+        screen_a.asked(1, &pa, 30).await;
         let alert = screen_b
-            .wait_for("A reply is waiting for your review", 30)
+            .wait_for("* A reply is waiting for you. Type:  review", 30)
             .await;
         assert!(!alert.contains(BILLING) && !alert.contains("note:example-003"));
 
@@ -221,13 +241,15 @@ async fn two_owners_pair_ask_and_approve_through_the_program() {
         // the new one.
         keys_b.write_all(b"held\n").await.unwrap();
         let listing = screen_b
-            .wait_for(&format!("request {second} from {pb}"), 10)
+            .wait_for(&format!(" from {pb}: billing.question"), 10)
             .await;
+        // The request ID, from Bob's listing (the asker's screen does not show it).
         let line = listing
             .lines()
-            .find(|l| l.contains(&second) && l.contains("revision "))
+            .find(|l| l.starts_with("1. request req-") && l.contains("revision "))
             .unwrap()
             .to_owned();
+        let second = line.split_whitespace().nth(2).unwrap().to_owned();
         let shown_revision: u64 = line
             .split("revision ")
             .nth(1)
@@ -274,30 +296,32 @@ async fn two_owners_pair_ask_and_approve_through_the_program() {
         screen_b
             .wait_for(&format!("* Reply to request {second} from {pb}: sent."), 30)
             .await;
-        let shown = screen_a
-            .wait_for(&format!("* Reply to {second} from {pa}: answer"), 30)
+        // Exactly the edited text arrives.
+        screen_a
+            .wait_for(
+                &answer_block(
+                    &pa,
+                    "What is the invoice amount for the seed order?",
+                    &[EDITED, "source note:example-003, recorded 2026-11-01"],
+                ),
+                30,
+            )
             .await;
-        assert!(shown.contains(EDITED), "the edited text did not arrive");
 
         // 3. A denied activity query: the uniform refusal, no fact.
         let lines = format!(
             "ask {pa} --type activity.query --project example-garden-app --minutes 30\nWhat did the owner work on for the seed order?\n"
         );
         keys_a.write_all(lines.as_bytes()).await.unwrap();
-        let third = screen_a.asked(2, 30).await;
-        let needle = format!("* Reply to {third} from {pa}: ");
-        for _ in 0..300 {
-            if screen_a.text().contains(&needle) {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-        let shown = screen_a.wait_for(&needle, 1).await;
-        let refusal_line = shown
-            .lines()
-            .find(|l| l.starts_with(&format!("* Reply to {third}")))
-            .unwrap();
-        assert!(!refusal_line.ends_with(": answer"), "{refusal_line}");
+        screen_a.asked(2, &pa, 30).await;
+        // Its outcome names the question in Alice's words, whatever the outcome.
+        let needle = "your question \"What did the owner work on for the seed order?\"";
+        let shown = screen_a.wait_for(needle, 30).await;
+        let refusal_line = shown.lines().find(|l| l.contains(needle)).unwrap();
+        assert!(
+            refusal_line.starts_with(&format!("* {pa}'s inbox ")),
+            "{refusal_line}"
+        );
         assert!(!shown.contains(ACTIVITY), "an activity fact was shown");
 
         keys_a.write_all(b"quit\n").await.unwrap();
@@ -904,19 +928,29 @@ async fn an_inbox_from_an_existing_account_pairs_and_answers() {
         screen_b.clone(),
     );
     let script = async {
-        screen_a.wait_for("Type: help", 30).await;
-        screen_b.wait_for("Type: help", 30).await;
+        screen_a
+            .wait_for("Type help for all the commands.", 30)
+            .await;
+        screen_b
+            .wait_for("Type help for all the commands.", 30)
+            .await;
         // Alice's agent joins the pairing room on its first rounds with the relay.
         tokio::time::sleep(Duration::from_secs(3)).await;
         let lines = format!(
             "ask {pa} --type fact.lookup --project example-garden-app --minutes 30\nWhat deadline did we agree for the seed order?\n"
         );
         keys_a.write_all(lines.as_bytes()).await.unwrap();
-        let asked = screen_a.asked(0, 30).await;
-        let shown = screen_a
-            .wait_for(&format!("* Reply to {asked} from {pa}: answer"), 30)
+        screen_a.asked(0, &pa, 30).await;
+        screen_a
+            .wait_for(
+                &answer_block(
+                    &pa,
+                    "What deadline did we agree for the seed order?",
+                    &[DEADLINE, "source note:example-001, recorded 2030-02-10"],
+                ),
+                30,
+            )
             .await;
-        assert!(shown.contains(DEADLINE) && shown.contains("source note:example-001"));
         keys_a.write_all(b"quit\n").await.unwrap();
         keys_b.write_all(b"quit\n").await.unwrap();
     };

@@ -184,9 +184,7 @@ pub(crate) fn until_active(r: &mut Running, at: usize, terminal: bool) -> usize 
             r.type_line("peers");
         }
         std::thread::sleep(std::time::Duration::from_millis(500));
-        if let Some(next) = r.seen(at, |l| {
-            l.contains("pairing-0001:") && l.contains("(active)")
-        }) {
+        if let Some(next) = r.seen(at, |l| l.contains("pairing-0001") && l.contains("(active)")) {
             return next;
         }
         assert!(
