@@ -3614,17 +3614,54 @@ impl ReservedFile {
 
 // ---- the live process ------------------------------------------------------------------------
 
-/// `first`, then what holds after a choice that changed nothing about answering without
-/// asking, as it is for this contact now.
-fn unchanged(first: &str, who: &str, answering: crate::owner::Answering) -> String {
+/// Why answering without asking was not allowed, for [`unchanged`].
+enum NotAllowed<'a> {
+    /// The owner did not type y.
+    Declined,
+    /// No checked fact of this project could be offered.
+    NothingToOffer,
+    /// The yes could not be bound or written.
+    NotBound(&'a str),
+}
+
+/// The line after a choice that changed nothing about answering without asking: why, then
+/// what holds for this contact now, over its rules in every project. The hint to allow a
+/// contact with no rule names the project the owner was looking at, unless it is the
+/// default one.
+fn unchanged(
+    why: NotAllowed,
+    who: &str,
+    project: &str,
+    answering: crate::owner::Answering,
+) -> String {
     use crate::owner::Answering;
-    match answering {
-        Answering::Not => format!(
-            "{first} {who} still gets no answers from you. To let {who} ask, with each reply waiting for you:  allow {who}"
+    let first = match (&why, answering) {
+        (NotAllowed::Declined, Answering::SomeWithoutAsking) => {
+            "Nothing was allowed, and nothing changed.".to_owned()
+        }
+        (NotAllowed::Declined, _) => "Nothing was allowed.".to_owned(),
+        (NotAllowed::NothingToOffer, _) => format!(
+            "There is no checked fact about {} that {who}'s inbox could receive, so nothing was changed.",
+            inert(project)
         ),
+        (NotAllowed::NotBound(reason), _) => {
+            format!("Nothing was allowed: {}.", inert(reason))
+        }
+    };
+    match answering {
+        Answering::Not => {
+            let allow = if project == DEFAULT_PROJECT {
+                format!("allow {who}")
+            } else {
+                format!("allow {who} --project {}", inert(project))
+            };
+            format!(
+                "{first} {who} still gets no answers from you. To let {who} ask, with each reply waiting for you:  {allow}"
+            )
+        }
         Answering::ReviewFirst => format!("{first} Each reply to {who} still waits for you."),
         Answering::SomeWithoutAsking => format!(
-            "{first} Nothing changed: some replies to {who} still go out without asking you (rules lists them)."
+            "{first} Some replies to {who} can still go out without asking you. Type  rules  to see which permissions are in force."
         ),
     }
 }
@@ -4576,7 +4613,12 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
             Some(Waiting::WithoutAskingConfirm(offer, answering)) => {
                 if line.trim() != "y" {
                     let who = self.who(&offer.pairing_id);
-                    self.say(unchanged("Nothing was allowed.", &who, answering));
+                    self.say(unchanged(
+                        NotAllowed::Declined,
+                        &who,
+                        &offer.project,
+                        answering,
+                    ));
                     return None;
                 }
                 return Some(Command::AllowWithoutAsking(offer));
@@ -5412,10 +5454,9 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
         let project = inert(&offer.project);
         if offer.facts.is_empty() {
             self.say(unchanged(
-                &format!(
-                    "There is no checked fact about {project} that {who}'s inbox could receive, so nothing was changed."
-                ),
+                NotAllowed::NothingToOffer,
                 &who,
+                &offer.project,
                 answering,
             ));
             return;
@@ -5560,14 +5601,15 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
             }
             Outcome::NotBound {
                 pairing_id,
+                project,
                 why,
                 answering,
-                ..
             } => {
                 let who = self.who(&pairing_id);
                 self.say(unchanged(
-                    &format!("Nothing was allowed: {}.", inert(&why)),
+                    NotAllowed::NotBound(&why),
                     &who,
+                    &project,
                     answering,
                 ));
             }
@@ -9252,7 +9294,7 @@ mod tests {
             paired_on: Some("2026-12-11".into()),
         }];
         t.contacts_known = true;
-        let still = "Nothing changed: some replies to ana still go out without asking you (rules lists them).";
+        let still = "Some replies to ana can still go out without asking you. Type  rules  to see which permissions are in force.";
         assert!(matches!(
             t.next().await,
             Some(Command::OfferWithoutAsking { .. })
@@ -9275,7 +9317,9 @@ mod tests {
             "{text}"
         );
         assert!(
-            text.contains(&format!("Nothing was allowed. {still}")),
+            text.contains(&format!(
+                "Nothing was allowed, and nothing changed. {still}"
+            )),
             "{text}"
         );
         t.answer(Outcome::WithoutAskingOffer(
@@ -9332,6 +9376,16 @@ mod tests {
         assert!(
             text.contains("Nothing was allowed. ana still gets no answers from you. To let ana ask, with each reply waiting for you:  allow ana"),
             "{text}"
+        );
+        // In another project, the hint allows that project, not the default one.
+        assert_eq!(
+            unchanged(
+                NotAllowed::Declined,
+                "ana",
+                "garden",
+                crate::owner::Answering::Not
+            ),
+            "Nothing was allowed. ana still gets no answers from you. To let ana ask, with each reply waiting for you:  allow ana --project garden"
         );
     }
 

@@ -365,10 +365,11 @@ ana's inbox now gets automatic replies about general, from this 1 fact only.
   then is what holds for that contact, over its rules in every project:
   - every reply waits for you: `Nothing was allowed. Each reply to ana still waits for you.`;
   - no rule lets it ask (its questions are refused): `Nothing was allowed. ana still gets no
-    answers from you. To let ana ask, with each reply waiting for you:  allow ana`;
-  - some replies already go out without asking (a binding made earlier, or an older `auto`
-    rule): `Nothing was allowed. Nothing changed: some replies to ana still go out without
-    asking you (rules lists them).`
+    answers from you. To let ana ask, with each reply waiting for you:  allow ana` (with
+    `--project <name>` after it when the offer was for another project than `general`);
+  - some replies can already go out without asking (a binding made earlier, or an older
+    `auto` rule): `Nothing was allowed, and nothing changed. Some replies to ana can still go
+    out without asking you. Type  rules  to see which permissions are in force.`
   The screen's last line is `Press Return to keep reviewing each reply:` only in the first
   case, and `Press Return to leave permissions unchanged:` otherwise. The same holds for an
   offer with no eligible fact and for a yes that cannot be bound.
