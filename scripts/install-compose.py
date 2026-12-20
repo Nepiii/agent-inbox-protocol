@@ -49,13 +49,15 @@ MAX_ARCHIVE = 1 << 30
 BLOCK = 512
 # One receipt line; the name must then be exactly one of this tag's four archive names.
 RECEIPT_RE = re.compile(r"([0-9a-f]{64})  (\S+)")
+# '=https' is quoted: in zsh (the Mac's default shell) a word starting with '=' is replaced by
+# the path of the command it names, so an unquoted =https stops the line before curl runs.
 # The pasted command keeps the installer in memory: it downloads it into a shell variable,
 # checks the SHA-256 of exactly those bytes, and runs exactly those bytes, so there is no file
 # to swap between the check and the run, and no folder to trust or clean up. (A command
 # substitution drops trailing newlines and printf adds one back, so the composed installer must
 # end with exactly one newline; compose() checks that.) PATH is set in the person's shell only
 # after the subshell succeeded.
-COMMAND = ('( s=$(curl -q --proto =https --proto-redir =https -fsSL https://agentinboxprotocol.com/install-{tag}) '
+COMMAND = ('( s=$(curl -q --proto \'=https\' --proto-redir \'=https\' -fsSL https://agentinboxprotocol.com/install-{tag}) '
            '&& [ "$(printf \'%s\\n\' "$s" | {tool} | cut -c 1-64)" = {sha} ] '
            '|| {{ echo \'agent-inbox install: the installer did not download, or does not match its SHA-256. '
            'Nothing was run. [installer]\' >&2; exit 1; }}; sh -c "$s" aip-install ) '
