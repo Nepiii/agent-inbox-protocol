@@ -458,15 +458,24 @@ Nothing was allowed. ana still gets no answers from you.
 To let ana ask, with each reply waiting for you:  allow ana
 ```
 
-when Sam had not allowed ana at all (the prompt then reads "Press Return to leave permissions
-unchanged:"); and
+when Sam had not allowed ana at all; and
 
 ```
-Nothing was allowed. Nothing changed: some replies to ana still go out without asking you (rules lists them).
+Nothing was allowed, and nothing changed. Some replies to ana can still go out without asking you. Type  rules  to see which permissions are in force.
 ```
 
-when some facts were already allowed this way. Declining a wider permission never withdraws
-an earlier one, and the line must not read as if it did.
+when some replies to ana could already go out this way.
+
+- In the last two cases the screen's final prompt reads "Press Return to leave permissions
+  unchanged:". Only when each reply already waited does it read "Press Return to keep
+  reviewing each reply:".
+- `rules` shows the permissions in force: for each, its scope, whether replies wait or go
+  out, and the number of facts it is bound to. It does not list replies or fact text.
+- In a project other than `general`, the hint carries the project, so that the owner allows
+  the scope they were looking at: `allow ana --project garden`.
+
+Declining a wider permission never withdraws an earlier one, and the line must not read as if
+it did.
 
 When Ana next asks a question these facts answer, she sees the answer at once, in the same
 words as in step 5. Sam's open inbox shows one line, with no content:
