@@ -2576,13 +2576,15 @@ async fn register_account(
                 }
             }
             // No request carrying an invitation is sent without one.
-            let token = secrets.get(Secret::RegistrationToken)?;
+            // Wiped when this request has returned (the request body built from it is a
+            // copy the code cannot wipe).
+            let token = Plain(secrets.get(Secret::RegistrationToken)?);
             let sent = anonymous
                 .call(
                     Method::Post,
                     &path,
                     Some(body(
-                        json!({ "type": TOKEN_STAGE, "token": token, "session": session }),
+                        json!({ "type": TOKEN_STAGE, "token": token.0.as_str(), "session": session }),
                     )),
                 )
                 .await;
@@ -3133,9 +3135,11 @@ pub async fn setup_questions(
             "Relay invitation (not shown as you paste it; press Return if you were given none): ",
         )
         .map_err(stopped)?;
-    let invitation = Some(typed.trim())
+    // Owned by a wiping type at once: whatever stops setup from here (end of input, an
+    // error, the attempts running out, a cancelled name check) overwrites it on drop.
+    let mut invitation = Some(typed.trim())
         .filter(|t| !t.is_empty())
-        .map(str::to_owned);
+        .map(|t| Plain(t.to_owned()));
     wipe(&mut typed);
 
     // The name.
@@ -3245,7 +3249,9 @@ pub async fn setup_questions(
         existing_account,
         passphrase,
         password,
-        invitation,
+        // Handed over to `SetupAnswers`, whose drop wipes it; the emptied `Plain` wipes
+        // nothing more.
+        invitation: invitation.as_mut().map(|kept| std::mem::take(&mut kept.0)),
     })
 }
 
