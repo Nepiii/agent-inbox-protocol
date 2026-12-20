@@ -2719,6 +2719,121 @@ fn two_sessions_pair_by_pasted_blocks_and_ask() {
     );
     at = next;
 
+    // Answering without asking (Decision 015, after the path): its own screen lists the
+    // one checked fact in full, with the count; only y binds it. A reply from it then goes
+    // out with no review, and Bob's inbox says so in one line, with no content.
+    b.type_line("allow alice --without-asking");
+    let first = b
+        .wait_for(
+            bt,
+            "Let alice's inbox receive automatic replies about general?",
+        )
+        .1;
+    let screen = b
+        .wait_for(first, "Press Return to leave permissions unchanged:")
+        .1;
+    let shown: Vec<String> = b
+        .text()
+        .lines()
+        .skip(first)
+        .take(screen - first)
+        .map(str::to_owned)
+        .collect();
+    let shown = shown.join("\n");
+    for line in [
+        "alice is your name for the contact you paired on ",
+        "These are the only facts it could receive, each with the source details shown:",
+        "   1. The seed order is due on 2030-03-01.",
+        "      source order email, recorded 2029-12-01",
+        "That is all of it: 1 fact.",
+        "To go back to reviewing each reply:  allow alice",
+    ] {
+        assert!(shown.contains(line), "{line:?} not in {shown}");
+    }
+    // Return changes nothing. Bob's example rules already answer alice without asking in
+    // another project, so the screen and the line say that, not that each reply waits.
+    b.type_line("");
+    bt = b
+        .wait_for(
+            screen,
+            "Nothing was allowed, and nothing changed. Some replies to alice can still go out without asking you.",
+        )
+        .1;
+    b.type_line("allow alice --without-asking");
+    bt = b
+        .wait_for(bt, "Press Return to leave permissions unchanged:")
+        .1;
+    b.type_line("y");
+    bt = b
+        .wait_for(
+            bt,
+            "alice's inbox now gets automatic replies about general, from this 1 fact only.",
+        )
+        .1;
+    a.type_line("ask bob When is the seed order due?");
+    at = a.wait_for(at, &asked("bob")).1;
+    let (lines, next) = answer_lines(&a, at, "bob", "When is the seed order due?");
+    assert_eq!(
+        lines[0], "   The seed order is due on 2030-03-01.",
+        "{lines:?}"
+    );
+    at = next;
+    bt = b
+        .wait_for(bt, "* A reply was sent to alice without asking you.")
+        .1;
+    assert!(
+        !b.text()
+            .lines()
+            .skip(bt.saturating_sub(4))
+            .any(|l| l.contains(WAITING)),
+        "{}",
+        b.text()
+    );
+    // A fact added after the yes is not under it: a reply that carries it waits.
+    b.type_line("fact add");
+    bt = b.wait_for(bt, "The fact, in one line:").1;
+    b.type_line("The seed delivery is due on 2030-04-15.");
+    bt = b.wait_for(bt, "Source:").1;
+    b.type_line("order email");
+    bt = b.wait_for(bt, "The date of that source").1;
+    b.type_line("2029-12-05");
+    bt = b.wait_for(bt, "[y/N]").1;
+    b.type_line("y");
+    bt = b.wait_for(bt, "Save this fact? [y/N]").1;
+    b.type_line("y");
+    bt = b
+        .wait_for(
+            bt,
+            "Saved. A reply that includes this fact waits for your review.",
+        )
+        .1;
+    a.type_line("ask bob When is the seed delivery due?");
+    at = a.wait_for(at, &asked("bob")).1;
+    bt = b.wait_for(bt, WAITING).1;
+    // Going back asks its own question, and review-first holds again.
+    b.type_line("allow alice");
+    bt = b
+        .wait_for(
+            bt,
+            "Switch alice's inbox back to review-first for general? [y/N]",
+        )
+        .1;
+    b.type_line("y");
+    bt = b
+        .wait_for(bt, "Replies about general now wait for your review.")
+        .1;
+    a.type_line("ask bob When is the seed order due?");
+    at = a.wait_for(at, &asked("bob")).1;
+    bt = b.wait_for(bt, WAITING).1;
+    assert!(
+        !b.text()
+            .lines()
+            .skip(bt)
+            .any(|l| l.contains("without asking you.")),
+        "{}",
+        b.text()
+    );
+
     // A rename changes only the name: the pairing ID still works, the new name too.
     a.type_line("rename bob robert");
     a.type_line("peers");
@@ -2735,7 +2850,7 @@ fn two_sessions_pair_by_pasted_blocks_and_ask() {
     again.wait_for(0, "Your inbox is closed.");
     // Bob's fact and rule were written: his inbox opened again loads one more of each.
     let mut bob_again = bob.run();
-    bob_again.wait_for(0, "4 rule(s), 4 fact(s) loaded");
+    bob_again.wait_for(0, "4 rule(s), 5 fact(s) loaded");
     // Who may ask, after the contacts: not alice. `allow` gave her a rule whose replies
     // wait, but Bob's example rules also answer her without asking in another project, so
     // "each reply waits for you" would not be true of her and is not said.

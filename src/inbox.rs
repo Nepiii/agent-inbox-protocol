@@ -364,6 +364,13 @@ pub struct Rule {
     pub decision: Decision,
     #[serde(default)]
     pub require_reviewed: bool,
+    /// Answering without asking (Decision 015, after the path): the owner's yes, bound to
+    /// exactly the fact versions shown on its screen. Kept as the JSON read, and checked
+    /// only at the release gate ([`crate::unasked::Binding::parse`]): a record that does
+    /// not check out there sends nothing without asking, and nothing else. Only a
+    /// `needs-approval` rule carries one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub without_asking: Option<Value>,
 }
 
 /// Exact match on (peer, request type, project); no wildcards. No rule means refuse.
@@ -911,21 +918,10 @@ impl<F: FactSource, R: Rules> Responder<'_, F, R> {
             // written with: the owner's clock offset is not something a reply discloses.
             let mut provenance = Vec::new();
             for fact in &used {
-                // `checked_to_offset`: a time so close to the end of the representable range
-                // that its UTC form does not exist is refused like any other provenance
-                // that cannot be written out. The unchecked conversion would panic.
-                let utc = fact
-                    .provenance
-                    .recorded_at
-                    .checked_to_offset(UtcOffset::UTC);
-                let Some(Ok(recorded_at)) = utc.map(|t| t.format(&Rfc3339)) else {
+                let Some(entry) = sent_provenance(fact) else {
                     return Ok(Handled::Refuse);
                 };
-                provenance.push(json!({
-                    "source": fact.provenance.source,
-                    "project": fact.project,
-                    "recordedAt": recorded_at,
-                }));
+                provenance.push(entry);
             }
             task["artifacts"] = json!([{
                 "artifactId": format!("{task_id}-a1"),
@@ -958,6 +954,26 @@ impl<F: FactSource, R: Rules> Responder<'_, F, R> {
             question: request.asked,
         }))
     }
+}
+
+/// The provenance entry a reply carries for `fact`, exactly as it is sent, or `None` if it
+/// cannot be written out (then the fact is never used). The time is sent in UTC (section
+/// 7), whatever offset the record was written with: the owner's clock offset is not
+/// something a reply discloses.
+pub fn sent_provenance(fact: &Fact) -> Option<Value> {
+    // `checked_to_offset`: a time so close to the end of the representable range that its
+    // UTC form does not exist is refused like any other provenance that cannot be written
+    // out. The unchecked conversion would panic.
+    let utc = fact
+        .provenance
+        .recorded_at
+        .checked_to_offset(UtcOffset::UTC)?;
+    let recorded_at = utc.format(&Rfc3339).ok()?;
+    Some(json!({
+        "source": fact.provenance.source,
+        "project": fact.project,
+        "recordedAt": recorded_at,
+    }))
 }
 
 /// How long a refusal or an `unsupported` answer is kept for the transport when the

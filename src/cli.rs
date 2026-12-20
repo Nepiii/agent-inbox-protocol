@@ -3802,6 +3802,58 @@ impl ReservedFile {
 
 // ---- the live process ------------------------------------------------------------------------
 
+/// Why answering without asking was not allowed, for [`unchanged`].
+enum NotAllowed<'a> {
+    /// The owner did not type y.
+    Declined,
+    /// No checked fact of this project could be offered.
+    NothingToOffer,
+    /// The yes could not be bound or written.
+    NotBound(&'a str),
+}
+
+/// The line after a choice that changed nothing about answering without asking: why, then
+/// what holds for this contact now, over its rules in every project. The hint to allow a
+/// contact with no rule names the project the owner was looking at, unless it is the
+/// default one.
+fn unchanged(
+    why: NotAllowed,
+    who: &str,
+    project: &str,
+    answering: crate::owner::Answering,
+) -> String {
+    use crate::owner::Answering;
+    let first = match (&why, answering) {
+        (NotAllowed::Declined, Answering::SomeWithoutAsking) => {
+            "Nothing was allowed, and nothing changed.".to_owned()
+        }
+        (NotAllowed::Declined, _) => "Nothing was allowed.".to_owned(),
+        (NotAllowed::NothingToOffer, _) => format!(
+            "There is no checked fact about {} that {who}'s inbox could receive, so nothing was changed.",
+            inert(project)
+        ),
+        (NotAllowed::NotBound(reason), _) => {
+            format!("Nothing was allowed: {}.", inert(reason))
+        }
+    };
+    match answering {
+        Answering::Not => {
+            let allow = if project == DEFAULT_PROJECT {
+                format!("allow {who}")
+            } else {
+                format!("allow {who} --project {}", inert(project))
+            };
+            format!(
+                "{first} {who} still gets no answers from you. To let {who} ask, with each reply waiting for you:  {allow}"
+            )
+        }
+        Answering::ReviewFirst => format!("{first} Each reply to {who} still waits for you."),
+        Answering::SomeWithoutAsking => format!(
+            "{first} Some replies to {who} can still go out without asking you. Type  rules  to see which permissions are in force."
+        ),
+    }
+}
+
 /// The alert surface of the terminal: one fixed line, whatever is held. Written below the
 /// `inbox> ` prompt when it is on the screen, without touching what was typed there.
 pub struct Notice<W: Write>(pub W, pub PromptOnScreen);
@@ -4295,6 +4347,9 @@ pub struct Terminal<R, W> {
     deciding: Option<ItemKey>,
     /// Replies decided by `review`, until their outcome is said.
     reviewed: std::collections::BTreeSet<ItemKey>,
+    /// The contacts and projects whose replies go out without asking now, as (pairing,
+    /// project), as the owner loop last told ([`Console::without_asking`]).
+    bound: Vec<(String, String)>,
 }
 
 enum Waiting {
@@ -4346,6 +4401,16 @@ enum Waiting {
     },
     /// `allow <contact>` asked its question; `y` or `yes` writes exactly this rule.
     AllowConfirm(crate::inbox::Rule),
+    /// `allow <contact> --without-asking` showed every fact of this offer in full; `y`
+    /// binds exactly it. Anything else keeps review-first.
+    /// The offer shown, and how its contact is answered now.
+    WithoutAskingConfirm(Box<crate::unasked::Offer>, crate::owner::Answering),
+    /// `allow <contact>` while its replies go out without asking: `y` or `yes` switches
+    /// back to review-first; anything else changes nothing.
+    BackToReviewConfirm {
+        pairing_id: String,
+        project: String,
+    },
     /// `approve <n>` or `refuse <n>` asked about one shown revision; `y` or `yes`
     /// decides exactly this: the reply's stable key, that revision, that operation. The
     /// listing number is not looked up again.
@@ -4493,9 +4558,9 @@ pub const RUN_COMMANDS: &[RunCommand] = &[
     },
     RunCommand {
         name: "allow",
-        args: &["<contact>"],
+        args: &["<contact>", "[--without-asking]"],
         machine: false,
-        about: "let a contact receive answers from your facts; each reply waits for you",
+        about: "let a contact receive answers from your facts; each reply waits for you (--without-asking: replies from the facts shown go out without you)",
     },
     RunCommand {
         name: "rename",
@@ -4604,6 +4669,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
             prompted: PromptOnScreen::default(),
             deciding: None,
             reviewed: std::collections::BTreeSet::new(),
+            bound: Vec::new(),
         }
     }
 
@@ -4814,6 +4880,37 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                 }
                 return Some(Command::AddFact(fact));
             }
+            Some(Waiting::WithoutAskingConfirm(offer, answering)) => {
+                if line.trim() != "y" {
+                    let who = self.who(&offer.pairing_id);
+                    self.say(unchanged(
+                        NotAllowed::Declined,
+                        &who,
+                        &offer.project,
+                        answering,
+                    ));
+                    return None;
+                }
+                return Some(Command::AllowWithoutAsking(offer));
+            }
+            Some(Waiting::BackToReviewConfirm {
+                pairing_id,
+                project,
+            }) => {
+                if !matches!(line.trim(), "y" | "yes") {
+                    let who = self.who(&pairing_id);
+                    self.say(format!(
+                        "Nothing was changed. Replies to {who} about {} still go out without asking you.",
+                        inert(&project)
+                    ));
+                    return None;
+                }
+                return Some(Command::BackToReview {
+                    pairing_id,
+                    request_type: DEFAULT_TYPE.to_owned(),
+                    project,
+                });
+            }
             Some(Waiting::AllowConfirm(rule)) => {
                 if !matches!(line.trim(), "y" | "yes") {
                     self.say("Nothing was allowed.");
@@ -4930,8 +5027,15 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                 None
             }
             ["allow", peer, rest @ ..] => {
-                let Ok(project) = project_option(rest) else {
-                    self.say("allow <contact>   (option: --project <name>)");
+                // `--without-asking` anywhere after the contact; the rest is the project.
+                let without_asking = rest.contains(&"--without-asking");
+                let rest: Vec<&str> = rest
+                    .iter()
+                    .copied()
+                    .filter(|w| *w != "--without-asking")
+                    .collect();
+                let Ok(project) = project_option(&rest) else {
+                    self.say("allow <contact>   (options: --without-asking, --project <name>)");
                     return None;
                 };
                 let pairing_id = match self.contact(peer) {
@@ -4942,6 +5046,54 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                     }
                 };
                 let who = self.who(&pairing_id);
+                if without_asking {
+                    // A contact the owner has named and that is paired now: the screen
+                    // says who by the owner's own name.
+                    let Some(peer) = self.contacts.iter().find(|p| p.pairing_id == pairing_id)
+                    else {
+                        self.say(format!(
+                            "No contact is called {} (peers lists them). Nothing was allowed.",
+                            inert(peer)
+                        ));
+                        return None;
+                    };
+                    if peer.name.is_none() {
+                        self.say(format!(
+                            "Give this contact a name first:  rename {who} <name>. Nothing was allowed."
+                        ));
+                        return None;
+                    }
+                    if peer.state != "active" {
+                        self.say(format!(
+                            "{who} is not paired with you now. Nothing was allowed."
+                        ));
+                        return None;
+                    }
+                    return Some(Command::OfferWithoutAsking {
+                        pairing_id,
+                        request_type: DEFAULT_TYPE.to_owned(),
+                        project,
+                    });
+                }
+                // While this contact's replies go out without asking, `allow` asks only
+                // whether to go back, in its own words, so that it never reads as granting
+                // more.
+                if self
+                    .bound
+                    .iter()
+                    .any(|(p, j)| *p == pairing_id && *j == project)
+                {
+                    if self.said(format!(
+                        "Switch {who}'s inbox back to review-first for {}? [y/N]",
+                        inert(&project)
+                    )) {
+                        self.waiting = Some(Waiting::BackToReviewConfirm {
+                            pairing_id,
+                            project,
+                        });
+                    }
+                    return None;
+                }
                 let about = if project == DEFAULT_PROJECT {
                     String::new()
                 } else {
@@ -4959,6 +5111,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                     project,
                     decision: crate::inbox::Decision::NeedsApproval,
                     require_reviewed: false,
+                    without_asking: None,
                 }));
                 None
             }
@@ -5558,6 +5711,91 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
         }
     }
 
+    /// The screen of `allow <contact> --without-asking` (Decision 015, after the path):
+    /// every fact that could leave, in full, with every detail a reply would send, then
+    /// the count, then the question. Only a screen that reached the terminal in full arms
+    /// the yes.
+    fn without_asking_screen(
+        &mut self,
+        offer: crate::unasked::Offer,
+        answering: crate::owner::Answering,
+    ) {
+        let who = self.who(&offer.pairing_id);
+        let project = inert(&offer.project);
+        if offer.facts.is_empty() {
+            self.say(unchanged(
+                NotAllowed::NothingToOffer,
+                &who,
+                &offer.project,
+                answering,
+            ));
+            return;
+        }
+        let paired = self
+            .contacts
+            .iter()
+            .find(|p| p.pairing_id == offer.pairing_id)
+            .and_then(|p| p.paired_on.clone());
+        let mut lines = vec![
+            format!("Let {who}'s inbox receive automatic replies about {project}?"),
+            match paired {
+                Some(day) => format!(
+                    "{who} is your name for the contact you paired on {}.",
+                    inert(&day)
+                ),
+                None => format!(
+                    "{who} is your name for this contact (the day you paired was not recorded)."
+                ),
+            },
+            String::new(),
+            "These are the only facts it could receive, each with the source details shown:"
+                .to_owned(),
+        ];
+        for (n, fact) in offer.facts.iter().enumerate() {
+            // The recorded time as sent: only its day when the time is midnight UTC (what
+            // `fact add` records), the whole of it otherwise. Nothing is shortened.
+            let recorded = match fact.recorded_at.strip_suffix("T00:00:00Z") {
+                Some(day) => day.to_owned(),
+                None => fact.recorded_at.clone(),
+            };
+            let indent = " ".repeat(format!("   {}. ", n + 1).len());
+            lines.push(format!("   {}. {}", n + 1, inert(&fact.statement)));
+            lines.push(format!(
+                "{indent}source {}, recorded {}",
+                inert(&fact.source),
+                inert(&recorded)
+            ));
+        }
+        let count = offer.facts.len();
+        lines.push(format!(
+            "That is all of it: {count} {}.",
+            if count == 1 { "fact" } else { "facts" }
+        ));
+        lines.push(String::new());
+        lines.push(format!(
+            "Replies with these facts can go out without asking you again, as often as {who} asks."
+        ));
+        lines.push("Only these facts, as shown. A fact you add or change later waits for you, as now, until you".to_owned());
+        lines.push("allow it here again.".to_owned());
+        // The command that goes back for exactly this project: bare `allow` means general.
+        let back = if offer.project == DEFAULT_PROJECT {
+            format!("allow {who}")
+        } else {
+            format!("allow {who} --project {project}")
+        };
+        lines.push(format!("To go back to reviewing each reply:  {back}"));
+        lines.push(String::new());
+        lines.push("Type y to allow automatic replies for these facts.".to_owned());
+        lines.push(if answering == crate::owner::Answering::ReviewFirst {
+            "Press Return to keep reviewing each reply:".to_owned()
+        } else {
+            "Press Return to leave permissions unchanged:".to_owned()
+        });
+        if self.said(lines.join("\n")) {
+            self.waiting = Some(Waiting::WithoutAskingConfirm(Box::new(offer), answering));
+        }
+    }
+
     pub fn with_stop(mut self, stop: tokio::sync::oneshot::Receiver<()>) -> Self {
         self.stop = Some(stop);
         self
@@ -5593,7 +5831,22 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                     "{named}. Not paired yet: one more exchange.\n\nSend {who} this block, and only this block:\n\n{block}\nThen read {who} this second code aloud, on the call:\n   {code}"
                 ));
             }
-            Outcome::FactAdded(_project, any_rule) => {
+            Outcome::FactAdded(project, any_rule) => {
+                // A contact whose replies about this project go out without asking does not
+                // get this fact that way: it waits until the owner allows it there again.
+                let unasked: Vec<String> = self
+                    .bound
+                    .iter()
+                    .filter(|(_, j)| *j == project)
+                    .map(|(p, _)| self.who(p))
+                    .collect();
+                if !unasked.is_empty() {
+                    self.say(format!(
+                        "Saved. A reply that includes this fact waits for your review.\nIt is not among the facts {} gets without asking you: for that, allow it there again.",
+                        unasked.join(", ")
+                    ));
+                    return;
+                }
                 self.say(
                     "Saved. For now, you'll need to approve any reply that includes this fact.",
                 );
@@ -5612,6 +5865,39 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                     self.say(format!("Next:  allow {next}"));
                 }
             }
+            Outcome::WithoutAskingOffer(offer, answering) => {
+                self.without_asking_screen(*offer, answering)
+            }
+            Outcome::AllowedWithoutAsking {
+                pairing_id,
+                project,
+                facts,
+            } => {
+                let who = self.who(&pairing_id);
+                self.say(format!(
+                    "{who}'s inbox now gets automatic replies about {}, from {} only.",
+                    inert(&project),
+                    if facts == 1 { "this 1 fact".to_owned() } else { format!("these {facts} facts") }
+                ));
+            }
+            Outcome::NotBound {
+                pairing_id,
+                project,
+                why,
+                answering,
+            } => {
+                let who = self.who(&pairing_id);
+                self.say(unchanged(
+                    NotAllowed::NotBound(&why),
+                    &who,
+                    &project,
+                    answering,
+                ));
+            }
+            Outcome::BackToReview { project, .. } => self.say(format!(
+                "Replies about {} now wait for your review.",
+                inert(&project)
+            )),
             Outcome::Allowed(rule) => {
                 let who = self.who(&rule.peer);
                 self.say(format!(
@@ -5742,8 +6028,15 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                 }
                 for rule in rules {
                     let decision = serde_json::to_value(rule.decision).unwrap_or_default();
+                    let unasked = match crate::unasked::Binding::of_rule(&rule) {
+                        Some(b) => format!(
+                            ", except replies from the {} fact(s) you allowed without asking",
+                            b.facts.len()
+                        ),
+                        None => String::new(),
+                    };
                     self.say(format!(
-                        "{} / {} / {}: {}{}",
+                        "{} / {} / {}: {}{}{unasked}",
                         rule.peer,
                         rule.request_type,
                         rule.project,
@@ -5938,7 +6231,13 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                 "rules",
                 rules
                     .iter()
-                    .map(|r| serde_json::to_value(r).unwrap_or(Value::Null))
+                    .map(|r| {
+                        // The pinned fields only: a binding's fact IDs and digests are not
+                        // listed here.
+                        let mut r = r.clone();
+                        r.without_asking = None;
+                        serde_json::to_value(r).unwrap_or(Value::Null)
+                    })
                     .collect(),
             ),
             Outcome::Peers(peers) => (
@@ -6409,6 +6708,17 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
         }
         self.contacts = peers.to_vec();
         self.contacts_known = true;
+    }
+
+    /// No content: only that a reply went, and to whom (answering without asking).
+    fn sent_without_asking(&mut self, key: &ItemKey) {
+        self.shown.retain(|(shown, _), _| shown != key);
+        let who = self.who(&key.pairing_id);
+        self.say(format!("* A reply was sent to {who} without asking you."));
+    }
+
+    fn without_asking(&mut self, bound: &[(String, String)]) {
+        self.bound = bound.to_vec();
     }
 
     fn may_ask(&mut self, pairing_ids: &[String]) {
@@ -7964,6 +8274,7 @@ mod tests {
             name: None,
             user_id: "@bob:relay.test".into(),
             state: "active",
+            paired_on: None,
         }];
         t.contacts_known = true;
         t
@@ -8151,6 +8462,7 @@ mod tests {
             name: Some(name.into()),
             user_id: "@synthetic:relay.test".into(),
             state,
+            paired_on: None,
         };
         Console::names(
             &mut t,
@@ -8542,6 +8854,7 @@ mod tests {
             project: "example-garden-app".into(),
             decision: crate::inbox::Decision::NeedsApproval,
             require_reviewed: true,
+            without_asking: None,
         }]));
         assert!(matches!(t.next().await, Some(Command::Peers)));
         t.answer(Outcome::Peers(vec![crate::owner::Peer {
@@ -8549,6 +8862,7 @@ mod tests {
             name: None,
             user_id: "@synthetic-peer-account:relay.example".into(),
             state: "active",
+            paired_on: None,
         }]));
         assert!(matches!(t.next().await, Some(Command::Grants)));
         t.answer(Outcome::Grants(vec![crate::requester::Grant {
@@ -9457,6 +9771,419 @@ mod tests {
         assert!(terminal.waiting.is_none());
     }
 
+    /// Answering without asking (Decision 015, after the path), at the terminal: the screen
+    /// lists every fact of the offer in full with the count line, and only `y` gives the
+    /// yes; an unknown or unnamed contact is refused; with no eligible fact nothing is
+    /// asked; going back asks its own question; a reply sent this way is one line with no
+    /// content.
+    /// With some replies already going out without asking, the screen and every choice
+    /// that changes nothing say so, instead of saying each reply waits.
+    /// In a project other than general, the screen's way back names that project, and
+    /// following it goes back to review for that project only, not for general.
+    #[tokio::test]
+    async fn the_way_back_names_its_project() {
+        let facts = crate::inbox::MemoryFacts::new(vec![crate::inbox::ValidFact::new(
+            crate::inbox::Fact {
+                id: "fact-0001".into(),
+                project: "garden".into(),
+                answers: vec!["fact.lookup".into()],
+                statement: "The greenhouse opens at 08:00.".into(),
+                provenance: crate::inbox::Provenance {
+                    source: "site notice".into(),
+                    recorded_at: OffsetDateTime::parse("2029-12-01T00:00:00Z", &Rfc3339).unwrap(),
+                },
+                synonyms: Vec::new(),
+                reviewed: true,
+            },
+        )
+        .unwrap()]);
+        let offer =
+            crate::unasked::Offer::of("pairing-0001", DEFAULT_TYPE, "garden", &facts).unwrap();
+        let input =
+            "allow ana --without-asking --project garden\n\nallow ana --project garden\ny\n";
+        let out = Shared::default();
+        let mut t = Terminal::new(tokio::io::BufReader::new(input.as_bytes()), out.clone());
+        t.contacts = vec![Peer {
+            pairing_id: "pairing-0001".into(),
+            name: Some("ana".into()),
+            user_id: "@ana:relay.test".into(),
+            state: "active",
+            paired_on: Some("2026-12-11".into()),
+        }];
+        t.contacts_known = true;
+        match t.next().await {
+            Some(Command::OfferWithoutAsking { project, .. }) => assert_eq!(project, "garden"),
+            _ => panic!("not an offer"),
+        }
+        t.answer(Outcome::WithoutAskingOffer(
+            Box::new(offer),
+            crate::owner::Answering::ReviewFirst,
+        ));
+        let text = out.text();
+        assert!(
+            text.contains("To go back to reviewing each reply:  allow ana --project garden"),
+            "{text}"
+        );
+        // Bound in garden only: following the line asks to go back for garden, and the
+        // command it gives names garden.
+        Console::without_asking(&mut t, &[("pairing-0001".into(), "garden".into())]);
+        match t.next().await {
+            Some(Command::BackToReview { project, .. }) => assert_eq!(project, "garden"),
+            other => panic!("not back to review: {:?}", other.is_some()),
+        }
+        assert!(out
+            .text()
+            .contains("Switch ana's inbox back to review-first for garden? [y/N]"));
+    }
+
+    #[tokio::test]
+    async fn declining_says_what_still_goes_out_without_asking() {
+        let facts = crate::inbox::MemoryFacts::new(vec![crate::inbox::ValidFact::new(
+            crate::inbox::Fact {
+                id: "fact-0001".into(),
+                project: "general".into(),
+                answers: vec!["fact.lookup".into()],
+                statement: "The seed order is due on 2030-03-01.".into(),
+                provenance: crate::inbox::Provenance {
+                    source: "order email".into(),
+                    recorded_at: OffsetDateTime::parse("2029-12-01T00:00:00Z", &Rfc3339).unwrap(),
+                },
+                synonyms: Vec::new(),
+                reviewed: true,
+            },
+        )
+        .unwrap()]);
+        let offer =
+            crate::unasked::Offer::of("pairing-0001", DEFAULT_TYPE, "general", &facts).unwrap();
+        let empty = crate::unasked::Offer::of(
+            "pairing-0001",
+            DEFAULT_TYPE,
+            "general",
+            &crate::inbox::MemoryFacts::default(),
+        )
+        .unwrap();
+        let input = "allow ana --without-asking\n\nallow ana --without-asking\n";
+        let out = Shared::default();
+        let mut t = Terminal::new(tokio::io::BufReader::new(input.as_bytes()), out.clone());
+        t.contacts = vec![Peer {
+            pairing_id: "pairing-0001".into(),
+            name: Some("ana".into()),
+            user_id: "@ana:relay.test".into(),
+            state: "active",
+            paired_on: Some("2026-12-11".into()),
+        }];
+        t.contacts_known = true;
+        let still = "Some replies to ana can still go out without asking you. Type  rules  to see which permissions are in force.";
+        assert!(matches!(
+            t.next().await,
+            Some(Command::OfferWithoutAsking { .. })
+        ));
+        t.answer(Outcome::WithoutAskingOffer(
+            Box::new(offer.clone()),
+            crate::owner::Answering::SomeWithoutAsking,
+        ));
+        assert!(matches!(
+            t.next().await,
+            Some(Command::OfferWithoutAsking { .. })
+        ));
+        let text = out.text();
+        assert!(
+            text.contains("Press Return to leave permissions unchanged:"),
+            "{text}"
+        );
+        assert!(
+            !text.contains("Press Return to keep reviewing each reply:"),
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!(
+                "Nothing was allowed, and nothing changed. {still}"
+            )),
+            "{text}"
+        );
+        t.answer(Outcome::WithoutAskingOffer(
+            Box::new(empty),
+            crate::owner::Answering::SomeWithoutAsking,
+        ));
+        t.answer(Outcome::NotBound {
+            pairing_id: "pairing-0001".into(),
+            project: "general".into(),
+            why: "what was shown has changed".into(),
+            answering: crate::owner::Answering::SomeWithoutAsking,
+        });
+        let text = out.text();
+        assert!(
+            text.contains(&format!(
+                "There is no checked fact about general that ana's inbox could receive, so nothing was changed. {still}"
+            )),
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!(
+                "Nothing was allowed: what was shown has changed. {still}"
+            )),
+            "{text}"
+        );
+        assert!(!text.contains("still waits for you"), "{text}");
+
+        // A contact with no rule: its questions are refused, and the line says so.
+        let input = "allow ana --without-asking\n\n";
+        let out = Shared::default();
+        let mut t = Terminal::new(tokio::io::BufReader::new(input.as_bytes()), out.clone());
+        t.contacts = vec![Peer {
+            pairing_id: "pairing-0001".into(),
+            name: Some("ana".into()),
+            user_id: "@ana:relay.test".into(),
+            state: "active",
+            paired_on: Some("2026-12-11".into()),
+        }];
+        t.contacts_known = true;
+        assert!(matches!(
+            t.next().await,
+            Some(Command::OfferWithoutAsking { .. })
+        ));
+        t.answer(Outcome::WithoutAskingOffer(
+            Box::new(offer),
+            crate::owner::Answering::Not,
+        ));
+        assert!(t.next().await.is_none());
+        let text = out.text();
+        assert!(
+            text.contains("Press Return to leave permissions unchanged:"),
+            "{text}"
+        );
+        assert!(
+            text.contains("Nothing was allowed. ana still gets no answers from you. To let ana ask, with each reply waiting for you:  allow ana"),
+            "{text}"
+        );
+        // In another project, the hint allows that project, not the default one.
+        assert_eq!(
+            unchanged(
+                NotAllowed::Declined,
+                "ana",
+                "garden",
+                crate::owner::Answering::Not
+            ),
+            "Nothing was allowed. ana still gets no answers from you. To let ana ask, with each reply waiting for you:  allow ana --project garden"
+        );
+    }
+
+    #[tokio::test]
+    async fn answering_without_asking_at_the_terminal() {
+        let fact = |id: &str, statement: &str, source: &str, recorded: &str| {
+            crate::inbox::ValidFact::new(crate::inbox::Fact {
+                id: id.into(),
+                project: "general".into(),
+                answers: vec!["fact.lookup".into()],
+                statement: statement.into(),
+                provenance: crate::inbox::Provenance {
+                    source: source.into(),
+                    recorded_at: OffsetDateTime::parse(recorded, &Rfc3339).unwrap(),
+                },
+                synonyms: Vec::new(),
+                reviewed: true,
+            })
+            .unwrap()
+        };
+        let facts = crate::inbox::MemoryFacts::new(vec![
+            fact(
+                "fact-0001",
+                "The seed order is due on 2030-03-01.",
+                "order email",
+                "2029-12-01T00:00:00Z",
+            ),
+            fact(
+                "fact-0002",
+                "The greenhouse opens at 08:00.",
+                "site notice",
+                "2029-12-02T09:30:00+01:00",
+            ),
+        ]);
+        let offer =
+            crate::unasked::Offer::of("pairing-0001", DEFAULT_TYPE, "general", &facts).unwrap();
+        let empty = crate::unasked::Offer::of(
+            "pairing-0001",
+            DEFAULT_TYPE,
+            "general",
+            &crate::inbox::MemoryFacts::default(),
+        )
+        .unwrap();
+        let input = concat!(
+            "allow carol --without-asking\n",
+            "allow pairing-0002 --without-asking\n",
+            "allow ana --without-asking\n",
+            "\n",
+            "allow ana --without-asking\n",
+            "n\n",
+            "allow ana --without-asking\n",
+            "y\n",
+            "allow ana\n",
+            "\n",
+            "allow ana\n",
+            "y\n",
+            "allow ana --without-asking\n",
+        );
+        let out = Shared::default();
+        let mut t = Terminal::new(tokio::io::BufReader::new(input.as_bytes()), out.clone());
+        t.contacts = vec![
+            Peer {
+                pairing_id: "pairing-0001".into(),
+                name: Some("ana".into()),
+                user_id: "@ana:relay.test".into(),
+                state: "active",
+                paired_on: Some("2026-12-11".into()),
+            },
+            Peer {
+                pairing_id: "pairing-0002".into(),
+                name: None,
+                user_id: "@bo:relay.test".into(),
+                state: "active",
+                paired_on: None,
+            },
+        ];
+        t.contacts_known = true;
+        let screen = [
+            "Let ana's inbox receive automatic replies about general?",
+            "ana is your name for the contact you paired on 2026-12-11.",
+            "",
+            "These are the only facts it could receive, each with the source details shown:",
+            "   1. The seed order is due on 2030-03-01.",
+            "      source order email, recorded 2029-12-01",
+            "   2. The greenhouse opens at 08:00.",
+            "      source site notice, recorded 2029-12-02T08:30:00Z",
+            "That is all of it: 2 facts.",
+            "",
+            "Replies with these facts can go out without asking you again, as often as ana asks.",
+            "Only these facts, as shown. A fact you add or change later waits for you, as now, until you",
+            "allow it here again.",
+            "To go back to reviewing each reply:  allow ana",
+            "",
+            "Type y to allow automatic replies for these facts.",
+            "Press Return to keep reviewing each reply:",
+        ]
+        .join("\n");
+
+        // Unknown, then unnamed: refused, and nothing is asked of the owner loop.
+        let offered = |c: Option<Command>| match c {
+            Some(Command::OfferWithoutAsking {
+                pairing_id,
+                request_type,
+                project,
+            }) => {
+                assert_eq!(
+                    (pairing_id.as_str(), request_type.as_str(), project.as_str()),
+                    ("pairing-0001", DEFAULT_TYPE, "general")
+                );
+            }
+            _ => panic!("not an offer"),
+        };
+        offered(t.next().await);
+        let text = out.text();
+        assert!(
+            text.contains("No contact is called carol (peers lists them). Nothing was allowed."),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "Give this contact a name first:  rename pairing-0002 <name>. Nothing was allowed."
+            ),
+            "{text}"
+        );
+        // The screen, in full; Return keeps review-first.
+        t.answer(Outcome::WithoutAskingOffer(
+            Box::new(offer.clone()),
+            crate::owner::Answering::ReviewFirst,
+        ));
+        assert!(out.text().contains(&screen), "{}", out.text());
+        offered(t.next().await);
+        assert!(
+            out.text()
+                .contains("Nothing was allowed. Each reply to ana still waits for you."),
+            "{}",
+            out.text()
+        );
+        // n, too.
+        t.answer(Outcome::WithoutAskingOffer(
+            Box::new(offer.clone()),
+            crate::owner::Answering::ReviewFirst,
+        ));
+        offered(t.next().await);
+        assert_eq!(
+            out.text()
+                .matches("Nothing was allowed. Each reply to ana still waits for you.")
+                .count(),
+            2
+        );
+        // y binds exactly the offer shown.
+        t.answer(Outcome::WithoutAskingOffer(
+            Box::new(offer.clone()),
+            crate::owner::Answering::ReviewFirst,
+        ));
+        match t.next().await {
+            Some(Command::AllowWithoutAsking(bound)) => assert_eq!(*bound, offer),
+            _ => panic!("no yes"),
+        }
+        t.answer(Outcome::AllowedWithoutAsking {
+            pairing_id: "pairing-0001".into(),
+            project: "general".into(),
+            facts: 2,
+        });
+        assert!(out.text().contains(
+            "ana's inbox now gets automatic replies about general, from these 2 facts only."
+        ));
+        t.without_asking(&[("pairing-0001".into(), "general".into())]);
+        // A reply sent this way: one line, no content.
+        t.sent_without_asking(&ItemKey::new("pairing-0001", "req-synthetic"));
+        assert!(out
+            .text()
+            .ends_with("* A reply was sent to ana without asking you.\n"));
+        // Going back asks its own question; Return changes nothing, y switches back.
+        match t.next().await {
+            Some(Command::BackToReview {
+                pairing_id,
+                project,
+                ..
+            }) => assert_eq!(
+                (pairing_id.as_str(), project.as_str()),
+                ("pairing-0001", "general")
+            ),
+            _ => panic!("not back to review"),
+        }
+        let text = out.text();
+        assert_eq!(
+            text.matches("Switch ana's inbox back to review-first for general? [y/N]")
+                .count(),
+            2,
+            "{text}"
+        );
+        assert!(text.contains(
+            "Nothing was changed. Replies to ana about general still go out without asking you."
+        ));
+        assert!(
+            !text.contains("Let ana receive answers from your facts?"),
+            "{text}"
+        );
+        t.answer(Outcome::BackToReview {
+            pairing_id: "pairing-0001".into(),
+            project: "general".into(),
+        });
+        assert!(out
+            .text()
+            .ends_with("Replies about general now wait for your review.\n"));
+        t.without_asking(&[]);
+        // With no eligible fact: said, and nothing is asked.
+        offered(t.next().await);
+        t.answer(Outcome::WithoutAskingOffer(
+            Box::new(empty),
+            crate::owner::Answering::ReviewFirst,
+        ));
+        assert!(out.text().ends_with(
+            "There is no checked fact about general that ana's inbox could receive, so nothing was changed. Each reply to ana still waits for you.\n"
+        ));
+        assert!(t.waiting.is_none());
+        assert!(t.next().await.is_none());
+    }
+
     /// Decision 015, 4: `allow` and `fact add` arm their yes only after their question (or
     /// preview) was written in full: with the owner's output failing, a later `y` makes
     /// neither a rule nor a fact.
@@ -9480,6 +10207,7 @@ mod tests {
             name: Some("bob".into()),
             user_id: "@bob:relay.test".into(),
             state: "active",
+            paired_on: None,
         }];
         t.contacts_known = true;
         assert!(t.next().await.is_none(), "an action was issued");
@@ -10571,6 +11299,7 @@ approve 1
             name: None,
             user_id: "@x\u{1b}[2J:relay.test".into(),
             state: "active",
+            paired_on: None,
         }]));
         t.answer(Outcome::Failed("bad\u{1b}]0;x\u{7}".into()));
         let out = printed(&t);
