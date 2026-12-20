@@ -106,6 +106,10 @@ pub const ERROR_CODES: &[(&str, &str)] = &[
         "the passphrase does not open the inbox's store",
     ),
     ("secret-missing", "a secret was not given, or was empty"),
+    (
+        "stored-password-unusable",
+        "the relay password this inbox keeps is missing, unreadable, or not for its account and relay; nothing was sent",
+    ),
     ("store-in-use", "another process has the inbox open"),
     (
         "store-unsafe",
@@ -887,6 +891,12 @@ pub struct Config {
     /// inbox trusts that CA only (Decision 004). Absent: the system's trust store.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relay_ca_sha256: Option<String>,
+    /// Decision 015, 1 ("One secret"): `setup` generated this inbox's relay password and
+    /// keeps it in the store, under the passphrase. Then every opening uses the kept one and
+    /// never asks for it; without its record, opening fails closed. Absent (false) in every
+    /// other inbox, which asks for the password as before.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub account_password_kept: bool,
 }
 
 /// The pinned CA's file in the inbox directory (Decision 004).
@@ -1039,16 +1049,123 @@ fn write_new(path: &Path, content: &[u8]) -> Result<(), Failure> {
 struct Local {
     loaded: crate::agent::Loaded<LoginOnUse>,
     password: PasswordSlot,
+    /// The password the store keeps (Decision 015, 1), already checked against this
+    /// inbox's account and relay ([`kept_password`]); `None` for an inbox that keeps none.
+    kept: Option<Plain>,
 }
 
 impl Local {
-    /// Asks for the account password only now, then starts the agent (the relay is
-    /// logged in to at its first relay call).
+    /// Takes the account password only now: the one the store keeps, for an inbox that
+    /// keeps one (never asked, and never read from the environment then), and otherwise
+    /// the one asked for. Then starts the agent (the relay is logged in to at its first
+    /// relay call).
     async fn start(self, secrets: &mut impl Secrets) -> Result<Agent<LoginOnUse>, Failure> {
-        let password = secrets.get(Secret::AccountPassword)?;
-        *self.password.lock().unwrap_or_else(|e| e.into_inner()) = Some(password.clone());
-        Ok(self.loaded.start(Some(&password)).await?)
+        let password = match self.kept {
+            Some(kept) => kept,
+            None => Plain(secrets.get(Secret::AccountPassword)?),
+        };
+        *self.password.lock().unwrap_or_else(|e| e.into_inner()) = Some(Plain(password.0.clone()));
+        Ok(self.loaded.start(Some(&password.0)).await?)
     }
+}
+
+/// A secret's text, overwritten when it is dropped, however the code holding it ends.
+struct Plain(String);
+
+impl Drop for Plain {
+    fn drop(&mut self) {
+        wipe(&mut self.0);
+    }
+}
+
+/// The record of the relay password `setup` generated and keeps (Decision 015, 1): the
+/// password, bound to the full user ID and the relay origin as `config.json` has them.
+/// Only ever in the store's encrypted values.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct KeptPassword {
+    version: u32,
+    user_id: String,
+    relay_origin: String,
+    password: String,
+}
+
+impl Drop for KeptPassword {
+    fn drop(&mut self) {
+        wipe(&mut self.password);
+    }
+}
+
+/// The kept password's record format.
+const KEPT_PASSWORD_VERSION: u32 = 1;
+
+/// A new relay password for an account `setup` registers itself: 32 bytes from the
+/// operating system's random source, as 64 hex digits.
+fn generate_account_password() -> Plain {
+    let mut bytes = [0u8; 32];
+    bytes[..16].copy_from_slice(&crate::requester::os_random_bytes());
+    bytes[16..].copy_from_slice(&crate::requester::os_random_bytes());
+    let mut text = String::with_capacity(64);
+    for b in bytes {
+        text.push_str(&format!("{b:02x}"));
+    }
+    bytes.fill(0);
+    Plain(text)
+}
+
+/// The record to keep for `password`, bound to `config`'s account and relay.
+fn kept_password_record(config: &Config, password: &str) -> Result<Vec<u8>, Failure> {
+    let record = KeptPassword {
+        version: KEPT_PASSWORD_VERSION,
+        user_id: config.user_id.clone(),
+        relay_origin: config.relay.clone(),
+        password: password.to_owned(),
+    };
+    Ok(serde_json::to_vec(&record)?)
+}
+
+/// The refusal of an inbox whose kept password cannot be used: nothing was sent, nothing
+/// is asked instead, and nothing is registered again.
+fn stored_password_unusable(why: &str) -> Failure {
+    Failure(
+        format!(
+            "this inbox keeps its relay password in its store, and {why}: it was not used, nothing was sent and nothing is asked instead. Put back the inbox's folder as setup made it, or make a new inbox with setup"
+        ),
+        Exit::Secret,
+        "stored-password-unusable",
+    )
+}
+
+/// The kept password, from its record as the store holds it (`None`: there is none), only
+/// if the record is whole, of the known version, and for exactly `config`'s user ID and
+/// relay origin. Anything else fails closed. Sends nothing; the record's bytes are
+/// overwritten once read.
+fn kept_password(record: Option<Vec<u8>>, config: &Config) -> Result<Plain, Failure> {
+    let Some(mut bytes) = record else {
+        return Err(stored_password_unusable("it is not there"));
+    };
+    let parsed = serde_json::from_slice::<KeptPassword>(&bytes);
+    bytes.fill(0);
+    let mut kept = parsed.map_err(|_| stored_password_unusable("it cannot be read"))?;
+    if kept.version != KEPT_PASSWORD_VERSION {
+        return Err(stored_password_unusable(
+            "it is of a version this program does not know",
+        ));
+    }
+    if kept.user_id != config.user_id {
+        return Err(stored_password_unusable(
+            "it was made for another account than config.json's",
+        ));
+    }
+    if kept.relay_origin != config.relay {
+        return Err(stored_password_unusable(
+            "it was made for another relay than config.json's",
+        ));
+    }
+    if kept.password.is_empty() {
+        return Err(stored_password_unusable("it is empty"));
+    }
+    Ok(Plain(std::mem::take(&mut kept.password)))
 }
 
 /// A logged-in agent for the length of one command.
@@ -1064,12 +1181,14 @@ pub struct LoginOnUse {
     user_id: String,
     device_id: String,
     /// Filled when the password is known, which is after the local start-up.
-    password: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+    password: PasswordSlot,
     session: tokio::sync::OnceCell<HttpTransport>,
 }
 
 /// Where the account password goes once it is known (see [`LoginOnUse`]).
-type PasswordSlot = std::sync::Arc<std::sync::Mutex<Option<String>>>;
+/// The text is a [`Plain`], so it is overwritten however the slot ends: taken by the login
+/// or dropped with the transport before any login.
+type PasswordSlot = std::sync::Arc<std::sync::Mutex<Option<Plain>>>;
 
 impl LoginOnUse {
     /// The transport, and the slot to put the account password into before the agent
@@ -1087,6 +1206,7 @@ impl LoginOnUse {
     }
 
     async fn login(&self) -> Result<HttpTransport, TransportError> {
+        // Taken out of the slot: one login, and no second try with the same password.
         let password = self
             .password
             .lock()
@@ -1099,9 +1219,10 @@ impl LoginOnUse {
         let body = json!({
             "type": "m.login.password",
             "identifier": { "type": "m.id.user", "user": self.user_id },
-            "password": password,
+            "password": password.0,
             "device_id": self.device_id,
         });
+        drop(password);
         let answer = anonymous
             .call(Method::Post, &format!("{CS}/login"), Some(body))
             .await?;
@@ -1170,7 +1291,22 @@ impl Session {
         // The store open, and before the account password is asked for: the relay must be
         // the one this inbox's account is bound to.
         check_relay_binding(&loaded, &relay).await?;
-        Ok(Local { loaded, password })
+        // An inbox that keeps its password (Decision 015, 1): the kept one, checked against
+        // this account and relay before anything is sent; otherwise nothing is used.
+        let kept = if config.account_password_kept {
+            let record = loaded
+                .account_password_record()
+                .await
+                .map_err(|_| stored_password_unusable("the store could not give it"))?;
+            Some(kept_password(record, &config)?)
+        } else {
+            None
+        };
+        Ok(Local {
+            loaded,
+            password,
+            kept,
+        })
     }
 
     /// Ends the command. The token is not sent anywhere; it is invalidated by the
@@ -1198,7 +1334,10 @@ pub async fn init(
         dir,
         &relay,
         user,
-        AccountSource::Register { device_id },
+        AccountSource::Register {
+            device_id,
+            generated: false,
+        },
         secrets,
         false,
     )
@@ -1217,7 +1356,10 @@ pub async fn init_relay(
         dir,
         relay,
         user,
-        AccountSource::Register { device_id },
+        AccountSource::Register {
+            device_id,
+            generated: false,
+        },
         secrets,
         false,
     )
@@ -1647,7 +1789,10 @@ pub async fn init_fresh(
         dir,
         &relay,
         user,
-        AccountSource::Register { device_id },
+        AccountSource::Register {
+            device_id,
+            generated: true,
+        },
         secrets,
         true,
     )
@@ -1685,7 +1830,12 @@ fn only_claimed(dir: &Path) -> bool {
 /// How `init` gets its account: a new one registered for this device, or one that already
 /// exists, made for this inbox by the relay's operator (Decision 009, 2b).
 enum AccountSource<'a> {
-    Register { device_id: &'a str },
+    /// `generated`: `setup` makes the account's password itself and keeps it in the store
+    /// (Decision 015, 1); otherwise it is asked for, as before.
+    Register {
+        device_id: &'a str,
+        generated: bool,
+    },
     Existing,
 }
 
@@ -1970,7 +2120,21 @@ async fn init_with(
         ));
     }
     let passphrase = secrets.get(Secret::StorePassphrase)?;
-    let password = secrets.get(Secret::AccountPassword)?;
+    // A new account that `setup` registers gets a password made here, never asked for;
+    // it is kept in the store only once the inbox is made (below).
+    let generated = matches!(
+        source,
+        AccountSource::Register {
+            generated: true,
+            ..
+        }
+    );
+    let password = if generated {
+        generate_account_password()
+    } else {
+        Plain(secrets.get(Secret::AccountPassword)?)
+    };
+    let password = &password.0;
     if passphrase.is_empty() || password.is_empty() {
         return Err(Failure::secret(
             "the passphrase and the password must not be empty",
@@ -1980,11 +2144,11 @@ async fn init_with(
     // `own_device`: for an existing account, the transport of the one device this run
     // logged in, kept to log that device out if the inbox does not come to be.
     let (user_id, token, device_id, own_device) = match source {
-        AccountSource::Register { device_id } => {
+        AccountSource::Register { device_id, .. } => {
             let Registered {
                 answer: registered,
                 invitation_sent,
-            } = register_account(&anonymous, user, &password, device_id, secrets).await?;
+            } = register_account(&anonymous, user, password, device_id, secrets).await?;
             // A refusal of the answer below, after the invitation went out, still says that
             // it may have been used; the answer's credentials are never used or saved either
             // way.
@@ -2079,6 +2243,7 @@ async fn init_with(
         user_id: user_id.clone(),
         device_id: device_id.clone(),
         relay_ca_sha256: relay.trust.mode().1,
+        account_password_kept: generated,
     };
     // From here on, whatever stops an inbox being made from an existing account goes
     // through `refused_after_login`: the device this run logged in is logged out, and the
@@ -2101,9 +2266,9 @@ async fn init_with(
     )
     .await;
     let agent = match (loaded, &own_device) {
-        (Ok(loaded), None) => loaded.start(Some(&password)).await?,
+        (Ok(loaded), None) => loaded.start(Some(password)).await?,
         (Err(e), None) => return Err(e.into()),
-        (Ok(loaded), Some(own)) => match loaded.start_on_existing_account(Some(&password)).await {
+        (Ok(loaded), Some(own)) => match loaded.start_on_existing_account(Some(password)).await {
             Ok(agent) => agent,
             Err(ExistingAccountFailure { error, identity }) => {
                 let reached = Reached::Identity(identity);
@@ -2125,6 +2290,21 @@ async fn init_with(
             }
             None => failure,
         });
+    }
+    // Decision 015, 1: only now that the inbox is made (config.json, which says that the
+    // password is kept, is published) is the generated password kept, in the store's
+    // encrypted values, still under the store's lock. If this fails, the inbox fails
+    // closed at every opening ([`kept_password`]): it never asks, and nothing registers
+    // again.
+    if generated {
+        let record = kept_password_record(&config, password)?;
+        if agent.set_account_password_record(record).await.is_err() {
+            return Err(Failure(
+                "the inbox was made, but its relay password could not be kept in its store, so it cannot be opened: make a new inbox with setup, in a new folder and with another name".to_owned(),
+                Exit::Refused,
+                "stored-password-unusable",
+            ));
+        }
     }
     drop(agent);
     Ok(config)
@@ -2396,13 +2576,15 @@ async fn register_account(
                 }
             }
             // No request carrying an invitation is sent without one.
-            let token = secrets.get(Secret::RegistrationToken)?;
+            // Wiped when this request has returned (the request body built from it is a
+            // copy the code cannot wipe).
+            let token = Plain(secrets.get(Secret::RegistrationToken)?);
             let sent = anonymous
                 .call(
                     Method::Post,
                     &path,
                     Some(body(
-                        json!({ "type": TOKEN_STAGE, "token": token, "session": session }),
+                        json!({ "type": TOKEN_STAGE, "token": token.0.as_str(), "session": session }),
                     )),
                 )
                 .await;
@@ -2446,7 +2628,7 @@ async fn register_account(
                 let refusal = next.errcode.as_deref() == Some("M_FORBIDDEN");
                 return Err(if refusal {
                     Failure::refused(
-                        "the relay did not accept this invitation (it may be used, expired or revoked): ask its operator for a new one",
+                        "The relay did not accept this invitation. Check you typed it exactly; if it still fails, it may be used or expired: ask its operator for a new one.",
                     )
                     .code("invitation-refused")
                 } else {
@@ -2709,8 +2891,9 @@ impl SetupChecks for LiveChecks {
     }
 }
 
-/// The answers `setup` collected, all checked. The two secrets are given to `init` as
-/// its [`Secrets`], and are not kept anywhere else.
+/// The answers `setup` collected, all checked. The secrets are given to `init` as its
+/// [`Secrets`], and are not kept anywhere else. A new account's password is not among
+/// them: `init` makes it and keeps it in the store (Decision 015, 1).
 pub struct SetupAnswers {
     pub dir: PathBuf,
     pub relay: String,
@@ -2720,26 +2903,27 @@ pub struct SetupAnswers {
     /// account instead of registering (Decision 009, 2b).
     pub existing_account: Option<String>,
     passphrase: String,
-    password: String,
+    /// An existing account's password, as the person gave it (Decision 009, 2b); `None`
+    /// for an account `setup` registers, whose password is never asked.
+    password: Option<String>,
+    /// The relay invitation, if one was typed: sent only if the relay's registration asks
+    /// for one, and kept in memory only.
+    invitation: Option<String>,
 }
 
 impl Secrets for SetupAnswers {
     fn get(&mut self, secret: Secret) -> Result<String, Failure> {
         Ok(match secret {
             Secret::StorePassphrase => self.passphrase.clone(),
-            Secret::AccountPassword => self.password.clone(),
-            // Only when the relay asks for one, at setup's own terminal, hidden.
-            Secret::RegistrationToken => {
-                let typed = prompt_without_echo(secret.prompt()).map_err(|_| {
-                    Failure::secret("no invitation was typed: nothing was registered")
-                })?;
-                if typed.is_empty() {
-                    return Err(Failure::secret(
-                        "no invitation was typed: nothing was registered",
-                    ));
-                }
-                typed
-            }
+            Secret::AccountPassword => self.password.clone().ok_or_else(|| {
+                Failure::secret(
+                    "setup makes this account's password itself and keeps it in the inbox: it is not asked",
+                )
+            })?,
+            // Asked before the name (golden path, step 2), given only when the relay asks.
+            Secret::RegistrationToken => self.invitation.take().ok_or_else(|| {
+                Failure::refused(SETUP_NEEDS_INVITATION).code("registration-closed")
+            })?,
         })
     }
 }
@@ -2751,7 +2935,7 @@ impl SetupAnswers {
     pub fn into_session_secrets(mut self) -> SessionSecrets {
         SessionSecrets {
             passphrase: Some(std::mem::take(&mut self.passphrase)),
-            password: Some(std::mem::take(&mut self.password)),
+            password: self.password.take(),
         }
     }
 }
@@ -2759,7 +2943,12 @@ impl SetupAnswers {
 impl Drop for SetupAnswers {
     fn drop(&mut self) {
         wipe(&mut self.passphrase);
-        wipe(&mut self.password);
+        for secret in [&mut self.password, &mut self.invitation]
+            .into_iter()
+            .flatten()
+        {
+            wipe(secret);
+        }
     }
 }
 
@@ -2805,6 +2994,16 @@ impl Drop for SessionSecrets {
 
 /// How many times a question is asked before `setup` stops.
 const SETUP_TRIES: usize = 5;
+
+/// `setup`'s first two lines: what a relay is, and what to have ready (golden path, step 2).
+pub const SETUP_RELAY_LINES: [&str; 2] = [
+    "Your relay is the service that carries your sealed messages. Its operator gave you",
+    "the relay's address and, for most relays, a relay invitation that works once.",
+];
+
+/// `setup`'s refusal when the relay asked for a relay invitation and none was typed.
+pub const SETUP_NEEDS_INVITATION: &str =
+    "This relay needs a relay invitation. Ask its operator for one, then run setup again.";
 
 /// A relay user name as `setup` takes it: 1 to 64 of lowercase letters, digits, `.`, `_`
 /// and `-` (a subset of what Matrix allows in a user ID's local part).
@@ -2885,22 +3084,20 @@ pub async fn setup_questions(
         return too_many();
     };
 
-    // The relay.
-    let default = "http://127.0.0.1:8008";
+    // The relay (golden path, step 2): what it is and what to have ready, then its address.
+    io.say(SETUP_RELAY_LINES[0]);
+    io.say(SETUP_RELAY_LINES[1]);
     let mut relay = None;
     for _ in 0..SETUP_TRIES {
-        let typed = io
-            .ask(&format!(
-                "Relay address (the address you were given; Return alone for a relay on this computer, {default}): "
-            ))
-            .map_err(stopped)?;
-        let typed = match typed.trim() {
-            "" => default.to_owned(),
-            t => t.to_owned(),
-        };
+        let typed = io.ask("Relay address: ").map_err(stopped)?;
+        let typed = typed.trim().to_owned();
+        if typed.is_empty() {
+            io.say("Type the address you were given, like https://relay.example.org.");
+            continue;
+        }
         if let Err(e) = HttpTransport::new(&typed, "") {
             io.say(&format!(
-                "That is not a relay address this inbox can use ({e}). It looks like https://relay.example.org or {default}."
+                "That is not a relay address this inbox can use ({e}). It looks like https://relay.example.org or http://127.0.0.1:8008."
             ));
             continue;
         }
@@ -2923,7 +3120,7 @@ pub async fn setup_questions(
             }
             continue;
         }
-        io.say("  A relay answered.");
+        io.say("A relay answered.");
         relay = Some(typed);
         break;
     }
@@ -2931,13 +3128,25 @@ pub async fn setup_questions(
         return too_many();
     };
 
+    // The relay invitation, before the name and the passphrase: kept in memory only, and
+    // sent only if the relay's registration asks for one (golden path, step 2).
+    let mut typed = io
+        .ask_hidden(
+            "Relay invitation (not shown as you paste it; press Return if you were given none): ",
+        )
+        .map_err(stopped)?;
+    // Owned by a wiping type at once: whatever stops setup from here (end of input, an
+    // error, the attempts running out, a cancelled name check) overwrites it on drop.
+    let mut invitation = Some(typed.trim())
+        .filter(|t| !t.is_empty())
+        .map(|t| Plain(t.to_owned()));
+    wipe(&mut typed);
+
     // The name.
     let mut existing_account = None;
     let mut user = None;
     for _ in 0..SETUP_TRIES {
-        let typed = io
-            .ask("Your name on the relay (lowercase letters, digits, '.', '_' and '-'): ")
-            .map_err(stopped)?;
+        let typed = io.ask("Your name on the relay: ").map_err(stopped)?;
         let typed = typed.trim().to_owned();
         if !valid_user_name(&typed) {
             io.say("Use 1 to 64 lowercase letters, digits, '.', '_' or '-'.");
@@ -2991,12 +3200,13 @@ pub async fn setup_questions(
         return too_many();
     };
 
-    // The secrets: the passphrase twice, the password once.
+    // The secrets: the passphrase twice, and an existing account's password once. A new
+    // account's password is made by the program and kept in the inbox (Decision 015, 1).
     let mut passphrase = None;
     for _ in 0..SETUP_TRIES {
         let first = io
             .ask_hidden(
-                "Passphrase for your inbox's keys (not shown; you will need it each time you start it): ",
+                "A passphrase for your inbox (not shown; you will need it each time you open your inbox): ",
             )
             .map_err(stopped)?;
         if first.is_empty() {
@@ -3015,25 +3225,23 @@ pub async fn setup_questions(
         return too_many();
     };
     let mut password = None;
-    for _ in 0..SETUP_TRIES {
-        // An account that exists has its password already: the one made with it.
-        let typed = io
-            .ask_hidden(if existing_account.is_some() {
-                "Password of that account (not shown; the one you were given for it): "
-            } else {
-                "Password for your relay account (not shown; a new one, for this relay only): "
-            })
-            .map_err(stopped)?;
-        if typed.is_empty() {
-            io.say("It cannot be empty.");
-            continue;
+    if existing_account.is_some() {
+        for _ in 0..SETUP_TRIES {
+            // An account that exists has its password already: the one made with it.
+            let typed = io
+                .ask_hidden("Password of that account (not shown; the one you were given for it): ")
+                .map_err(stopped)?;
+            if typed.is_empty() {
+                io.say("It cannot be empty.");
+                continue;
+            }
+            password = Some(typed);
+            break;
         }
-        password = Some(typed);
-        break;
+        if password.is_none() {
+            return too_many();
+        }
     }
-    let Some(password) = password else {
-        return too_many();
-    };
     Ok(SetupAnswers {
         dir,
         relay,
@@ -3041,6 +3249,9 @@ pub async fn setup_questions(
         existing_account,
         passphrase,
         password,
+        // Handed over to `SetupAnswers`, whose drop wipes it; the emptied `Plain` wipes
+        // nothing more.
+        invitation: invitation.as_mut().map(|kept| std::mem::take(&mut kept.0)),
     })
 }
 
@@ -3075,6 +3286,32 @@ fn reopen_or_words(dir: &Path) -> String {
         None => "  (the program, by its full path, with --dir and this inbox's folder: they cannot be shown as one line to paste)".to_owned(),
     }
 }
+
+/// A validity in minutes, in words: `1 minute`, `60 minutes`.
+fn minutes_said(minutes: i64) -> String {
+    if minutes == 1 {
+        "1 minute".to_owned()
+    } else {
+        format!("{minutes} minutes")
+    }
+}
+
+/// `setup`'s one line for a new account whose relay password it made and keeps in the
+/// inbox (Decision 015, 1).
+pub const ONE_SECRET_LINE: &str =
+    "Your passphrase also opens your relay account: there is no second password to remember.";
+
+/// The first line of the session `setup` opens (golden path, step 2).
+pub const SETUP_READY: &str = "Your inbox is ready and open in this window.";
+
+/// The session `setup` opens says how to add a first contact, after a blank line (golden
+/// path, step 2), in place of the contacts line a later opening gives.
+pub const SETUP_CONTACT_HINTS: [&str; 4] = [
+    "",
+    "To add a contact:",
+    "  if you are the one inviting, type   invite",
+    "  if you were sent a block, type      accept",
+];
 
 /// What the inbox says when it opens (Decision 015, 1; golden path, step 2).
 pub fn opening_lines(dir: &Path) -> Vec<String> {
@@ -3614,12 +3851,115 @@ impl ReservedFile {
 
 // ---- the live process ------------------------------------------------------------------------
 
-/// The alert surface of the terminal: one fixed line, whatever is held.
-pub struct Notice<W: Write>(pub W);
+/// Why answering without asking was not allowed, for [`unchanged`].
+enum NotAllowed<'a> {
+    /// The owner did not type y.
+    Declined,
+    /// No checked fact of this project could be offered.
+    NothingToOffer,
+    /// The yes could not be bound or written.
+    NotBound(&'a str),
+}
+
+/// The line after a choice that changed nothing about answering without asking: why, then
+/// what holds for this contact now, over its rules in every project. The hint to allow a
+/// contact with no rule names the project the owner was looking at, unless it is the
+/// default one.
+fn unchanged(
+    why: NotAllowed,
+    who: &str,
+    project: &str,
+    answering: crate::owner::Answering,
+) -> String {
+    use crate::owner::Answering;
+    let first = match (&why, answering) {
+        (NotAllowed::Declined, Answering::SomeWithoutAsking) => {
+            "Nothing was allowed, and nothing changed.".to_owned()
+        }
+        (NotAllowed::Declined, _) => "Nothing was allowed.".to_owned(),
+        (NotAllowed::NothingToOffer, _) => format!(
+            "There is no checked fact about {} that {who}'s inbox could receive, so nothing was changed.",
+            inert(project)
+        ),
+        (NotAllowed::NotBound(reason), _) => {
+            format!("Nothing was allowed: {}.", inert(reason))
+        }
+    };
+    match answering {
+        Answering::Not => {
+            let allow = if project == DEFAULT_PROJECT {
+                format!("allow {who}")
+            } else {
+                format!("allow {who} --project {}", inert(project))
+            };
+            format!(
+                "{first} {who} still gets no answers from you. To let {who} ask, with each reply waiting for you:  {allow}"
+            )
+        }
+        Answering::ReviewFirst => format!("{first} Each reply to {who} still waits for you."),
+        Answering::SomeWithoutAsking => format!(
+            "{first} Some replies to {who} can still go out without asking you. Type  rules  to see which permissions are in force."
+        ),
+    }
+}
+
+/// The alert surface of the terminal: one fixed line, whatever is held. Written below the
+/// `inbox> ` prompt when it is on the screen, without touching what was typed there.
+pub struct Notice<W: Write>(pub W, pub PromptOnScreen);
 
 impl<W: Write> AlertSurface for Notice<W> {
     fn notify(&mut self, _alert: &[u8]) {
-        let _ = writeln!(self.0, "* A reply is waiting for you. Type:  review");
+        let _ = self
+            .1
+            .write_line(&mut self.0, "* A reply is waiting for you. Type:  review");
+    }
+}
+
+/// The prompt `inbox> ` itself.
+pub const PROMPT: &str = "inbox> ";
+/// Whether the `inbox> ` prompt is on the owner's screen now, waiting for a command: shared
+/// by the console and the notice of a waiting reply, which both write to that screen.
+///
+/// The program cannot know what the owner has typed after the prompt (the terminal holds
+/// a partial line until Return), so nothing written meanwhile clears or redraws it: the
+/// first line written below a prompt starts on a new line, leaving the prompt and any
+/// typed text as they are, and the prompt is drawn again only after the next command is
+/// read.
+#[derive(Clone, Default)]
+pub struct PromptOnScreen(std::sync::Arc<std::sync::atomic::AtomicU8>);
+
+/// No prompt on the screen.
+const PROMPT_NONE: u8 = 0;
+/// The prompt is on the screen, with the cursor after it.
+const PROMPT_SHOWN: u8 = 1;
+/// The prompt is on the screen, and lines were written below it since.
+const PROMPT_LEFT: u8 = 2;
+
+impl PromptOnScreen {
+    fn get(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::SeqCst) != PROMPT_NONE
+    }
+
+    fn set(&self, shown: bool) {
+        let state = if shown { PROMPT_SHOWN } else { PROMPT_NONE };
+        self.0.store(state, std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Writes `line` and its end to `out`, starting a new line first if the cursor is
+    /// after the prompt. Erases nothing and does not redraw the prompt. Whether all of it
+    /// was written.
+    fn write_line(&self, out: &mut impl Write, line: &str) -> bool {
+        let after_prompt = self
+            .0
+            .compare_exchange(
+                PROMPT_SHOWN,
+                PROMPT_LEFT,
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+            )
+            .is_ok();
+        let lead = if after_prompt { "\n" } else { "" };
+        writeln!(out, "{lead}{line}").is_ok() && out.flush().is_ok()
     }
 }
 
@@ -3664,6 +4004,9 @@ pub async fn run_observed<R: AsyncBufRead + Unpin, W: Write + Clone + 'static>(
 /// only, and a signal that stops the loop as `quit` does.
 #[derive(Default)]
 pub struct RunExtras {
+    /// `setup` opens this session, right after making the inbox: it opens with setup's
+    /// last lines (golden path, step 2) in place of the counts and the contacts line.
+    pub from_setup: bool,
     /// The machine input and where its answers go (in the program, standard input and
     /// standard output); the owner's output is `run`'s own writer.
     pub machine: Option<(Box<dyn AsyncBufRead + Unpin>, Box<dyn Write>)>,
@@ -3700,6 +4043,10 @@ pub fn no_isolation_warning(form: StderrWarning) -> String {
         StderrWarning::Json => json!({ "warning": "no-isolation", "text": text }).to_string(),
     }
 }
+
+/// The session's refusal when the inbox is already open elsewhere (`store-in-use`).
+pub const STORE_IN_USE_BY_SESSION: &str =
+    "This inbox is already open in another window. Use that window, or type quit there first.";
 
 /// Set once `run`'s owner loop has started: before that, a stop signal ends the program
 /// at once (as it always did); after it, it stops the loop cleanly.
@@ -3761,8 +4108,16 @@ async fn run_with_extras<R: AsyncBufRead + Unpin, W: Write + Clone + 'static>(
             return fail("the agent endpoint is available on Linux and macOS only");
         }
     }
-    // The directory is checked and locked before any of its files is read.
-    let claimed = Claimed::new(dir, false)?;
+    // The directory is checked and locked before any of its files is read. The inbox
+    // open in another session is said in the session's own words (golden path, step 2).
+    let claimed = Claimed::new(dir, false).map_err(|e| match e {
+        AgentError::StoreBusy => Failure(
+            STORE_IN_USE_BY_SESSION.to_owned(),
+            Exit::Busy,
+            "store-in-use",
+        ),
+        e => e.into(),
+    })?;
     let dir = claimed.dir().to_owned();
     // The store is opened and cleaned up first, before the owner's other files are
     // read: due ciphertext is deleted even if one of them is broken.
@@ -3790,13 +4145,17 @@ async fn run_with_extras<R: AsyncBufRead + Unpin, W: Write + Clone + 'static>(
     let mut agent = local.start(secrets).await?;
     agent.set_wait_ms(20_000);
 
-    let _ = writeln!(
-        output,
-        "agent-inbox is running. {} rule(s), {} fact(s) loaded, {} fact record(s) rejected.",
-        rules.rules().len(),
-        facts.len(),
-        rejected.len()
-    );
+    if extras.from_setup {
+        let _ = writeln!(output, "{SETUP_READY}");
+    } else {
+        let _ = writeln!(
+            output,
+            "agent-inbox is running. {} rule(s), {} fact(s) loaded, {} fact record(s) rejected.",
+            rules.rules().len(),
+            facts.len(),
+            rejected.len()
+        );
+    }
     for line in opening_lines(&dir) {
         let _ = writeln!(output, "{line}");
     }
@@ -3809,8 +4168,13 @@ async fn run_with_extras<R: AsyncBufRead + Unpin, W: Write + Clone + 'static>(
             bad.reason
         );
     }
-    let _ = writeln!(output, "Type help for all the commands.");
+    if !extras.from_setup {
+        let _ = writeln!(output, "Type help for all the commands.");
+    }
 
+    // Whether the prompt is on the owner's screen: the console draws it, and the notice of
+    // a waiting reply writes over it.
+    let on_screen = PromptOnScreen::default();
     let mut owner = Owner::new(
         rules,
         match read {
@@ -3818,7 +4182,7 @@ async fn run_with_extras<R: AsyncBufRead + Unpin, W: Write + Clone + 'static>(
             None => MemoryFacts::new(facts),
         },
         markers,
-        Notice(output.clone()),
+        Notice(output.clone(), on_screen.clone()),
         agent,
         OffsetDateTime::now_utc,
         || format!("task-{}", ruma::TransactionId::new()),
@@ -3898,7 +4262,7 @@ async fn run_with_extras<R: AsyncBufRead + Unpin, W: Write + Clone + 'static>(
         _ => None,
     };
     owner.start().await;
-    let mut terminal = Terminal::new(input, output);
+    let mut terminal = Terminal::new(input, output).with_prompt_on_screen(on_screen);
     if let Some((machine, machine_out)) = extras.machine {
         terminal = if extras.machine_json {
             terminal.with_json_machine_input(machine, machine_out)
@@ -3911,6 +4275,9 @@ async fn run_with_extras<R: AsyncBufRead + Unpin, W: Write + Clone + 'static>(
     }
     if let Some(fd) = extras.paste_terminal {
         terminal = terminal.with_paste_terminal(fd);
+    }
+    if extras.from_setup {
+        terminal = terminal.with_setup_hints();
     }
     OWNER_LOOP_STARTED.store(true, std::sync::atomic::Ordering::SeqCst);
     owner
@@ -4017,6 +4384,12 @@ pub struct Terminal<R, W> {
     contacts: Vec<Peer>,
     /// Whether the owner loop has told the pairings yet: the first time, they are listed.
     contacts_known: bool,
+    /// The session `setup` opened: the first listing of an inbox with no contacts gives
+    /// setup's hints ([`SETUP_CONTACT_HINTS`]) in place of the contacts line.
+    setup_hints: bool,
+    /// `quit` was typed: the held list it asked for says whether a reply waits, which is
+    /// then asked about before the inbox closes.
+    quitting: bool,
     /// `review` is under way (Decision 015, 5): the held list it asked for picks the
     /// oldest reply, which is then shown in the review's form.
     reviewing: bool,
@@ -4024,18 +4397,34 @@ pub struct Terminal<R, W> {
     pending: std::collections::VecDeque<Command>,
     /// The owner's own questions by request ID, to name each in its answer (Decision 015,
     /// 5). Kept in memory only, as the questions are; bounded by the open questions.
-    asked_text: std::collections::BTreeMap<String, String>,
+    /// With each, its validity in minutes, to say how long it stays open.
+    asked_text: std::collections::BTreeMap<String, (String, i64)>,
     /// The order the questions' texts were kept in, oldest first.
     asked_order: std::collections::VecDeque<String>,
-    /// The text of the question just given to the loop: kept only once it is accepted.
-    asking: Option<(String, String)>,
+    /// The question just given to the loop (its ID, text and validity in minutes): kept
+    /// only once it is accepted.
+    asking: Option<(String, String, i64)>,
     /// The next `Done` answers an `ask`, whose own lines follow: it is not printed.
     quiet_done: bool,
     /// `inbox> ` is shown when the inbox waits for a command (Decision 015): on the
     /// owner's own terminal only.
     prompt: bool,
-    /// The prompt is already on the screen for this wait.
-    prompted: bool,
+    /// The prompt is already on the screen for this wait (shared with [`Notice`]).
+    prompted: PromptOnScreen,
+    /// The reply a `review` decision was just given for: its `Decided` says nothing, and
+    /// its outcome is said in the review's words when it is settled.
+    deciding: Option<ItemKey>,
+    /// Questions accepted by `ask` whose own line ("Asked sam. …") is not said yet.
+    asks_pending: std::collections::BTreeSet<String>,
+    /// Until when the prompt waits for a command's own result line (a review decision's
+    /// "Sent to ana.", an ask's "Asked sam. …"), so that it comes before the prompt. Bounded,
+    /// so that a slow relay never leaves the window without a prompt.
+    hold_prompt_until: Option<tokio::time::Instant>,
+    /// Replies decided by `review`, until their outcome is said.
+    reviewed: std::collections::BTreeSet<ItemKey>,
+    /// The contacts and projects whose replies go out without asking now, as (pairing,
+    /// project), as the owner loop last told ([`Console::without_asking`]).
+    bound: Vec<(String, String)>,
 }
 
 enum Waiting {
@@ -4085,8 +4474,21 @@ enum Waiting {
         key: ItemKey,
         revision: u64,
     },
+    /// `quit` while replies wait for review asked first: `y` closes the inbox, anything
+    /// else stays.
+    QuitConfirm,
     /// `allow <contact>` asked its question; `y` or `yes` writes exactly this rule.
     AllowConfirm(crate::inbox::Rule),
+    /// `allow <contact> --without-asking` showed every fact of this offer in full; `y`
+    /// binds exactly it. Anything else keeps review-first.
+    /// The offer shown, and how its contact is answered now.
+    WithoutAskingConfirm(Box<crate::unasked::Offer>, crate::owner::Answering),
+    /// `allow <contact>` while its replies go out without asking: `y` or `yes` switches
+    /// back to review-first; anything else changes nothing.
+    BackToReviewConfirm {
+        pairing_id: String,
+        project: String,
+    },
     /// `approve <n>` or `refuse <n>` asked about one shown revision; `y` or `yes`
     /// decides exactly this: the reply's stable key, that revision, that operation. The
     /// listing number is not looked up again.
@@ -4234,9 +4636,9 @@ pub const RUN_COMMANDS: &[RunCommand] = &[
     },
     RunCommand {
         name: "allow",
-        args: &["<contact>"],
+        args: &["<contact>", "[--without-asking]"],
         machine: false,
-        about: "let a contact receive answers from your facts; each reply waits for you",
+        about: "let a contact receive answers from your facts; each reply waits for you (--without-asking: replies from the facts shown go out without you)",
     },
     RunCommand {
         name: "rename",
@@ -4335,6 +4737,8 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
             pairing_cancel: None,
             contacts: Vec::new(),
             contacts_known: false,
+            setup_hints: false,
+            quitting: false,
             reviewing: false,
             pending: std::collections::VecDeque::new(),
             asked_text: std::collections::BTreeMap::new(),
@@ -4342,8 +4746,20 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
             asking: None,
             quiet_done: false,
             prompt: false,
-            prompted: false,
+            prompted: PromptOnScreen::default(),
+            deciding: None,
+            asks_pending: std::collections::BTreeSet::new(),
+            hold_prompt_until: None,
+            reviewed: std::collections::BTreeSet::new(),
+            bound: Vec::new(),
         }
+    }
+
+    /// Shares whether the prompt is on the screen with the notice of a waiting reply,
+    /// which writes to the same screen.
+    pub fn with_prompt_on_screen(mut self, shared: PromptOnScreen) -> Self {
+        self.prompted = shared;
+        self
     }
 
     fn say(&mut self, text: impl AsRef<str>) {
@@ -4367,7 +4783,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
             }
             return false;
         }
-        writeln!(self.out, "{}", text.as_ref()).is_ok() && self.out.flush().is_ok()
+        self.prompted.write_line(&mut self.out, text.as_ref())
     }
 
     fn listed(&self, n: &str) -> Option<ItemKey> {
@@ -4426,6 +4842,9 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                         .map(|acceptance| Command::Confirm(Box::new(acceptance), name.to_owned())),
                 };
             }
+            Some(Waiting::QuitConfirm) => {
+                return (line.trim() == "y").then_some(Command::Stop);
+            }
             Some(Waiting::ReviewDecision { key, revision }) => {
                 let approve = match line.trim() {
                     "y" | "yes" => true,
@@ -4444,6 +4863,8 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                         return None;
                     }
                 }
+                // Its outcome is said in the review's words when it is settled.
+                self.deciding = Some(key.clone());
                 return Some(if approve {
                     Command::Approve { key, revision }
                 } else {
@@ -4525,10 +4946,16 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                     u8::from(at.month()),
                     at.day()
                 );
+                // The project is named only when it is not the default one (golden path,
+                // step 4).
+                let about = if fact.project == DEFAULT_PROJECT {
+                    String::new()
+                } else {
+                    format!(", about the project {}", inert(&fact.project))
+                };
                 // Only a preview shown in full arms the save (as for a reply's approval).
                 if !self.said(format!(
-                    "This is what an answer would send, about the project {}:\n   {}\n   source {}, recorded {date}\nSave this fact? [y/N]",
-                    inert(&fact.project),
+                    "This is what an answer would send{about}:\n   {}\n   source {}, recorded {date}\nSave this fact? [y/N]",
                     inert(&fact.statement),
                     inert(&fact.provenance.source)
                 )) {
@@ -4543,6 +4970,37 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                     return None;
                 }
                 return Some(Command::AddFact(fact));
+            }
+            Some(Waiting::WithoutAskingConfirm(offer, answering)) => {
+                if line.trim() != "y" {
+                    let who = self.who(&offer.pairing_id);
+                    self.say(unchanged(
+                        NotAllowed::Declined,
+                        &who,
+                        &offer.project,
+                        answering,
+                    ));
+                    return None;
+                }
+                return Some(Command::AllowWithoutAsking(offer));
+            }
+            Some(Waiting::BackToReviewConfirm {
+                pairing_id,
+                project,
+            }) => {
+                if !matches!(line.trim(), "y" | "yes") {
+                    let who = self.who(&pairing_id);
+                    self.say(format!(
+                        "Nothing was changed. Replies to {who} about {} still go out without asking you.",
+                        inert(&project)
+                    ));
+                    return None;
+                }
+                return Some(Command::BackToReview {
+                    pairing_id,
+                    request_type: DEFAULT_TYPE.to_owned(),
+                    project,
+                });
             }
             Some(Waiting::AllowConfirm(rule)) => {
                 if !matches!(line.trim(), "y" | "yes") {
@@ -4613,7 +5071,11 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                 self.say(run_help());
                 None
             }
-            ["quit"] => Some(Command::Stop),
+            // Asks first if replies wait for review: the held list says (golden path).
+            ["quit"] => {
+                self.quitting = true;
+                Some(Command::Summary)
+            }
             ["invite"] => Some(Command::Invite(INVITE_MINUTES)),
             ["accept"] | ["confirm"] => {
                 let kind = if words[0] == "accept" {
@@ -4660,8 +5122,15 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                 None
             }
             ["allow", peer, rest @ ..] => {
-                let Ok(project) = project_option(rest) else {
-                    self.say("allow <contact>   (option: --project <name>)");
+                // `--without-asking` anywhere after the contact; the rest is the project.
+                let without_asking = rest.contains(&"--without-asking");
+                let rest: Vec<&str> = rest
+                    .iter()
+                    .copied()
+                    .filter(|w| *w != "--without-asking")
+                    .collect();
+                let Ok(project) = project_option(&rest) else {
+                    self.say("allow <contact>   (options: --without-asking, --project <name>)");
                     return None;
                 };
                 let pairing_id = match self.contact(peer) {
@@ -4672,6 +5141,54 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                     }
                 };
                 let who = self.who(&pairing_id);
+                if without_asking {
+                    // A contact the owner has named and that is paired now: the screen
+                    // says who by the owner's own name.
+                    let Some(peer) = self.contacts.iter().find(|p| p.pairing_id == pairing_id)
+                    else {
+                        self.say(format!(
+                            "No contact is called {} (peers lists them). Nothing was allowed.",
+                            inert(peer)
+                        ));
+                        return None;
+                    };
+                    if peer.name.is_none() {
+                        self.say(format!(
+                            "Give this contact a name first:  rename {who} <name>. Nothing was allowed."
+                        ));
+                        return None;
+                    }
+                    if peer.state != "active" {
+                        self.say(format!(
+                            "{who} is not paired with you now. Nothing was allowed."
+                        ));
+                        return None;
+                    }
+                    return Some(Command::OfferWithoutAsking {
+                        pairing_id,
+                        request_type: DEFAULT_TYPE.to_owned(),
+                        project,
+                    });
+                }
+                // While this contact's replies go out without asking, `allow` asks only
+                // whether to go back, in its own words, so that it never reads as granting
+                // more.
+                if self
+                    .bound
+                    .iter()
+                    .any(|(p, j)| *p == pairing_id && *j == project)
+                {
+                    if self.said(format!(
+                        "Switch {who}'s inbox back to review-first for {}? [y/N]",
+                        inert(&project)
+                    )) {
+                        self.waiting = Some(Waiting::BackToReviewConfirm {
+                            pairing_id,
+                            project,
+                        });
+                    }
+                    return None;
+                }
                 let about = if project == DEFAULT_PROJECT {
                     String::new()
                 } else {
@@ -4689,6 +5206,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                     project,
                     decision: crate::inbox::Decision::NeedsApproval,
                     require_reviewed: false,
+                    without_asking: None,
                 }));
                 None
             }
@@ -4973,6 +5491,23 @@ fn outcome_word(released: Released) -> &'static str {
 /// can hide text or change the terminal's layout (see `shown`).
 pub(crate) use crate::shown::inert;
 
+/// A recorded time as a reply's source line shows it: its day alone when the time is
+/// midnight UTC (what `fact add` records), the whole of it otherwise. Nothing is shortened.
+fn recorded_shown(recorded: &str) -> &str {
+    recorded.strip_suffix("T00:00:00Z").unwrap_or(recorded)
+}
+
+/// A reply's source line in `review`, the asker's answer and `fact add`'s preview (golden
+/// path, steps 4 to 6): `source <label>, recorded <day or time>`, at `indent`.
+fn source_line(indent: &str, entry: &Value) -> String {
+    let field = |name: &str| inert(entry[name].as_str().unwrap_or("?"));
+    format!(
+        "{indent}source {}, recorded {}",
+        field("source"),
+        recorded_shown(&field("recordedAt"))
+    )
+}
+
 fn provenance_line(entry: &Value) -> String {
     let field = |name: &str| inert(entry[name].as_str().unwrap_or("?"));
     format!(
@@ -5014,6 +5549,13 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
     /// Lets `accept` and `confirm` read a pasted block from `fd`, the owner's controlling
     /// terminal, which must be the terminal the owner's lines come from, read through a
     /// reader that never reads past the line it returns.
+    /// The session `setup` opened (golden path, step 2): with no contacts yet, the first
+    /// listing gives setup's hints for adding one.
+    pub fn with_setup_hints(mut self) -> Self {
+        self.setup_hints = true;
+        self
+    }
+
     pub fn with_paste_terminal(mut self, fd: std::os::fd::RawFd) -> Self {
         self.paste_terminal = Some(fd);
         // The owner's own terminal: the inbox shows its prompt there.
@@ -5139,14 +5681,17 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
         ));
         for (n, statement) in review.statements.iter().enumerate() {
             complete &= self.said(format!("   {}", inert(statement)));
-            // Exactly what would be sent with it: source, project and the full time, as
-            // `show` gives it, before the revision can count as shown.
+            // Its source as the asker will read it (golden path, step 6): the label, and
+            // the day, or the full time when it is not midnight UTC. `show` gives the
+            // project as well.
             if let Some(entry) = review.provenance.get(n) {
-                complete &= self.said(provenance_line(entry));
+                complete &= self.said(source_line("   ", entry));
             }
         }
         if review.statements.is_empty() {
-            complete &= self.said("   (no statements: the reply says that there are no facts)");
+            complete &= self.said(
+                "   (No fact of yours matches this question. The reply would say only that.)",
+            );
         }
         self.shown.retain(|(key, _), _| *key != review.key);
         if !complete {
@@ -5201,12 +5746,51 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
             }},
         });
         // Kept once the loop has accepted the question (its `Done`), not before.
-        self.asking = Some((id, text.to_owned()));
+        self.asking = Some((id, text.to_owned(), minutes));
         self.quiet_done = true;
         Some(Command::Ask {
             pairing_id,
             message,
         })
+    }
+
+    /// `quit`, once the held list is known: with no reply waiting for review, the inbox
+    /// closes; otherwise the owner is asked first, as the replies would be dropped and the
+    /// contacts not told.
+    fn quit_or_ask(&mut self, held: &[crate::release::HeldSummary]) {
+        let waiting: Vec<&crate::release::HeldSummary> =
+            held.iter().filter(|h| !h.decided).collect();
+        if waiting.is_empty() {
+            self.pending.push_back(Command::Stop);
+            return;
+        }
+        let mut whos: Vec<String> = Vec::new();
+        for h in &waiting {
+            let who = self.who(&h.key.pairing_id);
+            if !whos.contains(&who) {
+                whos.push(who);
+            }
+        }
+        let first = match (waiting.len(), whos.as_slice()) {
+            (1, [who]) => format!(
+                "A reply to {who} is waiting and will be dropped; {who} will not be told.\n  Review it first"
+            ),
+            (n, [who]) => format!(
+                "{n} replies to {who} are waiting and will be dropped; {who} will not be told.\n  Review them first"
+            ),
+            (n, _) => {
+                let (last, rest) = whos.split_last().expect("not empty");
+                format!(
+                    "{n} replies, to {} and {last}, are waiting and will be dropped; they will not be told.\n  Review them first",
+                    rest.join(", ")
+                )
+            }
+        };
+        if self.said(format!(
+            "{first}, or quit anyway? [y = quit / Return = stay]"
+        )) {
+            self.waiting = Some(Waiting::QuitConfirm);
+        }
     }
 
     /// A question that will not be answered: its text is no longer kept.
@@ -5288,6 +5872,106 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
         }
     }
 
+    /// The screen of `allow <contact> --without-asking` (Decision 015, after the path):
+    /// every fact that could leave, in full, with every detail a reply would send, then
+    /// the count, then the question. Only a screen that reached the terminal in full arms
+    /// the yes.
+    fn without_asking_screen(
+        &mut self,
+        offer: crate::unasked::Offer,
+        answering: crate::owner::Answering,
+    ) {
+        let who = self.who(&offer.pairing_id);
+        let project = inert(&offer.project);
+        if offer.facts.is_empty() {
+            self.say(unchanged(
+                NotAllowed::NothingToOffer,
+                &who,
+                &offer.project,
+                answering,
+            ));
+            return;
+        }
+        let paired = self
+            .contacts
+            .iter()
+            .find(|p| p.pairing_id == offer.pairing_id)
+            .and_then(|p| p.paired_on.clone());
+        let mut lines = vec![
+            format!("Let {who}'s inbox receive automatic replies about {project}?"),
+            match paired {
+                Some(day) => format!(
+                    "{who} is your name for the contact you paired on {}.",
+                    inert(&day)
+                ),
+                None => format!(
+                    "{who} is your name for this contact (the day you paired was not recorded)."
+                ),
+            },
+            String::new(),
+            "These are the only facts it could receive, each with the source details shown:"
+                .to_owned(),
+        ];
+        for (n, fact) in offer.facts.iter().enumerate() {
+            // The recorded time as sent: only its day when the time is midnight UTC (what
+            // `fact add` records), the whole of it otherwise. Nothing is shortened.
+            let recorded = recorded_shown(&fact.recorded_at);
+            let indent = " ".repeat(format!("   {}. ", n + 1).len());
+            lines.push(format!("   {}. {}", n + 1, inert(&fact.statement)));
+            lines.push(format!(
+                "{indent}source {}, recorded {}",
+                inert(&fact.source),
+                inert(recorded)
+            ));
+        }
+        let count = offer.facts.len();
+        lines.push(format!(
+            "That is all of it: {count} {}.",
+            if count == 1 { "fact" } else { "facts" }
+        ));
+        lines.push(String::new());
+        lines.push(format!(
+            "Replies with these facts can go out without asking you again, as often as {who} asks."
+        ));
+        lines.push("Only these facts, as shown. A fact you add or change later waits for you, as now, until you".to_owned());
+        lines.push("allow it here again.".to_owned());
+        // The command that goes back for exactly this project: bare `allow` means general.
+        let back = if offer.project == DEFAULT_PROJECT {
+            format!("allow {who}")
+        } else {
+            format!("allow {who} --project {project}")
+        };
+        lines.push(format!("To go back to reviewing each reply:  {back}"));
+        lines.push(String::new());
+        lines.push("Type y to allow automatic replies for these facts.".to_owned());
+        lines.push(if answering == crate::owner::Answering::ReviewFirst {
+            "Press Return to keep reviewing each reply:".to_owned()
+        } else {
+            "Press Return to leave permissions unchanged:".to_owned()
+        });
+        if self.said(lines.join("\n")) {
+            self.waiting = Some(Waiting::WithoutAskingConfirm(Box::new(offer), answering));
+        }
+    }
+
+    /// Lets the prompt wait, at most 2 seconds, for the last command's own result line.
+    fn hold_prompt(&mut self) {
+        self.hold_prompt_until =
+            Some(tokio::time::Instant::now() + std::time::Duration::from_secs(2));
+    }
+
+    /// Whether the prompt waits now: a result line is on its way and its time is not up.
+    fn holding_prompt(&mut self) -> bool {
+        let pending = !self.reviewed.is_empty() || !self.asks_pending.is_empty();
+        match self.hold_prompt_until {
+            Some(until) if pending && tokio::time::Instant::now() < until => true,
+            _ => {
+                self.hold_prompt_until = None;
+                false
+            }
+        }
+    }
+
     pub fn with_stop(mut self, stop: tokio::sync::oneshot::Receiver<()>) -> Self {
         self.stop = Some(stop);
         self
@@ -5323,20 +6007,73 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                     "{named}. Not paired yet: one more exchange.\n\nSend {who} this block, and only this block:\n\n{block}\nThen read {who} this second code aloud, on the call:\n   {code}"
                 ));
             }
-            Outcome::FactAdded(_project) => {
-                let live: Vec<&Peer> = self
-                    .contacts
+            Outcome::FactAdded(project, any_rule) => {
+                // A contact whose replies about this project go out without asking does not
+                // get this fact that way: it waits until the owner allows it there again.
+                let unasked: Vec<String> = self
+                    .bound
                     .iter()
-                    .filter(|p| p.state != "revoked")
+                    .filter(|(_, j)| *j == project)
+                    .map(|(p, _)| self.who(p))
                     .collect();
-                let next = match live.as_slice() {
-                    [only] => self.who(&only.pairing_id),
-                    _ => "<contact>".to_owned(),
-                };
+                if !unasked.is_empty() {
+                    self.say(format!(
+                        "Saved. A reply that includes this fact waits for your review.\nIt is not among the facts {} gets without asking you: for that, allow it there again.",
+                        unasked.join(", ")
+                    ));
+                    return;
+                }
+                self.say(
+                    "Saved. For now, you'll need to approve any reply that includes this fact.",
+                );
+                // The hint only while no contact has a rule: never a suggestion to change a
+                // permission that exists (golden path, step 4).
+                if !any_rule {
+                    let live: Vec<&Peer> = self
+                        .contacts
+                        .iter()
+                        .filter(|p| p.state != "revoked")
+                        .collect();
+                    let next = match live.as_slice() {
+                        [only] => self.who(&only.pairing_id),
+                        _ => "<contact>".to_owned(),
+                    };
+                    self.say(format!("Next:  allow {next}"));
+                }
+            }
+            Outcome::WithoutAskingOffer(offer, answering) => {
+                self.without_asking_screen(*offer, answering)
+            }
+            Outcome::AllowedWithoutAsking {
+                pairing_id,
+                project,
+                facts,
+            } => {
+                let who = self.who(&pairing_id);
                 self.say(format!(
-                    "Saved. This did not change who can receive answers.\nNext:  allow {next}"
+                    "{who}'s inbox now gets automatic replies about {}, from {} only.",
+                    inert(&project),
+                    if facts == 1 { "this 1 fact".to_owned() } else { format!("these {facts} facts") }
                 ));
             }
+            Outcome::NotBound {
+                pairing_id,
+                project,
+                why,
+                answering,
+            } => {
+                let who = self.who(&pairing_id);
+                self.say(unchanged(
+                    NotAllowed::NotBound(&why),
+                    &who,
+                    &project,
+                    answering,
+                ));
+            }
+            Outcome::BackToReview { project, .. } => self.say(format!(
+                "Replies about {} now wait for your review.",
+                inert(&project)
+            )),
             Outcome::Allowed(rule) => {
                 let who = self.who(&rule.peer);
                 self.say(format!(
@@ -5357,6 +6094,8 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                     let listed = std::mem::take(&mut self.listed);
                     self.list(held);
                     self.listed = listed;
+                } else if std::mem::take(&mut self.quitting) {
+                    self.quit_or_ask(&held);
                 } else if std::mem::take(&mut self.reviewing) {
                     // The oldest waiting reply, shown next in the review's form.
                     // The earliest reply still waiting for a decision, by when it was taken,
@@ -5467,8 +6206,15 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                 }
                 for rule in rules {
                     let decision = serde_json::to_value(rule.decision).unwrap_or_default();
+                    let unasked = match crate::unasked::Binding::of_rule(&rule) {
+                        Some(b) => format!(
+                            ", except replies from the {} fact(s) you allowed without asking",
+                            b.facts.len()
+                        ),
+                        None => String::new(),
+                    };
                     self.say(format!(
-                        "{} / {} / {}: {}{}",
+                        "{} / {} / {}: {}{}{unasked}",
                         rule.peer,
                         rule.request_type,
                         rule.project,
@@ -5540,19 +6286,22 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                 // by the open questions (at most MAX_QUESTIONS); the hard limit below only
                 // guards that, forgetting the oldest kept first (its answer then names the
                 // request ID instead of the text).
-                if let Some((id, text)) = self.asking.take() {
+                if let Some((id, text, minutes)) = self.asking.take() {
+                    self.asks_pending.insert(id.clone());
+                    self.hold_prompt();
                     if self.asked_order.len() >= 64 {
                         if let Some(oldest) = self.asked_order.pop_front() {
                             self.asked_text.remove(&oldest);
                         }
                     }
                     self.asked_order.push_back(id.clone());
-                    self.asked_text.insert(id, text);
+                    self.asked_text.insert(id, (text, minutes));
                 }
             }
             Outcome::Done => self.say("Done."),
             Outcome::Failed(why) => {
                 self.previewing = None;
+                self.quitting = false;
                 self.quiet_done = false;
                 self.asking = None;
                 self.say(format!("Not done: {}", inert(&why)))
@@ -5663,7 +6412,13 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                 "rules",
                 rules
                     .iter()
-                    .map(|r| serde_json::to_value(r).unwrap_or(Value::Null))
+                    .map(|r| {
+                        // The pinned fields only: a binding's fact IDs and digests are not
+                        // listed here.
+                        let mut r = r.clone();
+                        r.without_asking = None;
+                        serde_json::to_value(r).unwrap_or(Value::Null)
+                    })
                     .collect(),
             ),
             Outcome::Peers(peers) => (
@@ -5882,6 +6637,8 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
             Owner(Option<String>),
             Machine(Option<MachineLine>),
             Stop,
+            /// The time the prompt waited for a result line is up.
+            Tick,
         }
         loop {
             // accept or confirm under way: nothing else reads the terminal until its step
@@ -5933,11 +6690,19 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
                 }
                 continue;
             }
-            // The prompt, once for each wait for a command (not inside a question).
-            if self.prompt && !self.prompted && self.waiting.is_none() {
-                self.prompted = write!(self.out, "inbox> ").is_ok() && self.out.flush().is_ok();
+            // The prompt, once for each wait for a command (not inside a question), after the
+            // last command's own result line when that line is on its way.
+            let holding = self.holding_prompt();
+            if self.prompt && !self.prompted.get() && self.waiting.is_none() && !holding {
+                self.prompted
+                    .set(write!(self.out, "{PROMPT}").is_ok() && self.out.flush().is_ok());
             }
             // `next_line` may be dropped and called again without losing input.
+            let hold = if holding {
+                self.hold_prompt_until
+            } else {
+                None
+            };
             let got = {
                 let (lines, machine, stop) = (&mut self.lines, &mut self.machine, &mut self.stop);
                 tokio::select! {
@@ -5949,6 +6714,12 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
                         }
                     } => Got::Stop,
                     line = lines.next_line() => Got::Owner(line.ok().flatten()),
+                    _ = async {
+                        match hold {
+                            Some(until) => tokio::time::sleep_until(until).await,
+                            None => std::future::pending::<()>().await,
+                        }
+                    } => Got::Tick,
                     line = async {
                         match machine.as_mut() {
                             Some(machine) => machine.next_line().await.ok().flatten(),
@@ -5958,6 +6729,10 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
                 }
             };
             match got {
+                Got::Tick => {
+                    self.hold_prompt_until = None;
+                    continue;
+                }
                 Got::Stop => {
                     self.stop = None;
                     return Some(Command::Stop);
@@ -5965,7 +6740,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
                 // The owner's input ended: so does the loop, as before.
                 Got::Owner(None) => return None,
                 Got::Owner(Some(line)) => {
-                    self.prompted = false;
+                    self.prompted.set(false);
                     if let Some(command) = self.read(&line) {
                         self.reply_to_machine = false;
                         return Some(command);
@@ -5984,6 +6759,15 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
     }
 
     fn answer(&mut self, outcome: Outcome) {
+        // A `review` decision that was recorded: nothing is said until it is settled
+        // ([`Terminal::settled`]), which says what became of it.
+        if let Some(key) = self.deciding.take() {
+            if matches!(outcome, Outcome::Decided) {
+                self.reviewed.insert(key);
+                self.hold_prompt();
+                return;
+            }
+        }
         // An answer to a machine-input command goes back to the machine output only.
         self.writing_to_machine = std::mem::take(&mut self.reply_to_machine);
         if self.writing_to_machine && self.machine_json {
@@ -5997,6 +6781,29 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
 
     fn settled(&mut self, key: &ItemKey, released: Released) {
         self.shown.retain(|(shown, _), _| shown != key);
+        // A reply decided by `review`: its outcome in the review's words (golden path,
+        // step 6), when it is one of the two the decision asked for.
+        let decided = self.reviewed.remove(key);
+        if decided {
+            let who = self.who(&key.pairing_id);
+            match released {
+                Released::Sent => return self.say(format!("Sent to {who}.")),
+                Released::Refused => {
+                    return self.say(format!(
+                        "Refused. {who} gets a refusal that does not say why."
+                    ))
+                }
+                _ => {}
+            }
+        }
+        // A reply dropped unsent. The release layer does not say why (its question ran out
+        // of time, or its pairing went), so neither does this line; no request ID.
+        if released == Released::Discarded {
+            let who = self.who(&key.pairing_id);
+            return self.say(format!(
+                "* The reply to {who} was dropped. Nothing was sent."
+            ));
+        }
         self.say(format!(
             "* Reply to request {} from {}: {}.",
             inert(&key.request_id),
@@ -6019,7 +6826,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
         // The question it answers, in the owner's own words (Decision 015, 5).
         self.asked_order.retain(|id| id != &arrival.in_reply_to);
         let question = match self.asked_text.remove(&arrival.in_reply_to) {
-            Some(text) => format!("your question \"{}\"", inert(&text)),
+            Some((text, _)) => format!("your question \"{}\"", inert(&text)),
             None => format!("your question {}", inert(&arrival.in_reply_to)),
         };
         let outcome = task["metadata"][REPLY_EXT]["outcome"]
@@ -6057,10 +6864,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
                 inert(part["text"].as_str().unwrap_or("?"))
             ));
             if let Some(entry) = provenance.get(n) {
-                let field = |name: &str| inert(entry[name].as_str().unwrap_or("?"));
-                let recorded = field("recordedAt");
-                let day = recorded.get(..10).unwrap_or(&recorded).to_owned();
-                self.say(format!("   source {}, recorded {day}", field("source")));
+                self.say(source_line("   ", entry));
             }
         }
         self.say(format!(
@@ -6085,6 +6889,24 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
         }
     }
 
+    /// A question no rule covers (golden path, step 4): who asked and the one command that
+    /// allows them, with no request ID, type or question text. Only for the guided path's
+    /// type: a question of another type gets the line of any other refusal.
+    fn refused_without_rule(&mut self, key: &ItemKey, request_type: &str, project: &str) {
+        if request_type != DEFAULT_TYPE {
+            return self.refused(key, Some((request_type, project)));
+        }
+        let who = self.who(&key.pairing_id);
+        let allow = if project == DEFAULT_PROJECT {
+            format!("allow {who}")
+        } else {
+            format!("allow {who} --project {}", inert(project))
+        };
+        self.say(format!(
+            "* A question from {who} was refused: you have not allowed {who} to get answers.\n  To allow it, with each reply waiting for you:  {allow}"
+        ));
+    }
+
     /// The reason is the agent's own text (a binding check or a bound); it is shown as
     /// inert text all the same, as it comes from the state file.
     fn names(&mut self, peers: &[Peer]) {
@@ -6101,7 +6923,9 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
                     (None, _) => format!("{} (no name yet)", inert(&p.pairing_id)),
                 })
                 .collect();
-            if live.is_empty() {
+            if live.is_empty() && self.setup_hints {
+                self.say(SETUP_CONTACT_HINTS.join("\n"));
+            } else if live.is_empty() {
                 self.say(
                     "No contacts yet. To add one, type:  invite  (or  accept  if you were sent a block)",
                 );
@@ -6111,6 +6935,30 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
         }
         self.contacts = peers.to_vec();
         self.contacts_known = true;
+    }
+
+    /// No content: only that a reply went, and to whom (answering without asking).
+    fn sent_without_asking(&mut self, key: &ItemKey) {
+        self.shown.retain(|(shown, _), _| shown != key);
+        let who = self.who(&key.pairing_id);
+        self.say(format!("* A reply was sent to {who} without asking you."));
+    }
+
+    fn without_asking(&mut self, bound: &[(String, String)]) {
+        self.bound = bound.to_vec();
+    }
+
+    fn may_ask(&mut self, pairing_ids: &[String]) {
+        for pairing_id in pairing_ids {
+            let live = self
+                .contacts
+                .iter()
+                .any(|p| &p.pairing_id == pairing_id && p.state == "active");
+            if live {
+                let who = self.who(pairing_id);
+                self.say(format!("{who} may ask you (each reply waits for you)."));
+            }
+        }
     }
 
     fn joined(&mut self, pairing_id: &str) {
@@ -6169,14 +7017,32 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
         self.say(line);
     }
 
-    fn committed(&mut self, pairing_id: &str, _request_id: &str) {
+    fn committed(&mut self, pairing_id: &str, request_id: &str) {
+        self.asks_pending.remove(request_id);
         let who = self.who(pairing_id);
+        // How long it stays open: its validity as asked (kept with its text, or still
+        // being accepted).
+        let minutes = self
+            .asked_text
+            .get(request_id)
+            .map(|(_, minutes)| *minutes)
+            .or_else(|| {
+                self.asking
+                    .as_ref()
+                    .filter(|(id, ..)| id == request_id)
+                    .map(|(_, _, minutes)| *minutes)
+            });
+        let open = match minutes {
+            Some(minutes) => format!(" It stays open for {}.", minutes_said(minutes)),
+            None => String::new(),
+        };
         self.say(format!(
-            "Asked {who}. No answer yet: {who} may need to approve it, which can take a while.\nThe answer will appear here. You can go on typing."
+            "Asked {who}. No answer yet: {who} may need to approve it.{open} The answer will appear here."
         ));
     }
 
     fn uncertain(&mut self, pairing_id: &str, request_id: &str, why: &str) {
+        self.asks_pending.remove(request_id);
         self.forget_question(request_id);
         self.say(format!(
             "* Request {} to {} is no longer tried, and whether it was sent is not known: {}",
@@ -6186,12 +7052,31 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
         ));
     }
 
-    fn question_closed(&mut self, _pairing_id: &str, request_id: &str) {
-        // Silent: what is kept of the question's text goes with it.
+    fn question_closed(&mut self, pairing_id: &str, request_id: &str, timed_out: bool) {
+        self.asks_pending.remove(request_id);
+        // What is kept of the question goes with it. Its time ran out: said, with its text
+        // if it was kept (golden path, step 5). Gone with its pairing: nothing is said here.
+        let kept = self.asked_text.get(request_id).cloned();
         self.forget_question(request_id);
+        if !timed_out {
+            return;
+        }
+        let who = self.who(pairing_id);
+        let line = match kept {
+            Some((text, minutes)) => format!(
+                "* Your question to {who} \"{}\" got no answer before its time ran out ({}).\n  Ask again if you still need it.",
+                inert(&text),
+                minutes_said(minutes)
+            ),
+            None => format!(
+                "* Your question to {who} got no answer before its time ran out.\n  Ask again if you still need it."
+            ),
+        };
+        self.say(line);
     }
 
     fn unsent(&mut self, pairing_id: &str, request_id: &str, why: &str) {
+        self.asks_pending.remove(request_id);
         self.forget_question(request_id);
         self.say(format!(
             "* Request {} to {} was not sent: {}",
@@ -7515,6 +8400,7 @@ mod tests {
             user_id: "@a:relay.example".into(),
             device_id: "D".into(),
             relay_ca_sha256: sha,
+            account_password_kept: false,
         };
         let good = config(Some(crate::relay::hex(&sha)));
         // Each refusal of the pinned CA carries relay-ca-refused (Decision 005).
@@ -7652,6 +8538,7 @@ mod tests {
             name: None,
             user_id: "@bob:relay.test".into(),
             state: "active",
+            paired_on: None,
         }];
         t.contacts_known = true;
         t
@@ -7708,10 +8595,11 @@ mod tests {
         }
     }
 
-    /// Decision 015, 5: `review` shows the exact reply with what would be sent with each
-    /// statement (source, project, the full time: two times on the same day stay apart),
-    /// and only then asks; `y` sends exactly that revision. With the output failing,
-    /// nothing is armed.
+    /// Decision 015, 5: `review` shows the exact reply with the source of each statement as
+    /// the asker will read it (golden path, step 6: the label and the full time, two times
+    /// on the same day staying apart, or the day alone at midnight UTC; no project), and
+    /// only then asks; `y` sends exactly that revision. With the output failing, nothing is
+    /// armed.
     #[tokio::test]
     async fn review_shows_the_full_provenance_before_it_asks() {
         let mut t = terminal("review\ny\n");
@@ -7722,22 +8610,30 @@ mod tests {
         };
         assert_eq!(key, ItemKey::new("pairing-0001", "req-b1"));
         let mut asked = review();
-        asked.statements = vec![STATEMENT.into(), "Paid on 2030-02-10.".into()];
+        asked.statements = vec![
+            STATEMENT.into(),
+            "Paid on 2030-02-10.".into(),
+            "The seed order is due on 2030-03-01.".into(),
+        ];
         asked.provenance = vec![
             json!({"source": "note:example-003", "project": "example-garden-app",
                    "recordedAt": "2030-02-10T08:00:00Z"}),
             json!({"source": "note:example-004", "project": "example-garden-app",
                    "recordedAt": "2030-02-10T17:30:00Z"}),
+            json!({"source": "order email", "project": "example-garden-app",
+                   "recordedAt": "2029-12-01T00:00:00Z"}),
         ];
         t.answer(Outcome::Review(Box::new(asked)));
         let shown = printed(&t);
         for line in [
-            "   source note:example-003, project example-garden-app, recorded 2030-02-10T08:00:00Z",
-            "   source note:example-004, project example-garden-app, recorded 2030-02-10T17:30:00Z",
+            "   source note:example-003, recorded 2030-02-10T08:00:00Z\n",
+            "   source note:example-004, recorded 2030-02-10T17:30:00Z\n",
+            "   source order email, recorded 2029-12-01\n",
             "[y = send / n = refuse it / Return = keep it waiting]",
         ] {
             assert!(shown.contains(line), "{line:?} not in {shown}");
         }
+        assert!(!shown.contains("project"), "{shown}");
         let Some(Command::Approve { key, revision }) = t.next().await else {
             panic!("{}", printed(&t))
         };
@@ -7760,18 +8656,241 @@ mod tests {
         assert!(b.next().await.is_none());
     }
 
-    /// A sent question that goes unanswered (its deadline, or its pairing) takes the text
-    /// the console kept with it, silently.
-    #[test]
-    fn a_closed_question_leaves_nothing_behind_and_prints_nothing() {
+    /// Golden path, step 6: after `review`'s y the reply's outcome is said as "Sent to
+    /// <who>.", and after n as a refusal that gives no reason; neither "Recorded." nor the
+    /// old settled line is printed for it. `approve` typed directly keeps today's lines.
+    #[tokio::test]
+    async fn review_says_what_became_of_its_decision() {
+        for (typed, released, said) in [
+            ("y", Released::Sent, "Sent to bob."),
+            (
+                "n",
+                Released::Refused,
+                "Refused. bob gets a refusal that does not say why.",
+            ),
+        ] {
+            let input: &'static str = if typed == "y" {
+                "review\ny\n"
+            } else {
+                "review\nn\n"
+            };
+            let mut t = terminal(input);
+            t.contacts[0].name = Some("bob".into());
+            assert!(matches!(t.next().await, Some(Command::Summary)));
+            t.answer(Outcome::Summary(vec![summary("req-b1")]));
+            let Some(Command::Review(_)) = t.next().await else {
+                panic!("{}", printed(&t))
+            };
+            t.answer(Outcome::Review(Box::new(review())));
+            let key = match t.next().await {
+                Some(Command::Approve { key, .. } | Command::Decline { key, .. }) => key,
+                _ => panic!("{}", printed(&t)),
+            };
+            let before = printed(&t).len();
+            t.answer(Outcome::Decided);
+            Console::settled(&mut t, &key, released);
+            let after = printed(&t)[before..].to_owned();
+            assert_eq!(after, format!("{said}\n"), "{typed}");
+        }
+        // `approve` typed directly: as before.
         let mut t = terminal("");
+        t.answer(Outcome::Decided);
+        Console::settled(
+            &mut t,
+            &ItemKey::new("pairing-0001", "req-b1"),
+            Released::Sent,
+        );
+        assert_eq!(
+            printed(&t),
+            "Recorded.\n* Reply to request req-b1 from pairing-0001: sent.\n"
+        );
+    }
+
+    /// Golden path, step 4: after `fact add`, what holds; the hint to allow a contact only
+    /// while no contact has a rule.
+    #[test]
+    fn fact_add_says_what_holds_and_hints_only_without_rules() {
+        let mut t = terminal("");
+        t.contacts[0].name = Some("ana".into());
+        t.answer(Outcome::FactAdded("general".into(), false));
+        assert_eq!(
+            printed(&t),
+            "Saved. For now, you'll need to approve any reply that includes this fact.\nNext:  allow ana\n"
+        );
+        let mut t = terminal("");
+        t.answer(Outcome::FactAdded("general".into(), true));
+        assert_eq!(
+            printed(&t),
+            "Saved. For now, you'll need to approve any reply that includes this fact.\n"
+        );
+    }
+
+    /// When the inbox opens: after the contacts, one line for each that may ask, with each
+    /// reply waiting for the owner. A revoked or unknown pairing gets none.
+    #[test]
+    fn the_opening_says_who_may_ask() {
+        let mut t = Terminal::new(&b""[..], Vec::new());
+        let peer = |id: &str, name: &str, state: &'static str| Peer {
+            pairing_id: id.into(),
+            name: Some(name.into()),
+            user_id: "@synthetic:relay.test".into(),
+            state,
+            paired_on: None,
+        };
+        Console::names(
+            &mut t,
+            &[
+                peer("pairing-0001", "ana", "active"),
+                peer("pairing-0002", "sam", "revoked"),
+                peer("pairing-0003", "bo", "suspended"),
+                peer("pairing-0004", "cy", "awaiting-room"),
+            ],
+        );
+        // Only an active contact may ask now: a suspended one, or one whose room is not
+        // there yet, is not said to.
+        Console::may_ask(
+            &mut t,
+            &[
+                "pairing-0001".into(),
+                "pairing-0002".into(),
+                "pairing-0003".into(),
+                "pairing-0004".into(),
+                "pairing-0009".into(),
+            ],
+        );
+        let shown = String::from_utf8(t.out.clone()).unwrap();
+        assert!(
+            shown.ends_with("\nana may ask you (each reply waits for you).\n"),
+            "{shown}"
+        );
+        assert_eq!(shown.matches("may ask you").count(), 1, "{shown}");
+    }
+
+    /// A notice while the prompt is on the screen starts on a new line and erases
+    /// nothing: no clearing, no redrawn prompt that would look empty while the terminal
+    /// still holds what was typed. Later lines follow plainly; once a command is read, the
+    /// next prompt is the console's own.
+    #[test]
+    fn a_notice_below_the_prompt_erases_nothing() {
+        let on_screen = PromptOnScreen::default();
+        let mut out = Vec::new();
+        assert!(on_screen.write_line(&mut out, "* one"));
+        on_screen.set(true);
+        assert!(on_screen.write_line(&mut out, "* two"));
+        let mut notice = Notice(Vec::new(), on_screen.clone());
+        notice.notify(b"");
+        assert_eq!(String::from_utf8(out.clone()).unwrap(), "* one\n\n* two\n");
+        assert_eq!(
+            String::from_utf8(notice.0.clone()).unwrap(),
+            "* A reply is waiting for you. Type:  review\n"
+        );
+        assert!(on_screen.get(), "the prompt is still the one on the screen");
+        on_screen.set(false);
+        on_screen.set(true);
+        let mut again = Vec::new();
+        assert!(on_screen.write_line(&mut again, "* three"));
+        assert_eq!(String::from_utf8(again.clone()).unwrap(), "\n* three\n");
+        for written in [&out[..], &notice.0[..], &again[..]] {
+            assert!(!written.contains(&0x1b) && !written.contains(&b'\r'));
+        }
+    }
+
+    /// Decision 015, 1: the kept password's record round-trips for its own account and
+    /// relay, and anything else fails closed with stored-password-unusable, never showing
+    /// the password.
+    #[test]
+    fn a_kept_password_is_used_only_for_its_account_and_relay() {
+        let config = Config {
+            relay: "https://relay.example".into(),
+            user_id: "@sam:relay.example".into(),
+            device_id: "AGENTINBOX".into(),
+            relay_ca_sha256: None,
+            account_password_kept: true,
+        };
+        let password = generate_account_password();
+        assert_eq!(password.0.len(), 64);
+        assert!(password.0.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert_ne!(password.0, generate_account_password().0);
+        let record = kept_password_record(&config, &password.0).unwrap();
+        let text: Value = serde_json::from_slice(&record).unwrap();
+        assert_eq!(
+            text,
+            json!({"version": 1, "userId": "@sam:relay.example",
+                   "relayOrigin": "https://relay.example", "password": password.0})
+        );
+        assert_eq!(kept_password(Some(record), &config).unwrap().0, password.0);
+
+        let with = |field: &str, value: Value| {
+            let mut v = text.clone();
+            v[field] = value;
+            Some(serde_json::to_vec(&v).unwrap())
+        };
+        let mut extra = text.clone();
+        extra["more"] = json!(1);
+        for (what, record) in [
+            ("missing", None),
+            ("not JSON", Some(b"synthetic-not-json".to_vec())),
+            ("another version", with("version", json!(2))),
+            (
+                "another account",
+                with("userId", json!("@ana:relay.example")),
+            ),
+            (
+                "another relay",
+                with("relayOrigin", json!("https://other.example")),
+            ),
+            ("empty", with("password", json!(""))),
+            ("unknown field", Some(serde_json::to_vec(&extra).unwrap())),
+        ] {
+            let Err(Failure(why, exit, code)) = kept_password(record, &config) else {
+                panic!("{what}: used");
+            };
+            assert_eq!(
+                (exit, code),
+                (Exit::Secret, "stored-password-unusable"),
+                "{what}"
+            );
+            assert!(why.contains("nothing was sent"), "{what}: {why}");
+            assert!(!why.contains(&password.0), "{what}: {why}");
+        }
+    }
+
+    /// A sent question that goes unanswered takes the text the console kept with it. Gone
+    /// with its pairing, nothing is said; its time ran out, one line says so, with the
+    /// question as data and its validity, or without the question if its text was not kept.
+    #[test]
+    fn a_closed_question_leaves_nothing_behind() {
+        let mut t = terminal("");
+        t.contacts[0].name = Some("sam".into());
         t.asked_text
-            .insert("req-q9".into(), "When is the seed order due?".into());
+            .insert("req-q9".into(), ("When is the seed order due?".into(), 60));
         t.asked_order.push_back("req-q9".into());
-        Console::question_closed(&mut t, "pairing-0001", "req-q9");
+        Console::question_closed(&mut t, "pairing-0001", "req-q9", false);
         assert!(t.asked_text.is_empty());
         assert!(t.asked_order.is_empty());
         assert_eq!(printed(&t), "");
+
+        t.asked_text.insert(
+            "req-q8".into(),
+            ("When is the seed order due?\u{1b}[2J".into(), 60),
+        );
+        t.asked_order.push_back("req-q8".into());
+        Console::question_closed(&mut t, "pairing-0001", "req-q8", true);
+        assert!(t.asked_text.is_empty());
+        assert!(t.asked_order.is_empty());
+        assert_eq!(
+            printed(&t),
+            "* Your question to sam \"When is the seed order due?\\u{1b}[2J\" got no answer before its time ran out (60 minutes).\n  Ask again if you still need it.\n"
+        );
+
+        // Its text not kept (forgotten past the bound): said without it.
+        let mut t = terminal("");
+        t.contacts[0].name = Some("sam".into());
+        Console::question_closed(&mut t, "pairing-0001", "req-q7", true);
+        assert_eq!(
+            printed(&t),
+            "* Your question to sam got no answer before its time ran out.\n  Ask again if you still need it.\n"
+        );
     }
 
     /// `review` takes the earliest reply still waiting for a decision, by when it was taken
@@ -8032,6 +9151,7 @@ mod tests {
             project: "example-garden-app".into(),
             decision: crate::inbox::Decision::NeedsApproval,
             require_reviewed: true,
+            without_asking: None,
         }]));
         assert!(matches!(t.next().await, Some(Command::Peers)));
         t.answer(Outcome::Peers(vec![crate::owner::Peer {
@@ -8039,6 +9159,7 @@ mod tests {
             name: None,
             user_id: "@synthetic-peer-account:relay.example".into(),
             state: "active",
+            paired_on: None,
         }]));
         assert!(matches!(t.next().await, Some(Command::Grants)));
         t.answer(Outcome::Grants(vec![crate::requester::Grant {
@@ -8578,17 +9699,18 @@ mod tests {
             "~/busy",                  // not empty: asked again
             "",                        // the default folder
             "http://example.org:8008", // not loopback: asked again
-            "",                        // the default relay
-            "Alice!",                  // not a name: asked again
-            "taken",                   // taken: is it the inbox's own account?
-            "",                        // no: asked again
+            "",                        // nothing: asked again
+            "http://127.0.0.1:8008",
+            "",       // no relay invitation
+            "Alice!", // not a name: asked again
+            "taken",  // taken: is it the inbox's own account?
+            "",       // no: asked again
             "alice",
             "", // an empty passphrase: asked again
             "one",
             "two", // does not match: asked again
             "synthetic passphrase",
             "synthetic passphrase",
-            "synthetic password",
         ]);
         let mut relay = Relay {
             answers: true,
@@ -8606,15 +9728,63 @@ mod tests {
             answers.get(Secret::StorePassphrase).unwrap(),
             "synthetic passphrase"
         );
+        // Decision 015, 1: a new account's password is never asked; init makes it.
+        let Failure(_, exit, _) = answers.get(Secret::AccountPassword).unwrap_err();
+        assert_eq!(exit, Exit::Secret);
+        assert!(
+            !person.asked.iter().any(|q| q.contains("Password")),
+            "{:?}",
+            person.asked
+        );
+        assert!(person.answers.is_empty(), "{:?}", person.answers);
+        // No relay invitation was typed: a relay that asks for one stops setup, in its words.
+        let Failure(why, exit, code) = answers.get(Secret::RegistrationToken).unwrap_err();
         assert_eq!(
-            answers.get(Secret::AccountPassword).unwrap(),
-            "synthetic password"
+            (why.as_str(), exit, code),
+            (SETUP_NEEDS_INVITATION, Exit::Refused, "registration-closed")
+        );
+        assert_eq!(
+            SETUP_NEEDS_INVITATION,
+            "This relay needs a relay invitation. Ask its operator for one, then run setup again."
+        );
+        // The golden path's order and words (step 2): the folder, the two lines on the relay,
+        // its address, the relay invitation before the name, then the passphrase twice.
+        let order: Vec<&str> = person
+            .asked
+            .iter()
+            .map(String::as_str)
+            .filter(|q| !q.starts_with("Where should") && !q.starts_with("That name is taken"))
+            .collect();
+        let mut expected = vec!["Relay address: "; 3];
+        expected.extend([
+            "Relay invitation (not shown as you paste it; press Return if you were given none): ",
+            "Your name on the relay: ",
+            "Your name on the relay: ",
+            "Your name on the relay: ",
+            "A passphrase for your inbox (not shown; you will need it each time you open your inbox): ",
+            "A passphrase for your inbox (not shown; you will need it each time you open your inbox): ",
+            "Again, to check: ",
+            "A passphrase for your inbox (not shown; you will need it each time you open your inbox): ",
+            "Again, to check: ",
+        ]);
+        assert_eq!(order, expected);
+        assert_eq!(
+            &person.said[2..4],
+            [
+                "Your relay is the service that carries your sealed messages. Its operator gave you",
+                "the relay's address and, for most relays, a relay invitation that works once.",
+            ]
+        );
+        assert!(
+            person.said.iter().any(|l| l == "A relay answered."),
+            "{:?}",
+            person.said
         );
         for reason in [
             "That folder cannot be checked",
             "That folder is not empty",
             "not a relay address this inbox can use",
-            "A relay answered",
+            "Type the address you were given, like https://relay.example.org.",
             "Use 1 to 64 lowercase letters",
             "Then choose another name.",
             "It cannot be empty",
@@ -8672,7 +9842,14 @@ mod tests {
         assert_eq!(std::fs::read(inbox.join("config.json")).unwrap(), b"{}");
 
         // A relay that never answers: five tries, then stopped.
-        let mut person = Person::new(&["", "", "", "", "", ""]);
+        let mut person = Person::new(&[
+            "",
+            "http://127.0.0.1:8008",
+            "http://127.0.0.1:8008",
+            "http://127.0.0.1:8008",
+            "http://127.0.0.1:8008",
+            "http://127.0.0.1:8008",
+        ]);
         let mut silent = Relay {
             answers: false,
             refuses: false,
@@ -8687,7 +9864,14 @@ mod tests {
         assert!(person.said.iter().any(|l| l.contains("No relay answered")));
 
         // A relay that refuses this address (Decision 009, 2c): said as such.
-        let mut person = Person::new(&["", "", "", "", "", ""]);
+        let mut person = Person::new(&[
+            "",
+            "http://127.0.0.1:8008",
+            "http://127.0.0.1:8008",
+            "http://127.0.0.1:8008",
+            "http://127.0.0.1:8008",
+            "http://127.0.0.1:8008",
+        ]);
         let mut refusing = Relay {
             answers: false,
             refuses: true,
@@ -8721,7 +9905,7 @@ mod tests {
     #[tokio::test]
     async fn setup_says_when_a_name_could_not_be_checked() {
         let home = setup_home("unknown");
-        let mut person = Person::new(&["", "", "carol", "p", "p", "w"]);
+        let mut person = Person::new(&["", "http://127.0.0.1:8008", "", "carol", "p", "p"]);
         let mut relay = Relay {
             answers: true,
             refuses: false,
@@ -8752,7 +9936,8 @@ mod tests {
         // the yes, the account's full ID is asked for until it is one, and of that name.
         let mut person = Person::new(&[
             "",
-            "",
+            "http://127.0.0.1:8008",
+            "synthetic-invitation", // kept, and never sent: the account exists
             "carol",
             "n",
             "carol",
@@ -8780,6 +9965,8 @@ mod tests {
             answers.existing_account.as_deref(),
             Some("@carol:relay.test")
         );
+        // The relay invitation is kept in memory, for a registration that never comes.
+        assert_eq!(answers.invitation.as_deref(), Some("synthetic-invitation"));
         assert_eq!(
             person
                 .asked
@@ -8852,7 +10039,8 @@ mod tests {
             user: "carol".into(),
             existing_account: None,
             passphrase: "p".into(),
-            password: "w".into(),
+            password: None,
+            invitation: None,
         };
         let e = init_fresh(
             &dir,
@@ -8943,6 +10131,419 @@ mod tests {
         assert!(terminal.waiting.is_none());
     }
 
+    /// Answering without asking (Decision 015, after the path), at the terminal: the screen
+    /// lists every fact of the offer in full with the count line, and only `y` gives the
+    /// yes; an unknown or unnamed contact is refused; with no eligible fact nothing is
+    /// asked; going back asks its own question; a reply sent this way is one line with no
+    /// content.
+    /// With some replies already going out without asking, the screen and every choice
+    /// that changes nothing say so, instead of saying each reply waits.
+    /// In a project other than general, the screen's way back names that project, and
+    /// following it goes back to review for that project only, not for general.
+    #[tokio::test]
+    async fn the_way_back_names_its_project() {
+        let facts = crate::inbox::MemoryFacts::new(vec![crate::inbox::ValidFact::new(
+            crate::inbox::Fact {
+                id: "fact-0001".into(),
+                project: "garden".into(),
+                answers: vec!["fact.lookup".into()],
+                statement: "The greenhouse opens at 08:00.".into(),
+                provenance: crate::inbox::Provenance {
+                    source: "site notice".into(),
+                    recorded_at: OffsetDateTime::parse("2029-12-01T00:00:00Z", &Rfc3339).unwrap(),
+                },
+                synonyms: Vec::new(),
+                reviewed: true,
+            },
+        )
+        .unwrap()]);
+        let offer =
+            crate::unasked::Offer::of("pairing-0001", DEFAULT_TYPE, "garden", &facts).unwrap();
+        let input =
+            "allow ana --without-asking --project garden\n\nallow ana --project garden\ny\n";
+        let out = Shared::default();
+        let mut t = Terminal::new(tokio::io::BufReader::new(input.as_bytes()), out.clone());
+        t.contacts = vec![Peer {
+            pairing_id: "pairing-0001".into(),
+            name: Some("ana".into()),
+            user_id: "@ana:relay.test".into(),
+            state: "active",
+            paired_on: Some("2026-12-11".into()),
+        }];
+        t.contacts_known = true;
+        match t.next().await {
+            Some(Command::OfferWithoutAsking { project, .. }) => assert_eq!(project, "garden"),
+            _ => panic!("not an offer"),
+        }
+        t.answer(Outcome::WithoutAskingOffer(
+            Box::new(offer),
+            crate::owner::Answering::ReviewFirst,
+        ));
+        let text = out.text();
+        assert!(
+            text.contains("To go back to reviewing each reply:  allow ana --project garden"),
+            "{text}"
+        );
+        // Bound in garden only: following the line asks to go back for garden, and the
+        // command it gives names garden.
+        Console::without_asking(&mut t, &[("pairing-0001".into(), "garden".into())]);
+        match t.next().await {
+            Some(Command::BackToReview { project, .. }) => assert_eq!(project, "garden"),
+            other => panic!("not back to review: {:?}", other.is_some()),
+        }
+        assert!(out
+            .text()
+            .contains("Switch ana's inbox back to review-first for garden? [y/N]"));
+    }
+
+    #[tokio::test]
+    async fn declining_says_what_still_goes_out_without_asking() {
+        let facts = crate::inbox::MemoryFacts::new(vec![crate::inbox::ValidFact::new(
+            crate::inbox::Fact {
+                id: "fact-0001".into(),
+                project: "general".into(),
+                answers: vec!["fact.lookup".into()],
+                statement: "The seed order is due on 2030-03-01.".into(),
+                provenance: crate::inbox::Provenance {
+                    source: "order email".into(),
+                    recorded_at: OffsetDateTime::parse("2029-12-01T00:00:00Z", &Rfc3339).unwrap(),
+                },
+                synonyms: Vec::new(),
+                reviewed: true,
+            },
+        )
+        .unwrap()]);
+        let offer =
+            crate::unasked::Offer::of("pairing-0001", DEFAULT_TYPE, "general", &facts).unwrap();
+        let empty = crate::unasked::Offer::of(
+            "pairing-0001",
+            DEFAULT_TYPE,
+            "general",
+            &crate::inbox::MemoryFacts::default(),
+        )
+        .unwrap();
+        let input = "allow ana --without-asking\n\nallow ana --without-asking\n";
+        let out = Shared::default();
+        let mut t = Terminal::new(tokio::io::BufReader::new(input.as_bytes()), out.clone());
+        t.contacts = vec![Peer {
+            pairing_id: "pairing-0001".into(),
+            name: Some("ana".into()),
+            user_id: "@ana:relay.test".into(),
+            state: "active",
+            paired_on: Some("2026-12-11".into()),
+        }];
+        t.contacts_known = true;
+        let still = "Some replies to ana can still go out without asking you. Type  rules  to see which permissions are in force.";
+        assert!(matches!(
+            t.next().await,
+            Some(Command::OfferWithoutAsking { .. })
+        ));
+        t.answer(Outcome::WithoutAskingOffer(
+            Box::new(offer.clone()),
+            crate::owner::Answering::SomeWithoutAsking,
+        ));
+        assert!(matches!(
+            t.next().await,
+            Some(Command::OfferWithoutAsking { .. })
+        ));
+        let text = out.text();
+        assert!(
+            text.contains("Press Return to leave permissions unchanged:"),
+            "{text}"
+        );
+        assert!(
+            !text.contains("Press Return to keep reviewing each reply:"),
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!(
+                "Nothing was allowed, and nothing changed. {still}"
+            )),
+            "{text}"
+        );
+        t.answer(Outcome::WithoutAskingOffer(
+            Box::new(empty),
+            crate::owner::Answering::SomeWithoutAsking,
+        ));
+        t.answer(Outcome::NotBound {
+            pairing_id: "pairing-0001".into(),
+            project: "general".into(),
+            why: "what was shown has changed".into(),
+            answering: crate::owner::Answering::SomeWithoutAsking,
+        });
+        let text = out.text();
+        assert!(
+            text.contains(&format!(
+                "There is no checked fact about general that ana's inbox could receive, so nothing was changed. {still}"
+            )),
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!(
+                "Nothing was allowed: what was shown has changed. {still}"
+            )),
+            "{text}"
+        );
+        assert!(!text.contains("still waits for you"), "{text}");
+
+        // A contact with no rule: its questions are refused, and the line says so.
+        let input = "allow ana --without-asking\n\n";
+        let out = Shared::default();
+        let mut t = Terminal::new(tokio::io::BufReader::new(input.as_bytes()), out.clone());
+        t.contacts = vec![Peer {
+            pairing_id: "pairing-0001".into(),
+            name: Some("ana".into()),
+            user_id: "@ana:relay.test".into(),
+            state: "active",
+            paired_on: Some("2026-12-11".into()),
+        }];
+        t.contacts_known = true;
+        assert!(matches!(
+            t.next().await,
+            Some(Command::OfferWithoutAsking { .. })
+        ));
+        t.answer(Outcome::WithoutAskingOffer(
+            Box::new(offer),
+            crate::owner::Answering::Not,
+        ));
+        assert!(t.next().await.is_none());
+        let text = out.text();
+        assert!(
+            text.contains("Press Return to leave permissions unchanged:"),
+            "{text}"
+        );
+        assert!(
+            text.contains("Nothing was allowed. ana still gets no answers from you. To let ana ask, with each reply waiting for you:  allow ana"),
+            "{text}"
+        );
+        // In another project, the hint allows that project, not the default one.
+        assert_eq!(
+            unchanged(
+                NotAllowed::Declined,
+                "ana",
+                "garden",
+                crate::owner::Answering::Not
+            ),
+            "Nothing was allowed. ana still gets no answers from you. To let ana ask, with each reply waiting for you:  allow ana --project garden"
+        );
+    }
+
+    #[tokio::test]
+    async fn answering_without_asking_at_the_terminal() {
+        let fact = |id: &str, statement: &str, source: &str, recorded: &str| {
+            crate::inbox::ValidFact::new(crate::inbox::Fact {
+                id: id.into(),
+                project: "general".into(),
+                answers: vec!["fact.lookup".into()],
+                statement: statement.into(),
+                provenance: crate::inbox::Provenance {
+                    source: source.into(),
+                    recorded_at: OffsetDateTime::parse(recorded, &Rfc3339).unwrap(),
+                },
+                synonyms: Vec::new(),
+                reviewed: true,
+            })
+            .unwrap()
+        };
+        let facts = crate::inbox::MemoryFacts::new(vec![
+            fact(
+                "fact-0001",
+                "The seed order is due on 2030-03-01.",
+                "order email",
+                "2029-12-01T00:00:00Z",
+            ),
+            fact(
+                "fact-0002",
+                "The greenhouse opens at 08:00.",
+                "site notice",
+                "2029-12-02T09:30:00+01:00",
+            ),
+        ]);
+        let offer =
+            crate::unasked::Offer::of("pairing-0001", DEFAULT_TYPE, "general", &facts).unwrap();
+        let empty = crate::unasked::Offer::of(
+            "pairing-0001",
+            DEFAULT_TYPE,
+            "general",
+            &crate::inbox::MemoryFacts::default(),
+        )
+        .unwrap();
+        let input = concat!(
+            "allow carol --without-asking\n",
+            "allow pairing-0002 --without-asking\n",
+            "allow ana --without-asking\n",
+            "\n",
+            "allow ana --without-asking\n",
+            "n\n",
+            "allow ana --without-asking\n",
+            "y\n",
+            "allow ana\n",
+            "\n",
+            "allow ana\n",
+            "y\n",
+            "allow ana --without-asking\n",
+        );
+        let out = Shared::default();
+        let mut t = Terminal::new(tokio::io::BufReader::new(input.as_bytes()), out.clone());
+        t.contacts = vec![
+            Peer {
+                pairing_id: "pairing-0001".into(),
+                name: Some("ana".into()),
+                user_id: "@ana:relay.test".into(),
+                state: "active",
+                paired_on: Some("2026-12-11".into()),
+            },
+            Peer {
+                pairing_id: "pairing-0002".into(),
+                name: None,
+                user_id: "@bo:relay.test".into(),
+                state: "active",
+                paired_on: None,
+            },
+        ];
+        t.contacts_known = true;
+        let screen = [
+            "Let ana's inbox receive automatic replies about general?",
+            "ana is your name for the contact you paired on 2026-12-11.",
+            "",
+            "These are the only facts it could receive, each with the source details shown:",
+            "   1. The seed order is due on 2030-03-01.",
+            "      source order email, recorded 2029-12-01",
+            "   2. The greenhouse opens at 08:00.",
+            "      source site notice, recorded 2029-12-02T08:30:00Z",
+            "That is all of it: 2 facts.",
+            "",
+            "Replies with these facts can go out without asking you again, as often as ana asks.",
+            "Only these facts, as shown. A fact you add or change later waits for you, as now, until you",
+            "allow it here again.",
+            "To go back to reviewing each reply:  allow ana",
+            "",
+            "Type y to allow automatic replies for these facts.",
+            "Press Return to keep reviewing each reply:",
+        ]
+        .join("\n");
+
+        // Unknown, then unnamed: refused, and nothing is asked of the owner loop.
+        let offered = |c: Option<Command>| match c {
+            Some(Command::OfferWithoutAsking {
+                pairing_id,
+                request_type,
+                project,
+            }) => {
+                assert_eq!(
+                    (pairing_id.as_str(), request_type.as_str(), project.as_str()),
+                    ("pairing-0001", DEFAULT_TYPE, "general")
+                );
+            }
+            _ => panic!("not an offer"),
+        };
+        offered(t.next().await);
+        let text = out.text();
+        assert!(
+            text.contains("No contact is called carol (peers lists them). Nothing was allowed."),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "Give this contact a name first:  rename pairing-0002 <name>. Nothing was allowed."
+            ),
+            "{text}"
+        );
+        // The screen, in full; Return keeps review-first.
+        t.answer(Outcome::WithoutAskingOffer(
+            Box::new(offer.clone()),
+            crate::owner::Answering::ReviewFirst,
+        ));
+        assert!(out.text().contains(&screen), "{}", out.text());
+        offered(t.next().await);
+        assert!(
+            out.text()
+                .contains("Nothing was allowed. Each reply to ana still waits for you."),
+            "{}",
+            out.text()
+        );
+        // n, too.
+        t.answer(Outcome::WithoutAskingOffer(
+            Box::new(offer.clone()),
+            crate::owner::Answering::ReviewFirst,
+        ));
+        offered(t.next().await);
+        assert_eq!(
+            out.text()
+                .matches("Nothing was allowed. Each reply to ana still waits for you.")
+                .count(),
+            2
+        );
+        // y binds exactly the offer shown.
+        t.answer(Outcome::WithoutAskingOffer(
+            Box::new(offer.clone()),
+            crate::owner::Answering::ReviewFirst,
+        ));
+        match t.next().await {
+            Some(Command::AllowWithoutAsking(bound)) => assert_eq!(*bound, offer),
+            _ => panic!("no yes"),
+        }
+        t.answer(Outcome::AllowedWithoutAsking {
+            pairing_id: "pairing-0001".into(),
+            project: "general".into(),
+            facts: 2,
+        });
+        assert!(out.text().contains(
+            "ana's inbox now gets automatic replies about general, from these 2 facts only."
+        ));
+        t.without_asking(&[("pairing-0001".into(), "general".into())]);
+        // A reply sent this way: one line, no content.
+        t.sent_without_asking(&ItemKey::new("pairing-0001", "req-synthetic"));
+        assert!(out
+            .text()
+            .ends_with("* A reply was sent to ana without asking you.\n"));
+        // Going back asks its own question; Return changes nothing, y switches back.
+        match t.next().await {
+            Some(Command::BackToReview {
+                pairing_id,
+                project,
+                ..
+            }) => assert_eq!(
+                (pairing_id.as_str(), project.as_str()),
+                ("pairing-0001", "general")
+            ),
+            _ => panic!("not back to review"),
+        }
+        let text = out.text();
+        assert_eq!(
+            text.matches("Switch ana's inbox back to review-first for general? [y/N]")
+                .count(),
+            2,
+            "{text}"
+        );
+        assert!(text.contains(
+            "Nothing was changed. Replies to ana about general still go out without asking you."
+        ));
+        assert!(
+            !text.contains("Let ana receive answers from your facts?"),
+            "{text}"
+        );
+        t.answer(Outcome::BackToReview {
+            pairing_id: "pairing-0001".into(),
+            project: "general".into(),
+        });
+        assert!(out
+            .text()
+            .ends_with("Replies about general now wait for your review.\n"));
+        t.without_asking(&[]);
+        // With no eligible fact: said, and nothing is asked.
+        offered(t.next().await);
+        t.answer(Outcome::WithoutAskingOffer(
+            Box::new(empty),
+            crate::owner::Answering::ReviewFirst,
+        ));
+        assert!(out.text().ends_with(
+            "There is no checked fact about general that ana's inbox could receive, so nothing was changed. Each reply to ana still waits for you.\n"
+        ));
+        assert!(t.waiting.is_none());
+        assert!(t.next().await.is_none());
+    }
+
     /// Decision 015, 4: `allow` and `fact add` arm their yes only after their question (or
     /// preview) was written in full: with the owner's output failing, a later `y` makes
     /// neither a rule nor a fact.
@@ -8966,22 +10567,282 @@ mod tests {
             name: Some("bob".into()),
             user_id: "@bob:relay.test".into(),
             state: "active",
+            paired_on: None,
         }];
         t.contacts_known = true;
         assert!(t.next().await.is_none(), "an action was issued");
     }
 
+    /// A terminal whose one contact, pairing-0001, the owner calls `name`.
+    fn named(input: &'static str, name: &str) -> Terminal<&'static [u8], Vec<u8>> {
+        let mut t = terminal(input);
+        t.contacts[0].name = Some(name.into());
+        t
+    }
+
+    /// Golden path, step 4: `fact add`'s preview names no project for the default one,
+    /// and names any other.
+    #[tokio::test]
+    async fn fact_add_names_only_a_project_that_is_not_the_default() {
+        for (command, first) in [
+            ("fact add", "This is what an answer would send:\n"),
+            (
+                "fact add --project garden-app",
+                "This is what an answer would send, about the project garden-app:\n",
+            ),
+        ] {
+            let input = format!(
+                "{command}\nThe seed order is due on 2030-03-01.\norder email\n2029-12-01\ny\n"
+            );
+            let mut t = terminal(Box::leak(input.into_boxed_str()));
+            assert!(t.next().await.is_none());
+            let preview = format!(
+                "{first}   The seed order is due on 2030-03-01.\n   source order email, recorded 2029-12-01\nSave this fact? [y/N]\n"
+            );
+            assert!(printed(&t).ends_with(&preview), "{}", printed(&t));
+        }
+    }
+
+    /// Golden path, step 5: once the question is committed, one line says who was asked,
+    /// that they may need to approve it, how long it stays open (its own validity), and
+    /// where the answer will appear.
+    #[tokio::test]
+    async fn the_asked_line_says_how_long_the_question_stays_open() {
+        for (line, minutes) in [
+            ("ask sam When is the seed order due?\n", "60 minutes"),
+            (
+                "ask sam --minutes 5 When is the seed order due?\n",
+                "5 minutes",
+            ),
+            (
+                "ask sam --minutes 1 When is the seed order due?\n",
+                "1 minute",
+            ),
+        ] {
+            let mut t = named(line, "sam");
+            let Some(Command::Ask { message, .. }) = t.next().await else {
+                panic!("{line}: {}", printed(&t))
+            };
+            t.answer(Outcome::Done);
+            let id = message["messageId"].as_str().unwrap().to_owned();
+            Console::committed(&mut t, "pairing-0001", &id);
+            assert_eq!(
+                printed(&t),
+                format!("Asked sam. No answer yet: sam may need to approve it. It stays open for {minutes}. The answer will appear here.\n")
+            );
+            // It closes unanswered: said with the question and the same validity.
+            Console::question_closed(&mut t, "pairing-0001", &id, true);
+            assert!(
+                printed(&t).ends_with(&format!(
+                    "* Your question to sam \"When is the seed order due?\" got no answer before its time ran out ({minutes}).\n  Ask again if you still need it.\n"
+                )),
+                "{}",
+                printed(&t)
+            );
+        }
+    }
+
+    /// Golden path, step 6: a reply that no fact matches is said as such in `review`.
+    /// A command's own result comes before the next prompt: after a review decision, the
+    /// prompt waits for "Sent to ana." (at most 2 seconds), so the window never shows an
+    /// empty prompt with the result printed under it.
+    #[tokio::test(start_paused = true)]
+    async fn a_commands_own_result_comes_before_the_prompt() {
+        let key = ItemKey::new("pairing-0001", "req-0001");
+        let out = Shared::default();
+        let mut t = Terminal::new(
+            tokio::io::BufReader::new(&b"peers\npeers\n"[..]),
+            out.clone(),
+        );
+        t.prompt = true;
+        t.contacts = vec![Peer {
+            pairing_id: "pairing-0001".into(),
+            name: Some("ana".into()),
+            user_id: "@ana:relay.test".into(),
+            state: "active",
+            paired_on: None,
+        }];
+        t.contacts_known = true;
+        t.deciding = Some(key.clone());
+        t.answer(Outcome::Decided);
+        assert!(t.next().await.is_some());
+        assert!(!out.text().contains("inbox> "), "{}", out.text());
+        t.settled(&key, Released::Sent);
+        assert!(t.next().await.is_some());
+        assert_eq!(out.text(), "Sent to ana.\ninbox> ");
+
+        // A result that does not come within 2 seconds does not keep the prompt away.
+        let (input, _keep) = tokio::io::duplex(64);
+        let out = Shared::default();
+        let mut t = Terminal::new(tokio::io::BufReader::new(input), out.clone());
+        t.prompt = true;
+        t.deciding = Some(key.clone());
+        t.answer(Outcome::Decided);
+        let waited = tokio::time::timeout(std::time::Duration::from_secs(3), t.next()).await;
+        assert!(waited.is_err(), "no command was typed");
+        assert_eq!(out.text(), "inbox> ");
+    }
+
+    /// A reply dropped unsent is said in plain words, with no request ID, and no reason
+    /// the release layer did not give.
+    #[test]
+    fn a_dropped_reply_says_so_in_plain_words() {
+        let key = ItemKey::new("pairing-0001", "req-0001");
+        let mut t = Terminal::new(&b""[..], Vec::new());
+        t.contacts = vec![Peer {
+            pairing_id: "pairing-0001".into(),
+            name: Some("ana".into()),
+            user_id: "@ana:relay.test".into(),
+            state: "active",
+            paired_on: None,
+        }];
+        t.contacts_known = true;
+        t.settled(&key, Released::Discarded);
+        t.reviewed.insert(key.clone());
+        t.settled(&key, Released::Discarded);
+        assert_eq!(
+            String::from_utf8(t.out.clone()).unwrap(),
+            "* The reply to ana was dropped. Nothing was sent.\n\
+             * The reply to ana was dropped. Nothing was sent.\n"
+        );
+    }
+
+    #[test]
+    fn review_says_when_no_fact_matches() {
+        let mut t = named("", "ana");
+        t.reviewing = true;
+        let mut empty = review();
+        empty.statements.clear();
+        empty.provenance.clear();
+        t.answer(Outcome::Review(Box::new(empty)));
+        let shown = printed(&t);
+        assert!(
+            shown.contains("The exact reply that would be sent, revision 7:\n   (No fact of yours matches this question. The reply would say only that.)\n"),
+            "{shown}"
+        );
+        assert!(!shown.contains("no statements"), "{shown}");
+    }
+
+    /// A question no rule covers: one line with who asked and the command that allows
+    /// them, the project only when it is not the default; no request ID, type or text.
+    /// A question of another type keeps the refusal line of any other.
+    #[test]
+    fn a_question_without_a_rule_says_how_to_allow_it() {
+        let key = ItemKey::new("pairing-0001", "req-synthetic1");
+        let mut t = named("", "ana");
+        Console::refused_without_rule(&mut t, &key, DEFAULT_TYPE, DEFAULT_PROJECT);
+        Console::refused_without_rule(&mut t, &key, DEFAULT_TYPE, "garden-app");
+        Console::refused_without_rule(&mut t, &key, "billing.question", DEFAULT_PROJECT);
+        assert_eq!(
+            printed(&t),
+            "* A question from ana was refused: you have not allowed ana to get answers.\n  To allow it, with each reply waiting for you:  allow ana\n\
+             * A question from ana was refused: you have not allowed ana to get answers.\n  To allow it, with each reply waiting for you:  allow ana --project garden-app\n\
+             * Reply to request req-synthetic1 from ana: billing.question / general, refused (the peer gets the uniform refusal).\n"
+        );
+    }
+
+    /// `quit` with a reply waiting for review asks first: Return stays, `y` quits. With
+    /// none waiting (or only decided ones), it quits at once.
+    #[tokio::test]
+    async fn quit_asks_first_while_a_reply_waits() {
+        let question = "A reply to ana is waiting and will be dropped; ana will not be told.\n  Review it first, or quit anyway? [y = quit / Return = stay]\n";
+        let mut t = named("quit\n\nquit\ny\n", "ana");
+        assert!(matches!(t.next().await, Some(Command::Summary)));
+        t.answer(Outcome::Summary(vec![summary("req-w1")]));
+        assert_eq!(printed(&t), question);
+        // Return stays: the next command is read, and asks again.
+        assert!(matches!(t.next().await, Some(Command::Summary)));
+        t.answer(Outcome::Summary(vec![summary("req-w1")]));
+        assert_eq!(printed(&t), format!("{question}{question}"));
+        assert!(matches!(t.next().await, Some(Command::Stop)));
+
+        // Nothing waiting, or only a reply already decided: closed at once.
+        let mut t = named("quit\n", "ana");
+        assert!(matches!(t.next().await, Some(Command::Summary)));
+        let mut decided = summary("req-w2");
+        decided.decided = true;
+        t.answer(Outcome::Summary(vec![decided]));
+        assert!(matches!(t.next().await, Some(Command::Stop)));
+        assert_eq!(printed(&t), "");
+
+        // Several: counted, and each contact named once.
+        let mut t = named("quit\nn\n", "ana");
+        t.contacts.push(Peer {
+            pairing_id: "pairing-0002".into(),
+            name: Some("sam".into()),
+            user_id: "@sam:relay.test".into(),
+            state: "active",
+            paired_on: None,
+        });
+        assert!(matches!(t.next().await, Some(Command::Summary)));
+        let mut other = summary("req-w5");
+        other.key = ItemKey::new("pairing-0002", "req-w5");
+        t.answer(Outcome::Summary(vec![
+            summary("req-w3"),
+            summary("req-w4"),
+            other,
+        ]));
+        assert_eq!(
+            printed(&t),
+            "3 replies, to ana and sam, are waiting and will be dropped; they will not be told.\n  Review them first, or quit anyway? [y = quit / Return = stay]\n"
+        );
+        // Anything but y stays.
+        assert!(t.next().await.is_none());
+        let mut t = named("quit\n", "ana");
+        assert!(matches!(t.next().await, Some(Command::Summary)));
+        t.answer(Outcome::Summary(vec![summary("req-w6"), summary("req-w7")]));
+        assert_eq!(
+            printed(&t),
+            "2 replies to ana are waiting and will be dropped; ana will not be told.\n  Review them first, or quit anyway? [y = quit / Return = stay]\n"
+        );
+    }
+
+    /// Golden path, step 2: the session `setup` opens, with no contact yet, gives setup's
+    /// hints after a blank line; any other opening gives the contacts line.
+    #[test]
+    fn setup_opens_with_the_contact_hints() {
+        let mut t = terminal("").with_setup_hints();
+        t.contacts_known = false;
+        Console::names(&mut t, &[]);
+        assert_eq!(
+            printed(&t),
+            "\nTo add a contact:\n  if you are the one inviting, type   invite\n  if you were sent a block, type      accept\n"
+        );
+        let mut t = terminal("");
+        t.contacts_known = false;
+        Console::names(&mut t, &[]);
+        assert_eq!(
+            printed(&t),
+            "No contacts yet. To add one, type:  invite  (or  accept  if you were sent a block)\n"
+        );
+    }
+
     /// Decision 015, 2: setup's secrets reach the session once each; a second request,
-    /// or an invitation, fails closed, and nothing is asked again.
+    /// or an invitation, fails closed, and nothing is asked again. A new account's
+    /// password is not among them (Decision 015, 1): asking for it fails closed.
     #[test]
     fn session_secrets_are_given_once() {
-        let answers = SetupAnswers {
+        let new_account = SetupAnswers {
             dir: PathBuf::from("/synthetic/inbox"),
             relay: "http://127.0.0.1:1".into(),
             user: "sam".into(),
             existing_account: None,
             passphrase: "synthetic passphrase".into(),
-            password: "synthetic-password".into(),
+            password: None,
+            invitation: None,
+        };
+        let mut secrets = new_account.into_session_secrets();
+        let Failure(_, exit, _) = secrets.get(Secret::AccountPassword).unwrap_err();
+        assert_eq!(exit, Exit::Secret);
+        let answers = SetupAnswers {
+            dir: PathBuf::from("/synthetic/inbox"),
+            relay: "http://127.0.0.1:1".into(),
+            user: "sam".into(),
+            existing_account: Some("@sam:relay.test".into()),
+            passphrase: "synthetic passphrase".into(),
+            password: Some("synthetic-password".into()),
+            // Kept for registration only: never given to the session.
+            invitation: Some("synthetic-invitation".into()),
         };
         let mut secrets = answers.into_session_secrets();
         assert_eq!(
@@ -9701,7 +11562,8 @@ mod tests {
         }
     }
 
-    /// An arriving reply is shown with its statements and where each comes from.
+    /// An arriving reply is shown with its statements and where each comes from: the day
+    /// alone at midnight UTC, the full time otherwise (as `review` shows it).
     #[tokio::test]
     async fn an_arriving_reply_is_shown_with_its_provenance() {
         let mut t = terminal("");
@@ -9723,7 +11585,7 @@ mod tests {
         // A question this terminal has no words for is named by its ID.
         assert!(
             out.contains(
-                "* pairing-0001 answered your question req-q1:\n   Seed order is due on 2030-03-01.\n   source note:example-001, recorded 2030-02-10\n  This is pairing-0001's data. Agent Inbox has not checked it.\n"
+                "* pairing-0001 answered your question req-q1:\n   Seed order is due on 2030-03-01.\n   source note:example-001, recorded 2030-02-10T09:00:00Z\n  This is pairing-0001's data. Agent Inbox has not checked it.\n"
             ),
             "{out}"
         );
@@ -10045,6 +11907,7 @@ approve 1
             name: None,
             user_id: "@x\u{1b}[2J:relay.test".into(),
             state: "active",
+            paired_on: None,
         }]));
         t.answer(Outcome::Failed("bad\u{1b}]0;x\u{7}".into()));
         let out = printed(&t);
@@ -11026,6 +12889,93 @@ approve 1
         }
     }
 
+    /// Golden path, step 2: `setup` asks for the relay invitation before the name and keeps
+    /// it in memory. A relay whose registration asks for one gets it once; a relay that
+    /// asks when none was typed stops setup in setup's own words, with nothing sent that
+    /// carries an invitation; an open relay never gets the one that was typed.
+    #[tokio::test]
+    async fn setup_sends_its_relay_invitation_only_when_the_relay_asks() {
+        let answers = |invitation: Option<&str>| SetupAnswers {
+            dir: PathBuf::from("/synthetic/inbox"),
+            relay: "http://127.0.0.1:1".into(),
+            user: "alice".into(),
+            existing_account: None,
+            passphrase: "synthetic passphrase".into(),
+            password: None,
+            invitation: invitation.map(str::to_owned),
+        };
+        let challenge =
+            || json!({ "flows": [{ "stages": [TOKEN_STAGE] }], "session": SYNTHETIC_SESSION });
+        let made = || {
+            (
+                200,
+                json!({ "user_id": "@alice:relay.test", "access_token": "t", "device_id": "DEV" }),
+            )
+        };
+        // None typed, and the relay asks: setup's refusal, nothing more sent.
+        let (url, seen) = scripted_relay(vec![
+            (401, challenge()),
+            (200, json!({ "available": true })),
+        ]);
+        let relay = HttpTransport::new(&url, "").unwrap();
+        let got =
+            register_account(&relay, "alice", "synthetic-pw", "DEV", &mut answers(None)).await;
+        let Err(Failure(text, exit, code)) = got else {
+            panic!("registered without an invitation")
+        };
+        assert_eq!(
+            (text.as_str(), exit, code),
+            (
+                "This relay needs a relay invitation. Ask its operator for one, then run setup again.",
+                Exit::Refused,
+                "registration-closed"
+            )
+        );
+        assert_eq!(seen.lock().unwrap().len(), 2);
+        // One typed, and the relay asks: sent once.
+        let (url, seen) = scripted_relay(vec![
+            (401, challenge()),
+            (200, json!({ "available": true })),
+            made(),
+        ]);
+        let relay = HttpTransport::new(&url, "").unwrap();
+        register_account(
+            &relay,
+            "alice",
+            "synthetic-pw",
+            "DEV",
+            &mut answers(Some(SYNTHETIC_TOKEN)),
+        )
+        .await
+        .unwrap();
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(
+            seen.iter().filter(|r| r.contains(SYNTHETIC_TOKEN)).count(),
+            1,
+            "{seen:?}"
+        );
+        // One typed, and the relay is open: never sent.
+        let (url, seen) = scripted_relay(vec![made()]);
+        let relay = HttpTransport::new(&url, "").unwrap();
+        register_account(
+            &relay,
+            "alice",
+            "synthetic-pw",
+            "DEV",
+            &mut answers(Some(SYNTHETIC_TOKEN)),
+        )
+        .await
+        .unwrap();
+        assert!(
+            !seen
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|r| r.contains(SYNTHETIC_TOKEN)),
+            "an invitation went to an open relay"
+        );
+    }
+
     /// Decision 009: an answer refused after the invitation went out (another account,
     /// or no device) still says that the invitation may have been used, and its token is
     /// never used: no configuration is made.
@@ -11170,10 +13120,11 @@ approve 1
                 user_id: "@alice:relay.test".into(),
                 device_id: "DEV".into(),
                 relay_ca_sha256: None,
+                account_password_kept: false,
             };
             let relay = system_relay(&config.relay).unwrap();
             let (transport, slot) = LoginOnUse::new(&config, relay);
-            *slot.lock().unwrap() = Some("synthetic-secret".into());
+            *slot.lock().unwrap() = Some(Plain("synthetic-secret".into()));
             assert!(
                 matches!(transport.login().await, Err(TransportError::NotApproved(_))),
                 "{what}: logged in"
@@ -11187,10 +13138,11 @@ approve 1
             user_id: "@alice:relay.test".into(),
             device_id: "DEV".into(),
             relay_ca_sha256: None,
+            account_password_kept: false,
         };
         let relay = system_relay(&config.relay).unwrap();
         let (transport, slot) = LoginOnUse::new(&config, relay);
-        *slot.lock().unwrap() = Some("synthetic-secret".into());
+        *slot.lock().unwrap() = Some(Plain("synthetic-secret".into()));
         assert!(transport.login().await.is_ok());
     }
 

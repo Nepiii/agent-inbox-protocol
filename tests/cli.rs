@@ -219,7 +219,10 @@ async fn two_owners_pair_ask_and_approve_through_the_program() {
                 &answer_block(
                     &pa,
                     "What deadline did we agree for the seed order?",
-                    &[DEADLINE, "source note:example-001, recorded 2030-02-10"],
+                    &[
+                        DEADLINE,
+                        "source note:example-001, recorded 2030-02-10T09:00:00Z",
+                    ],
                 ),
                 30,
             )
@@ -302,7 +305,10 @@ async fn two_owners_pair_ask_and_approve_through_the_program() {
                 &answer_block(
                     &pa,
                     "What is the invoice amount for the seed order?",
-                    &[EDITED, "source note:example-003, recorded 2026-11-01"],
+                    &[
+                        EDITED,
+                        "source note:example-003, recorded 2026-11-01T12:00:00Z",
+                    ],
                 ),
                 30,
             )
@@ -655,12 +661,21 @@ async fn nothing_is_asked_of_the_relay_before_the_store_is_checked_locked_and_cl
 
     // A directory in use.
     let holder = agent_inbox::agent::Claimed::new(&dir, false).unwrap();
-    for refused in [
-        cli::pair_invite(&dir, 10, &mut &owner).await.map(drop),
-        cli::run(&dir, &mut &owner, &b""[..], Screen::default()).await,
+    // A one-shot command keeps its words; the session says it in the golden path's.
+    for (refused, said) in [
+        (
+            cli::pair_invite(&dir, 10, &mut &owner).await.map(drop),
+            "run is using this inbox",
+        ),
+        (
+            cli::run(&dir, &mut &owner, &b""[..], Screen::default()).await,
+            "This inbox is already open in another window. Use that window, or type quit there first.",
+        ),
     ] {
         assert!(
-            matches!(&refused, Err(Failure(why, _, "store-in-use")) if why.contains("run is using this inbox"))
+            matches!(&refused, Err(Failure(why, cli::Exit::Busy, "store-in-use")) if why == said || why.contains(said)),
+            "{:?}",
+            refused.err().map(|Failure(why, ..)| why)
         );
     }
     assert!(!front.contacted(), "a store in use led to a relay call");
@@ -946,7 +961,10 @@ async fn an_inbox_from_an_existing_account_pairs_and_answers() {
                 &answer_block(
                     &pa,
                     "What deadline did we agree for the seed order?",
-                    &[DEADLINE, "source note:example-001, recorded 2030-02-10"],
+                    &[
+                        DEADLINE,
+                        "source note:example-001, recorded 2030-02-10T09:00:00Z",
+                    ],
                 ),
                 30,
             )

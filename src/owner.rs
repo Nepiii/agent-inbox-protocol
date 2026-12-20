@@ -189,6 +189,8 @@ pub struct Peer {
     pub user_id: String,
     /// `active`, `awaiting-room`, `suspended` or `revoked`.
     pub state: &'static str,
+    /// The day the pairing was made (UTC, year-month-day), if it was recorded.
+    pub paired_on: Option<String>,
 }
 
 /// What can be done with the relay and with the ciphertext stored for it (G10b) while
@@ -343,8 +345,37 @@ pub enum Command {
     AddFact(Box<crate::inbox::Fact>),
     /// Writes a rule in place of any for the same pairing, type and project, then uses it.
     Allow(Rule),
+    /// What answering without asking would allow for this contact, type and project: every
+    /// fact that could leave, in full (Decision 015, after the path). Nothing is allowed.
+    OfferWithoutAsking {
+        pairing_id: String,
+        request_type: String,
+        project: String,
+    },
+    /// The owner said yes to exactly this offer, shown in full: the binding is written
+    /// with the rule, then used. If the offer is no longer what the facts give, or cannot
+    /// be bound or written, nothing changes.
+    AllowWithoutAsking(Box<crate::unasked::Offer>),
+    /// Back to review-first for this contact, type and project: the binding goes.
+    BackToReview {
+        pairing_id: String,
+        request_type: String,
+        project: String,
+    },
     /// Ends [`Owner::run`].
     Stop,
+}
+
+/// How a contact is answered now, over all its rules in every project: what a choice
+/// that changes nothing can truthfully say about it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Answering {
+    /// No rule lets it ask: its questions are refused.
+    Not,
+    /// Every reply to it waits for the owner.
+    ReviewFirst,
+    /// Some replies to it go out without asking (an automatic rule, or a binding).
+    SomeWithoutAsking,
 }
 
 /// The answer to a [`Command`]. `Review` is the only one that carries reply text.
@@ -377,10 +408,37 @@ pub enum Outcome {
     Accepted(String, Option<String>, Box<crate::pairing::Acceptance>),
     /// The pairing ID and the name it was given.
     Confirmed(String, Option<String>),
-    /// A fact was written and is used from now on: its project.
-    FactAdded(String),
+    /// A fact was written and is used from now on: its project, and whether any contact
+    /// that is not revoked has a rule (golden path, step 4: the hint to allow one is given
+    /// only while none has).
+    FactAdded(String, bool),
     /// A rule was written and is used from now on.
     Allowed(Rule),
+    /// What answering without asking would allow (the screen's list). Nothing is allowed.
+    /// The offer to show, and how this contact is answered now, so that what the screen
+    /// says about the other choices is true.
+    WithoutAskingOffer(Box<crate::unasked::Offer>, Answering),
+    /// Replies to this contact about this project now go out without asking, from these
+    /// many facts only.
+    AllowedWithoutAsking {
+        pairing_id: String,
+        project: String,
+        facts: usize,
+    },
+    /// The yes could not be bound to what was shown, or not written: nothing changed, and
+    /// replies stay review-first.
+    NotBound {
+        pairing_id: String,
+        project: String,
+        why: String,
+        /// How this contact is answered now, unchanged.
+        answering: Answering,
+    },
+    /// Replies to this contact about this project wait for the owner again.
+    BackToReview {
+        pairing_id: String,
+        project: String,
+    },
 }
 
 /// One call of the agent harness, from the endpoint (agent requester section 6). It is
@@ -471,7 +529,7 @@ fn tell_asks_of(
     committed: &mut Vec<(String, String)>,
     unsent: &mut Vec<(String, String, String)>,
     uncertain: &mut Vec<(String, String, String)>,
-    closed: &mut Vec<(String, String)>,
+    closed: &mut Vec<(String, String, bool)>,
     reported: &std::sync::atomic::AtomicBool,
 ) {
     reported.store(false, std::sync::atomic::Ordering::SeqCst);
@@ -484,8 +542,8 @@ fn tell_asks_of(
     for (pairing_id, request_id, why) in std::mem::take(uncertain) {
         console.uncertain(&pairing_id, &request_id, &why);
     }
-    for (pairing_id, request_id) in std::mem::take(closed) {
-        console.question_closed(&pairing_id, &request_id);
+    for (pairing_id, request_id, timed_out) in std::mem::take(closed) {
+        console.question_closed(&pairing_id, &request_id, timed_out);
     }
 }
 
@@ -541,8 +599,9 @@ struct Questions<'a> {
     maybe_sent: &'a mut std::collections::BTreeSet<(String, String)>,
     unsent: &'a mut Vec<(String, String, String)>,
     uncertain: &'a mut Vec<(String, String, String)>,
-    /// Sent questions that went with their deadline or their pairing, unanswered.
-    closed: &'a mut Vec<(String, String)>,
+    /// Sent questions that went with their deadline or their pairing, unanswered, and
+    /// whether it was the deadline (the pairing is still there).
+    closed: &'a mut Vec<(String, String, bool)>,
     reported: &'a std::sync::atomic::AtomicBool,
 }
 
@@ -599,13 +658,28 @@ fn prune_questions(q: Questions<'_>, now: OffsetDateTime, gone: impl Fn(&str) ->
         }
         let key = (pairing.clone(), request.clone());
         if !pending.contains(&key) {
-            q.closed.push(key);
+            q.closed.push((key.0, key.1, !gone(pairing)));
             told = true;
         }
         false
     });
     if told {
         q.reported.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Tells the console of one refusal, in the form its cause calls for.
+fn tell_refused(
+    console: &mut impl Console,
+    key: &ItemKey,
+    scope: Option<(String, String)>,
+    no_rule: bool,
+) {
+    match scope {
+        Some((request_type, project)) if no_rule => {
+            console.refused_without_rule(key, &request_type, &project)
+        }
+        scope => console.refused(key, scope.as_ref().map(|(t, p)| (t.as_str(), p.as_str()))),
     }
 }
 
@@ -632,22 +706,52 @@ pub trait Console {
     fn uncertain(&mut self, _pairing_id: &str, _request_id: &str, _why: &str) {}
     /// A question this owner sent is no longer open, unanswered: its deadline passed or its
     /// pairing went. Nothing more will come for it; what was kept of it can go.
-    fn question_closed(&mut self, _pairing_id: &str, _request_id: &str) {}
+    /// `timed_out`: its deadline passed while its pairing was still there.
+    fn question_closed(&mut self, _pairing_id: &str, _request_id: &str, _timed_out: bool) {}
     /// A request was refused without anything being composed: the uniform refusal is
     /// owed to the peer. `scope` is the type and project of a well-formed request (for
     /// example one the rules refuse), and `None` for an invalid one, of which nothing is
     /// to be shown but the pairing.
     fn refused(&mut self, _key: &ItemKey, _scope: Option<(&str, &str)>) {}
+    /// As [`Console::refused`], for a well-formed request that no rule covers: the owner
+    /// has not allowed this contact this type and project.
+    fn refused_without_rule(&mut self, key: &ItemKey, request_type: &str, project: &str) {
+        self.refused(key, Some((request_type, project)));
+    }
     /// Something the owner is told about the agent's use of its grants.
     fn agent_event(&mut self, _event: AgentEvent) {}
     /// The pairings and the owner's names for them, at the start and after every command,
     /// so that names are shown and resolved as they are now (Decision 015, 3).
     fn names(&mut self, _peers: &[Peer]) {}
+    /// When the inbox opens, after the pairings: those that may ask for facts with each
+    /// reply waiting for the owner (a needs-approval `fact.lookup` rule), once each, in
+    /// the rules' order.
+    fn may_ask(&mut self, _pairing_ids: &[String]) {}
     /// The other side of a pairing confirmed it: its peer joined the pairing's room.
     fn joined(&mut self, _pairing_id: &str) {}
     /// A pairing is suspended: nothing is sent to it or accepted from it any more.
     /// `reason` is the agent's own text.
     fn suspended(&mut self, _pairing_id: &str, _reason: &str) {}
+    /// A reply was sent without asking the owner, under a binding of the facts it carries
+    /// (answering without asking). Called in place of [`Console::settled`] for it.
+    fn sent_without_asking(&mut self, key: &ItemKey) {
+        self.settled(key, Released::Sent);
+    }
+    /// The contacts and projects whose replies go out without asking now, as (pairing,
+    /// project): at the start and after every command.
+    fn without_asking(&mut self, _bound: &[(String, String)]) {}
+}
+
+/// Tells the console what became of replies since it was last told: each reply sent
+/// without asking as such, every other outcome as it is.
+fn tell_settled(desk: &mut Desk, console: &mut impl Console) {
+    for (key, released, unasked) in desk.take_finished_marked() {
+        if unasked {
+            console.sent_without_asking(&key);
+        } else {
+            console.settled(&key, released);
+        }
+    }
 }
 
 /// The most refusals kept for [`Console::refused`] between two turns of the loop.
@@ -684,7 +788,7 @@ pub struct Owner<A: AlertSurface, C: Channel> {
     /// Requests no longer tried whose sending is not known, until the console is told.
     uncertain: Vec<(String, String, String)>,
     /// Sent questions that went unanswered, until the console is told.
-    closed_asks: Vec<(String, String)>,
+    closed_asks: Vec<(String, String, bool)>,
     /// Requests whose commit is under way, as (pairing, request ID). One still here when
     /// the next attempt starts was dropped mid-commit and may have got past the queue.
     in_commit: std::collections::BTreeSet<(String, String)>,
@@ -694,7 +798,8 @@ pub struct Owner<A: AlertSurface, C: Channel> {
     /// Set when a report about the owner's own requests is waiting for the console, so
     /// that the loop takes a turn and tells it at once.
     asks_reported: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    refused: Vec<(ItemKey, Option<(String, String)>)>,
+    /// With each, whether it was refused because no rule covers it.
+    refused: Vec<(ItemKey, crate::inbox::Reached, bool)>,
     clock: Box<dyn Fn() -> OffsetDateTime>,
     task_ids: Box<dyn FnMut() -> String>,
     /// The agent requester interface: templates, grants, handles (in memory only).
@@ -1275,6 +1380,8 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
             Settled,
         }
         console.names(&self.channel.peers());
+        console.without_asking(&self.bound_without_asking());
+        console.may_ask(&self.askers());
         let line = self.line.clone();
         let mut held = self.desk.deadlines();
         let mut outcomes = self.desk.outcomes();
@@ -1297,16 +1404,14 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
             self.expire();
             line.prune().await;
             outcomes.borrow_and_update();
-            for (key, released) in self.desk.take_finished() {
-                console.settled(&key, released);
-            }
+            tell_settled(&mut self.desk, console);
             // Suspended pairings: at the first turn every one, then each new one, once.
             for (pairing_id, reason) in self.channel.suspended() {
                 console.suspended(&pairing_id, &reason);
             }
             self.tell_asks(console);
-            for (key, scope) in std::mem::take(&mut self.refused) {
-                console.refused(&key, scope.as_ref().map(|(t, p)| (t.as_str(), p.as_str())));
+            for (key, scope, no_rule) in std::mem::take(&mut self.refused) {
+                tell_refused(console, &key, scope, no_rule);
             }
             for event in std::mem::take(&mut self.agent_events) {
                 console.agent_event(event);
@@ -1440,13 +1545,10 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
                 Woke::Due | Woke::Pause | Woke::Settled => {}
                 Woke::NotDelivered => deliver_after = Some((self.clock)() + RELAY_PAUSE),
                 Woke::Command(None | Some(Command::Stop)) => {
-                    for (key, released) in self.desk.take_finished() {
-                        console.settled(&key, released);
-                    }
+                    tell_settled(&mut self.desk, console);
                     self.tell_asks(console);
-                    for (key, scope) in std::mem::take(&mut self.refused) {
-                        console
-                            .refused(&key, scope.as_ref().map(|(t, p)| (t.as_str(), p.as_str())));
+                    for (key, scope, no_rule) in std::mem::take(&mut self.refused) {
+                        tell_refused(console, &key, scope, no_rule);
                     }
                     for event in std::mem::take(&mut self.agent_events) {
                         console.agent_event(event);
@@ -1463,6 +1565,7 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
                     // listening, on the next turn.
                     let outcome = self.execute(command).await;
                     console.names(&self.channel.peers());
+                    console.without_asking(&self.bound_without_asking());
                     console.answer(outcome);
                 }
                 Woke::News(Err(_)) => listen_after = Some((self.clock)() + RELAY_PAUSE),
@@ -1600,6 +1703,19 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
                 }
             }
         }
+    }
+
+    /// How this contact is answered now, over all its rules in every project.
+    fn answering(&self, pairing_id: &str) -> Answering {
+        answering_of(self.rules.rules(), pairing_id)
+    }
+
+    /// The pairings for which "each reply waits for you" is true: a needs-approval
+    /// `fact.lookup` rule, and nothing, in any project, that can send without asking (an
+    /// automatic rule, or a binding of `--without-asking`). Once each, in the rules' order
+    /// ([`Console::may_ask`], which also names only active contacts).
+    fn askers(&self) -> Vec<String> {
+        askers(self.rules.rules())
     }
 
     /// Carries out a command. Nothing here waits for the relay.
@@ -1774,7 +1890,15 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
                     Ok(valid) => {
                         let project = valid.project.clone();
                         self.facts.put(valid);
-                        Outcome::FactAdded(project)
+                        let live: Vec<String> = self
+                            .channel
+                            .peers()
+                            .into_iter()
+                            .filter(|p| p.state != "revoked")
+                            .map(|p| p.pairing_id)
+                            .collect();
+                        let any_rule = self.rules.rules().iter().any(|r| live.contains(&r.peer));
+                        Outcome::FactAdded(project, any_rule)
                     }
                     Err(e) => Outcome::Failed(e),
                 }
@@ -1789,6 +1913,61 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
                         Outcome::Allowed(rule)
                     }
                     Err(e) => Outcome::Failed(e),
+                }
+            }
+            Command::OfferWithoutAsking {
+                pairing_id,
+                request_type,
+                project,
+            } => {
+                if !self.pairing_is_active(&pairing_id) {
+                    return Outcome::Failed(
+                        "that contact is not paired now; nothing was allowed".into(),
+                    );
+                }
+                let answering = self.answering(&pairing_id);
+                match crate::unasked::Offer::of(&pairing_id, &request_type, &project, &self.facts) {
+                    Ok(offer) => Outcome::WithoutAskingOffer(Box::new(offer), answering),
+                    Err(why) => Outcome::NotBound {
+                        pairing_id,
+                        project,
+                        why,
+                        answering,
+                    },
+                }
+            }
+            Command::AllowWithoutAsking(offer) => match self.allow_without_asking(&offer) {
+                Ok(facts) => Outcome::AllowedWithoutAsking {
+                    pairing_id: offer.pairing_id,
+                    project: offer.project,
+                    facts,
+                },
+                Err(why) => Outcome::NotBound {
+                    answering: self.answering(&offer.pairing_id),
+                    pairing_id: offer.pairing_id,
+                    project: offer.project,
+                    why,
+                },
+            },
+            Command::BackToReview {
+                pairing_id,
+                request_type,
+                project,
+            } => {
+                let rule = Rule {
+                    peer: pairing_id.clone(),
+                    request_type,
+                    project: project.clone(),
+                    decision: crate::inbox::Decision::NeedsApproval,
+                    require_reviewed: false,
+                    without_asking: None,
+                };
+                match self.write_rule(rule) {
+                    Ok(()) => Outcome::BackToReview {
+                        pairing_id,
+                        project,
+                    },
+                    Err(why) => Outcome::Failed(why),
                 }
             }
             Command::Rename { pairing_id, name } => {
@@ -1835,6 +2014,60 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
             }
             Command::Stop => Outcome::Done,
         }
+    }
+
+    /// The contacts and projects whose rule carries a binding that checks out, as
+    /// (pairing, project).
+    fn bound_without_asking(&self) -> Vec<(String, String)> {
+        self.rules
+            .rules()
+            .iter()
+            .filter(|r| crate::unasked::Binding::of_rule(r).is_some())
+            .map(|r| (r.peer.clone(), r.project.clone()))
+            .collect()
+    }
+
+    /// Writes `rule` with the session's files, then uses it.
+    fn write_rule(&mut self, rule: Rule) -> Result<(), String> {
+        let files = self
+            .files
+            .as_mut()
+            .ok_or_else(|| "this inbox cannot add rules here".to_owned())?;
+        files.set_rule(rule.clone())?;
+        self.rules.set(rule);
+        Ok(())
+    }
+
+    /// The yes of answering without asking: bound to exactly `offer`, as shown, or nothing.
+    fn allow_without_asking(&mut self, offer: &crate::unasked::Offer) -> Result<usize, String> {
+        if !self.pairing_is_active(&offer.pairing_id) {
+            return Err("that contact is not paired now".into());
+        }
+        let now = crate::unasked::Offer::of(
+            &offer.pairing_id,
+            &offer.request_type,
+            &offer.project,
+            &self.facts,
+        )?;
+        if now != *offer {
+            return Err("your facts changed after they were shown".into());
+        }
+        let Some(record) = offer.binding() else {
+            return Err("what was shown could not be bound to your yes".into());
+        };
+        let rule = Rule {
+            peer: offer.pairing_id.clone(),
+            request_type: offer.request_type.clone(),
+            project: offer.project.clone(),
+            decision: crate::inbox::Decision::NeedsApproval,
+            require_reviewed: false,
+            without_asking: Some(record),
+        };
+        if crate::unasked::Binding::of_rule(&rule).is_none() {
+            return Err("what was shown could not be bound to your yes".into());
+        }
+        self.write_rule(rule)?;
+        Ok(offer.facts.len())
     }
 
     fn pairing_is_active(&self, pairing_id: &str) -> bool {
@@ -1887,7 +2120,7 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
         }
         let now = (self.clock)();
         let task_id = (self.task_ids)();
-        let (handled, admitted) = {
+        let (handled, admitted, no_rule) = {
             let mut responder = Responder {
                 facts: &self.facts,
                 rules: &self.rules,
@@ -1915,7 +2148,7 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
                         self.refused.remove(0);
                     }
                     self.refused
-                        .push((ItemKey::new(pairing_id, request_id), admitted));
+                        .push((ItemKey::new(pairing_id, request_id), admitted, no_rule));
                 }
                 Admitted::Refused
             }
@@ -2089,5 +2322,123 @@ async fn reached<L: Line, S: Future<Output = ()>>(
         if fired {
             return;
         }
+    }
+}
+
+/// [`Owner::answering`], from the rules alone.
+fn answering_of(rules: &[crate::inbox::Rule], pairing_id: &str) -> Answering {
+    use crate::inbox::Decision;
+    let mine: Vec<_> = rules
+        .iter()
+        .filter(|rule| rule.peer == pairing_id)
+        .collect();
+    if mine.iter().any(|rule| {
+        rule.decision == Decision::Auto || crate::unasked::Binding::of_rule(rule).is_some()
+    }) {
+        Answering::SomeWithoutAsking
+    } else if mine
+        .iter()
+        .any(|rule| rule.decision == Decision::NeedsApproval)
+    {
+        Answering::ReviewFirst
+    } else {
+        Answering::Not
+    }
+}
+
+/// [`Owner::askers`], from the rules alone: the contacts answered review-first only
+/// ([`answering_of`]) with a needs-approval `fact.lookup` rule.
+fn askers(rules: &[crate::inbox::Rule]) -> Vec<String> {
+    use crate::inbox::Decision;
+    let mut askers: Vec<String> = Vec::new();
+    for rule in rules {
+        if rule.decision == Decision::NeedsApproval
+            && rule.request_type == "fact.lookup"
+            && !askers.contains(&rule.peer)
+            && answering_of(rules, &rule.peer) == Answering::ReviewFirst
+        {
+            askers.push(rule.peer.clone());
+        }
+    }
+    askers
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{answering_of, askers, Answering};
+    use crate::inbox::{Decision, Rule};
+
+    fn rule(peer: &str, project: &str, decision: Decision) -> Rule {
+        Rule {
+            peer: peer.into(),
+            request_type: "fact.lookup".into(),
+            project: project.into(),
+            decision,
+            require_reviewed: false,
+            without_asking: None,
+        }
+    }
+
+    /// The state a choice that changes nothing reports, over every project's rules: none
+    /// (or only refusals) is Not; a waiting rule is ReviewFirst; any automatic rule, in
+    /// any project, is SomeWithoutAsking.
+    #[test]
+    fn how_a_contact_is_answered_counts_every_project() {
+        let rules = [
+            rule("pairing-ana", "general", Decision::NeedsApproval),
+            rule("pairing-bo", "general", Decision::NeedsApproval),
+            rule("pairing-bo", "garden", Decision::Auto),
+            rule("pairing-cy", "general", Decision::Refuse),
+        ];
+        assert_eq!(answering_of(&rules, "pairing-ana"), Answering::ReviewFirst);
+        assert_eq!(
+            answering_of(&rules, "pairing-bo"),
+            Answering::SomeWithoutAsking
+        );
+        assert_eq!(answering_of(&rules, "pairing-cy"), Answering::Not);
+        assert_eq!(answering_of(&rules, "pairing-di"), Answering::Not);
+    }
+
+    /// "each reply waits for you" is said only of a contact for whom it is true: a
+    /// contact with an automatic rule in another project is not named, nor is one with
+    /// only automatic or refusing rules, nor one with a binding of `--without-asking`
+    /// (which lives on a needs-approval rule), in any project.
+    #[test]
+    fn only_contacts_whose_replies_all_wait_may_ask() {
+        // A real binding, made as `allow ed --without-asking` makes one.
+        let fact = crate::inbox::ValidFact::new(crate::inbox::Fact {
+            id: "fact-0001".into(),
+            project: "garden".into(),
+            answers: vec!["fact.lookup".into()],
+            statement: "The greenhouse opens at 08:00.".into(),
+            provenance: crate::inbox::Provenance {
+                source: "site notice".into(),
+                recorded_at: time::OffsetDateTime::UNIX_EPOCH,
+            },
+            synonyms: Vec::new(),
+            reviewed: true,
+        })
+        .unwrap();
+        let offer = crate::unasked::Offer::of(
+            "pairing-ed",
+            "fact.lookup",
+            "garden",
+            &crate::inbox::MemoryFacts::new(vec![fact]),
+        )
+        .unwrap();
+        let mut bound = rule("pairing-ed", "garden", Decision::NeedsApproval);
+        bound.without_asking = offer.binding();
+        assert!(crate::unasked::Binding::of_rule(&bound).is_some());
+        let rules = [
+            rule("pairing-ana", "general", Decision::NeedsApproval),
+            rule("pairing-ana", "garden", Decision::NeedsApproval),
+            rule("pairing-bo", "general", Decision::NeedsApproval),
+            rule("pairing-bo", "garden", Decision::Auto),
+            rule("pairing-cy", "general", Decision::Auto),
+            rule("pairing-di", "general", Decision::Refuse),
+            rule("pairing-ed", "general", Decision::NeedsApproval),
+            bound,
+        ];
+        assert_eq!(askers(&rules), vec!["pairing-ana".to_owned()]);
     }
 }
