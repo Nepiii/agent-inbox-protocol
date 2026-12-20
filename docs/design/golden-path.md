@@ -439,8 +439,34 @@ To go back to reviewing each reply:  allow ana
 
 Type y to allow automatic replies for these facts.
 Press Return to keep reviewing each reply: y
-ana's inbox now gets automatic replies about general, from these 1 fact(s) only.
+ana's inbox now gets automatic replies about general, from this 1 fact only.
 ```
+
+With two facts listed, the last line ends "from these 2 facts only".
+
+Any answer but `y` allows nothing, and the line after it says what holds, which depends on
+what ana could already receive:
+
+```
+Nothing was allowed. Each reply to ana still waits for you.
+```
+
+when each reply to ana already waited for Sam;
+
+```
+Nothing was allowed. ana still gets no answers from you.
+To let ana ask, with each reply waiting for you:  allow ana
+```
+
+when Sam had not allowed ana at all (the prompt then reads "Press Return to leave permissions
+unchanged:"); and
+
+```
+Nothing was allowed. Nothing changed: some replies to ana still go out without asking you (rules lists them).
+```
+
+when some facts were already allowed this way. Declining a wider permission never withdraws
+an earlier one, and the line must not read as if it did.
 
 When Ana next asks a question these facts answer, she sees the answer at once, in the same
 words as in step 5. Sam's open inbox shows one line, with no content:
