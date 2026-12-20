@@ -54,6 +54,10 @@
       "meaning": "a secret was not given, or was empty"
     },
     {
+      "code": "stored-password-unusable",
+      "meaning": "the relay password this inbox keeps is missing, unreadable, or not for its account and relay; nothing was sent"
+    },
+    {
       "code": "store-in-use",
       "meaning": "another process has the inbox open"
     },
