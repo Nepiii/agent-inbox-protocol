@@ -54,7 +54,9 @@ differences:
   open your inbox again is that program's full path.
 - **The relay address**: at `setup`'s `Relay address:` question, type the address
   `dev-relay.sh` printed (`http://127.0.0.1:8008` unless you chose another port). This local
-  relay has open registration: at the relay invitation question, press Return.
+  relay has open registration: at the relay invitation question, press Return, in both
+  setups. (Where the guide, trying it alone, says to give the second invitation, press Return
+  here too.)
 - **Step 1 (install)** does not apply.
 
 An AI agent or a script can do the setup and pairing without a terminal and list held

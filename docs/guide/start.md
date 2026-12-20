@@ -342,15 +342,22 @@ questions you wrote, called templates, and only within a grant you give it. Know
 - **Use made-up data only.** The agent runs as you and can read everything you can. What it
   asks, and the answers it gets, pass through Claude Code, which may send them to its model
   provider.
-- **A grant is for any program running as you** that reaches your inbox's socket, not only the
+- **A grant is for any program running under your account on this computer**, not only the
   agent you meant.
 
 Here Ana's agent will ask Sam. Ana does these steps; Sam has already allowed her (step 4).
 
-**A template**, with your inbox closed. Type `quit` in your inbox's window, then:
+This may be another day, in another window, where the short name `agent-inbox` does not work.
+So each command below starts with the line that opens your inbox (setup printed it; Ana's is
+`/Users/ana/aip/agent-inbox`), then `--dir` and your inbox's folder (`/Users/ana/agent-inbox`
+for Ana). Trying it alone with two inboxes? Use the `--dir` of the inbox that asks, as in
+"Trying it alone first".
+
+**A template**, with your inbox closed. Type `quit` in your inbox's window (if a reply is
+waiting for you, review it first), then:
 
 ```
-agent-inbox --dir ~/agent-inbox template add
+/Users/ana/aip/agent-inbox --dir /Users/ana/agent-inbox template add
 ```
 
 It asks one thing at a time:
@@ -374,13 +381,14 @@ Write this template? [y/N] y
 Template 1 written.
 ```
 
-Answer `1` and `general` as shown: they match the facts of steps 4 to 6. A template sends
+Answer `1` and `general` as shown: they are the only request type and project the six steps
+use, and they match the facts of steps 4 to 6. A template sends
 nothing and grants nothing by itself.
 
 **Open your inbox with its agent endpoint.** In the same window:
 
 ```
-agent-inbox --dir ~/agent-inbox run --agent
+/Users/ana/aip/agent-inbox --dir /Users/ana/agent-inbox run --agent
 ```
 
 After your passphrase it opens as usual, and adds:
@@ -396,7 +404,7 @@ the `run --agent` line above whenever you want your agent to ask.
 **Connect Claude Code**, in a new window:
 
 ```
-agent-inbox --dir ~/agent-inbox connect claude
+/Users/ana/aip/agent-inbox --dir /Users/ana/agent-inbox connect claude
 ```
 
 It worked when its first line is `connect: your inbox's agent endpoint answers.` It then says
@@ -405,7 +413,8 @@ what connecting gives and how to undo it, and prints one line that starts with
 copied whole from this window (never through a chat or an email, which can break it).
 
 **Give your agent a grant**, in your inbox's window: for 60 minutes and at most 3 questions
-with the `seed-date` template:
+with the `seed-date` template. It ends by itself after the 60 minutes or the third question,
+whichever comes first:
 
 ```
 grant sam 60 3 seed-date
@@ -423,22 +432,35 @@ Template seed-date: "When is the seed order due?"
 Every input value your agent chooses is sent to the peer, encrypted. An input's form does not limit what it means.
 Type yes to grant exactly this, anything else to cancel:
 yes
-Granted g-d399141a14d1952467a2d2913f890d23: sam / general with seed-date, 3 ask(s), until 2026-12-20T16:02:48.124603159Z.
+Granted g-a54273d9778ff572e2e5638f07916036: sam / general with seed-date, 3 ask(s), until 2026-12-20T22:02:59.604082551Z.
 ```
 
 The grant screen names the contact by its pairing number (`pairing-0001`); `grants` and the
 granted line use the name you gave it.
 
-**Ask.** Start Claude Code in that project folder and ask it to list its inbox grants, then to
-ask the other person's inbox through one. The other person approves the reply as in step 6;
-until they do, your agent waits.
+**Ask.** Start Claude Code in that project folder and type, for example:
+
+```
+List my inbox grants, then ask the seed-date question with that grant and tell me the answer.
+```
+
+Before it uses an inbox tool the first time, Claude Code asks your permission: allow it. The
+other person approves the reply as in step 6; until they decide, the question stays pending.
+Your inbox's window shows each question your agent sent and each answer handed to it, so you
+can see it asked once:
+
+```
+* Your agent asked pairing-0001 (fact.lookup / general) under g-a54273d9778ff572e2e5638f07916036, request req-b6a119aed274a39c48821a447f0b0ab5.
+* The answer to request req-b6a119aed274a39c48821a447f0b0ab5 was handed to your agent.
+```
 
 **To end it:** `grants` lists your grants, and `ungrant` followed by one from that list ends it
 at once; `quit` ends them all. In the project folder, `claude mcp remove agent-inbox -s local`
 removes the connection from Claude Code; it does not end a grant.
 
-What has been shown so far: each screen above, from the program; not yet an agent asking end to
-end through a real model.
+What has been shown so far: each screen above, from the program, with a small script asking
+through the agent endpoint in the agent's place; not yet an agent asking end to end through a
+real model.
 
 ## If something goes wrong
 

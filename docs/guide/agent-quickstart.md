@@ -1,7 +1,7 @@
 # Quickstart: an AI agent asking through the inbox
 
-This continues the [quickstart](quickstart.md): alice's AI agent asks bob's agent through
-alice's inbox, over the MCP bridge, on one machine. The bridge gives the agent none of
+This continues the [quickstart](quickstart.md): alice's AI agent asks bob's inbox through
+alice's, and bob approves each reply, over the MCP bridge, on one machine. The bridge gives the agent none of
 alice's store, rules or secrets: it asks only what alice's **grants** allow, with
 **templates** alice wrote, and gets each answer once, marked untrusted. The contract is
 [the agent requester specification](../spec/v0.1/agent-requester.md); this is its
@@ -26,8 +26,10 @@ with the inbox closed (`template add`), the inbox opened with its agent endpoint
 
 ## 3. What the agent sees
 
-The agent asks with `inbox_ask` and reads the result with `inbox_answer`; ask it again until
-the status is final, which it returns once.
+The agent asks once with `inbox_ask`, which gives it a handle, and reads the result with
+`inbox_answer` on that handle. While it says `pending`, it reads the same handle again later;
+it never asks a second question for this. The final status is returned once: after that the
+handle is unknown.
 
 | The answering inbox | `inbox_answer` |
 |---|---|
