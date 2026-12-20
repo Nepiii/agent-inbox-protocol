@@ -74,12 +74,13 @@ impl Owner {
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(input.as_bytes())
-            .unwrap();
+        // A command may end, or stop reading, before it has read all of this: the write
+        // then fails with a broken pipe, which is not a failure of the test. Any other
+        // write error is.
+        let written = child.stdin.take().unwrap().write_all(input.as_bytes());
+        if let Err(e) = written {
+            assert_eq!(e.kind(), std::io::ErrorKind::BrokenPipe, "{e}");
+        }
         // The output is read while the command runs, so that a full pipe cannot block
         // it; its end is waited for with a bound.
         let read = |stream: Box<dyn Read + Send>| {
