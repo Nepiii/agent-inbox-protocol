@@ -6257,6 +6257,10 @@ For scripts and agent harnesses:
   bridge --socket <path> --owner-uid <n>
                                   the MCP bridge an agent harness starts (no --dir;
                                   synthetic data only, no isolation)
+  self-install --to <dir> --program-sha256 <hex> --notices-sha256 <hex>
+                                  run by the installer only: the staged program puts
+                                  itself in <dir>, which must not exist, once its two
+                                  files match the SHA-256 given (no --dir; not as root)
   pair accept and pair confirm, without a file, read standard input. Without an owner
   terminal (--json, --non-interactive), give them --code <25 digits> (the code the
   sender gave over a channel that authenticates them) or --trust-channel (the file's
@@ -6618,6 +6622,39 @@ pub const BRIDGE: CliCommand = CliCommand {
     about: "the MCP bridge an agent harness starts (synthetic data only, no isolation)",
 };
 
+/// `self-install`, the staged program installing itself (Decision 016, 3): no `--dir`, no
+/// secret, no network. Its own parser and checks are `crate::selfinstall`'s.
+pub const SELF_INSTALL: CliCommand = CliCommand {
+    path: &["self-install"],
+    operand: None,
+    dir: false,
+    endpoint_only: true,
+    options: &[
+        CliOption {
+            flag: "--to",
+            value: Some("<dir>"),
+            required: true,
+            endpoint_only: false,
+        },
+        CliOption {
+            flag: "--program-sha256",
+            value: Some("<64 hex digits>"),
+            required: true,
+            endpoint_only: false,
+        },
+        CliOption {
+            flag: "--notices-sha256",
+            value: Some("<64 hex digits>"),
+            required: true,
+            endpoint_only: false,
+        },
+    ],
+    modes: false,
+    stdin: None,
+    json: &[],
+    about: "run by the installer only, never as root: the staged program checks its own staging folder and the destination's folders, copies its two files next to the destination and checks their SHA-256 against the ones given, runs the copy once, and puts it in place with an exclusive rename; refuses an existing destination",
+};
+
 /// The exit codes, as `Exit` defines them; 0 is success.
 pub const EXIT_CODES: &[(u8, &str)] = &[
     (0, "done"),
@@ -6700,7 +6737,7 @@ pub fn help_json() -> Value {
         "commands": COMMANDS
             .iter()
             .map(|c| (c, c.dir))
-            .chain(std::iter::once((&BRIDGE, false)))
+            .chain([(&BRIDGE, false), (&SELF_INSTALL, false)])
             .filter(|(c, _)| here(c.endpoint_only))
             .map(|(c, dir)| command(c, dir))
             .collect::<Vec<_>>(),
@@ -9159,6 +9196,35 @@ mod tests {
         assert!(
             parse_bridge(&args(&["--socket", "/s", "--owner-uid", "7", "--dir", "d"])).is_err()
         );
+        // self-install: its three options (crate::selfinstall::parse, Linux and macOS).
+        let flags: Vec<&str> = SELF_INSTALL.options.iter().map(|o| o.flag).collect();
+        assert_eq!(flags, ["--to", "--program-sha256", "--notices-sha256"]);
+        assert!(SELF_INSTALL
+            .options
+            .iter()
+            .all(|o| o.required && o.value.is_some()));
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            use crate::selfinstall::parse as parse_self_install;
+            let hex = "0".repeat(64);
+            let all = [
+                "--to",
+                "/d",
+                "--program-sha256",
+                &hex,
+                "--notices-sha256",
+                &hex,
+            ];
+            assert!(parse_self_install(&args(&all)).is_ok());
+            for missing in 0..3 {
+                let mut fewer = all.to_vec();
+                fewer.drain(2 * missing..2 * missing + 2);
+                assert!(parse_self_install(&args(&fewer)).is_err());
+            }
+            let mut more = all.to_vec();
+            more.extend(["--dir", "d"]);
+            assert!(parse_self_install(&args(&more)).is_err());
+        }
         // Exit codes: every Exit, once.
         let codes: Vec<u8> = EXIT_CODES.iter().map(|(c, _)| *c).collect();
         assert_eq!(
@@ -9196,13 +9262,15 @@ mod tests {
             .to_string();
         assert_eq!(help["platform"], std::env::consts::OS);
         if cfg!(any(target_os = "linux", target_os = "macos")) {
-            assert_eq!(listed.len(), COMMANDS.len() + 1);
+            assert_eq!(listed.len(), COMMANDS.len() + 2);
             assert!(listed.contains(&"bridge".to_owned()));
+            assert!(listed.contains(&"self-install".to_owned()));
             assert!(run_options.contains("--agent-endpoint"));
         } else {
             // Elsewhere, bridge and --agent-endpoint are refused, so they are not listed.
             assert_eq!(listed.len(), COMMANDS.len());
             assert!(!listed.contains(&"bridge".to_owned()));
+            assert!(!listed.contains(&"self-install".to_owned()));
             assert!(!run_options.contains("--agent-endpoint"));
         }
         assert_eq!(
@@ -9250,7 +9318,7 @@ mod tests {
         assert_eq!(run["json"]["listings"]["peers"], json!(PEER_FIELDS));
         assert_eq!(run["json"]["listings"]["grants"], json!(GRANT_FIELDS));
         // The prose usage names every command and option of the tables.
-        for c in COMMANDS.iter().chain(std::iter::once(&BRIDGE)) {
+        for c in COMMANDS.iter().chain([&BRIDGE, &SELF_INSTALL]) {
             let path = c.path.join(" ");
             assert!(USAGE.contains(&path), "{path}");
             for o in c.options {
