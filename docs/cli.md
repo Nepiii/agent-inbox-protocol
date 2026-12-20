@@ -361,8 +361,12 @@ ana's inbox now gets automatic replies about general, from these 1 fact(s) only.
   such fact, the inbox says so and changes nothing.
 - **The contact** must be one of your contacts, paired now, and named by you (`rename`
   first otherwise); anything else is refused as `allow` refuses it, and nothing is asked.
-- **The yes** is `y` alone. Return, `n` or anything else keeps every reply waiting for you
-  (`Nothing was allowed. Each reply to ana still waits for you.`).
+- **The yes** is `y` alone. Return, `n` or anything else changes nothing
+  (`Nothing was allowed. Each reply to ana still waits for you.`). If some replies to that
+  contact already go out without asking (a binding made earlier, or an older `auto` rule, in
+  any project), the screen's last line is `Press Return to leave permissions unchanged:`,
+  and every choice that changes nothing says `Nothing changed: some replies to ana still go
+  out without asking you (rules lists them).` instead of saying that each reply waits.
 - **The binding.** On `y` the session writes the rule for that contact, `fact.lookup` and the
   project to `rules.json`, in one step as `allow` writes (staged, then replacing the file,
   the previous one kept as `rules.json.bak`): the decision `needs-approval`, with a
@@ -370,8 +374,8 @@ ana's inbox now gets automatic replies about general, from these 1 fact(s) only.
   each fact's ID with the SHA-256 of its exact sent content (statement and provenance entry:
   source, project, recorded time, in RFC 8785 canonical form), and a SHA-256 of the whole
   set. No fact text is in it. If the facts changed after they were shown, or the record
-  cannot be made or written, nothing changes: `Nothing was allowed: <why>. Replies to ana
-  about general stay review-first: each waits for you.` A rule from before (`allow`, or an
+  cannot be made or written, nothing changes: `Nothing was allowed: <why>. Each reply to ana
+  still waits for you.` (or the line above, if some already go out without asking). A rule from before (`allow`, or an
   `auto` rule of `rule add`) is replaced by this one.
 - **The check at the release gate.** A reply goes out without asking only if the contact's
   rule carries a `withoutAsking` record that checks out (this version, no field more or

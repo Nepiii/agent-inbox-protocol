@@ -3614,6 +3614,18 @@ impl ReservedFile {
 
 // ---- the live process ------------------------------------------------------------------------
 
+/// `first`, then what holds after a choice that changed nothing about answering without
+/// asking: every reply waits only if none already goes out without asking.
+fn unchanged(first: &str, who: &str, unasked_already: bool) -> String {
+    if unasked_already {
+        format!(
+            "{first} Nothing changed: some replies to {who} still go out without asking you (rules lists them)."
+        )
+    } else {
+        format!("{first} Each reply to {who} still waits for you.")
+    }
+}
+
 /// The alert surface of the terminal: one fixed line, whatever is held.
 pub struct Notice<W: Write>(pub W);
 
@@ -4092,7 +4104,9 @@ enum Waiting {
     AllowConfirm(crate::inbox::Rule),
     /// `allow <contact> --without-asking` showed every fact of this offer in full; `y`
     /// binds exactly it. Anything else keeps review-first.
-    WithoutAskingConfirm(Box<crate::unasked::Offer>),
+    /// The offer shown, and whether some replies to its contact already go out without
+    /// asking.
+    WithoutAskingConfirm(Box<crate::unasked::Offer>, bool),
     /// `allow <contact>` while its replies go out without asking: `y` or `yes` switches
     /// back to review-first; anything else changes nothing.
     BackToReviewConfirm {
@@ -4557,12 +4571,10 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                 }
                 return Some(Command::AddFact(fact));
             }
-            Some(Waiting::WithoutAskingConfirm(offer)) => {
+            Some(Waiting::WithoutAskingConfirm(offer, unasked_already)) => {
                 if line.trim() != "y" {
                     let who = self.who(&offer.pairing_id);
-                    self.say(format!(
-                        "Nothing was allowed. Each reply to {who} still waits for you."
-                    ));
+                    self.say(unchanged("Nothing was allowed.", &who, unasked_already));
                     return None;
                 }
                 return Some(Command::AllowWithoutAsking(offer));
@@ -5389,12 +5401,16 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
     /// every fact that could leave, in full, with every detail a reply would send, then
     /// the count, then the question. Only a screen that reached the terminal in full arms
     /// the yes.
-    fn without_asking_screen(&mut self, offer: crate::unasked::Offer) {
+    fn without_asking_screen(&mut self, offer: crate::unasked::Offer, unasked_already: bool) {
         let who = self.who(&offer.pairing_id);
         let project = inert(&offer.project);
         if offer.facts.is_empty() {
-            self.say(format!(
-                "There is no checked fact about {project} that {who}'s inbox could receive, so nothing was changed. Each reply to {who} still waits for you."
+            self.say(unchanged(
+                &format!(
+                    "There is no checked fact about {project} that {who}'s inbox could receive, so nothing was changed."
+                ),
+                &who,
+                unasked_already,
             ));
             return;
         }
@@ -5447,9 +5463,16 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
         lines.push(format!("To go back to reviewing each reply:  allow {who}"));
         lines.push(String::new());
         lines.push("Type y to allow automatic replies for these facts.".to_owned());
-        lines.push("Press Return to keep reviewing each reply:".to_owned());
+        lines.push(if unasked_already {
+            "Press Return to leave permissions unchanged:".to_owned()
+        } else {
+            "Press Return to keep reviewing each reply:".to_owned()
+        });
         if self.said(lines.join("\n")) {
-            self.waiting = Some(Waiting::WithoutAskingConfirm(Box::new(offer)));
+            self.waiting = Some(Waiting::WithoutAskingConfirm(
+                Box::new(offer),
+                unasked_already,
+            ));
         }
     }
 
@@ -5517,7 +5540,9 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                     "Saved. This did not change who can receive answers.\nNext:  allow {next}"
                 ));
             }
-            Outcome::WithoutAskingOffer(offer) => self.without_asking_screen(*offer),
+            Outcome::WithoutAskingOffer(offer, unasked_already) => {
+                self.without_asking_screen(*offer, unasked_already)
+            }
             Outcome::AllowedWithoutAsking {
                 pairing_id,
                 project,
@@ -5531,14 +5556,15 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
             }
             Outcome::NotBound {
                 pairing_id,
-                project,
                 why,
+                unasked_already,
+                ..
             } => {
                 let who = self.who(&pairing_id);
-                self.say(format!(
-                    "Nothing was allowed: {}. Replies to {who} about {} stay review-first: each waits for you.",
-                    inert(&why),
-                    inert(&project)
+                self.say(unchanged(
+                    &format!("Nothing was allowed: {}.", inert(&why)),
+                    &who,
+                    unasked_already,
                 ));
             }
             Outcome::BackToReview { project, .. } => self.say(format!(
@@ -9183,6 +9209,91 @@ mod tests {
     /// yes; an unknown or unnamed contact is refused; with no eligible fact nothing is
     /// asked; going back asks its own question; a reply sent this way is one line with no
     /// content.
+    /// With some replies already going out without asking, the screen and every choice
+    /// that changes nothing say so, instead of saying each reply waits.
+    #[tokio::test]
+    async fn declining_says_what_still_goes_out_without_asking() {
+        let facts = crate::inbox::MemoryFacts::new(vec![crate::inbox::ValidFact::new(
+            crate::inbox::Fact {
+                id: "fact-0001".into(),
+                project: "general".into(),
+                answers: vec!["fact.lookup".into()],
+                statement: "The seed order is due on 2030-03-01.".into(),
+                provenance: crate::inbox::Provenance {
+                    source: "order email".into(),
+                    recorded_at: OffsetDateTime::parse("2029-12-01T00:00:00Z", &Rfc3339).unwrap(),
+                },
+                synonyms: Vec::new(),
+                reviewed: true,
+            },
+        )
+        .unwrap()]);
+        let offer =
+            crate::unasked::Offer::of("pairing-0001", DEFAULT_TYPE, "general", &facts).unwrap();
+        let empty = crate::unasked::Offer::of(
+            "pairing-0001",
+            DEFAULT_TYPE,
+            "general",
+            &crate::inbox::MemoryFacts::default(),
+        )
+        .unwrap();
+        let input = "allow ana --without-asking\n\nallow ana --without-asking\n";
+        let out = Shared::default();
+        let mut t = Terminal::new(tokio::io::BufReader::new(input.as_bytes()), out.clone());
+        t.contacts = vec![Peer {
+            pairing_id: "pairing-0001".into(),
+            name: Some("ana".into()),
+            user_id: "@ana:relay.test".into(),
+            state: "active",
+            paired_on: Some("2026-12-11".into()),
+        }];
+        t.contacts_known = true;
+        let still = "Nothing changed: some replies to ana still go out without asking you (rules lists them).";
+        assert!(matches!(
+            t.next().await,
+            Some(Command::OfferWithoutAsking { .. })
+        ));
+        t.answer(Outcome::WithoutAskingOffer(Box::new(offer.clone()), true));
+        assert!(matches!(
+            t.next().await,
+            Some(Command::OfferWithoutAsking { .. })
+        ));
+        let text = out.text();
+        assert!(
+            text.contains("Press Return to leave permissions unchanged:"),
+            "{text}"
+        );
+        assert!(
+            !text.contains("Press Return to keep reviewing each reply:"),
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!("Nothing was allowed. {still}")),
+            "{text}"
+        );
+        t.answer(Outcome::WithoutAskingOffer(Box::new(empty), true));
+        t.answer(Outcome::NotBound {
+            pairing_id: "pairing-0001".into(),
+            project: "general".into(),
+            why: "what was shown has changed".into(),
+            unasked_already: true,
+        });
+        let text = out.text();
+        assert!(
+            text.contains(&format!(
+                "There is no checked fact about general that ana's inbox could receive, so nothing was changed. {still}"
+            )),
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!(
+                "Nothing was allowed: what was shown has changed. {still}"
+            )),
+            "{text}"
+        );
+        assert!(!text.contains("still waits for you"), "{text}");
+    }
+
     #[tokio::test]
     async fn answering_without_asking_at_the_terminal() {
         let fact = |id: &str, statement: &str, source: &str, recorded: &str| {
@@ -9305,7 +9416,7 @@ mod tests {
             "{text}"
         );
         // The screen, in full; Return keeps review-first.
-        t.answer(Outcome::WithoutAskingOffer(Box::new(offer.clone())));
+        t.answer(Outcome::WithoutAskingOffer(Box::new(offer.clone()), false));
         assert!(out.text().contains(&screen), "{}", out.text());
         offered(t.next().await);
         assert!(
@@ -9315,7 +9426,7 @@ mod tests {
             out.text()
         );
         // n, too.
-        t.answer(Outcome::WithoutAskingOffer(Box::new(offer.clone())));
+        t.answer(Outcome::WithoutAskingOffer(Box::new(offer.clone()), false));
         offered(t.next().await);
         assert_eq!(
             out.text()
@@ -9324,7 +9435,7 @@ mod tests {
             2
         );
         // y binds exactly the offer shown.
-        t.answer(Outcome::WithoutAskingOffer(Box::new(offer.clone())));
+        t.answer(Outcome::WithoutAskingOffer(Box::new(offer.clone()), false));
         match t.next().await {
             Some(Command::AllowWithoutAsking(bound)) => assert_eq!(*bound, offer),
             _ => panic!("no yes"),
@@ -9379,7 +9490,7 @@ mod tests {
         t.without_asking(&[]);
         // With no eligible fact: said, and nothing is asked.
         offered(t.next().await);
-        t.answer(Outcome::WithoutAskingOffer(Box::new(empty)));
+        t.answer(Outcome::WithoutAskingOffer(Box::new(empty), false));
         assert!(out.text().ends_with(
             "There is no checked fact about general that ana's inbox could receive, so nothing was changed. Each reply to ana still waits for you.\n"
         ));

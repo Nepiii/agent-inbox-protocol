@@ -3488,7 +3488,7 @@ async fn allow_without_asking(b: &mut Bench) -> agent_inbox::unasked::Offer {
             ("2030-02-12T10:01:01Z", Command::Stop),
         ])
         .await;
-    let Outcome::WithoutAskingOffer(offer) = &answers[0].1 else {
+    let Outcome::WithoutAskingOffer(offer, _) = &answers[0].1 else {
         panic!("{answers:?}");
     };
     let offer = (**offer).clone();
@@ -3590,7 +3590,7 @@ async fn what_the_yes_did_not_see_waits_for_review() {
                     ("2030-02-12T10:01:01Z", Command::Stop),
                 ])
                 .await;
-            let Outcome::WithoutAskingOffer(offer) = &answers[0].1 else {
+            let Outcome::WithoutAskingOffer(offer, _) = &answers[0].1 else {
                 panic!("{answers:?}");
             };
             let answers = b
@@ -3732,7 +3732,7 @@ async fn with_no_eligible_fact_nothing_changes() {
             ("2030-02-12T10:01:01Z", Command::Stop),
         ])
         .await;
-    let Outcome::WithoutAskingOffer(offer) = &answers[0].1 else {
+    let Outcome::WithoutAskingOffer(offer, _) = &answers[0].1 else {
         panic!("{answers:?}");
     };
     assert!(offer.facts.is_empty());
@@ -3781,4 +3781,70 @@ async fn an_older_auto_rule_is_unchanged() {
         .any(|(_, k, r)| *k == key("req-a1") && *r == Released::Sent));
     assert!(b.bound.is_empty());
     assert!(files.rules.borrow().is_empty());
+}
+
+/// What the screen says after a choice that changes nothing must be true: with a binding
+/// already in place, a new offer says so (and nothing is written until a yes); with an
+/// older automatic rule, the offer and a failed binding say so too, and the rule stays.
+#[tokio::test(start_paused = true)]
+async fn an_offer_knows_what_already_goes_out_without_asking() {
+    // A binding in place: the next offer is marked, and declining it writes nothing.
+    let (mut b, files) = bench_with_files("unasked-again");
+    allow_without_asking(&mut b).await;
+    let written = files.rules.borrow().clone();
+    let answers = b
+        .run(vec![
+            ("2030-02-12T10:02:00Z", offer_command()),
+            ("2030-02-12T10:02:01Z", Command::Stop),
+        ])
+        .await;
+    assert!(
+        matches!(&answers[0].1, Outcome::WithoutAskingOffer(_, true)),
+        "{answers:?}"
+    );
+    assert_eq!(*files.rules.borrow(), written);
+    assert_eq!(b.bound, [(PEER.to_owned(), PROJECT.to_owned())]);
+
+    // An older automatic rule: the offer is marked, and a yes that cannot be bound (the
+    // fact it offered is gone) leaves that rule as it was.
+    let (mut b, files) = bench_with_files("unasked-legacy");
+    let answers = b
+        .run(vec![
+            (START, offer_command()),
+            ("2030-02-12T10:01:01Z", Command::Stop),
+        ])
+        .await;
+    let Outcome::WithoutAskingOffer(offer, true) = &answers[0].1 else {
+        panic!("{answers:?}");
+    };
+    let mut changed = (**offer).clone();
+    if let Some(first) = changed.facts.first_mut() {
+        first.statement.push_str(" (changed)");
+    } else {
+        changed.project = "elsewhere".into();
+    }
+    let answers = b
+        .run(vec![
+            (
+                "2030-02-12T10:01:02Z",
+                Command::AllowWithoutAsking(Box::new(changed)),
+            ),
+            ("2030-02-12T10:01:03Z", Command::Stop),
+        ])
+        .await;
+    assert!(
+        matches!(
+            &answers[0].1,
+            Outcome::NotBound {
+                unasked_already: true,
+                ..
+            }
+        ),
+        "{answers:?}"
+    );
+    assert!(
+        files.rules.borrow().is_empty(),
+        "the older rule is untouched"
+    );
+    assert!(b.bound.is_empty());
 }

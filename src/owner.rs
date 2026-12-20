@@ -401,7 +401,10 @@ pub enum Outcome {
     /// A rule was written and is used from now on.
     Allowed(Rule),
     /// What answering without asking would allow (the screen's list). Nothing is allowed.
-    WithoutAskingOffer(Box<crate::unasked::Offer>),
+    /// The offer to show, and whether some replies to this contact already go out
+    /// without asking (an automatic rule or a valid binding, in any project), so that
+    /// what the screen says about the other choices is true.
+    WithoutAskingOffer(Box<crate::unasked::Offer>, bool),
     /// Replies to this contact about this project now go out without asking, from these
     /// many facts only.
     AllowedWithoutAsking {
@@ -415,6 +418,8 @@ pub enum Outcome {
         pairing_id: String,
         project: String,
         why: String,
+        /// Whether some replies to this contact go out without asking, unchanged.
+        unasked_already: bool,
     },
     /// Replies to this contact about this project wait for the owner again.
     BackToReview {
@@ -1660,6 +1665,16 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
         }
     }
 
+    /// Whether some replies to this contact go out without asking now: an automatic rule,
+    /// or a rule with a valid binding, in any project.
+    fn sends_unasked(&self, pairing_id: &str) -> bool {
+        self.rules.rules().iter().any(|rule| {
+            rule.peer == pairing_id
+                && (rule.decision == crate::inbox::Decision::Auto
+                    || crate::unasked::Binding::of_rule(rule).is_some())
+        })
+    }
+
     /// Carries out a command. Nothing here waits for the relay.
     /// Why `name` cannot be given to a new pairing, checked before the pairing is made:
     /// its grammar, or another contact has it. Nothing is done when it cannot.
@@ -1859,12 +1874,14 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
                         "that contact is not paired now; nothing was allowed".into(),
                     );
                 }
+                let unasked_already = self.sends_unasked(&pairing_id);
                 match crate::unasked::Offer::of(&pairing_id, &request_type, &project, &self.facts) {
-                    Ok(offer) => Outcome::WithoutAskingOffer(Box::new(offer)),
+                    Ok(offer) => Outcome::WithoutAskingOffer(Box::new(offer), unasked_already),
                     Err(why) => Outcome::NotBound {
                         pairing_id,
                         project,
                         why,
+                        unasked_already,
                     },
                 }
             }
@@ -1875,6 +1892,7 @@ impl<A: AlertSurface, C: Channel> Owner<A, C> {
                     facts,
                 },
                 Err(why) => Outcome::NotBound {
+                    unasked_already: self.sends_unasked(&offer.pairing_id),
                     pairing_id: offer.pairing_id,
                     project: offer.project,
                     why,
