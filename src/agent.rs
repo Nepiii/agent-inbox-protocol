@@ -511,7 +511,7 @@ pub struct Claimed {
     /// The store's `crypto/` folder held at least one entry when the store was claimed:
     /// see [`Claimed::has_key_store_entries`].
     key_store_entries: bool,
-    lock: std::fs::File,
+    lock: crate::forkguard::LockFile,
 }
 
 /// Whether another process holds the lock of the inbox at `dir`: a path the store check
@@ -523,11 +523,12 @@ pub struct Claimed {
 #[cfg(unix)]
 fn held_elsewhere(dir: &Path) -> bool {
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-    let Ok(file) = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
-        .open(dir.join("agent.lock"))
-    else {
+    let Ok(file) = crate::forkguard::LockFile::open(|| {
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+            .open(dir.join("agent.lock"))
+    }) else {
         return false;
     };
     // SAFETY: getuid has no preconditions and cannot fail.
@@ -857,7 +858,7 @@ pub struct Agent<T: Transport> {
     state: State,
     dropped: DropLog,
     /// Held for the agent's lifetime: one writer per store.
-    _lock: std::fs::File,
+    _lock: crate::forkguard::LockFile,
     /// Set when the state could not be written. Nothing is admitted or sent afterwards.
     halted: Arc<AtomicBool>,
     /// Encrypted events the relay has not accepted yet (see [`crate::queue`]).
@@ -3867,7 +3868,8 @@ mod tests {
             Err(super::AgentError::StoreUnsafe(why)) if why.contains("inbox.sock")
         ));
         // Held by another open file (as run holds it): in use.
-        let run = std::fs::File::open(dir.join("agent.lock")).unwrap();
+        let run = crate::forkguard::LockFile::open(|| std::fs::File::open(dir.join("agent.lock")))
+            .unwrap();
         run.try_lock().unwrap();
         let busy = super::Claimed::new(&dir, false).err().unwrap();
         assert!(matches!(busy, super::AgentError::StoreBusy));
@@ -3914,7 +3916,8 @@ mod tests {
         // followed.
         let elsewhere = dir.with_extension("lock");
         std::fs::write(&elsewhere, b"").unwrap();
-        let other_lock = std::fs::File::open(&elsewhere).unwrap();
+        let other_lock =
+            crate::forkguard::LockFile::open(|| std::fs::File::open(&elsewhere)).unwrap();
         other_lock.try_lock().unwrap();
         drop(run);
         std::fs::remove_file(dir.join("agent.lock")).unwrap();

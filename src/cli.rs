@@ -836,11 +836,13 @@ fn prompt_without_echo(prompt: &str) -> std::io::Result<String> {
         .write(true)
         .open("/dev/tty")?;
     let stty = |args: &[&str]| -> std::io::Result<std::process::Output> {
-        std::process::Command::new("stty")
-            .args(args)
-            .stdin(tty.try_clone()?)
-            .stderr(std::process::Stdio::null())
-            .output()
+        crate::forkguard::output(
+            std::process::Command::new("stty")
+                .args(args)
+                .stdin(tty.try_clone()?)
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null()),
+        )
     };
     let saved = stty(&["-g"])?;
     if !saved.status.success() {

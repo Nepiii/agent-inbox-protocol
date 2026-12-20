@@ -489,11 +489,11 @@ pub struct MarkerStore {
     data: MarkerData,
     /// Exclusive for the lifetime of this value. The data file is replaced atomically on
     /// every write, so the lock lives on a separate file.
-    _lock: std::fs::File,
+    _lock: crate::forkguard::LockFile,
 }
 
 impl MarkerStore {
-    fn lock(path: &Path) -> Result<std::fs::File, MarkerError> {
+    fn lock(path: &Path) -> Result<crate::forkguard::LockFile, MarkerError> {
         let lock = crate::ownerfile::lock(&path.with_extension("lock"))
             .map_err(|e| MarkerError::Unavailable(e.to_string()))?;
         lock.try_lock().map_err(|_| MarkerError::InUse)?;
