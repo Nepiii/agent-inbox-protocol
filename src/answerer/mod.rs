@@ -20,6 +20,8 @@ pub mod snapshot;
 pub mod wire;
 
 pub use child::{ask, run_answerer, Run, ANSWERER_ARG};
+#[cfg(feature = "test-support")]
+pub use child::{ask_with_hooks, BoundaryStep, TestHooks};
 pub use serve::{serve, ModelFailure, ModelRequest, ModelRoute, Passage, INSTRUCTIONS};
 pub use snapshot::{Snapshot, SnapshotError};
 

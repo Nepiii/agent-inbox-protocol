@@ -6,6 +6,9 @@
 //! member, a missing one or a duplicate is refused.
 
 use std::io::{self, Read, Write};
+use std::os::fd::{AsRawFd, RawFd};
+use std::os::unix::net::UnixStream;
+use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 
@@ -14,7 +17,7 @@ pub use super::snapshot::{Hit, Listed};
 /// The largest frame body either side accepts or sends, in bytes.
 pub const MAX_FRAME: usize = 64 * 1024;
 
-/// Why a frame could not be read.
+/// Why a frame could not be read or written.
 #[derive(Debug)]
 pub enum FrameError {
     /// The stream ended before the first byte of a frame.
@@ -23,36 +26,29 @@ pub enum FrameError {
     Truncated,
     /// The frame announced more than [`MAX_FRAME`] bytes, or none.
     Oversized,
-    /// No frame came before the read timeout.
+    /// The deadline passed before the frame was whole.
     TimedOut,
     Io(io::Error),
 }
 
-fn classify(e: io::Error) -> FrameError {
-    match e.kind() {
-        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => FrameError::TimedOut,
-        _ => FrameError::Io(e),
-    }
-}
-
-/// Reads exactly `buf.len()` bytes; `Ok(n)` with `n < buf.len()` when the stream ended.
-fn read_full(r: &mut impl Read, buf: &mut [u8]) -> Result<usize, FrameError> {
-    let mut got = 0;
-    while got < buf.len() {
-        match r.read(&mut buf[got..]) {
-            Ok(0) => break,
-            Ok(n) => got += n,
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(classify(e)),
+/// Reads one frame's body from `fill`, which reads some bytes into its buffer and returns
+/// how many (0 at the end of the stream). The body of an oversized frame is never read.
+fn read_frame_with(
+    mut fill: impl FnMut(&mut [u8]) -> Result<usize, FrameError>,
+) -> Result<Vec<u8>, FrameError> {
+    // Reads exactly `buf.len()` bytes; `Ok(n)` with `n < buf.len()` when the stream ended.
+    let mut full = |buf: &mut [u8]| -> Result<usize, FrameError> {
+        let mut got = 0;
+        while got < buf.len() {
+            match fill(&mut buf[got..])? {
+                0 => break,
+                n => got += n,
+            }
         }
-    }
-    Ok(got)
-}
-
-/// Reads one frame's body. The body of an oversized frame is never read.
-pub fn read_frame(r: &mut impl Read) -> Result<Vec<u8>, FrameError> {
+        Ok(got)
+    };
     let mut head = [0u8; 4];
-    match read_full(r, &mut head)? {
+    match full(&mut head)? {
         0 => return Err(FrameError::Closed),
         4 => {}
         _ => return Err(FrameError::Truncated),
@@ -62,14 +58,14 @@ pub fn read_frame(r: &mut impl Read) -> Result<Vec<u8>, FrameError> {
         return Err(FrameError::Oversized);
     }
     let mut body = vec![0u8; len];
-    if read_full(r, &mut body)? != len {
+    if full(&mut body)? != len {
         return Err(FrameError::Truncated);
     }
     Ok(body)
 }
 
-/// Writes one frame, in one `write_all`. A body over [`MAX_FRAME`] is refused unsent.
-pub fn write_frame(w: &mut impl Write, body: &[u8]) -> io::Result<()> {
+/// The frame of `body`, length first. A body over [`MAX_FRAME`] is refused.
+fn framed(body: &[u8]) -> io::Result<Vec<u8>> {
     if body.is_empty() || body.len() > MAX_FRAME {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -79,8 +75,110 @@ pub fn write_frame(w: &mut impl Write, body: &[u8]) -> io::Result<()> {
     let mut out = Vec::with_capacity(4 + body.len());
     out.extend_from_slice(&(body.len() as u32).to_be_bytes());
     out.extend_from_slice(body);
-    w.write_all(&out)?;
+    Ok(out)
+}
+
+/// Reads one frame's body, blocking without a deadline (the answerer's side).
+pub fn read_frame(r: &mut impl Read) -> Result<Vec<u8>, FrameError> {
+    read_frame_with(|buf| loop {
+        match r.read(buf) {
+            Ok(n) => return Ok(n),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Err(FrameError::TimedOut),
+            Err(e) if e.kind() == io::ErrorKind::TimedOut => return Err(FrameError::TimedOut),
+            Err(e) => return Err(FrameError::Io(e)),
+        }
+    })
+}
+
+/// Writes one frame, in one `write_all`, blocking without a deadline (the answerer's
+/// side). A body over [`MAX_FRAME`] is refused unsent.
+pub fn write_frame(w: &mut impl Write, body: &[u8]) -> io::Result<()> {
+    w.write_all(&framed(body)?)?;
     w.flush()
+}
+
+/// Waits until `fd` is ready for `events`, or `deadline`.
+fn wait(fd: RawFd, events: libc::c_short, deadline: Instant) -> Result<(), FrameError> {
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(FrameError::TimedOut);
+        }
+        // Rounded up to the next millisecond, so a wait never spins at zero; the caller
+        // checks the deadline again before its next read or write.
+        let ms = left
+            .as_micros()
+            .div_ceil(1000)
+            .min(libc::c_int::MAX as u128) as libc::c_int;
+        let mut p = libc::pollfd {
+            fd,
+            events,
+            revents: 0,
+        };
+        // SAFETY: `p` is one valid, writable pollfd.
+        let r = unsafe { libc::poll(&mut p, 1, ms) };
+        if r > 0 {
+            // Ready, hung up or failed: the next call says which.
+            return Ok(());
+        }
+        if r < 0 {
+            let e = io::Error::last_os_error();
+            if e.kind() != io::ErrorKind::Interrupted {
+                return Err(FrameError::Io(e));
+            }
+        }
+    }
+}
+
+/// One read or write on the nonblocking `stream`, by `deadline`: the deadline is checked
+/// before every call, and a call that would block waits in poll(2) for at most the time
+/// left.
+fn by_deadline(
+    stream: &mut UnixStream,
+    events: libc::c_short,
+    deadline: Instant,
+    mut op: impl FnMut(&mut UnixStream) -> io::Result<usize>,
+) -> Result<usize, FrameError> {
+    loop {
+        if Instant::now() >= deadline {
+            return Err(FrameError::TimedOut);
+        }
+        match op(stream) {
+            Ok(n) => return Ok(n),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                wait(stream.as_raw_fd(), events, deadline)?
+            }
+            Err(e) => return Err(FrameError::Io(e)),
+        }
+    }
+}
+
+/// Reads one frame's body from `stream`, which must be nonblocking, by `deadline` (the
+/// inbox's side). The deadline is one instant for the whole frame: no read, however
+/// little it gets, extends it.
+pub fn read_frame_by(stream: &mut UnixStream, deadline: Instant) -> Result<Vec<u8>, FrameError> {
+    read_frame_with(|buf| by_deadline(stream, libc::POLLIN, deadline, |s| s.read(buf)))
+}
+
+/// Writes one frame to `stream`, which must be nonblocking, by `deadline` (the inbox's
+/// side). The deadline is one instant for the whole frame, across partial writes. A body
+/// over [`MAX_FRAME`] is refused unsent.
+pub fn write_frame_by(
+    stream: &mut UnixStream,
+    body: &[u8],
+    deadline: Instant,
+) -> Result<(), FrameError> {
+    let out = framed(body).map_err(FrameError::Io)?;
+    let mut sent = 0;
+    while sent < out.len() {
+        match by_deadline(stream, libc::POLLOUT, deadline, |s| s.write(&out[sent..]))? {
+            0 => return Err(FrameError::Io(io::ErrorKind::WriteZero.into())),
+            n => sent += n,
+        }
+    }
+    Ok(())
 }
 
 /// A span of lines of one manifest entry, numbered from 1, both ends included. `entry` is
