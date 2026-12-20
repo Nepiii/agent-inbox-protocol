@@ -35,12 +35,13 @@ fn run(args: &[&str], env: &[(&str, &str)], stdin: &str) -> Ran {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(stdin.as_bytes())
-        .unwrap();
+    // A command may end, or stop reading, before it has read all of this (a refusal
+    // that needs no input): the write then fails with a broken pipe, which is not a
+    // failure of the test. Any other write error is.
+    let written = child.stdin.take().unwrap().write_all(stdin.as_bytes());
+    if let Err(e) = written {
+        assert_eq!(e.kind(), std::io::ErrorKind::BrokenPipe, "{e}");
+    }
     let out = child.wait_with_output().unwrap();
     Ran {
         code: out.status.code().unwrap_or(-1),
@@ -96,6 +97,18 @@ fn json_error(r: &Ran) -> Value {
 
 fn dir(name: &str) -> String {
     scratch(name).join("store").to_string_lossy().into_owned()
+}
+
+/// A command that ends without reading its input (here `--help`, given far more than a
+/// pipe holds) makes the helper's write fail with a broken pipe: that is the command's
+/// choice, not a test failure, and the run is still reported as it ended. Before this,
+/// the race between such a write and a command's end failed whole suites at random.
+#[test]
+fn input_a_command_does_not_read_is_not_a_test_failure() {
+    let unread = "x".repeat(1 << 20);
+    let help = run(&["--help"], &[], &unread);
+    assert_eq!(help.code, 0, "{}{}", help.stdout, help.stderr);
+    assert!(help.stdout.contains("agent-inbox"), "{}", help.stdout);
 }
 
 #[test]
