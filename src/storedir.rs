@@ -197,7 +197,7 @@ fn prepare_steps(dir: &Path, me: u32, owner_of: OwnerOf<'_>) -> Result<Prepared,
 pub(crate) fn prepare_socket_dir(
     dir: &Path,
     socket_name: &str,
-) -> Result<(PathBuf, std::fs::File), String> {
+) -> Result<(PathBuf, crate::forkguard::LockFile), String> {
     // SAFETY: `geteuid` has no preconditions and cannot fail.
     let me = unsafe { libc::geteuid() };
     prepare_socket_dir_as(dir, socket_name, me, &|_, meta| meta.uid())
@@ -212,7 +212,7 @@ fn prepare_socket_dir_as(
     socket_name: &str,
     me: u32,
     owner_of: OwnerOf<'_>,
-) -> Result<(PathBuf, std::fs::File), String> {
+) -> Result<(PathBuf, crate::forkguard::LockFile), String> {
     use std::os::unix::fs::FileTypeExt;
     let shown = |path: &Path, e: std::io::Error| format!("{}: {e}", path.display());
     let absolute = std::path::absolute(dir).map_err(|e| shown(dir, e))?;
@@ -268,7 +268,9 @@ fn prepare_socket_dir_as(
     check_above(&above(&absolute, owner_of)?, me)?;
     #[cfg(target_os = "macos")]
     no_access_granted(&absolute)?;
-    let lock = std::fs::File::open(&absolute).map_err(|e| shown(&absolute, e))?;
+    let lock = crate::forkguard::LockFile::open(|| {
+        std::fs::File::open(&absolute).map_err(|e| shown(&absolute, e))
+    })?;
     {
         use std::os::fd::AsRawFd;
         // SAFETY: the descriptor belongs to `lock` for the duration of the call.
