@@ -1006,14 +1006,16 @@ pub fn smoke(program: &Path, limit: Duration) -> Result<(), Refusal> {
     // output all end at this deadline; a late start gets no fresh time.
     let deadline = Instant::now() + limit;
     let mut child = loop {
-        let spawned = Command::new(program)
-            .arg("--help")
-            .env_clear()
-            .current_dir("/")
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn();
+        let spawned = crate::forkguard::spawning(|| {
+            Command::new(program)
+                .arg("--help")
+                .env_clear()
+                .current_dir("/")
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+        });
         match spawned {
             Ok(child) => break child,
             Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) && Instant::now() < deadline => {
