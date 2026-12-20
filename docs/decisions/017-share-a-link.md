@@ -1,10 +1,11 @@
 # Decision 017: share a link (0.3)
 
-Status: **proposed** (2026-12-20): design cleared by review-security after three review rounds
+Status: **accepted** (2026-12-20): the Product Lead's decision, on the owner's vision for 0.3, after
+review-security cleared the design in three review rounds
 (layer 2, the closed box, first; then the protocol: the link and its connect, account creation,
 the snapshot and consent, the automatic-send record, door 2's enrolment and OAuth, room setup
 and the door 2 lease). Design only: no code is approved by it, and none of it merges before
-v0.2.0 ships. The Product Lead's acceptance follows this review. Each flow has its states and the
+v0.2.0 ships. Each flow has its states and the
 failure tests that must pass before its code merges. The experience (the screens and their
 words) is design-ux's; this note makes its needs true or refuses them. The isolation facts come
 from primary sources (kernel documentation, man pages, Apple's documentation and developer
