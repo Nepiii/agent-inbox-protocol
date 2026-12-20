@@ -683,14 +683,23 @@ async fn command(args: &[String], secrets: EnvOrTerminal) -> Result<(), Failure>
                 cli::init_fresh(&dir, &relay, &user, "AGENTINBOX", &mut answers)
                     .await
                     .map_err(|Failure(why, exit, code)| {
+                        // Made, but its password not kept: that refusal says itself
+                        // what to do.
+                        if code == "stored-password-unusable" {
+                            return Failure(why, exit, code);
+                        }
+                        let end = if why.ends_with('.') { "" } else { "." };
                         Failure(
                             format!(
-                                "{why}. If the relay registered the name before this stopped, that name stays taken: run setup again with a new folder and another name."
+                                "{why}{end} If the relay registered the name before this stopped, that name stays taken: run setup again with a new folder and another name."
                             ),
                             exit,
                             code,
                         )
                     })?;
+                // Decision 015, 1: its relay password was made here and is kept in the
+                // inbox, under the passphrase.
+                eprintln!("  Unlocking your inbox also unlocks its relay account.");
             }
             // Decision 015, 1: setup ends by opening the inbox here, with the secrets it
             // already has; nothing is asked again.
