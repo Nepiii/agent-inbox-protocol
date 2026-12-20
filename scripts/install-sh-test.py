@@ -507,6 +507,10 @@ class Composes(unittest.TestCase):
         self.assertIn(f"| sha256sum | cut -c 1-64)\" = {installer} ]", linux)
         for command in (mac[0], linux):
             self.assertNotIn("mktemp", command)
+            # zsh replaces a word that starts with an unquoted '=' and a name (equals
+            # expansion: =https would become the path of a command named https).
+            self.assertNotRegex(command, r"(^|\s)=\S")
+            self.assertIn("--proto '=https' --proto-redir '=https'", command)
             self.assertIn(f"https://agentinboxprotocol.com/install-{TAG})", command)
 
     def test_wellformed_raw_archives_pass(self):
