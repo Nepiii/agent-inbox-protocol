@@ -28,7 +28,8 @@ and pair them with each other. You need two relay invitations, one for each inbo
   printed, exactly as it is (keep any quotation marks), followed by a space and the word
   `setup`, for example `/Users/sam/aip/agent-inbox setup`. At the first question, type a new
   folder, `~/agent-inbox-2` (not the suggested one); then give the second invitation and another
-  name on the relay.
+  name on the relay. Answer the other questions as in step 2: the same relay address, and a
+  passphrase of its own.
 - When it is ready, the second inbox prints its own line to open it again, longer, ending with
   `--dir` and its folder, for example `/Users/sam/aip/agent-inbox --dir /Users/sam/agent-inbox-2`.
   To open the second inbox, paste that complete line on its own.
@@ -121,7 +122,8 @@ inbox>
 Your inbox is open in this window. From here to the end, everything is typed after `inbox>`,
 in this one window. Keep it open: your inbox answers only while it is. From here on, when your
 inbox asks you a question, your answer appears on the line under it; a command you type after
-`inbox>` stays on that line.
+`inbox>` stays on that line. When a line starting with `*` appears, no new `inbox>` follows it:
+just type your next command, and `inbox>` comes back after you press Return.
 
 ## 3. Add a contact
 

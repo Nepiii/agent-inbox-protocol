@@ -70,15 +70,15 @@ pub(crate) fn staging(path: &Path) -> io::Result<File> {
 }
 
 /// A lock file at `path`, open for writing: made owner-only if it is new; an existing
-/// one is opened as it is.
-pub(crate) fn lock(path: &Path) -> io::Result<File> {
-    match create(path) {
+/// one is opened as it is. Opened under the unit tests' fork guard ([`crate::forkguard`]).
+pub(crate) fn lock(path: &Path) -> io::Result<crate::forkguard::LockFile> {
+    crate::forkguard::LockFile::open(|| match create(path) {
         Ok(file) => Ok(file),
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
             std::fs::OpenOptions::new().write(true).open(path)
         }
         Err(e) => Err(e),
-    }
+    })
 }
 
 #[cfg(all(test, unix))]
@@ -190,14 +190,18 @@ mod tests {
     fn files_made_here_are_owner_only_under_any_umask() {
         let me = std::env::current_exe().unwrap();
         for mask in ["0000", "0002", "0022"] {
-            let out = std::process::Command::new("/bin/sh")
-                .arg("-c")
-                .arg(format!(
-                    "umask {mask}; exec \"$0\" --exact ownerfile::tests::files_made_here_are_owner_only --test-threads=1"
-                ))
-                .arg(&me)
-                .output()
-                .unwrap();
+            let out = crate::forkguard::output(
+                std::process::Command::new("/bin/sh")
+                    .arg("-c")
+                    .arg(format!(
+                        "umask {mask}; exec \"$0\" --exact ownerfile::tests::files_made_here_are_owner_only --test-threads=1"
+                    ))
+                    .arg(&me)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped()),
+            )
+            .unwrap();
             let text = String::from_utf8_lossy(&out.stdout);
             assert!(
                 out.status.success() && text.contains("test result: ok. 1 passed"),
