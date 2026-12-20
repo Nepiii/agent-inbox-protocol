@@ -308,8 +308,8 @@ Inside `run`, type `help`. The commands are:
 | `ask <contact> <question>` | Sends a question: everything after the contact is the question (enclosing quotes are dropped); with nothing after the contact, it is asked for on the next line. It is sent as `fact.lookup` in the project `general` (Decision 015): `--project <name>`, `--type <type>` and `--minutes <n>` change that, for those who keep several projects or types. Valid for 60 minutes unless you say otherwise (at most seven days). At most 64 questions can be open at once. The inbox says `Asked sam. No answer yet: …`; the answer appears later as `* sam answered your question "…":` with each statement and its source, or as a refusal, which never says why. |
 | `rules`, `peers` | Lists the rules and the pairings: each pairing's ID, then your name for the contact (or `no name yet`), its account and its state. |
 | `rename <contact> <name>` | Changes your name for a contact (the contact given by its name or its pairing ID). Only the name changes: no rule, grant or decision. |
-| `fact add` | Adds a fact your inbox may answer from (Decision 015), one question at a time: the fact in one line, where it comes from (a short source label, sent with every answer), the date of that source, whether you checked the fact against it, then what an answer would send, and `Save this fact? [y/N]`. It may answer `fact.lookup` questions in the project `general` (with --project and a name, for another). The session writes it to `facts.json` itself, as `fact add` beside a stopped inbox does, and uses it at once, and says `Saved. For now, you'll need to approve any reply that includes this fact.`; while no contact has a rule yet, it adds `Next:  allow ana` (or `allow <contact>` with several contacts). It changes no one's permission. If a rule already answers that project automatically, the fact is not saved: it would go out without asking you. Every question is shown in full before its answer counts. |
-| `allow <contact>` | Lets that contact receive answers from your facts (in `general`, or `--project <name>`), after `Allow this? [y/N]`. Each reply waits for you: you see the exact reply before it is sent (a rule with the decision `needsApproval`). Written to `rules.json` by the session, in place of any rule for the same contact, type and project, and used at once. |
+| `fact add` | Adds a fact your inbox may answer from (Decision 015), one question at a time: the fact in one line, where it comes from (a short source label, sent with every answer), the date of that source, whether you checked the fact against it, then what an answer would send, and `Save this fact? [y/N]`. It may answer `fact.lookup` questions in the project `general` (with --project and a name, for another). The session writes it to `facts.json` itself, as `fact add` beside a stopped inbox does, and uses it at once, and says `Saved. For now, you'll need to approve any reply that includes this fact.`; while no contact has a rule yet, it adds `Next:  allow ana` (or `allow <contact>` with several contacts). If a contact's replies about that project go out without asking ("Answering without asking" below), it says instead `Saved. A reply that includes this fact waits for your review.` and `It is not among the facts ana gets without asking you: for that, allow it there again.` It changes no one's permission. If a rule already answers that project automatically, the fact is not saved: it would go out without asking you. Every question is shown in full before its answer counts. |
+| `allow <contact> [--without-asking]` | Lets that contact receive answers from your facts (in `general`, or `--project <name>`), after `Allow this? [y/N]`. Each reply waits for you: you see the exact reply before it is sent (a rule with the decision `needsApproval`). Written to `rules.json` by the session, in place of any rule for the same contact, type and project, and used at once. With `--without-asking`, it is the separate, deliberate step of "Answering without asking" below. While that contact's replies go out without asking, `allow <contact>` asks only `Switch ana's inbox back to review-first for general? [y/N]`. |
 | `revoke <contact>` | Revokes a pairing at once, on your side: from then on nothing more is handed over for it or accepted from it. It cannot take back a reply already handed over to encryption before it. The other owner's agent is not told and still lists the pairing as active. |
 | `retire <contact>` | Retires a revoked pairing: it leaves the list together with the replay record it kept, and its room is remembered so that it is never used again. This frees replay capacity (see Limits). It cannot be undone, and only a revoked pairing can be retired. |
 | `grant <contact> <minutes> <asks> <template>[,<template>...]` | Lets your AI agent ask that peer with these templates (see "An AI agent asking through the inbox"). The purpose is asked for next, then everything the grant allows is shown, and only `yes` makes it. At most 24 hours and 50 asks. |
@@ -349,6 +349,92 @@ wrote. Without an owner terminal (`--non-interactive`, or no terminal at all), i
 depends on the output: as text, the line goes to standard output on a best-effort basis,
 like other output there; with `--json`, `run`'s notices are not printed at all, this
 one included. `peers` is the place to check a pairing's state.
+
+### Answering without asking
+
+Not part of the guided path, and never asked about unless you type it. `allow ana
+--without-asking` (with `--project <name>` for another project than `general`) shows every
+fact that could leave this way, in full, then asks:
+
+```
+Let ana's inbox receive automatic replies about general?
+ana is your name for the contact you paired on 2026-12-11.
+
+These are the only facts it could receive, each with the source details shown:
+   1. The seed order is due on 2030-03-01.
+      source order email, recorded 2029-12-01
+That is all of it: 1 fact.
+
+Replies with these facts can go out without asking you again, as often as ana asks.
+Only these facts, as shown. A fact you add or change later waits for you, as now, until you
+allow it here again.
+To go back to reviewing each reply:  allow ana
+
+Type y to allow automatic replies for these facts.
+Press Return to keep reviewing each reply: y
+ana's inbox now gets automatic replies about general, from this 1 fact only.
+```
+
+- **The way back** names the project when it is not `general` (`allow ana --project garden`),
+  since `allow ana` alone means `general`.
+- **The list** is every fact of the project that answers `fact.lookup` and that you checked
+  against its source (`fact add`'s question), with everything a reply sends of it: the
+  statement, the source, and the recorded time (its day when it is midnight UTC, as
+  `fact add` records it, otherwise the whole UTC time). A fact you did not check is never
+  listed and never sent this way. The recorded day of the pairing is shown for a pairing
+  made by this version or later; an older pairing says the day was not recorded. With no
+  such fact, the inbox says so and changes nothing.
+- **The contact** must be one of your contacts, paired now, and named by you (`rename`
+  first otherwise); anything else is refused as `allow` refuses it, and nothing is asked.
+- **The yes** is `y` alone. Return, `n` or anything else changes nothing, and what is said
+  then is what holds for that contact, over its rules in every project:
+  - every reply waits for you: `Nothing was allowed. Each reply to ana still waits for you.`;
+  - no rule lets it ask (its questions are refused): `Nothing was allowed. ana still gets no
+    answers from you. To let ana ask, with each reply waiting for you:  allow ana` (with
+    `--project <name>` after it when the offer was for another project than `general`);
+  - some replies can already go out without asking (a binding made earlier, or an older
+    `auto` rule): `Nothing was allowed, and nothing changed. Some replies to ana can still go
+    out without asking you. Type  rules  to see which permissions are in force.`
+  The screen's last line is `Press Return to keep reviewing each reply:` only in the first
+  case, and `Press Return to leave permissions unchanged:` otherwise. The same holds for an
+  offer with no eligible fact and for a yes that cannot be bound.
+- **The binding.** On `y` the session writes the rule for that contact, `fact.lookup` and the
+  project to `rules.json`, in one step as `allow` writes (staged, then replacing the file,
+  the previous one kept as `rules.json.bak`): the decision `needs-approval`, with a
+  `withoutAsking` record of exactly what was shown: the pairing ID, the type, the project,
+  each fact's ID with the SHA-256 of its exact sent content (statement and provenance entry:
+  source, project, recorded time, in RFC 8785 canonical form), and a SHA-256 of the whole
+  set. No fact text is in it. If the facts changed after they were shown, or the record
+  cannot be made or written, nothing changes: `Nothing was allowed: <why>.`, followed by what
+  holds, as above. A rule from before (`allow`, or an
+  `auto` rule of `rule add`) is replaced by this one.
+- **The check at the release gate.** A reply goes out without asking only if the contact's
+  rule carries a `withoutAsking` record that checks out (this version, no field more or
+  less, no fact twice, the set's digest matching, and the same contact, type and project
+  as its rule, beside `needs-approval`), the reply carries at least one fact, every one of
+  them is still checked, and every one is in the record with an identical digest,
+  recomputed at that moment from the reply exactly as it would be sent. Anything else
+  waits for you exactly as before (`* A reply is waiting for you. Type:  review`), with
+  nothing said to the asker: a fact added after the yes, a fact changed (its statement or
+  its source), removed and added again differently, or no longer checked, a reply that
+  says there are no facts, and a record that is missing, unreadable or altered. The same
+  content saved again is the version you saw, and still goes. A refusal still gives the
+  asker no reason.
+- **The notice.** When a reply goes out this way, the open inbox prints one line, with no
+  content: `* A reply was sent to ana without asking you.`
+- **`fact add`** while a contact has this permission saves the fact as usual: it is not
+  among the facts shown, so a reply that includes it waits for you, until you allow it on
+  this screen again. The inbox says so in place of the `Next:  allow` hint. An older `auto`
+  rule keeps its own refusal: `fact add` still saves nothing that such a rule would send.
+- **Going back.** While a contact has this permission, `allow ana` asks only `Switch ana's
+  inbox back to review-first for general? [y/N]`. `y` writes the rule without the record
+  (`Replies about general now wait for your review.`); anything else changes nothing.
+- **Older rules.** An `auto` rule written before (by `rule add`) is not changed: it still
+  answers from every fact in its scope, facts checked later included, and its replies are
+  printed as before. `rules` lists a rule with a record as `needs-approval, except replies
+  from the N fact(s) you allowed without asking`; the JSON listing keeps its fixed fields
+  and leaves the record out. A version of this program from before this step refuses to
+  start with a `rules.json` that holds a record.
 
 ## Driving agent-inbox from an agent or a script
 

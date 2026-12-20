@@ -1991,6 +1991,7 @@ impl<T: Transport> Agent<T> {
                 key_share_open: false,
                 name: None,
                 awaiting_peer,
+                paired_on: Some(today()),
             },
         );
         self.save()?;
@@ -3385,6 +3386,7 @@ impl<T: Transport> crate::owner::Channel for Agent<T> {
                 pairing_id: p.id.clone(),
                 name: p.name.clone(),
                 user_id: p.pin.user_id.clone(),
+                paired_on: p.paired_on.clone(),
                 state: match p.state {
                     PairingState::Active => "active",
                     PairingState::AwaitingRoom => "awaiting-room",
@@ -3578,6 +3580,12 @@ pub fn read_pairings(dir: &Path) -> Result<Vec<PairingRecord>, AgentError> {
             }
         })
         .collect())
+}
+
+/// Today, in UTC, as year-month-day.
+fn today() -> String {
+    let d = OffsetDateTime::now_utc().date();
+    format!("{:04}-{:02}-{:02}", d.year(), u8::from(d.month()), d.day())
 }
 
 fn state_err(e: impl std::fmt::Display) -> AgentError {
