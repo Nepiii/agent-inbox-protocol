@@ -329,6 +329,112 @@ you are dropped when the inbox closes: the person who asked is not told, and has
 
 `help` lists every command.
 
+## Connect your AI agent (optional)
+
+Your AI agent (Claude Code here) can ask the other person's inbox through yours, but only with
+questions you wrote, called templates, and only within a grant you give it. Know this first:
+
+- **Use made-up data only.** The agent runs as you and can read everything you can. What it
+  asks, and the answers it gets, pass through Claude Code, which may send them to its model
+  provider.
+- **A grant is for any program running as you** that reaches your inbox's socket, not only the
+  agent you meant.
+
+Here Ana's agent will ask Sam. Ana does these steps; Sam has already allowed her (step 4).
+
+**A template**, with your inbox closed. Type `quit` in your inbox's window, then:
+
+```
+agent-inbox --dir ~/agent-inbox template add
+```
+
+It asks one thing at a time:
+
+```
+A template is a question your AI agent may send in your words, filling in only its inputs.
+Its ID (letters, digits, - and _, up to 64): seed-date
+Which request type?
+  1. fact.lookup: a question answered from the project's recorded facts
+  2. billing.question: a question about amounts, invoices or payment for the project
+  3. activity.query: a question about what the owner or their agent has been doing
+Number: 1
+Which project? Its name: general
+The question, in your words. Put each part your agent fills in as a {name}, for example: When is order {order_ref} due?
+Question: When is the seed order due?
+How many minutes does a question stay valid? 1 to 10080 [60]:
+Template seed-date: fact.lookup about project "general", valid 60 minutes.
+  The peer reads, for example: When is the seed order due?
+This text is sent to the peer in your words; inputs limit the format, not the meaning: a choice, a reference or a number can still carry something sensitive.
+Write this template? [y/N] y
+Template 1 written.
+```
+
+Answer `1` and `general` as shown: they match the facts of steps 4 to 6. A template sends
+nothing and grants nothing by itself.
+
+**Open your inbox with its agent endpoint.** In the same window:
+
+```
+agent-inbox --dir ~/agent-inbox run --agent
+```
+
+After your passphrase it opens as usual, and adds:
+
+```
+no isolation: the agent runs as you and can read everything you can
+Agent endpoint: /Users/ana/agent-inbox/agent/inbox.sock (1 template(s), 0 template record(s) rejected). Grant with: grant
+```
+
+The line printed for opening your inbox another day opens it without the agent endpoint; use
+the `run --agent` line above whenever you want your agent to ask.
+
+**Connect Claude Code**, in a new window:
+
+```
+agent-inbox --dir ~/agent-inbox connect claude
+```
+
+It worked when its first line is `connect: your inbox's agent endpoint answers.` It then says
+what connecting gives and how to undo it, and prints one line that starts with
+`claude mcp add`. In the folder of the project where you use Claude Code, run that line,
+copied whole from this window (never through a chat or an email, which can break it).
+
+**Give your agent a grant**, in your inbox's window: for 60 minutes and at most 3 questions
+with the `seed-date` template:
+
+```
+grant sam 60 3 seed-date
+```
+
+It asks the grant's purpose (never sent to the other person), shows everything the grant
+allows, and makes it only if you type `yes`:
+
+```
+Purpose of this grant (one line; shown to you and in your agent's grant listing, never sent to the peer):
+check the seed order date
+Grant for your agent: ask pairing-0001 (fact.lookup / general), at most 3 time(s), for 60 minute(s).
+Purpose (shown to you and in your agent's grant listing, never sent to the peer): check the seed order date
+Template seed-date: "When is the seed order due?"
+Every input value your agent chooses is sent to the peer, encrypted. An input's form does not limit what it means.
+Type yes to grant exactly this, anything else to cancel:
+yes
+Granted g-d399141a14d1952467a2d2913f890d23: sam / general with seed-date, 3 ask(s), until 2026-12-20T16:02:48.124603159Z.
+```
+
+The grant screen names the contact by its pairing number (`pairing-0001`); `grants` and the
+granted line use the name you gave it.
+
+**Ask.** Start Claude Code in that project folder and ask it to list its inbox grants, then to
+ask the other person's inbox through one. The other person approves the reply as in step 6;
+until they do, your agent waits.
+
+**To end it:** `grants` lists your grants, and `ungrant` followed by one from that list ends it
+at once; `quit` ends them all. In the project folder, `claude mcp remove agent-inbox -s local`
+removes the connection from Claude Code; it does not end a grant.
+
+What has been shown so far: each screen above, from the program; not yet an agent asking end to
+end through a real model.
+
 ## If something goes wrong
 
 | You see | What to do |
