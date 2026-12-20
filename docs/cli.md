@@ -397,6 +397,8 @@ Press Return to keep reviewing each reply: y
 ana's inbox now gets automatic replies about general, from this 1 fact only.
 ```
 
+- **The way back** names the project when it is not `general` (`allow ana --project garden`),
+  since `allow ana` alone means `general`.
 - **The list** is every fact of the project that answers `fact.lookup` and that you checked
   against its source (`fact add`'s question), with everything a reply sends of it: the
   statement, the source, and the recorded time (its day when it is midnight UTC, as
