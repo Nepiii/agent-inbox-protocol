@@ -13,7 +13,7 @@
 use std::ffi::CStr;
 use std::fs::Permissions;
 use std::io;
-use std::os::fd::{AsRawFd, RawFd};
+use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
@@ -25,7 +25,7 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use super::child::{await_ready, wait_for, wait_until, Run, ANSWERER_ARG};
+use super::child::{await_ready, wait_for, wait_until, Boundary, Run, ANSWERER_ARG};
 use super::probe::{random_hex, Probes};
 use super::serve::{serve, ModelRoute};
 use super::snapshot::Snapshot;
@@ -43,9 +43,6 @@ const GRACE: Duration = Duration::from_millis(500);
 const TEARDOWN: Duration = Duration::from_secs(5);
 /// How often the inbox samples the answerer's memory.
 const WATCH_EVERY: Duration = Duration::from_millis(10);
-/// The highest descriptor limit under which every descriptor is marked close-on-exec one
-/// by one (macOS has no close_range).
-const MOST_FDS: u64 = 1 << 20;
 
 /// Runs one question in the closed box; see [`super::ask`].
 pub(super) fn ask_boxed(
@@ -105,8 +102,16 @@ pub(super) fn ask_boxed(
         .args(probes.args());
     #[cfg(feature = "test-support")]
     command.args(&profile.test.answerer_args);
-    let spawned = prepare(&mut command, &profile.limits, Some(socket)).and_then(|()| {
-        let mut child = command.spawn()?;
+    // Exactly the socket crosses exec.
+    let Ok(boundary) = Boundary::new(Some(socket), None) else {
+        probes.remove();
+        scratch.remove();
+        return ended(Ended::StartFailed);
+    };
+    #[cfg(feature = "test-support")]
+    let boundary = boundary.failing(profile.test.fail);
+    prepare(&mut command, &profile.limits, boundary);
+    let spawned = command.spawn().and_then(|mut child| {
         match Watch::start(child.id(), profile.limits.memory) {
             Ok(watch) => Ok((child, watch)),
             Err(e) => {
@@ -235,7 +240,9 @@ fn check(
         .arg(scratch);
     #[cfg(feature = "test-support")]
     command.args(&profile.test.check_args);
-    prepare(&mut command, &profile.limits, None).map_err(|_| Unavailable::Confinement)?;
+    // No descriptor crosses exec but the standard ones.
+    let boundary = Boundary::new(None, None).map_err(|_| Unavailable::Confinement)?;
+    prepare(&mut command, &profile.limits, boundary);
     let mut child = command.spawn().map_err(|_| Unavailable::Program)?;
     match wait_until(&mut child, by) {
         Some(status) if status.success() => Ok(()),
@@ -245,9 +252,10 @@ fn check(
 
 /// Sets what every process the inbox starts for the box gets: an empty environment, `/`
 /// as its folder, `/dev/null` as standard input, output and error, a process group of its
-/// own, the resource limits, and no descriptor but `keep` (in the child, every other one is
-/// made close-on-exec and `keep` inheritable).
-fn prepare(command: &mut Command, limits: &Limits, keep: Option<RawFd>) -> io::Result<()> {
+/// own, the resource limits, and no descriptor but the ones `boundary` keeps: the inbox's
+/// one descriptor boundary ([`Boundary`]), the same as for every answerer it starts. Any
+/// error fails the spawn.
+fn prepare(command: &mut Command, limits: &Limits, mut boundary: Boundary) {
     command
         .env_clear()
         .current_dir("/")
@@ -255,10 +263,6 @@ fn prepare(command: &mut Command, limits: &Limits, keep: Option<RawFd>) -> io::R
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .process_group(0);
-    // Every descriptor this process can hold is below a bound that a lowered soft limit
-    // does not shrink: the hard limit when it is finite, otherwise the kernel's per-process
-    // maximum (kern.maxfilesperproc). Without a bound we can trust, nothing is started.
-    let top = descriptor_bound()?;
     // macOS enforces no address-space limit a process can start under (RLIMIT_AS cannot
     // be set below what its shared library region already maps): the memory limit is the
     // inbox's watch of the answerer's footprint ([`Watch`]).
@@ -270,20 +274,11 @@ fn prepare(command: &mut Command, limits: &Limits, keep: Option<RawFd>) -> io::R
         (libc::RLIMIT_CORE, 0),
     ];
     // SAFETY: the closure runs in the child between fork and exec and makes only
-    // async-signal-safe system calls (fcntl, setrlimit) on copied values.
+    // async-signal-safe system calls (Boundary::apply's proc_pidinfo and fcntl, then
+    // setrlimit) on copied values and memory it owns, allocated before the fork.
     unsafe {
         command.pre_exec(move || {
-            for fd in 3..top {
-                if Some(fd) != keep {
-                    // A number that is not open fails with EBADF, which is fine.
-                    libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
-                }
-            }
-            if let Some(fd) = keep {
-                if libc::fcntl(fd, libc::F_SETFD, 0) != 0 {
-                    return Err(io::Error::last_os_error());
-                }
-            }
+            boundary.apply()?;
             for (resource, value) in limits {
                 let limit = libc::rlimit {
                     rlim_cur: value,
@@ -296,46 +291,6 @@ fn prepare(command: &mut Command, limits: &Limits, keep: Option<RawFd>) -> io::R
             Ok(())
         });
     }
-    Ok(())
-}
-
-/// The bound below which every descriptor of this process lies, whatever the soft limit
-/// is now: the hard RLIMIT_NOFILE when finite, else `kern.maxfilesperproc`. It fails
-/// closed when neither can be read or the bound is above [`MOST_FDS`].
-fn descriptor_bound() -> io::Result<RawFd> {
-    // SAFETY: an all-zero rlimit is a valid value to be overwritten.
-    let mut now: libc::rlimit = unsafe { std::mem::zeroed() };
-    // SAFETY: `now` is writable.
-    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut now) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let bound = if now.rlim_max != libc::RLIM_INFINITY {
-        now.rlim_max
-    } else {
-        let mut value: libc::c_int = 0;
-        let mut size = std::mem::size_of::<libc::c_int>();
-        let name = b"kern.maxfilesperproc\0";
-        // SAFETY: the name is NUL-terminated; `value` and `size` are writable and match.
-        let r = unsafe {
-            libc::sysctlbyname(
-                name.as_ptr().cast(),
-                (&mut value as *mut libc::c_int).cast(),
-                &mut size,
-                std::ptr::null_mut(),
-                0,
-            )
-        };
-        if r != 0 || value <= 0 {
-            return Err(io::Error::other(
-                "the descriptor bound cannot be read: nothing was started",
-            ));
-        }
-        value as libc::rlim_t
-    };
-    if bound > MOST_FDS {
-        return Err(io::Error::other("too many descriptors to close"));
-    }
-    Ok(bound as RawFd)
 }
 
 // ---------------------------------------------------------------------------------------

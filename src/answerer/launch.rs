@@ -19,7 +19,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use super::child::{
-    await_ready, wait_for, wait_until, Run, ANSWERER_ARG, BOX_PROGRAM, BOX_SCRATCH,
+    await_ready, wait_for, wait_until, Boundary, Run, ANSWERER_ARG, BOX_PROGRAM, BOX_SCRATCH,
 };
 use super::confine;
 use super::probe::Probes;
@@ -104,9 +104,16 @@ pub(super) fn ask_boxed(
     args.extend(probes.args());
     #[cfg(feature = "test-support")]
     args.extend(profile.test.answerer_args.iter().map(OsString::from));
+    // Exactly the socket and bubblewrap's info pipe cross exec.
+    let Ok(boundary) = Boundary::new(Some(socket), Some(info)) else {
+        probes.remove();
+        return ended(Ended::StartFailed);
+    };
+    #[cfg(feature = "test-support")]
+    let boundary = boundary.failing(profile.test.fail);
     let mut command = Command::new(&plan.bwrap);
     command.args(&args);
-    prepare(&mut command, &profile.limits, &[socket, info]);
+    prepare(&mut command, &profile.limits, boundary);
     let spawned = command.spawn();
     drop(theirs);
     drop(info_write);
@@ -255,9 +262,11 @@ fn check(plan: &Plan, profile: &Profile, by: Instant) -> Result<(), Unavailable>
         ]
         .map(OsString::from),
     );
+    // No descriptor crosses exec but the standard ones.
+    let boundary = Boundary::new(None, None).map_err(|_| Unavailable::Bubblewrap)?;
     let mut command = Command::new(&plan.bwrap);
     command.args(&args);
-    prepare(&mut command, &profile.limits, &[]);
+    prepare(&mut command, &profile.limits, boundary);
     command.stderr(Stdio::piped());
     let mut child = command.spawn().map_err(|_| Unavailable::Bubblewrap)?;
     let status = wait_until(&mut child, by);
@@ -274,9 +283,9 @@ fn check(plan: &Plan, profile: &Profile, by: Instant) -> Result<(), Unavailable>
 
 /// Sets what every process the inbox starts for the box gets: an empty environment, `/`
 /// as its folder, `/dev/null` as standard input, output and error, the resource limits,
-/// and no descriptor but `keep` (every other one is made close-on-exec in the child, then
-/// `keep` is made inheritable).
-fn prepare(command: &mut Command, limits: &Limits, keep: &[RawFd]) {
+/// and no descriptor but the ones `boundary` keeps: the inbox's one descriptor boundary
+/// ([`Boundary`]), the same as for every answerer it starts. Any error fails the spawn.
+fn prepare(command: &mut Command, limits: &Limits, mut boundary: Boundary) {
     command
         .env_clear()
         .current_dir("/")
@@ -291,12 +300,9 @@ fn prepare(command: &mut Command, limits: &Limits, keep: &[RawFd]) {
         // No core file: it would hold the question and the passages.
         (libc::RLIMIT_CORE, 0),
     ];
-    let mut kept = [-1 as RawFd; 2];
-    for (slot, fd) in kept.iter_mut().zip(keep) {
-        *slot = *fd;
-    }
     // SAFETY: the closure runs in the child between fork and exec and makes only
-    // async-signal-safe system calls (setrlimit, close_range, fcntl) on copied values.
+    // async-signal-safe system calls (setrlimit, then Boundary::apply's close_range and
+    // fcntl) on copied values and memory it owns, allocated before the fork.
     unsafe {
         command.pre_exec(move || {
             for (resource, value) in limits {
@@ -308,22 +314,7 @@ fn prepare(command: &mut Command, limits: &Limits, keep: &[RawFd]) {
                     return Err(io::Error::last_os_error());
                 }
             }
-            const CLOSE_RANGE_CLOEXEC: libc::c_uint = 1 << 2;
-            if libc::syscall(
-                libc::SYS_close_range,
-                3 as libc::c_uint,
-                libc::c_uint::MAX,
-                CLOSE_RANGE_CLOEXEC,
-            ) != 0
-            {
-                return Err(io::Error::last_os_error());
-            }
-            for fd in kept {
-                if fd >= 0 && libc::fcntl(fd, libc::F_SETFD, 0) != 0 {
-                    return Err(io::Error::last_os_error());
-                }
-            }
-            Ok(())
+            boundary.apply()
         });
     }
 }

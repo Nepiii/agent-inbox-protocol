@@ -17,8 +17,8 @@ use std::time::{Duration, Instant};
 
 use agent_inbox::answerer::snapshot::{manifest_bytes, manifest_digest, ManifestEntry};
 use agent_inbox::answerer::{
-    ask, Bounds, Ended, ModelFailure, ModelRequest, ModelRoute, NotHolding, Outcome, Probe,
-    Profile, Run, Snapshot, Unavailable,
+    ask, BoundaryStep, Bounds, Ended, ModelFailure, ModelRequest, ModelRoute, NotHolding, Outcome,
+    Probe, Profile, Run, Snapshot, Unavailable,
 };
 use sha2::{Digest, Sha256};
 
@@ -270,6 +270,26 @@ fn the_answerer_holds_only_standard_descriptors_and_its_socket_and_no_environmen
     }
     // No variable at all (no bubblewrap here to set PWD).
     assert_eq!(report(&run(&acting("env", &["env"]))), "env []");
+}
+
+#[test]
+fn a_failed_descriptor_boundary_starts_no_box() {
+    require_box();
+    let _one = one_at_a_time();
+    for step in [BoundaryStep::MarkAll, BoundaryStep::ClearSocket] {
+        let mut p = profile("boundary-fails");
+        p.test.fail = Some(step);
+        // The answerer is not started, so no probe is tried and no control is consulted;
+        // the scratch and probe folders are removed (run_with checks).
+        let asked = run(&p);
+        assert_eq!(
+            asked.run.outcome,
+            Outcome::Ended(Ended::StartFailed),
+            "{step:?}"
+        );
+        assert_eq!(asked.run.pid, None, "{step:?}");
+        assert!(asked.calls.is_empty(), "{step:?}");
+    }
 }
 
 #[test]

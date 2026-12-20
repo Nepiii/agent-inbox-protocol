@@ -12,8 +12,8 @@ use std::time::{Duration, Instant};
 use agent_inbox::answerer::snapshot::{manifest_bytes, manifest_digest, ManifestEntry, SpanError};
 use agent_inbox::answerer::wire::{read_frame, write_frame, MAX_FRAME};
 use agent_inbox::answerer::{
-    ask_unboxed, serve, Bounds, Ended, ModelFailure, ModelRequest, ModelRoute, Outcome, Snapshot,
-    SnapshotError,
+    ask_unboxed, ask_with_hooks, serve, BoundaryStep, Bounds, Ended, ModelFailure, ModelRequest,
+    ModelRoute, Outcome, Snapshot, SnapshotError, TestHooks,
 };
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -83,6 +83,7 @@ fn standard(name: &str) -> (Revision, Snapshot) {
 
 type During = Arc<Mutex<Option<Box<dyn FnMut() + Send>>>>;
 /// What the fd test saw of one answerer process: pid, descriptors, environment, arguments.
+#[cfg(target_os = "linux")]
 type Seen = Arc<Mutex<Vec<(u32, Vec<(String, String)>, Vec<u8>, Vec<u8>)>>>;
 
 /// The model route of the tests: records each request, answers with canned text.
@@ -375,11 +376,24 @@ const QUESTION: &str = "How long do refunds take?";
 fn converse(
     snapshot: &Snapshot,
     bounds: Bounds,
+    admitted: impl FnMut() -> bool,
+    fake: &Fake,
+    script: impl FnOnce(&mut Answerer) + Send + 'static,
+) -> (Outcome, Vec<ModelRequest>) {
+    let (ours, theirs) = UnixStream::pair().unwrap();
+    converse_on(ours, theirs, snapshot, bounds, admitted, fake, script)
+}
+
+/// [`converse`] on a socketpair the test has prepared.
+fn converse_on(
+    mut ours: UnixStream,
+    theirs: UnixStream,
+    snapshot: &Snapshot,
+    bounds: Bounds,
     mut admitted: impl FnMut() -> bool,
     fake: &Fake,
     script: impl FnOnce(&mut Answerer) + Send + 'static,
 ) -> (Outcome, Vec<ModelRequest>) {
-    let (mut ours, theirs) = UnixStream::pair().unwrap();
     let driver = std::thread::spawn(move || {
         let mut a = Answerer(theirs);
         script(&mut a);
@@ -712,6 +726,126 @@ fn every_bound_ends_the_question() {
         Ended::TimedOut
     );
     assert!(started.elapsed() < Duration::from_secs(5));
+}
+
+// The question's deadline is one instant for all of its I/O: progress inside a frame, a
+// byte at a time, does not extend it.
+
+/// The slack allowed past the deadline for the question to end and the test's peer to stop.
+const SLACK: Duration = Duration::from_millis(500);
+
+#[test]
+fn a_frame_trickled_a_byte_at_a_time_ends_at_the_deadline() {
+    let total = Duration::from_millis(500);
+    let b = Bounds {
+        total_time: total,
+        ..Bounds::default()
+    };
+    let started = Instant::now();
+    let why = ends("trickle", b, |a| {
+        a.question();
+        // A valid request, padded to 104 bytes in all: 5 seconds at one byte per 50 ms,
+        // each byte well inside any one read's wait.
+        let body = format!("{:<100}", r#"{"op":"list"}"#);
+        let mut bytes = (body.len() as u32).to_be_bytes().to_vec();
+        bytes.extend_from_slice(body.as_bytes());
+        for byte in bytes {
+            if a.0.write_all(&[byte]).is_err() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    });
+    let took = started.elapsed();
+    assert_eq!(why, Ended::TimedOut);
+    assert!(took >= total, "{took:?}");
+    assert!(took < total + SLACK, "{took:?}");
+}
+
+/// A file of 200 lines of 299 characters: one `read` of all of it is a reply of about 60 kB.
+fn big(name: &str) -> (Revision, Snapshot) {
+    let line = format!("{}\n", "x".repeat(299));
+    let text = line.repeat(200);
+    let r = revision(name, &[("big.txt", text.as_str())]);
+    let s = Snapshot::load(&r.dir, &r.manifest, &r.digest).unwrap();
+    (r, s)
+}
+
+#[test]
+fn a_reply_read_slowly_ends_at_the_deadline() {
+    let (_r, s) = big("slow-reader");
+    let (ours, theirs) = UnixStream::pair().unwrap();
+    // The smallest send buffer, so the reply cannot be queued at once.
+    let size: libc::c_int = 4096;
+    // SAFETY: `size` is a c_int, as SO_SNDBUF expects.
+    let r = unsafe {
+        libc::setsockopt(
+            std::os::fd::AsRawFd::as_raw_fd(&ours),
+            libc::SOL_SOCKET,
+            libc::SO_SNDBUF,
+            (&size as *const libc::c_int).cast(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    };
+    assert_eq!(r, 0);
+    let total = Duration::from_millis(600);
+    let bounds = Bounds {
+        total_time: total,
+        ..Bounds::default()
+    };
+    let fake = Fake::new();
+    let started = Instant::now();
+    let (outcome, _) = converse_on(
+        ours,
+        theirs,
+        &s,
+        bounds,
+        || true,
+        &fake,
+        |a| {
+            a.question();
+            a.send(
+                json!({"op":"read","entry":0,"first":1,"last":200})
+                    .to_string()
+                    .as_bytes(),
+            );
+            // 256 bytes per 20 ms: about 5 seconds for the reply, each read well inside any
+            // one write's wait. At most 10 seconds in all.
+            let mut buf = [0u8; 256];
+            for _ in 0..500 {
+                match a.0.read(&mut buf) {
+                    Ok(0) | Err(_) => return,
+                    Ok(_) => std::thread::sleep(Duration::from_millis(20)),
+                }
+            }
+        },
+    );
+    let took = started.elapsed();
+    assert_eq!(outcome, Outcome::Ended(Ended::TimedOut));
+    assert!(took >= total, "{took:?}");
+    assert!(took < total + SLACK, "{took:?}");
+}
+
+#[test]
+fn an_answer_that_arrives_after_the_deadline_is_refused() {
+    let total = Duration::from_millis(300);
+    let b = Bounds {
+        total_time: total,
+        ..Bounds::default()
+    };
+    let started = Instant::now();
+    let why = ends("late-answer", b, move |a| {
+        a.question();
+        std::thread::sleep(total + Duration::from_millis(30));
+        a.send(
+            json!({"op":"answer","sentences":[{"text":"x","cites":[cite(0, 1, 1)]}]})
+                .to_string()
+                .as_bytes(),
+        );
+    });
+    let took = started.elapsed();
+    assert_eq!(why, Ended::TimedOut);
+    assert!(took < total + SLACK, "{took:?}");
 }
 
 #[test]
@@ -1120,4 +1254,146 @@ fn the_answerer_holds_only_its_socket_and_the_standard_descriptors() {
     }
     assert!(environ.is_empty(), "the environment is empty");
     assert!(reaped(*pid));
+}
+
+#[test]
+fn a_failed_descriptor_boundary_starts_nothing() {
+    let _one = spawning();
+    let (_r, s) = standard("e2e-boundary-fails");
+    for step in [BoundaryStep::MarkAll, BoundaryStep::ClearSocket] {
+        let report = scratch("boundary-fails").join("fds");
+        let mut fake = Fake::new();
+        let run = ask_with_hooks(
+            Path::new(PROGRAM),
+            QUESTION,
+            &s,
+            &mut fake,
+            &mut || true,
+            &Bounds::default(),
+            &TestHooks {
+                report_fds: Some(report.clone()),
+                fail: Some(step),
+                ..TestHooks::default()
+            },
+        );
+        assert_eq!(run.outcome, Outcome::Ended(Ended::StartFailed), "{step:?}");
+        assert_eq!(run.pid, None, "{step:?}");
+        // Never executed: the program's first act would have been the report.
+        assert!(!report.exists(), "{step:?}");
+        assert!(fake.calls().is_empty());
+    }
+}
+
+/// The soft descriptor limit of this process, set for the life of the value.
+#[cfg(target_os = "linux")]
+struct SoftLimit(libc::rlimit);
+
+#[cfg(target_os = "linux")]
+impl SoftLimit {
+    fn get() -> libc::rlimit {
+        // SAFETY: an all-zero rlimit is a valid value to be overwritten.
+        let mut l: libc::rlimit = unsafe { std::mem::zeroed() };
+        // SAFETY: `l` is writable.
+        assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut l) }, 0);
+        l
+    }
+
+    fn set(soft: libc::rlim_t) -> SoftLimit {
+        let saved = Self::get();
+        let l = libc::rlimit {
+            rlim_cur: soft,
+            rlim_max: saved.rlim_max,
+        };
+        // SAFETY: `l` is a valid rlimit.
+        assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &l) }, 0);
+        SoftLimit(saved)
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for SoftLimit {
+    fn drop(&mut self) {
+        // SAFETY: restoring the limit read before.
+        unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &self.0) };
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn no_descriptor_but_the_socket_crosses_exec() {
+    use std::os::fd::{AsRawFd, RawFd};
+    let _one = spawning();
+    let (_r, s) = standard("e2e-exec-fds");
+    let file = std::fs::File::open(PROGRAM).unwrap();
+    // A descriptor of this process that is not close-on-exec, at the lowest free number.
+    // SAFETY: dup of an open descriptor; the copy has no close-on-exec flag.
+    let low = unsafe { libc::dup(file.as_raw_fd()) };
+    assert!(low > 2);
+    // And one numbered above the soft limit this test then sets: it was opened before the
+    // limit was lowered, so no scan up to the soft limit would find it.
+    let high: RawFd = 900;
+    let hard = SoftLimit::get().rlim_max;
+    assert!(
+        hard > 1024,
+        "the hard limit leaves no room for the test: {hard}"
+    );
+    let raised = SoftLimit::set(1024);
+    // SAFETY: dup2 of an open descriptor to a free number; the copy has no close-on-exec
+    // flag.
+    assert_eq!(unsafe { libc::dup2(file.as_raw_fd(), high) }, high);
+    let lowered = SoftLimit::set(512);
+    let report = scratch("exec-fds").join("fds");
+    let mut fake = Fake::new();
+    let started = Instant::now();
+    let run = ask_with_hooks(
+        Path::new(PROGRAM),
+        QUESTION,
+        &s,
+        &mut fake,
+        &mut || true,
+        &Bounds::default(),
+        &TestHooks {
+            report_fds: Some(report.clone()),
+            fail: None,
+            ..TestHooks::default()
+        },
+    );
+    let took = started.elapsed();
+    drop(lowered);
+    drop(raised);
+    // SAFETY: closing the descriptors duplicated above.
+    unsafe {
+        libc::close(low);
+        libc::close(high);
+    }
+    assert!(
+        matches!(run.outcome, Outcome::Answer(_)),
+        "{:?}",
+        run.outcome
+    );
+    assert!(took < Duration::from_secs(10), "{took:?}");
+    // What the answerer held at its first instruction, before it closed anything, less
+    // the listing's own descriptor of /proc/<pid>/fd.
+    let pid = run.pid.unwrap();
+    let listing = format!("/proc/{pid}/fd");
+    let report = std::fs::read_to_string(&report).unwrap();
+    let held: Vec<(RawFd, &str)> = report
+        .lines()
+        .map(|l| {
+            let (n, target) = l.split_once('\t').unwrap();
+            (n.parse().unwrap(), target)
+        })
+        .filter(|(_, target)| *target != listing)
+        .collect();
+    let numbers: Vec<RawFd> = held.iter().map(|(n, _)| *n).collect();
+    assert!(!numbers.contains(&low), "{report}");
+    assert!(!numbers.contains(&high), "{report}");
+    assert_eq!(held.len(), 4, "{report}");
+    for (n, target) in &held {
+        match n {
+            0..=2 => assert_eq!(*target, "/dev/null", "{report}"),
+            _ => assert!(target.starts_with("socket:"), "{report}"),
+        }
+    }
+    assert!(reaped(pid));
 }
