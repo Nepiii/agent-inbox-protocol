@@ -146,7 +146,7 @@ From here to the end, everything is typed at the `inbox>` prompt, in this one wi
   memory and sent only if this relay's registration asks for one, since `setup` cannot know
   that earlier. A relay that wanted one and got none stops `setup` with
   `agent-inbox: This relay needs a relay invitation. Ask its operator for one, then run setup again. [registration-closed]`
-  (the word in square brackets comes last, as on every failure line).
+  (the word in square brackets comes last).
   Return alone at `Relay address:` chooses nothing: it says
   `Type the address you were given, like https://relay.example.org.` and asks again.
   The folder is asked first, with the suggested one in brackets, and Return takes it; a
@@ -411,10 +411,12 @@ what to do, without the question's words, which he was never asked to review:
   To allow it, with each reply waiting for you:  allow ana
 ```
 
-- A command's own line ("Asked sam…", and in step 6 "Sent to ana.") is printed before the
-  next `inbox>`. What arrives later (a waiting reply, an answer, a refusal) starts on a new
-  line under the prompt, never erases what is being typed, and the prompt is drawn again
-  after the next command.
+- The prompt waits for a command's own line ("Asked sam…", and in step 6 "Sent to ana."), for
+  at most two seconds, so that the line normally comes before the next `inbox>`. If the line
+  is slower than that, the prompt appears first and the line follows on a new line under it.
+  What arrives later (a waiting reply, an answer, a refusal) also starts on a new line under
+  the prompt, never erases what is being typed, and the prompt is drawn again after the next
+  command.
 - The time a question stays open is said when it is asked, with that question's own number
   (60 minutes unless the person chose another).
 - **small change:** a name in place of the pairing ID; no request type; the question on the
