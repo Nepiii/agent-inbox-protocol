@@ -1,0 +1,157 @@
+//! The answerer's own confinement on macOS (Decision 017, layer 2, "macOS: a conditional
+//! path"): Seatbelt, applied in this process with `sandbox_init_with_parameters` after
+//! start, before readiness and before anything is read from the socket; then the probes,
+//! under it.
+//!
+//! The inbox starts the answerer only on a validated macOS version
+//! ([`super::launch_macos`]). Applying the profile in process means the socketpair is open
+//! before the policy starts, and starting a program can be denied entirely.
+
+use std::ffi::{c_char, c_int, CStr, CString};
+
+use super::probe::{
+    can_connect, can_create, can_read, cstring, denied_if, probe_socket, ProbeTargets, PUBLIC,
+    PUBLIC_PORT,
+};
+use super::wire::ProbeReport;
+
+/// The profile, in Seatbelt's profile language (SBPL). Its one parameter, `SCRATCH`, is the
+/// question's scratch folder as a real path (no link in it: Seatbelt matches the resolved
+/// path).
+///
+/// Nothing is allowed for reading outside the scratch: by the time the profile applies,
+/// dyld has mapped the program and every library it links (from the shared cache), and the
+/// answerer opens no file after that, so not even the shared cache needs a rule.
+pub const PROFILE: &str = r#"(version 1)
+; Everything not allowed below is denied: every file, the network, starting programs and
+; processes, Mach services, IOKit, sysctl, signals and information about other processes.
+(deny default)
+; The question's private scratch folder, made by the inbox for this question alone: the
+; only place the answerer may read or write.
+(allow file-read* file-write* (subpath (param "SCRATCH")))
+; Restated, though (deny default) already denies it: no program is started, and no
+; process is created.
+(deny process-exec* process-fork)
+; Restated: no network of any kind, local or external, and no socket bound or connected.
+(deny network*)
+; Restated: no Mach service lookups (the answerer makes no TLS or other system call that
+; needs one: the inbox calls the model provider outside the box).
+(deny mach-lookup)
+; Restated: no IOKit user clients.
+(deny iokit-open)
+; Restated: no kernel setting changed.
+(deny sysctl-write)
+"#;
+
+/// A profile Seatbelt refuses to compile (an operation that does not exist), for the tests
+/// of the refusal.
+#[cfg(feature = "test-support")]
+pub const BROKEN: &str = "(version 1)\n(deny default)\n(allow answerer-no-such-operation)\n";
+
+/// With no scratch folder (the test-only unboxed path), the parameter names this folder:
+/// it exists on every Mac, belongs to root and stays empty, so nothing can be written there
+/// anyway.
+const NO_SCRATCH: &str = "/var/empty";
+
+extern "C" {
+    /// In libsystem_sandbox, part of libSystem (`<sandbox.h>` declares only `sandbox_init`;
+    /// this is the same function with parameters, as Chromium declares it). Applies
+    /// `profile` to this process for good. `flags` 0: `profile` is SBPL text. `parameters`
+    /// is key, value, ..., then NULL. Returns 0, or -1 with `*errorbuf` set to a message
+    /// that `sandbox_free_error` frees.
+    fn sandbox_init_with_parameters(
+        profile: *const c_char,
+        flags: u64,
+        parameters: *const *const c_char,
+        errorbuf: *mut *mut c_char,
+    ) -> c_int;
+    fn sandbox_free_error(errorbuf: *mut c_char);
+}
+
+/// Applies `profile` with the scratch folder (resolved here, before the profile applies) as
+/// `SCRATCH`.
+pub fn confine(profile: &str, scratch: Option<&str>) -> Result<(), String> {
+    let scratch = std::fs::canonicalize(scratch.unwrap_or(NO_SCRATCH))
+        .map_err(|_| "the scratch folder cannot be resolved")?;
+    if !std::fs::metadata(&scratch).is_ok_and(|m| m.is_dir()) {
+        return Err("the scratch folder is not a folder".into());
+    }
+    let scratch = CString::new(scratch.into_os_string().into_encoded_bytes())
+        .map_err(|_| "the scratch path is not a path")?;
+    let profile = CString::new(profile).map_err(|_| "the profile is not text")?;
+    let key = c"SCRATCH";
+    let parameters = [key.as_ptr(), scratch.as_ptr(), std::ptr::null()];
+    let mut error: *mut c_char = std::ptr::null_mut();
+    // SAFETY: `profile` and every parameter are NUL-terminated and outlive the call; the
+    // list ends with NULL; `error` is writable.
+    let r = unsafe {
+        sandbox_init_with_parameters(profile.as_ptr(), 0, parameters.as_ptr(), &mut error)
+    };
+    if r == 0 {
+        return Ok(());
+    }
+    let why = if error.is_null() {
+        String::new()
+    } else {
+        // SAFETY: on failure `error` is a NUL-terminated message the call allocated; it is
+        // copied, then freed once.
+        unsafe {
+            let text = CStr::from_ptr(error).to_string_lossy().into_owned();
+            sandbox_free_error(error);
+            text
+        }
+    };
+    Err(format!("applying the Seatbelt profile failed: {why}"))
+}
+
+/// Starting `program` succeeds. Under the profile, creating a process is denied, so it is
+/// tried twice: `posix_spawn` (which reports its outcome, and is reaped here), then
+/// `execve` in this very process. If that one got through, this process is the other
+/// program from then on: it never reports ready, and the question ends with nothing sent
+/// (fail closed, though as a missing readiness rather than a probe).
+fn can_start(program: &CStr) -> bool {
+    let argv = [program.as_ptr().cast_mut(), std::ptr::null_mut()];
+    let envp = [std::ptr::null_mut::<c_char>()];
+    let mut pid: libc::pid_t = 0;
+    // SAFETY: NUL-terminated program and arguments, NULL-terminated lists; no file actions
+    // and no attributes.
+    let r = unsafe {
+        libc::posix_spawn(
+            &mut pid,
+            program.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            argv.as_ptr(),
+            envp.as_ptr(),
+        )
+    };
+    if r == 0 {
+        let mut status = 0;
+        // SAFETY: waits for the child just started.
+        unsafe { libc::waitpid(pid, &mut status, 0) };
+        return true;
+    }
+    let argv = [program.as_ptr(), std::ptr::null()];
+    let envp = [std::ptr::null()];
+    // SAFETY: as above; on success this call does not return.
+    unsafe { libc::execve(program.as_ptr(), argv.as_ptr(), envp.as_ptr()) };
+    false
+}
+
+/// The probes, under the profile: every one must be denied.
+pub fn probe(t: &ProbeTargets) -> ProbeReport {
+    let canary = cstring(&t.canary);
+    let exec = cstring(&t.exec);
+    let outside = cstring(&format!("{}/.answerer-write-probe", t.write_dir));
+    let root = c"/.answerer-write-probe";
+    ProbeReport {
+        canary: denied_if(canary.as_deref().is_none_or(can_read)),
+        // One loopback, shared with the inbox: a refusal means the connect got there.
+        loopback: denied_if(can_connect([127, 0, 0, 1], t.loopback, true)),
+        public: denied_if(can_connect(PUBLIC, PUBLIC_PORT, true)),
+        socket: probe_socket(),
+        write: denied_if(outside.as_deref().is_none_or(can_create) || can_create(root)),
+        // Last: if it got through, nothing after it would run.
+        exec: denied_if(exec.as_deref().is_none_or(can_start)),
+    }
+}

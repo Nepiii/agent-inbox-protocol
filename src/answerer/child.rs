@@ -5,6 +5,7 @@
 //! The answerer is started as `agent-inbox __answerer --fd <n>`: an internal argument,
 //! never in the usage or the documented command line.
 
+#[cfg(any(target_os = "linux", feature = "test-support"))]
 use std::io;
 #[cfg(feature = "test-support")]
 use std::os::fd::AsRawFd;
@@ -35,11 +36,12 @@ pub const ANSWERER_ARG: &str = "__answerer";
 #[derive(Debug)]
 pub struct Run {
     pub outcome: super::Outcome,
-    /// The process the inbox started, if it started one: bubblewrap for the box (the
-    /// answerer runs inside it), or the answerer itself on the test-only unboxed path.
+    /// The process the inbox started, if it started one: on Linux bubblewrap for the box
+    /// (the answerer runs inside it), on macOS the answerer itself, and the answerer
+    /// itself on the test-only unboxed path.
     pub pid: Option<u32>,
     /// How that process ended. bubblewrap reports the answerer's exit code, or 128 plus
-    /// the signal that ended it.
+    /// the signal that ended it; on macOS it is the answerer's own status.
     pub status: Option<ExitStatus>,
     /// Every process of the question is gone, and with them the box's scratch folder.
     pub torn_down: bool,
@@ -48,7 +50,8 @@ pub struct Run {
 /// Runs one question: starts the answerer in the closed box and serves it (Decision 017,
 /// layer 2).
 ///
-/// On Linux the answerer runs only inside the full profile ([`super::launch`]); when that
+/// On Linux the answerer runs only inside the full profile ([`super::launch`]); on macOS
+/// only under Seatbelt, on a validated version ([`super::launch_macos`]). When the box
 /// cannot run, nothing is started and the outcome is [`super::Outcome::BoxUnavailable`].
 /// On any other system the outcome is always `BoxUnavailable`: there is no path to an
 /// answerer without its box.
@@ -64,7 +67,11 @@ pub fn ask(
     {
         super::launch::ask_boxed(profile, question, snapshot, route, still_admitted, bounds)
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    {
+        super::launch_macos::ask_boxed(profile, question, snapshot, route, still_admitted, bounds)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         let _ = (profile, question, snapshot, route, still_admitted, bounds);
         Run {
@@ -196,9 +203,49 @@ pub(super) fn await_ready(
     }
 }
 
+/// Waits for `child` until `by`, then kills it; its status if it ended by itself.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(super) fn wait_until(
+    child: &mut std::process::Child,
+    by: Instant,
+) -> Option<std::process::ExitStatus> {
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Some(status),
+            Ok(None) if Instant::now() < by => {
+                std::thread::sleep(std::time::Duration::from_millis(5))
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+}
+
+/// Waits for `child` until `by`; its status if it ended by then.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(super) fn wait_for(
+    child: &mut std::process::Child,
+    by: Instant,
+) -> Option<std::process::ExitStatus> {
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Some(status),
+            Ok(None) if Instant::now() < by => {
+                std::thread::sleep(std::time::Duration::from_millis(2))
+            }
+            _ => return None,
+        }
+    }
+}
+
 /// Where the box's scratch folder is, inside the box.
+#[cfg(target_os = "linux")]
 pub(super) const BOX_SCRATCH: &str = "/scratch";
 /// Where the answerer's program is, inside the box.
+#[cfg(target_os = "linux")]
 pub(super) const BOX_PROGRAM: &str = "/answerer";
 
 /// The answerer's arguments.
@@ -285,9 +332,27 @@ fn parse(args: &[String]) -> Result<Args, String> {
     Ok(a)
 }
 
+impl Args {
+    /// What the inbox asked the probes to try, when it asked.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn targets(&self) -> Option<super::probe::ProbeTargets> {
+        match (&self.canary, &self.write_dir, self.loopback, &self.exec) {
+            (Some(canary), Some(write_dir), Some(loopback), Some(exec)) => {
+                Some(super::probe::ProbeTargets {
+                    canary: canary.clone(),
+                    write_dir: write_dir.clone(),
+                    loopback,
+                    exec: exec.clone(),
+                })
+            }
+            _ => None,
+        }
+    }
+}
+
 /// The answerer's internal mode: `args` are what follows [`ANSWERER_ARG`]. It closes every
 /// descriptor except 0, 1, 2 and the socket, refuses to run unless that is a Unix stream
-/// socket, confines itself and runs the probes (on Linux), reports ready, and only then
+/// socket, confines itself and runs the probes (on Linux and macOS), reports ready, and only then
 /// reads the question and runs the answerer loop.
 pub fn run_answerer(args: &[String]) -> Result<(), String> {
     let a = parse(args)?;
@@ -309,40 +374,56 @@ pub fn run_answerer(args: &[String]) -> Result<(), String> {
         None => None,
     };
     #[cfg(feature = "test-support")]
-    let skip_landlock = acts.skip_landlock;
-    #[cfg(not(feature = "test-support"))]
-    let skip_landlock = false;
+    {
+        acts.scratch = a.scratch.clone();
+    }
     #[cfg(target_os = "linux")]
     let mut probes = {
-        use super::confine;
+        use super::{confine, probe};
+        #[cfg(feature = "test-support")]
+        let skip_landlock = acts.skip_landlock;
+        #[cfg(not(feature = "test-support"))]
+        let skip_landlock = false;
         confine::no_new_privs()?;
         if !skip_landlock {
             confine::landlock(a.scratch.as_deref())?;
         }
-        let targets = match (&a.canary, &a.write_dir, a.loopback, &a.exec) {
-            (Some(canary), Some(write_dir), Some(loopback), Some(exec)) => {
-                Some(confine::ProbeTargets {
-                    canary: canary.clone(),
-                    write_dir: write_dir.clone(),
-                    loopback,
-                    exec: exec.clone(),
-                })
-            }
-            _ => None,
-        };
-        let mut report = targets.as_ref().map(confine::probe_before_filter);
+        let mut report = a.targets().as_ref().map(confine::probe_before_filter);
         #[cfg(feature = "test-support")]
         acts.before_filter();
         confine::install(&confine::worker_filter())?;
         if let Some(r) = report.as_mut() {
-            r.socket = confine::probe_socket();
+            r.socket = probe::probe_socket();
         }
         confine::install(&confine::seal_filter())?;
         report
     };
-    #[cfg(not(target_os = "linux"))]
+    // macOS: Seatbelt, in this process, before anything is read from the socket; then the
+    // probes, under it.
+    #[cfg(target_os = "macos")]
+    let mut probes = {
+        use super::seatbelt;
+        #[cfg(feature = "test-support")]
+        let (skip, profile) = (
+            acts.skip_seatbelt,
+            if acts.bad_seatbelt {
+                seatbelt::BROKEN
+            } else {
+                seatbelt::PROFILE
+            },
+        );
+        #[cfg(not(feature = "test-support"))]
+        let (skip, profile) = (false, seatbelt::PROFILE);
+        if !skip {
+            seatbelt::confine(profile, a.scratch.as_deref())?;
+        }
+        let report = a.targets().as_ref().map(seatbelt::probe);
+        #[cfg(feature = "test-support")]
+        acts.before_filter();
+        report
+    };
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     let mut probes: Option<ProbeReport> = {
-        let _ = skip_landlock;
         #[cfg(feature = "test-support")]
         acts.before_filter();
         None

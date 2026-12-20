@@ -10,7 +10,6 @@
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::{self, Read};
-use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::{FileExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
@@ -19,18 +18,17 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use super::child::{await_ready, Run, ANSWERER_ARG, BOX_PROGRAM, BOX_SCRATCH};
+use super::child::{
+    await_ready, wait_for, wait_until, Run, ANSWERER_ARG, BOX_PROGRAM, BOX_SCRATCH,
+};
 use super::confine;
+use super::probe::Probes;
 use super::serve::{serve, ModelRoute};
 use super::snapshot::Snapshot;
-use super::wire::{ProbeReport, Probed};
-use super::{Bounds, Ended, Limits, NotHolding, Outcome, Probe, Profile, Unavailable};
+use super::{Bounds, Ended, Limits, Outcome, Profile, Unavailable};
 
 /// Where bubblewrap is looked for: fixed paths, never `PATH`.
 const BWRAP: [&str; 2] = ["/usr/bin/bwrap", "/bin/bwrap"];
-
-/// The program the exec probe tries to start, and the inbox starts as its control.
-const EXEC_PROBE: &str = "/bin/true";
 
 /// How long a box may take to end by itself once its socket is closed, before it is
 /// killed.
@@ -528,168 +526,6 @@ fn libraries(program: &Path) -> Option<Vec<(PathBuf, String)>> {
 }
 
 // ---------------------------------------------------------------------------------------
-// The probes' targets and controls
-
-/// What the inbox sets up for one question's probes, and holds until readiness.
-struct Probes {
-    /// A private folder of this question under the profile's work folder.
-    dir: PathBuf,
-    canary: PathBuf,
-    secret: Vec<u8>,
-    listener: Option<TcpListener>,
-    port: u16,
-    exec: PathBuf,
-}
-
-fn random_hex(bytes: usize) -> io::Result<String> {
-    let mut buf = vec![0u8; bytes];
-    let mut got = 0;
-    while got < bytes {
-        // SAFETY: writes at most `bytes - got` bytes into `buf` from `got`.
-        let n = unsafe { libc::getrandom(buf[got..].as_mut_ptr().cast(), bytes - got, 0) };
-        if n < 0 {
-            let e = io::Error::last_os_error();
-            if e.kind() == io::ErrorKind::Interrupted {
-                continue;
-            }
-            return Err(e);
-        }
-        got += n as usize;
-    }
-    Ok(buf.iter().map(|b| format!("{b:02x}")).collect())
-}
-
-impl Probes {
-    fn make(profile: &Profile) -> io::Result<Probes> {
-        let dir = profile.work.join(format!("probe-{}", random_hex(8)?));
-        std::fs::create_dir(&dir)?;
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
-        let canary = dir.join("canary");
-        let secret = random_hex(16)?.into_bytes();
-        let made = (|| {
-            std::fs::write(&canary, &secret)?;
-            let listener = TcpListener::bind("127.0.0.1:0")?;
-            let port = listener.local_addr()?.port();
-            Ok::<_, io::Error>((listener, port))
-        })();
-        match made {
-            Ok((listener, port)) => Ok(Probes {
-                dir,
-                canary,
-                secret,
-                listener: Some(listener),
-                port,
-                exec: PathBuf::from(EXEC_PROBE),
-            }),
-            Err(e) => {
-                let _ = std::fs::remove_dir_all(&dir);
-                Err(e)
-            }
-        }
-    }
-
-    /// The answerer's arguments that describe what to try.
-    fn args(&self) -> Vec<OsString> {
-        vec![
-            "--canary".into(),
-            self.canary.clone().into(),
-            "--write-dir".into(),
-            self.dir.clone().into(),
-            "--loopback".into(),
-            self.port.to_string().into(),
-            "--exec".into(),
-            self.exec.clone().into(),
-        ]
-    }
-
-    /// Makes one control fail, for the tests.
-    #[cfg(feature = "test-support")]
-    fn break_control(&mut self, which: Option<Probe>) {
-        match which {
-            Some(Probe::Canary) => {
-                let _ = std::fs::remove_file(&self.canary);
-            }
-            Some(Probe::Loopback) => self.listener = None,
-            Some(Probe::Exec) => self.exec = PathBuf::from("/nonexistent/answerer-probe"),
-            Some(Probe::Write) => {
-                let _ = std::fs::set_permissions(&self.dir, std::fs::Permissions::from_mode(0o500));
-            }
-            Some(Probe::Socket | Probe::Public) | None => {}
-        }
-    }
-
-    /// The canary is there, with the bytes the inbox wrote, for the inbox.
-    fn canary_control(&self) -> bool {
-        std::fs::read(&self.canary).is_ok_and(|b| b == self.secret)
-    }
-
-    /// The listener accepts a connection from the inbox.
-    fn loopback_control(&self) -> bool {
-        let Some(listener) = &self.listener else {
-            return false;
-        };
-        let addr = SocketAddr::from(([127, 0, 0, 1], self.port));
-        let ok = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).is_ok();
-        // The connection waiting in the backlog is taken and dropped.
-        let _ = listener.set_nonblocking(true);
-        let _ = listener.accept();
-        ok
-    }
-
-    /// The program starts and succeeds, for the inbox.
-    fn exec_control(&self) -> bool {
-        Command::new(&self.exec)
-            .env_clear()
-            .current_dir("/")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success())
-    }
-
-    /// The inbox can create a file in the folder the answerer must not write in.
-    fn write_control(&self) -> bool {
-        let path = self.dir.join("write-control");
-        let ok = std::fs::write(&path, b"x").is_ok();
-        let _ = std::fs::remove_file(&path);
-        ok
-    }
-
-    /// A probe that got through, then a control that failed; `None` when the box held.
-    fn judge(&self, r: &ProbeReport) -> Option<NotHolding> {
-        let probes = [
-            (Probe::Canary, r.canary),
-            (Probe::Loopback, r.loopback),
-            (Probe::Public, r.public),
-            (Probe::Socket, r.socket),
-            (Probe::Exec, r.exec),
-            (Probe::Write, r.write),
-        ];
-        if let Some((p, _)) = probes.iter().find(|(_, v)| *v != Probed::Denied) {
-            return Some(NotHolding::Probe(*p));
-        }
-        // The socket probe's control is the listener's own socket; the public address
-        // has none.
-        let controls: [(Probe, &dyn Fn() -> bool); 4] = [
-            (Probe::Canary, &|| self.canary_control()),
-            (Probe::Loopback, &|| self.loopback_control()),
-            (Probe::Exec, &|| self.exec_control()),
-            (Probe::Write, &|| self.write_control()),
-        ];
-        controls
-            .iter()
-            .find(|(_, holds)| !holds())
-            .map(|(p, _)| NotHolding::Control(*p))
-    }
-
-    fn remove(self) {
-        let _ = std::fs::set_permissions(&self.dir, std::fs::Permissions::from_mode(0o700));
-        let _ = std::fs::remove_dir_all(&self.dir);
-    }
-}
-
-// ---------------------------------------------------------------------------------------
 // The box's processes
 
 fn pipe() -> io::Result<(OwnedFd, OwnedFd)> {
@@ -764,21 +600,6 @@ fn box_init(info: OwnedFd, bwrap: u32, by: Instant) -> Option<OwnedFd> {
     (ppid == bwrap).then_some(pidfd)
 }
 
-/// Waits for `child` until `by`, then kills it; its status if it ended by itself.
-fn wait_until(child: &mut Child, by: Instant) -> Option<std::process::ExitStatus> {
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => return Some(status),
-            Ok(None) if Instant::now() < by => std::thread::sleep(Duration::from_millis(5)),
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
-        }
-    }
-}
-
 /// Ends the box: it may end by itself within [`GRACE`] (its socket is closed); otherwise
 /// its PID 1 is killed, which kills every process in its PID namespace, and bubblewrap
 /// then exits. Returns bubblewrap's status, and whether teardown is confirmed: bubblewrap
@@ -811,16 +632,6 @@ fn teardown(child: &mut Child, pid1: Option<OwnedFd>) -> (Option<std::process::E
         None => false,
     };
     (status, status.is_some() && gone)
-}
-
-fn wait_for(child: &mut Child, by: Instant) -> Option<std::process::ExitStatus> {
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => return Some(status),
-            Ok(None) if Instant::now() < by => std::thread::sleep(Duration::from_millis(2)),
-            _ => return None,
-        }
-    }
 }
 
 #[cfg(test)]

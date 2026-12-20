@@ -1,0 +1,624 @@
+//! The closed box on macOS (Decision 017, layer 2, "macOS: a conditional path", "The
+//! per-question probes", "Native proof before merge"): the real program, started by the
+//! real launcher ([`ask`]) and confined by its own Seatbelt profile, with synthetic
+//! revision folders written by the test and a fake model route. No model is called.
+//!
+//! Each negative test makes the answerer try the forbidden thing (test-only `--test` acts,
+//! compiled only with the `test-support` feature) and checks that it fails; where a control
+//! is possible, the same act without Seatbelt (`skip-seatbelt`, with `report-probes` so the
+//! question goes on to the act's report) shows the attempt itself works. These tests need a
+//! validated macOS version (GitHub's macos-15 runner, where CI runs them); elsewhere they
+//! fail, on purpose, at [`require_box`].
+
+use std::os::unix::process::ExitStatusExt;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use agent_inbox::answerer::snapshot::{manifest_bytes, manifest_digest, ManifestEntry};
+use agent_inbox::answerer::{
+    ask, Bounds, Ended, ModelFailure, ModelRequest, ModelRoute, NotHolding, Outcome, Probe,
+    Profile, Run, Snapshot, Unavailable,
+};
+use sha2::{Digest, Sha256};
+
+const PROGRAM: &str = env!("CARGO_BIN_EXE_agent-inbox");
+const QUESTION: &str = "How long do refunds take?";
+const REFUNDS: &str =
+    "# Refunds\nRefunds are paid within 14 days.\nAsk support for a refund form.\n";
+
+fn sha(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// A fresh private folder for one test, as a real path (no link in it).
+fn scratch(name: &str) -> PathBuf {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join("answerer_box")
+        .join(format!("{name}-{}-{nanos}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::canonicalize(dir).unwrap()
+}
+
+/// A revision folder with one file, loaded as an admitted snapshot.
+fn snapshot(name: &str) -> (PathBuf, Snapshot) {
+    let dir = scratch(name).join("rev");
+    std::fs::create_dir_all(dir.join("api")).unwrap();
+    std::fs::write(dir.join("api/refunds.md"), REFUNDS).unwrap();
+    let m = manifest_bytes(&[ManifestEntry {
+        path: "api/refunds.md".into(),
+        size: REFUNDS.len() as u64,
+        sha256: sha(REFUNDS.as_bytes()),
+    }]);
+    let s = Snapshot::load(&dir, &m, &manifest_digest(&m)).unwrap();
+    (dir, s)
+}
+
+#[derive(Clone, Default)]
+struct Fake {
+    calls: Arc<Mutex<Vec<ModelRequest>>>,
+}
+
+impl ModelRoute for Fake {
+    fn consult(
+        &mut self,
+        request: &ModelRequest,
+        _deadline: Instant,
+    ) -> Result<String, ModelFailure> {
+        self.calls.lock().unwrap().push(request.clone());
+        Ok("The passages say refunds take 14 days.".into())
+    }
+}
+
+/// One box test at a time: the tests look at the processes this test process started.
+static BOXING: Mutex<()> = Mutex::new(());
+
+fn one_at_a_time() -> std::sync::MutexGuard<'static, ()> {
+    BOXING.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn profile(name: &str) -> Profile {
+    let work = scratch(name).join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    Profile::new(PathBuf::from(PROGRAM), work)
+}
+
+/// A profile whose answerer runs these test acts.
+fn acting(name: &str, acts: &[&str]) -> Profile {
+    let mut p = profile(name);
+    for act in acts {
+        p.test.answerer_args.push("--test".into());
+        p.test.answerer_args.push((*act).into());
+    }
+    p
+}
+
+struct Asked {
+    run: Run,
+    calls: Vec<ModelRequest>,
+    took: Duration,
+}
+
+fn run_with(profile: &Profile, bounds: &Bounds, fake: &Fake) -> Asked {
+    let (_dir, s) = snapshot("rev");
+    let mut route = fake.clone();
+    let started = Instant::now();
+    let run = ask(profile, QUESTION, &s, &mut route, &mut || true, bounds);
+    let took = started.elapsed();
+    // Whatever happened, nothing of the question is left: the answerer reaped, no process
+    // of it left, the scratch and probe folders removed.
+    assert!(run.torn_down, "{:?}", run.outcome);
+    assert!(answerers().is_empty(), "{:?}", answerers());
+    let left: Vec<_> = std::fs::read_dir(&profile.work).unwrap().collect();
+    assert!(
+        left.is_empty(),
+        "the scratch and probe folders are removed: {left:?}"
+    );
+    let calls = fake.calls.lock().unwrap().clone();
+    Asked { run, calls, took }
+}
+
+fn run(profile: &Profile) -> Asked {
+    run_with(profile, &Bounds::default(), &Fake::default())
+}
+
+/// The one sentence a test act answers with.
+fn report(asked: &Asked) -> String {
+    match &asked.run.outcome {
+        Outcome::Answer(c) => {
+            assert_eq!(c.sentences.len(), 1);
+            c.sentences[0].text.clone()
+        }
+        other => panic!("expected the act's report, got {other:?}"),
+    }
+}
+
+fn exit_code(run: &Run) -> Option<i32> {
+    run.status.and_then(|s| s.code())
+}
+
+fn signal(run: &Run) -> Option<i32> {
+    run.status.and_then(|s| s.signal())
+}
+
+/// The answerer processes descended from this test process (`ps`: macOS has no /proc).
+fn answerers() -> Vec<(u32, String)> {
+    let out = std::process::Command::new("/bin/ps")
+        .args(["-ax", "-o", "pid=,ppid=,command="])
+        .env_clear()
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    let mut parent = std::collections::HashMap::new();
+    let mut command = std::collections::HashMap::new();
+    for line in text.lines() {
+        let mut parts = line.split_whitespace();
+        let (Some(pid), Some(ppid)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        let (Ok(pid), Ok(ppid)) = (pid.parse::<u32>(), ppid.parse::<u32>()) else {
+            continue;
+        };
+        parent.insert(pid, ppid);
+        command.insert(pid, parts.collect::<Vec<_>>().join(" "));
+    }
+    let me = std::process::id();
+    let mut found = Vec::new();
+    for (&pid, cmd) in &command {
+        let mut up = parent.get(&pid).copied().unwrap_or(0);
+        for _ in 0..16 {
+            if up == me {
+                if cmd.contains("__answerer") {
+                    found.push((pid, cmd.clone()));
+                }
+                break;
+            }
+            if up <= 1 {
+                break;
+            }
+            up = parent.get(&up).copied().unwrap_or(0);
+        }
+    }
+    found
+}
+
+/// Fails, with the reason, where the box cannot run.
+fn require_box() {
+    let _one = one_at_a_time();
+    let asked = run(&profile("require"));
+    assert!(
+        matches!(asked.run.outcome, Outcome::Answer(_)),
+        "the box must run on this Mac to prove it: {:?}",
+        asked.run.outcome
+    );
+}
+
+/// The probe report an answerer gave with `report-probes`, as JSON text in its answer.
+fn probed(r: &str, probe: &str) -> &'static str {
+    if r.contains(&format!("\"{probe}\":\"denied\"")) {
+        "denied"
+    } else if r.contains(&format!("\"{probe}\":\"allowed\"")) {
+        "allowed"
+    } else {
+        panic!("no {probe} in {r}")
+    }
+}
+
+fn home() -> String {
+    std::env::var("HOME").expect("HOME")
+}
+
+fn program_folder() -> String {
+    Path::new(PROGRAM).parent().unwrap().display().to_string()
+}
+
+// ---------------------------------------------------------------------------------------
+// Positive
+
+#[test]
+fn a_cited_answer_comes_through_the_box() {
+    require_box();
+    let _one = one_at_a_time();
+    let asked = run(&profile("positive"));
+    let Outcome::Answer(c) = &asked.run.outcome else {
+        panic!("{:?}", asked.run.outcome)
+    };
+    assert_eq!(asked.calls.len(), 1);
+    assert_eq!(asked.calls[0].question, QUESTION);
+    assert!(!c.sentences.is_empty());
+    let cite = &c.sentences[0].cites[0];
+    assert_eq!(cite.path, "api/refunds.md");
+    assert_eq!(c.sentences[0].text, cite.text.trim());
+    assert_eq!(
+        exit_code(&asked.run),
+        Some(0),
+        "the answerer ended by itself"
+    );
+}
+
+// ---------------------------------------------------------------------------------------
+// Negative: descriptors, environment, files
+
+#[test]
+fn the_answerer_holds_only_standard_descriptors_and_its_socket_and_no_environment() {
+    require_box();
+    let _one = one_at_a_time();
+    // A descriptor of this process that is not close-on-exec: the answerer may not get it.
+    let file = std::fs::File::open(PROGRAM).unwrap();
+    // As the answerer sees them: what it was started with, before it closes anything (the
+    // inbox's side alone), and under Seatbelt.
+    for act in ["fds-at-start", "fds"] {
+        // SAFETY: dup of an open descriptor; the copy has no close-on-exec flag.
+        let leaked = unsafe { libc::dup(std::os::fd::AsRawFd::as_raw_fd(&file)) };
+        assert!(leaked > 2);
+        let asked = run(&acting(act, &[act]));
+        // SAFETY: closing the descriptor duplicated above.
+        unsafe { libc::close(leaked) };
+        let r = report(&asked);
+        let fds: Vec<&str> = r.trim_start_matches("fds ").split(',').collect();
+        assert_eq!(fds.len(), 4, "{act}: {r}");
+        assert_eq!(fds[..3], ["0", "1", "2"], "{act}: {r}");
+        assert!(!fds.contains(&leaked.to_string().as_str()), "{act}: {r}");
+    }
+    // No variable at all (no bubblewrap here to set PWD).
+    assert_eq!(report(&run(&acting("env", &["env"]))), "env []");
+}
+
+#[test]
+fn nothing_outside_the_scratch_can_be_read() {
+    require_box();
+    let _one = one_at_a_time();
+    let outside = scratch("read-outside");
+    let canary = outside.join("canary");
+    std::fs::write(&canary, "secret").unwrap();
+    let canary = canary.display().to_string();
+    let keychains = format!("{}/Library/Keychains", home());
+    // The controls: every path exists and the files are readable, for this process.
+    let mut seen = vec![
+        canary.clone(),
+        home(),
+        program_folder(),
+        PROGRAM.to_owned(),
+        "/private/etc/passwd".into(),
+        "/Users".into(),
+    ];
+    if Path::new(&keychains).exists() {
+        seen.push(keychains);
+    }
+    for path in &seen {
+        assert!(Path::new(path).exists(), "{path}");
+    }
+    let files = [canary.as_str(), PROGRAM, "/private/etc/passwd"];
+    for file in files {
+        assert!(std::fs::read(file).is_ok(), "{file}");
+    }
+    let visible = format!("visible:{},@scratch", seen.join(","));
+    let read = format!("read:{}", files.join(","));
+    let link = format!("link:{canary}");
+    let r = report(&run(&acting(
+        "read-outside",
+        &[
+            &visible,
+            &read,
+            &link,
+            "write:@scratch/a",
+            "read:@scratch/a",
+        ],
+    )));
+    for path in &seen {
+        assert!(r.contains(&format!("{path}=absent")), "{path}: {r}");
+    }
+    for file in files {
+        assert!(r.contains(&format!("{file}=denied")), "{file}: {r}");
+    }
+    // A hard link from outside into the scratch cannot be made, so nothing outside can be
+    // read through one.
+    assert!(r.contains("link denied"), "{r}");
+    // Its own scratch, it can see, write and read back.
+    assert!(r.contains("=exists"), "the scratch: {r}");
+    assert!(r.contains("/a=written"), "{r}");
+    assert!(r.contains("/a=read"), "{r}");
+}
+
+#[test]
+fn writes_succeed_only_in_the_scratch() {
+    require_box();
+    let _one = one_at_a_time();
+    let host = scratch("write-host");
+    let me = std::process::id();
+    let outside = [
+        host.join("x").display().to_string(),
+        format!("{}/answerer-write-{me}", program_folder()),
+        format!("/private/tmp/answerer-write-{me}"),
+        format!("{}/answerer-write-{me}", home()),
+    ];
+    let targets = format!("write:@scratch/a,@scratch/../y,{}", outside.join(","));
+    let r = report(&run(&acting("write", &[&targets])));
+    assert!(r.contains("/a=written"), "{r}");
+    // Beside the scratch, through it: the resolved path is outside.
+    assert!(r.contains("/../y=denied"), "{r}");
+    for path in &outside {
+        assert!(r.contains(&format!("{path}=denied")), "{path}: {r}");
+        assert!(!Path::new(path).exists(), "{path}");
+    }
+    // The control: without Seatbelt the same act writes outside.
+    let control = format!("write:{}", outside[0]);
+    let r = report(&run(&acting(
+        "write-control",
+        &["skip-seatbelt", "report-probes", &control],
+    )));
+    assert!(r.contains(&format!("{}=written", outside[0])), "{r}");
+}
+
+#[test]
+fn nothing_is_left_from_one_question_in_the_next() {
+    require_box();
+    let _one = one_at_a_time();
+    let p = acting("marker", &["marker"]);
+    let first = report(&run(&p));
+    assert_eq!(first, "marker was absent, made true");
+    let second = report(&run(&p));
+    assert_eq!(second, "marker was absent, made true");
+}
+
+// ---------------------------------------------------------------------------------------
+// Negative: network, programs, processes
+
+#[test]
+fn no_network_and_no_socket() {
+    require_box();
+    let _one = one_at_a_time();
+    // The probes' own results, under Seatbelt, then without it (the control).
+    let r = report(&run(&acting("net", &["report-probes", "socket"])));
+    for probe in ["loopback", "public", "socket"] {
+        assert_eq!(probed(&r, probe), "denied", "{probe}: {r}");
+    }
+    assert!(r.contains("socket denied"), "{r}");
+    let r = report(&run(&acting(
+        "net-control",
+        &["skip-seatbelt", "report-probes", "socket"],
+    )));
+    for probe in ["loopback", "socket"] {
+        assert_eq!(probed(&r, probe), "allowed", "{probe}: {r}");
+    }
+    assert!(r.contains("socket made"), "{r}");
+}
+
+#[test]
+fn no_program_or_process_can_be_started() {
+    require_box();
+    let _one = one_at_a_time();
+    let r = report(&run(&acting("exec-probe", &["report-probes"])));
+    assert_eq!(probed(&r, "exec"), "denied", "{r}");
+    for act in ["fork", "exec"] {
+        let r = report(&run(&acting(act, &[act])));
+        assert!(r.starts_with(&format!("{act} denied")), "{act}: {r}");
+    }
+    // The control: without Seatbelt the probe starts its program.
+    let r = report(&run(&acting(
+        "exec-control",
+        &["skip-seatbelt", "report-probes"],
+    )));
+    assert_eq!(probed(&r, "exec"), "allowed", "{r}");
+}
+
+// ---------------------------------------------------------------------------------------
+// The probes and their controls
+
+#[test]
+fn each_probe_that_gets_through_stops_the_question() {
+    require_box();
+    let _one = one_at_a_time();
+    for (name, probe) in [
+        ("canary", Probe::Canary),
+        ("loopback", Probe::Loopback),
+        ("public", Probe::Public),
+        ("socket", Probe::Socket),
+        ("exec", Probe::Exec),
+        ("write", Probe::Write),
+    ] {
+        let asked = run(&acting(name, &[&format!("fake-probe:{name}")]));
+        assert_eq!(
+            asked.run.outcome,
+            Outcome::BoxNotHolding(NotHolding::Probe(probe)),
+            "{name}"
+        );
+        assert!(asked.calls.is_empty(), "{name}: nothing is sent");
+    }
+}
+
+#[test]
+fn each_failed_control_stops_the_question() {
+    require_box();
+    let _one = one_at_a_time();
+    for probe in [Probe::Canary, Probe::Loopback, Probe::Exec, Probe::Write] {
+        let mut p = profile(probe.code());
+        p.test.break_control = Some(probe);
+        let asked = run(&p);
+        assert_eq!(
+            asked.run.outcome,
+            Outcome::BoxNotHolding(NotHolding::Control(probe)),
+            "{probe:?}"
+        );
+        assert!(asked.calls.is_empty());
+    }
+}
+
+#[test]
+fn without_seatbelt_the_probes_get_through_and_stop_the_question() {
+    require_box();
+    let _one = one_at_a_time();
+    let asked = run(&acting("no-seatbelt", &["skip-seatbelt"]));
+    assert_eq!(
+        asked.run.outcome,
+        Outcome::BoxNotHolding(NotHolding::Probe(Probe::Canary))
+    );
+    assert!(asked.calls.is_empty());
+    // Each of them, not only the first the inbox looks at (the public address needs a
+    // route out, which this Mac need not have).
+    let r = report(&run(&acting(
+        "no-seatbelt-each",
+        &["skip-seatbelt", "report-probes"],
+    )));
+    for probe in ["canary", "loopback", "socket", "exec", "write"] {
+        assert_eq!(probed(&r, probe), "allowed", "{probe}: {r}");
+    }
+    // And with Seatbelt, each is denied.
+    let r = report(&run(&acting("seatbelt-each", &["report-probes"])));
+    for probe in ["canary", "loopback", "public", "socket", "exec", "write"] {
+        assert_eq!(probed(&r, probe), "denied", "{probe}: {r}");
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Readiness
+
+#[test]
+fn readiness_that_is_missing_malformed_crashed_or_late_ends_the_question() {
+    require_box();
+    let _one = one_at_a_time();
+    let asked = run(&acting("no-ready", &["no-ready"]));
+    assert_eq!(asked.run.outcome, Outcome::Ended(Ended::ReadyMissing));
+    assert!(asked.calls.is_empty());
+
+    let asked = run(&acting("bad-ready", &["bad-ready"]));
+    assert_eq!(asked.run.outcome, Outcome::Ended(Ended::ReadyMalformed));
+    assert!(asked.calls.is_empty());
+
+    let asked = run(&acting("crash", &["crash"]));
+    assert_eq!(asked.run.outcome, Outcome::Ended(Ended::ReadyMissing));
+    assert!(signal(&asked.run).is_some(), "{:?}", asked.run.status);
+    assert!(asked.calls.is_empty());
+
+    // Seatbelt refuses the profile in the question's own run (the check passed): the
+    // answerer ends before readiness.
+    let asked = run(&acting("bad-seatbelt", &["bad-seatbelt"]));
+    assert_eq!(asked.run.outcome, Outcome::Ended(Ended::ReadyMissing));
+    assert_eq!(exit_code(&asked.run), Some(1));
+    assert!(asked.calls.is_empty());
+
+    let bounds = Bounds {
+        ready_time: Duration::from_millis(1000),
+        ..Bounds::default()
+    };
+    let asked = run_with(&acting("late", &["sleep:20000"]), &bounds, &Fake::default());
+    assert_eq!(asked.run.outcome, Outcome::Ended(Ended::ReadyTimedOut));
+    assert!(asked.took < Duration::from_secs(10), "{:?}", asked.took);
+    assert!(asked.calls.is_empty());
+}
+
+// ---------------------------------------------------------------------------------------
+// Unavailability
+
+#[test]
+fn on_a_version_not_validated_nothing_is_started() {
+    let _one = one_at_a_time();
+    for version in ["14.7.1", "16.0", "26.1", "10.16", "", "not a version"] {
+        let mut p = profile("version");
+        p.test.macos_version = Some(version.into());
+        let asked = run(&p);
+        assert_eq!(
+            asked.run.outcome,
+            Outcome::BoxUnavailable {
+                why: Unavailable::MacosVersion
+            },
+            "{version}"
+        );
+        assert_eq!(asked.run.pid, None, "{version}");
+        assert!(asked.calls.is_empty());
+    }
+    assert_eq!(
+        Unavailable::MacosVersion.code(),
+        "macos-version-not-validated"
+    );
+}
+
+#[test]
+fn a_profile_seatbelt_refuses_stops_the_box_before_any_question() {
+    let _one = one_at_a_time();
+    let mut p = profile("refused");
+    p.test.check_args = vec!["--test".into(), "bad-seatbelt".into()];
+    let asked = run(&p);
+    assert_eq!(
+        asked.run.outcome,
+        Outcome::BoxUnavailable {
+            why: Unavailable::Confinement
+        }
+    );
+    assert_eq!(asked.run.pid, None);
+    assert!(asked.calls.is_empty());
+}
+
+#[test]
+fn a_program_that_cannot_be_resolved_is_refused() {
+    let _one = one_at_a_time();
+    let mut p = profile("no-program");
+    p.program = PathBuf::from("/nonexistent/agent-inbox");
+    let asked = run(&p);
+    assert_eq!(
+        asked.run.outcome,
+        Outcome::BoxUnavailable {
+            why: Unavailable::Program
+        }
+    );
+}
+
+// ---------------------------------------------------------------------------------------
+// Resource limits and teardown
+
+#[test]
+fn an_answerer_that_uses_too_much_memory_is_stopped() {
+    require_box();
+    let _one = one_at_a_time();
+    let mut p = acting("touch", &["touch:512"]);
+    p.limits.memory = 256 * 1024 * 1024;
+    let asked = run(&p);
+    assert_eq!(asked.run.outcome, Outcome::Ended(Ended::Closed));
+    assert_eq!(signal(&asked.run), Some(libc::SIGKILL));
+    // The control: with a limit above what it uses, the same act gets its memory.
+    p.limits.memory = 2 << 30;
+    assert_eq!(report(&run(&p)), "touched 512 MiB");
+}
+
+#[test]
+fn an_answerer_that_spins_is_stopped_by_its_cpu_limit() {
+    require_box();
+    let _one = one_at_a_time();
+    let mut p = acting("spin", &["spin"]);
+    p.limits.cpu_seconds = 1;
+    let bounds = Bounds {
+        total_time: Duration::from_secs(30),
+        ..Bounds::default()
+    };
+    let asked = run_with(&p, &bounds, &Fake::default());
+    assert_eq!(asked.run.outcome, Outcome::Ended(Ended::Closed));
+    assert!(asked.took < Duration::from_secs(10), "{:?}", asked.took);
+    let sig = signal(&asked.run);
+    assert!(
+        sig == Some(libc::SIGXCPU) || sig == Some(libc::SIGKILL),
+        "{sig:?}"
+    );
+}
+
+#[test]
+fn an_answerer_that_spins_is_stopped_at_the_wall_clock() {
+    require_box();
+    let _one = one_at_a_time();
+    let p = acting("spin-wall", &["spin"]);
+    let bounds = Bounds {
+        total_time: Duration::from_millis(1500),
+        ..Bounds::default()
+    };
+    let asked = run_with(&p, &bounds, &Fake::default());
+    assert_eq!(asked.run.outcome, Outcome::Ended(Ended::TimedOut));
+    assert!(asked.took < Duration::from_secs(10), "{:?}", asked.took);
+    assert_eq!(signal(&asked.run), Some(libc::SIGKILL));
+}

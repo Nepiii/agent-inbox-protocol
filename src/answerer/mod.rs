@@ -13,8 +13,12 @@
 //! (Decision 017, layer 2, "Linux: the full profile, or no automatic answering"): the inbox
 //! starts the answerer only inside bubblewrap ([`launch`]), and the answerer confines itself
 //! with `no_new_privs`, Landlock and a default-deny seccomp filter before it reports ready
-//! ([`confine`]). Where that profile cannot run, [`ask`] starts nothing and says why
-//! ([`Unavailable`]). Release is a later layer: an answer is only a [`Candidate`].
+//! ([`confine`]). On macOS (Decision 017, layer 2, "macOS: a conditional path"), only on a
+//! validated version: the inbox starts the answerer directly ([`launch_macos`]), and the
+//! answerer applies a default-deny Seatbelt profile to itself before it reports ready
+//! ([`seatbelt`]). The probes and their controls are the same on both ([`probe`]). Where
+//! the box cannot run, [`ask`] starts nothing and says why ([`Unavailable`]). Release is a
+//! later layer: an answer is only a [`Candidate`].
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -24,6 +28,12 @@ mod child;
 mod confine;
 #[cfg(target_os = "linux")]
 mod launch;
+#[cfg(target_os = "macos")]
+mod launch_macos;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod probe;
+#[cfg(target_os = "macos")]
+mod seatbelt;
 mod serve;
 pub mod snapshot;
 #[cfg(feature = "test-support")]
@@ -265,10 +275,13 @@ pub enum NotHolding {
 /// run or be verified").
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Unavailable {
-    /// Not Linux: there is no validated box for this system yet.
+    /// Neither Linux nor macOS: there is no validated box for this system yet.
     System,
-    /// An architecture the seccomp filter is not written for.
+    /// An architecture the box is not written or validated for (on Linux, the seccomp
+    /// filter's; on macOS, anything but Apple silicon).
     Architecture,
+    /// A macOS version on which the box has not been validated.
+    MacosVersion,
     /// bubblewrap is not installed.
     Bubblewrap,
     /// bubblewrap could not set up the box: unprivileged user namespaces are restricted
@@ -289,6 +302,7 @@ impl Unavailable {
         match self {
             Unavailable::System => "unsupported-system",
             Unavailable::Architecture => "unsupported-architecture",
+            Unavailable::MacosVersion => "macos-version-not-validated",
             Unavailable::Bubblewrap => "no-bubblewrap",
             Unavailable::Namespaces => "namespaces-restricted",
             Unavailable::Landlock => "no-landlock",
@@ -305,6 +319,10 @@ impl Unavailable {
             Unavailable::System | Unavailable::Architecture => {
                 "Automatic answering is not available on this system: no reply is written \
                  for you; each question waits and you choose the lines."
+            }
+            Unavailable::MacosVersion => {
+                "Automatic answering is not available on this version of macOS: no reply is \
+                 written for you; each question waits and you choose the lines."
             }
             Unavailable::Bubblewrap => {
                 "Automatic answering needs bubblewrap (install the bubblewrap package): until \
@@ -330,13 +348,15 @@ impl Unavailable {
 pub struct Limits {
     /// CPU seconds (RLIMIT_CPU).
     pub cpu_seconds: u64,
-    /// Address space, in bytes (RLIMIT_AS).
+    /// Memory, in bytes: the address space on Linux (RLIMIT_AS); on macOS, which enforces
+    /// no address-space limit, the physical footprint, watched by the inbox.
     pub memory: u64,
     /// The largest file written, in bytes (RLIMIT_FSIZE).
     pub file_size: u64,
     /// Open descriptors (RLIMIT_NOFILE).
     pub open_files: u64,
-    /// The size of the private scratch folder, in bytes.
+    /// The size of the private scratch folder, in bytes (Linux: its tmpfs). On macOS the
+    /// scratch is a folder of the inbox's work folder, limited only per file (`file_size`).
     pub scratch: u64,
 }
 
@@ -358,8 +378,8 @@ pub struct Profile {
     /// The answerer's program: this program's own file.
     pub program: PathBuf,
     /// A private folder of the inbox where each question's probe canary is made (and
-    /// removed). It is never bound into the box; its path is given to the answerer, so it
-    /// should name no person.
+    /// removed), and on macOS each question's scratch folder. It is never bound into the
+    /// Linux box; its path is given to the answerer, so it should name no person.
     pub work: PathBuf,
     pub limits: Limits,
     /// Test hooks; absent from a normal build.
@@ -391,4 +411,8 @@ pub struct TestHooks {
     pub answerer_args: Vec<String>,
     /// Makes this probe's control fail.
     pub break_control: Option<Probe>,
+    /// macOS: this version in place of the running one.
+    pub macos_version: Option<String>,
+    /// macOS: more answerer arguments for the check run only (`--test <act>`).
+    pub check_args: Vec<String>,
 }

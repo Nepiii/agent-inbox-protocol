@@ -8,7 +8,9 @@
 # are the ones that do not need the Linux relay or its sandbox: the library's own, the
 # owner runtime (with the agent endpoint over real sockets), the endpoint itself
 # (disconnects, peer credentials, path bound, links, access-control lists), retrieval and
-# release, the bundled SQLite's version and the secret prompt on a real terminal. Then
+# release, the bundled SQLite's version, the secret prompt on a real terminal, and the
+# answerer's closed box (Decision 017, layer 2: Seatbelt on a validated macOS version; the
+# runner's version is the one validated, so these tests fail on purpose elsewhere). Then
 # the release program's own bridge, end to end with the real owner loop (the relay leg
 # played in memory). The path between two machines is tested in #48, not here.
 #
@@ -38,7 +40,7 @@ export MACOSX_DEPLOYMENT_TARGET=14.0
 echo "== toolchain"
 scripts/dev-toolchain.sh
 
-# Every suite listed runs, and runs tests: seven suites (the library and six test files),
+# Every suite listed runs, and runs tests: eight suites (the library and seven test files),
 # each with tests passed and none ignored or filtered out. The test-only seams they use
 # are checked absent from the release program below.
 echo "== the release installer, with synthetic releases, on macOS's own tools"
@@ -49,12 +51,12 @@ mkdir -p target
 # self_install runs the real install under $HOME (its folders from / down are checked as
 # the program checks them; the temporary folder is under /var, a link, which it refuses).
 export AIP_SELF_INSTALL_PARENT="$HOME" AIP_SELF_INSTALL_REQUIRED=1
-scripts/cargo.sh test --locked --features test-support --lib --test owner --test endpoint --test inbox --test release --test cli_prompt --test self_install 2>&1 \
+scripts/cargo.sh test --locked --features test-support --lib --test owner --test endpoint --test inbox --test release --test cli_prompt --test self_install --test answerer_box 2>&1 \
   | tee "$suites"
 results="$(grep -E '^test result: ' "$suites" || true)"
-[ "$(printf '%s\n' "$results" | grep -c '^test result: ok\. [1-9][0-9]* passed; 0 failed; 0 ignored; 0 measured; 0 filtered out')" = 7 ] \
-  && [ "$(printf '%s\n' "$results" | grep -c .)" = 7 ] \
-  || fail "not all seven suites ran tests with none ignored or filtered out"
+[ "$(printf '%s\n' "$results" | grep -c '^test result: ok\. [1-9][0-9]* passed; 0 failed; 0 ignored; 0 measured; 0 filtered out')" = 8 ] \
+  && [ "$(printf '%s\n' "$results" | grep -c .)" = 8 ] \
+  || fail "not all eight suites ran tests with none ignored or filtered out"
 scripts/cargo.sh test --locked --features test-support --test sqlite_version -- --nocapture 2>/dev/null \
   | grep -E '^linked SQLite ' || fail "the linked SQLite version was not reported"
 
