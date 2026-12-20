@@ -5777,7 +5777,13 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
         ));
         lines.push("Only these facts, as shown. A fact you add or change later waits for you, as now, until you".to_owned());
         lines.push("allow it here again.".to_owned());
-        lines.push(format!("To go back to reviewing each reply:  allow {who}"));
+        // The command that goes back for exactly this project: bare `allow` means general.
+        let back = if offer.project == DEFAULT_PROJECT {
+            format!("allow {who}")
+        } else {
+            format!("allow {who} --project {project}")
+        };
+        lines.push(format!("To go back to reviewing each reply:  {back}"));
         lines.push(String::new());
         lines.push("Type y to allow automatic replies for these facts.".to_owned());
         lines.push(if answering == crate::owner::Answering::ReviewFirst {
@@ -9772,6 +9778,64 @@ mod tests {
     /// content.
     /// With some replies already going out without asking, the screen and every choice
     /// that changes nothing say so, instead of saying each reply waits.
+    /// In a project other than general, the screen's way back names that project, and
+    /// following it goes back to review for that project only, not for general.
+    #[tokio::test]
+    async fn the_way_back_names_its_project() {
+        let facts = crate::inbox::MemoryFacts::new(vec![crate::inbox::ValidFact::new(
+            crate::inbox::Fact {
+                id: "fact-0001".into(),
+                project: "garden".into(),
+                answers: vec!["fact.lookup".into()],
+                statement: "The greenhouse opens at 08:00.".into(),
+                provenance: crate::inbox::Provenance {
+                    source: "site notice".into(),
+                    recorded_at: OffsetDateTime::parse("2029-12-01T00:00:00Z", &Rfc3339).unwrap(),
+                },
+                synonyms: Vec::new(),
+                reviewed: true,
+            },
+        )
+        .unwrap()]);
+        let offer =
+            crate::unasked::Offer::of("pairing-0001", DEFAULT_TYPE, "garden", &facts).unwrap();
+        let input =
+            "allow ana --without-asking --project garden\n\nallow ana --project garden\ny\n";
+        let out = Shared::default();
+        let mut t = Terminal::new(tokio::io::BufReader::new(input.as_bytes()), out.clone());
+        t.contacts = vec![Peer {
+            pairing_id: "pairing-0001".into(),
+            name: Some("ana".into()),
+            user_id: "@ana:relay.test".into(),
+            state: "active",
+            paired_on: Some("2026-12-11".into()),
+        }];
+        t.contacts_known = true;
+        match t.next().await {
+            Some(Command::OfferWithoutAsking { project, .. }) => assert_eq!(project, "garden"),
+            _ => panic!("not an offer"),
+        }
+        t.answer(Outcome::WithoutAskingOffer(
+            Box::new(offer),
+            crate::owner::Answering::ReviewFirst,
+        ));
+        let text = out.text();
+        assert!(
+            text.contains("To go back to reviewing each reply:  allow ana --project garden"),
+            "{text}"
+        );
+        // Bound in garden only: following the line asks to go back for garden, and the
+        // command it gives names garden.
+        Console::without_asking(&mut t, &[("pairing-0001".into(), "garden".into())]);
+        match t.next().await {
+            Some(Command::BackToReview { project, .. }) => assert_eq!(project, "garden"),
+            other => panic!("not back to review: {:?}", other.is_some()),
+        }
+        assert!(out
+            .text()
+            .contains("Switch ana's inbox back to review-first for garden? [y/N]"));
+    }
+
     #[tokio::test]
     async fn declining_says_what_still_goes_out_without_asking() {
         let facts = crate::inbox::MemoryFacts::new(vec![crate::inbox::ValidFact::new(

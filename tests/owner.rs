@@ -3914,3 +3914,44 @@ async fn reopened_with_a_binding_no_one_is_said_to_wait_for_each_reply() {
     assert!(b.bound.is_empty());
     assert_eq!(b.may_ask, [PEER.to_owned()], "back to review-first");
 }
+
+/// Going back to review in the bound project changes that project's rule only: a rule
+/// for the same contact in general is left exactly as it was.
+#[tokio::test(start_paused = true)]
+async fn going_back_in_one_project_leaves_general_alone() {
+    let (mut b, files) = bench_with_files("unasked-back-one");
+    let general = Rule {
+        peer: PEER.into(),
+        request_type: "fact.lookup".into(),
+        project: "general".into(),
+        decision: Decision::NeedsApproval,
+        require_reviewed: false,
+        without_asking: None,
+    };
+    let _ = b
+        .run(vec![
+            ("2030-02-12T10:00:10Z", Command::Allow(general.clone())),
+            ("2030-02-12T10:00:11Z", Command::Stop),
+        ])
+        .await;
+    allow_without_asking(&mut b).await;
+    let _ = b
+        .run(vec![
+            (
+                "2030-02-12T10:06:00Z",
+                Command::BackToReview {
+                    pairing_id: PEER.into(),
+                    request_type: "billing.question".into(),
+                    project: PROJECT.into(),
+                },
+            ),
+            ("2030-02-12T10:06:01Z", Command::Stop),
+        ])
+        .await;
+    assert!(b.bound.is_empty());
+    let rules = files.rules.borrow();
+    let in_general: Vec<_> = rules.iter().filter(|r| r.project == "general").collect();
+    assert_eq!(in_general.len(), 1, "{rules:?}");
+    assert_eq!(in_general[0].decision, general.decision);
+    assert_eq!(in_general[0].without_asking, None);
+}
