@@ -57,8 +57,14 @@ impl ModelRequest {
 pub struct ModelFailure;
 
 /// The one configured route to the model. The inbox calls it; the answerer never sees it.
+///
+/// The timeout contract: an implementation must return by the `deadline` it is given, the
+/// question's one deadline, with its own transport bounded by it (connect, send, wait and
+/// read together, not each); it must not start a call it cannot end by then. The caller
+/// does not interrupt a call in progress: it checks the deadline again when the call
+/// returns and ends the question as timed out if it has passed, discarding the reply.
 pub trait ModelRoute {
-    /// Sends `request` and returns the model's text. It must return by `deadline`.
+    /// Sends `request` and returns the model's text, by `deadline`.
     fn consult(
         &mut self,
         request: &ModelRequest,
@@ -100,6 +106,10 @@ pub fn serve(
     if question.chars().count() > MAX_QUESTION_CHARS {
         return Outcome::Ended(Ended::QuestionTooLong);
     }
+    // Every read and write waits in poll(2) for at most the time left to `deadline`.
+    if stream.set_nonblocking(true).is_err() {
+        return Outcome::Ended(Ended::Io);
+    }
     let mut q = Question {
         question,
         snapshot,
@@ -121,13 +131,7 @@ pub fn serve(
     }
     let mut requests: u32 = 0;
     loop {
-        let Some(left) = deadline.checked_duration_since(Instant::now()) else {
-            return Outcome::Ended(Ended::TimedOut);
-        };
-        if left.is_zero() || stream.set_read_timeout(Some(left)).is_err() {
-            return Outcome::Ended(Ended::TimedOut);
-        }
-        let body = match wire::read_frame(stream) {
+        let body = match wire::read_frame_by(stream, deadline) {
             Ok(body) => body,
             Err(FrameError::Closed) => return Outcome::Ended(Ended::Closed),
             Err(FrameError::Truncated) => return Outcome::Ended(Ended::Truncated),
@@ -179,14 +183,8 @@ fn send(stream: &mut UnixStream, reply: &Reply, deadline: Instant) -> Result<(),
     } else {
         bytes
     };
-    let Some(left) = deadline.checked_duration_since(Instant::now()) else {
-        return Err(Ended::TimedOut);
-    };
-    if left.is_zero() || stream.set_write_timeout(Some(left)).is_err() {
-        return Err(Ended::TimedOut);
-    }
-    wire::write_frame(stream, &bytes).map_err(|e| match e.kind() {
-        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut => Ended::TimedOut,
+    wire::write_frame_by(stream, &bytes, deadline).map_err(|e| match e {
+        FrameError::TimedOut => Ended::TimedOut,
         _ => Ended::Io,
     })
 }
@@ -334,9 +332,55 @@ impl Question<'_> {
                 cites,
             });
         }
+        // A candidate completed after the deadline is not one.
+        if Instant::now() >= self.deadline {
+            return Outcome::Ended(Ended::TimedOut);
+        }
         Outcome::Answer(Candidate {
             manifest: self.snapshot.digest().to_owned(),
             sentences: out,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::answerer::snapshot::{manifest_bytes, manifest_digest};
+    use std::path::Path;
+    use std::time::Duration;
+
+    struct NoModel;
+
+    impl ModelRoute for NoModel {
+        fn consult(&mut self, _: &ModelRequest, _: Instant) -> Result<String, ModelFailure> {
+            Err(ModelFailure)
+        }
+    }
+
+    #[test]
+    fn a_candidate_completed_after_the_deadline_is_refused() {
+        let manifest = manifest_bytes(&[]);
+        let snapshot = Snapshot::load(Path::new("/"), &manifest, &manifest_digest(&manifest))
+            .expect("an empty snapshot");
+        let bounds = Bounds::default();
+        let mut route = NoModel;
+        let mut admitted = || true;
+        let now = Instant::now();
+        let mut q = Question {
+            question: "q",
+            snapshot: &snapshot,
+            route: &mut route,
+            still_admitted: &mut admitted,
+            bounds: &bounds,
+            deadline: now + Duration::from_secs(60),
+            consults: 0,
+            model_bytes: 0,
+        };
+        // Before the deadline, the same answer is a candidate.
+        assert!(matches!(q.answer(Vec::new()), Outcome::Answer(_)));
+        // The request was read in time, but the candidate is complete only after it.
+        q.deadline = now;
+        assert_eq!(q.answer(Vec::new()), Outcome::Ended(Ended::TimedOut));
     }
 }

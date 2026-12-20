@@ -30,9 +30,9 @@ pub mod snapshot;
 mod testacts;
 pub mod wire;
 
-#[cfg(feature = "test-support")]
-pub use child::ask_unboxed;
 pub use child::{ask, run_answerer, Run, ANSWERER_ARG};
+#[cfg(feature = "test-support")]
+pub use child::{ask_unboxed, ask_with_hooks, BoundaryStep};
 pub use serve::{serve, ModelFailure, ModelRequest, ModelRoute, Passage, INSTRUCTIONS};
 pub use snapshot::{Snapshot, SnapshotError};
 
@@ -379,7 +379,8 @@ impl Profile {
     }
 }
 
-/// What the box tests may change. Only in builds with the `test-support` feature.
+/// What the tests may change, boxed or not. Only in builds with the `test-support`
+/// feature.
 #[cfg(feature = "test-support")]
 #[derive(Debug, Clone, Default)]
 pub struct TestHooks {
@@ -391,4 +392,12 @@ pub struct TestHooks {
     pub answerer_args: Vec<String>,
     /// Makes this probe's control fail.
     pub break_control: Option<Probe>,
+    /// The answerer writes the descriptors it holds when it starts, before it closes any,
+    /// to this file: one line per descriptor, its number, a tab, and (on Linux) what it is.
+    /// Unboxed only ([`ask_with_hooks`]): the box has no `/proc` and binds no host folder
+    /// to write to; its tests read the same through the `fds-at-start` act.
+    pub report_fds: Option<PathBuf>,
+    /// One step of the descriptor boundary between fork and exec fails, as its system
+    /// call would: on every path that starts an answerer, boxed or not.
+    pub fail: Option<BoundaryStep>,
 }
