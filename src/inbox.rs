@@ -1061,8 +1061,10 @@ impl Request {
 }
 
 /// The pilot's matcher: a fact matches a question that contains one of its synonyms, or
-/// shares at least two words of four or more letters with its statement. Deliberately
-/// simple and deterministic; it only ever selects among facts already in scope.
+/// shares at least two words of four or more letters with its statement, two words
+/// counting as the same when their stems are ([`stem`]: `open`, `opens`, `opened` and
+/// `opening` are one). Deliberately simple and deterministic; it only ever selects among
+/// facts already in scope.
 fn matches_question(fact: &Fact, question: &str) -> bool {
     let question = question.to_lowercase();
     if fact
@@ -1075,7 +1077,7 @@ fn matches_question(fact: &Fact, question: &str) -> bool {
     let words = |text: &str| -> Vec<String> {
         text.split(|c: char| !c.is_alphanumeric())
             .filter(|w| w.chars().count() >= 4)
-            .map(str::to_owned)
+            .map(stem)
             .collect()
     };
     let asked = words(&question);
@@ -1088,9 +1090,79 @@ fn matches_question(fact: &Fact, question: &str) -> bool {
     shared.len() >= 2
 }
 
+/// A word's stem for [`matches_question`]: the word without one ending, `-ing`, `-ed` or
+/// `-s` (not `-ss`), when at least three letters remain; otherwise the word itself. No
+/// dictionary and no other rule.
+fn stem(word: &str) -> String {
+    let letters = |s: &str| s.chars().count();
+    for ending in ["ing", "ed"] {
+        if let Some(rest) = word.strip_suffix(ending) {
+            if letters(rest) >= 3 {
+                return rest.to_owned();
+            }
+        }
+    }
+    if let Some(rest) = word.strip_suffix('s') {
+        if !rest.ends_with('s') && letters(rest) >= 3 {
+            return rest.to_owned();
+        }
+    }
+    word.to_owned()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn fact_saying(statement: &str) -> Fact {
+        Fact {
+            id: "fact-0001".into(),
+            project: "general".into(),
+            answers: vec!["fact.lookup".into()],
+            statement: statement.into(),
+            provenance: Provenance {
+                source: "site notice".into(),
+                recorded_at: OffsetDateTime::UNIX_EPOCH,
+            },
+            synonyms: Vec::new(),
+            reviewed: true,
+        }
+    }
+
+    /// Word forms meet at their stem: a question with "open" finds a fact with "opens",
+    /// and so for "-ed", "-ing" and a plural "-s". The threshold is unchanged: two shared
+    /// stems of words of four or more letters.
+    #[test]
+    fn word_forms_meet_at_their_stem() {
+        let fact = fact_saying("The greenhouse opens at 08:00.");
+        assert!(matches_question(&fact, "When does the greenhouse open?"));
+        assert!(matches_question(&fact, "Is the greenhouse opened yet?"));
+        assert!(matches_question(&fact, "Greenhouse opening hours?"));
+        let fact = fact_saying("Seed orders are due on 2030-03-01.");
+        assert!(matches_question(&fact, "When is the seed order due?"));
+        for (word, stemmed) in [
+            ("opens", "open"),
+            ("opened", "open"),
+            ("opening", "open"),
+            ("orders", "order"),
+            ("class", "class"),
+            ("used", "used"),
+            ("bus", "bus"),
+        ] {
+            assert_eq!(stem(word), stemmed, "{word}");
+        }
+    }
+
+    /// No match without two shared stems: one shared word is not enough, and words that
+    /// only look alike after stripping more than one ending do not meet.
+    #[test]
+    fn one_shared_stem_is_no_match() {
+        let fact = fact_saying("The greenhouse opens at 08:00.");
+        assert!(!matches_question(&fact, "When does the shop open?"));
+        assert!(!matches_question(&fact, "Is the greenhouse heated?"));
+        assert!(!matches_question(&fact, "What about the garden?"));
+    }
+
     /// Mutation (#49, invariant (c)): a mutated request that is not a request (rejected by
     /// Request::parse) reaches no rule and no fact, records no marker, and gets the uniform
     /// refusal.

@@ -319,6 +319,15 @@ Inside `run`, type `help`. The commands are:
 | `confirm` | Takes the acceptance's block the same way, with its second code and the same question; only `y` or `yes` pairs., after which it asks for the contact's name the same way. |
 | `quit` | Closes the inbox (your contacts, facts and permissions stay), and says so on the terminal ("agent-inbox stopped."), then prints the one line that opens it again: the program by its full path, with `--dir` and the folder unless it is `~/agent-inbox`. Held replies are destroyed (see Limits). |
 
+**Which facts answer a question.** A fact answers a question in its project when the question
+contains one of the fact's synonyms, or when the question and the fact's statement share at
+least two different words of four or more letters. Two words count as the same when they are
+equal after removing one ending, `-ing`, `-ed` or `-s` (not `-ss`), if at least three letters
+remain: `open`, `opens`, `opened` and `opening` meet, as do `order` and `orders`. Case does not
+matter; nothing else (no dictionary, no synonyms of its own) is used. So word a fact with the
+words a question would use: "The greenhouse opens at 08:00." answers "When does the
+greenhouse open?", while "When does the shop open?" shares only one word and gets no fact.
+
 The `<n>` of `show`, `approve`, `refuse` and `edit` is the number in the latest `held`
 listing: after a new alert, type `held` again before using it.
 
