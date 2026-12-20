@@ -23,16 +23,17 @@ This is a **pilot**: use made-up names and content only, never real data
 To practise without a second person, make two inboxes on your own computer, in two windows,
 and pair them with each other. You need two relay invitations, one for each inbox.
 
-- **Step 1** once. **Step 2** in the first window as written.
-- **The second inbox**, in a new window (Command-N): paste the last line step 1 printed (the
-  one that starts with `/`), followed by a space and the word `setup`, for example
-  `/Users/sam/aip/agent-inbox setup`. At the first question, type `~/agent-inbox-2` (not the
-  suggested folder), and use another name on the relay.
-- When it is ready, the second inbox prints its own, longer line to open it again, ending with
-  its folder, for example `/Users/sam/aip/agent-inbox --dir /Users/sam/agent-inbox-2`. That
-  line opens the second inbox; the shorter one opens the first.
-- In the second window, do not paste that line on its own while the first inbox is open: it
-  would try to open the first inbox again and stop with `[store-in-use]`.
+- **Step 1** once. **Step 2** in the first window as written, with the first invitation.
+- **The second inbox**, in a new window (Command-N): its command is the last line step 1
+  printed, exactly as it is (keep any quotation marks), followed by a space and the word
+  `setup`, for example `/Users/sam/aip/agent-inbox setup`. At the first question, type a new
+  folder, `~/agent-inbox-2` (not the suggested one); then give another name on the relay and
+  the second invitation.
+- When it is ready, the second inbox prints its own line to open it again, longer, ending with
+  `--dir` and its folder, for example `/Users/sam/aip/agent-inbox --dir /Users/sam/agent-inbox-2`.
+  To open the second inbox, paste that complete line on its own.
+- In the second window, do not paste step 1's last line on its own while the first inbox is
+  open: that line opens the first inbox, and it stops with `[store-in-use]`.
 - **Step 3**: invite from one window and accept in the other, comparing each code between your
   own two windows.
 - **Steps 4 to 6** in the windows of the person each step names.
@@ -44,8 +45,8 @@ This is practice only: it shows the steps, and checks nobody else's computer.
 Open Terminal (on a Mac: Command-Space, type Terminal, press Return).
 
 Copy the install line for your computer from the
-[release notes](https://github.com/Nepiii/agent-inbox-protocol/releases), or from the
-operator's message, exactly as it is, all of it, and paste it into Terminal. It is one long
+[notes of this version](https://github.com/Nepiii/agent-inbox-protocol/releases/tag/v0.2.0), or
+from the operator's message, exactly as it is, all of it, and paste it into Terminal. It is one long
 line, even if it wraps. Press Return.
 
 It downloads the installer and checks it, then the program and checks it, before anything runs.
@@ -61,15 +62,18 @@ Another day, in a new window, this one line opens your inbox:
   /Users/sam/aip/agent-inbox
 ```
 
-The third line says what was checked. With the GitHub CLI signed in to github.com, it says the
-program was built by the project's release workflow from the release's commit.
+The third line says what was checked. If the GitHub CLI, version 2.49 or later, is signed in to
+github.com, it also checks where the program was built, and this line says it was built by the
+project's release workflow from the release's commit. A GitHub CLI older than 2.49 that is
+signed in stops the install and asks you to update it.
 
-The program is in `~/aip`. Nothing else on your computer is changed: no start-up file, no
-setting. That is why the short name `agent-inbox` works only in this window; the long line at
-the end works in any window, today and later.
+The program is in `~/aip`. No start-up file and no setting is changed. That is why the short
+name `agent-inbox` works only in this window; the long line at the end works in any window,
+today and later.
 
-If it ends with a word in square brackets instead, nothing was installed. Do not run it again:
-send that word to whoever gave you the line.
+If it ends with a word in square brackets instead, the program was not installed. Do not run it
+again: send that word to whoever gave you the line. If the line names a folder that was left
+behind, say so too, and leave the folder as it is.
 
 ## 2. Your inbox
 
@@ -329,10 +333,10 @@ you are dropped when the inbox closes: the person who asked is not told, and has
 
 | You see | What to do |
 |---|---|
-| A line of the install that ends with a word in square brackets | Nothing was installed. Do not run it again: send the word to whoever gave you the line. |
+| A line of the install that ends with a word in square brackets | The program was not installed. Do not run it again: send the word to whoever gave you the line, and any folder the line names. |
 | `agent-inbox: command not found` | You are in another window than the install's: paste the full line it printed instead. |
-| `That name is taken on this relay` | Choose another name. |
-| `The relay did not accept this invitation. Check you typed it exactly; …` `[invitation-refused]` | You may have mistyped it: run `agent-inbox setup` again and paste it again. The invitation still works and the name is still free. If it fails again, ask the operator for a new one. |
+| `That name is taken on this relay. Is it an account made for this inbox, with its password? [y/N]` | Answer `n`, then choose another name. |
+| `The relay did not accept this invitation. Check you typed it exactly; …` `[invitation-refused]` | Check that you pasted the invitation you were given, exactly, then run `agent-inbox setup` again with it. If it still fails, it may be used or expired: ask the operator privately for a new one. Never send an invitation to anyone to troubleshoot it. |
 | `[store-in-use]`: the inbox is already open in another window | Use that window, or type `quit` there first. |
 | A code that does not match | Answer `n`: nothing changes. Start again from `invite`. |
 | You asked, and nothing has come back | The other person has to approve the reply in their window (`review`), and their inbox answers only while that window is open. Your question waits for them for 60 minutes; after that it closes without a line on your screen, and you ask again. Ask them, on your call or chat. |
@@ -340,11 +344,12 @@ you are dropped when the inbox closes: the person who asked is not told, and has
 
 ## When you are finished
 
-Type `quit` in your inbox's window. To remove what this page made, delete these yourself: the
-program's folder (`~/aip`) and your inbox's folder (`~/agent-inbox`, or the one `setup`
-printed), and the practice inbox if you made one (`~/agent-inbox-2`). Nothing else was
-installed or changed. Deleting a file is not secure erasure. Your account on the relay remains:
-the relay's operator can remove it.
+Type `quit` in your inbox's window. To remove what this page made, delete only the folders this
+run created, after checking the paths it printed: the program's folder (`~/aip`, if this page's
+install made it), your inbox's folder as `setup` printed it, and the practice inbox if you made
+one (`~/agent-inbox-2`). Never delete an existing installation, inbox or other folder only
+because it has one of these names. Deleting a file is not secure erasure. Your account on the
+relay remains: the relay's operator can remove it.
 
 ## For the relay's operator
 

@@ -39,7 +39,8 @@ class Step1(unittest.TestCase):
         body = step1()
         for word in ("curl", "sh -c", "shasum", "sha256sum", "mktemp", "git clone", "install-release.py"):
             self.assertNotIn(word, body, word)
-        self.assertIn("release notes", body)
+        # The notes of this exact version, not a moving list of releases.
+        self.assertRegex(body, r"\(https://github\.com/Nepiii/agent-inbox-protocol/releases/tag/v\d+\.\d+\.\d+\)")
         self.assertIn("exactly as it is, all of it", body)
 
     def test_the_success_screen_is_the_installers(self):
@@ -60,7 +61,7 @@ class Step1(unittest.TestCase):
         self.assertEqual(len(screen), 7)
 
     def test_no_start_up_file_and_no_path_line(self):
-        self.assertIn("no start-up file", step1())
+        self.assertIn("No start-up file and no setting is changed", step1())
         self.assertNotIn("export PATH", PAGE)
 
 
