@@ -2730,7 +2730,7 @@ fn two_sessions_pair_by_pasted_blocks_and_ask() {
         )
         .1;
     let screen = b
-        .wait_for(first, "Press Return to keep reviewing each reply:")
+        .wait_for(first, "Press Return to leave permissions unchanged:")
         .1;
     let shown: Vec<String> = b
         .text()
@@ -2750,17 +2750,18 @@ fn two_sessions_pair_by_pasted_blocks_and_ask() {
     ] {
         assert!(shown.contains(line), "{line:?} not in {shown}");
     }
-    // Return keeps review-first; then the same screen, and y.
+    // Return changes nothing. Bob's example rules already answer alice without asking in
+    // another project, so the screen and the line say that, not that each reply waits.
     b.type_line("");
     bt = b
         .wait_for(
             screen,
-            "Nothing was allowed. Each reply to alice still waits for you.",
+            "Nothing was allowed, and nothing changed. Some replies to alice can still go out without asking you.",
         )
         .1;
     b.type_line("allow alice --without-asking");
     bt = b
-        .wait_for(bt, "Press Return to keep reviewing each reply:")
+        .wait_for(bt, "Press Return to leave permissions unchanged:")
         .1;
     b.type_line("y");
     bt = b
