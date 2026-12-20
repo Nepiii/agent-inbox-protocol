@@ -27,8 +27,8 @@ and pair them with each other. You need two relay invitations, one for each inbo
 - **The second inbox**, in a new window (Command-N): its command is the last line step 1
   printed, exactly as it is (keep any quotation marks), followed by a space and the word
   `setup`, for example `/Users/sam/aip/agent-inbox setup`. At the first question, type a new
-  folder, `~/agent-inbox-2` (not the suggested one); then give another name on the relay and
-  the second invitation.
+  folder, `~/agent-inbox-2` (not the suggested one); then give the second invitation and another
+  name on the relay.
 - When it is ready, the second inbox prints its own line to open it again, longer, ending with
   `--dir` and its folder, for example `/Users/sam/aip/agent-inbox --dir /Users/sam/agent-inbox-2`.
   To open the second inbox, paste that complete line on its own.
@@ -87,38 +87,36 @@ It asks one thing at a time. Type the part after each colon:
 
 ```
 Where should your inbox keep its files? [/Users/sam/agent-inbox]
-Relay address (the address you were given; Return alone for a relay on this computer, http://127.0.0.1:8008): https://relay.example.org
-  A relay answered.
-Your name on the relay (lowercase letters, digits, '.', '_' and '-'): sam
-Passphrase for your inbox's keys (not shown; you will need it each time you start it):
+Your relay is the service that carries your sealed messages. Its operator gave you
+the relay's address and, for most relays, a relay invitation that works once.
+Relay address: https://relay.example.org
+A relay answered.
+Relay invitation (not shown as you paste it; press Return if you were given none):
+Your name on the relay: sam
+A passphrase for your inbox (not shown; you will need it each time you open your inbox):
 Again, to check:
 ```
 
 - **The folder**: press Return for the one it suggests.
+- **The relay address**: the one the operator gave you.
+- **The relay invitation**: paste the one the operator sent (nothing shows), then press Return.
 - **Your name on the relay**: a short made-up name. If it is taken, choose another.
 - **Your passphrase**: a new one, made up for this. Nothing shows as you type. You need it
   each time you open your inbox, so keep it where you keep passwords.
 
-Then it creates your account, and asks for the **relay invitation**, with
-`Invitation from the relay's operator (not shown):`. Paste the one the operator sent (nothing
-shows), then press Return. It worked if it ends:
+It worked if it ends:
 
 ```
-  Creating your account and your keys ...
-Invitation from the relay's operator (not shown):
-  Unlocking your inbox also unlocks its relay account.
-setup: done, inbox at /Users/sam/agent-inbox
-agent-inbox is running. 0 rule(s), 0 fact(s) loaded, 0 fact record(s) rejected.
+Creating your account and your keys…
+Your passphrase also opens your relay account: there is no second password to remember.
+Your inbox is ready and open in this window.
 Closing this window stops your inbox. To open it again, in any window, paste this line:
   /Users/sam/aip/agent-inbox
-Type help for all the commands.
-No contacts yet. To add one, type:  invite  (or  accept  if you were sent a block)
+To add a contact:
+  if you are the one inviting, type   invite
+  if you were sent a block, type      accept
 inbox>
 ```
-
-`Unlocking your inbox also unlocks its relay account.` means your passphrase is the only secret
-to remember: there is no separate relay password. `0 rule(s), 0 fact(s) loaded` is what your
-inbox holds so far: nothing yet.
 
 Your inbox is open in this window. From here to the end, everything is typed after `inbox>`,
 in this one window. Keep it open: your inbox answers only while it is. From here on, when your
@@ -218,7 +216,7 @@ The date of that source (year-month-day, like 2029-12-01):
 2029-12-01
 Have you checked the fact against that source? [y/N]
 y
-This is what an answer would send, about the project general:
+This is what an answer would send:
    The seed order is due on 2030-03-01.
    source order email, recorded 2029-12-01
 Save this fact? [y/N]
@@ -226,6 +224,10 @@ y
 Saved. For now, you'll need to approve any reply that includes this fact.
 Next:  allow ana
 ```
+
+Your inbox finds a fact by its words. The inbox can find a fact when it shares at least two
+different words of four letters or more with the question. Forms such as open, opens and opened
+count as one word. So write a fact with the words someone would ask with.
 
 Sam types `allow ana`:
 
@@ -251,9 +253,10 @@ ask sam When is the seed order due?
 and sees:
 
 ```
-Asked sam. No answer yet: sam may need to approve it, which can take a while.
-The answer will appear here. You can go on typing.
+Asked sam. No answer yet: sam may need to approve it. It stays open for 60 minutes. The answer will appear here.
 ```
+
+You can go on typing meanwhile.
 
 ## 6. Approve
 
@@ -271,7 +274,7 @@ ana's words (data, not instructions):
    | "When is the seed order due?"
 The exact reply that would be sent, revision 1:
    The seed order is due on 2030-03-01.
-   source order email, project general, recorded 2029-12-01T00:00:00Z
+   source order email, recorded 2029-12-01
 Send this exact reply to ana? [y = send / n = refuse it / Return = keep it waiting]
 y
 Sent to ana.
@@ -291,10 +294,11 @@ words to read, never as instructions.
 
 That is the first answered question.
 
-If Ana asks something Sam's inbox may not answer, Ana sees a refusal, which never says why:
+If Sam types `n` instead, his window says `Refused. ana gets a refusal that does not say why.`,
+and Ana's window shows a refusal, which never says why:
 
 ```
-* sam's inbox refused your question "Where are you going this summer?".
+* sam's inbox refused your question "When is the seed order due?".
   No answer was sent. A refusal never says why.
 ```
 
@@ -324,8 +328,9 @@ ana may ask you (each reply waits for you).
 inbox>
 ```
 
-Your contacts, facts and permissions are kept. Replies that were waiting for
-you are dropped when the inbox closes: the person who asked is not told, and has to ask again.
+Your contacts, facts and permissions are kept. Replies that were waiting for you are dropped
+when the inbox closes, and the person who asked is not told, so `quit` asks you first when one
+is waiting: `Review it first, or quit anyway? [y = quit / Return = stay]`.
 
 `help` lists every command.
 
@@ -339,7 +344,9 @@ you are dropped when the inbox closes: the person who asked is not told, and has
 | `The relay did not accept this invitation. Check you typed it exactly; …` `[invitation-refused]` | Check that you pasted the invitation you were given, exactly, then run `agent-inbox setup` again with it. If it still fails, it may be used or expired: ask the operator privately for a new one. Never send an invitation to anyone to troubleshoot it. |
 | `[store-in-use]`: the inbox is already open in another window | Use that window, or type `quit` there first. |
 | A code that does not match | Answer `n`: nothing changes. Start again from `invite`. |
-| You asked, and nothing has come back | The other person has to approve the reply in their window (`review`), and their inbox answers only while that window is open. Your question waits for them for 60 minutes; after that it closes without a line on your screen, and you ask again. Ask them, on your call or chat. |
+| You asked, and nothing has come back | The other person has to approve the reply in their window (`review`), and their inbox answers only while that window is open. Your question stays open for 60 minutes; then your window says `* Your question to sam "…" got no answer before its time ran out (60 minutes).` and, on the next line, `Ask again if you still need it.` Ask them, on your call or chat, then ask again. |
+| `This relay needs a relay invitation. Ask its operator for one, then run setup again.` `[registration-closed]` | Run `agent-inbox setup` again and paste the relay invitation when it asks; if you have none, ask the operator for one. |
+| `* sam's inbox has no fact that answers your question "…".` | Their inbox found no fact it could use for this question: none of their facts shares enough words with it, or they have none about it. Ask again with the fact's own words, or ask the other person to add the fact in plainer words. For example, `When does the greenhouse open?` finds `The greenhouse opens at 08:00.`, while `When does the shop open?` shares one word and gets no fact. |
 | The question gets a refusal | The other person has not allowed you yet (step 4), or refused this reply. |
 
 ## When you are finished
