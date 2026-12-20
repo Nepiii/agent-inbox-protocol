@@ -1350,6 +1350,7 @@ fn conflicting_rules_are_refused() {
         project: PROJECT.into(),
         decision,
         require_reviewed: false,
+        without_asking: None,
     };
     for pair in [
         [Decision::Refuse, Decision::Auto],

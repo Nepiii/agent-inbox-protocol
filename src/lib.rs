@@ -69,6 +69,7 @@ pub mod selfinstall;
 mod shown;
 mod storedir;
 pub mod transport;
+pub mod unasked;
 
 pub use agent::{Agent, AgentError, DropReason, Received};
 pub use envelope::{Envelope, Parsed, AIP_VERSION, EVENT_TYPE};
