@@ -2827,7 +2827,8 @@ fn two_sessions_pair_by_pasted_blocks_and_ask() {
     ] {
         assert!(shown.contains(line), "{line:?} not in {shown}");
     }
-    // Return changes nothing; then the same screen, and y.
+    // Return changes nothing. Bob's example rules already answer alice without asking in
+    // another project, so the screen and the line say that, not that each reply waits.
     b.type_line("");
     bt = b
         .wait_for(
