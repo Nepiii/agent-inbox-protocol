@@ -106,6 +106,10 @@ pub const ERROR_CODES: &[(&str, &str)] = &[
         "the passphrase does not open the inbox's store",
     ),
     ("secret-missing", "a secret was not given, or was empty"),
+    (
+        "stored-password-unusable",
+        "the relay password this inbox keeps is missing, unreadable, or not for its account and relay; nothing was sent",
+    ),
     ("store-in-use", "another process has the inbox open"),
     (
         "store-unsafe",
@@ -889,6 +893,12 @@ pub struct Config {
     /// inbox trusts that CA only (Decision 004). Absent: the system's trust store.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relay_ca_sha256: Option<String>,
+    /// Decision 015, 1 ("One secret"): `setup` generated this inbox's relay password and
+    /// keeps it in the store, under the passphrase. Then every opening uses the kept one and
+    /// never asks for it; without its record, opening fails closed. Absent (false) in every
+    /// other inbox, which asks for the password as before.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub account_password_kept: bool,
 }
 
 /// The pinned CA's file in the inbox directory (Decision 004).
@@ -1041,16 +1051,123 @@ fn write_new(path: &Path, content: &[u8]) -> Result<(), Failure> {
 struct Local {
     loaded: crate::agent::Loaded<LoginOnUse>,
     password: PasswordSlot,
+    /// The password the store keeps (Decision 015, 1), already checked against this
+    /// inbox's account and relay ([`kept_password`]); `None` for an inbox that keeps none.
+    kept: Option<Plain>,
 }
 
 impl Local {
-    /// Asks for the account password only now, then starts the agent (the relay is
-    /// logged in to at its first relay call).
+    /// Takes the account password only now: the one the store keeps, for an inbox that
+    /// keeps one (never asked, and never read from the environment then), and otherwise
+    /// the one asked for. Then starts the agent (the relay is logged in to at its first
+    /// relay call).
     async fn start(self, secrets: &mut impl Secrets) -> Result<Agent<LoginOnUse>, Failure> {
-        let password = secrets.get(Secret::AccountPassword)?;
-        *self.password.lock().unwrap_or_else(|e| e.into_inner()) = Some(password.clone());
-        Ok(self.loaded.start(Some(&password)).await?)
+        let password = match self.kept {
+            Some(kept) => kept,
+            None => Plain(secrets.get(Secret::AccountPassword)?),
+        };
+        *self.password.lock().unwrap_or_else(|e| e.into_inner()) = Some(Plain(password.0.clone()));
+        Ok(self.loaded.start(Some(&password.0)).await?)
     }
+}
+
+/// A secret's text, overwritten when it is dropped, however the code holding it ends.
+struct Plain(String);
+
+impl Drop for Plain {
+    fn drop(&mut self) {
+        wipe(&mut self.0);
+    }
+}
+
+/// The record of the relay password `setup` generated and keeps (Decision 015, 1): the
+/// password, bound to the full user ID and the relay origin as `config.json` has them.
+/// Only ever in the store's encrypted values.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct KeptPassword {
+    version: u32,
+    user_id: String,
+    relay_origin: String,
+    password: String,
+}
+
+impl Drop for KeptPassword {
+    fn drop(&mut self) {
+        wipe(&mut self.password);
+    }
+}
+
+/// The kept password's record format.
+const KEPT_PASSWORD_VERSION: u32 = 1;
+
+/// A new relay password for an account `setup` registers itself: 32 bytes from the
+/// operating system's random source, as 64 hex digits.
+fn generate_account_password() -> Plain {
+    let mut bytes = [0u8; 32];
+    bytes[..16].copy_from_slice(&crate::requester::os_random_bytes());
+    bytes[16..].copy_from_slice(&crate::requester::os_random_bytes());
+    let mut text = String::with_capacity(64);
+    for b in bytes {
+        text.push_str(&format!("{b:02x}"));
+    }
+    bytes.fill(0);
+    Plain(text)
+}
+
+/// The record to keep for `password`, bound to `config`'s account and relay.
+fn kept_password_record(config: &Config, password: &str) -> Result<Vec<u8>, Failure> {
+    let record = KeptPassword {
+        version: KEPT_PASSWORD_VERSION,
+        user_id: config.user_id.clone(),
+        relay_origin: config.relay.clone(),
+        password: password.to_owned(),
+    };
+    Ok(serde_json::to_vec(&record)?)
+}
+
+/// The refusal of an inbox whose kept password cannot be used: nothing was sent, nothing
+/// is asked instead, and nothing is registered again.
+fn stored_password_unusable(why: &str) -> Failure {
+    Failure(
+        format!(
+            "this inbox keeps its relay password in its store, and {why}: it was not used, nothing was sent and nothing is asked instead. Put back the inbox's folder as setup made it, or make a new inbox with setup"
+        ),
+        Exit::Secret,
+        "stored-password-unusable",
+    )
+}
+
+/// The kept password, from its record as the store holds it (`None`: there is none), only
+/// if the record is whole, of the known version, and for exactly `config`'s user ID and
+/// relay origin. Anything else fails closed. Sends nothing; the record's bytes are
+/// overwritten once read.
+fn kept_password(record: Option<Vec<u8>>, config: &Config) -> Result<Plain, Failure> {
+    let Some(mut bytes) = record else {
+        return Err(stored_password_unusable("it is not there"));
+    };
+    let parsed = serde_json::from_slice::<KeptPassword>(&bytes);
+    bytes.fill(0);
+    let mut kept = parsed.map_err(|_| stored_password_unusable("it cannot be read"))?;
+    if kept.version != KEPT_PASSWORD_VERSION {
+        return Err(stored_password_unusable(
+            "it is of a version this program does not know",
+        ));
+    }
+    if kept.user_id != config.user_id {
+        return Err(stored_password_unusable(
+            "it was made for another account than config.json's",
+        ));
+    }
+    if kept.relay_origin != config.relay {
+        return Err(stored_password_unusable(
+            "it was made for another relay than config.json's",
+        ));
+    }
+    if kept.password.is_empty() {
+        return Err(stored_password_unusable("it is empty"));
+    }
+    Ok(Plain(std::mem::take(&mut kept.password)))
 }
 
 /// A logged-in agent for the length of one command.
@@ -1066,12 +1183,14 @@ pub struct LoginOnUse {
     user_id: String,
     device_id: String,
     /// Filled when the password is known, which is after the local start-up.
-    password: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+    password: PasswordSlot,
     session: tokio::sync::OnceCell<HttpTransport>,
 }
 
 /// Where the account password goes once it is known (see [`LoginOnUse`]).
-type PasswordSlot = std::sync::Arc<std::sync::Mutex<Option<String>>>;
+/// The text is a [`Plain`], so it is overwritten however the slot ends: taken by the login
+/// or dropped with the transport before any login.
+type PasswordSlot = std::sync::Arc<std::sync::Mutex<Option<Plain>>>;
 
 impl LoginOnUse {
     /// The transport, and the slot to put the account password into before the agent
@@ -1089,6 +1208,7 @@ impl LoginOnUse {
     }
 
     async fn login(&self) -> Result<HttpTransport, TransportError> {
+        // Taken out of the slot: one login, and no second try with the same password.
         let password = self
             .password
             .lock()
@@ -1101,9 +1221,10 @@ impl LoginOnUse {
         let body = json!({
             "type": "m.login.password",
             "identifier": { "type": "m.id.user", "user": self.user_id },
-            "password": password,
+            "password": password.0,
             "device_id": self.device_id,
         });
+        drop(password);
         let answer = anonymous
             .call(Method::Post, &format!("{CS}/login"), Some(body))
             .await?;
@@ -1172,7 +1293,22 @@ impl Session {
         // The store open, and before the account password is asked for: the relay must be
         // the one this inbox's account is bound to.
         check_relay_binding(&loaded, &relay).await?;
-        Ok(Local { loaded, password })
+        // An inbox that keeps its password (Decision 015, 1): the kept one, checked against
+        // this account and relay before anything is sent; otherwise nothing is used.
+        let kept = if config.account_password_kept {
+            let record = loaded
+                .account_password_record()
+                .await
+                .map_err(|_| stored_password_unusable("the store could not give it"))?;
+            Some(kept_password(record, &config)?)
+        } else {
+            None
+        };
+        Ok(Local {
+            loaded,
+            password,
+            kept,
+        })
     }
 
     /// Ends the command. The token is not sent anywhere; it is invalidated by the
@@ -1200,7 +1336,10 @@ pub async fn init(
         dir,
         &relay,
         user,
-        AccountSource::Register { device_id },
+        AccountSource::Register {
+            device_id,
+            generated: false,
+        },
         secrets,
         false,
     )
@@ -1219,7 +1358,10 @@ pub async fn init_relay(
         dir,
         relay,
         user,
-        AccountSource::Register { device_id },
+        AccountSource::Register {
+            device_id,
+            generated: false,
+        },
         secrets,
         false,
     )
@@ -1649,7 +1791,10 @@ pub async fn init_fresh(
         dir,
         &relay,
         user,
-        AccountSource::Register { device_id },
+        AccountSource::Register {
+            device_id,
+            generated: true,
+        },
         secrets,
         true,
     )
@@ -1687,7 +1832,12 @@ fn only_claimed(dir: &Path) -> bool {
 /// How `init` gets its account: a new one registered for this device, or one that already
 /// exists, made for this inbox by the relay's operator (Decision 009, 2b).
 enum AccountSource<'a> {
-    Register { device_id: &'a str },
+    /// `generated`: `setup` makes the account's password itself and keeps it in the store
+    /// (Decision 015, 1); otherwise it is asked for, as before.
+    Register {
+        device_id: &'a str,
+        generated: bool,
+    },
     Existing,
 }
 
@@ -1972,7 +2122,21 @@ async fn init_with(
         ));
     }
     let passphrase = secrets.get(Secret::StorePassphrase)?;
-    let password = secrets.get(Secret::AccountPassword)?;
+    // A new account that `setup` registers gets a password made here, never asked for;
+    // it is kept in the store only once the inbox is made (below).
+    let generated = matches!(
+        source,
+        AccountSource::Register {
+            generated: true,
+            ..
+        }
+    );
+    let password = if generated {
+        generate_account_password()
+    } else {
+        Plain(secrets.get(Secret::AccountPassword)?)
+    };
+    let password = &password.0;
     if passphrase.is_empty() || password.is_empty() {
         return Err(Failure::secret(
             "the passphrase and the password must not be empty",
@@ -1982,11 +2146,11 @@ async fn init_with(
     // `own_device`: for an existing account, the transport of the one device this run
     // logged in, kept to log that device out if the inbox does not come to be.
     let (user_id, token, device_id, own_device) = match source {
-        AccountSource::Register { device_id } => {
+        AccountSource::Register { device_id, .. } => {
             let Registered {
                 answer: registered,
                 invitation_sent,
-            } = register_account(&anonymous, user, &password, device_id, secrets).await?;
+            } = register_account(&anonymous, user, password, device_id, secrets).await?;
             // A refusal of the answer below, after the invitation went out, still says that
             // it may have been used; the answer's credentials are never used or saved either
             // way.
@@ -2081,6 +2245,7 @@ async fn init_with(
         user_id: user_id.clone(),
         device_id: device_id.clone(),
         relay_ca_sha256: relay.trust.mode().1,
+        account_password_kept: generated,
     };
     // From here on, whatever stops an inbox being made from an existing account goes
     // through `refused_after_login`: the device this run logged in is logged out, and the
@@ -2103,9 +2268,9 @@ async fn init_with(
     )
     .await;
     let agent = match (loaded, &own_device) {
-        (Ok(loaded), None) => loaded.start(Some(&password)).await?,
+        (Ok(loaded), None) => loaded.start(Some(password)).await?,
         (Err(e), None) => return Err(e.into()),
-        (Ok(loaded), Some(own)) => match loaded.start_on_existing_account(Some(&password)).await {
+        (Ok(loaded), Some(own)) => match loaded.start_on_existing_account(Some(password)).await {
             Ok(agent) => agent,
             Err(ExistingAccountFailure { error, identity }) => {
                 let reached = Reached::Identity(identity);
@@ -2127,6 +2292,21 @@ async fn init_with(
             }
             None => failure,
         });
+    }
+    // Decision 015, 1: only now that the inbox is made (config.json, which says that the
+    // password is kept, is published) is the generated password kept, in the store's
+    // encrypted values, still under the store's lock. If this fails, the inbox fails
+    // closed at every opening ([`kept_password`]): it never asks, and nothing registers
+    // again.
+    if generated {
+        let record = kept_password_record(&config, password)?;
+        if agent.set_account_password_record(record).await.is_err() {
+            return Err(Failure(
+                "the inbox was made, but its relay password could not be kept in its store, so it cannot be opened: make a new inbox with setup, in a new folder and with another name".to_owned(),
+                Exit::Refused,
+                "stored-password-unusable",
+            ));
+        }
     }
     drop(agent);
     Ok(config)
@@ -2448,7 +2628,7 @@ async fn register_account(
                 let refusal = next.errcode.as_deref() == Some("M_FORBIDDEN");
                 return Err(if refusal {
                     Failure::refused(
-                        "the relay did not accept this invitation (it may be used, expired or revoked): ask its operator for a new one",
+                        "The relay did not accept this invitation. Check you typed it exactly; if it still fails, it may be used or expired: ask its operator for a new one.",
                     )
                     .code("invitation-refused")
                 } else {
@@ -2711,8 +2891,9 @@ impl SetupChecks for LiveChecks {
     }
 }
 
-/// The answers `setup` collected, all checked. The two secrets are given to `init` as
-/// its [`Secrets`], and are not kept anywhere else.
+/// The answers `setup` collected, all checked. The secrets are given to `init` as its
+/// [`Secrets`], and are not kept anywhere else. A new account's password is not among
+/// them: `init` makes it and keeps it in the store (Decision 015, 1).
 pub struct SetupAnswers {
     pub dir: PathBuf,
     pub relay: String,
@@ -2722,14 +2903,20 @@ pub struct SetupAnswers {
     /// account instead of registering (Decision 009, 2b).
     pub existing_account: Option<String>,
     passphrase: String,
-    password: String,
+    /// An existing account's password, as the person gave it (Decision 009, 2b); `None`
+    /// for an account `setup` registers, whose password is never asked.
+    password: Option<String>,
 }
 
 impl Secrets for SetupAnswers {
     fn get(&mut self, secret: Secret) -> Result<String, Failure> {
         Ok(match secret {
             Secret::StorePassphrase => self.passphrase.clone(),
-            Secret::AccountPassword => self.password.clone(),
+            Secret::AccountPassword => self.password.clone().ok_or_else(|| {
+                Failure::secret(
+                    "setup makes this account's password itself and keeps it in the inbox: it is not asked",
+                )
+            })?,
             // Only when the relay asks for one, at setup's own terminal, hidden.
             Secret::RegistrationToken => {
                 let typed = prompt_without_echo(secret.prompt()).map_err(|_| {
@@ -2753,7 +2940,7 @@ impl SetupAnswers {
     pub fn into_session_secrets(mut self) -> SessionSecrets {
         SessionSecrets {
             passphrase: Some(std::mem::take(&mut self.passphrase)),
-            password: Some(std::mem::take(&mut self.password)),
+            password: self.password.take(),
         }
     }
 }
@@ -2761,7 +2948,9 @@ impl SetupAnswers {
 impl Drop for SetupAnswers {
     fn drop(&mut self) {
         wipe(&mut self.passphrase);
-        wipe(&mut self.password);
+        if let Some(password) = self.password.as_mut() {
+            wipe(password);
+        }
     }
 }
 
@@ -2993,7 +3182,8 @@ pub async fn setup_questions(
         return too_many();
     };
 
-    // The secrets: the passphrase twice, the password once.
+    // The secrets: the passphrase twice, and an existing account's password once. A new
+    // account's password is made by the program and kept in the inbox (Decision 015, 1).
     let mut passphrase = None;
     for _ in 0..SETUP_TRIES {
         let first = io
@@ -3017,25 +3207,23 @@ pub async fn setup_questions(
         return too_many();
     };
     let mut password = None;
-    for _ in 0..SETUP_TRIES {
-        // An account that exists has its password already: the one made with it.
-        let typed = io
-            .ask_hidden(if existing_account.is_some() {
-                "Password of that account (not shown; the one you were given for it): "
-            } else {
-                "Password for your relay account (not shown; a new one, for this relay only): "
-            })
-            .map_err(stopped)?;
-        if typed.is_empty() {
-            io.say("It cannot be empty.");
-            continue;
+    if existing_account.is_some() {
+        for _ in 0..SETUP_TRIES {
+            // An account that exists has its password already: the one made with it.
+            let typed = io
+                .ask_hidden("Password of that account (not shown; the one you were given for it): ")
+                .map_err(stopped)?;
+            if typed.is_empty() {
+                io.say("It cannot be empty.");
+                continue;
+            }
+            password = Some(typed);
+            break;
         }
-        password = Some(typed);
-        break;
+        if password.is_none() {
+            return too_many();
+        }
     }
-    let Some(password) = password else {
-        return too_many();
-    };
     Ok(SetupAnswers {
         dir,
         relay,
@@ -3616,12 +3804,63 @@ impl ReservedFile {
 
 // ---- the live process ------------------------------------------------------------------------
 
-/// The alert surface of the terminal: one fixed line, whatever is held.
-pub struct Notice<W: Write>(pub W);
+/// The alert surface of the terminal: one fixed line, whatever is held. Written below the
+/// `inbox> ` prompt when it is on the screen, without touching what was typed there.
+pub struct Notice<W: Write>(pub W, pub PromptOnScreen);
 
 impl<W: Write> AlertSurface for Notice<W> {
     fn notify(&mut self, _alert: &[u8]) {
-        let _ = writeln!(self.0, "* A reply is waiting for you. Type:  review");
+        let _ = self
+            .1
+            .write_line(&mut self.0, "* A reply is waiting for you. Type:  review");
+    }
+}
+
+/// The prompt `inbox> ` itself.
+pub const PROMPT: &str = "inbox> ";
+/// Whether the `inbox> ` prompt is on the owner's screen now, waiting for a command: shared
+/// by the console and the notice of a waiting reply, which both write to that screen.
+///
+/// The program cannot know what the owner has typed after the prompt (the terminal holds
+/// a partial line until Return), so nothing written meanwhile clears or redraws it: the
+/// first line written below a prompt starts on a new line, leaving the prompt and any
+/// typed text as they are, and the prompt is drawn again only after the next command is
+/// read.
+#[derive(Clone, Default)]
+pub struct PromptOnScreen(std::sync::Arc<std::sync::atomic::AtomicU8>);
+
+/// No prompt on the screen.
+const PROMPT_NONE: u8 = 0;
+/// The prompt is on the screen, with the cursor after it.
+const PROMPT_SHOWN: u8 = 1;
+/// The prompt is on the screen, and lines were written below it since.
+const PROMPT_LEFT: u8 = 2;
+
+impl PromptOnScreen {
+    fn get(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::SeqCst) != PROMPT_NONE
+    }
+
+    fn set(&self, shown: bool) {
+        let state = if shown { PROMPT_SHOWN } else { PROMPT_NONE };
+        self.0.store(state, std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Writes `line` and its end to `out`, starting a new line first if the cursor is
+    /// after the prompt. Erases nothing and does not redraw the prompt. Whether all of it
+    /// was written.
+    fn write_line(&self, out: &mut impl Write, line: &str) -> bool {
+        let after_prompt = self
+            .0
+            .compare_exchange(
+                PROMPT_SHOWN,
+                PROMPT_LEFT,
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+            )
+            .is_ok();
+        let lead = if after_prompt { "\n" } else { "" };
+        writeln!(out, "{lead}{line}").is_ok() && out.flush().is_ok()
     }
 }
 
@@ -3703,6 +3942,10 @@ pub fn no_isolation_warning(form: StderrWarning) -> String {
     }
 }
 
+/// The session's refusal when the inbox is already open elsewhere (`store-in-use`).
+pub const STORE_IN_USE_BY_SESSION: &str =
+    "This inbox is already open in another window. Use that window, or type quit there first.";
+
 /// Set once `run`'s owner loop has started: before that, a stop signal ends the program
 /// at once (as it always did); after it, it stops the loop cleanly.
 pub static OWNER_LOOP_STARTED: std::sync::atomic::AtomicBool =
@@ -3763,8 +4006,16 @@ async fn run_with_extras<R: AsyncBufRead + Unpin, W: Write + Clone + 'static>(
             return fail("the agent endpoint is available on Linux and macOS only");
         }
     }
-    // The directory is checked and locked before any of its files is read.
-    let claimed = Claimed::new(dir, false)?;
+    // The directory is checked and locked before any of its files is read. The inbox
+    // open in another session is said in the session's own words (golden path, step 2).
+    let claimed = Claimed::new(dir, false).map_err(|e| match e {
+        AgentError::StoreBusy => Failure(
+            STORE_IN_USE_BY_SESSION.to_owned(),
+            Exit::Busy,
+            "store-in-use",
+        ),
+        e => e.into(),
+    })?;
     let dir = claimed.dir().to_owned();
     // The store is opened and cleaned up first, before the owner's other files are
     // read: due ciphertext is deleted even if one of them is broken.
@@ -3813,6 +4064,9 @@ async fn run_with_extras<R: AsyncBufRead + Unpin, W: Write + Clone + 'static>(
     }
     let _ = writeln!(output, "Type help for all the commands.");
 
+    // Whether the prompt is on the owner's screen: the console draws it, and the notice of
+    // a waiting reply writes over it.
+    let on_screen = PromptOnScreen::default();
     let mut owner = Owner::new(
         rules,
         match read {
@@ -3820,7 +4074,7 @@ async fn run_with_extras<R: AsyncBufRead + Unpin, W: Write + Clone + 'static>(
             None => MemoryFacts::new(facts),
         },
         markers,
-        Notice(output.clone()),
+        Notice(output.clone(), on_screen.clone()),
         agent,
         OffsetDateTime::now_utc,
         || format!("task-{}", ruma::TransactionId::new()),
@@ -3900,7 +4154,7 @@ async fn run_with_extras<R: AsyncBufRead + Unpin, W: Write + Clone + 'static>(
         _ => None,
     };
     owner.start().await;
-    let mut terminal = Terminal::new(input, output);
+    let mut terminal = Terminal::new(input, output).with_prompt_on_screen(on_screen);
     if let Some((machine, machine_out)) = extras.machine {
         terminal = if extras.machine_json {
             terminal.with_json_machine_input(machine, machine_out)
@@ -4036,8 +4290,13 @@ pub struct Terminal<R, W> {
     /// `inbox> ` is shown when the inbox waits for a command (Decision 015): on the
     /// owner's own terminal only.
     prompt: bool,
-    /// The prompt is already on the screen for this wait.
-    prompted: bool,
+    /// The prompt is already on the screen for this wait (shared with [`Notice`]).
+    prompted: PromptOnScreen,
+    /// The reply a `review` decision was just given for: its `Decided` says nothing, and
+    /// its outcome is said in the review's words when it is settled.
+    deciding: Option<ItemKey>,
+    /// Replies decided by `review`, until their outcome is said.
+    reviewed: std::collections::BTreeSet<ItemKey>,
 }
 
 enum Waiting {
@@ -4344,8 +4603,17 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
             asking: None,
             quiet_done: false,
             prompt: false,
-            prompted: false,
+            prompted: PromptOnScreen::default(),
+            deciding: None,
+            reviewed: std::collections::BTreeSet::new(),
         }
+    }
+
+    /// Shares whether the prompt is on the screen with the notice of a waiting reply,
+    /// which writes to the same screen.
+    pub fn with_prompt_on_screen(mut self, shared: PromptOnScreen) -> Self {
+        self.prompted = shared;
+        self
     }
 
     fn say(&mut self, text: impl AsRef<str>) {
@@ -4369,7 +4637,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
             }
             return false;
         }
-        writeln!(self.out, "{}", text.as_ref()).is_ok() && self.out.flush().is_ok()
+        self.prompted.write_line(&mut self.out, text.as_ref())
     }
 
     fn listed(&self, n: &str) -> Option<ItemKey> {
@@ -4446,6 +4714,8 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                         return None;
                     }
                 }
+                // Its outcome is said in the review's words when it is settled.
+                self.deciding = Some(key.clone());
                 return Some(if approve {
                     Command::Approve { key, revision }
                 } else {
@@ -5325,19 +5595,24 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                     "{named}. Not paired yet: one more exchange.\n\nSend {who} this block, and only this block:\n\n{block}\nThen read {who} this second code aloud, on the call:\n   {code}"
                 ));
             }
-            Outcome::FactAdded(_project) => {
-                let live: Vec<&Peer> = self
-                    .contacts
-                    .iter()
-                    .filter(|p| p.state != "revoked")
-                    .collect();
-                let next = match live.as_slice() {
-                    [only] => self.who(&only.pairing_id),
-                    _ => "<contact>".to_owned(),
-                };
-                self.say(format!(
-                    "Saved. This did not change who can receive answers.\nNext:  allow {next}"
-                ));
+            Outcome::FactAdded(_project, any_rule) => {
+                self.say(
+                    "Saved. For now, you'll need to approve any reply that includes this fact.",
+                );
+                // The hint only while no contact has a rule: never a suggestion to change a
+                // permission that exists (golden path, step 4).
+                if !any_rule {
+                    let live: Vec<&Peer> = self
+                        .contacts
+                        .iter()
+                        .filter(|p| p.state != "revoked")
+                        .collect();
+                    let next = match live.as_slice() {
+                        [only] => self.who(&only.pairing_id),
+                        _ => "<contact>".to_owned(),
+                    };
+                    self.say(format!("Next:  allow {next}"));
+                }
             }
             Outcome::Allowed(rule) => {
                 let who = self.who(&rule.peer);
@@ -5936,8 +6211,9 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
                 continue;
             }
             // The prompt, once for each wait for a command (not inside a question).
-            if self.prompt && !self.prompted && self.waiting.is_none() {
-                self.prompted = write!(self.out, "inbox> ").is_ok() && self.out.flush().is_ok();
+            if self.prompt && !self.prompted.get() && self.waiting.is_none() {
+                self.prompted
+                    .set(write!(self.out, "{PROMPT}").is_ok() && self.out.flush().is_ok());
             }
             // `next_line` may be dropped and called again without losing input.
             let got = {
@@ -5967,7 +6243,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
                 // The owner's input ended: so does the loop, as before.
                 Got::Owner(None) => return None,
                 Got::Owner(Some(line)) => {
-                    self.prompted = false;
+                    self.prompted.set(false);
                     if let Some(command) = self.read(&line) {
                         self.reply_to_machine = false;
                         return Some(command);
@@ -5986,6 +6262,14 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
     }
 
     fn answer(&mut self, outcome: Outcome) {
+        // A `review` decision that was recorded: nothing is said until it is settled
+        // ([`Terminal::settled`]), which says what became of it.
+        if let Some(key) = self.deciding.take() {
+            if matches!(outcome, Outcome::Decided) {
+                self.reviewed.insert(key);
+                return;
+            }
+        }
         // An answer to a machine-input command goes back to the machine output only.
         self.writing_to_machine = std::mem::take(&mut self.reply_to_machine);
         if self.writing_to_machine && self.machine_json {
@@ -5999,6 +6283,20 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
 
     fn settled(&mut self, key: &ItemKey, released: Released) {
         self.shown.retain(|(shown, _), _| shown != key);
+        // A reply decided by `review`: its outcome in the review's words (golden path,
+        // step 6), when it is one of the two the decision asked for.
+        if self.reviewed.remove(key) {
+            let who = self.who(&key.pairing_id);
+            match released {
+                Released::Sent => return self.say(format!("Sent to {who}.")),
+                Released::Refused => {
+                    return self.say(format!(
+                        "Refused. {who} gets a refusal that does not say why."
+                    ))
+                }
+                _ => {}
+            }
+        }
         self.say(format!(
             "* Reply to request {} from {}: {}.",
             inert(&key.request_id),
@@ -6113,6 +6411,19 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
         }
         self.contacts = peers.to_vec();
         self.contacts_known = true;
+    }
+
+    fn may_ask(&mut self, pairing_ids: &[String]) {
+        for pairing_id in pairing_ids {
+            let live = self
+                .contacts
+                .iter()
+                .any(|p| &p.pairing_id == pairing_id && p.state == "active");
+            if live {
+                let who = self.who(pairing_id);
+                self.say(format!("{who} may ask you (each reply waits for you)."));
+            }
+        }
     }
 
     fn joined(&mut self, pairing_id: &str) {
@@ -7517,6 +7828,7 @@ mod tests {
             user_id: "@a:relay.example".into(),
             device_id: "D".into(),
             relay_ca_sha256: sha,
+            account_password_kept: false,
         };
         let good = config(Some(crate::relay::hex(&sha)));
         // Each refusal of the pinned CA carries relay-ca-refused (Decision 005).
@@ -7760,6 +8072,204 @@ mod tests {
         b.answer(Outcome::Review(Box::new(review())));
         assert!(b.waiting.is_none());
         assert!(b.next().await.is_none());
+    }
+
+    /// Golden path, step 6: after `review`'s y the reply's outcome is said as "Sent to
+    /// <who>.", and after n as a refusal that gives no reason; neither "Recorded." nor the
+    /// old settled line is printed for it. `approve` typed directly keeps today's lines.
+    #[tokio::test]
+    async fn review_says_what_became_of_its_decision() {
+        for (typed, released, said) in [
+            ("y", Released::Sent, "Sent to bob."),
+            (
+                "n",
+                Released::Refused,
+                "Refused. bob gets a refusal that does not say why.",
+            ),
+        ] {
+            let input: &'static str = if typed == "y" {
+                "review\ny\n"
+            } else {
+                "review\nn\n"
+            };
+            let mut t = terminal(input);
+            t.contacts[0].name = Some("bob".into());
+            assert!(matches!(t.next().await, Some(Command::Summary)));
+            t.answer(Outcome::Summary(vec![summary("req-b1")]));
+            let Some(Command::Review(_)) = t.next().await else {
+                panic!("{}", printed(&t))
+            };
+            t.answer(Outcome::Review(Box::new(review())));
+            let key = match t.next().await {
+                Some(Command::Approve { key, .. } | Command::Decline { key, .. }) => key,
+                _ => panic!("{}", printed(&t)),
+            };
+            let before = printed(&t).len();
+            t.answer(Outcome::Decided);
+            Console::settled(&mut t, &key, released);
+            let after = printed(&t)[before..].to_owned();
+            assert_eq!(after, format!("{said}\n"), "{typed}");
+        }
+        // `approve` typed directly: as before.
+        let mut t = terminal("");
+        t.answer(Outcome::Decided);
+        Console::settled(
+            &mut t,
+            &ItemKey::new("pairing-0001", "req-b1"),
+            Released::Sent,
+        );
+        assert_eq!(
+            printed(&t),
+            "Recorded.\n* Reply to request req-b1 from pairing-0001: sent.\n"
+        );
+    }
+
+    /// Golden path, step 4: after `fact add`, what holds; the hint to allow a contact only
+    /// while no contact has a rule.
+    #[test]
+    fn fact_add_says_what_holds_and_hints_only_without_rules() {
+        let mut t = terminal("");
+        t.contacts[0].name = Some("ana".into());
+        t.answer(Outcome::FactAdded("general".into(), false));
+        assert_eq!(
+            printed(&t),
+            "Saved. For now, you'll need to approve any reply that includes this fact.\nNext:  allow ana\n"
+        );
+        let mut t = terminal("");
+        t.answer(Outcome::FactAdded("general".into(), true));
+        assert_eq!(
+            printed(&t),
+            "Saved. For now, you'll need to approve any reply that includes this fact.\n"
+        );
+    }
+
+    /// When the inbox opens: after the contacts, one line for each that may ask, with each
+    /// reply waiting for the owner. A revoked or unknown pairing gets none.
+    #[test]
+    fn the_opening_says_who_may_ask() {
+        let mut t = Terminal::new(&b""[..], Vec::new());
+        let peer = |id: &str, name: &str, state: &'static str| Peer {
+            pairing_id: id.into(),
+            name: Some(name.into()),
+            user_id: "@synthetic:relay.test".into(),
+            state,
+        };
+        Console::names(
+            &mut t,
+            &[
+                peer("pairing-0001", "ana", "active"),
+                peer("pairing-0002", "sam", "revoked"),
+                peer("pairing-0003", "bo", "suspended"),
+                peer("pairing-0004", "cy", "awaiting-room"),
+            ],
+        );
+        // Only an active contact may ask now: a suspended one, or one whose room is not
+        // there yet, is not said to.
+        Console::may_ask(
+            &mut t,
+            &[
+                "pairing-0001".into(),
+                "pairing-0002".into(),
+                "pairing-0003".into(),
+                "pairing-0004".into(),
+                "pairing-0009".into(),
+            ],
+        );
+        let shown = String::from_utf8(t.out.clone()).unwrap();
+        assert!(
+            shown.ends_with("\nana may ask you (each reply waits for you).\n"),
+            "{shown}"
+        );
+        assert_eq!(shown.matches("may ask you").count(), 1, "{shown}");
+    }
+
+    /// A notice while the prompt is on the screen starts on a new line and erases
+    /// nothing: no clearing, no redrawn prompt that would look empty while the terminal
+    /// still holds what was typed. Later lines follow plainly; once a command is read, the
+    /// next prompt is the console's own.
+    #[test]
+    fn a_notice_below_the_prompt_erases_nothing() {
+        let on_screen = PromptOnScreen::default();
+        let mut out = Vec::new();
+        assert!(on_screen.write_line(&mut out, "* one"));
+        on_screen.set(true);
+        assert!(on_screen.write_line(&mut out, "* two"));
+        let mut notice = Notice(Vec::new(), on_screen.clone());
+        notice.notify(b"");
+        assert_eq!(String::from_utf8(out.clone()).unwrap(), "* one\n\n* two\n");
+        assert_eq!(
+            String::from_utf8(notice.0.clone()).unwrap(),
+            "* A reply is waiting for you. Type:  review\n"
+        );
+        assert!(on_screen.get(), "the prompt is still the one on the screen");
+        on_screen.set(false);
+        on_screen.set(true);
+        let mut again = Vec::new();
+        assert!(on_screen.write_line(&mut again, "* three"));
+        assert_eq!(String::from_utf8(again.clone()).unwrap(), "\n* three\n");
+        for written in [&out[..], &notice.0[..], &again[..]] {
+            assert!(!written.contains(&0x1b) && !written.contains(&b'\r'));
+        }
+    }
+
+    /// Decision 015, 1: the kept password's record round-trips for its own account and
+    /// relay, and anything else fails closed with stored-password-unusable, never showing
+    /// the password.
+    #[test]
+    fn a_kept_password_is_used_only_for_its_account_and_relay() {
+        let config = Config {
+            relay: "https://relay.example".into(),
+            user_id: "@sam:relay.example".into(),
+            device_id: "AGENTINBOX".into(),
+            relay_ca_sha256: None,
+            account_password_kept: true,
+        };
+        let password = generate_account_password();
+        assert_eq!(password.0.len(), 64);
+        assert!(password.0.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert_ne!(password.0, generate_account_password().0);
+        let record = kept_password_record(&config, &password.0).unwrap();
+        let text: Value = serde_json::from_slice(&record).unwrap();
+        assert_eq!(
+            text,
+            json!({"version": 1, "userId": "@sam:relay.example",
+                   "relayOrigin": "https://relay.example", "password": password.0})
+        );
+        assert_eq!(kept_password(Some(record), &config).unwrap().0, password.0);
+
+        let with = |field: &str, value: Value| {
+            let mut v = text.clone();
+            v[field] = value;
+            Some(serde_json::to_vec(&v).unwrap())
+        };
+        let mut extra = text.clone();
+        extra["more"] = json!(1);
+        for (what, record) in [
+            ("missing", None),
+            ("not JSON", Some(b"synthetic-not-json".to_vec())),
+            ("another version", with("version", json!(2))),
+            (
+                "another account",
+                with("userId", json!("@ana:relay.example")),
+            ),
+            (
+                "another relay",
+                with("relayOrigin", json!("https://other.example")),
+            ),
+            ("empty", with("password", json!(""))),
+            ("unknown field", Some(serde_json::to_vec(&extra).unwrap())),
+        ] {
+            let Err(Failure(why, exit, code)) = kept_password(record, &config) else {
+                panic!("{what}: used");
+            };
+            assert_eq!(
+                (exit, code),
+                (Exit::Secret, "stored-password-unusable"),
+                "{what}"
+            );
+            assert!(why.contains("nothing was sent"), "{what}: {why}");
+            assert!(!why.contains(&password.0), "{what}: {why}");
+        }
     }
 
     /// A sent question that goes unanswered (its deadline, or its pairing) takes the text
@@ -8590,7 +9100,6 @@ mod tests {
             "two", // does not match: asked again
             "synthetic passphrase",
             "synthetic passphrase",
-            "synthetic password",
         ]);
         let mut relay = Relay {
             answers: true,
@@ -8608,10 +9117,15 @@ mod tests {
             answers.get(Secret::StorePassphrase).unwrap(),
             "synthetic passphrase"
         );
-        assert_eq!(
-            answers.get(Secret::AccountPassword).unwrap(),
-            "synthetic password"
+        // Decision 015, 1: a new account's password is never asked; init makes it.
+        let Failure(_, exit, _) = answers.get(Secret::AccountPassword).unwrap_err();
+        assert_eq!(exit, Exit::Secret);
+        assert!(
+            !person.asked.iter().any(|q| q.contains("Password")),
+            "{:?}",
+            person.asked
         );
+        assert!(person.answers.is_empty(), "{:?}", person.answers);
         for reason in [
             "That folder cannot be checked",
             "That folder is not empty",
@@ -8723,7 +9237,7 @@ mod tests {
     #[tokio::test]
     async fn setup_says_when_a_name_could_not_be_checked() {
         let home = setup_home("unknown");
-        let mut person = Person::new(&["", "", "carol", "p", "p", "w"]);
+        let mut person = Person::new(&["", "", "carol", "p", "p"]);
         let mut relay = Relay {
             answers: true,
             refuses: false,
@@ -8854,7 +9368,7 @@ mod tests {
             user: "carol".into(),
             existing_account: None,
             passphrase: "p".into(),
-            password: "w".into(),
+            password: None,
         };
         let e = init_fresh(
             &dir,
@@ -8974,16 +9488,28 @@ mod tests {
     }
 
     /// Decision 015, 2: setup's secrets reach the session once each; a second request,
-    /// or an invitation, fails closed, and nothing is asked again.
+    /// or an invitation, fails closed, and nothing is asked again. A new account's
+    /// password is not among them (Decision 015, 1): asking for it fails closed.
     #[test]
     fn session_secrets_are_given_once() {
-        let answers = SetupAnswers {
+        let new_account = SetupAnswers {
             dir: PathBuf::from("/synthetic/inbox"),
             relay: "http://127.0.0.1:1".into(),
             user: "sam".into(),
             existing_account: None,
             passphrase: "synthetic passphrase".into(),
-            password: "synthetic-password".into(),
+            password: None,
+        };
+        let mut secrets = new_account.into_session_secrets();
+        let Failure(_, exit, _) = secrets.get(Secret::AccountPassword).unwrap_err();
+        assert_eq!(exit, Exit::Secret);
+        let answers = SetupAnswers {
+            dir: PathBuf::from("/synthetic/inbox"),
+            relay: "http://127.0.0.1:1".into(),
+            user: "sam".into(),
+            existing_account: Some("@sam:relay.test".into()),
+            passphrase: "synthetic passphrase".into(),
+            password: Some("synthetic-password".into()),
         };
         let mut secrets = answers.into_session_secrets();
         assert_eq!(
@@ -11172,10 +11698,11 @@ approve 1
                 user_id: "@alice:relay.test".into(),
                 device_id: "DEV".into(),
                 relay_ca_sha256: None,
+                account_password_kept: false,
             };
             let relay = system_relay(&config.relay).unwrap();
             let (transport, slot) = LoginOnUse::new(&config, relay);
-            *slot.lock().unwrap() = Some("synthetic-secret".into());
+            *slot.lock().unwrap() = Some(Plain("synthetic-secret".into()));
             assert!(
                 matches!(transport.login().await, Err(TransportError::NotApproved(_))),
                 "{what}: logged in"
@@ -11189,10 +11716,11 @@ approve 1
             user_id: "@alice:relay.test".into(),
             device_id: "DEV".into(),
             relay_ca_sha256: None,
+            account_password_kept: false,
         };
         let relay = system_relay(&config.relay).unwrap();
         let (transport, slot) = LoginOnUse::new(&config, relay);
-        *slot.lock().unwrap() = Some("synthetic-secret".into());
+        *slot.lock().unwrap() = Some(Plain("synthetic-secret".into()));
         assert!(transport.login().await.is_ok());
     }
 
