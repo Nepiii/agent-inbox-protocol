@@ -156,6 +156,47 @@ pub enum Reply {
     },
 }
 
+/// What one probe found: the box denied the attempt, or it got through.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Probed {
+    Denied,
+    Allowed,
+}
+
+/// The probes' results, as the answerer reports them in its readiness (Decision 017,
+/// layer 2, "The per-question probes are regression signals, not proof").
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProbeReport {
+    /// Reading the canary file outside the box.
+    pub canary: Probed,
+    /// Connecting to the inbox's listener on 127.0.0.1.
+    pub loopback: Probed,
+    /// Connecting to an address outside this computer.
+    pub public: Probed,
+    /// Creating a socket of any family.
+    pub socket: Probed,
+    /// Starting a program.
+    pub exec: Probed,
+    /// Writing outside the scratch folder.
+    pub write: Probed,
+}
+
+/// The answerer's first frame, sent only after its filter is installed:
+/// `{"op":"ready","probes":{..}}`, or `"probes":null` when it was given none to run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "lowercase", deny_unknown_fields)]
+pub enum Readiness {
+    Ready { probes: Option<ProbeReport> },
+}
+
+impl Readiness {
+    pub fn to_bytes(&self) -> Vec<u8> {
+        serde_json::to_vec(self).expect("readiness is plain data")
+    }
+}
+
 impl Reply {
     pub fn to_bytes(&self) -> Vec<u8> {
         serde_json::to_vec(self).expect("a reply is plain data")

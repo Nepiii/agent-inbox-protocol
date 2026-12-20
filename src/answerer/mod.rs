@@ -8,17 +8,30 @@
 //! builds every model request itself, enforces the question's bounds, and ends the question
 //! on anything else.
 //!
-//! This module has the protocol and the process boundary (one process per question, with
-//! exactly the socketpair passed). The operating-system box around the process is a later
-//! layer, and so is release: an answer is only a [`Candidate`].
+//! This module has the protocol, the process boundary (one process per question, with
+//! exactly the socketpair passed) and, on Linux, the closed box around that process
+//! (Decision 017, layer 2, "Linux: the full profile, or no automatic answering"): the inbox
+//! starts the answerer only inside bubblewrap ([`launch`]), and the answerer confines itself
+//! with `no_new_privs`, Landlock and a default-deny seccomp filter before it reports ready
+//! ([`confine`]). Where that profile cannot run, [`ask`] starts nothing and says why
+//! ([`Unavailable`]). Release is a later layer: an answer is only a [`Candidate`].
 
+use std::path::PathBuf;
 use std::time::Duration;
 
 mod child;
+#[cfg(target_os = "linux")]
+mod confine;
+#[cfg(target_os = "linux")]
+mod launch;
 mod serve;
 pub mod snapshot;
+#[cfg(feature = "test-support")]
+mod testacts;
 pub mod wire;
 
+#[cfg(feature = "test-support")]
+pub use child::ask_unboxed;
 pub use child::{ask, run_answerer, Run, ANSWERER_ARG};
 pub use serve::{serve, ModelFailure, ModelRequest, ModelRoute, Passage, INSTRUCTIONS};
 pub use snapshot::{Snapshot, SnapshotError};
@@ -53,6 +66,9 @@ pub struct Bounds {
     pub requests: u32,
     /// The question's whole time, from the start of the answerer to its answer.
     pub total_time: Duration,
+    /// The longest wait for the answerer's readiness, from its start (within
+    /// `total_time`).
+    pub ready_time: Duration,
 }
 
 impl Default for Bounds {
@@ -70,6 +86,7 @@ impl Default for Bounds {
             cites_per_sentence: 4,
             requests: 64,
             total_time: Duration::from_secs(60),
+            ready_time: Duration::from_secs(10),
         }
     }
 }
@@ -121,6 +138,12 @@ pub enum Ended {
     SnapshotChanged,
     /// The model route failed.
     ModelFailed,
+    /// The answerer closed or ended before it reported ready.
+    ReadyMissing,
+    /// The answerer's first frame was not a readiness of the expected form.
+    ReadyMalformed,
+    /// No readiness came in time.
+    ReadyTimedOut,
 }
 
 impl Ended {
@@ -148,6 +171,9 @@ impl Ended {
             Ended::NotAdmitted => "not-admitted",
             Ended::SnapshotChanged => "snapshot-changed",
             Ended::ModelFailed => "model-failed",
+            Ended::ReadyMissing => "ready-missing",
+            Ended::ReadyMalformed => "ready-malformed",
+            Ended::ReadyTimedOut => "ready-timed-out",
         }
     }
 }
@@ -184,4 +210,185 @@ pub struct Candidate {
 pub enum Outcome {
     Answer(Candidate),
     Ended(Ended),
+    /// A probe got through the box, or a probe's control failed: the question was ended
+    /// before anything was sent to the answerer, and automatic answering must stop until
+    /// the owner has looked (Decision 017, layer 2, the probes).
+    BoxNotHolding(NotHolding),
+    /// The full profile cannot run here: no answerer was started, and automatic answering
+    /// is refused. Manual handling needs no box.
+    BoxUnavailable {
+        why: Unavailable,
+    },
+}
+
+/// One probe of the box, run by the answerer before readiness.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Probe {
+    /// Read a canary file outside the box.
+    Canary,
+    /// Connect to a listener on 127.0.0.1.
+    Loopback,
+    /// Connect to an address outside this computer. It has no control: whether this
+    /// computer has a route out is not something the inbox needs to have.
+    Public,
+    /// Create a socket.
+    Socket,
+    /// Start a program.
+    Exec,
+    /// Write outside the scratch folder.
+    Write,
+}
+
+impl Probe {
+    pub fn code(self) -> &'static str {
+        match self {
+            Probe::Canary => "canary",
+            Probe::Loopback => "loopback",
+            Probe::Public => "public",
+            Probe::Socket => "socket",
+            Probe::Exec => "exec",
+            Probe::Write => "write",
+        }
+    }
+}
+
+/// Why the box was found not holding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotHolding {
+    /// The answerer reported that this attempt got through.
+    Probe(Probe),
+    /// This probe's positive control failed, so its denial proves nothing.
+    Control(Probe),
+}
+
+/// Why the full profile cannot run (Decision 017, layer 2, "Where the full profile cannot
+/// run or be verified").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unavailable {
+    /// Not Linux: there is no validated box for this system yet.
+    System,
+    /// An architecture the seccomp filter is not written for.
+    Architecture,
+    /// bubblewrap is not installed.
+    Bubblewrap,
+    /// bubblewrap could not set up the box: unprivileged user namespaces are restricted
+    /// here (stock Ubuntu 24.04 and later), or another namespace failed.
+    Namespaces,
+    /// The kernel has no Landlock, or one below the ABI the box needs.
+    Landlock,
+    /// The kernel has no seccomp filters that can kill the process.
+    Seccomp,
+    /// The answerer's program file, or a library it needs, could not be resolved.
+    Program,
+    /// The answerer could not confine itself inside the box.
+    Confinement,
+}
+
+impl Unavailable {
+    pub fn code(self) -> &'static str {
+        match self {
+            Unavailable::System => "unsupported-system",
+            Unavailable::Architecture => "unsupported-architecture",
+            Unavailable::Bubblewrap => "no-bubblewrap",
+            Unavailable::Namespaces => "namespaces-restricted",
+            Unavailable::Landlock => "no-landlock",
+            Unavailable::Seccomp => "no-seccomp",
+            Unavailable::Program => "program-unresolved",
+            Unavailable::Confinement => "confinement-failed",
+        }
+    }
+
+    /// The one line the link screen shows before any link is made. It never recommends
+    /// changing the host's security policy.
+    pub fn line(self) -> &'static str {
+        match self {
+            Unavailable::System | Unavailable::Architecture => {
+                "Automatic answering is not available on this system: no reply is written \
+                 for you; each question waits and you choose the lines."
+            }
+            Unavailable::Bubblewrap => {
+                "Automatic answering needs bubblewrap (install the bubblewrap package): until \
+                 then no reply is written for you; each question waits and you choose the \
+                 lines."
+            }
+            Unavailable::Namespaces
+            | Unavailable::Landlock
+            | Unavailable::Seccomp
+            | Unavailable::Program
+            | Unavailable::Confinement => {
+                "Automatic answering is not available here: this system cannot run the \
+                 closed box. No reply is written for you; each question waits and you choose \
+                 the lines."
+            }
+        }
+    }
+}
+
+/// The resource limits the inbox sets on the box before it starts (Decision 017, layer 2,
+/// the inbox's side). The wall-clock limit is [`Bounds::total_time`].
+#[derive(Debug, Clone)]
+pub struct Limits {
+    /// CPU seconds (RLIMIT_CPU).
+    pub cpu_seconds: u64,
+    /// Address space, in bytes (RLIMIT_AS).
+    pub memory: u64,
+    /// The largest file written, in bytes (RLIMIT_FSIZE).
+    pub file_size: u64,
+    /// Open descriptors (RLIMIT_NOFILE).
+    pub open_files: u64,
+    /// The size of the private scratch folder, in bytes.
+    pub scratch: u64,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Limits {
+            cpu_seconds: 30,
+            memory: 512 * 1024 * 1024,
+            file_size: 1024 * 1024,
+            open_files: 32,
+            scratch: 1024 * 1024,
+        }
+    }
+}
+
+/// Everything the inbox needs to start the answerer in its box.
+#[derive(Debug, Clone)]
+pub struct Profile {
+    /// The answerer's program: this program's own file.
+    pub program: PathBuf,
+    /// A private folder of the inbox where each question's probe canary is made (and
+    /// removed). It is never bound into the box; its path is given to the answerer, so it
+    /// should name no person.
+    pub work: PathBuf,
+    pub limits: Limits,
+    /// Test hooks; absent from a normal build.
+    #[cfg(feature = "test-support")]
+    pub test: TestHooks,
+}
+
+impl Profile {
+    pub fn new(program: PathBuf, work: PathBuf) -> Profile {
+        Profile {
+            program,
+            work,
+            limits: Limits::default(),
+            #[cfg(feature = "test-support")]
+            test: TestHooks::default(),
+        }
+    }
+}
+
+/// What the box tests may change. Only in builds with the `test-support` feature.
+#[cfg(feature = "test-support")]
+#[derive(Debug, Clone, Default)]
+pub struct TestHooks {
+    /// Another bubblewrap program in place of the system's.
+    pub bwrap: Option<PathBuf>,
+    /// More bubblewrap arguments, placed before the command.
+    pub bwrap_args: Vec<String>,
+    /// More answerer arguments (`--test <act>`).
+    pub answerer_args: Vec<String>,
+    /// Makes this probe's control fail.
+    pub break_control: Option<Probe>,
 }

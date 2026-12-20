@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use agent_inbox::answerer::snapshot::{manifest_bytes, manifest_digest, ManifestEntry, SpanError};
 use agent_inbox::answerer::wire::{read_frame, write_frame, MAX_FRAME};
 use agent_inbox::answerer::{
-    ask, serve, Bounds, Ended, ModelFailure, ModelRequest, ModelRoute, Outcome, Snapshot,
+    ask_unboxed, serve, Bounds, Ended, ModelFailure, ModelRequest, ModelRoute, Outcome, Snapshot,
     SnapshotError,
 };
 use serde_json::{json, Value};
@@ -879,7 +879,7 @@ fn the_answerer_answers_with_cited_quotes() {
     let _one = spawning();
     let (_r, s) = standard("e2e");
     let mut fake = Fake::new();
-    let run = ask(
+    let run = ask_unboxed(
         Path::new(PROGRAM),
         "How long do refunds take?",
         &s,
@@ -919,7 +919,7 @@ fn a_slow_model_times_the_question_out_and_the_child_is_reaped() {
         total_time: Duration::from_millis(700),
         ..Bounds::default()
     };
-    let run = ask(
+    let run = ask_unboxed(
         Path::new(PROGRAM),
         "How long do refunds take?",
         &s,
@@ -949,8 +949,9 @@ fn a_silent_child_is_killed_at_the_limit_and_reaped() {
         ..Bounds::default()
     };
     let started = Instant::now();
-    let run = ask(&program, QUESTION, &s, &mut fake, &mut || true, &bounds);
-    assert_eq!(run.outcome, Outcome::Ended(Ended::TimedOut));
+    let run = ask_unboxed(&program, QUESTION, &s, &mut fake, &mut || true, &bounds);
+    // A child that never reports ready ends the question at the limit, with nothing sent.
+    assert_eq!(run.outcome, Outcome::Ended(Ended::ReadyTimedOut));
     assert!(started.elapsed() < Duration::from_secs(10));
     assert!(reaped(run.pid.unwrap()));
     assert!(fake.calls().is_empty());
@@ -1084,7 +1085,7 @@ fn the_answerer_holds_only_its_socket_and_the_standard_descriptors() {
             record.lock().unwrap().push((pid, fds, environ, cmdline));
         }
     }));
-    let run = ask(
+    let run = ask_unboxed(
         Path::new(PROGRAM),
         "How long do refunds take?",
         &s,
