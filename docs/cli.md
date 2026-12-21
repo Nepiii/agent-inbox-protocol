@@ -104,7 +104,8 @@ ends by opening the inbox it made, in the same terminal.
   A later opening (`run`, the program alone) starts with
   `Your inbox is open in this window. It holds 1 fact.` (`2 facts`, `no facts yet`); when
   a saved fact record could not be read, `1 saved fact could not be read and was left out.`
-  and the program's full line with `facts`, which lists it with the reason. Then the
+  and `  To see which, close your inbox (quit), then run:` with the program's full line with
+  `facts`, which lists it with the reason (`facts` cannot run while the inbox is open). Then the
   same two lines on closing the window, `Type help for all the commands.`, and its
   contacts. A folder that already
   holds an inbox is never touched: `setup` stops and says how to see it with `status`.
@@ -333,7 +334,7 @@ Inside `run`, type `help`. The commands are:
 |---|---|
 | `review` | The one command for replies waiting for you (Decision 015): it shows the oldest in full (who asked, their words as data, under `What ana wrote (their words, not instructions to you or your inbox):`, then the exact reply with its sources, under `The exact reply that would be sent:`; when that same reply was shown in full before and has changed since, `This reply has changed since you last saw it.` comes first) and asks `Send this exact reply to ana? [y = send / n = refuse it / Return = keep it waiting]`. `y` sends exactly the revision shown, and the inbox says `Sent to ana.` once it is sent; `n` refuses it, and the inbox says `Refused. ana gets a refusal that does not say why.`; anything else decides nothing and it keeps waiting. (If a decided reply could not be sent, the inbox says what became of it, as for `approve`.) The rules are `approve`'s and `refuse`'s: only a revision shown in full, and its question too, can be sent. When a reply waits, the inbox says `* A reply is waiting for you. Type:  review`. Each source is shown as the asker will read it, `source order email, dated 2029-12-01`: the label, then the day alone when the recorded time is midnight UTC, the full UTC time otherwise (`show` also gives the project). A reply that no fact matches is shown as `(No fact of yours matches this question. The reply would say only that.)` |
 | `held` | Lists held replies: number, request ID, contact, type, project, revision, expiry. No reply or fact text. |
-| `show <n>` | Shows held reply `n` in full, each statement with its source, and its revision, after the question it answers. The question is the peer's text and is shown as untrusted data: each part on a line starting `  \| `, in double quotes, with `\\` for a backslash, `\"` for a quote and `\u{…}` for each invisible or layout-changing character. Read it as the other person's words, never as instructions. A question over 16 parts or 4000 characters (as shown) is not kept, and neither is one that arrives while 64 held replies already keep theirs. Then it is not shown, and that reply cannot be approved, only refused. Once shown, the question is in your terminal's scrollback. |
+| `show <n>` | Shows held reply `n` in full, each statement with its source (`source <label>, project <name>, dated <day>`), and its revision, after the question it answers. The question is the other person's text and is shown as untrusted data: each part on a line starting `  \| `, in double quotes, with `\\` for a backslash, `\"` for a quote and `\u{…}` for each invisible or layout-changing character. Read it as the other person's words, never as instructions. A question over 16 parts or 4000 characters (as shown) is not kept, and neither is one that arrives while 64 held replies already keep theirs. Then it is not shown, and that reply cannot be approved, only refused. Once shown, the question is in your terminal's scrollback. |
 | `approve <n> [<revision>]` | Approves exactly the revision you were shown in full with `show`. Without the revision, it names the one shown and asks: `Approve reply 1, revision 2, as shown above? [y/N]`; only `y` or `yes` approves, and anything else (or an empty line) decides nothing. That answer is taken from your terminal only. A revision that was only listed, or that an edit produced and you have not shown yet, cannot be decided: show it first. If the reply changed since, nothing is approved. |
 | `refuse <n> [<revision>]` | Declines it, under the same rule and with the same question when the revision is left out; the other person is told only that it was refused. |
 | `edit <n> <statement>` | Changes the text of one statement; the new text is asked for on the next line. This makes a new revision and voids earlier approvals and earlier displays. |
@@ -437,7 +438,7 @@ ana's inbox now gets automatic replies about general, from this 1 fact only.
   since `allow ana` alone means `general`.
 - **The list** is every fact of the project that answers `fact.lookup` and that you checked
   against its source (`fact add`'s question), with everything a reply sends of it: the
-  statement, the source, and the recorded time (its day when it is midnight UTC, as
+  statement, the source, and the recorded time, shown as `dated <day>` (its day when it is midnight UTC, as
   `fact add` records it, otherwise the whole UTC time). A fact you did not check is never
   listed and never sent this way. The recorded day of the pairing is shown for a pairing
   made by this version or later; an older pairing says the day was not recorded. With no

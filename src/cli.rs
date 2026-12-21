@@ -3385,9 +3385,10 @@ pub fn open_lines(facts: usize, rejected: usize, dir: &Path) -> Vec<String> {
             "{n} saved facts could not be read and were left out."
         )),
     }
+    // `facts` refuses while the inbox is open: the line says to close it first.
     lines.push(match command_line(dir, "facts") {
-        Some(line) => format!("  {line}"),
-        None => "  (the program, by its full path, with --dir, this inbox's folder and facts: they cannot be shown as one line to paste)".to_owned(),
+        Some(line) => format!("  To see which, close your inbox (quit), then run:  {line}"),
+        None => "  To see which, close your inbox (quit), then run the program by its full path with --dir, this inbox's folder and facts (they cannot be shown as one line to paste).".to_owned(),
     });
     lines
 }
@@ -5658,13 +5659,16 @@ fn source_line(indent: &str, entry: &Value) -> String {
     )
 }
 
+/// `show`'s source line: the label, the project and the day of the source (v0.2.1:
+/// `dated <day>`; the full time is in the machine output only).
 fn provenance_line(entry: &Value) -> String {
     let field = |name: &str| inert(entry[name].as_str().unwrap_or("?"));
+    let recorded = field("recordedAt");
     format!(
-        "   source {}, project {}, recorded {}",
+        "   source {}, project {}, dated {}",
         field("source"),
         field("project"),
-        field("recordedAt")
+        recorded.split('T').next().unwrap_or(&recorded)
     )
 }
 
@@ -8823,6 +8827,25 @@ mod tests {
         String::from_utf8(t.out.clone()).unwrap()
     }
 
+    /// v0.2.1: `show` gives each source as `dated <day>`, the full time being the machine
+    /// output's only.
+    #[test]
+    fn show_dates_each_source_by_its_day() {
+        let mut t = terminal("");
+        t.answer(Outcome::Review(Box::new(review())));
+        let shown = printed(&t);
+        assert!(
+            shown.contains(
+                "   source note:example-003, project example-garden-app, dated 2030-02-10\n"
+            ),
+            "{shown}"
+        );
+        assert!(
+            !shown.contains("recorded") && !shown.contains("T09:00:00Z"),
+            "{shown}"
+        );
+    }
+
     /// v0.2.1: `contacts` lists the contacts, and `help` shows it under that name; the
     /// older `peers` still works (and stays the name on standard input). An unknown
     /// contact points to `contacts`.
@@ -11353,7 +11376,7 @@ mod tests {
             [
                 "Your inbox is open in this window. It holds 1 fact.".to_owned(),
                 "1 saved fact could not be read and was left out.".to_owned(),
-                format!("  {facts}"),
+                format!("  To see which, close your inbox (quit), then run:  {facts}"),
             ]
         );
         assert_eq!(
