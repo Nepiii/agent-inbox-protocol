@@ -235,10 +235,18 @@ mod tests {
             .output()
             .unwrap();
         let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        // libtest prints "test <name> ... " with no line end before the child's own output,
+        // so its first line can arrive after that prefix: each marker is taken from where
+        // it starts in the line.
         let lines: Vec<String> = text
             .lines()
-            .filter(|l| l.starts_with("SOCKETS-MADE ") || l.starts_with("SOCKET-ATTEMPT "))
-            .map(str::to_owned)
+            .filter_map(|l| {
+                ["SOCKETS-MADE ", "SOCKET-ATTEMPT "]
+                    .iter()
+                    .filter_map(|m| l.find(m))
+                    .min()
+                    .map(|at| l[at..].to_owned())
+            })
             .collect();
         for line in &lines {
             println!("MACOS-PROFILE-SOCKET {how} {line}");
