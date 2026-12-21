@@ -86,7 +86,27 @@ scripts/cargo.sh test --locked --features test-support --lib --test answerer_box
   --test-threads=1 the_profile_denies_every_socket_family each_socket_probe_fails \
   an_arrival_at_a_peer no_unix_socket_can_be_bound the_answerers_descriptors_are_bounded \
   no_network_and_no_socket 2>/dev/null \
-  | grep -E '^MACOS-' || fail "the socket boundary's lines were not printed"
+  | grep -E '^MACOS-' | tee target/macos-socket-lines.txt || true
+# Each expected line, not merely some: a test that stops printing its line fails here.
+socket_lines=target/macos-socket-lines.txt
+need() { grep -qE "$1" "$socket_lines" || fail "the socket boundary's line was not printed: $1"; }
+need '^MACOS-PROFILE-SOCKET confined SOCKETS-MADE '
+need '^MACOS-PROFILE-SOCKET unconfined SOCKETS-MADE '
+for probe in unix-stream inet-stream inet6-stream unix-datagram inet-datagram inet6-datagram; do
+  need "^MACOS-PROFILE-SOCKET confined .*${probe}/"
+  need "^MACOS-PROFILE-SOCKET unconfined .*${probe}/.* NOT-HELD\$"
+  need "^MACOS-PROFILE-SOCKET arrival ${probe}=nothing\$"
+  need "^MACOS-PROFILE-SOCKET control ${probe}=passed\$"
+  need "^MACOS-SOCKET-PROBE ${probe}/"
+  need "^MACOS-SOCKET-ARRIVAL ${probe}: BoxNotHolding"
+done
+need '^MACOS-UNIX-BIND-SCRATCH confined: '
+need '^MACOS-UNIX-BIND-SCRATCH unconfined: '
+need '^MACOS-FD-LIMIT limit 32: '
+need '^MACOS-FD-LIMIT limit 16: '
+need '^MACOS-SOCKET-CREATE under Seatbelt: '
+! grep -E '^MACOS-PROFILE-SOCKET confined .* NOT-HELD$' "$socket_lines" \
+  || fail "a socket probe got through under the profile (lines above)"
 
 echo "== release build"
 scripts/cargo.sh build --locked --release --bin agent-inbox

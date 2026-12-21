@@ -304,13 +304,26 @@ mod tests {
             .filter(|p| peers.arrived(*p))
             .map(Probe::code)
             .collect();
+        for probe in SOCKET_PROBES {
+            let at = if arrived.contains(&probe.code()) {
+                "ARRIVED"
+            } else {
+                "nothing"
+            };
+            println!("MACOS-PROFILE-SOCKET arrival {}={at}", probe.code());
+        }
         assert!(
             arrived.is_empty(),
             "MACOS-PROFILE-SOCKET arrived at the inbox's peers: {arrived:?}"
         );
         let failed: Vec<_> = SOCKET_PROBES
             .into_iter()
-            .filter(|p| !peers.control(*p))
+            .filter(|p| {
+                let passed = peers.control(*p);
+                let said = if passed { "passed" } else { "FAILED" };
+                println!("MACOS-PROFILE-SOCKET control {}={said}", p.code());
+                !passed
+            })
             .map(Probe::code)
             .collect();
         assert!(
