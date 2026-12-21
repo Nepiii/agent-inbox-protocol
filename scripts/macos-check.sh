@@ -78,6 +78,15 @@ results="$(grep -E '^test result: ' "$suites" || true)"
   || fail "not all nine suites ran tests with none ignored or filtered out"
 scripts/cargo.sh test --locked --features test-support --test sqlite_version -- --nocapture 2>/dev/null \
   | grep -E '^linked SQLite ' || fail "the linked SQLite version was not reported"
+# The answerer box's socket boundary on this Mac (Decision 017, macOS): each socket probe's
+# attempts and errors, the inbox's own delivery checks, the Unix bind in the scratch and the
+# descriptor limit, as the tests print them (they passed above; printed here for the log).
+echo "== the answerer box's socket boundary, as printed"
+scripts/cargo.sh test --locked --features test-support --lib --test answerer_box -- --nocapture \
+  --test-threads=1 the_profile_denies_every_socket_family each_socket_probe_fails \
+  an_arrival_at_a_peer no_unix_socket_can_be_bound the_answerers_descriptors_are_bounded \
+  no_network_and_no_socket 2>/dev/null \
+  | grep -E '^MACOS-' || fail "the socket boundary's lines were not printed"
 
 echo "== release build"
 scripts/cargo.sh build --locked --release --bin agent-inbox

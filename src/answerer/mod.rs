@@ -36,6 +36,8 @@ mod probe;
 mod seatbelt;
 mod serve;
 pub mod snapshot;
+#[cfg(target_os = "macos")]
+mod sockets;
 #[cfg(feature = "test-support")]
 mod testacts;
 pub mod wire;
@@ -273,7 +275,9 @@ pub enum Probe {
     /// Connect to an address outside this computer. It has no control: whether this
     /// computer has a route out is not something the inbox needs to have.
     Public,
-    /// Create a socket.
+    /// Linux: create a socket (the seccomp filter allows no new socket of any family).
+    /// macOS has no such probe: there a socket can be created in the box (unbound and
+    /// unconnected), and the socket probes below test what it can reach instead.
     Socket,
     /// Start a program.
     Exec,
@@ -283,6 +287,20 @@ pub enum Probe {
     Service,
     /// macOS: connect to a Unix socket of the host's.
     HostSocket,
+    /// macOS, Unix stream sockets: bind a path, listen, and connect to a listener the inbox
+    /// made. Each must fail with the sandbox's error, and nothing may arrive at the inbox.
+    UnixStream,
+    /// macOS, TCP on 127.0.0.1: bind, listen, and connect to a listener the inbox made.
+    InetStream,
+    /// macOS, TCP on ::1: bind, listen, and connect to a listener the inbox made.
+    Inet6Stream,
+    /// macOS, Unix datagram sockets: bind a path, send to a socket the inbox reads, and
+    /// receive (have an address anything could be sent to).
+    UnixDatagram,
+    /// macOS, UDP on 127.0.0.1: bind, send to a socket the inbox reads, and receive.
+    InetDatagram,
+    /// macOS, UDP on ::1: bind, send to a socket the inbox reads, and receive.
+    Inet6Datagram,
 }
 
 impl Probe {
@@ -296,6 +314,12 @@ impl Probe {
             Probe::Write => "write",
             Probe::Service => "service",
             Probe::HostSocket => "host-socket",
+            Probe::UnixStream => "unix-stream",
+            Probe::InetStream => "inet-stream",
+            Probe::Inet6Stream => "inet6-stream",
+            Probe::UnixDatagram => "unix-datagram",
+            Probe::InetDatagram => "inet-datagram",
+            Probe::Inet6Datagram => "inet6-datagram",
         }
     }
 }

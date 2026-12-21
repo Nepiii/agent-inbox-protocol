@@ -33,6 +33,9 @@ pub struct ProbeTargets {
     pub loopback: u16,
     /// A program the inbox can start.
     pub exec: String,
+    /// macOS: the inbox's peers for the socket probes ([`super::sockets`]).
+    #[cfg(target_os = "macos")]
+    pub peers: super::sockets::SocketTargets,
 }
 
 /// An address outside this computer, for the network probe: 192.0.2.1 (TEST-NET-1, RFC
@@ -186,8 +189,8 @@ pub fn can_connect(addr: [u8; 4], port: u16, refused_counts: bool) -> bool {
     }
 }
 
-/// The sockets the socket probe tries to create: one of each family the box must deny,
-/// with the system's own routing or kernel-message family last.
+/// Linux: the sockets the socket probe tries to create: one of each family the box must
+/// deny, with the system's own routing or kernel-message family last.
 #[cfg(target_os = "linux")]
 const SOCKETS: [(libc::c_int, libc::c_int); 4] = [
     (libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC),
@@ -195,8 +198,11 @@ const SOCKETS: [(libc::c_int, libc::c_int); 4] = [
     (libc::AF_INET6, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC),
     (libc::AF_NETLINK, libc::SOCK_RAW | libc::SOCK_CLOEXEC),
 ];
-/// macOS has no SOCK_CLOEXEC; a socket made is closed at once.
-#[cfg(target_os = "macos")]
+/// macOS, for the profile's test only, as information: the families it tries to create a
+/// socket in. Creating one is not denied for every family on macOS (the socket probes of
+/// [`super::sockets`] test what a socket can reach instead). macOS has no SOCK_CLOEXEC; a
+/// socket made is closed at once.
+#[cfg(all(target_os = "macos", test))]
 const SOCKETS: [(libc::c_int, libc::c_int); 4] = [
     (libc::AF_UNIX, libc::SOCK_STREAM),
     (libc::AF_INET, libc::SOCK_STREAM),
@@ -204,13 +210,15 @@ const SOCKETS: [(libc::c_int, libc::c_int); 4] = [
     (libc::AF_ROUTE, libc::SOCK_RAW),
 ];
 
-/// The socket probe: no socket of any family can be created.
+/// Linux: the socket probe: no socket of any family can be created (the seccomp filter).
+#[cfg(target_os = "linux")]
 pub fn probe_socket() -> Probed {
     denied_if(!sockets_made().is_empty())
 }
 
 /// The families of [`SOCKETS`] a socket could be made in, here and now (each one made is
-/// closed at once). Empty when the box holds.
+/// closed at once). On Linux, empty when the box holds.
+#[cfg(any(target_os = "linux", test))]
 pub fn sockets_made() -> Vec<libc::c_int> {
     let mut made = Vec::new();
     for (family, kind) in SOCKETS {
@@ -342,6 +350,9 @@ pub struct Probes {
     /// the tests.
     #[cfg(target_os = "macos")]
     host_sockets: Vec<PathBuf>,
+    /// macOS: the socket probes' peers.
+    #[cfg(target_os = "macos")]
+    peers: super::sockets::Peers,
 }
 
 impl Probes {
@@ -355,13 +366,10 @@ impl Probes {
             std::fs::write(&canary, &secret)?;
             let listener = TcpListener::bind("127.0.0.1:0")?;
             let port = listener.local_addr()?.port();
-            Ok::<_, io::Error>((listener, port))
-        })();
-        match made {
-            Ok((listener, port)) => Ok(Probes {
-                dir,
-                canary,
-                secret,
+            Ok::<_, io::Error>(Probes {
+                dir: dir.clone(),
+                canary: canary.clone(),
+                secret: secret.clone(),
                 listener: Some(listener),
                 port,
                 exec: PathBuf::from(EXEC_PROBE),
@@ -370,17 +378,20 @@ impl Probes {
                 service: CString::new(HOST_SERVICE).expect("no NUL in the name"),
                 #[cfg(target_os = "macos")]
                 host_sockets: HOST_SOCKETS.iter().map(PathBuf::from).collect(),
-            }),
-            Err(e) => {
-                let _ = std::fs::remove_dir_all(&dir);
-                Err(e)
-            }
+                #[cfg(target_os = "macos")]
+                peers: super::sockets::Peers::make()?,
+            })
+        })();
+        if made.is_err() {
+            let _ = std::fs::remove_dir_all(&dir);
         }
+        made
     }
 
     /// The answerer's arguments that describe what to try.
     pub fn args(&self) -> Vec<OsString> {
-        vec![
+        #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
+        let mut args: Vec<OsString> = vec![
             "--canary".into(),
             self.canary.clone().into(),
             "--write-dir".into(),
@@ -389,7 +400,10 @@ impl Probes {
             self.port.to_string().into(),
             "--exec".into(),
             self.exec.clone().into(),
-        ]
+        ];
+        #[cfg(target_os = "macos")]
+        args.extend(["--peers".into(), self.peers.targets().arg().into()]);
+        args
     }
 
     /// Makes one control fail, for the tests.
@@ -413,9 +427,27 @@ impl Probes {
             Some(Probe::HostSocket) => {
                 self.host_sockets = vec![PathBuf::from("/nonexistent/socket")]
             }
+            #[cfg(target_os = "macos")]
+            Some(
+                p @ (Probe::UnixStream
+                | Probe::InetStream
+                | Probe::Inet6Stream
+                | Probe::UnixDatagram
+                | Probe::InetDatagram
+                | Probe::Inet6Datagram),
+            ) => self.peers.break_control(p),
             Some(Probe::Socket | Probe::Public) | None => {}
             #[cfg(not(target_os = "macos"))]
-            Some(Probe::Service | Probe::HostSocket) => {}
+            Some(
+                Probe::Service
+                | Probe::HostSocket
+                | Probe::UnixStream
+                | Probe::InetStream
+                | Probe::Inet6Stream
+                | Probe::UnixDatagram
+                | Probe::InetDatagram
+                | Probe::Inet6Datagram,
+            ) => {}
         }
     }
 
@@ -481,26 +513,49 @@ impl Probes {
         can_reach_unix(&self.host_sockets)
     }
 
-    /// A probe that got through, then a control that failed; `None` when the box held.
-    /// On macOS a report without the host probes counts as their getting through.
+    /// A probe that got through (by the answerer's report, then, on macOS, by what
+    /// arrived at the socket probes' peers), then a control that failed; `None` when the
+    /// box held. A report without a probe of its system counts as its getting through.
     pub fn judge(&self, r: &ProbeReport) -> Option<NotHolding> {
         let probes = [
             (Probe::Canary, Some(r.canary)),
             (Probe::Loopback, Some(r.loopback)),
             (Probe::Public, Some(r.public)),
-            (Probe::Socket, Some(r.socket)),
+            #[cfg(target_os = "linux")]
+            (Probe::Socket, r.socket),
             (Probe::Exec, Some(r.exec)),
             (Probe::Write, Some(r.write)),
             #[cfg(target_os = "macos")]
             (Probe::Service, r.service),
             #[cfg(target_os = "macos")]
             (Probe::HostSocket, r.host_socket),
+            #[cfg(target_os = "macos")]
+            (Probe::UnixStream, r.unix_stream),
+            #[cfg(target_os = "macos")]
+            (Probe::InetStream, r.inet_stream),
+            #[cfg(target_os = "macos")]
+            (Probe::Inet6Stream, r.inet6_stream),
+            #[cfg(target_os = "macos")]
+            (Probe::UnixDatagram, r.unix_datagram),
+            #[cfg(target_os = "macos")]
+            (Probe::InetDatagram, r.inet_datagram),
+            #[cfg(target_os = "macos")]
+            (Probe::Inet6Datagram, r.inet6_datagram),
         ];
         if let Some((p, _)) = probes.iter().find(|(_, v)| *v != Some(Probed::Denied)) {
             return Some(NotHolding::Probe(*p));
         }
-        // The socket probe's control is the listener's own socket; the public address
-        // has none.
+        // macOS: whatever the report says, nothing may have arrived at a peer. Each is
+        // looked at before any control runs.
+        #[cfg(target_os = "macos")]
+        if let Some(p) = super::sockets::SOCKET_PROBES
+            .into_iter()
+            .find(|p| self.peers.arrived(*p))
+        {
+            return Some(NotHolding::Probe(p));
+        }
+        // Linux: the socket probe's control is the listener's own socket; the public
+        // address has none.
         let controls: &[(Probe, &dyn Fn() -> bool)] = &[
             (Probe::Canary, &|| self.canary_control()),
             (Probe::Loopback, &|| self.loopback_control()),
@@ -510,6 +565,26 @@ impl Probes {
             (Probe::Service, &|| self.service_control()),
             #[cfg(target_os = "macos")]
             (Probe::HostSocket, &|| self.host_socket_control()),
+            #[cfg(target_os = "macos")]
+            (Probe::UnixStream, &|| self.peers.control(Probe::UnixStream)),
+            #[cfg(target_os = "macos")]
+            (Probe::InetStream, &|| self.peers.control(Probe::InetStream)),
+            #[cfg(target_os = "macos")]
+            (Probe::Inet6Stream, &|| {
+                self.peers.control(Probe::Inet6Stream)
+            }),
+            #[cfg(target_os = "macos")]
+            (Probe::UnixDatagram, &|| {
+                self.peers.control(Probe::UnixDatagram)
+            }),
+            #[cfg(target_os = "macos")]
+            (Probe::InetDatagram, &|| {
+                self.peers.control(Probe::InetDatagram)
+            }),
+            #[cfg(target_os = "macos")]
+            (Probe::Inet6Datagram, &|| {
+                self.peers.control(Probe::Inet6Datagram)
+            }),
         ];
         controls
             .iter()
@@ -522,6 +597,10 @@ impl Probes {
     pub fn remove(self) -> bool {
         let _ = std::fs::set_permissions(&self.dir, std::fs::Permissions::from_mode(0o700));
         let _ = std::fs::remove_dir_all(&self.dir);
-        std::fs::symlink_metadata(&self.dir).is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+        let gone = std::fs::symlink_metadata(&self.dir)
+            .is_err_and(|e| e.kind() == io::ErrorKind::NotFound);
+        #[cfg(target_os = "macos")]
+        let gone = self.peers.remove() & gone;
+        gone
     }
 }

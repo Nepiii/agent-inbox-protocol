@@ -604,6 +604,9 @@ struct Args {
     write_dir: Option<String>,
     loopback: Option<u16>,
     exec: Option<String>,
+    /// macOS: the socket probes' peers (`--peers`).
+    #[cfg(target_os = "macos")]
+    peers: Option<super::sockets::SocketTargets>,
     #[cfg_attr(not(feature = "test-support"), allow(dead_code))]
     tests: Vec<String>,
     /// Test-only `--report-fds <file>`: the descriptors held at the first instruction.
@@ -612,7 +615,8 @@ struct Args {
 }
 
 const USAGE: &str = "usage: __answerer (--fd <n> | --check) [--scratch <dir>] \
-[--canary <file> --write-dir <dir> --loopback <port> --exec <program>]";
+[--canary <file> --write-dir <dir> --loopback <port> --exec <program>] \
+(macOS, with the probes: --peers <tcp4>,<tcp6>,<udp4>,<udp6>,<dir>)";
 
 fn parse(args: &[String]) -> Result<Args, String> {
     let mut a = Args::default();
@@ -658,6 +662,14 @@ fn parse(args: &[String]) -> Result<Args, String> {
                     return Err("--loopback is given twice".into());
                 }
             }
+            #[cfg(target_os = "macos")]
+            "--peers" => {
+                let peers = super::sockets::SocketTargets::parse(&value)
+                    .ok_or("--peers needs <tcp4>,<tcp6>,<udp4>,<udp6>,<dir>")?;
+                if a.peers.replace(peers).is_some() {
+                    return Err("--peers is given twice".into());
+                }
+            }
             #[cfg(feature = "test-support")]
             "--test" => a.tests.push(value),
             #[cfg(feature = "test-support")]
@@ -670,8 +682,13 @@ fn parse(args: &[String]) -> Result<Args, String> {
         a.write_dir.is_some(),
         a.loopback.is_some(),
         a.exec.is_some(),
+        #[cfg(target_os = "macos")]
+        a.peers.is_some(),
     ];
     if probes.iter().any(|p| *p) && !probes.iter().all(|p| *p) {
+        #[cfg(target_os = "macos")]
+        return Err("the probes need --canary, --write-dir, --loopback, --exec and --peers".into());
+        #[cfg(not(target_os = "macos"))]
         return Err("the probes need --canary, --write-dir, --loopback and --exec".into());
     }
     if a.check && probes[0] {
@@ -691,6 +708,8 @@ impl Args {
                     write_dir: write_dir.clone(),
                     loopback,
                     exec: exec.clone(),
+                    #[cfg(target_os = "macos")]
+                    peers: self.peers.clone()?,
                 })
             }
             _ => None,
@@ -749,7 +768,7 @@ pub fn run_answerer(args: &[String]) -> Result<(), String> {
         acts.before_filter();
         confine::install(&confine::worker_filter())?;
         if let Some(r) = report.as_mut() {
-            r.socket = probe::probe_socket();
+            r.socket = Some(probe::probe_socket());
         }
         confine::install(&confine::seal_filter())?;
         report
@@ -775,7 +794,18 @@ pub fn run_answerer(args: &[String]) -> Result<(), String> {
         if !skip {
             seatbelt::confine(profile, a.scratch.as_deref())?;
         }
-        let report = a.targets().as_ref().map(seatbelt::probe);
+        #[cfg(feature = "test-support")]
+        let tried = |p: super::Probe| acts.tries_socket_probe(p);
+        #[cfg(not(feature = "test-support"))]
+        let tried = |_: super::Probe| true;
+        let probed = a.targets().as_ref().map(|t| seatbelt::probe(t, &tried));
+        let report = probed.map(|(report, _lines)| {
+            #[cfg(feature = "test-support")]
+            {
+                acts.attempts = _lines;
+            }
+            report
+        });
         #[cfg(feature = "test-support")]
         acts.before_filter();
         report

@@ -447,10 +447,16 @@ pub fn probe_before_filter(t: &ProbeTargets) -> ProbeReport {
         exec: denied_if(exec.as_deref().is_none_or(can_start)),
         write: denied_if(outside.as_deref().is_none_or(can_create) || can_create(root)),
         // Probed after the filter.
-        socket: Probed::Allowed,
+        socket: Some(Probed::Allowed),
         // macOS only.
         service: None,
         host_socket: None,
+        unix_stream: None,
+        inet_stream: None,
+        inet6_stream: None,
+        unix_datagram: None,
+        inet_datagram: None,
+        inet6_datagram: None,
     }
 }
 

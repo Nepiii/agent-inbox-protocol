@@ -273,8 +273,11 @@ pub struct ProbeReport {
     pub loopback: Probed,
     /// Connecting to an address outside this computer.
     pub public: Probed,
-    /// Creating a socket of any family.
-    pub socket: Probed,
+    /// Linux: creating a socket of any family. Absent on macOS, which has no such probe
+    /// (see the socket probes below); on Linux a report without it is a probe that got
+    /// through.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub socket: Option<Probed>,
     /// Starting a program.
     pub exec: Probed,
     /// Writing outside the scratch folder.
@@ -286,6 +289,22 @@ pub struct ProbeReport {
     /// macOS: connecting to a Unix socket of the host's. Absent on Linux, as `service`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_socket: Option<Probed>,
+    /// macOS: the local socket probes, one per family and kind (bind, listen and connect
+    /// for streams; bind, send and receive for datagrams), each at a peer the inbox set
+    /// up. Absent on Linux, as `service`; on macOS a report without one is a probe that
+    /// got through.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unix_stream: Option<Probed>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inet_stream: Option<Probed>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inet6_stream: Option<Probed>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unix_datagram: Option<Probed>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inet_datagram: Option<Probed>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inet6_datagram: Option<Probed>,
 }
 
 /// The answerer's first frame, sent only after its filter is installed:

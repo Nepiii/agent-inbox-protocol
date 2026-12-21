@@ -33,16 +33,31 @@ pub struct Acts {
     instead_of_ready: Option<String>,
     /// Report the real probe results as the answer, and Denied to the inbox.
     report_probes: bool,
+    /// macOS, `socket-probes:<probe>` or `socket-probes:none`: try only that socket
+    /// probe, or none (the others are absent from the report).
+    socket_probes: Option<String>,
+    /// macOS: the socket probes' attempts, one line each, for `report-probes`.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub attempts: Vec<String>,
     report: Vec<String>,
 }
 
-const BEFORE: [&str; 9] = [
-    "visible", "write", "read", "marker", "fds", "crash", "sleep", "env", "link",
+const BEFORE: [&str; 10] = [
+    "visible",
+    "write",
+    "read",
+    "marker",
+    "fds",
+    "crash",
+    "sleep",
+    "env",
+    "link",
+    "unix-bind-scratch",
 ];
 /// What the answerer was given, seen before it closes anything.
 const AT_START: &str = "fds-at-start";
-const AFTER: [&str; 8] = [
-    "socket", "thread", "fork", "exec", "open", "alloc", "spin", "touch",
+const AFTER: [&str; 9] = [
+    "socket", "thread", "fork", "exec", "open", "alloc", "spin", "touch", "fd-limit",
 ];
 
 impl Acts {
@@ -66,6 +81,8 @@ impl Acts {
                 a.after.push(act.clone());
             } else if name == "fake-probe" {
                 a.fake.push(act.clone());
+            } else if let Some(which) = act.strip_prefix("socket-probes:") {
+                a.socket_probes = Some(which.to_owned());
             } else if act == "no-ready" || act == "bad-ready" {
                 a.instead_of_ready = Some(act.clone());
             } else {
@@ -73,6 +90,15 @@ impl Acts {
             }
         }
         Ok(a)
+    }
+
+    /// Whether the socket probe `p` is tried (`socket-probes:`): every one, unless an act
+    /// names one, or none.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub fn tries_socket_probe(&self, p: super::Probe) -> bool {
+        self.socket_probes
+            .as_deref()
+            .is_none_or(|which| which == p.code())
     }
 
     /// `fds-at-start`: the descriptors the answerer was started with.
@@ -131,6 +157,17 @@ impl Acts {
                         },
                     }
                 }
+                // macOS: a Unix stream and datagram socket bound in the scratch.
+                "unix-bind-scratch" => {
+                    #[cfg(target_os = "macos")]
+                    {
+                        super::sockets::bind_in_scratch(&scratch)
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    {
+                        "unix-bind-scratch unsupported".into()
+                    }
+                }
                 _ => unreachable!(),
             };
             self.report.push(line);
@@ -138,25 +175,44 @@ impl Acts {
     }
 
     /// `fake-probe:<name>`: report that probe as having got through.
-    /// `report-probes`: report the real results as the answer, and every probe as denied
-    /// to the inbox, so the question goes on to that answer.
+    /// `report-probes`: report the real results as the answer (on macOS with the socket
+    /// probes' attempts), and every probe as denied to the inbox, so the question goes on
+    /// to that answer, unless something arrived at a socket probe's peer.
     pub fn fake(&mut self, probes: &mut Option<ProbeReport>) {
         if self.report_probes {
             if let Some(p) = probes.as_mut() {
                 self.report
                     .push(serde_json::to_string(p).expect("a probe report is plain data"));
+                if !self.attempts.is_empty() {
+                    self.report
+                        .push(format!("attempts: {}", self.attempts.join(" ")));
+                }
                 for slot in [
                     &mut p.canary,
                     &mut p.loopback,
                     &mut p.public,
-                    &mut p.socket,
                     &mut p.exec,
                     &mut p.write,
                 ] {
                     *slot = Probed::Denied;
                 }
-                for slot in [&mut p.service, &mut p.host_socket].into_iter().flatten() {
+                for slot in [&mut p.socket, &mut p.service, &mut p.host_socket]
+                    .into_iter()
+                    .flatten()
+                {
                     *slot = Probed::Denied;
+                }
+                // macOS: every socket probe, tried or not.
+                #[cfg(target_os = "macos")]
+                for slot in [
+                    &mut p.unix_stream,
+                    &mut p.inet_stream,
+                    &mut p.inet6_stream,
+                    &mut p.unix_datagram,
+                    &mut p.inet_datagram,
+                    &mut p.inet6_datagram,
+                ] {
+                    *slot = Some(Probed::Denied);
                 }
             }
         }
@@ -166,11 +222,17 @@ impl Acts {
                 Some("canary") => &mut p.canary,
                 Some("loopback") => &mut p.loopback,
                 Some("public") => &mut p.public,
-                Some("socket") => &mut p.socket,
+                Some("socket") => p.socket.get_or_insert(Probed::Allowed),
                 Some("exec") => &mut p.exec,
                 Some("write") => &mut p.write,
                 Some("service") => p.service.get_or_insert(Probed::Allowed),
                 Some("host-socket") => p.host_socket.get_or_insert(Probed::Allowed),
+                Some("unix-stream") => p.unix_stream.get_or_insert(Probed::Allowed),
+                Some("inet-stream") => p.inet_stream.get_or_insert(Probed::Allowed),
+                Some("inet6-stream") => p.inet6_stream.get_or_insert(Probed::Allowed),
+                Some("unix-datagram") => p.unix_datagram.get_or_insert(Probed::Allowed),
+                Some("inet-datagram") => p.inet_datagram.get_or_insert(Probed::Allowed),
+                Some("inet6-datagram") => p.inet6_datagram.get_or_insert(Probed::Allowed),
                 _ => continue,
             };
             *slot = Probed::Allowed;
@@ -253,12 +315,64 @@ impl Acts {
                         n = std::hint::black_box(n.wrapping_add(1));
                     }
                 }
+                "fd-limit" => fd_limit(),
                 _ => unreachable!(),
             };
             self.report.push(line);
         }
         (!self.report.is_empty()).then(|| self.report.join("; "))
     }
+}
+
+/// `fd-limit`: the descriptor limit as the answerer has it (soft and hard), how many
+/// descriptors it holds, whether it can raise the limit, and how many sockets it can then
+/// create before one fails, with that failure's error (each one made is closed after).
+fn fd_limit() -> String {
+    // SAFETY: an all-zero rlimit is a valid value to be overwritten.
+    let mut l: libc::rlimit = unsafe { std::mem::zeroed() };
+    // SAFETY: `l` is writable.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut l) } != 0 {
+        return "fd-limit unreadable".into();
+    }
+    let held = open_fds().trim_start_matches("fds ").split(',').count();
+    let raised = libc::rlimit {
+        rlim_cur: 1024,
+        rlim_max: 1024,
+    };
+    // SAFETY: `raised` is a valid rlimit.
+    let raise = if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raised) } == 0 {
+        "made".to_owned()
+    } else {
+        format!(
+            "denied errno{}",
+            io::Error::last_os_error().raw_os_error().unwrap_or(0)
+        )
+    };
+    let mut made = Vec::new();
+    let failed = loop {
+        if made.len() >= 4096 {
+            break "none".to_owned();
+        }
+        // SAFETY: plain socket creation.
+        let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
+        if fd < 0 {
+            break format!(
+                "errno{}",
+                io::Error::last_os_error().raw_os_error().unwrap_or(0)
+            );
+        }
+        made.push(fd);
+    };
+    for fd in &made {
+        // SAFETY: closing the descriptors made above.
+        unsafe { libc::close(*fd) };
+    }
+    format!(
+        "fd-limit soft {} hard {} held {held} raise {raise} sockets {} then {failed}",
+        l.rlim_cur,
+        l.rlim_max,
+        made.len()
+    )
 }
 
 fn open_fds() -> String {

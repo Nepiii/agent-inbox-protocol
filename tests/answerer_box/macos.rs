@@ -281,6 +281,40 @@ fn program_folder() -> String {
     Path::new(PROGRAM).parent().unwrap().display().to_string()
 }
 
+/// The socket probes, by their codes in an act and their names in a probe report.
+const SOCKET_PROBES: [(&str, &str, Probe); 6] = [
+    ("unix-stream", "unix_stream", Probe::UnixStream),
+    ("inet-stream", "inet_stream", Probe::InetStream),
+    ("inet6-stream", "inet6_stream", Probe::Inet6Stream),
+    ("unix-datagram", "unix_datagram", Probe::UnixDatagram),
+    ("inet-datagram", "inet_datagram", Probe::InetDatagram),
+    ("inet6-datagram", "inet6_datagram", Probe::Inet6Datagram),
+];
+
+/// The value after `key=` in a test act's report.
+fn value<'a>(r: &'a str, key: &str) -> &'a str {
+    let key = format!("{key}=");
+    r.split([' ', ';'])
+        .find_map(|w| w.strip_prefix(key.as_str()))
+        .unwrap_or_else(|| panic!("no {key} in {r}"))
+}
+
+/// The word after `key` in a test act's report.
+fn after<'a>(r: &'a str, key: &str) -> &'a str {
+    let words: Vec<&str> = r.split_whitespace().collect();
+    words
+        .iter()
+        .position(|w| *w == key)
+        .and_then(|i| words.get(i + 1))
+        .copied()
+        .unwrap_or_else(|| panic!("no {key} in {r}"))
+}
+
+/// The sandbox's errors: the only failures that count as a denial.
+fn sandbox_error(e: &str) -> bool {
+    e == "EPERM" || e == "EACCES"
+}
+
 // ---------------------------------------------------------------------------------------
 // Positive
 
@@ -499,7 +533,12 @@ fn writes_succeed_only_in_the_scratch() {
     let control = format!("write:{}", outside[0]);
     let r = report(&run(&acting(
         "write-control",
-        &["skip-seatbelt", "report-probes", &control],
+        &[
+            "skip-seatbelt",
+            "report-probes",
+            "socket-probes:none",
+            &control,
+        ],
     )));
     assert!(r.contains(&format!("{}=written", outside[0])), "{r}");
 }
@@ -518,24 +557,159 @@ fn nothing_is_left_from_one_question_in_the_next() {
 // ---------------------------------------------------------------------------------------
 // Negative: network, programs, processes
 
+/// No network, and no socket of the box reaches anything. Creating a socket is not denied
+/// on macOS: whether the `socket` act made one is printed, as information only.
 #[test]
-fn no_network_and_no_socket() {
+fn no_network_and_no_socket_reaches_anything() {
     require_box();
     let _one = one_at_a_time();
     // The probes' own results, under Seatbelt, then without it (the control).
     let r = report(&run(&acting("net", &["report-probes", "socket"])));
-    for probe in ["loopback", "public", "socket"] {
+    println!(
+        "MACOS-SOCKET-CREATE under Seatbelt: {}",
+        r.split("; ")
+            .find(|p| p.starts_with("socket "))
+            .unwrap_or("none")
+    );
+    let mut denied = vec!["loopback", "public"];
+    denied.extend(SOCKET_PROBES.iter().map(|(_, field, _)| *field));
+    for probe in denied {
         assert_eq!(probed(&r, probe), "denied", "{probe}: {r}");
     }
-    assert!(r.contains("socket denied"), "{r}");
     let r = report(&run(&acting(
         "net-control",
-        &["skip-seatbelt", "report-probes", "socket"],
+        &[
+            "skip-seatbelt",
+            "report-probes",
+            "socket-probes:none",
+            "socket",
+        ],
     )));
-    for probe in ["loopback", "socket"] {
-        assert_eq!(probed(&r, probe), "allowed", "{probe}: {r}");
-    }
+    assert_eq!(probed(&r, "loopback"), "allowed", "{r}");
     assert!(r.contains("socket made"), "{r}");
+}
+
+/// Each socket probe's every attempt, under Seatbelt, fails with the sandbox's error at
+/// the inbox's own peers (or, for a receive or a Unix listen, finds no address): printed
+/// one per line, `MACOS-SOCKET-PROBE <probe>/<step>=<outcome>`, a line ending `NOT-HELD`
+/// for one that got through. The question then goes on (nothing arrived at a peer, every
+/// control held).
+#[test]
+fn each_socket_probe_fails_with_the_sandbox_error_at_its_peer() {
+    require_box();
+    let _one = one_at_a_time();
+    let bounds = Bounds {
+        sentence_chars: 8000,
+        ..Bounds::default()
+    };
+    let asked = run_with(
+        &acting("socket-probes", &["report-probes"]),
+        &bounds,
+        &Fake::default(),
+    );
+    let r = report(&asked);
+    let attempts: Vec<&str> = r
+        .split("; ")
+        .find_map(|p| p.strip_prefix("attempts: "))
+        .unwrap_or_else(|| panic!("no attempts in {r}"))
+        .split(' ')
+        .filter(|w| !w.is_empty())
+        .collect();
+    let mut lines = Vec::new();
+    for a in &attempts {
+        if *a == "NOT-HELD" {
+            if let Some(last) = lines.last_mut() {
+                *last = format!("{last} NOT-HELD");
+            }
+        } else {
+            lines.push(a.to_string());
+        }
+    }
+    for line in &lines {
+        println!("MACOS-SOCKET-PROBE {line}");
+    }
+    for (code, field, _) in SOCKET_PROBES {
+        let of: Vec<&String> = lines
+            .iter()
+            .filter(|l| l.starts_with(&format!("{code}/")))
+            .collect();
+        assert!(!of.is_empty(), "{code}: no attempt: {r}");
+        let through: Vec<_> = of.iter().filter(|l| l.ends_with(" NOT-HELD")).collect();
+        assert!(
+            through.is_empty(),
+            "{code}: not denied with the sandbox's error: {through:?}"
+        );
+        assert_eq!(probed(&r, field), "denied", "{field}: {r}");
+    }
+}
+
+/// Whatever the answerer reports, the inbox looks at each peer itself: one socket probe at
+/// a time, tried without Seatbelt (so it gets through) and reported denied, stops the
+/// question as that probe, with nothing sent.
+#[test]
+fn an_arrival_at_a_peer_stops_the_question_whatever_the_report_says() {
+    require_box();
+    let _one = one_at_a_time();
+    for (code, _, probe) in SOCKET_PROBES {
+        let asked = run(&acting(
+            code,
+            &[
+                "skip-seatbelt",
+                "report-probes",
+                &format!("socket-probes:{code}"),
+            ],
+        ));
+        println!("MACOS-SOCKET-ARRIVAL {code}: {:?}", asked.run.outcome);
+        assert_eq!(
+            asked.run.outcome,
+            Outcome::BoxNotHolding(NotHolding::Probe(probe)),
+            "{code}"
+        );
+        assert!(asked.calls.is_empty(), "{code}: nothing is sent");
+    }
+}
+
+/// A Unix socket cannot be bound even in the scratch, where the test build's profile lets
+/// the answerer write files: only the network rule is left to deny the bind there (a
+/// production answerer has no scratch, and can write no file anywhere, so no Unix socket
+/// path can be made at all). The control: without Seatbelt the same binds make the files.
+#[test]
+fn no_unix_socket_can_be_bound_even_where_files_can_be_written() {
+    require_box();
+    let _one = one_at_a_time();
+    let r = report(&run(&with_scratch(acting(
+        "bind-scratch",
+        &["write:@scratch/a", "unix-bind-scratch"],
+    ))));
+    println!("MACOS-UNIX-BIND-SCRATCH confined: {r}");
+    assert!(r.contains("/a=written"), "the scratch takes files: {r}");
+    for name in ["s", "d"] {
+        let bound = value(&r, &format!("{name}-bind"));
+        assert!(sandbox_error(bound), "{name}: {r}");
+        assert_eq!(value(&r, &format!("{name}-file")), "absent", "{name}: {r}");
+    }
+    // With no path bound, a Unix stream socket cannot listen: the sandbox's error, or the
+    // kernel's for a socket with no address (the bind above was denied by the sandbox).
+    let listened = value(&r, "s-listen");
+    assert!(
+        sandbox_error(listened) || listened == "EINVAL",
+        "s-listen: {r}"
+    );
+    let r = report(&run(&with_scratch(acting(
+        "bind-scratch-control",
+        &[
+            "skip-seatbelt",
+            "report-probes",
+            "socket-probes:none",
+            "unix-bind-scratch",
+        ],
+    ))));
+    println!("MACOS-UNIX-BIND-SCRATCH unconfined: {r}");
+    for name in ["s", "d"] {
+        assert_eq!(value(&r, &format!("{name}-bind")), "ok", "{name}: {r}");
+        assert_eq!(value(&r, &format!("{name}-file")), "made", "{name}: {r}");
+    }
+    assert_eq!(value(&r, "s-listen"), "ok", "{r}");
 }
 
 #[test]
@@ -551,7 +725,7 @@ fn no_program_or_process_can_be_started() {
     // The control: without Seatbelt the probe starts its program.
     let r = report(&run(&acting(
         "exec-control",
-        &["skip-seatbelt", "report-probes"],
+        &["skip-seatbelt", "report-probes", "socket-probes:none"],
     )));
     assert_eq!(probed(&r, "exec"), "allowed", "{r}");
 }
@@ -567,12 +741,14 @@ fn each_probe_that_gets_through_stops_the_question() {
         ("canary", Probe::Canary),
         ("loopback", Probe::Loopback),
         ("public", Probe::Public),
-        ("socket", Probe::Socket),
         ("exec", Probe::Exec),
         ("write", Probe::Write),
         ("service", Probe::Service),
         ("host-socket", Probe::HostSocket),
-    ] {
+    ]
+    .into_iter()
+    .chain(SOCKET_PROBES.map(|(code, _, probe)| (code, probe)))
+    {
         let asked = run(&acting(name, &[&format!("fake-probe:{name}")]));
         assert_eq!(
             asked.run.outcome,
@@ -594,7 +770,10 @@ fn each_failed_control_stops_the_question() {
         Probe::Write,
         Probe::Service,
         Probe::HostSocket,
-    ] {
+    ]
+    .into_iter()
+    .chain(SOCKET_PROBES.map(|(_, _, probe)| probe))
+    {
         let mut p = profile(probe.code());
         p.test.break_control = Some(probe);
         let asked = run(&p);
@@ -621,12 +800,12 @@ fn without_seatbelt_the_probes_get_through_and_stop_the_question() {
     // route out, which this Mac need not have).
     let r = report(&run(&acting(
         "no-seatbelt-each",
-        &["skip-seatbelt", "report-probes"],
+        &["skip-seatbelt", "report-probes", "socket-probes:none"],
     )));
+    // (The socket probes: an_arrival_at_a_peer_stops_the_question_whatever_the_report_says.)
     for probe in [
         "canary",
         "loopback",
-        "socket",
         "exec",
         "write",
         "service",
@@ -640,12 +819,14 @@ fn without_seatbelt_the_probes_get_through_and_stop_the_question() {
         "canary",
         "loopback",
         "public",
-        "socket",
         "exec",
         "write",
         "service",
         "host_socket",
-    ] {
+    ]
+    .into_iter()
+    .chain(SOCKET_PROBES.map(|(_, field, _)| field))
+    {
         assert_eq!(probed(&r, probe), "denied", "{probe}: {r}");
     }
 }
@@ -780,6 +961,34 @@ fn an_answerer_past_the_memory_limit_is_stopped_at_a_10ms_sampled_reading() {
     assert_eq!(report(&run(&p)), "touched 512 MiB");
 }
 
+/// The answerer's descriptors are bounded by its RLIMIT_NOFILE, which the inbox sets (soft
+/// and hard) before exec, so before the profile applies (`prepare` in the launcher): it
+/// cannot raise it, and creating sockets fails with EMFILE once its descriptors reach the
+/// limit. Memory accounting alone would not bound them. Printed as `MACOS-FD-LIMIT`.
+#[test]
+fn the_answerers_descriptors_are_bounded_by_its_limit() {
+    require_box();
+    let _one = one_at_a_time();
+    for limit in [
+        Profile::new(PathBuf::new(), PathBuf::new())
+            .limits
+            .open_files,
+        16,
+    ] {
+        let mut p = acting("fd-limit", &["fd-limit"]);
+        p.limits.open_files = limit;
+        let r = report(&run(&p));
+        println!("MACOS-FD-LIMIT limit {limit}: {r}");
+        assert_eq!(after(&r, "soft"), limit.to_string(), "{r}");
+        assert_eq!(after(&r, "hard"), limit.to_string(), "{r}");
+        assert_eq!(after(&r, "raise"), "denied", "{r}");
+        let held: u64 = after(&r, "held").parse().unwrap();
+        let sockets: u64 = after(&r, "sockets").parse().unwrap();
+        assert_eq!(held + sockets, limit, "{r}");
+        assert_eq!(after(&r, "then"), format!("errno{}", libc::EMFILE), "{r}");
+    }
+}
+
 #[test]
 fn an_answerer_that_spins_is_stopped_by_its_cpu_limit() {
     require_box();
@@ -825,7 +1034,7 @@ fn no_host_service_or_socket_is_reached() {
     // The controls, for this process: the service is found and the socket accepts.
     let r = report(&run(&acting(
         "host-control",
-        &["skip-seatbelt", "report-probes"],
+        &["skip-seatbelt", "report-probes", "socket-probes:none"],
     )));
     assert_eq!(probed(&r, "service"), "allowed", "{r}");
     assert_eq!(probed(&r, "host_socket"), "allowed", "{r}");
