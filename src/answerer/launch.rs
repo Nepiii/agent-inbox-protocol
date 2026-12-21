@@ -48,14 +48,37 @@ const EXEC_CONTROL: Duration = Duration::from_secs(2);
 const DIAGNOSTIC_CAP: usize = 4096;
 /// How long `bwrap --version` may take, reaping included; then it is killed.
 const VERSION_TIME: Duration = Duration::from_secs(2);
-/// The oldest bubblewrap the profile runs with: 0.8.0 added `--disable-userns`.
+/// The oldest bubblewrap the profile runs with: 0.8.0 added `--disable-userns`. It also
+/// needs `--ro-bind-fd` (upstream 0.10.0, and added to older versions by distributions'
+/// security updates, such as Ubuntu 24.04's 0.9.0): that is asked of bubblewrap itself, by
+/// the check ([`NO_BIND_FD`]), not inferred from the version.
 const MIN_BWRAP: [u32; 3] = [0, 8, 0];
+/// What a bubblewrap without `--ro-bind-fd` says when asked for it.
+const NO_BIND_FD: &[u8] = b"bwrap: Unknown option --ro-bind-fd\n";
+/// What bubblewrap says when it refuses to bind a descriptor's file. It resolves
+/// `/proc/self/fd/<n>` to a path, mounts that path, then compares the mount with the
+/// descriptor's file (device and inode) and refuses a mismatch; a file replaced at its path
+/// since it was opened no longer resolves at all.
+const BIND_FD_REFUSED: [&[u8]; 2] = [
+    b"bwrap: Can't find source path /proc/self/fd/",
+    b"bwrap: Race condition binding dirfd",
+];
 
 /// What the full profile needs on this computer: bubblewrap, and the files to bind.
 struct Plan {
     bwrap: PathBuf,
-    /// The program, bound at [`BOX_PROGRAM`].
+    /// The program's canonical path.
+    #[cfg_attr(not(feature = "test-support"), allow(dead_code))]
     program: PathBuf,
+    /// The program, opened `O_PATH` (close-on-exec) and verified: bound at [`BOX_PROGRAM`]
+    /// by this descriptor (`--ro-bind-fd`), so the box gets exactly this file or is not
+    /// started: bubblewrap compares its mount with the descriptor's file and refuses a
+    /// mismatch ([`BIND_FD_REFUSED`]).
+    program_fd: OwnedFd,
+    /// The verified program's identity (device, inode): the running program's
+    /// (`/proc/self/exe`). The answerer's process is checked against it from outside
+    /// before anything is sent ([`program_proved`]).
+    program_id: (u64, u64),
     /// Its loader and libraries: (file on this computer, path inside the box).
     libraries: Vec<(PathBuf, String)>,
 }
@@ -108,6 +131,14 @@ pub(super) fn ask_boxed(
         status: None,
         torn_down: true,
     };
+    // Test-only: another file takes the program's path once it is verified, opened and
+    // checked, before the box is started.
+    #[cfg(feature = "test-support")]
+    if let Some(other) = &profile.test.replace_program {
+        if std::fs::rename(other, &plan.program).is_err() {
+            return ended(Ended::StartFailed);
+        }
+    }
     let Ok(probes) = Probes::make(profile) else {
         return ended(Ended::StartFailed);
     };
@@ -137,11 +168,12 @@ pub(super) fn ask_boxed(
     args.extend(probes.args());
     #[cfg(feature = "test-support")]
     args.extend(profile.test.answerer_args.iter().map(OsString::from));
-    // Exactly the socket and bubblewrap's info pipe cross exec.
+    // Exactly the socket, bubblewrap's info pipe and the program it binds cross exec.
     let Ok(boundary) = Boundary::new(Some(socket), Some(info)) else {
         probes.remove();
         return ended(Ended::StartFailed);
     };
+    let boundary = boundary.binding(plan.program_fd.as_raw_fd());
     #[cfg(feature = "test-support")]
     let boundary = boundary.failing(profile.test.fail);
     let mut command = Command::new(&plan.bwrap);
@@ -168,14 +200,18 @@ pub(super) fn ask_boxed(
         probes.exec_control = control.clone();
     }
     // Nothing is sent, not even after readiness, without the box's PID 1 in hand: without
-    // it, the box cannot be torn down for certain.
-    let outcome = match pid1 {
+    // it, the box cannot be torn down for certain. Nor before the answerer's process is
+    // proved, from outside, to run the verified program.
+    let outcome = match &pid1 {
         None => Outcome::Ended(Ended::LifecycleUnverified),
-        Some(_) => match await_ready(&mut ours, ready_by) {
+        Some((init, init_pid)) => match await_ready(&mut ours, ready_by) {
             Err(why) => Outcome::Ended(why),
             Ok(None) => Outcome::Ended(Ended::ReadyMalformed),
             Ok(Some(report)) => match probes.judge(&report) {
                 Some(not) => Outcome::BoxNotHolding(not),
+                None if !program_proved(init, *init_pid, plan.program_id) => {
+                    Outcome::Ended(Ended::ProgramNotProved)
+                }
                 None => serve(
                     &mut ours,
                     question,
@@ -188,6 +224,7 @@ pub(super) fn ask_boxed(
             },
         },
     };
+    let pid1 = pid1.map(|(init, _)| init);
     drop(ours);
     let pid = child.id();
     let (status, torn_down) = teardown(child, pid1);
@@ -229,38 +266,87 @@ fn plan(profile: &Profile) -> Result<Plan, Unavailable> {
         return Err(Unavailable::Seccomp);
     }
     let program = std::fs::canonicalize(&profile.program).map_err(|_| Unavailable::Program)?;
-    if !executable(&program) {
-        return Err(Unavailable::Program);
-    }
+    // The file itself, held from here on: everything below is checked on this descriptor,
+    // and it is what bubblewrap binds.
+    let program_fd = open_path(&program).ok_or(Unavailable::Program)?;
+    let program_id = executable_id(&program_fd).ok_or(Unavailable::Program)?;
     #[cfg(feature = "test-support")]
     let trusted = profile.test.trust_program;
     #[cfg(not(feature = "test-support"))]
     let trusted = false;
-    if !trusted && !is_self(&program) {
+    if !trusted && !is_self(&program, program_id) {
         return Err(Unavailable::ProgramNotSelf);
     }
-    let libraries = libraries(&program).ok_or(Unavailable::Program)?;
+    // Its libraries, read from the very file opened (not again by its path).
+    let opened = PathBuf::from(format!("/proc/self/fd/{}", program_fd.as_raw_fd()));
+    let libraries = libraries(&opened).ok_or(Unavailable::Program)?;
+    // Test-only: the descriptor bound into the box is another file's, while the identity
+    // the answerer is checked against stays the verified program's.
+    #[cfg(feature = "test-support")]
+    let program_fd = match &profile.test.bind_program {
+        Some(other) => open_path(other).ok_or(Unavailable::Program)?,
+        None => program_fd,
+    };
     Ok(Plan {
         bwrap,
         program,
+        program_fd,
+        program_id,
         libraries,
     })
 }
 
-/// `program` (canonical) is the running program: the same path, and the same file as the
-/// one this process runs (so not a file put in its place since).
-fn is_self(program: &Path) -> bool {
+/// `path`, opened `O_PATH | O_NOFOLLOW` and close-on-exec, at a number above 2 (0, 1 and 2
+/// are replaced in every process the inbox starts).
+fn open_path(path: &Path) -> Option<OwnedFd> {
+    use std::os::unix::ffi::OsStrExt;
+    let c = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    // SAFETY: open with a NUL-terminated path; no memory is written.
+    let fd = unsafe {
+        libc::open(
+            c.as_ptr(),
+            libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return None;
+    }
+    // SAFETY: open returned a new descriptor that nothing else owns.
+    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    if fd.as_raw_fd() > 2 {
+        return Some(fd);
+    }
+    // SAFETY: fcntl duplicating an open descriptor to a new number of 3 or more.
+    let above = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 3) };
+    // SAFETY: as above: a new descriptor that nothing else owns.
+    (above >= 0).then(|| unsafe { OwnedFd::from_raw_fd(above) })
+}
+
+/// The (device, inode) of the file `fd` names, if it is a regular file with an execute
+/// bit.
+fn executable_id(fd: &OwnedFd) -> Option<(u64, u64)> {
+    // SAFETY: an all-zero stat is a valid value to be overwritten.
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: fstat on an open descriptor into writable memory.
+    if unsafe { libc::fstat(fd.as_raw_fd(), &mut st) } != 0 {
+        return None;
+    }
+    let regular = st.st_mode & libc::S_IFMT == libc::S_IFREG;
+    (regular && st.st_mode & 0o111 != 0).then_some((st.st_dev, st.st_ino))
+}
+
+/// `program` (canonical), whose opened file is `id`, is the running program: the same
+/// path, and the same file as the one this process runs (so not a file put in its place
+/// since).
+fn is_self(program: &Path, id: (u64, u64)) -> bool {
     use std::os::unix::fs::MetadataExt;
     let Ok(me) = std::env::current_exe().and_then(std::fs::canonicalize) else {
         return false;
     };
-    let (Ok(running), Ok(named)) = (
-        std::fs::metadata("/proc/self/exe"),
-        std::fs::metadata(program),
-    ) else {
+    let Ok(running) = std::fs::metadata("/proc/self/exe") else {
         return false;
     };
-    me == program && running.dev() == named.dev() && running.ino() == named.ino()
+    me == program && (running.dev(), running.ino()) == id
 }
 
 fn find_bwrap() -> Option<PathBuf> {
@@ -292,14 +378,18 @@ fn bwrap_args(plan: &Plan, profile: &Profile) -> Vec<OsString> {
     ]
     .map(OsString::from)
     .into();
-    let mut bind = |from: &OsStr, to: &str| {
-        args.push("--ro-bind".into());
+    let mut bind = |how: &str, from: &OsStr, to: &str| {
+        args.push(how.into());
         args.push(from.to_owned());
         args.push(to.into());
     };
-    bind(plan.program.as_os_str(), BOX_PROGRAM);
+    // The verified file itself, by its descriptor (which the process's boundary keeps,
+    // [`Boundary::binding`]): bubblewrap mounts that file or refuses to start the box
+    // ([`BIND_FD_REFUSED`]), and closes the descriptor before it starts the answerer.
+    let program = plan.program_fd.as_raw_fd().to_string();
+    bind("--ro-bind-fd", program.as_ref(), BOX_PROGRAM);
     for (from, to) in &plan.libraries {
-        bind(from.as_os_str(), to);
+        bind("--ro-bind", from.as_os_str(), to);
     }
     args.extend(
         [
@@ -340,9 +430,11 @@ fn check(plan: &Plan, profile: &Profile, by: Instant) -> Result<(), (Unavailable
         ]
         .map(OsString::from),
     );
-    // No descriptor crosses exec but the standard ones.
+    // No descriptor crosses exec but the standard ones and the program bubblewrap binds.
     let refused = |why| (why, None);
-    let boundary = Boundary::new(None, None).map_err(|_| refused(Unavailable::Bubblewrap))?;
+    let boundary = Boundary::new(None, None)
+        .map_err(|_| refused(Unavailable::Bubblewrap))?
+        .binding(plan.program_fd.as_raw_fd());
     let mut command = Command::new(&plan.bwrap);
     command.args(&args);
     prepare(&mut command, &profile.limits, boundary);
@@ -353,6 +445,18 @@ fn check(plan: &Plan, profile: &Profile, by: Instant) -> Result<(), (Unavailable
     let said = child.stderr.take().map(OwnedFd::from);
     match run_bounded(child, said, by) {
         Bounded::Ended(s, _) if s.success() => Ok(()),
+        // bubblewrap reads all its arguments before it sets anything up: one without
+        // `--ro-bind-fd` (upstream before 0.10.0, unless a distribution added it) says so
+        // first.
+        Bounded::Ended(_, said) if said.starts_with(NO_BIND_FD) => {
+            Err(refused(Unavailable::BubblewrapNoBindFd))
+        }
+        // bubblewrap could not bind the verified file: it is no longer where it was opened
+        // (its path now names another file, or none), so bubblewrap's mount of that path
+        // would not be the file ([`BIND_FD_REFUSED`]).
+        Bounded::Ended(_, said) if BIND_FD_REFUSED.iter().any(|m| said.starts_with(m)) => {
+            Err(refused(Unavailable::Program))
+        }
         Bounded::Ended(_, said) if said.starts_with(b"bwrap:") => {
             Err(refused(Unavailable::Namespaces))
         }
@@ -978,10 +1082,10 @@ fn readable(fd: RawFd, by: Instant) -> bool {
     }
 }
 
-/// The box's first process (its PID 1, bubblewrap's child), as a pidfd, from bubblewrap's
-/// `--info-fd` report. Checked to be a child of `bwrap`, so a reused number is never
-/// signalled.
-fn box_init(info: OwnedFd, bwrap: u32, by: Instant) -> Option<OwnedFd> {
+/// The box's first process (its PID 1, bubblewrap's child), as a pidfd and its number
+/// (in this process's view), from bubblewrap's `--info-fd` report. Checked to be a child of
+/// `bwrap`, so a reused number is never signalled.
+fn box_init(info: OwnedFd, bwrap: u32, by: Instant) -> Option<(OwnedFd, u32)> {
     let mut file = File::from(info);
     let mut text = Vec::new();
     let pid = loop {
@@ -998,25 +1102,74 @@ fn box_init(info: OwnedFd, bwrap: u32, by: Instant) -> Option<OwnedFd> {
             break v.get("child-pid")?.as_u64()?;
         }
     };
-    let pid = libc::pid_t::try_from(pid).ok()?;
+    let pid = u32::try_from(pid).ok()?;
+    let pidfd = pidfd_open(pid)?;
+    // The pidfd names one process for good; it is the box's only if its parent is this
+    // bubblewrap.
+    (parent_of(pid)? == bwrap).then_some((pidfd, pid))
+}
+
+/// A pidfd of the process numbered `pid` now.
+fn pidfd_open(pid: u32) -> Option<OwnedFd> {
+    let pid = libc::pid_t::try_from(pid).ok().filter(|p| *p > 0)?;
     // SAFETY: pidfd_open with a number and no flags.
     let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0u32) };
     if fd < 0 {
         return None;
     }
     // SAFETY: pidfd_open returned a new descriptor that nothing else owns.
-    let pidfd = unsafe { OwnedFd::from_raw_fd(fd as RawFd) };
-    // The pidfd names one process for good; it is the box's only if its parent is this
-    // bubblewrap.
+    Some(unsafe { OwnedFd::from_raw_fd(fd as RawFd) })
+}
+
+/// The parent of the process numbered `pid` now, from `/proc/<pid>/stat`.
+fn parent_of(pid: u32) -> Option<u32> {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    let ppid: u32 = stat
-        .rsplit_once(')')?
+    stat.rsplit_once(')')?
         .1
         .split_whitespace()
         .nth(1)?
         .parse()
-        .ok()?;
-    (ppid == bwrap).then_some(pidfd)
+        .ok()
+}
+
+/// The answerer's process is proved, from outside the box, to run the verified program:
+/// the box's PID 1 (`init`, numbered `init_pid`) has exactly one child, and that child's
+/// program (`/proc/<pid>/exe`) is the file `planned` names (device and inode). Nothing the
+/// answerer says is used. A reused number is never mistaken for the answerer: the child is
+/// held by a pidfd from before its parent and program are read, and both it and the box's
+/// PID 1 are still alive after (a process does not come back, so the reads were of them).
+/// Anything that cannot be established is `false`.
+fn program_proved(init: &OwnedFd, init_pid: u32, planned: (u64, u64)) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return false;
+    };
+    let mut children = Vec::new();
+    for e in entries {
+        let Ok(e) = e else {
+            return false;
+        };
+        let Some(pid) = e.file_name().to_str().and_then(|n| n.parse::<u32>().ok()) else {
+            continue;
+        };
+        if parent_of(pid) == Some(init_pid) {
+            children.push(pid);
+        }
+    }
+    let [pid] = children[..] else {
+        return false;
+    };
+    let Some(answerer) = pidfd_open(pid) else {
+        return false;
+    };
+    if parent_of(pid) != Some(init_pid) {
+        return false;
+    }
+    let Ok(program) = std::fs::metadata(format!("/proc/{pid}/exe")) else {
+        return false;
+    };
+    let alive = |fd: &OwnedFd| !readable(fd.as_raw_fd(), Instant::now());
+    alive(&answerer) && alive(init) && (program.dev(), program.ino()) == planned
 }
 
 /// Ends the box: it may end by itself within [`GRACE`] (its socket is closed); otherwise
@@ -1173,9 +1326,32 @@ mod tests {
     #[test]
     fn only_the_running_program_is_itself() {
         let me = std::fs::canonicalize(std::env::current_exe().unwrap()).unwrap();
-        assert!(is_self(&me));
+        let mine = executable_id(&open_path(&me).unwrap()).unwrap();
+        assert!(is_self(&me, mine));
         let other = std::fs::canonicalize("/bin/true").unwrap();
-        assert!(!is_self(&other));
+        let theirs = executable_id(&open_path(&other).unwrap()).unwrap();
+        assert_ne!(mine, theirs);
+        // Neither another file at this program's path, nor this file at another path.
+        assert!(!is_self(&me, theirs));
+        assert!(!is_self(&other, mine));
+    }
+
+    #[test]
+    fn the_program_is_opened_as_itself_never_through_a_link() {
+        let dir = std::env::temp_dir().join(format!("aip-open-path-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        let link = dir.join("link");
+        std::os::unix::fs::symlink("/bin/true", &link).unwrap();
+        // The link itself, opened O_PATH | O_NOFOLLOW: not a regular file.
+        let fd = open_path(&link).unwrap();
+        assert!(fd.as_raw_fd() > 2);
+        assert_eq!(executable_id(&fd), None);
+        // A file with no execute bit.
+        let plain = dir.join("plain");
+        std::fs::write(&plain, b"x").unwrap();
+        assert_eq!(executable_id(&open_path(&plain).unwrap()), None);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

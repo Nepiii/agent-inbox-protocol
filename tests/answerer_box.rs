@@ -1196,6 +1196,160 @@ fn a_program_that_is_not_this_one_is_refused() {
     assert!(asked.calls.is_empty());
 }
 
+/// A copy of the real program, in a fresh folder: the same bytes, another file.
+fn program_copy(name: &str) -> PathBuf {
+    let copy = scratch(name).join("agent-inbox");
+    std::fs::copy(PROGRAM, &copy).unwrap();
+    std::fs::set_permissions(&copy, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+    copy
+}
+
+/// (device, inode) of a file.
+fn file_id(path: &Path) -> (u64, u64) {
+    use std::os::unix::fs::MetadataExt;
+    let m = std::fs::metadata(path).unwrap();
+    (m.dev(), m.ino())
+}
+
+#[test]
+fn the_inbox_reads_the_answerers_program_from_outside_the_box() {
+    if !require_box() {
+        return;
+    }
+    let _one = one_at_a_time();
+    // The inbox may read /proc/<pid>/exe of the answerer, a process in the user namespace
+    // bubblewrap made for it, and it names the program's own file.
+    let seen: Arc<Mutex<Option<(u64, u64)>>> = Arc::default();
+    let record = seen.clone();
+    let fake = Fake::default();
+    *fake.during.lock().unwrap() = Some(Box::new(move || {
+        let pid = the_answerer();
+        *record.lock().unwrap() = Some(file_id(Path::new(&format!("/proc/{pid}/exe"))));
+    }));
+    let asked = run_with(&profile("exe-outside"), &Bounds::default(), &fake);
+    assert!(
+        matches!(asked.run.outcome, Outcome::Answer(_)),
+        "{:?}",
+        asked.run.outcome
+    );
+    let seen = seen.lock().unwrap().expect("seen");
+    assert_eq!(seen, file_id(Path::new(PROGRAM)));
+}
+
+#[test]
+fn a_box_that_runs_another_file_is_ended_before_anything_is_sent() {
+    if !require_box() {
+        return;
+    }
+    let _one = one_at_a_time();
+    // The box is given another file than the one verified: the same bytes (so it starts,
+    // confines itself and reports ready, its probes all denied), but not the same file.
+    let mut p = profile("bound-other");
+    p.test.bind_program = Some(program_copy("bound-other-copy"));
+    let asked = run(&p);
+    assert_eq!(asked.run.outcome, Outcome::Ended(Ended::ProgramNotProved));
+    assert_eq!(Ended::ProgramNotProved.code(), "program-not-proved");
+    // Nothing was sent: the question never reached the answerer, nor the model.
+    assert!(asked.calls.is_empty());
+    assert!(asked.run.pid.is_some(), "the box was started");
+    // The answerer, sent nothing, ended when its socket closed: by itself, not killed.
+    assert_eq!(exit_code(&asked.run), Some(1), "{:?}", asked.run.status);
+}
+
+#[test]
+fn a_program_replaced_at_its_path_after_it_was_verified_is_never_run() {
+    if !require_box() {
+        return;
+    }
+    let _one = one_at_a_time();
+    // Bound by its path, the box would run whatever is there by the time bubblewrap
+    // mounts it. Bound by the verified file's descriptor, it runs that file or nothing:
+    // bubblewrap compares its mount with the descriptor's file, and a file replaced at its
+    // path no longer resolves.
+
+    // Replaced once verified, opened and checked, before the box starts: bubblewrap ends
+    // before it starts the answerer, so no readiness comes and nothing is sent.
+    let program = program_copy("replaced");
+    let other = program_copy("replaced-other");
+    let replacing = file_id(&other);
+    assert_ne!(file_id(&program), replacing);
+    let mut p = profile("replaced");
+    p.program = program.clone();
+    p.test.replace_program = Some(other);
+    let asked = run(&p);
+    assert_eq!(file_id(&program), replacing, "the path did change");
+    assert_eq!(asked.run.outcome, Outcome::Ended(Ended::ReadyMissing));
+    assert_eq!(exit_code(&asked.run), Some(1), "bubblewrap's own refusal");
+    assert!(asked.calls.is_empty());
+
+    // Replaced before the check (by a stand-in that moves the other file onto the path,
+    // then runs the real bubblewrap): the check names the program, and nothing more runs.
+    let program = program_copy("replaced-check");
+    let other = program_copy("replaced-check-other");
+    let (p, log) = fake_bwrap(
+        "replaced-check",
+        &format!(
+            "mv '{}' '{}'\nexec /usr/bin/bwrap \"$@\"",
+            other.display(),
+            program.display()
+        ),
+    );
+    let mut p = p;
+    p.program = program;
+    let asked = run(&p);
+    assert_eq!(
+        asked.run.outcome,
+        Outcome::BoxUnavailable {
+            why: Unavailable::Program
+        }
+    );
+    assert_eq!(asked.run.pid, None);
+    assert!(asked.calls.is_empty());
+    let calls = std::fs::read_to_string(&log).unwrap();
+    assert_eq!(calls.lines().count(), 1, "only the check ran: {calls}");
+}
+
+#[test]
+fn a_bind_that_bubblewrap_finds_raced_is_refused() {
+    let _one = one_at_a_time();
+    // bubblewrap's other refusal of a descriptor's file: its mount is not that file.
+    let (p, log) = fake_bwrap(
+        "bind-raced",
+        "echo 'bwrap: Race condition binding dirfd: Success' >&2\nexit 1",
+    );
+    let asked = run(&p);
+    assert_eq!(
+        asked.run.outcome,
+        Outcome::BoxUnavailable {
+            why: Unavailable::Program
+        }
+    );
+    assert_eq!(std::fs::read_to_string(&log).unwrap().lines().count(), 1);
+}
+
+#[test]
+fn a_bubblewrap_without_ro_bind_fd_is_named_and_nothing_is_started() {
+    let _one = one_at_a_time();
+    // A bubblewrap new enough for --disable-userns, without --ro-bind-fd: it refuses the
+    // option before it sets anything up.
+    let (p, log) = fake_bwrap_version(
+        "no-bind-fd",
+        "bubblewrap 0.9.0",
+        "echo 'bwrap: Unknown option --ro-bind-fd' >&2\nexit 1",
+    );
+    let asked = run(&p);
+    let why = Unavailable::BubblewrapNoBindFd;
+    assert_eq!(asked.run.outcome, Outcome::BoxUnavailable { why });
+    assert_eq!(asked.run.pid, None);
+    assert!(asked.calls.is_empty());
+    let calls = std::fs::read_to_string(&log).unwrap();
+    assert_eq!(calls.lines().count(), 1, "only the check ran: {calls}");
+    assert!(calls.contains("--ro-bind-fd "), "{calls}");
+    assert!(calls.contains("__answerer --check"), "{calls}");
+    assert_eq!(why.code(), "bubblewrap-no-bind-fd");
+    assert!(why.line().contains("--ro-bind-fd"), "{}", why.line());
+}
+
 // ---------------------------------------------------------------------------------------
 // The check's deadline
 

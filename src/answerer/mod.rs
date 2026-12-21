@@ -153,6 +153,11 @@ pub enum Ended {
     /// The answerer answered, but the box's teardown could not be confirmed (bubblewrap
     /// not reaped, or the box's PID 1 not gone): the candidate was discarded.
     TeardownUnconfirmed,
+    /// The answerer's process could not be proved, from outside the box, to run the
+    /// verified program (the box's PID 1 had not exactly one child, or that child's program
+    /// is another file, or either could not be read): the question ended before anything
+    /// was sent.
+    ProgramNotProved,
 }
 
 impl Ended {
@@ -185,6 +190,7 @@ impl Ended {
             Ended::ReadyTimedOut => "ready-timed-out",
             Ended::LifecycleUnverified => "lifecycle-unverified",
             Ended::TeardownUnconfirmed => "teardown-unconfirmed",
+            Ended::ProgramNotProved => "program-not-proved",
         }
     }
 }
@@ -285,6 +291,10 @@ pub enum Unavailable {
     /// bubblewrap is older than 0.8 (it has no `--disable-userns`), or its version could
     /// not be read: `found` is the version `bwrap --version` named, if it named one.
     BubblewrapTooOld { found: Option<[u32; 3]> },
+    /// bubblewrap has no `--ro-bind-fd` (upstream 0.10.0, or an older version with a
+    /// distribution's security update that adds it): the box binds the answerer's program
+    /// by the descriptor of the verified file, never by its path.
+    BubblewrapNoBindFd,
     /// bubblewrap could not set up the box: unprivileged user namespaces are restricted
     /// here (stock Ubuntu 24.04 and later), or another namespace failed.
     Namespaces,
@@ -316,6 +326,7 @@ impl Unavailable {
             Unavailable::Architecture => "unsupported-architecture",
             Unavailable::Bubblewrap => "no-bubblewrap",
             Unavailable::BubblewrapTooOld { .. } => "bubblewrap-too-old",
+            Unavailable::BubblewrapNoBindFd => "bubblewrap-no-bind-fd",
             Unavailable::Namespaces => "namespaces-restricted",
             Unavailable::Landlock => "no-landlock",
             Unavailable::Seccomp => "no-seccomp",
@@ -351,6 +362,11 @@ impl Unavailable {
                      then no reply is written for you; each question waits and you choose \
                      the lines."
                 );
+            }
+            Unavailable::BubblewrapNoBindFd => {
+                "Automatic answering needs a bubblewrap with --ro-bind-fd (0.10 or newer, or \
+                 an older one with the security update that adds it): until then no reply is \
+                 written for you; each question waits and you choose the lines."
             }
             Unavailable::Namespaces
             | Unavailable::Landlock
@@ -449,8 +465,16 @@ pub struct TestHooks {
     /// call would: on every path that starts an answerer, boxed or not.
     pub fail: Option<BoundaryStep>,
     /// Accept `program` as the answerer though it is not the running program (the tests
-    /// run as their own program and start the real `agent-inbox`).
+    /// run as their own program and start the real `agent-inbox`). The file opened at
+    /// `program` is then the verified one: the answerer's process is checked against it.
     pub trust_program: bool,
+    /// The descriptor bound into the box is opened from this file, in place of the
+    /// verified program's, which stays what the answerer's process is checked against: the
+    /// box runs a file that is not the one verified.
+    pub bind_program: Option<PathBuf>,
+    /// Once the program is verified, opened and checked, this file is renamed onto its
+    /// path, before the box starts: the box must then run the verified file or none.
+    pub replace_program: Option<PathBuf>,
     /// Teardown is reported unconfirmed, whatever happened.
     pub teardown_unconfirmed: bool,
     /// Another program for the exec probe's control to start, in place of `/bin/true`

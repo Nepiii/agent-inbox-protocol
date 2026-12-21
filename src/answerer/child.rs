@@ -145,14 +145,15 @@ pub fn ask_with_hooks(
 /// The descriptor boundary of every process the inbox starts for an answerer, applied in
 /// the child between fork and exec: the only descriptors that cross exec are 0, 1, 2 (set
 /// up by `Command`) and the ones it keeps: the answerer's socket and, for bubblewrap, its
-/// `--info-fd` pipe. Any error fails the spawn.
+/// `--info-fd` pipe and the verified program it binds (`--ro-bind-fd`, [`Boundary::binding`]).
+/// Any error fails the spawn.
 #[cfg_attr(
     not(any(target_os = "linux", feature = "test-support")),
     allow(dead_code)
 )]
 pub(super) struct Boundary {
     /// The descriptors made inheritable again, the socket first; -1 for none.
-    keep: [RawFd; 2],
+    keep: [RawFd; 3],
     /// Room for the list of the child's open descriptors, allocated before the fork.
     #[cfg(target_os = "macos")]
     list: Vec<libc::proc_fdinfo>,
@@ -168,12 +169,21 @@ impl Boundary {
     /// A boundary that keeps `socket` (if any) and `extra` (if any).
     pub(super) fn new(socket: Option<RawFd>, extra: Option<RawFd>) -> io::Result<Boundary> {
         Ok(Boundary {
-            keep: [socket.unwrap_or(-1), extra.unwrap_or(-1)],
+            keep: [socket.unwrap_or(-1), extra.unwrap_or(-1), -1],
             #[cfg(target_os = "macos")]
             list: fd_list_room()?,
             #[cfg(feature = "test-support")]
             fail: None,
         })
+    }
+
+    /// The boundary also keeps `program`: the descriptor of the verified program, which
+    /// bubblewrap binds into the box (`--ro-bind-fd`) and closes before it starts the
+    /// answerer.
+    #[cfg(target_os = "linux")]
+    pub(super) fn binding(mut self, program: RawFd) -> Boundary {
+        self.keep[2] = program;
+        self
     }
 
     /// Test-only: `step` fails, as its system call would.
