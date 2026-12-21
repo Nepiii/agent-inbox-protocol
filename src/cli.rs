@@ -776,6 +776,10 @@ const BACK_INPUT: u8 = 4;
 #[cfg(unix)]
 const BACK_ALL: u8 = BACK_MARKING | BACK_MODE | BACK_INPUT;
 
+/// A read of the owner's terminal does not end when cancelled, for a while (tests only).
+#[cfg(unix)]
+const FAIL_RETIRE: u8 = 8;
+
 /// Writing to the owner's terminal fails (tests only).
 #[cfg(unix)]
 const FAIL_WRITE: u8 = 4;
@@ -991,7 +995,12 @@ impl OwnerTty {
     /// first. Nothing (the end) once the terminal is gone.
     fn read(&self) -> std::io::Result<Vec<u8>> {
         let mut chunk = vec![0u8; 4096];
-        let n = read_unless_cancelled(&self.input, &self.cancel, &mut chunk)?;
+        let read = read_unless_cancelled(&self.input, &self.cancel, &mut chunk);
+        if read.is_err() && self.faults.load(std::sync::atomic::Ordering::SeqCst) & FAIL_RETIRE != 0
+        {
+            std::thread::sleep(RETIRE_WAIT + std::time::Duration::from_secs(1));
+        }
+        let n = read?;
         chunk.truncate(n);
         Ok(chunk)
     }
@@ -4842,20 +4851,39 @@ impl<R, W> Terminal<R, W> {
         let Some(tty) = self.owner_tty.clone() else {
             return true;
         };
+        let retired = self.retire_reader(&tty);
+        self.prompted.set(false);
+        let back = tty.to_lines();
+        retired && back
+    }
+
+    /// Retires the reader of the owner's terminal: one under way is cancelled and waited
+    /// for, at most [`RETIRE_WAIT`], and what it and the editor held (the line, input not
+    /// handled yet, a question's partial line) is forgotten. `false` if it is still live at
+    /// the deadline: it is then kept, so that no other reader starts, and the caller stops
+    /// the session.
+    fn retire_reader(&mut self, tty: &OwnerTty) -> bool {
         if let Some(task) = self.tty_read.take() {
             tty.cancel();
-            let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            let until = std::time::Instant::now() + RETIRE_WAIT;
             while !task.is_finished() && std::time::Instant::now() < until {
                 std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            if !task.is_finished() {
+                self.tty_read = Some(task);
+                return false;
             }
         }
         self.editor.clear();
         self.edit_deadline = None;
         self.tty_line.clear();
-        self.prompted.set(false);
-        tty.to_lines()
+        true
     }
 }
+
+/// How long a reader of the owner's terminal is given to end once cancelled.
+#[cfg(unix)]
+const RETIRE_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// A console dropped while a pairing step waits (the owner loop ended another way than a
 /// stop): the read is cancelled, and the step's task is given a moment to end, so that the
@@ -6622,6 +6650,11 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
         }
         self.tty_unsafe = true;
         self.waiting = None;
+        // Nothing more is read: a reader under way is retired (bounded; if it is not, it
+        // is kept, and nothing else starts either).
+        if let Some(tty) = self.owner_tty.clone() {
+            let _ = self.retire_reader(&tty);
+        }
         if self.prompted.get() {
             let _ = self.show("\r\n");
         }
@@ -6681,10 +6714,12 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
         if self.tty_unsafe {
             return false;
         }
+        // Isolated only once any earlier reader is retired and both what it held and the
+        // terminal's waiting input are discarded.
         let isolated = if tty.editing() {
             self.leave_editor_now()
         } else {
-            tty.discard_input()
+            self.retire_reader(&tty) && tty.discard_input()
         };
         if !isolated {
             self.begin_unsafe_stop();
@@ -6694,8 +6729,21 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
 
     /// A question: the boundary ([`Terminal::prompt_boundary`]), then the question, written
     /// in full. `true` only if both held: only then may its answer be read.
+    ///
+    /// On the owner's own terminal, a question that did not reach it in full stops the
+    /// session, as a prompt that did not does: nothing is read for it, and no other reader
+    /// starts.
     fn ask(&mut self, question: impl AsRef<str>) -> bool {
-        self.prompt_boundary() && self.said(question)
+        if !self.prompt_boundary() {
+            return false;
+        }
+        if self.said(question) {
+            return true;
+        }
+        if self.owner_tty.is_some() {
+            self.begin_unsafe_stop();
+        }
+        false
     }
 
     /// Writes `text` to the owner's screen; `false` if not all of it arrived.
@@ -7281,12 +7329,20 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
             }
             Outcome::Released(released) => self.say(outcome_word(released)),
             Outcome::GrantPreview(lines) => {
+                // Only what was shown, in full, can be confirmed: every line of the terms,
+                // then the question. A preview not shown in full arms nothing, and on the
+                // owner's own terminal stops the session.
+                let mut complete = true;
                 for line in &lines {
-                    self.say(inert(line));
+                    complete &= self.said(inert(line));
                 }
-                // Only what was shown, in full, can be confirmed.
                 if let Some(spec) = self.previewing.take() {
-                    if self.ask("Type yes to grant exactly this, anything else to cancel:") {
+                    if !complete {
+                        if self.owner_tty.is_some() {
+                            self.begin_unsafe_stop();
+                        }
+                    } else if self.ask("Type yes to grant exactly this, anything else to cancel:")
+                    {
                         self.waiting = Some(Waiting::GrantConfirm(spec));
                     }
                 }
@@ -10195,6 +10251,82 @@ mod tests {
             next_soon(&mut terminal).await.is_none(),
             "held was before that prompt"
         );
+    }
+
+    /// #271: a follow-up question that does not reach the terminal in full (here, quit's
+    /// question with a reply waiting) stops the session; nothing is read for it.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_question_not_shown_in_full_stops_the_session() {
+        let (mut terminal, _tty, mut master, screen) = console_on_pty();
+        assert!(next_soon(&mut terminal).await.is_none());
+        *screen.refuse.lock().unwrap() = Some("or quit anyway?");
+        master.write_all(b"quit\r").unwrap();
+        assert!(matches!(
+            next_soon(&mut terminal).await,
+            Some(Some(Command::Summary))
+        ));
+        terminal.answer(Outcome::Summary(vec![summary("req-1")]));
+        assert!(terminal.waiting.is_none(), "nothing waits for an answer");
+        master.write_all(b"y\n").unwrap();
+        stops_unsafely(&mut terminal, vec![summary("req-1")]).await;
+        assert!(terminal.tty_read.is_none(), "no reader started");
+        assert!(screen.text().contains(TTY_UNSAFE), "{}", screen.text());
+    }
+
+    /// #271: a grant's terms that do not reach the terminal in full arm nothing: a `y` (or
+    /// `yes`) typed after makes no grant, and the session stops.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_grant_preview_not_shown_in_full_grants_nothing() {
+        let (mut terminal, _tty, mut master, screen) = console_on_pty();
+        assert!(next_soon(&mut terminal).await.is_none());
+        terminal.previewing = Some(GrantSpec {
+            peer: "pairing-0001".into(),
+            templates: vec!["status".into()],
+            purpose: "synthetic purpose".into(),
+            max_asks: 1,
+            minutes: 5,
+        });
+        *screen.refuse.lock().unwrap() = Some("second synthetic term");
+        terminal.answer(Outcome::GrantPreview(vec![
+            "first synthetic term".into(),
+            "second synthetic term".into(),
+            "third synthetic term".into(),
+        ]));
+        assert!(!matches!(terminal.waiting, Some(Waiting::GrantConfirm(_))));
+        assert!(!screen.text().contains("Type yes"), "{}", screen.text());
+        master.write_all(b"yes\n").unwrap();
+        stops_unsafely(&mut terminal, Vec::new()).await;
+    }
+
+    /// #271: a reader of the terminal that is still live when its time to end is up is a
+    /// failure: the session stops rather than show the next question.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_reader_that_does_not_retire_stops_the_session() {
+        let (mut terminal, tty, _master, screen) = console_on_pty();
+        assert!(next_soon(&mut terminal).await.is_none());
+        assert!(terminal.tty_read.is_some(), "a reader under way");
+        tty.fail(FAIL_RETIRE);
+        terminal.quit_or_ask(&[summary("req-1")]);
+        assert!(terminal.waiting.is_none());
+        assert!(
+            !screen.text().contains("or quit anyway?"),
+            "{}",
+            screen.text()
+        );
+        assert!(screen.text().contains(TTY_UNSAFE), "{}", screen.text());
+        assert!(matches!(
+            next_soon(&mut terminal).await,
+            Some(Some(Command::Summary))
+        ));
+        terminal.answer(Outcome::Summary(Vec::new()));
+        assert!(matches!(
+            next_soon(&mut terminal).await,
+            Some(Some(Command::Stop))
+        ));
+        tty.fail(0);
     }
 
     /// #271: a window below 20 columns or 3 rows is not drawn in: lines in line mode.
