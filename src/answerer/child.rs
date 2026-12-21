@@ -454,7 +454,8 @@ pub(super) type GoneCheck = Box<dyn FnMut() -> bool + Send>;
 /// else must be gone with it: held, killed, to be reaped later.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 struct Held {
-    child: std::process::Child,
+    /// `None` for a leftover held without a process of its own ([`hold_leftover`]).
+    child: Option<std::process::Child>,
     also: Option<GoneCheck>,
 }
 
@@ -470,7 +471,21 @@ fn held() -> std::sync::MutexGuard<'static, Vec<Held>> {
 /// anyone else's), until it and `also` are confirmed gone ([`reap_held`]).
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) fn hold(child: std::process::Child, also: Option<GoneCheck>) {
-    held().push(Held { child, also });
+    held().push(Held {
+        child: Some(child),
+        also,
+    });
+}
+
+/// Holds what a question left that is not a process (on macOS, the tests' scratch folder
+/// not confirmed removed) until `gone` confirms it gone ([`reap_held`]); later questions
+/// are refused until then.
+#[cfg(target_os = "macos")]
+pub(super) fn hold_leftover(gone: GoneCheck) {
+    held().push(Held {
+        child: None,
+        also: Some(gone),
+    });
 }
 
 /// Checks, without waiting, what was held: what else must be gone first, then the process
@@ -481,9 +496,12 @@ pub(super) fn reap_held() -> bool {
     let mut held = held();
     held.retain_mut(|h| {
         let gone = h.also.as_mut().is_none_or(|also| also());
-        let reaped = gone && matches!(h.child.try_wait(), Ok(Some(_)));
+        let Some(child) = h.child.as_mut() else {
+            return !gone;
+        };
+        let reaped = gone && matches!(child.try_wait(), Ok(Some(_)));
         if !reaped {
-            let _ = h.child.kill();
+            let _ = child.kill();
         }
         !reaped
     });

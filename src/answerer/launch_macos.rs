@@ -12,13 +12,15 @@
 //! the inbox reaps it, neither its process number nor its group can be anyone else's, so
 //! every signal is sent before the reap, and a process not confirmed gone is held unreaped
 //! ([`hold`]) and no later question starts ([`Unavailable::CleanupPending`]).
+//!
+//! Before anything starts, the program to start must be this running program
+//! ([`Unavailable::ProgramNotSelf`]).
 
 use std::ffi::CStr;
 #[cfg(feature = "test-support")]
 use std::fs::Permissions;
 use std::io;
 use std::os::fd::AsRawFd;
-#[cfg(feature = "test-support")]
 use std::os::unix::ffi::OsStrExt;
 #[cfg(feature = "test-support")]
 use std::os::unix::fs::DirBuilderExt;
@@ -33,7 +35,8 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use super::child::{
-    await_ready, hold, reap_held, wait_for, Boundary, GoneCheck, Run, ANSWERER_ARG, REAP,
+    await_ready, hold, hold_leftover, reap_held, wait_for, Boundary, GoneCheck, Run, ANSWERER_ARG,
+    REAP,
 };
 use super::probe::Probes;
 use super::serve::{serve, ModelRoute};
@@ -134,7 +137,7 @@ pub(super) fn ask_boxed(
         &faults,
     ) {
         // A check not confirmed gone is held, with the scratch; otherwise the scratch goes.
-        let removed = remove_scratch(scratch.take(), &faults);
+        let removed = dispose_scratch(scratch.take(), &faults);
         return Run {
             pid: held,
             torn_down: held.is_none() && removed,
@@ -142,11 +145,11 @@ pub(super) fn ask_boxed(
         };
     }
     let Ok((mut ours, theirs)) = UnixStream::pair() else {
-        let removed = remove_scratch(scratch.take(), &faults);
+        let removed = dispose_scratch(scratch.take(), &faults);
         return ended(Ended::StartFailed, removed);
     };
     let Ok(probes) = Probes::make(profile) else {
-        let removed = remove_scratch(scratch.take(), &faults);
+        let removed = dispose_scratch(scratch.take(), &faults);
         return ended(Ended::StartFailed, removed);
     };
     let socket = theirs.as_raw_fd();
@@ -163,7 +166,7 @@ pub(super) fn ask_boxed(
     command.args(&profile.test.answerer_args);
     // Exactly the socket crosses exec.
     let Ok(boundary) = Boundary::new(Some(socket), None) else {
-        let removed = probes.remove() & remove_scratch(scratch.take(), &faults);
+        let removed = probes.remove() & dispose_scratch(scratch.take(), &faults);
         return ended(Ended::StartFailed, removed);
     };
     #[cfg(feature = "test-support")]
@@ -174,7 +177,7 @@ pub(super) fn ask_boxed(
     let child = match spawned {
         Ok(child) => child,
         Err(_) => {
-            let removed = probes.remove() & remove_scratch(scratch.take(), &faults);
+            let removed = probes.remove() & dispose_scratch(scratch.take(), &faults);
             return ended(Ended::StartFailed, removed);
         }
     };
@@ -197,20 +200,33 @@ pub(super) fn ask_boxed(
             Ok(None) => Outcome::Ended(Ended::ReadyMalformed),
             Ok(Some(report)) => match probes.judge(&report) {
                 Some(not) => Outcome::BoxNotHolding(not),
-                // Admission: the question is sent only while the watch holds, and every
-                // model call is made only while it still does.
-                None if !watch.healthy() => Outcome::Ended(Ended::WatchLost),
+                // Admission: the question is sent only while the watch holds (no reading
+                // failed, the limit not passed), and every model call is made only while
+                // it still does.
                 None => {
-                    let mut admitted = || watch.healthy() && still_admitted();
-                    serve(
-                        &mut ours,
-                        question,
-                        snapshot,
-                        route,
-                        &mut admitted,
-                        bounds,
-                        deadline,
-                    )
+                    test_breach(profile, watch, BreachPoint::BeforeQuestion);
+                    match watch.ended() {
+                        Some(why) => Outcome::Ended(why),
+                        None => {
+                            let mut admitted = || {
+                                test_breach(profile, watch, BreachPoint::BeforeModelCall);
+                                watch.healthy() && still_admitted()
+                            };
+                            let served = serve(
+                                &mut ours,
+                                question,
+                                snapshot,
+                                route,
+                                &mut admitted,
+                                bounds,
+                                deadline,
+                            );
+                            if matches!(served, Outcome::Answer(_)) {
+                                test_breach(profile, watch, BreachPoint::AfterAnswer);
+                            }
+                            served
+                        }
+                    }
                 }
             },
         },
@@ -224,17 +240,24 @@ pub(super) fn ask_boxed(
     let status = end_group(child, Instant::now() + TEARDOWN, &mut scratch, &faults);
     // The scratch is removed only once the group is confirmed gone; otherwise it went
     // with the held process, to be removed when that is.
-    let scratch_removed = status.is_some() && remove_scratch(scratch.take(), &faults);
+    let scratch_removed = status.is_some() && dispose_scratch(scratch.take(), &faults);
     let probes_removed = probes.remove();
     let torn_down = status.is_some() && scratch_removed && probes_removed;
-    // The final gate: no candidate unless the watch ended healthy and teardown is
-    // confirmed.
-    let outcome = match outcome {
-        Outcome::BoxNotHolding(not) => Outcome::BoxNotHolding(not),
-        Outcome::Ended(Ended::WatchUnstarted) => Outcome::Ended(Ended::WatchUnstarted),
-        _ if watched != Some(true) => Outcome::Ended(Ended::WatchLost),
-        Outcome::Answer(_) if !torn_down => Outcome::Ended(Ended::TeardownUnconfirmed),
-        other => other,
+    // The final gate: no candidate unless the watch ended normally (no breach of the
+    // limit seen, no reading failed) and teardown is confirmed. A breach seen at any time
+    // ends the question as a resource cutoff, even with an answer already received and
+    // its teardown confirmed.
+    let outcome = match (outcome, watched) {
+        (Outcome::BoxNotHolding(not), _) => Outcome::BoxNotHolding(not),
+        (Outcome::Ended(Ended::WatchUnstarted), _) | (_, None) => {
+            Outcome::Ended(Ended::WatchUnstarted)
+        }
+        (_, Some(WatchEnd::Cutoff)) => Outcome::Ended(Ended::ResourceCutoff),
+        (_, Some(WatchEnd::Lost)) => Outcome::Ended(Ended::WatchLost),
+        (Outcome::Answer(_), Some(WatchEnd::Normal)) if !torn_down => {
+            Outcome::Ended(Ended::TeardownUnconfirmed)
+        }
+        (other, Some(WatchEnd::Normal)) => other,
     };
     Run {
         outcome,
@@ -271,7 +294,44 @@ fn supported(profile: &Profile) -> Result<PathBuf, Unavailable> {
     if !executable {
         return Err(Unavailable::Program);
     }
+    #[cfg(feature = "test-support")]
+    let trusted = profile.test.trust_program;
+    #[cfg(not(feature = "test-support"))]
+    let trusted = false;
+    if !trusted && !is_self(&program) {
+        return Err(Unavailable::ProgramNotSelf);
+    }
     Ok(program)
+}
+
+/// `program` (canonical) is the running program: the path the kernel gives for this
+/// process's program (`proc_pidpath`), resolved, is `program`, and both name the same file
+/// (device and inode, by `stat` of each).
+fn is_self(program: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Some(running) = running_program() else {
+        return false;
+    };
+    let Ok(me) = std::fs::canonicalize(&running) else {
+        return false;
+    };
+    let (Ok(running), Ok(named)) = (std::fs::metadata(&running), std::fs::metadata(program)) else {
+        return false;
+    };
+    me == program && running.dev() == named.dev() && running.ino() == named.ino()
+}
+
+/// The path of this process's program, as the kernel gives it (`proc_pidpath`).
+fn running_program() -> Option<PathBuf> {
+    let mut buf = [0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+    // SAFETY: `buf` has `buf.len()` writable bytes; getpid cannot fail.
+    let n =
+        unsafe { libc::proc_pidpath(libc::getpid(), buf.as_mut_ptr().cast(), buf.len() as u32) };
+    if n <= 0 {
+        return None;
+    }
+    let bytes = buf.get(..n as usize)?;
+    Some(PathBuf::from(std::ffi::OsStr::from_bytes(bytes)))
 }
 
 /// A text setting of the kernel, such as `kern.osproductversion`.
@@ -460,12 +520,52 @@ impl Faults {
     }
 }
 
+/// Where the launcher lets a test mark a breach of the memory limit
+/// ([`super::TestHooks::breach_at`]).
+#[derive(Clone, Copy)]
+enum BreachPoint {
+    BeforeQuestion,
+    BeforeModelCall,
+    AfterAnswer,
+}
+
+/// In the test-support build, when the test chose this point: the watch sees a breach
+/// here, as a reading past the limit would ([`Watch::cut_off`]). Nothing in a normal
+/// build.
+fn test_breach(profile: &Profile, watch: &Watch, here: BreachPoint) {
+    #[cfg(feature = "test-support")]
+    {
+        use super::BreachAt;
+        let chosen = matches!(
+            (profile.test.breach_at, here),
+            (Some(BreachAt::BeforeQuestion), BreachPoint::BeforeQuestion)
+                | (
+                    Some(BreachAt::BeforeModelCall),
+                    BreachPoint::BeforeModelCall
+                )
+                | (Some(BreachAt::AfterAnswer), BreachPoint::AfterAnswer)
+        );
+        if chosen {
+            watch.cut_off();
+        }
+    }
+    #[cfg(not(feature = "test-support"))]
+    {
+        let _ = (profile, watch, here);
+    }
+}
+
 // ---------------------------------------------------------------------------------------
 // The scratch folder (the tests' acts only)
 
 /// A scratch folder for the tests' acts: the test-support build makes one under the work
-/// folder (mode 0700) when a test asks ([`super::TestHooks::scratch`]); a normal build
-/// never makes one, and its answerer can write nothing.
+/// folder (mode 0700) when a test asks ([`super::TestHooks::scratch`]). A production
+/// (normal) build never makes one: its answerer has no writable scratch and can write
+/// nothing, so it never has a scratch to remove.
+///
+/// A scratch is removed only once every process that could write there is confirmed
+/// gone, and it is kept, with the admission of later questions held
+/// ([`Unavailable::CleanupPending`]), until its absence is confirmed ([`dispose_scratch`]).
 #[cfg_attr(not(feature = "test-support"), allow(dead_code))]
 struct Scratch(PathBuf);
 
@@ -487,9 +587,10 @@ impl Scratch {
 
     /// Removes the folder and what is in it, within a bound: at most
     /// [`SCRATCH_MAX_ENTRIES`] entries, [`SCRATCH_MAX_DEPTH`] folders deep, never following
-    /// a link. Called only once every process that could write there is confirmed gone.
-    /// Whether the folder is confirmed gone: only `NotFound` says so.
-    fn remove(self, faults: &Faults) -> bool {
+    /// a link. Called only once every process that could write there is confirmed gone,
+    /// and again until it is confirmed gone. Whether the folder is confirmed gone: only
+    /// `NotFound` says so.
+    fn remove(&self, faults: &Faults) -> bool {
         if faults.on(Fault::ScratchRemoval) {
             return false;
         }
@@ -502,8 +603,20 @@ impl Scratch {
     }
 }
 
-fn remove_scratch(scratch: Option<Scratch>, faults: &Faults) -> bool {
-    scratch.is_none_or(|s| s.remove(faults))
+/// Removes the scratch, if there is one, once every process that could write there is
+/// confirmed gone; whether it is confirmed gone now. One not confirmed gone is kept and
+/// held ([`hold_leftover`]): later questions are refused ([`Unavailable::CleanupPending`])
+/// until a later removal confirms its absence.
+fn dispose_scratch(scratch: Option<Scratch>, faults: &Faults) -> bool {
+    let Some(scratch) = scratch else {
+        return true;
+    };
+    if scratch.remove(faults) {
+        return true;
+    }
+    let faults = faults.clone();
+    hold_leftover(Box::new(move || scratch.remove(&faults)));
+    false
 }
 
 /// Removes `path` and what is beneath it, never following a link: its flags are cleared
@@ -536,10 +649,22 @@ fn remove_tree(path: &Path, depth: usize, budget: &mut usize) -> io::Result<()> 
 // The answerer's memory
 
 const WATCHING: u8 = 0;
-/// The answerer passed the limit and was killed: the watch did its work.
+/// The answerer passed the limit and was killed: a resource cutoff. Terminal: no question
+/// or model call is admitted after it, and no candidate is kept.
 const EXCEEDED: u8 = 1;
 /// A reading failed while the answerer ran: it was killed, and the watch failed.
 const LOST: u8 = 2;
+
+/// How the watch ended ([`Watch::stop`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WatchEnd {
+    /// No breach seen and no reading failed: the answerer ran, or ended, within the limit.
+    Normal,
+    /// A reading failed while the answerer ran, or the watch thread failed.
+    Lost,
+    /// A reading passed the limit: the answerer was cut off.
+    Cutoff,
+}
 
 /// The memory limit on macOS: a thread of the inbox reads the answerer's physical
 /// footprint every [`WATCH_EVERY`] (the sampling window) and kills its group past the
@@ -550,8 +675,12 @@ const LOST: u8 = 2;
 /// sent ([`Ended::WatchUnstarted`]). A reading that fails while the answerer runs (one that
 /// did not end by itself within [`WATCH_SETTLE`]) kills it and marks the watch lost, as
 /// does a watch thread that cannot be joined; no candidate comes from a question whose
-/// watch did not end healthy ([`Ended::WatchLost`]).
+/// watch did not end healthy ([`Ended::WatchLost`]). A reading past the limit kills it
+/// and is terminal too: no question or model call is admitted after it, and no candidate
+/// is kept, even one already received ([`Ended::ResourceCutoff`]).
 struct Watch {
+    #[cfg_attr(not(feature = "test-support"), allow(dead_code))]
+    pid: libc::pid_t,
     state: Arc<AtomicU8>,
     stop: Arc<AtomicBool>,
     thread: JoinHandle<()>,
@@ -571,8 +700,7 @@ impl Watch {
         };
         let state = Arc::new(AtomicU8::new(WATCHING));
         if first > limit {
-            kill_now(pid);
-            state.store(EXCEEDED, Ordering::Release);
+            mark(&state, EXCEEDED, pid);
         }
         let stop = Arc::new(AtomicBool::new(false));
         let (stopped, marked, faults) = (stop.clone(), state.clone(), faults.clone());
@@ -582,39 +710,63 @@ impl Watch {
                 while !stopped.load(Ordering::Acquire) && marked.load(Ordering::Acquire) == WATCHING
                 {
                     match reading(pid, &faults) {
-                        Some(bytes) if bytes > limit => {
-                            kill_now(pid);
-                            marked.store(EXCEEDED, Ordering::Release);
-                        }
+                        Some(bytes) if bytes > limit => mark(&marked, EXCEEDED, pid),
                         Some(_) => std::thread::sleep(WATCH_EVERY),
                         // Nothing left to watch: it ended by itself.
                         None if ended_unreaped(pid, Instant::now() + WATCH_SETTLE) => return,
-                        None => {
-                            kill_now(pid);
-                            marked.store(LOST, Ordering::Release);
-                        }
+                        None => mark(&marked, LOST, pid),
                     }
                 }
             })
             .ok()?;
         Some(Watch {
+            pid,
             state,
             stop,
             thread,
         })
     }
 
-    /// No reading has failed so far.
+    /// No reading has failed and the limit has not been passed, so far.
     fn healthy(&self) -> bool {
-        self.state.load(Ordering::Acquire) != LOST
+        self.ended().is_none()
     }
 
-    /// Stops the watch; returns once it can no longer signal anything. Whether it ended
-    /// healthy: no reading failed, and the thread was joined.
-    fn stop(self) -> bool {
-        self.stop.store(true, Ordering::Release);
-        self.thread.join().is_ok() && self.state.load(Ordering::Acquire) != LOST
+    /// Why the question must end because of the watch so far: a breach of the limit seen
+    /// ([`Ended::ResourceCutoff`]) or a reading failed ([`Ended::WatchLost`]).
+    fn ended(&self) -> Option<Ended> {
+        match self.state.load(Ordering::Acquire) {
+            WATCHING => None,
+            EXCEEDED => Some(Ended::ResourceCutoff),
+            _ => Some(Ended::WatchLost),
+        }
     }
+
+    /// The tests' breach ([`test_breach`]): what a reading past the limit does.
+    #[cfg(feature = "test-support")]
+    fn cut_off(&self) {
+        mark(&self.state, EXCEEDED, self.pid);
+    }
+
+    /// Stops the watch; returns once it can no longer signal anything. How it ended: a
+    /// breach seen is a cutoff, whatever else happened; a failed reading, or a thread that
+    /// could not be joined, is a lost watch.
+    fn stop(self) -> WatchEnd {
+        self.stop.store(true, Ordering::Release);
+        let joined = self.thread.join().is_ok();
+        match self.state.load(Ordering::Acquire) {
+            EXCEEDED => WatchEnd::Cutoff,
+            WATCHING if joined => WatchEnd::Normal,
+            _ => WatchEnd::Lost,
+        }
+    }
+}
+
+/// Marks the watch's end (`EXCEEDED` or `LOST`), then kills the answerer's group: marked
+/// first, so admission refuses from no later than the kill. The first mark stands.
+fn mark(state: &AtomicU8, why: u8, pid: libc::pid_t) {
+    let _ = state.compare_exchange(WATCHING, why, Ordering::AcqRel, Ordering::Acquire);
+    kill_now(pid);
 }
 
 /// SIGKILL to the answerer's group, from the watch. The answerer is reaped only after the
@@ -744,13 +896,18 @@ fn end_group(
 }
 
 /// What a held process's group must be before it is released: killed again, and gone
-/// (within [`HELD_CHECK`]); only then is its scratch removed.
+/// (within [`HELD_CHECK`]); only then is its scratch removed, and the process is released
+/// only once the scratch's absence is confirmed. Until then the scratch is kept, and its
+/// removal tried again at each check.
 fn held_check(pid: libc::pid_t, mut scratch: Option<Scratch>, faults: Faults) -> GoneCheck {
     Box::new(move || {
         if !(kill_group(pid, &faults) && group_gone(pid, Instant::now() + HELD_CHECK, &faults)) {
             return false;
         }
-        let _ = remove_scratch(scratch.take(), &faults);
+        if scratch.as_ref().is_some_and(|s| !s.remove(&faults)) {
+            return false;
+        }
+        scratch = None;
         true
     })
 }

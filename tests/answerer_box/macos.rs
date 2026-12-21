@@ -21,8 +21,8 @@ use std::time::{Duration, Instant};
 
 use agent_inbox::answerer::snapshot::{manifest_bytes, manifest_digest, ManifestEntry};
 use agent_inbox::answerer::{
-    ask, BoundaryStep, Bounds, Ended, Faults, ModelFailure, ModelRequest, ModelRoute, NotHolding,
-    Outcome, Probe, Profile, Run, Snapshot, Unavailable,
+    ask, BoundaryStep, Bounds, BreachAt, Ended, Faults, ModelFailure, ModelRequest, ModelRoute,
+    NotHolding, Outcome, Probe, Profile, Run, Snapshot, Unavailable,
 };
 use sha2::{Digest, Sha256};
 
@@ -115,7 +115,10 @@ fn profile(name: &str) -> Profile {
     std::fs::create_dir_all(&work).unwrap();
     // The launcher refuses a work folder that is not private.
     chmod(&work, 0o700);
-    Profile::new(PathBuf::from(PROGRAM), work)
+    let mut p = Profile::new(PathBuf::from(PROGRAM), work);
+    // This test program starts the real agent-inbox, which is not itself.
+    p.test.trust_program = true;
+    p
 }
 
 /// `p`, with a scratch folder for its acts (the test-support build only: a normal build's
@@ -727,6 +730,24 @@ fn a_profile_seatbelt_refuses_stops_the_box_before_any_question() {
 }
 
 #[test]
+fn a_program_that_is_not_this_one_is_refused() {
+    let _one = one_at_a_time();
+    // The real agent-inbox, but not the running program (this test is): refused, with
+    // nothing started.
+    let mut p = profile("not-self");
+    p.test.trust_program = false;
+    let asked = run(&p);
+    assert_eq!(
+        asked.run.outcome,
+        Outcome::BoxUnavailable {
+            why: Unavailable::ProgramNotSelf
+        }
+    );
+    assert_eq!(asked.run.pid, None);
+    assert!(asked.calls.is_empty());
+}
+
+#[test]
 fn a_program_that_cannot_be_resolved_is_refused() {
     let _one = one_at_a_time();
     let mut p = profile("no-program");
@@ -752,7 +773,7 @@ fn an_answerer_past_the_memory_limit_is_stopped_at_a_10ms_sampled_reading() {
     let mut p = acting("touch", &["touch:512"]);
     p.limits.memory = 256 * 1024 * 1024;
     let asked = run(&p);
-    assert_eq!(asked.run.outcome, Outcome::Ended(Ended::Closed));
+    assert_eq!(asked.run.outcome, Outcome::Ended(Ended::ResourceCutoff));
     assert_eq!(signal(&asked.run), Some(libc::SIGKILL));
     // The control: with a limit above what it uses, the same act gets its memory.
     p.limits.memory = 2 << 30;
@@ -850,6 +871,37 @@ fn a_memory_watch_lost_mid_question_kills_the_answerer_and_keeps_no_candidate() 
     assert_eq!(asked.run.outcome, Outcome::Ended(Ended::WatchLost));
     assert_eq!(asked.calls.len(), 1, "no model call after the failure");
     assert_eq!(signal(&asked.run), Some(libc::SIGKILL));
+}
+
+/// A breach of the memory limit, seen at a fixed point of the question (a test hook, not
+/// timing), is terminal: the answerer is killed, nothing more is admitted, and no candidate
+/// is kept, even an answer already received with its teardown confirmed.
+#[test]
+fn a_memory_breach_is_terminal_at_every_gate() {
+    require_box();
+    let _one = one_at_a_time();
+    for (at, calls) in [
+        // The question is not sent: no model call.
+        (BreachAt::BeforeQuestion, 0),
+        // The first model call is refused.
+        (BreachAt::BeforeModelCall, 0),
+        // The answer frame was received and the model consulted; the final gate drops it.
+        (BreachAt::AfterAnswer, 1),
+    ] {
+        let mut p = profile("breach");
+        p.test.breach_at = Some(at);
+        let asked = run(&p);
+        assert_eq!(
+            asked.run.outcome,
+            Outcome::Ended(Ended::ResourceCutoff),
+            "{at:?}"
+        );
+        assert_eq!(asked.calls.len(), calls, "{at:?}");
+        // Torn down and confirmed (run checks), yet no candidate.
+        assert!(asked.run.torn_down, "{at:?}");
+    }
+    assert_eq!(Ended::ResourceCutoff.code(), "resource-cutoff");
+    assert_ne!(Ended::ResourceCutoff, Ended::WatchLost);
 }
 
 // ---------------------------------------------------------------------------------------
@@ -958,14 +1010,23 @@ fn a_scratch_not_confirmed_removed_keeps_no_candidate() {
     // The answerer itself was confirmed gone and reaped.
     assert_eq!(exit_code(&asked.run), Some(0));
     assert!(answerers().is_empty());
-    Faults::set(&p.test.faults.scratch_removal, false);
-    // Nothing is held: the next question runs.
-    let asked = run(&profile("scratch-stays-next"));
-    assert!(
-        matches!(asked.run.outcome, Outcome::Answer(_)),
-        "{:?}",
-        asked.run.outcome
-    );
+    let scratches = || {
+        std::fs::read_dir(&p.work)
+            .unwrap()
+            .filter(|e| {
+                e.as_ref()
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("scratch-")
+            })
+            .count()
+    };
+    // The scratch is kept, and the next question refused, while its removal fails; once
+    // the fault clears, its absence is confirmed and the next question runs.
+    assert_eq!(scratches(), 1);
+    held_then_released("scratch", &p, |f| &f.scratch_removal);
+    assert_eq!(scratches(), 0);
 }
 
 #[test]

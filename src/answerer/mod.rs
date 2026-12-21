@@ -169,6 +169,10 @@ pub enum Ended {
     /// macOS: a reading of the memory watch failed while the answerer ran, or the watch
     /// itself failed: the answerer was killed and any candidate discarded.
     WatchLost,
+    /// macOS: the memory watch saw the answerer past the memory limit: it was killed, no
+    /// question or model call was admitted after that, and any candidate was discarded,
+    /// even one already received and with its teardown confirmed.
+    ResourceCutoff,
 }
 
 impl Ended {
@@ -203,6 +207,7 @@ impl Ended {
             Ended::TeardownUnconfirmed => "teardown-unconfirmed",
             Ended::WatchUnstarted => "watch-unstarted",
             Ended::WatchLost => "watch-lost",
+            Ended::ResourceCutoff => "resource-cutoff",
         }
     }
 }
@@ -490,6 +495,25 @@ pub struct TestHooks {
     /// macOS: failures to simulate in the memory watch and the teardown, switched on and
     /// off while questions run.
     pub faults: std::sync::Arc<Faults>,
+    /// macOS: the memory watch is made to see a breach of the limit at this point of the
+    /// question, as a reading past it would (the answerer's group is killed), so the
+    /// launcher's gates can be tested in a fixed order rather than by timing.
+    pub breach_at: Option<BreachAt>,
+}
+
+/// Where a test marks a breach of the memory limit ([`TestHooks::breach_at`]). Only in
+/// builds with the `test-support` feature.
+#[cfg(feature = "test-support")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BreachAt {
+    /// Once the answerer has reported ready and its probes were judged, before the
+    /// question is admitted: the question is not sent.
+    BeforeQuestion,
+    /// Before the first model call's admission: the call is not made.
+    BeforeModelCall,
+    /// Once the answerer's answer frame has been received, before the watch is stopped
+    /// and the final gate.
+    AfterAnswer,
 }
 
 /// Failures the macOS tests switch on (shared by every clone of a [`Profile`], and by
