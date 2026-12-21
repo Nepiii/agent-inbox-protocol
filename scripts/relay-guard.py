@@ -22,6 +22,9 @@ and the relay, on loopback only, and is the one way registration reaches the rel
   is gone and a new, healthy one runs. Nothing is retried or replayed.
 - Missing expected state is closed, not fresh: without <state>/initialized (written by install)
   registration is refused.
+- Registration is fenced until activated: without <state>/activated, written only by
+  `own-relay.py registration-activate` once its readiness checks pass, every POST register is
+  refused. Recovery never activates.
 
 It logs one line per request: method, route, status, milliseconds; never the query, headers or
 body. Standard library only. Usage (by its systemd unit):
@@ -54,6 +57,8 @@ MAX_RESPONSE = 64 * 1024        # a registration answer is small; more is not a 
 EXCHANGE_SECONDS = 250.0        # above the relay's own request_timeout (240 s): it settles first
 WAIT_SECONDS = 10.0             # for the boundary
 MAX_WAITING = 8                 # admission: more are refused at once
+MAX_WORKERS = 32                # connections served at once; more are refused before any read
+READ_SECONDS = 10.0             # to receive a whole request (headers and body)
 PASS_REQUEST = ("content-type", "authorization", "user-agent", "x-forwarded-for", "accept", "host")
 PASS_RESPONSE = ("content-type", "retry-after")
 
@@ -120,7 +125,7 @@ class Guard:
         self.admission = threading.BoundedSemaphore(max_waiting)
         self.log = log or (lambda line: print(line, file=sys.stderr, flush=True))
         self.paths = {name: os.path.join(state, name)
-                      for name in ("initialized", "inflight", "quarantine", "boundary.lock")}
+                      for name in ("initialized", "activated", "inflight", "quarantine", "boundary.lock")}
         self.startup()
 
     # ---------------------------------------------------------------- state
@@ -152,6 +157,8 @@ class Guard:
         try:
             if not os.path.isfile(self.paths["initialized"]):
                 return "not initialized"
+            if not os.path.isfile(self.paths["activated"]):
+                return "not activated"
             for name in ("quarantine", "inflight"):
                 if os.path.lexists(self.paths[name]):
                     return name
@@ -218,38 +225,50 @@ class Guard:
         return status, rheaders, rbody
 
     def forward(self, method, target, headers, body):
-        """Send to the relay and read its whole answer within the absolute bound."""
-        deadline = time.monotonic() + self.exchange_seconds
+        """Send to the relay and read its whole answer, within an absolute wall-clock bound
+        enforced from outside the exchange: at the deadline its socket is shut and the exchange
+        counts as unknown. Only an answer whose end is defined (Content-Length, or chunked to
+        its last chunk) and of bounded size is definitive."""
+        box: dict = {}
+        conn = http.client.HTTPConnection(*self.backend, timeout=self.exchange_seconds)
 
-        def left() -> float:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise TimeoutError("exchange bound")
-            return remaining
+        def run():
+            try:
+                conn.request(method, target, body=body, headers=headers)
+                resp = conn.getresponse()
+                if resp.length is None and not resp.chunked:
+                    raise ValueError("an answer whose end is not defined")
+                chunks, size = [], 0
+                while True:
+                    chunk = resp.read1(16384)
+                    if not chunk:
+                        break
+                    size += len(chunk)
+                    if size > MAX_RESPONSE:
+                        raise ValueError("oversized answer")
+                    chunks.append(chunk)
+                if resp.length:
+                    raise ValueError("incomplete answer")
+                out = {k: v for k, v in resp.getheaders() if k.lower() in PASS_RESPONSE}
+                box["result"] = (resp.status, out, b"".join(chunks))
+            except BaseException as e:  # noqa: BLE001: reported to the caller below
+                box["error"] = e
 
-        conn = http.client.HTTPConnection(*self.backend, timeout=left())
-        try:
-            conn.request(method, target, body=body, headers=headers)
-            conn.sock.settimeout(left())
-            resp = conn.getresponse()
-            chunks, size = [], 0
-            while True:
-                conn.sock.settimeout(left())
-                chunk = resp.read1(16384)
-                if not chunk:
-                    break
-                size += len(chunk)
-                if size > MAX_RESPONSE:
-                    raise ValueError("oversized answer")
-                chunks.append(chunk)
-            # http.client raises IncompleteRead on a body cut short (length or chunked); a
-            # declared length still unread is incomplete too.
-            if resp.length:
-                raise ValueError("incomplete answer")
-            out = {k: v for k, v in resp.getheaders() if k.lower() in PASS_RESPONSE}
-            return resp.status, out, b"".join(chunks)
-        finally:
+        worker = threading.Thread(target=run, daemon=True)
+        worker.start()
+        worker.join(self.exchange_seconds)
+        if worker.is_alive():
+            try:
+                if conn.sock is not None:
+                    conn.sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
             conn.close()
+            raise TimeoutError("exchange bound")
+        conn.close()
+        if "error" in box:
+            raise box["error"]
+        return box["result"]
 
     def passthrough(self, method, target, headers):
         """A read-only GET: forwarded without the boundary, still bounded."""
@@ -324,6 +343,7 @@ def make_handler(guard: Guard):
             if kind[0] == "get":
                 if self.headers.get("Content-Length", "0") != "0":
                     return refused()
+                self.read_done()
                 return guard.passthrough(method, self.path, headers)
             try:
                 length = int(self.headers.get("Content-Length", ""))
@@ -334,8 +354,13 @@ def make_handler(guard: Guard):
             body = self.rfile.read(length)
             if len(body) != length:
                 return refused()
+            self.read_done()
             headers["Content-Length"] = str(length)
             return guard.exchange(method, self.path, headers, body)
+
+        def read_done(self):
+            if hasattr(self.server, "request_read"):
+                self.server.request_read(self.request)
 
         def answer(self, status, headers, body):
             try:
@@ -374,6 +399,57 @@ def make_handler(guard: Guard):
     return Handler
 
 
+class BoundedServer(http.server.ThreadingHTTPServer):
+    """At most `workers` connections at once: a slot is taken before any byte is read, and a
+    connection with none free gets a short refusal. Each request must arrive whole within
+    READ_SECONDS, or its connection is shut."""
+    daemon_threads = True
+
+    def __init__(self, address, handler, workers: int = MAX_WORKERS, read_seconds: float = READ_SECONDS):
+        super().__init__(address, handler)
+        self.slots = threading.BoundedSemaphore(workers)
+        self.read_seconds = read_seconds
+
+    def process_request(self, request, client_address):
+        if not self.slots.acquire(blocking=False):
+            try:
+                request.sendall(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            except OSError:
+                pass
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self.slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        timer = threading.Timer(self.read_seconds, lambda: _shut(request))
+        self._timers = getattr(self, "_timers", {})
+        self._timers[id(request)] = timer
+        timer.start()
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            timer.cancel()
+            self._timers.pop(id(request), None)
+            self.slots.release()
+
+    def request_read(self, request) -> None:
+        """The whole request is in: its read deadline no longer applies."""
+        timer = getattr(self, "_timers", {}).get(id(request))
+        if timer:
+            timer.cancel()
+
+
+def _shut(sock) -> None:
+    try:
+        sock.shutdown(socket.SHUT_RDWR)
+    except OSError:
+        pass
+
+
 def parse_hostport(value: str) -> tuple[str, int]:
     host, _, port = value.rpartition(":")
     if host != "127.0.0.1":
@@ -390,8 +466,7 @@ def main(argv=None) -> None:
     a = p.parse_args(argv)
     listen, backend = parse_hostport(a.listen), parse_hostport(a.backend)
     guard = Guard(backend, a.state, lambda: systemd_invocation(a.unit))
-    server = http.server.ThreadingHTTPServer(listen, make_handler(guard))
-    server.daemon_threads = True
+    server = BoundedServer(listen, make_handler(guard))
     guard.log(f"guard: listening on {a.listen}, registration {guard.closed_reason() or 'open'}")
     server.serve_forever()
 

@@ -242,23 +242,26 @@ class GuardWiring(unittest.TestCase):
     def test_initialized_once_then_missing_is_closed(self):
         m = r.Manifest()
         r.init_guard_state(m)
-        self.assertEqual(r.guard_state(), "open")
+        self.assertEqual(r.guard_state(), "not activated")
         self.assertTrue(m.data["guard_initialized"])
         r.at(f"{r.GUARD}/initialized").unlink()
         r.init_guard_state(r.Manifest())
         self.assertEqual(r.guard_state(), "not initialized", "missing expected state was recreated")
 
-    def reopen(self, gone=(True, "stopped"), live=(True, "proven", "inv-2"), boundary_held=False):
-        calls = []
+    def reopen(self, gone=(True, "stopped"), live=(True, "proven", "inv-2"), boundary_held=False,
+               before=None, after=None):
+        calls, seen = [], {}
         host = FakeHost({})
         host.systemctl = lambda *a, check=True: calls.append(a) or subprocess.CompletedProcess(a, 0, "", "")
-        self.addCleanup(setattr, r, "relay_gone", r.relay_gone)
-        self.addCleanup(setattr, r, "relay_live_identity", r.relay_live_identity)
-        self.addCleanup(setattr, r, "GUARD_WAIT", r.GUARD_WAIT)
-        r.relay_gone = lambda h: gone
+        before = before or {"ActiveState": "active", "InvocationID": "inv-1", "MainPID": "10",
+                            "ControlGroup": "/system.slice/aip-relay.service"}
+        after = after or (lambda: {"ActiveState": "active", "InvocationID": live[2], "MainPID": "20"})
+        for name in ("relay_gone", "relay_live_identity", "GUARD_WAIT", "RELAY_PROOF_SECONDS", "unit_props"):
+            self.addCleanup(setattr, r, name, getattr(r, name))
+        r.relay_gone = lambda h, cg: seen.setdefault("cgroup", cg) and gone
         r.relay_live_identity = lambda h: live
+        r.unit_props = lambda h, unit: before if ("stop", "aip-relay.service") not in calls else after()
         r.GUARD_WAIT = 0.5
-        self.addCleanup(setattr, r, "RELAY_PROOF_SECONDS", r.RELAY_PROOF_SECONDS)
         r.RELAY_PROOF_SECONDS = 1
         if boundary_held:
             import fcntl
@@ -266,10 +269,12 @@ class GuardWiring(unittest.TestCase):
             fcntl.flock(fd, fcntl.LOCK_EX)
             self.addCleanup(os.close, fd)
         r.cmd_registration_reopen(host)
+        self.seen = seen
         return calls
 
     def quarantine(self):
         r.at(f"{r.GUARD}/initialized").write_text("1\n")
+        r.at(f"{r.GUARD}/activated").write_text("1\n")
         r.at(f"{r.GUARD}/quarantine").write_text('{"why": "synthetic"}\n')
 
     def test_reopen_needs_the_old_relay_gone(self):
@@ -304,11 +309,98 @@ class GuardWiring(unittest.TestCase):
             self.reopen(live=(False, "no answer", None))
         self.assertEqual(r.guard_state(), "not initialized")
         self.reopen()
-        self.assertEqual(r.guard_state(), "open")
+        self.assertEqual(r.guard_state(), "not activated", "initialized again, never activated")
+
+    def test_reopen_leaves_a_fenced_quiet_guard_alone(self):
+        r.at(f"{r.GUARD}/initialized").write_text("1\n")
+        self.assertEqual(self.reopen(), [], "no restart for a guard that is only fenced")
+
+    def test_reopen_never_activates(self):
+        r.at(f"{r.GUARD}/initialized").write_text("1\n")
+        r.at(f"{r.GUARD}/quarantine").write_text("{}\n")
+        self.assertEqual(r.guard_state(), "not activated", "the fence comes before the quarantine")
+        self.reopen()
+        self.assertFalse(r.at(f"{r.GUARD}/activated").exists())
+        self.assertEqual(r.guard_state(), "not activated")
+
+    def test_invitations_are_blocked_while_fenced_before_any_change(self):
+        r.at(f"{r.GUARD}/initialized").write_text("1\n")
+        calls = []
+        self.addCleanup(setattr, r, "AdminOp", r.AdminOp)
+        r.AdminOp = lambda host: calls.append("console") or (_ for _ in ()).throw(AssertionError("console reached"))
+        with self.assertRaisesRegex(r.Stop, "fenced.*nothing was issued"):
+            r.cmd_invite(FakeHost({}), 7)
+        self.assertEqual(calls, [])
+
+    def test_activation_is_refused_by_this_version(self):
+        r.at(f"{r.GUARD}/initialized").write_text("1\n")
+        with self.assertRaisesRegex(r.Stop, "cannot be activated.*nothing was changed"):
+            r.cmd_registration_activate(FakeHost({}))
+        self.assertFalse(r.at(f"{r.GUARD}/activated").exists())
+
+    def test_reopen_needs_the_old_control_group_known(self):
+        self.quarantine()
+        with self.assertRaisesRegex(r.Stop, "control group is unknown"):
+            self.reopen(before={"ActiveState": "active", "InvocationID": "inv-1", "MainPID": "10", "ControlGroup": ""})
+        self.assertEqual(r.guard_state(), "quarantine")
+
+    def test_reopen_needs_a_new_invocation(self):
+        self.quarantine()
+        with self.assertRaisesRegex(r.Stop, "not a new one"):
+            self.reopen(live=(True, "proven", "inv-1"))
+        r.at(f"{r.GUARD}/quarantine").write_text('{"inflight": {"invocation": "inv-0"}}\n')
+        with self.assertRaisesRegex(r.Stop, "not a new one"):
+            self.reopen(live=(True, "proven", "inv-0"))
+        self.assertEqual(r.guard_state(), "quarantine")
+
+    def test_reopen_needs_the_relay_stable_across_the_check(self):
+        self.quarantine()
+        flips = iter([{"ActiveState": "active", "InvocationID": "inv-2", "MainPID": "20"},
+                      {"ActiveState": "active", "InvocationID": "inv-3", "MainPID": "30"}] * 5)
+        with self.assertRaisesRegex(r.Stop, "changed during the check"):
+            self.reopen(after=lambda: next(flips))
+        self.assertEqual(r.guard_state(), "quarantine")
+
+    def test_reopen_checks_the_control_group_it_saw_before_the_stop(self):
+        self.quarantine()
+        self.reopen()
+        self.assertEqual(self.seen["cgroup"], "/system.slice/aip-relay.service")
 
     def test_reopen_on_an_open_guard_changes_nothing(self):
         r.at(f"{r.GUARD}/initialized").write_text("1\n")
+        r.at(f"{r.GUARD}/activated").write_text("1\n")
         self.assertEqual(self.reopen(), [])
+
+
+class RelayGone(unittest.TestCase):
+    """relay_gone reads the kernel's own record of the control group (descendants included)."""
+
+    def setUp(self):
+        import shutil
+        shutil.rmtree(r.at("/"), ignore_errors=True)
+        self.addCleanup(setattr, r, "unit_props", r.unit_props)
+        r.unit_props = lambda h, u: {"ActiveState": "inactive"}
+        self.cg = "/system.slice/aip-relay.service"
+
+    def events(self, text):
+        d = r.at(f"/sys/fs/cgroup{self.cg}")
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "cgroup.events").write_text(text)
+
+    def test_gone_or_empty_is_gone(self):
+        self.assertTrue(r.relay_gone(None, self.cg)[0])
+        self.events("populated 0\nfrozen 0\n")
+        self.assertTrue(r.relay_gone(None, self.cg)[0])
+
+    def test_anything_else_is_not(self):
+        self.events("populated 1\nfrozen 0\n")
+        self.assertFalse(r.relay_gone(None, self.cg)[0])
+        self.assertFalse(r.relay_gone(None, "?")[0], "an unknown control group")
+        self.assertFalse(r.relay_gone(None, "")[0])
+        (r.at(f"/sys/fs/cgroup{self.cg}") / "cgroup.events").unlink()
+        self.assertFalse(r.relay_gone(None, self.cg)[0], "unreadable")
+        r.unit_props = lambda h, u: {"ActiveState": "deactivating"}
+        self.assertFalse(r.relay_gone(None, "/x")[0])
 
 
 class LiveIdentity(unittest.TestCase):
@@ -325,6 +417,11 @@ class LiveIdentity(unittest.TestCase):
         r.write_file(r.MANIFEST, json.dumps({"committed": {f"{r.ETC}/Caddyfile": r.sha256_file(r.at(f"{r.ETC}/Caddyfile"))},
                                              "paths": [], "units": [], "users": []}), 0o600)
         os.symlink(str(r.at(f"{r.LIB}/caddy")), r.at("/proc/4242/exe"))
+        ticks = os.sysconf("SC_CLK_TCK")
+        boot = int(time.time()) - 1000
+        r.at("/proc/stat").write_text(f"cpu  1 2 3\nbtime {boot}\n")
+        started_ticks = int((time.time() + 5 - boot) * ticks)  # started after the files were written
+        r.at("/proc/4242/stat").write_text("4242 (caddy) S " + " ".join(["0"] * 18) + f" {started_ticks} 0 0\n")
         r.at("/proc/4242/cmdline").write_bytes(
             b"\0".join(x.encode() for x in (f"{r.LIB}/caddy", "run", "--config", f"{r.ETC}/Caddyfile",
                                              "--adapter", "caddyfile")) + b"\0")
@@ -349,6 +446,9 @@ class LiveIdentity(unittest.TestCase):
             "not valid": lambda: setattr(r, "certificate", lambda n: ("invalid", f"certificate for {n}: not valid")),
             "unreadable": lambda: os.unlink(r.at("/proc/4242/exe")),
             "inactive": lambda: setattr(r, "unit_props", lambda h, u: {"ActiveState": "inactive"}),
+            "changed after it started": lambda: r.at("/proc/4242/stat").write_text(
+                "4242 (caddy) S " + " ".join(["0"] * 18) + " 1 0 0\n"),
+            "start time unreadable": lambda: r.at("/proc/4242/stat").unlink(),
         }
         for label, spoil in cases.items():
             with self.subTest(label):
@@ -356,6 +456,42 @@ class LiveIdentity(unittest.TestCase):
                 spoil()
                 ok, why = r.front_live_identity(None, "other.example.org" if label == "another name" else "relay.example.org")
                 self.assertFalse(ok, f"{label}: {why}")
+
+
+class GuardIdentity(unittest.TestCase):
+    """The running guard is the committed program, started as its unit is written, after it last changed."""
+
+    def setUp(self):
+        import shutil
+        shutil.rmtree(r.at("/"), ignore_errors=True)
+        for d in (r.LIB, r.STATE, "/proc/5151"):
+            r.at(d).mkdir(parents=True, exist_ok=True)
+        r.at(r.GUARD_SCRIPT).write_text("# synthetic guard program\n")
+        r.write_file(r.MANIFEST, json.dumps({"committed": {r.GUARD_SCRIPT: r.sha256_file(r.at(r.GUARD_SCRIPT))},
+                                             "paths": [], "units": [], "users": []}), 0o600)
+        argv = ["/usr/bin/python3", "-I", r.GUARD_SCRIPT, "--listen", f"127.0.0.1:{r.GUARD_PORT}", "--backend",
+                f"127.0.0.1:{r.BACKEND_PORT}", "--state", r.GUARD, "--unit", "aip-relay.service"]
+        r.at("/proc/5151/cmdline").write_bytes(b"\0".join(a.encode() for a in argv) + b"\0")
+        boot = int(time.time()) - 1000
+        r.at("/proc/stat").write_text(f"btime {boot}\n")
+        ticks = int((time.time() + 5 - boot) * os.sysconf("SC_CLK_TCK"))
+        r.at("/proc/5151/stat").write_text("5151 (python3) S " + " ".join(["0"] * 18) + f" {ticks} 0\n")
+        self.addCleanup(setattr, r, "unit_props", r.unit_props)
+        r.unit_props = lambda h, unit: {"ActiveState": "active", "MainPID": "5151"}
+
+    def test_the_committed_guard(self):
+        ok, why = r.guard_live_identity(None)
+        self.assertTrue(ok, why)
+
+    def test_each_doubt_is_a_no(self):
+        for label, spoil in {
+                "another command line": lambda: r.at("/proc/5151/cmdline").write_bytes(b"python3\0x\0"),
+                "changed after start": lambda: r.at("/proc/5151/stat").write_text("5151 (p) S " + "0 " * 18 + "1 0\n"),
+                "not as committed": lambda: r.at(r.GUARD_SCRIPT).write_text("# another program\n")}.items():
+            with self.subTest(label):
+                self.setUp()
+                spoil()
+                self.assertFalse(r.guard_live_identity(None)[0], label)
 
 
 class FakeHost:

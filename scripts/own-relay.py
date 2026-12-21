@@ -873,11 +873,13 @@ def status(host: Host, quiet: bool = False) -> bool:
         got = sha256_file(at(path)) if at(path).exists() else "missing"
         check(got == digest, f"{path}: {'as committed' if got == digest else 'changed since install'}")
     gstate = guard_state()
-    check(gstate == "open", "registration guard: " + {
+    check(gstate in ("open", "not activated"), "registration guard: " + {
         "open": "open (one registration at a time)",
         "quarantine": "QUARANTINED: an exchange's outcome is unknown; run registration-reopen",
         "inflight": "an exchange is in flight (or was, when it stopped)",
         "not initialized": "its state is missing: registration stays closed; run registration-reopen",
+        "not activated": "registration fenced: protected registration is not activated (this "
+                         "version cannot activate it); invitations are blocked",
     }.get(gstate, gstate))
     mode = a["mode"]
     check(True, f"access: {mode}" + (f" ({', '.join(a['allow'])})" if mode == "restricted" else
@@ -945,13 +947,18 @@ def dir_size(p: Path) -> int:
 
 
 def guard_state() -> str:
-    """'open', 'quarantine', 'inflight' or 'not initialized': the guard's own reading."""
+    """'open', 'quarantine', 'inflight', 'not initialized' or 'not activated': the guard's own
+    reading, in the guard's own order."""
     try:
+        if not at(f"{GUARD}/initialized").is_file():
+            return "not initialized"
+        if not at(f"{GUARD}/activated").is_file():
+            return "not activated"
         if at(f"{GUARD}/quarantine").exists():
             return "quarantine"
         if at(f"{GUARD}/inflight").exists():
             return "inflight"
-        return "open" if at(f"{GUARD}/initialized").is_file() else "not initialized"
+        return "open"
     except OSError:
         return "unreadable"
 
@@ -1769,7 +1776,32 @@ def record_invites(entries: list[dict]) -> list[dict]:
     return kept
 
 
+def invitations_blocked() -> str | None:
+    """Why invitations may not be issued, or None. With the guard installed, registration is
+    fenced until activated, so an invitation could not be used: none is issued (Decision 017)."""
+    if at(GUARD).exists() and not at(f"{GUARD}/activated").is_file():
+        return ("registration is fenced until protected registration is activated "
+                "(registration-activate): nothing was issued and nothing was changed")
+    return None
+
+
+ACTIVATION_READY = False  # becomes a real check with the control for other registration-token uses
+
+
+def cmd_registration_activate(host: Host) -> None:
+    """The explicit transition to guarded registration. It needs every readiness check, among
+    them the control for registration-token uses outside registration, which this version
+    does not have: it refuses, changing nothing."""
+    with Lock():
+        if not ACTIVATION_READY:
+            raise Stop("protected registration cannot be activated by this version: a required "
+                       "control is not in it yet. Registration stays fenced; nothing was changed")
+
+
 def cmd_invite(host: Host, days: int) -> None:
+    why = invitations_blocked()
+    if why:
+        raise Stop(why)
     if not sys.stdout.isatty():
         raise Stop("invite shows the token once, on a terminal only: run it at a terminal")
     if not 1 <= days <= 30:
@@ -1861,21 +1893,25 @@ def unit_props(host: Host, unit: str) -> dict:
     return dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
 
 
-def relay_gone(host: Host) -> tuple[bool, str]:
-    """The relay's unit is inactive and its control group holds no process: the invocation
-    that may still have been working, and every worker of it, is gone."""
+def relay_gone(host: Host, cgroup: str) -> tuple[bool, str]:
+    """The relay's unit is inactive and the control group its last invocation ran in is gone or
+    holds no process at any depth (the kernel's own 'populated 0', descendants included). The
+    control group must be known from before the stop; anything unknown or unreadable is a 'no'."""
     props = unit_props(host, "aip-relay.service")
     if props.get("ActiveState") not in ("inactive", "failed"):
         return False, f"aip-relay.service is {props.get('ActiveState') or 'unreadable'}"
-    cg = props.get("ControlGroup", "")
-    if cg:
-        procs = at(f"/sys/fs/cgroup{cg}/cgroup.procs")
-        try:
-            if procs.exists() and procs.read_text().strip():
-                return False, f"processes remain in {cg}"
-        except OSError as exc:
-            return False, f"{cg} unreadable ({exc.__class__.__name__})"
-    return True, "stopped, no process left"
+    if not cgroup.startswith("/"):
+        return False, "the relay's control group was not known before the stop"
+    folder = at(f"/sys/fs/cgroup{cgroup}")
+    try:
+        if not folder.exists():
+            return True, "stopped; its control group is gone"
+        events = (folder / "cgroup.events").read_text()
+    except OSError as exc:
+        return False, f"{cgroup} unreadable ({exc.__class__.__name__})"
+    if re.search(r"^populated 0$", events, re.M):
+        return True, "stopped; no process left in its control group, descendants included"
+    return False, f"processes remain in {cgroup}"
 
 
 def relay_live_identity(host: Host) -> tuple[bool, str, str | None]:
@@ -1900,6 +1936,8 @@ def relay_live_identity(host: Host) -> tuple[bool, str, str | None]:
     committed = Manifest().data.get("committed", {}).get(f"{ETC}/relay.toml")
     if not conf.exists() or sha256_file(conf) != committed:
         return False, "relay.toml is not as committed", None
+    if not loaded_this_generation(pid, f"{ETC}/relay.toml"):
+        return False, "relay.toml changed after the relay started: not the generation it runs", None
     if re.search(r"^\s*database_migrations\s*=", conf.read_text(), re.M):
         return False, "relay.toml sets database_migrations: the database's name check may be off", None
     try:
@@ -1909,6 +1947,29 @@ def relay_live_identity(host: Host) -> tuple[bool, str, str | None]:
     if code != 200:
         return False, f"the relay does not answer ({code})", None
     return True, "the pinned relay, as committed, answering", props["InvocationID"]
+
+
+def process_started(pid: int) -> float | None:
+    """When a process started (seconds since the epoch), from the kernel's own records."""
+    try:
+        stat = at(f"/proc/{pid}/stat").read_text()
+        fields = stat[stat.rindex(")") + 2:].split()
+        ticks = int(fields[19])  # starttime, field 22 of proc(5)
+        boot = int(re.search(r"^btime (\d+)$", at("/proc/stat").read_text(), re.M).group(1))
+    except (OSError, ValueError, IndexError, AttributeError):
+        return None
+    return boot + ticks / os.sysconf("SC_CLK_TCK")
+
+
+def loaded_this_generation(pid: int, path: str) -> bool:
+    """The process started after the file last changed: whatever it read from it, at start or
+    on a reload, is the file's current content (which the callers check against the commit)."""
+    started = process_started(pid)
+    try:
+        changed = os.stat(at(path)).st_ctime
+    except OSError:
+        return False
+    return started is not None and changed < started
 
 
 def front_live_identity(host: Host, name: str) -> tuple[bool, str]:
@@ -1934,6 +1995,8 @@ def front_live_identity(host: Host, name: str) -> tuple[bool, str]:
     committed = Manifest().data.get("committed", {}).get(f"{ETC}/Caddyfile")
     if not front.exists() or sha256_file(front) != committed:
         return False, "the Caddyfile is not as committed"
+    if not loaded_this_generation(pid, f"{ETC}/Caddyfile"):
+        return False, "the Caddyfile changed after the front started: not the generation it serves"
     sites = re.findall(r"^(\S+):443 \{$", front.read_text(), re.M)
     if sites != [name]:
         return False, f"the front serves {sites or 'no site'}, not {name}"
@@ -1941,6 +2004,29 @@ def front_live_identity(host: Host, name: str) -> tuple[bool, str]:
     if state != "valid":
         return False, line
     return True, f"the pinned front, as committed, serving https://{name} ({line})"
+
+
+def guard_live_identity(host: Host) -> tuple[bool, str]:
+    """The running guard is the committed relay-guard.py, started by its unit as rendered, and
+    started after the program last changed."""
+    props = unit_props(host, "aip-relay-guard.service")
+    if props.get("ActiveState") != "active":
+        return False, f"aip-relay-guard.service is {props.get('ActiveState') or 'unreadable'}"
+    try:
+        pid = int(props.get("MainPID", "0"))
+        cmdline = at(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")[:-1]
+    except (ValueError, OSError) as exc:
+        return False, f"the guard's process is unreadable ({exc.__class__.__name__})"
+    want = ["/usr/bin/python3", "-I", GUARD_SCRIPT, "--listen", f"127.0.0.1:{GUARD_PORT}", "--backend",
+            f"127.0.0.1:{BACKEND_PORT}", "--state", GUARD, "--unit", "aip-relay.service"]
+    if cmdline != [w.encode() for w in want]:
+        return False, "the running guard was not started as its unit is written"
+    committed = Manifest().data.get("committed", {}).get(GUARD_SCRIPT)
+    if not at(GUARD_SCRIPT).exists() or sha256_file(at(GUARD_SCRIPT)) != committed:
+        return False, "relay-guard.py is not as committed"
+    if not loaded_this_generation(pid, GUARD_SCRIPT):
+        return False, "relay-guard.py changed after the guard started"
+    return True, "the committed guard, as its unit starts it"
 
 
 def live_identity(host: Host) -> tuple[bool, list[str]]:
@@ -1962,7 +2048,19 @@ def live_identity(host: Host) -> tuple[bool, list[str]]:
     front_ok, why = front_live_identity(host, name)
     ok &= front_ok
     lines.append(("front: " if front_ok else "front NOT proven: ") + why)
+    guard_ok, why = guard_live_identity(host)
+    ok &= guard_ok
+    lines.append(("guard: " if guard_ok else "guard NOT proven: ") + why)
     return ok, lines
+
+
+def quarantined_invocation() -> str | None:
+    """The relay invocation the guard's quarantine names (the one that may still be working)."""
+    try:
+        record = json.loads(at(f"{GUARD}/quarantine").read_text() or "null") or {}
+        return (record.get("inflight") or {}).get("invocation")
+    except (OSError, ValueError, AttributeError):
+        return None
 
 
 class GuardBoundary:
@@ -2001,20 +2099,38 @@ def cmd_registration_reopen(host: Host) -> None:
         if incomplete() or stopped():
             raise Stop("the relay is not running as installed: run install, rollback or start first")
         state = guard_state()
-        if state == "open":
-            say("registration-reopen: the guard is open; nothing to do")
-            return
         if state == "unreadable":
             raise Stop(f"{GUARD} is unreadable: registration stays closed")
+        needed = [n for n in ("quarantine", "inflight") if at(f"{GUARD}/{n}").exists()]
+        if not at(f"{GUARD}/initialized").is_file():
+            needed.append("not initialized")
+        if not needed:
+            say(f"registration-reopen: nothing to reopen (the guard is {state}; activation is "
+                "registration-activate's, never this command's)")
+            return
+        state = ", ".join(needed)
         with GuardBoundary():
             say(f"registration-reopen: the guard is {state}; restarting the relay to end any exchange")
+            before = unit_props(host, "aip-relay.service")
+            old, cgroup = before.get("InvocationID", ""), before.get("ControlGroup", "")
+            if before.get("ActiveState") == "active" and not (old and cgroup):
+                raise Stop("the running relay's invocation or control group is unknown: registration stays closed")
+            known = {old} | {quarantined_invocation()} - {"", None}
             host.systemctl("stop", "aip-relay.service", check=False)
-            gone, why = relay_gone(host)
+            gone, why = relay_gone(host, cgroup or "?")
             if not gone:
                 raise Stop(f"could not prove the relay stopped ({why}): registration stays closed")
             host.systemctl("start", "aip-relay.service", check=False)
+            ok, why = False, "not started"
             for _ in range(RELAY_PROOF_SECONDS):
-                ok, why, _inv = relay_live_identity(host)
+                first = unit_props(host, "aip-relay.service")
+                ok, why, inv = relay_live_identity(host)
+                then = unit_props(host, "aip-relay.service")
+                if ok and inv in known:
+                    ok, why = False, "the running invocation is not a new one"
+                if ok and not (first.get("InvocationID") == inv == then.get("InvocationID")
+                               and first.get("MainPID") == then.get("MainPID")):
+                    ok, why = False, "the relay changed during the check"
                 if ok:
                     break
                 time.sleep(1)
@@ -2161,7 +2277,7 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("accounts")
     d = sub.add_parser("disable")
     d.add_argument("account")
-    for name in ("stop", "start", "rollback", "status", "teardown", "registration-reopen"):
+    for name in ("stop", "start", "rollback", "status", "teardown", "registration-reopen", "registration-activate"):
         sub.add_parser(name)
     c = sub.add_parser("confirm-firewall")
     c.add_argument("nonce")
@@ -2198,6 +2314,8 @@ def main(argv: list[str] | None = None) -> int:
             return 0 if teardown(host) else 1
         elif args.cmd == "registration-reopen":
             cmd_registration_reopen(host)
+        elif args.cmd == "registration-activate":
+            cmd_registration_activate(host)
         elif args.cmd == "confirm-firewall":
             confirm_firewall(args.nonce)
     except Stop as exc:

@@ -31,6 +31,7 @@ class FakeRelay:
 
     def __init__(self):
         self.delay, self.hang, self.oversize = 0.2, False, False
+        self.drip, self.undefined_end = False, False
         self.active = self.peak = self.count = 0
         self.mutex = threading.Lock()
         self.invocation = ("inv-1", 100)
@@ -57,6 +58,19 @@ class FakeRelay:
                         time.sleep(3)
                     time.sleep(relay.delay)
                     body = b"x" * (g.MAX_RESPONSE + 1) if relay.oversize else b'{"user_id":"@a:relay.test"}'
+                    if relay.undefined_end:
+                        self.wfile.write(b"HTTP/1.0 200 OK\r\nContent-Type: application/json\r\n\r\n" + body)
+                        self.close_connection = True
+                        return
+                    if relay.drip:
+                        self.send_response(200)
+                        self.send_header("Content-Length", "64")
+                        self.end_headers()
+                        for _ in range(64):
+                            self.wfile.write(b" ")
+                            self.wfile.flush()
+                            time.sleep(0.05)
+                        return
                     self.send_response(200)
                     self.send_header("Content-Type", "application/json")
                     self.send_header("Content-Length", str(len(body)))
@@ -91,17 +105,24 @@ class GuardCase(unittest.TestCase):
         self.state = os.path.join(self.dir, "state")
         os.mkdir(self.state, 0o700)
         Path(self.state, "initialized").write_text("1\n")
+        Path(self.state, "activated").write_text("1\n")
         self.relay = FakeRelay()
         self.lines = []
         self.start_guard()
 
     def start_guard(self, **kw):
+        server_kw = {k: kw[k] for k in ("workers", "read_seconds") if k in kw}
+        kw = {k: v for k, v in kw.items() if k not in server_kw}
         self.guard = g.Guard(("127.0.0.1", self.relay.port), self.state, lambda: self.relay.invocation,
                              log=self.lines.append, **kw)
-        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), g.make_handler(self.guard))
-        self.server.daemon_threads = True
+        self.server = g.BoundedServer(("127.0.0.1", 0), g.make_handler(self.guard), **server_kw)
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
         self.port = self.server.server_address[1]
+
+    def restart_guard(self, **kw):
+        self.server.shutdown()
+        self.server.server_close()
+        self.start_guard(**kw)
 
     def tearDown(self):
         self.server.shutdown()
@@ -166,7 +187,7 @@ class Boundary(GuardCase):
             t.join()
         self.assertEqual(self.relay.peak, 1)
         self.assertEqual(results.count(200), 6)
-        self.assertEqual(self.state_files(), ["initialized"])
+        self.assertEqual(self.state_files(), ["activated", "initialized"])
 
     def test_a_caller_that_leaves_does_not_end_the_exchange(self):
         self.relay.delay = 1.0
@@ -179,12 +200,10 @@ class Boundary(GuardCase):
         self.assertEqual(self.call()[0], 200)
         self.assertGreater(time.monotonic() - started, 0.5, "the second exchange did not wait for the first")
         self.assertEqual(self.relay.peak, 1)
-        self.assertEqual(self.state_files(), ["initialized"])
+        self.assertEqual(self.state_files(), ["activated", "initialized"])
 
     def test_admission_is_bounded(self):
-        self.server.shutdown()
-        self.server.server_close()
-        self.start_guard(max_waiting=1, wait_seconds=0.5)
+        self.restart_guard(max_waiting=1, wait_seconds=0.5)
         self.relay.delay = 1.0
         first = threading.Thread(target=self.call)
         first.start()
@@ -193,9 +212,7 @@ class Boundary(GuardCase):
         first.join()
 
     def test_recovery_holding_the_boundary_keeps_registration_out(self):
-        self.server.shutdown()
-        self.server.server_close()
-        self.start_guard(wait_seconds=0.5)
+        self.restart_guard(wait_seconds=0.5)
         fd = os.open(os.path.join(self.state, "boundary.lock"), os.O_RDWR | os.O_CREAT, 0o600)
         fcntl.flock(fd, fcntl.LOCK_EX)
         try:
@@ -226,9 +243,7 @@ class Quarantine(GuardCase):
         self.assertEqual(self.call("GET", "/_matrix/client/v3/register/available")[0], 200)
 
     def test_no_answer_within_the_bound(self):
-        self.server.shutdown()
-        self.server.server_close()
-        self.start_guard(exchange_seconds=0.5)
+        self.restart_guard(exchange_seconds=0.5)
         self.relay.hang = True
         self.assertEqual(self.call()[0], 503)
         self.assert_quarantined("no complete answer")
@@ -251,9 +266,7 @@ class Quarantine(GuardCase):
 
     def test_a_record_left_by_a_stopped_guard(self):
         Path(self.state, "inflight").write_text('{"invocation":"inv-0","pid":9,"since":0}\n')
-        self.server.shutdown()
-        self.server.server_close()
-        self.start_guard()
+        self.restart_guard()
         q = json.loads(Path(self.state, "quarantine").read_text())
         self.assertEqual(q["inflight"]["invocation"], "inv-0")
         self.assertEqual(self.call()[0], 503)
@@ -261,11 +274,57 @@ class Quarantine(GuardCase):
 
     def test_a_corrupt_record_is_still_a_quarantine(self):
         Path(self.state, "inflight").write_text("not json")
-        self.server.shutdown()
-        self.server.server_close()
-        self.start_guard()
+        self.restart_guard()
         self.assertTrue(Path(self.state, "quarantine").exists())
         self.assertEqual(self.call()[0], 503)
+
+
+class Bounds(GuardCase):
+    def test_an_answer_dribbling_past_the_bound_is_cut_at_the_bound(self):
+        self.restart_guard(exchange_seconds=1.0)
+        self.relay.drip = True  # each byte comes quickly; the whole takes over 3 s
+        started = time.monotonic()
+        self.assertEqual(self.call()[0], 503)
+        self.assertLess(time.monotonic() - started, 2.0, "the bound was per operation, not for the whole")
+        self.assertTrue(Path(self.state, "quarantine").exists())
+
+    def test_an_answer_whose_end_is_not_defined_is_not_definitive(self):
+        self.relay.undefined_end = True
+        self.assertEqual(self.call()[0], 503)
+        self.assertIn("no complete answer", json.loads(Path(self.state, "quarantine").read_text())["why"])
+        self.assertEqual(self.call()[0], 503, "quarantined")
+
+    def test_workers_are_bounded_before_anything_is_read(self):
+        self.restart_guard(workers=1, read_seconds=2.0)
+        hold = socket.create_connection(("127.0.0.1", self.port))
+        hold.sendall(b"POST /_matrix/client/v3/register HTTP/1.1\r\n")  # and nothing more
+        time.sleep(0.2)
+        other = socket.create_connection(("127.0.0.1", self.port))
+        other.sendall(b"GET /_matrix/client/v3/register/available HTTP/1.1\r\nHost: x\r\n\r\n")
+        self.assertIn(b" 503 ", other.recv(200))
+        other.close()
+        hold.close()
+        self.assertEqual(self.relay.count, 0)
+
+    def test_a_request_that_arrives_too_slowly_is_cut(self):
+        self.restart_guard(read_seconds=0.5)
+        s = socket.create_connection(("127.0.0.1", self.port))
+        started = time.monotonic()
+        try:
+            for ch in b"POST /_matrix/client/v3/register HTTP/1.1\r\nHost: x\r\n":
+                s.sendall(bytes([ch]))
+                time.sleep(0.05)
+        except OSError:
+            pass
+        s.settimeout(3)
+        try:
+            data = s.recv(200)
+        except OSError:
+            data = b""
+        self.assertLess(time.monotonic() - started, 3.5)
+        self.assertNotIn(b" 200 ", data)
+        s.close()
+        self.assertEqual(self.relay.count, 0)
 
 
 class Closed(GuardCase):
@@ -275,11 +334,17 @@ class Closed(GuardCase):
         self.assertEqual(self.call("GET", "/_matrix/client/v3/register/available")[0], 503)
         self.assertEqual(self.relay.count, 0)
 
+    def test_registration_is_fenced_until_activated(self):
+        os.unlink(os.path.join(self.state, "activated"))
+        self.assertEqual(self.call()[0], 503)
+        self.assertEqual(self.relay.count, 0)
+        self.assertEqual(self.call("GET", "/_matrix/client/v3/register/available")[0], 200)
+
     def test_an_unknown_relay_invocation_is_closed(self):
         self.relay.invocation = None
         self.assertEqual(self.call()[0], 503)
         self.assertEqual(self.relay.count, 0)
-        self.assertEqual(self.state_files(), ["initialized"])
+        self.assertEqual(self.state_files(), ["activated", "initialized"])
 
     def test_an_unwritable_state_keeps_registration_closed(self):
         if os.geteuid() == 0:
