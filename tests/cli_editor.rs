@@ -25,7 +25,7 @@ use owners::*;
 
 const WAITING: &str = "* A reply is waiting for you. Type:  review";
 const PASTE_REFUSED: &str = "Pasting is not accepted here. Type your command.";
-const NOT_TYPABLE: &str = "That key or character cannot be used here, so the line was cleared.";
+const NOT_TYPABLE: &str = "That key or character cannot be used here. Your line was cleared and nothing was sent. Type it again.";
 const PASTE_START: &str = "\x1b[200~";
 const PASTE_END: &str = "\x1b[201~";
 
@@ -107,25 +107,30 @@ impl Screen {
                 }
                 c if c < ' ' => {}
                 c => {
-                    if self.wrap {
+                    let width = width(c);
+                    if width == 0 {
+                        continue;
+                    }
+                    if self.wrap || self.col + width > self.cols {
+                        // A wide character never starts in the last column: it wraps early.
                         self.row += 1;
                         self.col = 0;
                         self.wrap = false;
                     }
                     let (row, col) = (self.row, self.col);
                     let line = self.at(row);
-                    while line.len() < col {
+                    while line.len() < col + width {
                         line.push(' ');
                     }
-                    if line.len() == col {
-                        line.push(c);
-                    } else {
-                        line[col] = c;
+                    line[col] = c;
+                    if width == 2 {
+                        line[col + 1] = '\0';
                     }
-                    if self.col + 1 == self.cols {
+                    if self.col + width == self.cols {
+                        self.col = self.cols - 1;
                         self.wrap = true;
                     } else {
-                        self.col += 1;
+                        self.col += width;
                     }
                 }
             }
@@ -135,7 +140,13 @@ impl Screen {
     fn lines(&self) -> Vec<String> {
         self.rows
             .iter()
-            .map(|r| r.iter().collect::<String>().trim_end().to_owned())
+            .map(|r| {
+                r.iter()
+                    .filter(|c| **c != '\0')
+                    .collect::<String>()
+                    .trim_end()
+                    .to_owned()
+            })
             .collect()
     }
 
@@ -144,6 +155,24 @@ impl Screen {
         let lines = self.lines();
         let end = (self.row + 1).min(lines.len());
         lines[end.saturating_sub(n)..end].to_vec()
+    }
+}
+
+/// The columns a terminal gives `c`, for the characters these tests type: wide for CJK
+/// and emoji, none for combining marks, joiners and variation selectors. An assumption
+/// of the emulator only (what a real terminal draws is proved natively); the program
+/// itself assumes no width for these.
+fn width(c: char) -> usize {
+    match c {
+        '\u{300}'..='\u{36f}' | '\u{200d}' | '\u{fe00}'..='\u{fe0f}' => 0,
+        '\u{1100}'..='\u{115f}'
+        | '\u{2e80}'..='\u{a4cf}'
+        | '\u{ac00}'..='\u{d7a3}'
+        | '\u{f900}'..='\u{faff}'
+        | '\u{ff00}'..='\u{ff60}'
+        | '\u{1f300}'..='\u{1f64f}'
+        | '\u{1f900}'..='\u{1f9ff}' => 2,
+        _ => 1,
     }
 }
 
@@ -246,7 +275,23 @@ impl OnTerminal {
     }
 
     /// Waits until the last rows of the screen, up to the cursor, are `rows`.
+    /// A line longer than the window is expected on as many rows as it takes (plain
+    /// text, one column a character).
     fn wait_rows(&self, rows: &[&str]) {
+        let cols = self.cols;
+        let rows: Vec<String> = rows
+            .iter()
+            .flat_map(|row| {
+                let chars: Vec<char> = row.chars().collect();
+                if chars.is_empty() {
+                    return vec![String::new()];
+                }
+                chars
+                    .chunks(cols)
+                    .map(|c| c.iter().collect::<String>().trim_end().to_owned())
+                    .collect()
+            })
+            .collect();
         self.wait(&format!("{rows:?}"), |screen, _| {
             screen.last(rows.len()) == rows
         });
@@ -282,6 +327,12 @@ impl Drop for OnTerminal {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
+}
+
+/// What was written, without carriage returns (the terminal adds one before every line
+/// feed).
+fn plain(out: &str) -> String {
+    out.replace('\r', "")
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -466,6 +517,61 @@ fn the_prompt_comes_back_after_a_notice_with_exactly_what_was_typed() {
     b.wait_rows(&["inbox> ask pairing-0001 Is the barn red?"]);
     b.typed("\r");
     b.wait_count("Asked pairing-0001", 1);
+
+    // Text outside the narrow set: append only. A wide character never fits the last
+    // column; the terminal places it, and every other change starts a fresh row with the
+    // whole line, so nothing on the screen is erased or overwritten from here on.
+    b.resize(30);
+    let mark = b.output().len();
+    b.typed("ask pairing-0001 aaaaa");
+    b.wait_rows(&["inbox> ask pairing-0001 aaaaa"]);
+    b.typed("日本");
+    b.wait_rows(&["inbox> ask pairing-0001 aaaaa", "日本"]);
+    b.typed("\x7f");
+    b.wait("a fresh row after Backspace", |_, out| {
+        plain(out).ends_with("本\ninbox> ask pairing-0001 aaaaa日")
+    });
+    b.wait_rows(&["inbox> ask pairing-0001 aaaaa", "日"]);
+    ask_bob(&mut a, at, "Is the synthetic pond deep?");
+    b.wait("the notice under the line, then the line", |_, out| {
+        plain(out).ends_with(&format!("日\n{WAITING}\ninbox> ask pairing-0001 aaaaa日"))
+    });
+    // A combining mark: Backspace takes it alone.
+    b.typed("e\u{301}");
+    b.wait("the mark appended", |_, out| {
+        plain(out).ends_with("e\u{301}")
+    });
+    b.typed("\x7f");
+    b.wait("the mark taken off", |_, out| {
+        plain(out).ends_with("e\u{301}\ninbox> ask pairing-0001 aaaaa日e")
+    });
+    // An emoji sequence with a joiner, then a resize: the line again on a fresh row.
+    b.typed("👩\u{200d}💻");
+    b.wait("the sequence appended", |_, out| {
+        plain(out).ends_with("e👩\u{200d}💻")
+    });
+    b.resize(80);
+    b.typed("?");
+    b.wait("a fresh row after the resize", |_, out| {
+        plain(out).ends_with("💻\ninbox> ask pairing-0001 aaaaa日e👩\u{200d}💻?")
+    });
+    let since = b.output()[mark..].to_owned();
+    assert!(!since.contains('\x1b'), "erased or moved: {since:?}");
+    // Back in place once the line is narrow again.
+    b.typed("\x15");
+    b.wait("cleared on a fresh row", |_, out| {
+        plain(out).ends_with("?\ninbox> ")
+    });
+    b.typed("helx\x7f");
+    b.wait("edited in place", |_, out| {
+        out.ends_with("helx\r\x1b[Kinbox> hel")
+    });
+    b.typed("\x15");
+    // A question in other scripts is sent exactly as typed and shown.
+    let question = "明日は晴れ？😀";
+    b.typed(&format!("ask pairing-0001 {question}\r"));
+    b.wait_count("Asked pairing-0001", 2);
+    b.wait_count(&format!("your question \"{question}\""), 1);
 
     // Ctrl-C mid-line stops the session; the terminal is as it was.
     b.typed("hel\x03");

@@ -1,18 +1,35 @@
 //! The console's own line editor at `inbox> ` (the prompt after a `*` notice, v0.2.1).
 //!
 //! At the interactive command line only, the terminal is read as it is typed, without
-//! the driver's echo, and the line is kept here: what is shown after `inbox> ` is exactly
-//! this editor's line, and Return sends exactly that. Pure logic: bytes in, what to write
-//! to the screen and what was submitted out. The terminal itself is in `cli`.
+//! the driver's echo, and the line is kept here: what is shown on the last `inbox> ` line
+//! is exactly this editor's line, and Return sends exactly that. Pure logic: bytes in,
+//! what to write to the screen and what was submitted out. The terminal itself is in
+//! `cli`.
 //!
-//! The editor is small on purpose: printable characters it can show (each one column
-//! wide), Backspace, Ctrl-U (clears the line), Ctrl-D on an empty line (ends the input),
-//! and Return. Tab, the arrow keys and the other recognised key sequences do nothing.
-//! Anything it cannot show faithfully (another control key, an unknown or malformed
-//! sequence, invalid UTF-8, a character outside [`typable`], a line over
-//! [`MAX_COMMAND`]) refuses the whole line: it is cleared, said, and a fresh prompt
-//! follows, and whatever else had already arrived is dropped. A marked paste is refused
-//! whole too, except as the words of a question ([`paste_allowed`]).
+//! Two modes, by what the line holds (review-security, 12-21 07:28Z):
+//!
+//! - **In place** ([`LineMode::InPlace`]), while every character of the line is in
+//!   [`narrow`], the set shown one column wide on every terminal: Backspace and Ctrl-U
+//!   erase and redraw in place, and a line that fills its row exactly moves the cursor
+//!   down itself, so that where the line is never depends on the terminal.
+//! - **Append only** ([`LineMode::AppendOnly`]), as soon as the line holds any other
+//!   visible character (CJK, emoji and their sequences, combining marks, variation
+//!   selectors, other scripts): no width is ever estimated. Typing is echoed at the
+//!   cursor and nothing else; any other change (Backspace, Ctrl-U, a notice, a resize, a
+//!   refusal) starts a fresh row and the terminal draws `inbox> ` and the whole line
+//!   again from the exact bytes. Nothing on the screen is erased or overwritten. When
+//!   the line is narrow again, the fresh row puts it back in place.
+//!
+//! Keys: printable text, Backspace (one character, the last: a combining mark or a joiner
+//! is removed alone, and the line is drawn again), Ctrl-U, Ctrl-D on an empty line, and
+//! Return. The arrow keys, Home, End, Insert, Delete, Page Up and Down, F1 to F12 and Tab
+//! do nothing. Another key that arrives whole (a complete sequence, a control key) is
+//! ignored with [`KEY_IGNORED`] and the line kept ([`IGNORE_SINGLE_KEYS`]). A malformed,
+//! incomplete or timed-out sequence, a character that is invisible or misleading
+//! ([`refused`]), invalid UTF-8 and a line over [`MAX_COMMAND`] refuse the whole line:
+//! it is cleared, said, a fresh prompt follows, and whatever else had arrived is dropped.
+//! A marked paste is refused whole too, except as the words of a question
+//! ([`paste_allowed`]).
 
 use std::time::Duration;
 
@@ -22,12 +39,20 @@ pub const PROMPT: &str = "inbox> ";
 pub const MAX_COMMAND: usize = 16 * 1024;
 /// design-ux's line for a refused paste.
 pub const PASTE_REFUSED: &str = "Pasting is not accepted here. Type your command.";
-/// A key or character the editor cannot show refused the line.
-pub const NOT_TYPABLE: &str = "That key or character cannot be used here, so the line was cleared.";
-/// The line grew past [`MAX_COMMAND`].
-pub const TOO_LONG: &str = "That line is too long, so it was cleared.";
-/// Something written to the screen did not arrive in full: the line is not sent.
-pub const NOT_SHOWN: &str = "The line could not be shown in full, so it was not sent.";
+/// design-ux's line for a key that is ignored, the line kept.
+pub const KEY_IGNORED: &str = "That key cannot be used here. Your line is unchanged.";
+/// design-ux's line for a refused key or character: the line was cleared.
+pub const NOT_TYPABLE: &str = "That key or character cannot be used here. Your line was cleared and nothing was sent. Type it again.";
+/// design-ux's line for a line past [`MAX_COMMAND`].
+pub const TOO_LONG: &str =
+    "That line is too long. It was cleared and nothing was sent. Type a shorter one.";
+/// design-ux's line for a write to the screen that did not arrive in full.
+pub const NOT_SHOWN: &str = "Your terminal did not show the whole line, so it was cleared and nothing was sent. Type it again.";
+
+/// The one switch for a single key that arrives whole but has no use here (a complete
+/// sequence this editor does not use, a control key): `true` ignores it and keeps the
+/// line, with [`KEY_IGNORED`]; `false` refuses the line, as a malformed sequence does.
+pub const IGNORE_SINGLE_KEYS: bool = true;
 
 /// The marks a terminal puts around pasted text once bracketed paste is on.
 pub const PASTE_START: &[u8] = b"\x1b[200~";
@@ -73,9 +98,20 @@ enum Mode {
     },
 }
 
+/// How the line is drawn now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LineMode {
+    /// Every character is [`narrow`]: edited in place.
+    InPlace,
+    /// Some character is not: appended only, drawn again on a fresh row for any change.
+    AppendOnly,
+}
+
 /// The line at `inbox> ` and where it is drawn.
 pub struct LineEditor {
     line: String,
+    /// How many characters of the line are not [`narrow`].
+    wide: usize,
     /// Input not handled yet: an incomplete sequence, or what followed a Return.
     input: Vec<u8>,
     mode: Mode,
@@ -85,7 +121,7 @@ pub struct LineEditor {
     drawn: bool,
     /// The terminal was resized since the line was drawn: where it is is not known.
     resized: bool,
-    /// A write to the screen failed: what is shown is not known, so Return sends nothing.
+    /// A write to the screen failed: what is shown is not known.
     uncertain: bool,
 }
 
@@ -93,6 +129,7 @@ impl Default for LineEditor {
     fn default() -> Self {
         Self {
             line: String::new(),
+            wide: 0,
             input: Vec::new(),
             mode: Mode::Typing,
             cols: 80,
@@ -103,11 +140,11 @@ impl Default for LineEditor {
     }
 }
 
-/// Whether `c` can be typed at `inbox>`: printable ASCII and the letters and signs of
-/// the Latin, Greek and Cyrillic blocks, punctuation and currency signs, each shown one
+/// The characters edited in place: printable ASCII and the letters and signs of the
+/// Latin, Greek and Cyrillic blocks, punctuation and currency signs, each shown one
 /// column wide on every terminal. No control, invisible, combining, formatting or wide
 /// character.
-pub fn typable(c: char) -> bool {
+pub fn narrow(c: char) -> bool {
     matches!(c,
         ' '..='~'
         | '\u{A1}'..='\u{AC}'
@@ -121,6 +158,50 @@ pub fn typable(c: char) -> bool {
         | '\u{48A}'..='\u{4FF}'
         | '\u{2010}'..='\u{2027}'
         | '\u{20A0}'..='\u{20BF}')
+}
+
+/// Characters that are invisible alone but visible text after a visible character: the
+/// zero width joiner (inside an emoji sequence), the variation selectors and the tag
+/// characters (of a flag sequence).
+fn joiner(c: char) -> bool {
+    matches!(c,
+        '\u{200D}'
+        | '\u{FE00}'..='\u{FE0F}'
+        | '\u{E0020}'..='\u{E007F}'
+        | '\u{E0100}'..='\u{E01EF}')
+}
+
+/// Whether `c` is refused, as invisible or misleading, after `previous` (the line's last
+/// character, if any): every control character (C0, DEL, C1); the bidirectional controls;
+/// the invisible format characters (soft hyphen, zero width space and non-joiner, word
+/// joiner and the invisible operators, the byte order mark, the interlinear annotation
+/// marks, the Arabic, Syriac, Kaithi, Egyptian and shorthand format characters, the
+/// musical format controls, the language tag), the invisible fillers (Hangul fillers,
+/// combining grapheme joiner, Khmer inherent vowels, Mongolian free variation selectors);
+/// the line and paragraph separators; noncharacters; and a [`joiner`] with no visible
+/// character before it. Everything else is visible text.
+pub fn refused(c: char, previous: Option<char>) -> bool {
+    if joiner(c) {
+        return !previous.is_some_and(|p| !p.is_whitespace() && !joiner(p));
+    }
+    let n = c as u32;
+    c.is_control()
+        || (n & 0xFFFE) == 0xFFFE
+        || (0xFDD0..=0xFDEF).contains(&n)
+        || matches!(c,
+            // Bidirectional controls.
+            '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+            // Invisible format characters.
+            | '\u{00AD}' | '\u{0600}'..='\u{0605}' | '\u{06DD}' | '\u{070F}'
+            | '\u{0890}'..='\u{0891}' | '\u{08E2}' | '\u{180E}' | '\u{200B}' | '\u{200C}'
+            | '\u{2060}'..='\u{2064}' | '\u{206A}'..='\u{206F}' | '\u{FEFF}'
+            | '\u{FFF9}'..='\u{FFFB}' | '\u{110BD}' | '\u{110CD}' | '\u{13430}'..='\u{1343F}'
+            | '\u{1BCA0}'..='\u{1BCA3}' | '\u{1D173}'..='\u{1D17A}' | '\u{E0001}'
+            // Invisible fillers.
+            | '\u{034F}' | '\u{115F}' | '\u{1160}' | '\u{17B4}' | '\u{17B5}'
+            | '\u{180B}'..='\u{180D}' | '\u{180F}' | '\u{3164}' | '\u{FFA0}'
+            // Line and paragraph separators.
+            | '\u{2028}' | '\u{2029}')
 }
 
 /// The one place that says where a marked paste is taken at `inbox>` (review-security's
@@ -173,8 +254,11 @@ pub fn paste_allowed(before: &str, pasted: &str) -> bool {
 /// A key sequence at the start of `input` (which starts with ESC).
 enum Sequence {
     Incomplete,
-    /// A key, this many bytes: it does nothing.
-    Key(usize),
+    /// A key this editor knows (arrows, Home, End, Insert, Delete, Page Up and Down, F1 to
+    /// F12), this many bytes: it does nothing.
+    Known(usize),
+    /// A complete sequence this editor has no use for, this many bytes.
+    Other(usize),
     PasteStart(usize),
     /// Not a sequence this editor knows the end of: it refuses the line.
     Invalid,
@@ -194,10 +278,13 @@ fn sequence(input: &[u8]) -> Sequence {
                     0x20..=0x3f => {}
                     0x40..=0x7e => {
                         let n = i + 1;
+                        let (params, last) = (&input[2..i], b);
                         return if &input[..n] == PASTE_START {
                             Sequence::PasteStart(n)
+                        } else if known_csi(params, last) {
+                            Sequence::Known(n)
                         } else {
-                            Sequence::Key(n)
+                            Sequence::Other(n)
                         };
                     }
                     _ => return Sequence::Invalid,
@@ -211,38 +298,61 @@ fn sequence(input: &[u8]) -> Sequence {
         }
         b'O' => match input.get(2) {
             None => Sequence::Incomplete,
-            Some(0x40..=0x7e) => Sequence::Key(3),
+            Some(b'A'..=b'D' | b'H' | b'F' | b'P'..=b'S') => Sequence::Known(3),
+            Some(0x40..=0x7e) => Sequence::Other(3),
             Some(_) => Sequence::Invalid,
         },
-        // Alt with a key.
-        0x20..=0x7e => Sequence::Key(2),
+        // Alt with a printable key.
+        0x20..=0x7e => Sequence::Other(2),
         _ => Sequence::Invalid,
     }
 }
 
+/// Arrows, Home, End (with any modifiers), and the `~` keys: Home, Insert, Delete, End,
+/// Page Up, Page Down, F1 to F12.
+fn known_csi(params: &[u8], last: u8) -> bool {
+    let digits_and_semicolons = params.iter().all(|b| b.is_ascii_digit() || *b == b';');
+    if !digits_and_semicolons {
+        return false;
+    }
+    match last {
+        b'A'..=b'D' | b'H' | b'F' => true,
+        b'~' => {
+            let first = params.split(|b| *b == b';').next().unwrap_or_default();
+            matches!(
+                std::str::from_utf8(first)
+                    .ok()
+                    .and_then(|n| n.parse::<u8>().ok()),
+                Some(1..=8 | 11..=15 | 17..=21 | 23 | 24)
+            )
+        }
+        _ => false,
+    }
+}
+
 /// The character at the start of `input`: `None` while incomplete, `Err` for invalid
-/// UTF-8 (the bytes to drop).
-fn character(input: &[u8]) -> Option<Result<(char, usize), usize>> {
+/// UTF-8.
+fn character(input: &[u8]) -> Option<Result<(char, usize), ()>> {
     let len = match input[0] {
         0x00..=0x7f => 1,
         0xc2..=0xdf => 2,
         0xe0..=0xef => 3,
         0xf0..=0xf4 => 4,
-        _ => return Some(Err(1)),
+        _ => return Some(Err(())),
     };
     let available = input.len().min(len);
     if input[1..available]
         .iter()
         .any(|b| !(0x80..=0xbf).contains(b))
     {
-        return Some(Err(available));
+        return Some(Err(()));
     }
     if input.len() < len {
         return None;
     }
     match std::str::from_utf8(&input[..len]) {
         Ok(s) => Some(Ok((s.chars().next().expect("one character"), len))),
-        Err(_) => Some(Err(len)),
+        Err(_) => Some(Err(())),
     }
 }
 
@@ -256,19 +366,52 @@ impl LineEditor {
         &self.line
     }
 
-    /// Columns taken by the prompt and the line.
+    /// How the line is drawn now.
+    pub fn line_mode(&self) -> LineMode {
+        if self.wide == 0 {
+            LineMode::InPlace
+        } else {
+            LineMode::AppendOnly
+        }
+    }
+
+    fn append_only(&self) -> bool {
+        self.wide > 0
+    }
+
+    fn push(&mut self, text: &str) {
+        self.wide += text.chars().filter(|c| !narrow(*c)).count();
+        self.line.push_str(text);
+    }
+
+    fn pop(&mut self) {
+        if let Some(c) = self.line.pop() {
+            if !narrow(c) {
+                self.wide -= 1;
+            }
+        }
+    }
+
+    fn clear_line(&mut self) {
+        self.line.clear();
+        self.wide = 0;
+    }
+
+    /// Columns taken by the prompt and the line, in place (every character one column).
     fn width(&self) -> usize {
         PROMPT.len() + self.line.chars().count()
     }
 
-    /// The cursor is at the start of a row below the prompt: the line filled the row
-    /// before exactly, and the cursor was moved down (no terminal is left to wrap it).
+    /// In place, the cursor is at the start of a row below the prompt: the line filled
+    /// the row before exactly, and the cursor was moved down (no terminal is left to wrap
+    /// it).
     fn at_row_start(&self) -> bool {
-        self.width().is_multiple_of(self.cols)
+        !self.append_only() && self.width().is_multiple_of(self.cols)
     }
 
-    /// After writing up to the end of the line: the cursor moved to the next row when the
-    /// line ends exactly at the edge, so that where it is never depends on the terminal.
+    /// After writing up to the end of the line in place: the cursor moved to the next row
+    /// when the line ends exactly at the edge, so that where it is never depends on the
+    /// terminal. Append only: nothing, no width is assumed.
     fn edge(&self) -> &'static str {
         if self.at_row_start() {
             "\r\n"
@@ -277,7 +420,7 @@ impl LineEditor {
         }
     }
 
-    /// Draws the prompt and the line from the start of a fresh line on the screen.
+    /// Draws the prompt and the line from the start of a fresh row on the screen.
     pub fn draw(&mut self, cols: usize) -> String {
         self.cols = cols.max(1);
         self.drawn = true;
@@ -285,13 +428,24 @@ impl LineEditor {
         format!("{PROMPT}{}{}", self.line, self.edge())
     }
 
-    /// Erases the prompt and the line as drawn, leaving the cursor where they started; if
-    /// where they are is not known (resized), starts a fresh line below instead.
+    /// From the end of the line to the start of the row below it. In place, the cursor's
+    /// place is known; append only, or resized, a new row is always started.
+    fn below(&self) -> &'static str {
+        if !self.drawn || (!self.resized && self.at_row_start()) {
+            ""
+        } else {
+            "\r\n"
+        }
+    }
+
+    /// What goes before the line is drawn again: in place (and not resized), the prompt
+    /// and line as drawn are erased, leaving the cursor where they started; otherwise a
+    /// fresh row is started below, and nothing on the screen is erased.
     fn erase(&self) -> String {
         if !self.drawn {
             return String::new();
         }
-        if self.resized {
+        if self.resized || self.append_only() {
             return self.below().to_owned();
         }
         let rows = self.width() / self.cols;
@@ -302,26 +456,19 @@ impl LineEditor {
         }
     }
 
-    /// Changes the line with `edit`, then erases what was drawn and draws it again.
-    fn redraw_after(&mut self, edit: impl FnOnce(&mut String)) -> String {
+    /// Changes the line with `edit`, then draws it again: in place over what was drawn,
+    /// or on a fresh row ([`LineEditor::erase`], decided by the line before the change).
+    fn redraw_after(&mut self, edit: impl FnOnce(&mut Self)) -> String {
         let erase = self.erase();
-        edit(&mut self.line);
+        edit(self);
         let cols = self.cols;
         erase + self.draw(cols).as_str()
     }
 
-    /// From the end of the line to the start of the row below it.
-    fn below(&self) -> &'static str {
-        if !self.drawn || (!self.resized && self.at_row_start()) {
-            ""
-        } else {
-            "\r\n"
-        }
-    }
-
     /// What is written before the first line put on the screen below the prompt (a
     /// notice): with nothing typed, the empty prompt is replaced; otherwise the line stays
-    /// and the notice starts on the row below it. The caller then draws the prompt again.
+    /// and the notice starts on the row below it. The caller then draws the prompt again,
+    /// with the whole line, on a fresh row.
     pub fn lead(&self) -> String {
         if self.line.is_empty() {
             self.erase()
@@ -336,7 +483,8 @@ impl LineEditor {
         self.drawn = false;
     }
 
-    /// What was shown may not be what the line holds.
+    /// What was shown may not be what the line holds: the line is cleared at the next
+    /// input, and nothing of it is sent.
     pub fn set_uncertain(&mut self) {
         self.uncertain = true;
     }
@@ -344,7 +492,7 @@ impl LineEditor {
     /// Forgets the line and any input not handled yet: nothing of it may reach another
     /// prompt.
     pub fn clear(&mut self) {
-        self.line.clear();
+        self.clear_line();
         self.input.clear();
         self.mode = Mode::Typing;
         self.drawn = false;
@@ -366,7 +514,7 @@ impl LineEditor {
         out.display.push_str(self.below());
         out.display.push_str(why);
         out.display.push_str("\r\n");
-        self.line.clear();
+        self.clear_line();
         self.input.clear();
         self.uncertain = false;
         let cols = self.cols;
@@ -374,24 +522,45 @@ impl LineEditor {
         out.discard_input = true;
     }
 
-    fn resize(&mut self, cols: usize) {
+    /// A key that arrived whole and has no use here: ignored, said below the line, and the
+    /// prompt and the same line drawn again on a fresh row. Or, without
+    /// [`IGNORE_SINGLE_KEYS`], refused as a malformed sequence is.
+    fn ignore(&mut self, out: &mut Output) {
+        if !IGNORE_SINGLE_KEYS {
+            return self.refuse(NOT_TYPABLE, out);
+        }
+        out.display.push_str(self.below());
+        out.display.push_str(KEY_IGNORED);
+        out.display.push_str("\r\n");
+        let cols = self.cols;
+        out.display.push_str(&self.draw(cols));
+    }
+
+    /// The width now. Append only, a change of width is a change: the line is drawn again
+    /// on a fresh row.
+    fn resize(&mut self, cols: usize, out: &mut Output) {
         let cols = cols.max(1);
-        if cols != self.cols {
+        if cols == self.cols {
+            return;
+        }
+        if self.drawn && self.append_only() {
+            out.display.push_str("\r\n");
+            out.display.push_str(&self.draw(cols));
+        } else {
             self.cols = cols;
             self.resized = true;
         }
     }
 
-    /// The input stopped in the middle of something.
+    /// The input stopped in the middle of something: a key sequence or a character that
+    /// did not end refuses the line (the Escape key alone among them); a paste that did
+    /// not end is refused.
     pub fn timeout(&mut self, cols: usize) -> Output {
-        self.resize(cols);
         let mut out = Output::default();
+        self.resize(cols, &mut out);
         match std::mem::replace(&mut self.mode, Mode::Typing) {
             Mode::Typing => {
-                if self.input == [0x1b] {
-                    // The Escape key alone: nothing.
-                    self.input.clear();
-                } else if !self.input.is_empty() {
+                if !self.input.is_empty() {
                     self.refuse(NOT_TYPABLE, &mut out);
                 }
             }
@@ -406,9 +575,14 @@ impl LineEditor {
 
     /// Takes `bytes` from the terminal; `cols` is its width now.
     pub fn feed(&mut self, bytes: &[u8], cols: usize) -> Output {
-        self.resize(cols);
-        self.input.extend_from_slice(bytes);
         let mut out = Output::default();
+        self.resize(cols, &mut out);
+        self.input.extend_from_slice(bytes);
+        if self.uncertain && !self.input.is_empty() {
+            // The screen cannot be trusted: cleared, and typed again.
+            self.refuse(NOT_SHOWN, &mut out);
+            return out;
+        }
         while out.submitted.is_none() {
             match &mut self.mode {
                 Mode::Paste { got, overflow } => {
@@ -460,13 +634,11 @@ impl LineEditor {
                     1
                 };
                 take(self, n);
-                if self.uncertain {
-                    self.refuse(NOT_SHOWN, out);
-                    return true;
-                }
                 out.display.push_str(self.below());
                 self.drawn = false;
-                out.submitted = Some(Submitted::Line(std::mem::take(&mut self.line)));
+                let line = std::mem::take(&mut self.line);
+                self.wide = 0;
+                out.submitted = Some(Submitted::Line(line));
             }
             0x04 => {
                 take(self, 1);
@@ -479,23 +651,25 @@ impl LineEditor {
             0x7f | 0x08 => {
                 take(self, 1);
                 if !self.line.is_empty() {
-                    let redraw = self.redraw_after(|line| {
-                        line.pop();
-                    });
+                    let redraw = self.redraw_after(Self::pop);
                     out.display.push_str(&redraw);
                 }
             }
             0x15 => {
                 take(self, 1);
                 if !self.line.is_empty() {
-                    let redraw = self.redraw_after(String::clear);
+                    let redraw = self.redraw_after(Self::clear_line);
                     out.display.push_str(&redraw);
                 }
             }
             b'\t' => take(self, 1),
             0x1b => match sequence(&self.input) {
                 Sequence::Incomplete => return false,
-                Sequence::Key(n) => take(self, n),
+                Sequence::Known(n) => take(self, n),
+                Sequence::Other(n) => {
+                    take(self, n);
+                    self.ignore(out);
+                }
                 Sequence::PasteStart(n) => {
                     take(self, n);
                     self.mode = Mode::Paste {
@@ -505,26 +679,24 @@ impl LineEditor {
                 }
                 Sequence::Invalid => self.refuse(NOT_TYPABLE, out),
             },
-            0x00..=0x1f => self.refuse(NOT_TYPABLE, out),
+            // Another control key: one byte, a whole key.
+            0x00..=0x1f => {
+                take(self, 1);
+                self.ignore(out);
+            }
             _ => match character(&self.input) {
                 None => return false,
-                Some(Err(_)) => self.refuse(NOT_TYPABLE, out),
+                Some(Err(())) => self.refuse(NOT_TYPABLE, out),
                 Some(Ok((c, n))) => {
                     take(self, n);
-                    if !typable(c) {
+                    let mut text = [0u8; 4];
+                    let text: &str = c.encode_utf8(&mut text);
+                    if refused(c, self.line.chars().next_back()) {
                         self.refuse(NOT_TYPABLE, out);
                     } else if self.line.len() + n > MAX_COMMAND {
                         self.refuse(TOO_LONG, out);
                     } else {
-                        if self.resized {
-                            // Where the line is is not known: drawn again below.
-                            let redraw = self.redraw_after(|line| line.push(c));
-                            out.display.push_str(&redraw);
-                        } else {
-                            self.line.push(c);
-                            out.display.push(c);
-                            out.display.push_str(self.edge());
-                        }
+                        self.append(text, out);
                     }
                 }
             },
@@ -532,31 +704,50 @@ impl LineEditor {
         true
     }
 
+    /// Appends checked text to the line and shows it: at the cursor (in place, then the
+    /// edge; append only, nothing else), or, when where the line is is not known
+    /// (resized, in place), with the line drawn again on a fresh row.
+    fn append(&mut self, text: &str, out: &mut Output) {
+        if self.resized && !self.append_only() {
+            let redraw = self.redraw_after(|editor| editor.push(text));
+            out.display.push_str(&redraw);
+            return;
+        }
+        let was_in_place = !self.append_only();
+        self.push(text);
+        out.display.push_str(text);
+        if was_in_place {
+            out.display.push_str(self.edge());
+        }
+    }
+
     /// A marked paste ended: taken as typed text only where [`paste_allowed`] says, whole
-    /// and validated first; otherwise refused whole. Either way, the input that came with
-    /// it is dropped, so that a Return queued with the paste never sends it.
+    /// and checked first, character by character as typing is; otherwise refused whole.
+    /// Either way, the input that came with it is dropped, so that a Return queued with
+    /// the paste never sends it.
     fn pasted(&mut self, got: &[u8], overflow: bool, out: &mut Output) {
         self.input.clear();
         out.discard_input = true;
+        let last = self.line.chars().next_back();
         let text = (!overflow)
             .then(|| std::str::from_utf8(got).ok())
             .flatten()
             .map(|text| text.replace("\r\n", " ").replace(['\r', '\n'], " "))
-            .filter(|text| text.chars().all(typable))
+            .filter(|text| {
+                let mut previous = last;
+                text.chars().all(|c| {
+                    let ok = !refused(c, previous);
+                    previous = Some(c);
+                    ok
+                })
+            })
             .filter(|text| self.line.len() + text.len() <= MAX_COMMAND)
             .filter(|text| paste_allowed(&self.line, text));
         let Some(text) = text else {
             self.refuse(PASTE_REFUSED, out);
             return;
         };
-        if self.resized {
-            let redraw = self.redraw_after(|line| line.push_str(&text));
-            out.display.push_str(&redraw);
-        } else {
-            self.line.push_str(&text);
-            out.display.push_str(&text);
-            out.display.push_str(self.edge());
-        }
+        self.append(&text, out);
     }
 }
 
@@ -576,6 +767,10 @@ mod tests {
 
     fn line(text: &str) -> Option<Submitted> {
         Some(Submitted::Line(text.to_owned()))
+    }
+
+    fn refused_with(why: &str) -> String {
+        format!("\r\n{why}\r\ninbox> ")
     }
 
     #[test]
@@ -611,12 +806,37 @@ mod tests {
     }
 
     #[test]
-    fn arrows_tab_and_alt_keys_do_nothing_visibly() {
+    fn known_keys_and_tab_do_nothing() {
         let mut editor = drawn();
-        let out = typed(&mut editor, b"he\x1b[A\x1b[D\tl\x1bOP\x1bxl\x1b[3~o");
+        let out = typed(
+            &mut editor,
+            b"he\x1b[A\x1b[D\x1b[1;5C\tl\x1bOP\x1b[3~\x1b[15~\x1b[Hl\x1bOFo",
+        );
         assert_eq!(out.display, "hello");
         assert_eq!(editor.line(), "hello");
-        assert!(!out.display.contains('\x1b'));
+    }
+
+    #[test]
+    fn a_single_unused_key_is_ignored_and_the_line_kept() {
+        for key in [
+            &b"\x1bx"[..],
+            b"\x01",
+            b"\x1a",
+            b"\x1b[200x",
+            b"\x1bOx",
+            b"\x1b[99~",
+        ] {
+            let mut editor = drawn();
+            typed(&mut editor, b"revoke ana");
+            let out = typed(&mut editor, key);
+            assert_eq!(
+                out.display,
+                format!("\r\n{KEY_IGNORED}\r\ninbox> revoke ana"),
+                "{key:?}"
+            );
+            assert!(!out.discard_input);
+            assert_eq!(typed(&mut editor, b"\r").submitted, line("revoke ana"));
+        }
     }
 
     #[test]
@@ -631,76 +851,165 @@ mod tests {
     }
 
     #[test]
-    fn the_escape_key_alone_does_nothing_after_its_wait() {
-        let mut editor = drawn();
-        typed(&mut editor, b"ab\x1b");
-        assert_eq!(editor.timeout(80), Output::default());
-        assert_eq!(typed(&mut editor, b"c").display, "c");
-        assert_eq!(editor.line(), "abc");
-    }
-
-    #[test]
-    fn unknown_controls_and_sequences_refuse_the_whole_line() {
+    fn incomplete_or_malformed_framing_refuses_the_line() {
+        // Timed out: the Escape key alone, a sequence or a character that did not end.
+        for start in [&b"\x1b"[..], b"\x1b[1;", b"\xe2\x82"] {
+            let mut editor = drawn();
+            typed(&mut editor, b"ab");
+            typed(&mut editor, start);
+            let out = editor.timeout(80);
+            assert_eq!(out.display, refused_with(NOT_TYPABLE), "{start:?}");
+            assert_eq!(editor.line(), "");
+        }
+        // Malformed: nothing of it, or after it, reaches the text.
         for bad in [
-            &b"\x01"[..],
-            b"\x1b[1\x01",
+            &b"\x1b[1\x01"[..],
             b"\x1b[999999999999999999999999999999999999",
             b"\x1b\x1b",
             b"\x1bO\x01",
+            b"\xff",
+            b"\xc3(",
+            b"\xed\xa0\x80",
         ] {
             let mut editor = drawn();
             typed(&mut editor, b"revoke ana");
-            let mut input = bad.to_vec();
-            input.extend_from_slice(b"\r");
-            let out = typed(&mut editor, &input);
-            assert_eq!(
-                out.display,
-                format!("\r\n{NOT_TYPABLE}\r\ninbox> "),
-                "{bad:?}"
-            );
-            assert_eq!(out.submitted, None, "{bad:?}: nothing after it is run");
+            let out = typed(&mut editor, &[bad, b"x\r"].concat());
+            assert_eq!(out.display, refused_with(NOT_TYPABLE), "{bad:?}");
+            assert_eq!(out.submitted, None, "{bad:?}");
             assert!(out.discard_input);
             assert_eq!(editor.line(), "");
         }
     }
 
     #[test]
-    fn non_ascii_is_echoed_faithfully_or_refused_visibly() {
-        let mut editor = drawn();
-        let out = typed(&mut editor, "ask józef ¿Cuándo? Ωμέγα привет €".as_bytes());
-        assert_eq!(out.display, "ask józef ¿Cuándo? Ωμέγα привет €");
-        assert_eq!(
-            typed(&mut editor, b"\n").submitted,
-            line("ask józef ¿Cuándo? Ωμέγα привет €")
-        );
-        // Split across reads.
-        let mut editor = drawn();
-        let e = "é".as_bytes();
-        assert_eq!(typed(&mut editor, &e[..1]).display, "");
-        assert_eq!(typed(&mut editor, &e[1..]).display, "é");
-        // Invisible, combining, wide, bidi, invalid and incomplete input.
+    fn invisible_or_misleading_characters_refuse_the_line() {
         for bad in [
-            "a\u{200b}b".as_bytes(),
-            "e\u{301}".as_bytes(),
-            "\u{4e2d}".as_bytes(),
-            "\u{202e}x".as_bytes(),
-            "\u{a0}".as_bytes(),
-            b"\xff",
-            b"\xc3(",
-            b"\xed\xa0\x80",
+            "\u{85}",
+            "\u{9b}",
+            "\u{200b}",
+            "\u{200c}",
+            "\u{200e}",
+            "\u{202e}",
+            "\u{2066}",
+            "\u{2060}",
+            "\u{feff}",
+            "\u{ad}",
+            "\u{2028}",
+            "\u{3164}",
+            "\u{e0001}",
+            "\u{fffe}",
+            "\u{200d}",
+            " \u{200d}",
+            "\u{fe0f}",
+            " \u{e0067}",
         ] {
             let mut editor = drawn();
-            let out = typed(&mut editor, bad);
+            let out = typed(&mut editor, bad.as_bytes());
             assert!(
-                out.display.ends_with(&format!("{NOT_TYPABLE}\r\ninbox> ")),
-                "{bad:?}"
+                out.display.ends_with(&refused_with(NOT_TYPABLE)),
+                "{bad:?}: {:?}",
+                out.display
             );
             assert_eq!(editor.line(), "", "{bad:?}");
         }
+    }
+
+    #[test]
+    fn narrow_text_is_edited_in_place_and_other_text_appended_only() {
         let mut editor = drawn();
-        typed(&mut editor, b"x\xe2\x82");
-        let out = editor.timeout(80);
-        assert_eq!(out.display, format!("\r\n{NOT_TYPABLE}\r\ninbox> "));
+        let out = typed(&mut editor, "ask józef ¿Cuándo? Ωμέγα привет €".as_bytes());
+        assert_eq!(out.display, "ask józef ¿Cuándo? Ωμέγα привет €");
+        assert_eq!(editor.line_mode(), LineMode::InPlace);
+        for text in [
+            "明日は晴れ？",
+            "😀",
+            "👩\u{200d}💻",
+            "e\u{301}",
+            "❤\u{fe0f}",
+            "👍🏽",
+            "🇯🇵",
+            "\u{a0}",
+            "\u{3000}",
+            "\u{e000}",
+        ] {
+            let mut editor = drawn();
+            typed(&mut editor, b"ask sam ");
+            let out = typed(&mut editor, text.as_bytes());
+            assert_eq!(out.display, text, "{text:?}: append only, at the cursor");
+            assert_eq!(editor.line_mode(), LineMode::AppendOnly, "{text:?}");
+            let out = typed(&mut editor, b"\r");
+            assert_eq!(out.display, "\r\n");
+            assert_eq!(out.submitted, line(&format!("ask sam {text}")));
+        }
+        // Split across reads.
+        let mut editor = drawn();
+        let e = "日".as_bytes();
+        assert_eq!(typed(&mut editor, &e[..2]).display, "");
+        assert_eq!(typed(&mut editor, &e[2..]).display, "日");
+    }
+
+    #[test]
+    fn append_only_any_other_change_starts_a_fresh_row() {
+        let mut editor = drawn();
+        typed(&mut editor, "ask sam 明日".as_bytes());
+        // Typing: at the cursor, nothing else, whatever the width.
+        assert_eq!(typed(&mut editor, "は".as_bytes()).display, "は");
+        // Backspace: one character off, the whole line again on a fresh row.
+        let out = typed(&mut editor, b"\x7f");
+        assert_eq!(out.display, "\r\ninbox> ask sam 明日");
+        assert!(!out.display.contains('\x1b'), "nothing erased");
+        // A combining mark goes alone.
+        typed(&mut editor, "e\u{301}".as_bytes());
+        let out = typed(&mut editor, b"\x7f");
+        assert_eq!(out.display, "\r\ninbox> ask sam 明日e");
+        // A notice: under the line, then the whole line on a fresh row.
+        assert_eq!(editor.lead(), "\r\n");
+        editor.left();
+        assert_eq!(editor.draw(80), "inbox> ask sam 明日e");
+        // A resize: the whole line again on a fresh row.
+        let out = editor.feed(b"", 40);
+        assert_eq!(out.display, "\r\ninbox> ask sam 明日e");
+        // An ignored key, a refusal: on fresh rows.
+        let out = editor.feed(b"\x01", 40);
+        assert_eq!(
+            out.display,
+            format!("\r\n{KEY_IGNORED}\r\ninbox> ask sam 明日e")
+        );
+        // Back to in place once the line is narrow again.
+        let out = editor.feed(b"\x7f\x7f\x7f", 40);
+        assert_eq!(
+            out.display,
+            "\r\ninbox> ask sam 明日\r\ninbox> ask sam 明\r\ninbox> ask sam "
+        );
+        assert_eq!(editor.line_mode(), LineMode::InPlace);
+        let out = editor.feed(b"x\x7f", 40);
+        assert_eq!(out.display, "x\r\x1b[Kinbox> ask sam ");
+        // Ctrl-U clears it on a fresh row.
+        editor.feed("日".as_bytes(), 40);
+        let out = editor.feed(b"\x15", 40);
+        assert_eq!(out.display, "\r\ninbox> ");
+        assert_eq!(editor.line_mode(), LineMode::InPlace);
+    }
+
+    #[test]
+    fn append_only_never_assumes_a_width_at_the_edge() {
+        // 20 columns: the in-place edge is written for narrow text only.
+        let mut editor = LineEditor::default();
+        editor.draw(20);
+        let out = editor.feed(b"abcdefghijkl", 20);
+        assert_eq!(out.display, "abcdefghijkl");
+        // A wide character at the last column: the terminal places it; nothing follows it.
+        let out = editor.feed("日".as_bytes(), 20);
+        assert_eq!(out.display, "日");
+        let out = editor.feed("本語".as_bytes(), 20);
+        assert_eq!(out.display, "本語");
+        assert_eq!(editor.lead(), "\r\n");
+        let out = editor.feed(b"\x7f\x7f\x7f", 20);
+        assert_eq!(
+            out.display,
+            "\r\ninbox> abcdefghijkl日本\r\ninbox> abcdefghijkl日\r\ninbox> abcdefghijkl"
+        );
+        assert_eq!(editor.line_mode(), LineMode::InPlace);
     }
 
     #[test]
@@ -710,7 +1019,7 @@ mod tests {
         assert_eq!(out.submitted, None);
         assert_eq!(editor.line().len(), MAX_COMMAND);
         let out = typed(&mut editor, b"a\n");
-        assert!(out.display.ends_with(&format!("{TOO_LONG}\r\ninbox> ")));
+        assert!(out.display.ends_with(&refused_with(TOO_LONG)));
         assert_eq!(out.submitted, None);
         assert_eq!(editor.line(), "");
     }
@@ -739,13 +1048,12 @@ mod tests {
         assert_eq!(out.display, "peers\r\n");
         assert_eq!(out.submitted, line("peers"));
         // Cleared (a question opened): nothing of it remains.
-        typed(&mut editor, b"x");
-        let mut editor2 = drawn();
-        typed(&mut editor2, b"review\ny\n");
-        editor2.clear();
-        editor2.draw(80);
-        assert_eq!(typed(&mut editor2, b"").submitted, None);
-        assert_eq!(editor2.line(), "");
+        let mut editor = drawn();
+        typed(&mut editor, b"review\ny\n");
+        editor.clear();
+        editor.draw(80);
+        assert_eq!(typed(&mut editor, b"").submitted, None);
+        assert_eq!(editor.line(), "");
     }
 
     #[test]
@@ -795,14 +1103,17 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_write_means_return_sends_nothing() {
-        let mut editor = drawn();
-        typed(&mut editor, b"revoke ana");
-        editor.set_uncertain();
-        let out = typed(&mut editor, b"\r");
-        assert_eq!(out.submitted, None);
-        assert_eq!(out.display, format!("\r\n{NOT_SHOWN}\r\ninbox> "));
-        assert!(out.discard_input);
+    fn a_failed_write_clears_the_line_at_the_next_key() {
+        for mode in ["revoke ana", "ask sam 明日"] {
+            let mut editor = drawn();
+            typed(&mut editor, mode.as_bytes());
+            editor.set_uncertain();
+            let out = typed(&mut editor, b"\r");
+            assert_eq!(out.submitted, None, "{mode}");
+            assert_eq!(out.display, refused_with(NOT_SHOWN));
+            assert!(out.discard_input);
+            assert_eq!(editor.line(), "");
+        }
     }
 
     fn paste(text: &str) -> Vec<u8> {
@@ -816,6 +1127,7 @@ mod tests {
             ("", "held"),
             ("", "ask sam When?\n"),
             ("", "y\nyes\n"),
+            ("", "明日"),
             ("a", "sk sam When?"),
             ("ask ", "sam When?"),
             ("ask sa", "m When?"),
@@ -827,6 +1139,8 @@ mod tests {
             ("ask sam ", "tab\there"),
             ("ask sam ", "esc\x1b[31m"),
             ("ask sam ", "bidi\u{202e}"),
+            ("ask sam ", "zero\u{200b}width"),
+            ("ask sam ", "\u{200d}joiner first"),
         ] {
             let mut editor = drawn();
             typed(&mut editor, typed_first.as_bytes());
@@ -885,6 +1199,12 @@ mod tests {
             );
             assert!(editor.line().starts_with(first));
         }
+        // A question in other scripts and emoji: taken, and the line is append only.
+        let mut editor = drawn();
+        typed(&mut editor, b"ask sam ");
+        let out = typed(&mut editor, &paste("明日は\n晴れ？👩\u{200d}💻"));
+        assert_eq!(out.display, "明日は 晴れ？👩\u{200d}💻");
+        assert_eq!(editor.line_mode(), LineMode::AppendOnly);
     }
 
     #[test]
@@ -959,5 +1279,28 @@ mod tests {
         assert!(!paste_allowed("ask sam --type", " x"));
         assert!(!paste_allowed("held ", "x"));
         assert!(!paste_allowed("ask", " sam x"));
+    }
+
+    #[test]
+    fn the_classes_are_as_documented() {
+        for c in ['a', '~', 'é', 'Ω', 'ж', '€', '—'] {
+            assert!(narrow(c) && !refused(c, None), "{c:?}");
+        }
+        for c in [
+            '日',
+            '😀',
+            '\u{301}',
+            '\u{a0}',
+            '\u{3000}',
+            '\u{e000}',
+            '\u{1f3fd}',
+        ] {
+            assert!(!narrow(c) && !refused(c, Some('a')), "{c:?}");
+        }
+        for c in ['\u{200d}', '\u{fe0f}', '\u{e0067}', '\u{e0100}'] {
+            assert!(!refused(c, Some('😀')), "{c:?} after a visible character");
+            assert!(refused(c, None) && refused(c, Some(' ')), "{c:?} alone");
+            assert!(refused(c, Some('\u{200d}')), "{c:?} after a joiner");
+        }
     }
 }
