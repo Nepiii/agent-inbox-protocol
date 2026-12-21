@@ -425,13 +425,19 @@ fn the_built_program_pairs_asks_holds_and_releases_only_what_was_approved() {
     // Bob's screen says so, in words: who, and what they learn; no request ID or type.
     let (denied, next) = b.wait_for(
         bt,
-        "* A question from pairing-0001 was refused (project example-garden-app): your permissions do not cover it. pairing-0001 is told only that it was refused.",
+        "* A question from pairing-0001 was refused (project example-garden-app): your permissions do not cover it.",
     );
     assert!(
         !denied.contains("req-") && !denied.contains("activity.query"),
         "{denied}"
     );
-    bt = next;
+    // What it says if it arrives; nothing is claimed of its delivery.
+    bt = b
+        .wait_for(
+            next,
+            "  If the refusal reaches pairing-0001, it will not say why.",
+        )
+        .1;
 
     // 4. Bob refuses a held reply: Alice gets the same uniform refusal.
     a.type_line("ask pairing-0001 --type billing.question --project example-garden-app");
@@ -451,10 +457,7 @@ fn the_built_program_pairs_asks_holds_and_releases_only_what_was_approved() {
     let (header, next) = b.wait_for(bt, "Revision ");
     bt = next;
     b.type_line(&format!("refuse 1 {}", revision(&header)));
-    b.wait_for(
-        bt,
-        "* pairing-0001 was told their question was refused, and not why.",
-    );
+    b.wait_for(bt, "* Your refusal of pairing-0001's question is recorded.");
     at = refusal(&a, at, "pairing-0001", "Is invoice 7 paid?");
 
     // 5. Revocation: at once, and a question on the revoked pairing is not sent.
@@ -2564,15 +2567,25 @@ fn the_program_alone_opens_the_default_inbox_or_starts_setup() {
         "{screen}"
     );
     assert!(!screen.contains(SHARED), "{screen}");
-    // With TMUX or STY set: the reminder, once, at opening; it blocks nothing (quit
-    // still closes the inbox).
+    // With TMUX or STY set: the reminder, once, at opening, set off by an empty line as
+    // the last line before the first prompt; it blocks nothing (quit still closes the
+    // inbox).
     for variable in ["TMUX", "STY"] {
         let mut shared = env.to_vec();
         shared.push((variable, "synthetic-session"));
-        let (screen, code) =
-            bare_on_a_terminal(&home, &shared, "Type help for all the commands.", "quit");
+        let (screen, code) = bare_on_a_terminal(&home, &shared, "inbox> ", "quit");
         assert_eq!(code, 0, "{variable}: {screen}");
         assert_eq!(screen.matches(SHARED).count(), 1, "{variable}: {screen}");
+        assert!(
+            screen.contains(&format!(
+                "No contacts yet. To add one, type:  invite  (or  accept  if you were sent a block)\r\n\r\n{SHARED}\r\ninbox> "
+            )),
+            "{variable}: {screen}"
+        );
+        assert!(
+            screen.find(SHARED) > screen.find("Type help for all the commands."),
+            "{variable}: {screen}"
+        );
         assert!(
             screen.contains("Your inbox is closed."),
             "{variable}: {screen}"

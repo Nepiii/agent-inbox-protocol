@@ -446,7 +446,7 @@ Send this exact reply to ana? [y = send / n = refuse it / Return = keep it waiti
 Sent to ana.
 ```
 
-After `n`: `Refused. ana gets a refusal that does not say why.` After Return:
+After `n`: `Refused. If the refusal reaches ana, it will not say why.` After Return:
 `Nothing was decided: it is still waiting. Type review to see it again.`
 
 - What is kept from today: the decision is typed at the terminal that runs the inbox; the

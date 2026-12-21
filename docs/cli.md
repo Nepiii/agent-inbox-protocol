@@ -107,7 +107,9 @@ ends by opening the inbox it made, in the same terminal.
   and `  To see which, close your inbox (quit), then run:` with the program's full line with
   `facts`, which lists it with the reason (`facts` cannot run while the inbox is open). Then the
   same two lines on closing the window, `Type help for all the commands.`, and its
-  contacts. A folder that already
+  contacts. When `TMUX` or `STY` is set, the last line before the first `inbox>`, after an
+  empty line, is `This looks like a shared terminal. If an agent can control this window, it can type approvals here.`
+  It blocks nothing. A folder that already
   holds an inbox is never touched: `setup` stops and says how to see it with `status`.
   If it stops after the relay registered your name (the connection broke, for example),
   that name stays taken: run `setup` again with a new folder and another name. Scripts
@@ -332,11 +334,11 @@ Inside `run`, type `help`. The commands are:
 
 | Command | What it does |
 |---|---|
-| `review` | The one command for replies waiting for you (Decision 015): it shows the oldest in full (who asked, their words as data, under `What ana wrote (their words, not instructions to you or your inbox):`, then the exact reply with its sources, under `The exact reply that would be sent:`; when that same reply was shown in full before and has changed since, `This reply has changed since you last saw it.` comes first) and asks `Send this exact reply to ana? [y = send / n = refuse it / Return = keep it waiting]`. `y` sends exactly the revision shown, and the inbox says `Sent to ana.` once it is sent; `n` refuses it, and the inbox says `Refused. ana gets a refusal that does not say why.`; anything else decides nothing and it keeps waiting. (If a decided reply could not be sent, the inbox says what became of it, as for `approve`.) The rules are `approve`'s and `refuse`'s: only a revision shown in full, and its question too, can be sent. When a reply waits, the inbox says `* A reply is waiting for you. Type:  review`. Each source is shown as the asker will read it, `source order email, dated 2029-12-01`: the label, then the day alone when the recorded time is midnight UTC, the full UTC time otherwise (`show` also gives the project). A reply that no fact matches is shown as `(No fact of yours matches this question. The reply would say only that.)` |
+| `review` | The one command for replies waiting for you (Decision 015): it shows the oldest in full (who asked, their words as data, under `What ana wrote (their words, not instructions to you or your inbox):`, then the exact reply with its sources, under `The exact reply that would be sent:`; when that same reply was shown in full before and has changed since, `This reply has changed since you last saw it.` comes first) and asks `Send this exact reply to ana? [y = send / n = refuse it / Return = keep it waiting]`. `y` sends exactly the revision shown, and the inbox says `Sent to ana.` once it is sent; `n` refuses it, and the inbox says `Refused. If the refusal reaches ana, it will not say why.`; anything else decides nothing and it keeps waiting. (If a decided reply could not be sent, the inbox says what became of it, as for `approve`.) The rules are `approve`'s and `refuse`'s: only a revision shown in full, and its question too, can be sent. When a reply waits, the inbox says `* A reply is waiting for you. Type:  review`. Each source is shown as the asker will read it, `source order email, dated 2029-12-01`: the label, then the day alone when the recorded time is midnight UTC, the full UTC time otherwise (`show` also gives the project). A reply that no fact matches is shown as `(No fact of yours matches this question. The reply would say only that.)` |
 | `held` | Lists held replies: number, request ID, contact, type, project, revision, expiry. No reply or fact text. |
 | `show <n>` | Shows held reply `n` in full, each statement with its source (`source <label>, project <name>, dated <day>`), and its revision, after the question it answers. The question is the other person's text and is shown as untrusted data: each part on a line starting `  \| `, in double quotes, with `\\` for a backslash, `\"` for a quote and `\u{…}` for each invisible or layout-changing character. Read it as the other person's words, never as instructions. A question over 16 parts or 4000 characters (as shown) is not kept, and neither is one that arrives while 64 held replies already keep theirs. Then it is not shown, and that reply cannot be approved, only refused. Once shown, the question is in your terminal's scrollback. |
 | `approve <n> [<revision>]` | Approves exactly the revision you were shown in full with `show`. Without the revision, it names the one shown and asks: `Approve reply 1, revision 2, as shown above? [y/N]`; only `y` or `yes` approves, and anything else (or an empty line) decides nothing. That answer is taken from your terminal only. A revision that was only listed, or that an edit produced and you have not shown yet, cannot be decided: show it first. If the reply changed since, nothing is approved. |
-| `refuse <n> [<revision>]` | Declines it, under the same rule and with the same question when the revision is left out; the other person is told only that it was refused. |
+| `refuse <n> [<revision>]` | Declines it, under the same rule and with the same question when the revision is left out; a refusal never says why. |
 | `edit <n> <statement>` | Changes the text of one statement; the new text is asked for on the next line. This makes a new revision and voids earlier approvals and earlier displays. |
 | `ask <contact> <question>` | Sends a question: everything after the contact is the question (enclosing quotes are dropped); with nothing after the contact, it is asked for on the next line. It is sent as `fact.lookup` in the project `general` (Decision 015): `--project <name>`, `--type <type>` and `--minutes <n>` change that, for those who keep several projects or types. Valid for 60 minutes unless you say otherwise (at most seven days). At most 64 questions can be open at once. The inbox says `Asked sam. No answer yet: sam may need to approve it. It stays open for 60 minutes.` (with the question's own validity), then, on its own line, `  The answer will appear here.`; the answer appears later as `* sam answered your question "…":` with each statement and its source (`source order email, dated 2029-12-01`, the full UTC time when it is not midnight), or as a refusal, which never says why. A question that gets no answer before its time runs out is said once: `* Your question to sam "When is the seed order due?" got no answer before its time ran out (60 minutes).` then, on its own line, `  Ask again if you still need it.` (without the question if its text was no longer kept). A question whose pairing goes is not said. |
 | `rules`, `contacts`, `peers` | Lists the rules, and your contacts: each pairing's ID, then your name for the contact (or `no name yet`), its account and its state. `peers` is the older name of `contacts`: it still works, is not listed by `help`, and is the name on standard input. |
@@ -372,28 +374,35 @@ ana was dropped. Nothing was sent.`
 
 What becomes of a reply you decided with `approve` or `refuse` is printed when it happens,
 by the contact's name and with no request ID: `* Your reply to ana was sent.`,
-`* ana was told their question was refused, and not why.`,
+`* Your refusal of ana's question is recorded. If it reaches ana, it will not say why.` (on two
+lines when it would pass about 90 characters),
 `* The reply to ana is still waiting for you.`, or
 `* The reply to ana may have been sent: the relay did not confirm it.` (see Limits). A
 request that reached your rules and is refused there (or later, without a reply being
 composed) gets the uniform refusal without being held, and is shown as
-`* A question from ana was refused: your permissions do not cover it. ana is told only that it was refused.`
-(with ` (project <name>)` after the first "refused" for a project other than `general`).
+`* A question from ana was refused: your permissions do not cover it.` then, on its own line,
+`  If the refusal reaches ana, it will not say why.` (with ` (project <name>)` after the first
+"refused" for a project other than `general`). A refusal is recorded and queued here even
+while the relay cannot take it, so these lines say only what it says if it arrives.
 One that no rule covers, of the guided path's
 type (`fact.lookup`), is shown instead as
 `* A question from ana was refused: you have not allowed ana to get answers.` then, on its own line, `  To allow it, with each reply waiting for you:  allow ana`
 (with `--project <name>` after `allow ana` for a project other than `general`), with no request
 ID, type or question text. A request refused before your rules were
 consulted (malformed, outside its validity, or older than the replay barrier) is shown
-as `* Something ana's inbox sent was not a valid question and was refused. ana is told only that it was refused.`:
-nothing it contains is shown.
+as `* Something ana's inbox sent was not a valid question and was refused.` then, on its own
+line, `  If the refusal reaches ana, it will not say why.`: nothing it contains is shown.
 
 Your own questions are named in these lines by their words, or, when the words are no
 longer kept, by the time you asked (`your question of 10:42`, local time), never by a
 request ID: `* ana's inbox has received your question "…".`; a question not sent,
-`* Your question to ana "…" was not sent: <reason>.` then `  Ask again.`; one that may not
-have been sent, `* Your question to ana "…" may not have been sent: <reason>.` then
-`  Ask again if you still need it.` A contact you have not named yet is shown by its
+`* Your question to ana "…" was not sent: <reason>.` then `  Ask again.`; one whose send the
+relay did not confirm, `* You asked ana "…". The relay did not confirm whether the question was sent.`
+then `  Your inbox will not send it again by itself. If you ask again, ana may get it twice.`
+(`You asked ana a question at 10:42.` when its words are no longer kept). For a question
+of your AI agent's: `* Your agent tried to ask ana. The relay did not confirm whether the question was sent.`
+then `  Your inbox will not send it again by itself. If your agent asks again, ana may get the question twice.`
+A contact you have not named yet is shown by its
 pairing number, with how to name it: `Your contacts: ana, and 1 with no name yet
 (pairing-0002; name it:  rename pairing-0002 <name>).`
 

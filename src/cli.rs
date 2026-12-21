@@ -4263,11 +4263,6 @@ async fn run_with_extras<R: AsyncBufRead + Unpin, W: Write + Clone + 'static>(
     for line in opening_lines(&dir) {
         let _ = writeln!(output, "{line}");
     }
-    // Once, at opening: a window an agent may control can type approvals (it blocks
-    // nothing, and its silence is not a safety check).
-    if let Some(line) = shared_terminal_line(|name| std::env::var_os(name).is_some()) {
-        let _ = writeln!(output, "{line}");
-    }
     if !extras.from_setup {
         let _ = writeln!(output, "Type help for all the commands.");
     }
@@ -4378,6 +4373,12 @@ async fn run_with_extras<R: AsyncBufRead + Unpin, W: Write + Clone + 'static>(
     }
     if extras.from_setup {
         terminal = terminal.with_setup_hints();
+    }
+    // Once, at opening, the last line before the first prompt: a window an agent may
+    // control can type approvals (it blocks nothing, and its silence is not a safety
+    // check).
+    if let Some(line) = shared_terminal_line(|name| std::env::var_os(name).is_some()) {
+        terminal = terminal.with_opening_notice(line);
     }
     OWNER_LOOP_STARTED.store(true, std::sync::atomic::Ordering::SeqCst);
     owner
@@ -4491,6 +4492,8 @@ pub struct Terminal<R, W> {
     /// The session `setup` opened: the first listing of an inbox with no contacts gives
     /// setup's hints ([`SETUP_CONTACT_HINTS`]) in place of the contacts line.
     setup_hints: bool,
+    /// Said once, before the first prompt: see [`Terminal::with_opening_notice`].
+    opening_notice: Option<String>,
     /// `quit` was typed: the held list it asked for says whether a reply waits, which is
     /// then asked about before the inbox closes.
     quitting: bool,
@@ -4648,7 +4651,7 @@ pub const RUN_COMMANDS: &[RunCommand] = &[
         args: &["<n>", "[<revision>]"],
         machine: false,
         about:
-            "refuse it; the other person is told only that it was refused (asks to confirm it without a revision)",
+            "refuse it; a refusal never says why (asks to confirm it without a revision)",
     },
     RunCommand {
         name: "edit",
@@ -4819,6 +4822,9 @@ const INVITE_MINUTES: u64 = 30;
 /// are no longer kept.
 const ASKED_AT_KEPT: usize = 256;
 
+/// Past this many characters a notice goes on two lines, the second indented.
+const NOTICE_WIDTH: usize = 90;
+
 /// How many of the agent's questions are remembered by whom they were asked of.
 const AGENT_ASKED_KEPT: usize = 1024;
 
@@ -4888,6 +4894,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
             contacts: Vec::new(),
             contacts_known: false,
             setup_hints: false,
+            opening_notice: None,
             quitting: false,
             reviewing: false,
             pending: std::collections::VecDeque::new(),
@@ -5707,6 +5714,13 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
     /// listing gives setup's hints for adding one.
     pub fn with_setup_hints(mut self) -> Self {
         self.setup_hints = true;
+        self
+    }
+
+    /// A line said once, set off by an empty line, as the last line before the first
+    /// prompt (the shared-terminal reminder).
+    pub fn with_opening_notice(mut self, line: &str) -> Self {
+        self.opening_notice = Some(line.to_owned());
         self
     }
 
@@ -6937,6 +6951,11 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
             // The prompt, once for each wait for a command (not inside a question), after the
             // last command's own result line when that line is on its way.
             let holding = self.holding_prompt();
+            if self.waiting.is_none() && !holding {
+                if let Some(line) = self.opening_notice.take() {
+                    self.say(format!("\n{line}"));
+                }
+            }
             if self.prompt && !self.prompted.get() && self.waiting.is_none() && !holding {
                 self.prompted
                     .set(write!(self.out, "{PROMPT}").is_ok() && self.out.flush().is_ok());
@@ -7034,9 +7053,10 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
             match released {
                 Released::Sent => return self.say(format!("Sent to {who}.")),
                 Released::Refused => {
+                    // Recorded and queued here; whether it reaches them is not known yet.
                     return self.say(format!(
-                        "Refused. {who} gets a refusal that does not say why."
-                    ))
+                        "Refused. If the refusal reaches {who}, it will not say why."
+                    ));
                 }
                 _ => {}
             }
@@ -7054,7 +7074,17 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
         self.say(match released {
             Released::Sent => format!("* Your reply to {who} was sent."),
             Released::Refused => {
-                format!("* {who} was told their question was refused, and not why.")
+                // Recorded and queued here: nothing is claimed of its delivery.
+                let line = format!(
+                    "* Your refusal of {who}'s question is recorded. If it reaches {who}, it will not say why."
+                );
+                if line.chars().count() > NOTICE_WIDTH {
+                    format!(
+                        "* Your refusal of {who}'s question is recorded.\n  If it reaches {who}, it will not say why."
+                    )
+                } else {
+                    line
+                }
             }
             Released::Held => format!("* The reply to {who} is still waiting for you."),
             Released::Uncertain => {
@@ -7137,12 +7167,12 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
                     format!(" (project {})", inert(project))
                 };
                 self.say(format!(
-                    "* A question from {who} was refused{project}: your permissions do not cover it. {who} is told only that it was refused."
+                    "* A question from {who} was refused{project}: your permissions do not cover it.\n  If the refusal reaches {who}, it will not say why."
                 ))
             }
             // Nothing of an invalid request is shown.
             None => self.say(format!(
-                "* Something {who}'s inbox sent was not a valid question and was refused. {who} is told only that it was refused."
+                "* Something {who}'s inbox sent was not a valid question and was refused.\n  If the refusal reaches {who}, it will not say why."
             )),
         }
     }
@@ -7295,11 +7325,16 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
                 "* {}'s answer arrived after your agent's session had ended. It was discarded.",
                 self.agent_asked_whom(&request_id)
             ),
+            // The attempted action first, then what is not known, and what follows.
             AgentEvent::Uncertain { request_id } => {
                 let who = self.agent_asked_whom(&request_id);
-                let who = if who == AGENT_ASKED_UNKNOWN { "a contact".to_owned() } else { who };
+                let (who, again) = if who == AGENT_ASKED_UNKNOWN {
+                    ("a contact".to_owned(), "that contact".to_owned())
+                } else {
+                    (who.clone(), who)
+                };
                 format!(
-                    "* A question your agent sent to {who} may not have been sent. It will not be sent again."
+                    "* Your agent tried to ask {who}. The relay did not confirm whether the question was sent.\n  Your inbox will not send it again by itself. If your agent asks again, {again} may get the question twice."
                 )
             }
         };
@@ -7330,11 +7365,23 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
         ));
     }
 
-    fn uncertain(&mut self, pairing_id: &str, request_id: &str, why: &str) {
+    /// The owner's question whose send is not known: what was attempted, then what is not
+    /// known and what follows. The relay's own reason is not repeated.
+    fn uncertain(&mut self, pairing_id: &str, request_id: &str, _why: &str) {
         self.asks_pending.remove(request_id);
-        let line = self.question_line(pairing_id, request_id, "may not have been sent", why);
+        let who = self.who(pairing_id);
+        let asked = match self.question_words(request_id) {
+            Some(words) if words.starts_with('"') => format!("You asked {who} {words}."),
+            Some(time) => format!(
+                "You asked {who} a question at {}.",
+                time.trim_start_matches("of ")
+            ),
+            None => format!("You asked {who} a question."),
+        };
         self.forget_question(request_id);
-        self.say(format!("{line}\n  Ask again if you still need it."));
+        self.say(format!(
+            "* {asked} The relay did not confirm whether the question was sent.\n  Your inbox will not send it again by itself. If you ask again, {who} may get it twice."
+        ));
     }
 
     fn question_closed(&mut self, pairing_id: &str, request_id: &str, timed_out: bool) {
@@ -8866,7 +8913,7 @@ mod tests {
         assert!(!out.contains("\n  peers"), "{out}");
         assert!(out.contains("refuse <n> [<revision>]"), "{out}");
         for about in [
-            "refuse it; the other person is told only that it was refused",
+            "refuse it; a refusal never says why",
             "end a contact, now",
             "remove an ended contact from your list",
         ] {
@@ -8963,6 +9010,61 @@ mod tests {
         );
     }
 
+    /// v0.2.1: a refusal recorded here while it cannot be handed over yet (the outbox is
+    /// down: the release layer still reports `Refused`, tests/release.rs) is said only as
+    /// recorded, and what it says if it arrives: no claim that it was sent, told or
+    /// received; after `review`'s n, after `refuse`, and for a refusal by the rules.
+    #[test]
+    fn a_refusal_claims_no_delivery() {
+        let key = ItemKey::new("pairing-0001", "req-b1");
+        let mut t = named("", "ana");
+        t.reviewed.insert(key.clone());
+        t.settled(&key, Released::Refused);
+        t.settled(&key, Released::Refused);
+        t.refused(&key, Some((DEFAULT_TYPE, DEFAULT_PROJECT)));
+        t.refused(&key, None);
+        let out = printed(&t);
+        assert_eq!(
+            out,
+            "Refused. If the refusal reaches ana, it will not say why.\n\
+             * Your refusal of ana's question is recorded. If it reaches ana, it will not say why.\n\
+             * A question from ana was refused: your permissions do not cover it.\n  If the refusal reaches ana, it will not say why.\n\
+             * Something ana's inbox sent was not a valid question and was refused.\n  If the refusal reaches ana, it will not say why.\n"
+        );
+        for claim in [
+            "told",
+            "gets a",
+            "was sent",
+            "is sent",
+            "received",
+            "delivered",
+            "uniform",
+        ] {
+            assert!(!out.contains(claim), "{claim}: {out}");
+        }
+        // Past the width, the notice goes on two lines.
+        let long = "a-contact-with-a-long-name";
+        let mut t = named("", long);
+        t.settled(&key, Released::Refused);
+        assert_eq!(
+            printed(&t),
+            format!("* Your refusal of {long}'s question is recorded.\n  If it reaches {long}, it will not say why.\n")
+        );
+    }
+
+    /// The shared-terminal reminder: once, after an empty line, as the last line before
+    /// the first prompt.
+    #[tokio::test]
+    async fn the_opening_notice_comes_last_before_the_first_prompt() {
+        let mut t = named("held\nheld\n", "ana").with_opening_notice(SHARED_TERMINAL);
+        t.prompt = true;
+        assert!(matches!(t.next().await, Some(Command::Summary)));
+        assert_eq!(printed(&t), format!("\n{SHARED_TERMINAL}\ninbox> "));
+        t.answer(Outcome::Summary(vec![]));
+        assert!(matches!(t.next().await, Some(Command::Summary)));
+        assert_eq!(printed(&t).matches(SHARED_TERMINAL).count(), 1);
+    }
+
     /// v0.2.1: the agent endpoint's lines name the contact, the owner's template and the
     /// grant's purpose; no request ID, pairing ID or request type.
     #[test]
@@ -9026,9 +9128,9 @@ mod tests {
                  * ana's answer was handed to your agent.\n\
                  * ana's answer could not be handed to your agent: its session had ended. The answer was discarded.\n\
                  * ana's answer arrived after your agent's session had ended. It was discarded.\n\
-                 * A question your agent sent to ana may not have been sent. It will not be sent again.\n\
+                 * Your agent tried to ask ana. The relay did not confirm whether the question was sent.\n  Your inbox will not send it again by itself. If your agent asks again, ana may get the question twice.\n\
                  * A contact's answer was handed to your agent.\n\
-                 * A question your agent sent to a contact may not have been sent. It will not be sent again.\n"
+                 * Your agent tried to ask a contact. The relay did not confirm whether the question was sent.\n  Your inbox will not send it again by itself. If your agent asks again, that contact may get the question twice.\n"
             )
         );
         let out = printed(&t);
@@ -9157,7 +9259,7 @@ mod tests {
             (
                 "n",
                 Released::Refused,
-                "Refused. bob gets a refusal that does not say why.",
+                "Refused. If the refusal reaches bob, it will not say why.",
             ),
         ] {
             let input: &'static str = if typed == "y" {
@@ -11521,7 +11623,7 @@ mod tests {
             printed(&t),
             "* A question from ana was refused: you have not allowed ana to get answers.\n  To allow it, with each reply waiting for you:  allow ana\n\
              * A question from ana was refused: you have not allowed ana to get answers.\n  To allow it, with each reply waiting for you:  allow ana --project garden-app\n\
-             * A question from ana was refused: your permissions do not cover it. ana is told only that it was refused.\n"
+             * A question from ana was refused: your permissions do not cover it.\n  If the refusal reaches ana, it will not say why.\n"
         );
     }
 
@@ -12197,11 +12299,11 @@ mod tests {
         t.refused(&ItemKey::new("pairing-0001", "req-\u{1b}[2Jbad"), None);
         let out = printed(&t);
         assert!(
-            out.contains("* A question from pairing-0001 was refused (project example-garden-app): your permissions do not cover it. pairing-0001 is told only that it was refused."),
+            out.contains("* A question from pairing-0001 was refused (project example-garden-app): your permissions do not cover it.\n  If the refusal reaches pairing-0001, it will not say why.\n"),
             "{out}"
         );
         assert!(
-            out.contains("* Something pairing-0001's inbox sent was not a valid question and was refused. pairing-0001 is told only that it was refused."),
+            out.contains("* Something pairing-0001's inbox sent was not a valid question and was refused.\n  If the refusal reaches pairing-0001, it will not say why.\n"),
             "{out}"
         );
         for gone in ["req-", "activity.query", "peer", "uniform"] {
@@ -12217,7 +12319,7 @@ mod tests {
                 "* The reply to pairing-0001 may have been sent: the relay did not confirm it."
             ) && out.contains("revision 8")
         );
-        assert!(out.contains("* Your reply to pairing-0001 was sent.\n* pairing-0001 was told their question was refused, and not why.\n"), "{out}");
+        assert!(out.contains("* Your reply to pairing-0001 was sent.\n* Your refusal of pairing-0001's question is recorded.\n  If it reaches pairing-0001, it will not say why.\n"), "{out}");
         assert!(!out.contains("password=x"), "a typed line was echoed");
     }
 
@@ -12409,7 +12511,7 @@ mod tests {
         assert_eq!(
             out,
             "* ana's inbox has received your question \"When is the seed order due?\".\n\
-             * Your question to ana \"When is the seed order due?\" may not have been sent: the relay did not answer.\n  Ask again if you still need it.\n"
+             * You asked ana \"When is the seed order due?\". The relay did not confirm whether the question was sent.\n  Your inbox will not send it again by itself. If you ask again, ana may get it twice.\n"
         );
         // Its words are forgotten now; an answer that still comes names it by its time.
         t.out.clear();
@@ -12484,7 +12586,7 @@ mod tests {
         assert_eq!(
             printed(&t),
             "* Your reply to ana was sent.\n\
-             * ana was told their question was refused, and not why.\n\
+             * Your refusal of ana's question is recorded. If it reaches ana, it will not say why.\n\
              * The reply to ana is still waiting for you.\n\
              * The reply to ana may have been sent: the relay did not confirm it.\n\
              * The reply to ana was dropped. Nothing was sent.\n"
