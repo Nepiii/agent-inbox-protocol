@@ -221,7 +221,7 @@ async fn two_owners_pair_ask_and_approve_through_the_program() {
                     "What deadline did we agree for the seed order?",
                     &[
                         DEADLINE,
-                        "source note:example-001, recorded 2030-02-10T09:00:00Z",
+                        "source note:example-001, dated 2030-02-10T09:00:00Z",
                     ],
                 ),
                 30,
@@ -307,7 +307,7 @@ async fn two_owners_pair_ask_and_approve_through_the_program() {
                     "What is the invoice amount for the seed order?",
                     &[
                         EDITED,
-                        "source note:example-003, recorded 2026-11-01T12:00:00Z",
+                        "source note:example-003, dated 2026-11-01T12:00:00Z",
                     ],
                 ),
                 30,
@@ -963,7 +963,7 @@ async fn an_inbox_from_an_existing_account_pairs_and_answers() {
                     "What deadline did we agree for the seed order?",
                     &[
                         DEADLINE,
-                        "source note:example-001, recorded 2030-02-10T09:00:00Z",
+                        "source note:example-001, dated 2030-02-10T09:00:00Z",
                     ],
                 ),
                 30,
