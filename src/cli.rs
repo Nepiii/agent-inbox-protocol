@@ -6217,7 +6217,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                     Some(name) => (format!("You named this contact {name}. "), name.clone()),
                     None => (
                         format!(
-                            "Accepted, but the name could not be saved, so your inbox has stopped.\nSend the block below as usual. Then quit, open your inbox again and name this contact:  rename {pairing_id} <name>\n"
+                            "Accepted, but the name could not be saved, so your inbox has stopped sending and receiving.\nSend the block below as usual. Then quit, open your inbox again and name this contact:  rename {pairing_id} <name>\n"
                         ),
                         "them".to_owned(),
                     ),
@@ -6304,7 +6304,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                     "Paired with {name}. They have no permission to receive an answer yet.\nTo let {name} get answers from you:  fact add  then  allow {name}\nTo ask {name} something:  ask {name} your question"
                 )),
                 None => self.say(format!(
-                    "Paired, but the name could not be saved, so your inbox has stopped.\nQuit, then open your inbox again and name this contact:  rename {pairing_id} <name>"
+                    "Paired, but the name could not be saved, so your inbox has stopped sending and receiving.\nQuit, then open your inbox again and name this contact:  rename {pairing_id} <name>"
                 )),
             },
             Outcome::Summary(held) => {
@@ -8935,7 +8935,7 @@ mod tests {
         let out = printed(&t);
         assert!(
             out.starts_with(
-                "Accepted, but the name could not be saved, so your inbox has stopped.\n\
+                "Accepted, but the name could not be saved, so your inbox has stopped sending and receiving.\n\
                  Send the block below as usual. Then quit, open your inbox again and name this contact:  rename pairing-0002 <name>\n\
                  Not paired yet: one more exchange.\n\nSend them this block, and only this block:\n"
             ),
@@ -8958,7 +8958,7 @@ mod tests {
         t.answer(Outcome::Confirmed("pairing-0002".into(), None));
         assert_eq!(
             printed(&t),
-            "Paired, but the name could not be saved, so your inbox has stopped.\n\
+            "Paired, but the name could not be saved, so your inbox has stopped sending and receiving.\n\
              Quit, then open your inbox again and name this contact:  rename pairing-0002 <name>\n"
         );
     }
