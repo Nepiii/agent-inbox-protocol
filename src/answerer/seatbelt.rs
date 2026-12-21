@@ -180,3 +180,44 @@ pub fn probe(t: &ProbeTargets) -> ProbeReport {
         exec: denied_if(exec.as_deref().is_none_or(can_start)),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Set in the child this test starts: the child applies the production profile and
+    /// prints the socket families it could still make.
+    const CHILD: &str = "AIP_SEATBELT_SOCKET_CHILD";
+
+    /// The production profile denies creating a socket of every family the probe tries,
+    /// and names the families it does not. Run in a child of its own (this test program,
+    /// started again for this test alone), since a profile applies to its process for good.
+    #[test]
+    fn the_profile_denies_every_socket_family() {
+        if std::env::var_os(CHILD).is_some() {
+            confine(PROFILE, None).expect("the profile applies");
+            let made = super::super::probe::sockets_made();
+            println!("SOCKETS-MADE {made:?}");
+            return;
+        }
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "answerer::seatbelt::tests::the_profile_denies_every_socket_family",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        let line = text
+            .lines()
+            .find(|l| l.starts_with("SOCKETS-MADE "))
+            .unwrap_or_else(|| panic!("the child reported nothing: {text}"));
+        assert_eq!(
+            line, "SOCKETS-MADE []",
+            "families (AF_UNIX=1, AF_INET=2, AF_ROUTE=17, AF_INET6=30) still made under the profile"
+        );
+    }
+}
