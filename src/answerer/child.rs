@@ -436,6 +436,7 @@ pub(super) fn await_ready(
 /// Where the box's scratch folder is, inside the box.
 pub(super) const BOX_SCRATCH: &str = "/scratch";
 /// Where the answerer's program is, inside the box.
+#[cfg(target_os = "linux")]
 pub(super) const BOX_PROGRAM: &str = "/answerer";
 
 /// The answerer's arguments.
@@ -637,22 +638,51 @@ pub fn run_answerer(args: &[String]) -> Result<(), String> {
 /// Test-only: writes the descriptors this process holds, before it closes any.
 #[cfg(feature = "test-support")]
 fn report_fds(to: &Path) -> Result<(), String> {
-    let folder = if cfg!(target_os = "linux") {
-        "/proc/self/fd"
-    } else {
-        "/dev/fd"
-    };
     let mut out = String::new();
-    for e in std::fs::read_dir(folder)
+    #[cfg(target_os = "linux")]
+    for e in std::fs::read_dir("/proc/self/fd")
         .map_err(|_| "could not list the descriptors")?
         .flatten()
     {
+        let name = e.file_name().to_string_lossy().into_owned();
         let target = std::fs::read_link(e.path())
             .map(|t| t.to_string_lossy().into_owned())
             .unwrap_or_default();
-        out.push_str(&format!("{}\t{target}\n", e.file_name().to_string_lossy()));
+        out.push_str(&format!("{name}\t{target}\n"));
+    }
+    // macOS: the kernel's own list (proc_pidinfo), which opens no descriptor to list them,
+    // so every descriptor in it was there before; each is described by fstat, since there
+    // are no links to read.
+    #[cfg(target_os = "macos")]
+    {
+        let mut room = fd_list_room().map_err(|_| "could not list the descriptors")?;
+        let held = open_fds(&mut room).map_err(|_| "could not list the descriptors")?;
+        for info in held {
+            out.push_str(&format!("{}\t{}\n", info.proc_fd, described(info.proc_fd)));
+        }
     }
     std::fs::write(to, out).map_err(|_| "could not write the descriptor report".into())
+}
+
+/// Test-only, off Linux: what descriptor `fd` is, in the words the Linux report uses
+/// ("socket:", "/dev/null"), or "dir" or "other".
+#[cfg(all(feature = "test-support", not(target_os = "linux")))]
+fn described(fd: i32) -> String {
+    // SAFETY: all-zero stat values are valid to be overwritten.
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    let mut null: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `st` and `null` are writable; the path is NUL-terminated.
+    let ok = unsafe { libc::fstat(fd, &mut st) } == 0;
+    let null_ok = unsafe { libc::stat(c"/dev/null".as_ptr(), &mut null) } == 0;
+    if !ok {
+        return "other".into();
+    }
+    match st.st_mode & libc::S_IFMT {
+        libc::S_IFSOCK => "socket:".into(),
+        libc::S_IFDIR => "dir".into(),
+        libc::S_IFCHR if null_ok && st.st_rdev == null.st_rdev => "/dev/null".into(),
+        _ => "other".into(),
+    }
 }
 
 /// Closes every descriptor above 2 except `keep`.
