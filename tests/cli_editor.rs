@@ -609,17 +609,16 @@ fn the_prompt_comes_back_after_a_notice_with_exactly_what_was_typed() {
     b.typed("\x15");
 
     // A question in other scripts, an ideographic space among them: the editor sends the
-    // line exactly as shown (U+3000 included). `ask` then joins the words of a question
-    // given on its own line with single spaces, as it always has: U+3000 is whitespace
-    // to it, so the question goes out with U+0020 there (reported separately; not the
-    // editor's doing).
+    // line exactly as shown (U+3000 included), and `ask` sends the question as typed
+    // after the contact, U+3000 kept. A line that quotes it back writes U+3000 as
+    // `\u{3000}`, as such lines always have (unchanged).
     let question = "明日\u{3000}晴れ？😀";
     b.typed(&format!("ask pairing-0001 {question}\r"));
     b.wait("the line as typed", |_, out| {
         plain(out).contains(&format!("inbox> ask pairing-0001 {question}\n"))
     });
     b.wait_count("Asked pairing-0001", 2);
-    b.wait_count("your question \"明日 晴れ？😀\"", 1);
+    b.wait_count("your question \"明日\\u{3000}晴れ？😀\"", 1);
 
     // The Escape key alone clears the line; help says how a line is corrected.
     b.typed("revoke pairing-0001\x1b");

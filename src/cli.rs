@@ -5905,25 +5905,32 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                 self.say("New text of the statement (one line):");
                 None
             }
-            ["ask", peer, rest @ ..] => {
+            ["ask", peer, ..] => {
                 // Decision 015, 4: the type is fact.lookup and the project general unless
                 // named; the question follows the contact on the line, or comes on the next.
+                // The grammar, shared with paste provenance, is `askline`'s.
+                use crate::askline::Part;
                 let usage = "ask <contact> <question>   (options: --project <name>, --type <type>, --minutes <n>)";
                 let (mut request_type, mut project, mut minutes) =
                     (DEFAULT_TYPE.to_owned(), DEFAULT_PROJECT.to_owned(), 60_i64);
-                let mut text: Vec<&str> = Vec::new();
-                let mut words = rest.iter();
-                while let Some(word) = words.next() {
-                    match *word {
-                        "--type" | "--project" | "--minutes" => {
-                            let Some(value) = words.next() else {
-                                self.say(usage);
-                                return None;
-                            };
-                            match *word {
-                                "--type" => request_type = (*value).to_owned(),
-                                "--project" => project = (*value).to_owned(),
-                                _ => match value.parse::<i64>() {
+                let spans = crate::askline::words(line);
+                let parts = crate::askline::parts(line, &spans[2..]);
+                let at = |(s, e): crate::askline::Span| &line[s..e];
+                for part in &parts {
+                    match *part {
+                        Part::Text(_) => {}
+                        Part::Unknown(_) | Part::Option { value: None, .. } => {
+                            self.say(usage);
+                            return None;
+                        }
+                        Part::Option {
+                            name,
+                            value: Some(value),
+                        } => {
+                            match at(name) {
+                                "--type" => request_type = at(value).to_owned(),
+                                "--project" => project = at(value).to_owned(),
+                                _ => match at(value).parse::<i64>() {
                                     Ok(m) if (1..=7 * 24 * 60).contains(&m) => minutes = m,
                                     _ => {
                                         self.say("The validity is a number of minutes, at most seven days.");
@@ -5932,11 +5939,6 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                                 },
                             }
                         }
-                        other if other.starts_with("--") && text.is_empty() => {
-                            self.say(usage);
-                            return None;
-                        }
-                        other => text.push(other),
                     }
                 }
                 // A peer refuses a longer project (spec 5.1). The name is not repeated.
@@ -5951,15 +5953,11 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                         return None;
                     }
                 };
-                if !text.is_empty() {
-                    // The question as typed after the contact, with its words as they were
-                    // (only the spaces between them made single), without enclosing quotes.
-                    let joined = text.join(" ");
-                    let question = joined
-                        .strip_prefix('"')
-                        .and_then(|q| q.strip_suffix('"'))
-                        .unwrap_or(&joined)
-                        .to_owned();
+                if let Some(question) = crate::askline::Question::of(line, &parts) {
+                    // The question as typed after the contact (`askline`): kept as it is
+                    // between its first word and its last, parts that an option interrupts
+                    // joined with one space, a pair of enclosing quotes dropped.
+                    let question = question.text(line);
                     return self.question(pairing_id, &request_type, &project, minutes, &question);
                 }
                 self.waiting = Some(Waiting::Question {
@@ -9868,6 +9866,57 @@ mod tests {
             .ok()
     }
 
+    /// review-security, 12-21: pasted question text never supplies an option, its value
+    /// or a separator of one. A pasted `--project x` after a typed `ask <contact> ` is
+    /// refused whole and sets nothing; a pasted body is taken as question text (a pasted
+    /// tab one space) and the options typed around it keep their meaning.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pasted_question_text_never_sets_an_option() {
+        let (mut terminal, tty, mut master, screen) = console_on_pty();
+        terminal.contacts = vec![Peer {
+            pairing_id: "pairing-0001".into(),
+            name: None,
+            user_id: "@bob:relay.test".into(),
+            state: "active",
+            paired_on: None,
+        }];
+        terminal.contacts_known = true;
+        assert!(next_soon(&mut terminal).await.is_none());
+        assert!(tty.editing());
+        for pasted in ["--project x When?", "When? --project x", "\"When?\""] {
+            master.write_all(b"ask pairing-0001 ").unwrap();
+            assert!(next_soon(&mut terminal).await.is_none());
+            master
+                .write_all(format!("\x1b[200~{pasted}\x1b[201~").as_bytes())
+                .unwrap();
+            assert!(next_soon(&mut terminal).await.is_none(), "{pasted}");
+            assert_eq!(terminal.editor.line(), "", "{pasted}: refused whole");
+            master.write_all(b"\r").unwrap();
+            assert!(next_soon(&mut terminal).await.is_none(), "nothing sent");
+        }
+        assert_eq!(
+            screen.text().matches(crate::editor::PASTE_REFUSED).count(),
+            3,
+            "{}",
+            screen.text()
+        );
+        master
+            .write_all(b"ask pairing-0001 --type t.x \x1b[200~Is  it\tlate?\x1b[201~")
+            .unwrap();
+        assert!(next_soon(&mut terminal).await.is_none());
+        master.write_all(b" --project farm\r").unwrap();
+        let Some(Some(Command::Ask { message, .. })) = next_soon(&mut terminal).await else {
+            panic!("{}", screen.text())
+        };
+        assert_eq!(message["parts"][0]["text"], "Is  it late?");
+        let meta = &message["metadata"][REQUEST_EXT];
+        assert_eq!(
+            (&meta["type"], &meta["project"]),
+            (&json!("t.x"), &json!("farm"))
+        );
+    }
+
     /// #271: a line whose own echo did not reach the screen is never sent, even with its
     /// Return in the same read: it is cleared, and said.
     #[cfg(target_os = "linux")]
@@ -12849,6 +12898,119 @@ mod tests {
             "{}",
             printed(&t)
         );
+    }
+
+    /// The questions and fields a console reading `input` asks, in order.
+    async fn asked_from(input: &'static str) -> (Vec<Value>, String) {
+        let mut t = terminal(input);
+        let mut asked = Vec::new();
+        while let Some(command) = t.next().await {
+            let Command::Ask { message, .. } = command else {
+                panic!("{}", printed(&t))
+            };
+            // Accepted, so that the next line is read.
+            t.asking = None;
+            asked.push(message);
+        }
+        (asked, printed(&t))
+    }
+
+    fn fields(message: &Value) -> (String, String, String, i64) {
+        let meta = &message["metadata"][REQUEST_EXT];
+        let at =
+            |name: &str| OffsetDateTime::parse(meta[name].as_str().unwrap(), &Rfc3339).unwrap();
+        (
+            message["parts"][0]["text"].as_str().unwrap().to_owned(),
+            meta["type"].as_str().unwrap().to_owned(),
+            meta["project"].as_str().unwrap().to_owned(),
+            (at("expiresAt") - at("createdAt")).whole_minutes(),
+        )
+    }
+
+    /// design-ux and review-security, 12-21: the question on the `ask` line is sent as it
+    /// was typed after the contact, U+3000 and repeated spaces kept; only the whitespace
+    /// at its two ends is left out. The same text on a line of its own is the same
+    /// question.
+    #[tokio::test]
+    async fn an_inline_question_is_sent_as_typed() {
+        let (asked, out) = asked_from(
+            "ask pairing-0001 明日\u{3000}晴れ？\n\
+             ask pairing-0001\n明日\u{3000}晴れ？\n\
+             ask pairing-0001   Is  the   seed order,  due?   \n\
+             ask pairing-0001\nIs  the   seed order,  due?\n\
+             ask pairing-0001 \u{3000}明日\u{3000}\n",
+        )
+        .await;
+        let texts: Vec<String> = asked.iter().map(|m| fields(m).0).collect();
+        assert_eq!(
+            texts,
+            [
+                "明日\u{3000}晴れ？",
+                "明日\u{3000}晴れ？",
+                "Is  the   seed order,  due?",
+                "Is  the   seed order,  due?",
+                "明日",
+            ],
+            "{out}"
+        );
+        // The inline and the prompted question are the same payload, fields and all.
+        for pair in [(0, 1), (2, 3)] {
+            assert_eq!(fields(&asked[pair.0]), fields(&asked[pair.1]));
+        }
+    }
+
+    /// The options keep their meaning before and after question words, the words they
+    /// interrupt are joined with one space, and a pair of enclosing quotes is dropped as
+    /// before.
+    #[tokio::test]
+    async fn options_and_quotes_read_as_before_around_a_question_as_typed() {
+        let (asked, out) = asked_from(
+            "ask pairing-0001 --project farm --type t.x --minutes 5 Is  it late?\n\
+             ask pairing-0001 Is  it late? --project farm --type t.x --minutes 5\n\
+             ask pairing-0001 Is  it --project farm late?  --minutes 5 --type t.x\n\
+             ask pairing-0001 \"Is  it late?\"\n\
+             ask pairing-0001 --project farm \"Is  it late?\" --minutes 5\n\
+             ask pairing-0001 \"Is it\" late?\n\
+             ask pairing-0001 \"\n\
+             ask pairing-0001 Is it --other late?\n",
+        )
+        .await;
+        let got: Vec<_> = asked.iter().map(fields).collect();
+        let full = |text: &str| (text.to_owned(), "t.x".to_owned(), "farm".to_owned(), 5_i64);
+        let plain = |text: &str| {
+            (
+                text.to_owned(),
+                DEFAULT_TYPE.to_owned(),
+                DEFAULT_PROJECT.to_owned(),
+                60_i64,
+            )
+        };
+        assert_eq!(
+            got,
+            [
+                full("Is  it late?"),
+                full("Is  it late?"),
+                full("Is  it late?"),
+                plain("Is  it late?"),
+                (
+                    "Is  it late?".to_owned(),
+                    DEFAULT_TYPE.to_owned(),
+                    "farm".to_owned(),
+                    5
+                ),
+                plain("\"Is it\" late?"),
+                plain("\""),
+                plain("Is it --other late?"),
+            ],
+            "{out}"
+        );
+        // Mistakes in the options still ask nothing.
+        let (asked, out) = asked_from(
+            "ask pairing-0001 --other Is it late?\nask pairing-0001 Is it late? --minutes\nask pairing-0001 Is it --minutes 0 late?\n",
+        ).await;
+        assert!(asked.is_empty(), "{out}");
+        assert_eq!(out.matches("ask <contact> <question>").count(), 2, "{out}");
+        assert!(out.contains("The validity is a number of minutes"), "{out}");
     }
 
     /// `edit` and `ask` take their text on a line of its own, and that line is used as

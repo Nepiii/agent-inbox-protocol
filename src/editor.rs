@@ -342,35 +342,17 @@ pub fn refused(c: char, previous: Option<char>) -> bool {
     invisible || (!CLUSTERS_TO_LINE_MODE && mark(c))
 }
 
-/// Words of `line` with their byte ranges, split as the command parser splits them.
-fn words(line: &str) -> Vec<(usize, usize)> {
-    let mut words = Vec::new();
-    let mut start = None;
-    for (i, c) in line.char_indices() {
-        match (c.is_whitespace(), start) {
-            (false, None) => start = Some(i),
-            (true, Some(s)) => {
-                words.push((s, i));
-                start = None;
-            }
-            _ => {}
-        }
-    }
-    if let Some(s) = start {
-        words.push((s, line.len()));
-    }
-    words
-}
-
 /// The one place that says where pasted text may be at `inbox>` (review-security's
-/// ruling, 12-21, and #271): `pasted` are the byte ranges of `line` that came from a
-/// paste. Only as the words of a question: the line starts with `ask` and a contact
-/// typed by the owner, then whitespace typed by the owner before the first pasted byte;
-/// and no word holding a pasted byte can be read as the command, the contact, an option
-/// or an option's value (`ask` reads `--type`, `--project` and `--minutes` anywhere after
-/// the contact), nor starts with `--`. Checked when a paste is taken and again when the
-/// line is sent.
+/// rulings, 12-21, and #271): `pasted` are the byte ranges of `line` that came from a
+/// paste. Only as the words of a question, read by the parser's own grammar (in
+/// `askline`): the line starts with `ask` and a contact typed by the owner,
+/// then whitespace typed by the owner before the first pasted byte; no word holding a
+/// pasted byte starts with `--`; an option, its value and the whitespace on either side
+/// of them are typed (`ask` reads `--type`, `--project` and `--minutes` anywhere after the
+/// contact); and the two `"` of a quoted question, which are dropped, are typed. Checked
+/// when a paste is taken and again when the line is sent.
 pub fn paste_allowed(line: &str, pasted: &[(usize, usize)]) -> bool {
+    use crate::askline::{parts, words, Part, Question};
     let Some(first) = pasted.iter().map(|r| r.0).min() else {
         return true;
     };
@@ -386,21 +368,34 @@ pub fn paste_allowed(line: &str, pasted: &[(usize, usize)]) -> bool {
     if !line[contact.1..first].contains(char::is_whitespace) {
         return false;
     }
-    let mut rest = rest.iter();
-    while let Some(&word) = rest.next() {
-        let text = &line[word.0..word.1];
-        if holds_paste(word) && text.starts_with("--") {
+    if rest
+        .iter()
+        .any(|&w| holds_paste(w) && line[w.0..w.1].starts_with("--"))
+    {
+        return false;
+    }
+    let parts = parts(line, rest);
+    for part in &parts {
+        let Part::Option { name, value } = *part else {
+            continue;
+        };
+        // From the end of the word before the option to the start of the word after its
+        // value: the separators, the option and its value, all typed.
+        let end = value.unwrap_or(name).1;
+        let before = rest
+            .iter()
+            .rev()
+            .find(|w| w.1 <= name.0)
+            .map_or(contact.1, |w| w.1);
+        let after = rest.iter().find(|w| w.0 >= end).map_or(line.len(), |w| w.0);
+        if holds_paste((before, after)) {
             return false;
         }
-        if matches!(text, "--type" | "--project" | "--minutes") {
-            if let Some(&value) = rest.next() {
-                if holds_paste(value) {
-                    return false;
-                }
-            }
-        }
     }
-    true
+    let quotes = Question::of(line, &parts).and_then(|q| q.quotes);
+    !quotes.is_some_and(|(open, close)| {
+        holds_paste((open, open + 1)) || holds_paste((close, close + 1))
+    })
 }
 
 /// A key sequence at the start of `input` (which starts with ESC).
@@ -799,7 +794,7 @@ impl LineEditor {
 
     /// The line cannot be attested here: dropped, with the input not handled yet, and
     /// handed to the terminal's own line mode, to be typed again there.
-    fn to_line_mode(&mut self, why: Legacy, out: &mut Output) {
+    fn switch_to_line_mode(&mut self, why: Legacy, out: &mut Output) {
         out.display.push_str(self.below());
         self.clear_line();
         self.input.clear();
@@ -816,7 +811,7 @@ impl LineEditor {
     pub fn timeout(&mut self, window: Window) -> Output {
         let mut out = Output::default();
         if !window.known {
-            self.to_line_mode(Legacy::WindowSize, &mut out);
+            self.switch_to_line_mode(Legacy::WindowSize, &mut out);
             return out;
         }
         if self.resize(window, &mut out) {
@@ -844,7 +839,7 @@ impl LineEditor {
         let mut out = Output::default();
         if !window.known {
             // Without the window's size, nothing the editor shows can be attested.
-            self.to_line_mode(Legacy::WindowSize, &mut out);
+            self.switch_to_line_mode(Legacy::WindowSize, &mut out);
             return out;
         }
         if self.resize(window, &mut out) {
@@ -984,7 +979,7 @@ impl LineEditor {
                     if refused(c, self.line.chars().next_back()) {
                         self.refuse(NOT_TYPABLE, out);
                     } else if !supported(c) {
-                        self.to_line_mode(Legacy::Characters, out);
+                        self.switch_to_line_mode(Legacy::Characters, out);
                     } else if self.line.len() + n > MAX_COMMAND {
                         self.refuse(TOO_LONG, out);
                     } else {
@@ -1023,8 +1018,10 @@ impl LineEditor {
 
     /// A marked paste ended: taken as typed text only where [`paste_allowed`] says, whole
     /// and checked first, character by character as typing is; otherwise refused whole.
-    /// Either way, the input that came with it is dropped, so that a Return queued with
-    /// the paste never sends it.
+    /// A pasted line break (CR LF, CR or LF) or tab becomes one space first; the Tab key
+    /// itself still does nothing, and every other control character is refused. Either
+    /// way, the input that came with it is dropped, so that a Return queued with the paste
+    /// never sends it.
     fn pasted(&mut self, got: &[u8], overflow: bool, out: &mut Output) {
         self.input.clear();
         out.discard_input = true;
@@ -1033,7 +1030,7 @@ impl LineEditor {
         let text = (!overflow)
             .then(|| std::str::from_utf8(got).ok())
             .flatten()
-            .map(|text| text.replace("\r\n", " ").replace(['\r', '\n'], " "))
+            .map(|text| text.replace("\r\n", " ").replace(['\r', '\n', '\t'], " "))
             .filter(|text| {
                 let mut previous = last;
                 text.chars().all(|c| {
@@ -1053,7 +1050,7 @@ impl LineEditor {
             return;
         };
         if !text.chars().all(supported) {
-            self.to_line_mode(Legacy::Characters, out);
+            self.switch_to_line_mode(Legacy::Characters, out);
             return;
         }
         if self.append(&text, out) {
@@ -1742,7 +1739,16 @@ mod tests {
             ("ask sam --project ", "x When?"),
             ("ask sam --", "project x"),
             ("revoke ", "ana"),
-            ("ask sam ", "tab\there"),
+            // The separators of an option are typed too: a pasted space would end its
+            // value, or part it from the question.
+            ("ask sam --project x", " When?"),
+            ("ask sam --project", " x When?"),
+            ("ask sam When --type t", "  "),
+            // The quotes that are dropped are typed.
+            ("ask sam ", "\"When?\""),
+            ("ask sam \"", "When?\""),
+            // A tab is a space here, so it does not hide a separator either.
+            ("ask sam --project x", "\tWhen?"),
             ("ask sam ", "esc\x1b[31m"),
             ("ask sam ", "bidi\u{202e}"),
             ("ask sam ", "zero\u{200b}width"),
@@ -1803,6 +1809,35 @@ mod tests {
         let out = typed(&mut editor, &paste("明日は\n晴れ？😀"));
         assert_eq!(out.display, "明日は 晴れ？😀");
         assert_eq!(editor.line_mode(), LineMode::AppendOnly);
+        // A pasted tab becomes one space, as a pasted line break does; the review screen
+        // and the refused characters are unchanged.
+        let mut editor = drawn();
+        typed(&mut editor, b"ask sam ");
+        let out = typed(&mut editor, &paste("tab\there\t"));
+        assert_eq!(out.display, "tab here ");
+        assert_eq!(
+            typed(&mut editor, b"\r").submitted,
+            line("ask sam tab here ")
+        );
+        // Quotes and options typed around a pasted body.
+        for (first, pasted, then) in [
+            ("ask sam \"", "When?", "\""),
+            ("ask sam ", "say \"hi\"", ""),
+            ("ask sam --project farm ", "When?", " --minutes 5"),
+        ] {
+            let mut editor = drawn();
+            typed(&mut editor, first.as_bytes());
+            let out = typed(&mut editor, &paste(pasted));
+            assert!(
+                !out.display.contains(PASTE_REFUSED),
+                "{first:?} + {pasted:?}"
+            );
+            typed(&mut editor, then.as_bytes());
+            assert_eq!(
+                typed(&mut editor, b"\r").submitted,
+                line(&format!("{first}{pasted}{then}"))
+            );
+        }
     }
 
     /// #271: pasted bytes are tracked; when the line is sent, no pasted byte may have
@@ -1816,6 +1851,11 @@ mod tests {
             // An option typed after the paste takes nothing pasted: the paste ends the
             // line, so this one stays text. A typed option before a pasted value:
             ("ask sam When --type ", "x", ""),
+            // A pasted space before a typed option: the paste would part it from the
+            // question.
+            ("ask sam ", "When ", "--project x"),
+            // A typed closing quote after a pasted opening one would drop it.
+            ("ask sam ", "\"When?", "\""),
         ] {
             let mut editor = drawn();
             typed(&mut editor, first.as_bytes());
