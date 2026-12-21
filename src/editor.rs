@@ -77,10 +77,10 @@ pub const IGNORE_SINGLE_KEYS: bool = true;
 pub const CLUSTERS_TO_LINE_MODE: bool = true;
 /// design-ux's line when a line is handed to the terminal's own line mode for its
 /// characters (outside the editor's profile, or a cluster it has none for).
-pub const LEGACY_CHARACTERS: &str = "This line has characters this window may not show exactly, so it was not sent. Type it again here, then press Return:";
+pub const LEGACY_CHARACTERS: &str = "This line has characters this window may not show exactly, so it was not sent.\n  Type it again here, then press Return:";
 /// design-ux's line when a line is handed to it because the window's size could not be
 /// read.
-pub const LEGACY_WINDOW: &str = "This window's size could not be read, so your line was not sent. Type it again here, then press Return:";
+pub const LEGACY_WINDOW: &str = "This window's size could not be read, so your line was not sent.\n  Type it again here, then press Return:";
 
 /// Why a line was handed to the terminal's own line mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -131,14 +131,25 @@ impl Window {
         known: false,
     };
 
+    /// The window the terminal says it is: known only if it is at least [`MIN_COLS`] by
+    /// [`MIN_ROWS`]. A smaller one is not attested against (nothing the editor draws in it
+    /// could be shown whole with a message); its lines go to the terminal's own line mode,
+    /// as with no size at all.
     pub fn known(cols: usize, rows: usize) -> Self {
         Self {
             cols: cols.max(1),
             rows: rows.max(1),
-            known: true,
+            known: cols >= MIN_COLS && rows >= MIN_ROWS,
         }
     }
 }
+
+/// The narrowest window the editor draws in: the prompt (7 columns), a command and a
+/// contact on its first row, and every message of the editor wrapping to a few rows.
+pub const MIN_COLS: usize = 20;
+/// The lowest: a row for the line, the row the cursor may go on, and a row for a notice
+/// or a message, so that the line can be drawn again below it whole.
+pub const MIN_ROWS: usize = 3;
 
 /// What a Return or Ctrl-D gave.
 #[derive(Debug, PartialEq, Eq)]
@@ -550,7 +561,7 @@ impl LineEditor {
     /// Each character counts as many columns as it can take: one if
     /// [`LineEditor::narrow_here`], two otherwise.
     fn rows_for(&self, line: &str) -> usize {
-        let cols = self.window.cols.max(2);
+        let cols = self.window.cols.max(1);
         let mut rows = 1 + PROMPT.len() / cols;
         let mut col = PROMPT.len() % cols;
         for c in line.chars() {
@@ -1513,6 +1524,22 @@ mod tests {
         let out = editor.feed(b"\x15", Window::known(40, 24));
         assert_eq!(out.display, "\r\ninbox> ");
         assert_eq!(editor.line_mode(), LineMode::InPlace);
+    }
+
+    /// #271: a window narrower than 20 columns or lower than 3 rows is not drawn in: its
+    /// lines go to the terminal's own line mode, as with no size at all.
+    #[test]
+    fn a_tiny_window_is_not_attested_against() {
+        assert!(Window::known(MIN_COLS, MIN_ROWS).known);
+        for (cols, rows) in [(1, 24), (2, 24), (19, 24), (80, 2), (80, 1)] {
+            let window = Window::known(cols, rows);
+            assert!(!window.known, "{cols}x{rows}");
+            let mut editor = drawn();
+            typed(&mut editor, b"held");
+            let out = editor.feed(b"\r", window);
+            assert_eq!(out.legacy, Some(Legacy::WindowSize), "{cols}x{rows}");
+            assert_eq!(out.submitted, None);
+        }
     }
 
     /// #271: a resize draws the line again on a fresh row, and a Return that came with it

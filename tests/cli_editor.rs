@@ -33,7 +33,7 @@ const CJK_FACT: &str = "請求書は月末に届きます 🧾";
 const CJK_QUESTION: &str = "請求書\u{3000}はいつ届きますか？😀";
 /// It, as the review screen writes it (an ideographic space as its escape).
 const CJK_QUESTION_SHOWN: &str = "請求書\\u{3000}はいつ届きますか？😀";
-const LEGACY_CHARACTERS: &str = "This line has characters this window may not show exactly, so it was not sent. Type it again here, then press Return:";
+const LEGACY_CHARACTERS: &str = "This line has characters this window may not show exactly, so it was not sent.\n  Type it again here, then press Return:";
 const TOO_WIDE: &str = "This line has reached the longest this window can show whole. Press Return to send it, or Backspace to shorten it.";
 const PASTE_START: &str = "\x1b[200~";
 const PASTE_END: &str = "\x1b[201~";
@@ -557,6 +557,8 @@ fn editor_session(root: &Path) {
     b.typed(&format!("{PASTE_START}held\ny\n"));
     b.wait_count(PASTE_REFUSED, 3);
     b.typed(&format!("y\n{PASTE_END}"));
+    // The end of that paste discards what waits behind it: the next keys come after.
+    settle();
     // An oversized one is refused whole.
     b.typed(&format!("ask pairing-0001 {}", paste(&"a".repeat(20_000))));
     b.wait_count(PASTE_REFUSED, 4);
@@ -653,17 +655,38 @@ fn editor_session(root: &Path) {
     // A character the editor has no profile for (a combining mark): the line is not
     // sent; the terminal's own line mode takes it, typed again, then the editor is back.
     b.typed("held e\u{301}\r");
-    b.wait_count(LEGACY_CHARACTERS, 1);
+    b.wait("the reason, on two rows", |_, out| {
+        plain(out).matches(LEGACY_CHARACTERS).count() == 1
+    });
     b.wait("the terminal's own line mode", |_, out| {
         plain(out).ends_with(&format!("{LEGACY_CHARACTERS}\n\x1b[?2004linbox> "))
             || plain(out).ends_with(&format!("\x1b[?2004l{LEGACY_CHARACTERS}\ninbox> "))
     });
-    let listings = b.count("1. request");
-    b.typed("held\r");
-    b.wait_count("1. request", listings + 1);
+    let from = b.output().len();
+    let asked = b.count("Asked pairing-0001");
+    b.typed("ask pairing-0001 Is the synthetic well dry?\r");
+    b.wait_count("Asked pairing-0001", asked + 1);
     b.wait("the editor again", |_, out| {
         out.ends_with("\x1b[?2004hinbox> ")
     });
+    let since = b.output()[from..].to_owned();
+    assert_eq!(
+        since.matches("Is the synthetic well dry?").count(),
+        1,
+        "the line typed again is shown once: {since:?}"
+    );
+    // After that line, a notice gets the editor's screen again.
+    b.typed("ask pairing-0001 When is the we");
+    b.wait_rows(&["inbox> ask pairing-0001 When is the we"]);
+    let notices = b.count(WAITING);
+    at = ask_bob(&mut a, at, "Is the synthetic fence high?");
+    b.wait_count(WAITING, notices + 1);
+    b.wait_rows(&[
+        "inbox> ask pairing-0001 When is the we",
+        WAITING,
+        "inbox> ask pairing-0001 When is the we",
+    ]);
+    b.typed("\x15");
 
     // At the window's bound, said once, however many keys follow.
     b.typed(&format!("ask pairing-0001 {}", "a".repeat(4000)));
