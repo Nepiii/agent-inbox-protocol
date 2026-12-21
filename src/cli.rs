@@ -7371,12 +7371,12 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
         self.asks_pending.remove(request_id);
         let who = self.who(pairing_id);
         let asked = match self.question_words(request_id) {
-            Some(words) if words.starts_with('"') => format!("You asked {who} {words}."),
+            Some(words) if words.starts_with('"') => format!("You tried to ask {who} {words}."),
             Some(time) => format!(
-                "You asked {who} a question at {}.",
+                "You tried to ask {who} a question at {}.",
                 time.trim_start_matches("of ")
             ),
-            None => format!("You asked {who} a question."),
+            None => format!("You tried to ask {who} a question."),
         };
         self.forget_question(request_id);
         self.say(format!(
@@ -12511,7 +12511,7 @@ mod tests {
         assert_eq!(
             out,
             "* ana's inbox has received your question \"When is the seed order due?\".\n\
-             * You asked ana \"When is the seed order due?\". The relay did not confirm whether the question was sent.\n  Your inbox will not send it again by itself. If you ask again, ana may get it twice.\n"
+             * You tried to ask ana \"When is the seed order due?\". The relay did not confirm whether the question was sent.\n  Your inbox will not send it again by itself. If you ask again, ana may get it twice.\n"
         );
         // Its words are forgotten now; an answer that still comes names it by its time.
         t.out.clear();

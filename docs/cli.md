@@ -397,7 +397,7 @@ Your own questions are named in these lines by their words, or, when the words a
 longer kept, by the time you asked (`your question of 10:42`, local time), never by a
 request ID: `* ana's inbox has received your question "…".`; a question not sent,
 `* Your question to ana "…" was not sent: <reason>.` then `  Ask again.`; one whose send the
-relay did not confirm, `* You asked ana "…". The relay did not confirm whether the question was sent.`
+relay did not confirm, `* You tried to ask ana "…". The relay did not confirm whether the question was sent.`
 then `  Your inbox will not send it again by itself. If you ask again, ana may get it twice.`
 (`You asked ana a question at 10:42.` when its words are no longer kept). For a question
 of your AI agent's: `* Your agent tried to ask ana. The relay did not confirm whether the question was sent.`
