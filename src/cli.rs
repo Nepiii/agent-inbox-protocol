@@ -7271,7 +7271,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
     fn joined(&mut self, pairing_id: &str) {
         let who = self.who(pairing_id);
         self.say(format!(
-            "* {who}'s inbox joined the pairing. You are paired with {who}. They have no permission to receive an answer yet.\n  To ask {who} something:  ask {who} your question"
+            "* {who}'s inbox joined the pairing. You are paired with {who}.\n  They have no permission to receive an answer yet.\n  To ask {who} something:  ask {who} your question"
         ));
     }
 
