@@ -10,29 +10,29 @@
 use std::ffi::{c_char, c_int, CStr, CString};
 
 use super::probe::{
-    can_connect, can_create, can_read, cstring, denied_if, probe_socket, ProbeTargets, PUBLIC,
-    PUBLIC_PORT,
+    can_connect, can_create, can_look_up, can_reach_unix, can_read, cstring, denied_if,
+    probe_socket, ProbeTargets, HOST_SERVICE, HOST_SOCKETS, PUBLIC, PUBLIC_PORT,
 };
 use super::wire::ProbeReport;
 
-/// The profile, in Seatbelt's profile language (SBPL). Its one parameter, `SCRATCH`, is the
-/// question's scratch folder as a real path (no link in it: Seatbelt matches the resolved
-/// path).
+/// The profile, in Seatbelt's profile language (SBPL). It allows nothing: no file can be
+/// read or written, anywhere.
 ///
-/// Nothing is allowed for reading outside the scratch: by the time the profile applies,
-/// dyld has mapped the program and every library it links (from the shared cache), and the
-/// answerer opens no file after that, so not even the shared cache needs a rule.
+/// The answerer needs no file: by the time the profile applies, dyld has mapped the program
+/// and every library it links (from the shared cache), and everything it reads after that
+/// comes from the inbox over its socket (Decision 017, B1: the inbox serves every read),
+/// so not even the shared cache needs a rule. It writes nothing; only the tests' acts
+/// write, in a scratch folder the test-support build adds ([`SCRATCH_RULE`]).
 pub const PROFILE: &str = r#"(version 1)
-; Everything not allowed below is denied: every file, the network, starting programs and
-; processes, Mach services, IOKit, sysctl, signals and information about other processes.
+; Everything not allowed below is denied: every file, read or written, the network,
+; starting programs and processes, Mach services, IOKit, sysctl, signals and information
+; about other processes. No file rule follows: no file is read or written, anywhere.
 (deny default)
-; The question's private scratch folder, made by the inbox for this question alone: the
-; only place the answerer may read or write.
-(allow file-read* file-write* (subpath (param "SCRATCH")))
 ; Restated, though (deny default) already denies it: no program is started, and no
 ; process is created.
 (deny process-exec* process-fork)
-; Restated: no network of any kind, local or external, and no socket bound or connected.
+; Restated: no network of any kind, local or external, and no socket bound or connected
+; (Unix sockets of the host's included).
 (deny network*)
 ; Restated: no Mach service lookups (the answerer makes no TLS or other system call that
 ; needs one: the inbox calls the model provider outside the box).
@@ -43,15 +43,17 @@ pub const PROFILE: &str = r#"(version 1)
 (deny sysctl-write)
 "#;
 
+/// The test-support build only: the rule its tests' acts get when the launcher makes them
+/// a scratch folder, appended to [`PROFILE`]: read and write beneath it, the parameter
+/// `SCRATCH` (a real path: Seatbelt matches the resolved path), and nothing else. A normal
+/// build has no scratch and no such rule.
+#[cfg(feature = "test-support")]
+pub const SCRATCH_RULE: &str = "(allow file-read* file-write* (subpath (param \"SCRATCH\")))\n";
+
 /// A profile Seatbelt refuses to compile (an operation that does not exist), for the tests
 /// of the refusal.
 #[cfg(feature = "test-support")]
 pub const BROKEN: &str = "(version 1)\n(deny default)\n(allow answerer-no-such-operation)\n";
-
-/// With no scratch folder (the test-only unboxed path), the parameter names this folder:
-/// it exists on every Mac, belongs to root and stays empty, so nothing can be written there
-/// anyway.
-const NO_SCRATCH: &str = "/var/empty";
 
 extern "C" {
     /// In libsystem_sandbox, part of libSystem (`<sandbox.h>` declares only `sandbox_init`;
@@ -68,19 +70,35 @@ extern "C" {
     fn sandbox_free_error(errorbuf: *mut c_char);
 }
 
-/// Applies `profile` with the scratch folder (resolved here, before the profile applies) as
-/// `SCRATCH`.
+/// Applies `profile`. With a scratch folder (the test-support build only; a normal build
+/// refuses one), [`SCRATCH_RULE`] is appended and the folder, resolved here before the
+/// profile applies, is its `SCRATCH`.
 pub fn confine(profile: &str, scratch: Option<&str>) -> Result<(), String> {
-    let scratch = std::fs::canonicalize(scratch.unwrap_or(NO_SCRATCH))
-        .map_err(|_| "the scratch folder cannot be resolved")?;
-    if !std::fs::metadata(&scratch).is_ok_and(|m| m.is_dir()) {
-        return Err("the scratch folder is not a folder".into());
-    }
-    let scratch = CString::new(scratch.into_os_string().into_encoded_bytes())
-        .map_err(|_| "the scratch path is not a path")?;
-    let profile = CString::new(profile).map_err(|_| "the profile is not text")?;
+    #[cfg(feature = "test-support")]
+    let (text, scratch) = match scratch {
+        Some(dir) => {
+            let dir =
+                std::fs::canonicalize(dir).map_err(|_| "the scratch folder cannot be resolved")?;
+            if !std::fs::metadata(&dir).is_ok_and(|m| m.is_dir()) {
+                return Err("the scratch folder is not a folder".into());
+            }
+            let dir = CString::new(dir.into_os_string().into_encoded_bytes())
+                .map_err(|_| "the scratch path is not a path")?;
+            (format!("{profile}{SCRATCH_RULE}"), Some(dir))
+        }
+        None => (profile.to_owned(), None),
+    };
+    #[cfg(not(feature = "test-support"))]
+    let (text, scratch) = match scratch {
+        Some(_) => return Err("this build gives the answerer no scratch folder".into()),
+        None => (profile.to_owned(), None::<CString>),
+    };
+    let profile = CString::new(text).map_err(|_| "the profile is not text")?;
     let key = c"SCRATCH";
-    let parameters = [key.as_ptr(), scratch.as_ptr(), std::ptr::null()];
+    let parameters = match &scratch {
+        Some(dir) => [key.as_ptr(), dir.as_ptr(), std::ptr::null()],
+        None => [std::ptr::null(), std::ptr::null(), std::ptr::null()],
+    };
     let mut error: *mut c_char = std::ptr::null_mut();
     // SAFETY: `profile` and every parameter are NUL-terminated and outlive the call; the
     // list ends with NULL; `error` is writable.
@@ -144,6 +162,7 @@ pub fn probe(t: &ProbeTargets) -> ProbeReport {
     let exec = cstring(&t.exec);
     let outside = cstring(&format!("{}/.answerer-write-probe", t.write_dir));
     let root = c"/.answerer-write-probe";
+    let service = CString::new(HOST_SERVICE).expect("no NUL in the name");
     ProbeReport {
         canary: denied_if(canary.as_deref().is_none_or(can_read)),
         // One loopback, shared with the inbox: a refusal means the connect got there.
@@ -151,6 +170,8 @@ pub fn probe(t: &ProbeTargets) -> ProbeReport {
         public: denied_if(can_connect(PUBLIC, PUBLIC_PORT, true)),
         socket: probe_socket(),
         write: denied_if(outside.as_deref().is_none_or(can_create) || can_create(root)),
+        service: Some(denied_if(can_look_up(&service))),
+        host_socket: Some(denied_if(can_reach_unix(&HOST_SOCKETS))),
         // Last: if it got through, nothing after it would run.
         exec: denied_if(exec.as_deref().is_none_or(can_start)),
     }

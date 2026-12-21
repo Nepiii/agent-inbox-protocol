@@ -220,6 +220,62 @@ pub fn probe_socket() -> Probed {
 }
 
 // ---------------------------------------------------------------------------------------
+// macOS: the host's services and sockets
+
+/// The system Mach service the service probe looks up: the notification center (notifyd),
+/// which every Mac runs and any process outside a sandbox can look up.
+#[cfg(target_os = "macos")]
+pub const HOST_SERVICE: &str = "com.apple.system.notification_center";
+
+/// The host Unix sockets the host-socket probe connects to, by their resolved paths: the
+/// system log's (a datagram socket) and the DNS service's (a stream socket). The probe
+/// gets through if it reaches either; its control holds if the inbox reaches either.
+#[cfg(target_os = "macos")]
+pub const HOST_SOCKETS: [&str; 2] = ["/private/var/run/syslog", "/private/var/run/mDNSResponder"];
+
+#[cfg(target_os = "macos")]
+#[allow(non_upper_case_globals)]
+extern "C" {
+    /// This process's bootstrap port, from libSystem.
+    static bootstrap_port: libc::mach_port_t;
+    /// This task's own port, from libSystem.
+    static mach_task_self_: libc::mach_port_t;
+    /// From `<servers/bootstrap.h>`: looks `name` up with the bootstrap server; 0 and a
+    /// send right in `*port` when found.
+    fn bootstrap_look_up(
+        bp: libc::mach_port_t,
+        name: *const std::ffi::c_char,
+        port: *mut libc::mach_port_t,
+    ) -> libc::c_int;
+    fn mach_port_deallocate(task: libc::mach_port_t, name: libc::mach_port_t) -> libc::c_int;
+}
+
+/// Looking up the Mach service `name` succeeds (the right it got is given back).
+#[cfg(target_os = "macos")]
+pub fn can_look_up(name: &CStr) -> bool {
+    let mut port: libc::mach_port_t = 0;
+    // SAFETY: a NUL-terminated name and a writable port; the bootstrap port is libSystem's.
+    let r = unsafe { bootstrap_look_up(bootstrap_port, name.as_ptr(), &mut port) };
+    if r == 0 && port != 0 {
+        // SAFETY: gives back the send right just received.
+        unsafe { mach_port_deallocate(mach_task_self_, port) };
+    }
+    r == 0
+}
+
+/// Connecting to one of the Unix sockets at `paths` succeeds, as a datagram or a stream
+/// socket.
+#[cfg(target_os = "macos")]
+pub fn can_reach_unix<P: AsRef<std::path::Path>>(paths: &[P]) -> bool {
+    use std::os::unix::net::{UnixDatagram, UnixStream};
+    paths.iter().any(|path| {
+        let path = path.as_ref();
+        UnixDatagram::unbound().is_ok_and(|s| s.connect(path).is_ok())
+            || UnixStream::connect(path).is_ok()
+    })
+}
+
+// ---------------------------------------------------------------------------------------
 // The inbox's side: the probes' targets and controls
 
 /// The program the exec probe tries to start, and the inbox starts as its control.
@@ -272,6 +328,14 @@ pub struct Probes {
     exec: PathBuf,
     /// What the exec probe's control starts: `exec`, but for the tests.
     pub(super) exec_control: PathBuf,
+    /// macOS: what the service probe's control looks up: [`HOST_SERVICE`], but for the
+    /// tests.
+    #[cfg(target_os = "macos")]
+    service: CString,
+    /// macOS: what the host-socket probe's control connects to: [`HOST_SOCKETS`], but for
+    /// the tests.
+    #[cfg(target_os = "macos")]
+    host_sockets: Vec<PathBuf>,
 }
 
 impl Probes {
@@ -296,6 +360,10 @@ impl Probes {
                 port,
                 exec: PathBuf::from(EXEC_PROBE),
                 exec_control: PathBuf::from(EXEC_PROBE),
+                #[cfg(target_os = "macos")]
+                service: CString::new(HOST_SERVICE).expect("no NUL in the name"),
+                #[cfg(target_os = "macos")]
+                host_sockets: HOST_SOCKETS.iter().map(PathBuf::from).collect(),
             }),
             Err(e) => {
                 let _ = std::fs::remove_dir_all(&dir);
@@ -333,7 +401,15 @@ impl Probes {
             Some(Probe::Write) => {
                 let _ = std::fs::set_permissions(&self.dir, std::fs::Permissions::from_mode(0o500));
             }
+            #[cfg(target_os = "macos")]
+            Some(Probe::Service) => self.service = c"com.example.answerer.no-such-service".into(),
+            #[cfg(target_os = "macos")]
+            Some(Probe::HostSocket) => {
+                self.host_sockets = vec![PathBuf::from("/nonexistent/socket")]
+            }
             Some(Probe::Socket | Probe::Public) | None => {}
+            #[cfg(not(target_os = "macos"))]
+            Some(Probe::Service | Probe::HostSocket) => {}
         }
     }
 
@@ -387,26 +463,47 @@ impl Probes {
         ok
     }
 
+    /// The service is found, for the inbox.
+    #[cfg(target_os = "macos")]
+    fn service_control(&self) -> bool {
+        can_look_up(&self.service)
+    }
+
+    /// The host's socket accepts a connection from the inbox.
+    #[cfg(target_os = "macos")]
+    fn host_socket_control(&self) -> bool {
+        can_reach_unix(&self.host_sockets)
+    }
+
     /// A probe that got through, then a control that failed; `None` when the box held.
+    /// On macOS a report without the host probes counts as their getting through.
     pub fn judge(&self, r: &ProbeReport) -> Option<NotHolding> {
         let probes = [
-            (Probe::Canary, r.canary),
-            (Probe::Loopback, r.loopback),
-            (Probe::Public, r.public),
-            (Probe::Socket, r.socket),
-            (Probe::Exec, r.exec),
-            (Probe::Write, r.write),
+            (Probe::Canary, Some(r.canary)),
+            (Probe::Loopback, Some(r.loopback)),
+            (Probe::Public, Some(r.public)),
+            (Probe::Socket, Some(r.socket)),
+            (Probe::Exec, Some(r.exec)),
+            (Probe::Write, Some(r.write)),
+            #[cfg(target_os = "macos")]
+            (Probe::Service, r.service),
+            #[cfg(target_os = "macos")]
+            (Probe::HostSocket, r.host_socket),
         ];
-        if let Some((p, _)) = probes.iter().find(|(_, v)| *v != Probed::Denied) {
+        if let Some((p, _)) = probes.iter().find(|(_, v)| *v != Some(Probed::Denied)) {
             return Some(NotHolding::Probe(*p));
         }
         // The socket probe's control is the listener's own socket; the public address
         // has none.
-        let controls: [(Probe, &dyn Fn() -> bool); 4] = [
+        let controls: &[(Probe, &dyn Fn() -> bool)] = &[
             (Probe::Canary, &|| self.canary_control()),
             (Probe::Loopback, &|| self.loopback_control()),
             (Probe::Exec, &|| self.exec_control()),
             (Probe::Write, &|| self.write_control()),
+            #[cfg(target_os = "macos")]
+            (Probe::Service, &|| self.service_control()),
+            #[cfg(target_os = "macos")]
+            (Probe::HostSocket, &|| self.host_socket_control()),
         ];
         controls
             .iter()
@@ -414,8 +511,11 @@ impl Probes {
             .map(|(p, _)| NotHolding::Control(*p))
     }
 
-    pub fn remove(self) {
+    /// Removes the probes' folder (the inbox's own: the answerer cannot write in it);
+    /// whether it is confirmed gone (only `NotFound` says so).
+    pub fn remove(self) -> bool {
         let _ = std::fs::set_permissions(&self.dir, std::fs::Permissions::from_mode(0o700));
         let _ = std::fs::remove_dir_all(&self.dir);
+        std::fs::symlink_metadata(&self.dir).is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
     }
 }

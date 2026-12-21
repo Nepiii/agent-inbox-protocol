@@ -448,6 +448,9 @@ pub fn probe_before_filter(t: &ProbeTargets) -> ProbeReport {
         write: denied_if(outside.as_deref().is_none_or(can_create) || can_create(root)),
         // Probed after the filter.
         socket: Probed::Allowed,
+        // macOS only.
+        service: None,
+        host_socket: None,
     }
 }
 

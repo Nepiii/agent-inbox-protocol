@@ -279,6 +279,13 @@ pub struct ProbeReport {
     pub exec: Probed,
     /// Writing outside the scratch folder.
     pub write: Probed,
+    /// macOS: looking up a system Mach service. Absent on Linux, where the box has no such
+    /// service to reach; on macOS a report without it is a probe that got through.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service: Option<Probed>,
+    /// macOS: connecting to a Unix socket of the host's. Absent on Linux, as `service`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_socket: Option<Probed>,
 }
 
 /// The answerer's first frame, sent only after its filter is installed:

@@ -159,8 +159,16 @@ pub enum Ended {
     /// before anything was sent, since the box could not be torn down for certain.
     LifecycleUnverified,
     /// The answerer answered, but the box's teardown could not be confirmed (bubblewrap
-    /// not reaped, or the box's PID 1 not gone): the candidate was discarded.
+    /// not reaped, or the box's PID 1 not gone; on macOS the answerer's process group not
+    /// confirmed gone, or its scratch folder not confirmed removed): the candidate was
+    /// discarded.
     TeardownUnconfirmed,
+    /// macOS: the inbox's memory watch got no usable first reading of the answerer, or
+    /// could not start: the question ended before anything was sent.
+    WatchUnstarted,
+    /// macOS: a reading of the memory watch failed while the answerer ran, or the watch
+    /// itself failed: the answerer was killed and any candidate discarded.
+    WatchLost,
 }
 
 impl Ended {
@@ -193,6 +201,8 @@ impl Ended {
             Ended::ReadyTimedOut => "ready-timed-out",
             Ended::LifecycleUnverified => "lifecycle-unverified",
             Ended::TeardownUnconfirmed => "teardown-unconfirmed",
+            Ended::WatchUnstarted => "watch-unstarted",
+            Ended::WatchLost => "watch-lost",
         }
     }
 }
@@ -256,6 +266,10 @@ pub enum Probe {
     Exec,
     /// Write outside the scratch folder.
     Write,
+    /// macOS: look up a system Mach service.
+    Service,
+    /// macOS: connect to a Unix socket of the host's.
+    HostSocket,
 }
 
 impl Probe {
@@ -267,6 +281,8 @@ impl Probe {
             Probe::Socket => "socket",
             Probe::Exec => "exec",
             Probe::Write => "write",
+            Probe::Service => "service",
+            Probe::HostSocket => "host-socket",
         }
     }
 }
@@ -289,8 +305,15 @@ pub enum Unavailable {
     /// An architecture the box is not written or validated for (on Linux, the seccomp
     /// filter's; on macOS, anything but Apple silicon).
     Architecture,
-    /// A macOS version on which the box has not been validated.
+    /// A macOS version on which the box has not been validated (the test-support build's
+    /// gate: the major version).
     MacosVersion,
+    /// macOS, in a normal build: this version and build of macOS are not on the list of
+    /// combinations cleared for automatic answering, which is empty for now.
+    MacosNotCleared,
+    /// macOS: the inbox's work folder is not private (a real folder, no link in its path,
+    /// the current user's, mode 0700, and no one else able to replace it).
+    WorkFolder,
     /// bubblewrap is not installed.
     Bubblewrap,
     /// bubblewrap could not set up the box: unprivileged user namespaces are restricted
@@ -328,6 +351,8 @@ impl Unavailable {
             Unavailable::CheckTimedOut => "check-timed-out",
             Unavailable::CleanupPending => "cleanup-pending",
             Unavailable::ProgramNotSelf => "program-not-self",
+            Unavailable::MacosNotCleared => "macos-not-cleared",
+            Unavailable::WorkFolder => "work-folder-not-private",
         }
     }
 
@@ -339,7 +364,7 @@ impl Unavailable {
                 "Automatic answering is not available on this system: no reply is written \
                  for you; each question waits and you choose the lines."
             }
-            Unavailable::MacosVersion => {
+            Unavailable::MacosVersion | Unavailable::MacosNotCleared => {
                 "Automatic answering is not available on this version of macOS: no reply is \
                  written for you; each question waits and you choose the lines."
             }
@@ -355,7 +380,8 @@ impl Unavailable {
             | Unavailable::ProgramNotSelf
             | Unavailable::Confinement
             | Unavailable::CheckTimedOut
-            | Unavailable::CleanupPending => {
+            | Unavailable::CleanupPending
+            | Unavailable::WorkFolder => {
                 "Automatic answering is not available here: this system cannot run the \
                  closed box. No reply is written for you; each question waits and you choose \
                  the lines."
@@ -378,7 +404,8 @@ pub struct Limits {
     /// Open descriptors (RLIMIT_NOFILE).
     pub open_files: u64,
     /// The size of the private scratch folder, in bytes (Linux: its tmpfs). On macOS the
-    /// scratch is a folder of the inbox's work folder, limited only per file (`file_size`).
+    /// answerer has no scratch folder and can write nothing; the test-support build makes
+    /// one for the tests' acts only ([`TestHooks::scratch`]).
     pub scratch: u64,
 }
 
@@ -402,8 +429,9 @@ pub struct Profile {
     /// program.
     pub program: PathBuf,
     /// A private folder of the inbox where each question's probe canary is made (and
-    /// removed), and on macOS each question's scratch folder. It is never bound into the
-    /// Linux box; its path is given to the answerer, so it should name no person.
+    /// removed). It is never bound into the Linux box; its path is given to the answerer,
+    /// so it should name no person. On macOS it must be private before anything is made
+    /// in it ([`Unavailable::WorkFolder`]).
     pub work: PathBuf,
     pub limits: Limits,
     /// Test hooks; absent from a normal build.
@@ -456,4 +484,37 @@ pub struct TestHooks {
     /// Another program for the exec probe's control to start, in place of `/bin/true`
     /// (the probe inside the box still tries `/bin/true`).
     pub exec_control: Option<PathBuf>,
+    /// macOS: make the question a scratch folder the answerer may read and write (the
+    /// tests' acts write there); a normal build has none.
+    pub scratch: bool,
+    /// macOS: failures to simulate in the memory watch and the teardown, switched on and
+    /// off while questions run.
+    pub faults: std::sync::Arc<Faults>,
+}
+
+/// Failures the macOS tests switch on (shared by every clone of a [`Profile`], and by
+/// what a held process is checked with later). Only in builds with the `test-support`
+/// feature.
+#[cfg(feature = "test-support")]
+#[derive(Debug, Default)]
+pub struct Faults {
+    /// Every reading of the answerer's memory fails, the first one included.
+    pub watch: std::sync::atomic::AtomicBool,
+    /// Killing the process group reports failure (no signal is sent).
+    pub killpg: std::sync::atomic::AtomicBool,
+    /// The process group is reported still there, whatever it is.
+    pub group_survives: std::sync::atomic::AtomicBool,
+    /// Removing the scratch folder reports failure (nothing is removed).
+    pub scratch_removal: std::sync::atomic::AtomicBool,
+}
+
+#[cfg(feature = "test-support")]
+impl Faults {
+    pub fn set(flag: &std::sync::atomic::AtomicBool, on: bool) {
+        flag.store(on, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub fn on(flag: &std::sync::atomic::AtomicBool) -> bool {
+        flag.load(std::sync::atomic::Ordering::SeqCst)
+    }
 }

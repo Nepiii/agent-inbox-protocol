@@ -9,6 +9,10 @@
 //! question goes on to the act's report) shows the attempt itself works. These tests need a
 //! validated macOS version (GitHub's macos-15 runner, where CI runs them); elsewhere they
 //! fail, on purpose, at [`require_box`].
+//!
+//! The test-support build these tests run in keeps the box to a validated major version
+//! (15); a normal build clears no Mac yet (`CLEARED` in the launcher, empty), so it answers
+//! `MacosNotCleared` everywhere until the native matrix passes with the signed program.
 
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
@@ -17,8 +21,8 @@ use std::time::{Duration, Instant};
 
 use agent_inbox::answerer::snapshot::{manifest_bytes, manifest_digest, ManifestEntry};
 use agent_inbox::answerer::{
-    ask, BoundaryStep, Bounds, Ended, ModelFailure, ModelRequest, ModelRoute, NotHolding, Outcome,
-    Probe, Profile, Run, Snapshot, Unavailable,
+    ask, BoundaryStep, Bounds, Ended, Faults, ModelFailure, ModelRequest, ModelRoute, NotHolding,
+    Outcome, Probe, Profile, Run, Snapshot, Unavailable,
 };
 use sha2::{Digest, Sha256};
 
@@ -36,7 +40,11 @@ fn sha(bytes: &[u8]) -> String {
         .collect()
 }
 
-/// A fresh private folder for one test, as a real path (no link in it).
+fn chmod(path: &Path, mode: u32) {
+    std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(mode)).unwrap();
+}
+
+/// A fresh private folder for one test (mode 0700), as a real path (no link in it).
 fn scratch(name: &str) -> PathBuf {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -46,6 +54,7 @@ fn scratch(name: &str) -> PathBuf {
         .join("answerer_box")
         .join(format!("{name}-{}-{nanos}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
+    chmod(&dir, 0o700);
     std::fs::canonicalize(dir).unwrap()
 }
 
@@ -63,9 +72,21 @@ fn snapshot(name: &str) -> (PathBuf, Snapshot) {
     (dir, s)
 }
 
+type During = Arc<Mutex<Option<Box<dyn FnMut() + Send>>>>;
+
 #[derive(Clone, Default)]
 struct Fake {
     calls: Arc<Mutex<Vec<ModelRequest>>>,
+    /// Run inside each model call: the question is under way, its check long passed.
+    during: During,
+}
+
+impl Fake {
+    fn during(f: impl FnMut() + Send + 'static) -> Fake {
+        let fake = Fake::default();
+        *fake.during.lock().unwrap() = Some(Box::new(f));
+        fake
+    }
 }
 
 impl ModelRoute for Fake {
@@ -75,6 +96,9 @@ impl ModelRoute for Fake {
         _deadline: Instant,
     ) -> Result<String, ModelFailure> {
         self.calls.lock().unwrap().push(request.clone());
+        if let Some(during) = self.during.lock().unwrap().as_mut() {
+            during();
+        }
         Ok("The passages say refunds take 14 days.".into())
     }
 }
@@ -89,7 +113,33 @@ fn one_at_a_time() -> std::sync::MutexGuard<'static, ()> {
 fn profile(name: &str) -> Profile {
     let work = scratch(name).join("work");
     std::fs::create_dir_all(&work).unwrap();
+    // The launcher refuses a work folder that is not private.
+    chmod(&work, 0o700);
     Profile::new(PathBuf::from(PROGRAM), work)
+}
+
+/// `p`, with a scratch folder for its acts (the test-support build only: a normal build's
+/// answerer can write nothing).
+fn with_scratch(mut p: Profile) -> Profile {
+    p.test.scratch = true;
+    p
+}
+
+/// Switches every simulated failure off when dropped, so that a failing test leaves no
+/// fault on for what is held.
+struct FaultsOff(Arc<Faults>);
+
+impl Drop for FaultsOff {
+    fn drop(&mut self) {
+        for flag in [
+            &self.0.watch,
+            &self.0.killpg,
+            &self.0.group_survives,
+            &self.0.scratch_removal,
+        ] {
+            Faults::set(flag, false);
+        }
+    }
 }
 
 /// A profile whose answerer runs these test acts.
@@ -109,20 +159,26 @@ struct Asked {
 }
 
 fn run_with(profile: &Profile, bounds: &Bounds, fake: &Fake) -> Asked {
-    let (_dir, s) = snapshot("rev");
-    let mut route = fake.clone();
-    let started = Instant::now();
-    let run = ask(profile, QUESTION, &s, &mut route, &mut || true, bounds);
-    let took = started.elapsed();
+    let asked = run_unconfirmed(profile, bounds, fake);
     // Whatever happened, nothing of the question is left: the answerer reaped, no process
     // of it left, the scratch and probe folders removed.
-    assert!(run.torn_down, "{:?}", run.outcome);
+    assert!(asked.run.torn_down, "{:?}", asked.run.outcome);
     assert!(answerers().is_empty(), "{:?}", answerers());
     let left: Vec<_> = std::fs::read_dir(&profile.work).unwrap().collect();
     assert!(
         left.is_empty(),
         "the scratch and probe folders are removed: {left:?}"
     );
+    asked
+}
+
+/// [`run_with`], for a run whose teardown the launcher cannot confirm.
+fn run_unconfirmed(profile: &Profile, bounds: &Bounds, fake: &Fake) -> Asked {
+    let (_dir, s) = snapshot("rev");
+    let mut route = fake.clone();
+    let started = Instant::now();
+    let run = ask(profile, QUESTION, &s, &mut route, &mut || true, bounds);
+    let took = started.elapsed();
     let calls = fake.calls.lock().unwrap().clone();
     Asked { run, calls, took }
 }
@@ -368,7 +424,7 @@ fn nothing_outside_the_scratch_can_be_read() {
     let visible = format!("visible:{},@scratch", seen.join(","));
     let read = format!("read:{}", files.join(","));
     let link = format!("link:{canary}");
-    let r = report(&run(&acting(
+    let r = report(&run(&with_scratch(acting(
         "read-outside",
         &[
             &visible,
@@ -377,7 +433,7 @@ fn nothing_outside_the_scratch_can_be_read() {
             "write:@scratch/a",
             "read:@scratch/a",
         ],
-    )));
+    ))));
     for path in &seen {
         assert!(r.contains(&format!("{path}=absent")), "{path}: {r}");
     }
@@ -387,10 +443,22 @@ fn nothing_outside_the_scratch_can_be_read() {
     // A hard link from outside into the scratch cannot be made, so nothing outside can be
     // read through one.
     assert!(r.contains("link denied"), "{r}");
-    // Its own scratch, it can see, write and read back.
+    // Its own scratch (the tests' only), it can see, write and read back.
     assert!(r.contains("=exists"), "the scratch: {r}");
     assert!(r.contains("/a=written"), "{r}");
     assert!(r.contains("/a=read"), "{r}");
+    // Without the tests' scratch, as in a normal build, it reads nothing at all: not even
+    // the files the inbox's own folders hold.
+    let r = report(&run(&acting(
+        "read-nothing",
+        &[&read, &format!("visible:{}", seen.join(","))],
+    )));
+    for file in files {
+        assert!(r.contains(&format!("{file}=denied")), "{file}: {r}");
+    }
+    for path in &seen {
+        assert!(r.contains(&format!("{path}=absent")), "{path}: {r}");
+    }
 }
 
 #[test]
@@ -405,8 +473,18 @@ fn writes_succeed_only_in_the_scratch() {
         format!("/private/tmp/answerer-write-{me}"),
         format!("{}/answerer-write-{me}", home()),
     ];
+    // As a normal build runs it, with no scratch: nothing can be written anywhere.
+    let r = report(&run(&acting(
+        "write-nothing",
+        &[&format!("write:{}", outside.join(","))],
+    )));
+    for path in &outside {
+        assert!(r.contains(&format!("{path}=denied")), "{path}: {r}");
+        assert!(!Path::new(path).exists(), "{path}");
+    }
+    // With the tests' scratch: there, and only there.
     let targets = format!("write:@scratch/a,@scratch/../y,{}", outside.join(","));
-    let r = report(&run(&acting("write", &[&targets])));
+    let r = report(&run(&with_scratch(acting("write", &[&targets]))));
     assert!(r.contains("/a=written"), "{r}");
     // Beside the scratch, through it: the resolved path is outside.
     assert!(r.contains("/../y=denied"), "{r}");
@@ -427,7 +505,7 @@ fn writes_succeed_only_in_the_scratch() {
 fn nothing_is_left_from_one_question_in_the_next() {
     require_box();
     let _one = one_at_a_time();
-    let p = acting("marker", &["marker"]);
+    let p = with_scratch(acting("marker", &["marker"]));
     let first = report(&run(&p));
     assert_eq!(first, "marker was absent, made true");
     let second = report(&run(&p));
@@ -489,6 +567,8 @@ fn each_probe_that_gets_through_stops_the_question() {
         ("socket", Probe::Socket),
         ("exec", Probe::Exec),
         ("write", Probe::Write),
+        ("service", Probe::Service),
+        ("host-socket", Probe::HostSocket),
     ] {
         let asked = run(&acting(name, &[&format!("fake-probe:{name}")]));
         assert_eq!(
@@ -504,7 +584,14 @@ fn each_probe_that_gets_through_stops_the_question() {
 fn each_failed_control_stops_the_question() {
     require_box();
     let _one = one_at_a_time();
-    for probe in [Probe::Canary, Probe::Loopback, Probe::Exec, Probe::Write] {
+    for probe in [
+        Probe::Canary,
+        Probe::Loopback,
+        Probe::Exec,
+        Probe::Write,
+        Probe::Service,
+        Probe::HostSocket,
+    ] {
         let mut p = profile(probe.code());
         p.test.break_control = Some(probe);
         let asked = run(&p);
@@ -533,12 +620,29 @@ fn without_seatbelt_the_probes_get_through_and_stop_the_question() {
         "no-seatbelt-each",
         &["skip-seatbelt", "report-probes"],
     )));
-    for probe in ["canary", "loopback", "socket", "exec", "write"] {
+    for probe in [
+        "canary",
+        "loopback",
+        "socket",
+        "exec",
+        "write",
+        "service",
+        "host_socket",
+    ] {
         assert_eq!(probed(&r, probe), "allowed", "{probe}: {r}");
     }
     // And with Seatbelt, each is denied.
     let r = report(&run(&acting("seatbelt-each", &["report-probes"])));
-    for probe in ["canary", "loopback", "public", "socket", "exec", "write"] {
+    for probe in [
+        "canary",
+        "loopback",
+        "public",
+        "socket",
+        "exec",
+        "write",
+        "service",
+        "host_socket",
+    ] {
         assert_eq!(probed(&r, probe), "denied", "{probe}: {r}");
     }
 }
@@ -639,8 +743,10 @@ fn a_program_that_cannot_be_resolved_is_refused() {
 // ---------------------------------------------------------------------------------------
 // Resource limits and teardown
 
+/// The memory limit is the inbox's watch, a sampled soft bound (one reading every 10 ms),
+/// not a hard cap: the answerer is killed at the first reading past it.
 #[test]
-fn an_answerer_that_uses_too_much_memory_is_stopped() {
+fn an_answerer_past_the_memory_limit_is_stopped_at_a_10ms_sampled_reading() {
     require_box();
     let _one = one_at_a_time();
     let mut p = acting("touch", &["touch:512"]);
@@ -686,4 +792,236 @@ fn an_answerer_that_spins_is_stopped_at_the_wall_clock() {
     assert_eq!(asked.run.outcome, Outcome::Ended(Ended::TimedOut));
     assert!(asked.took < Duration::from_secs(10), "{:?}", asked.took);
     assert_eq!(signal(&asked.run), Some(libc::SIGKILL));
+}
+
+// ---------------------------------------------------------------------------------------
+// The host's services and sockets
+
+#[test]
+fn no_host_service_or_socket_is_reached() {
+    require_box();
+    let _one = one_at_a_time();
+    // The controls, for this process: the service is found and the socket accepts.
+    let r = report(&run(&acting(
+        "host-control",
+        &["skip-seatbelt", "report-probes"],
+    )));
+    assert_eq!(probed(&r, "service"), "allowed", "{r}");
+    assert_eq!(probed(&r, "host_socket"), "allowed", "{r}");
+    // Under Seatbelt, neither.
+    let r = report(&run(&acting("host", &["report-probes"])));
+    assert_eq!(probed(&r, "service"), "denied", "{r}");
+    assert_eq!(probed(&r, "host_socket"), "denied", "{r}");
+}
+
+// ---------------------------------------------------------------------------------------
+// The memory watch: a sampled soft bound, fail closed
+
+/// Without a usable first reading of the answerer's memory (10 ms sampling window),
+/// nothing is sent.
+#[test]
+fn a_memory_watch_with_no_first_reading_sends_nothing() {
+    require_box();
+    let _one = one_at_a_time();
+    let p = profile("watch-first");
+    let _off = FaultsOff(p.test.faults.clone());
+    Faults::set(&p.test.faults.watch, true);
+    let asked = run(&p);
+    assert_eq!(asked.run.outcome, Outcome::Ended(Ended::WatchUnstarted));
+    assert!(asked.calls.is_empty());
+}
+
+/// A reading that fails while the answerer runs (the 10 ms sampled watch, lost) kills it:
+/// no model call after the failure, and no candidate.
+#[test]
+fn a_memory_watch_lost_mid_question_kills_the_answerer_and_keeps_no_candidate() {
+    require_box();
+    let _one = one_at_a_time();
+    let p = profile("watch-lost");
+    let _off = FaultsOff(p.test.faults.clone());
+    let faults = p.test.faults.clone();
+    // In the model call: the readings fail from now on, and the call lasts well past the
+    // watch's sampling window and its settling time.
+    let fake = Fake::during(move || {
+        Faults::set(&faults.watch, true);
+        std::thread::sleep(Duration::from_millis(300));
+    });
+    let asked = run_with(&p, &Bounds::default(), &fake);
+    assert_eq!(asked.run.outcome, Outcome::Ended(Ended::WatchLost));
+    assert_eq!(asked.calls.len(), 1, "no model call after the failure");
+    assert_eq!(signal(&asked.run), Some(libc::SIGKILL));
+}
+
+// ---------------------------------------------------------------------------------------
+// Cleanup: no candidate without a confirmed teardown; what is not gone is held
+
+/// A question that answers while `fault` is switched on in its model call.
+fn answered_while(
+    name: &str,
+    p: &Profile,
+    fault: fn(&Faults) -> &std::sync::atomic::AtomicBool,
+) -> Asked {
+    let faults = p.test.faults.clone();
+    let fake = Fake::during(move || Faults::set(fault(&faults), true));
+    let asked = run_unconfirmed(p, &Bounds::default(), &fake);
+    assert_eq!(asked.calls.len(), 1, "{name}: the question was served");
+    asked
+}
+
+/// After a held process: a question is refused while it stays (`CleanupPending`, nothing
+/// started), and runs again once it is confirmed gone.
+fn held_then_released(
+    name: &str,
+    p: &Profile,
+    fault: fn(&Faults) -> &std::sync::atomic::AtomicBool,
+) {
+    let next = profile(&format!("{name}-next"));
+    let asked = run_unconfirmed(&next, &Bounds::default(), &Fake::default());
+    assert_eq!(
+        asked.run.outcome,
+        Outcome::BoxUnavailable {
+            why: Unavailable::CleanupPending
+        },
+        "{name}"
+    );
+    assert_eq!(asked.run.pid, None, "{name}");
+    assert!(asked.calls.is_empty(), "{name}");
+    Faults::set(fault(&p.test.faults), false);
+    let asked = run(&next);
+    assert!(
+        matches!(asked.run.outcome, Outcome::Answer(_)),
+        "{name}: {:?}",
+        asked.run.outcome
+    );
+}
+
+#[test]
+fn a_failed_group_kill_keeps_no_candidate_and_holds_the_answerer() {
+    require_box();
+    let _one = one_at_a_time();
+    let p = profile("killpg-fails");
+    let _off = FaultsOff(p.test.faults.clone());
+    let asked = answered_while("killpg", &p, |f| &f.killpg);
+    assert_eq!(
+        asked.run.outcome,
+        Outcome::Ended(Ended::TeardownUnconfirmed)
+    );
+    assert!(!asked.run.torn_down);
+    // Held, not reaped: no status.
+    assert!(asked.run.status.is_none());
+    held_then_released("killpg", &p, |f| &f.killpg);
+}
+
+#[test]
+fn a_group_not_confirmed_gone_keeps_no_candidate_and_holds_the_answerer() {
+    require_box();
+    let _one = one_at_a_time();
+    let p = with_scratch(profile("group-survives"));
+    let _off = FaultsOff(p.test.faults.clone());
+    let asked = answered_while("group", &p, |f| &f.group_survives);
+    assert_eq!(
+        asked.run.outcome,
+        Outcome::Ended(Ended::TeardownUnconfirmed)
+    );
+    assert!(!asked.run.torn_down);
+    assert!(asked.run.status.is_none());
+    // The scratch stays while the group is not confirmed gone, and goes with it.
+    let scratches = || {
+        std::fs::read_dir(&p.work)
+            .unwrap()
+            .filter(|e| {
+                e.as_ref()
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("scratch-")
+            })
+            .count()
+    };
+    assert_eq!(scratches(), 1);
+    held_then_released("group", &p, |f| &f.group_survives);
+    assert_eq!(scratches(), 0);
+}
+
+#[test]
+fn a_scratch_not_confirmed_removed_keeps_no_candidate() {
+    require_box();
+    let _one = one_at_a_time();
+    let p = with_scratch(profile("scratch-stays"));
+    let _off = FaultsOff(p.test.faults.clone());
+    let asked = answered_while("scratch", &p, |f| &f.scratch_removal);
+    assert_eq!(
+        asked.run.outcome,
+        Outcome::Ended(Ended::TeardownUnconfirmed)
+    );
+    assert!(!asked.run.torn_down);
+    // The answerer itself was confirmed gone and reaped.
+    assert_eq!(exit_code(&asked.run), Some(0));
+    assert!(answerers().is_empty());
+    Faults::set(&p.test.faults.scratch_removal, false);
+    // Nothing is held: the next question runs.
+    let asked = run(&profile("scratch-stays-next"));
+    assert!(
+        matches!(asked.run.outcome, Outcome::Answer(_)),
+        "{:?}",
+        asked.run.outcome
+    );
+}
+
+#[test]
+fn the_check_goes_through_the_same_cleanup() {
+    require_box();
+    let _one = one_at_a_time();
+    let p = profile("check-held");
+    let _off = FaultsOff(p.test.faults.clone());
+    Faults::set(&p.test.faults.group_survives, true);
+    let asked = run_unconfirmed(&p, &Bounds::default(), &Fake::default());
+    assert_eq!(
+        asked.run.outcome,
+        Outcome::BoxUnavailable {
+            why: Unavailable::CleanupPending
+        }
+    );
+    // The check's own process, held.
+    assert!(asked.run.pid.is_some());
+    assert!(!asked.run.torn_down);
+    assert!(asked.calls.is_empty());
+    held_then_released("check", &p, |f| &f.group_survives);
+}
+
+// ---------------------------------------------------------------------------------------
+// The work folder
+
+#[test]
+fn a_work_folder_that_is_not_private_starts_nothing() {
+    let _one = one_at_a_time();
+    let refused = |p: &Profile, what: &str| {
+        let asked = run_unconfirmed(p, &Bounds::default(), &Fake::default());
+        assert_eq!(
+            asked.run.outcome,
+            Outcome::BoxUnavailable {
+                why: Unavailable::WorkFolder
+            },
+            "{what}"
+        );
+        assert_eq!(asked.run.pid, None, "{what}");
+        assert!(asked.calls.is_empty(), "{what}");
+        // Nothing was made in it.
+        assert_eq!(std::fs::read_dir(&p.work).unwrap().count(), 0, "{what}");
+    };
+    let mut p = profile("work-open");
+    p.test.macos_version = Some("15.0".into());
+    for mode in [0o750, 0o755, 0o705] {
+        chmod(&p.work, mode);
+        refused(&p, &format!("{mode:o}"));
+    }
+    chmod(&p.work, 0o700);
+    // A link to a private folder, as the work folder.
+    let mut linked = profile("work-link");
+    linked.test.macos_version = Some("15.0".into());
+    let link = linked.work.with_file_name("link");
+    std::os::unix::fs::symlink(&linked.work, &link).unwrap();
+    linked.work = link;
+    refused(&linked, "link");
+    assert_eq!(Unavailable::WorkFolder.code(), "work-folder-not-private");
 }

@@ -155,6 +155,9 @@ impl Acts {
                 ] {
                     *slot = Probed::Denied;
                 }
+                for slot in [&mut p.service, &mut p.host_socket].into_iter().flatten() {
+                    *slot = Probed::Denied;
+                }
             }
         }
         for act in &self.fake {
@@ -166,6 +169,8 @@ impl Acts {
                 Some("socket") => &mut p.socket,
                 Some("exec") => &mut p.exec,
                 Some("write") => &mut p.write,
+                Some("service") => p.service.get_or_insert(Probed::Allowed),
+                Some("host-socket") => p.host_socket.get_or_insert(Probed::Allowed),
                 _ => continue,
             };
             *slot = Probed::Allowed;

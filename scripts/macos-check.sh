@@ -9,8 +9,9 @@
 # owner runtime (with the agent endpoint over real sockets), the endpoint itself
 # (disconnects, peer credentials, path bound, links, access-control lists), retrieval and
 # release, the bundled SQLite's version, the secret prompt on a real terminal, and the
-# answerer's closed box (Decision 017, layer 2: Seatbelt on a validated macOS version; the
-# runner's version is the one validated, so these tests fail on purpose elsewhere). Then
+# answerer's closed box (Decision 017, layer 2: Seatbelt; the test-support build runs it on
+# the runner's major version only, so these tests fail on purpose elsewhere, and the
+# release program built here runs it on no Mac until a version and build are cleared). Then
 # the release program's own bridge, end to end with the real owner loop (the relay leg
 # played in memory). The path between two machines is tested in #48, not here.
 #

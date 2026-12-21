@@ -490,27 +490,6 @@ pub(super) fn reap_held() -> bool {
     held.is_empty()
 }
 
-/// Waits for `child` until `by`, then kills it; its status if it ended by itself.
-#[cfg(target_os = "macos")]
-pub(super) fn wait_until(
-    child: &mut std::process::Child,
-    by: Instant,
-) -> Option<std::process::ExitStatus> {
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => return Some(status),
-            Ok(None) if Instant::now() < by => {
-                std::thread::sleep(std::time::Duration::from_millis(5))
-            }
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
-        }
-    }
-}
-
 /// Waits for `child` until `by`; its status if it ended by then.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) fn wait_for(
@@ -714,6 +693,8 @@ pub fn run_answerer(args: &[String]) -> Result<(), String> {
         );
         #[cfg(not(feature = "test-support"))]
         let (skip, profile) = (false, seatbelt::PROFILE);
+        // A scratch folder only in the test-support build, for the tests' acts: a normal
+        // build's answerer can write nothing ([`seatbelt::PROFILE`]), and refuses one.
         if !skip {
             seatbelt::confine(profile, a.scratch.as_deref())?;
         }
