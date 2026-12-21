@@ -28,6 +28,8 @@ const PASTE_REFUSED: &str = "Pasting is not accepted here. Type your command.";
 const NOT_TYPABLE: &str = "That key or character cannot be used here. Your line was cleared and nothing was sent. Type it again.";
 const KEYS_HINT: &str =
     "Arrow keys are not used here. Backspace corrects; Ctrl-U or Escape clears the line.";
+const CJK_FACT: &str = "請求書は月末に届きます 🧾";
+const CJK_QUESTION: &str = "請求書 はいつ届きますか？😀";
 const PASTE_START: &str = "\x1b[200~";
 const PASTE_END: &str = "\x1b[201~";
 
@@ -375,6 +377,17 @@ fn the_prompt_comes_back_after_a_notice_with_exactly_what_was_typed() {
     }
     pair_by_code(&alice, &bob);
     bob_records(&bob.dir, "pairing-0001");
+    // A fact in Japanese with an emoji, for the review of a reply in those scripts.
+    let facts_path = bob.dir.join("facts.json");
+    let mut facts: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&facts_path).unwrap()).unwrap();
+    facts.as_array_mut().unwrap().push(serde_json::json!({
+        "id": "fact-cjk", "project": "example-garden-app", "answers": ["billing.question"],
+        "statement": CJK_FACT,
+        "provenance": { "source": "note:example-009", "recordedAt": "2026-11-02T12:00:00Z" },
+        "synonyms": ["請求書"], "reviewed": true
+    }));
+    std::fs::write(&facts_path, serde_json::to_vec(&facts).unwrap()).unwrap();
 
     let mut b = OnTerminal::start(&bob.command(&["run"]), 80);
     b.wait_rows(&["Your contacts: pairing-0001 (no name yet).", "inbox>"]);
@@ -430,8 +443,10 @@ fn the_prompt_comes_back_after_a_notice_with_exactly_what_was_typed() {
     b.resize(50);
     let full = "ask pairing-0001 abcdefghijklmnopqrstuvwxyz";
     assert_eq!("inbox> ".len() + full.len(), 50);
+    // Typed after a resize: append only (where the line starts is not proved), so the
+    // cursor stays where the terminal leaves it at the edge.
     b.typed(full);
-    b.wait_rows(&[&format!("inbox> {full}"), ""]);
+    b.wait_rows(&[&format!("inbox> {full}")]);
     at = ask_bob(&mut a, at, "Is the synthetic gate green?");
     b.wait_rows(&[
         &format!("inbox> {full}"),
@@ -508,7 +523,7 @@ fn the_prompt_comes_back_after_a_notice_with_exactly_what_was_typed() {
     b.typed("review\r");
     b.wait_count("[y = send / n = refuse it / Return = keep it waiting]", 2);
     let notices = b.count(WAITING);
-    ask_bob(&mut a, at, "Is the synthetic shed blue?");
+    at = ask_bob(&mut a, at, "Is the synthetic shed blue?");
     settle();
     assert_eq!(b.count(WAITING), notices, "a notice landed in the question");
     b.typed("\r");
@@ -538,7 +553,7 @@ fn the_prompt_comes_back_after_a_notice_with_exactly_what_was_typed() {
         plain(out).ends_with("本\ninbox> ask pairing-0001 aaaaa日")
     });
     b.wait_rows(&["inbox> ask pairing-0001 aaaaa", "日"]);
-    ask_bob(&mut a, at, "Is the synthetic pond deep?");
+    at = ask_bob(&mut a, at, "Is the synthetic pond deep?");
     b.wait("the notice under the line, then the line", |_, out| {
         plain(out).ends_with(&format!("日\n{WAITING}\ninbox> ask pairing-0001 aaaaa日"))
     });
@@ -592,12 +607,12 @@ fn the_prompt_comes_back_after_a_notice_with_exactly_what_was_typed() {
         "inbox>",
     ]);
     let lines = b.screen().lines();
-    let at = lines
+    let row = lines
         .iter()
         .rposition(|l| l == "inbox> revoke pairing-0001")
         .unwrap();
     assert_eq!(
-        lines[at + 1..at + 4],
+        lines[row + 1..row + 4],
         [
             "Escape clears the line. Nothing was sent.",
             "inbox> help",
@@ -605,6 +620,38 @@ fn the_prompt_comes_back_after_a_notice_with_exactly_what_was_typed() {
         ],
         "nothing ran in between"
     );
+
+    // A question in Japanese with an emoji, at the answering inbox: its review shows the
+    // question and the reply's statement whole. The held replies before it are refused
+    // first, so that review shows it.
+    let notices = b.count(WAITING);
+    ask_bob(&mut a, at, CJK_QUESTION);
+    b.wait_count(WAITING, notices + 1);
+    let quoted = format!("| \"{CJK_QUESTION}\"");
+    for round in 1..=10 {
+        b.typed("review\r");
+        b.wait_count(
+            "[y = send / n = refuse it / Return = keep it waiting]",
+            2 + round,
+        );
+        let lines = b.screen().lines();
+        let last = lines.iter().rposition(|l| l.starts_with("From ")).unwrap();
+        if lines[last..].iter().any(|l| l.contains(&quoted)) {
+            assert!(
+                lines[last..].iter().any(|l| l.trim() == CJK_FACT),
+                "{}",
+                lines[last..].join("\n")
+            );
+            break;
+        }
+        assert!(round < 10, "the question never came up for review");
+        let refused = b.count("Refused.");
+        b.typed("n\r");
+        b.wait_count("Refused.", refused + 1);
+        b.wait_rows(&["inbox>"]);
+    }
+    b.typed("\r");
+    b.wait_rows(&["inbox>"]);
 
     // Ctrl-C mid-line stops the session; the terminal is as it was.
     b.typed("hel\x03");
