@@ -929,7 +929,11 @@ fn stop_on_signal() -> tokio::sync::oneshot::Receiver<()> {
                 Some(tell) if started => {
                     let _ = tell.send(());
                 }
-                _ => std::process::exit(128 + signal),
+                _ => {
+                    // The owner's terminal as it was, if the line editor has it.
+                    cli::restore_owner_terminal();
+                    std::process::exit(128 + signal)
+                }
             }
         }
     });

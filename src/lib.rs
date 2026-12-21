@@ -44,6 +44,7 @@ pub mod cli;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod connect;
 pub mod digest;
+pub mod editor;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod endpoint;
 pub mod envelope;

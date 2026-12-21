@@ -389,6 +389,61 @@ fn cancel_pipe() -> std::io::Result<(std::fs::File, std::fs::File)> {
     })
 }
 
+/// Reads what `input` (a terminal opened without blocking) has, waiting for it, unless
+/// `cancel` becomes readable first: then nothing is read, and the error is `Interrupted`.
+#[cfg(unix)]
+fn read_unless_cancelled(
+    input: &std::fs::File,
+    cancel: &std::fs::File,
+    chunk: &mut [u8],
+) -> std::io::Result<usize> {
+    use std::os::fd::AsRawFd;
+    loop {
+        let mut wait = [
+            libc::pollfd {
+                fd: input.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: cancel.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        // SAFETY: two valid pollfds.
+        let ready = unsafe { libc::poll(wait.as_mut_ptr(), 2, -1) };
+        if ready < 0 {
+            let error = std::io::Error::last_os_error();
+            if error.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(error);
+        }
+        if wait[1].revents != 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "stopped",
+            ));
+        }
+        if wait[0].revents == 0 {
+            continue;
+        }
+        // Never blocks: if the input went away since it was ready, wait again for
+        // both the terminal and the cancel.
+        // SAFETY: `chunk` is a valid, writable buffer of its length.
+        let n = unsafe { libc::read(input.as_raw_fd(), chunk.as_mut_ptr().cast(), chunk.len()) };
+        if n >= 0 {
+            return Ok(n as usize);
+        }
+        let error = std::io::Error::last_os_error();
+        match error.kind() {
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted => continue,
+            _ => return Err(error),
+        }
+    }
+}
+
 #[cfg(unix)]
 impl PasteTerminal {
     /// Opens the controlling terminal. `input`, if given, is the descriptor the caller
@@ -480,57 +535,7 @@ impl PasteTerminal {
     /// Reads what the terminal has, waiting for it, unless the [`PasteCancel`] fires first:
     /// then nothing more is read from the terminal.
     fn read(&self, chunk: &mut [u8]) -> std::io::Result<usize> {
-        use std::os::fd::AsRawFd;
-        loop {
-            let mut wait = [
-                libc::pollfd {
-                    fd: self.input.as_raw_fd(),
-                    events: libc::POLLIN,
-                    revents: 0,
-                },
-                libc::pollfd {
-                    fd: self.cancel.as_raw_fd(),
-                    events: libc::POLLIN,
-                    revents: 0,
-                },
-            ];
-            // SAFETY: two valid pollfds.
-            let ready = unsafe { libc::poll(wait.as_mut_ptr(), 2, -1) };
-            if ready < 0 {
-                let error = std::io::Error::last_os_error();
-                if error.kind() == std::io::ErrorKind::Interrupted {
-                    continue;
-                }
-                return Err(error);
-            }
-            if wait[1].revents != 0 {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::Interrupted,
-                    "stopped",
-                ));
-            }
-            if wait[0].revents == 0 {
-                continue;
-            }
-            // Never blocks: if the input went away since it was ready, wait again for
-            // both the terminal and the cancel.
-            // SAFETY: `chunk` is a valid, writable buffer of its length.
-            let n = unsafe {
-                libc::read(
-                    self.input.as_raw_fd(),
-                    chunk.as_mut_ptr().cast(),
-                    chunk.len(),
-                )
-            };
-            if n >= 0 {
-                return Ok(n as usize);
-            }
-            let error = std::io::Error::last_os_error();
-            match error.kind() {
-                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted => continue,
-                _ => return Err(error),
-            }
-        }
+        read_unless_cancelled(&self.input, &self.cancel, chunk)
     }
 
     /// The pasted block: it must arrive as one paste, between the marks, and be exactly one
@@ -687,6 +692,417 @@ pub fn discard_pending_input(fd: std::os::fd::RawFd) {
         unsafe {
             libc::tcflush(tty.as_raw_fd(), libc::TCIFLUSH);
         }
+    }
+}
+
+/// Each owner's terminal whose mode the line editor changed and that is not confirmed
+/// back yet, by its [`OwnerTty`]'s number: a descriptor of its own (a duplicate, owned
+/// here, so it stays open and the same terminal whatever happens to the `OwnerTty`) and
+/// the mode to put back. [`restore_owner_terminal`] puts them back from any thread.
+#[cfg(unix)]
+static EDITOR_SAVED: std::sync::Mutex<Vec<(u64, std::os::fd::OwnedFd, libc::termios)>> =
+    std::sync::Mutex::new(Vec::new());
+
+#[cfg(unix)]
+static OWNER_TTY_NUMBER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Puts every owner's terminal the line editor still holds back as it was (marked pastes
+/// off, its mode): for an exit that does not wait for the console to end (a second stop
+/// signal).
+#[cfg(unix)]
+pub fn restore_owner_terminal() {
+    restore_registered(|_| true);
+}
+
+/// [`restore_owner_terminal`] for the terminals whose number `which` accepts.
+#[cfg(unix)]
+fn restore_registered(which: impl Fn(u64) -> bool) {
+    use std::os::fd::AsRawFd;
+    let mut saved = EDITOR_SAVED.lock().unwrap_or_else(|e| e.into_inner());
+    let (restore, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut *saved)
+        .into_iter()
+        .partition(|(number, ..)| which(*number));
+    *saved = keep;
+    drop(saved);
+    for (_, fd, mode) in restore {
+        let off = b"\x1b[?2004l";
+        // SAFETY: writes to, sets the mode of and discards the input waiting on a
+        // descriptor owned here; the mode is the one tcgetattr gave for that terminal. One
+        // attempt each: nothing here waits.
+        unsafe {
+            libc::write(fd.as_raw_fd(), off.as_ptr().cast(), off.len());
+            libc::tcsetattr(fd.as_raw_fd(), libc::TCSANOW, &mode);
+            libc::tcflush(fd.as_raw_fd(), libc::TCIFLUSH);
+        }
+    }
+}
+
+/// The owner's controlling terminal as the console reads it itself (v0.2.1), when it is
+/// the console's input and shows what is typed. At `inbox> ` it is read as it is typed,
+/// without the driver's echo and with pastes marked, for the console's line editor
+/// ([`crate::editor`]); at every question (y/N, a decision, a line of text) it is in its
+/// own mode again and read by lines, as before. One reader and one mode at a time: a read
+/// under way is cancelled and waited for before the mode changes, and the change back to
+/// lines discards the input waiting, so nothing typed at `inbox> ` answers a question.
+#[cfg(unix)]
+pub(crate) struct OwnerTty {
+    tty: std::fs::File,
+    /// The same terminal, opened again for reading only and without blocking.
+    input: std::fs::File,
+    /// Ends a read under way when it becomes readable ([`OwnerTty::cancel`]).
+    cancel: std::fs::File,
+    cancel_write: std::fs::File,
+    saved: libc::termios,
+    /// In the editor's mode, or not confirmed back from it yet.
+    editing: std::sync::atomic::AtomicBool,
+    /// What of leaving it is confirmed: [`BACK_MARKING`], [`BACK_MODE`], [`BACK_INPUT`].
+    back: std::sync::atomic::AtomicU8,
+    /// Its number in [`EDITOR_SAVED`].
+    number: u64,
+    /// Failures made on purpose, for the tests: [`FAIL_SET_MODE`], [`FAIL_DISCARD`],
+    /// [`FAIL_WRITE`].
+    faults: std::sync::atomic::AtomicU8,
+}
+
+/// Leaving the editor's mode: the marking of pastes is off.
+#[cfg(unix)]
+const BACK_MARKING: u8 = 1;
+/// The terminal's own mode is back.
+#[cfg(unix)]
+const BACK_MODE: u8 = 2;
+/// The input typed meanwhile is discarded.
+#[cfg(unix)]
+const BACK_INPUT: u8 = 4;
+#[cfg(unix)]
+const BACK_ALL: u8 = BACK_MARKING | BACK_MODE | BACK_INPUT;
+
+/// A read of the owner's terminal does not end when cancelled, for a while (tests only).
+#[cfg(unix)]
+const FAIL_RETIRE: u8 = 8;
+
+/// Writing to the owner's terminal fails (tests only).
+#[cfg(unix)]
+const FAIL_WRITE: u8 = 4;
+
+/// A mode change of the owner's terminal fails (tests only).
+#[cfg(unix)]
+const FAIL_SET_MODE: u8 = 1;
+/// Discarding its waiting input fails (tests only).
+#[cfg(unix)]
+const FAIL_DISCARD: u8 = 2;
+
+#[cfg(unix)]
+impl OwnerTty {
+    /// The controlling terminal, if `fd` (the console's input) is that terminal and it is
+    /// in line mode with echo on; nothing is changed yet.
+    fn open(fd: std::os::fd::RawFd) -> Option<Self> {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::OpenOptionsExt;
+        // SAFETY: tcgetpgrp only queries the descriptor.
+        if unsafe { libc::tcgetpgrp(fd) } < 0 {
+            return None;
+        }
+        let tty = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/dev/tty")
+            .ok()?;
+        // SAFETY: tcgetattr writes one termios into the zeroed value on success.
+        let mut saved: libc::termios = unsafe { std::mem::zeroed() };
+        if unsafe { libc::tcgetattr(tty.as_raw_fd(), &mut saved) } != 0 {
+            return None;
+        }
+        // A terminal that does not show typing (echo off) keeps the console as it was:
+        // the editor would show what its owner chose not to see.
+        let shown = libc::ICANON | libc::ECHO;
+        if saved.c_lflag & shown != shown {
+            return None;
+        }
+        let input = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open("/dev/tty")
+            .ok()?;
+        let (cancel, cancel_write) = cancel_pipe().ok()?;
+        // SAFETY: fcntl on a descriptor just made: the cancel is drained without waiting.
+        unsafe { libc::fcntl(cancel.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) };
+        Some(Self {
+            tty,
+            input,
+            cancel,
+            cancel_write,
+            saved,
+            editing: std::sync::atomic::AtomicBool::new(false),
+            back: std::sync::atomic::AtomicU8::new(BACK_ALL),
+            number: OWNER_TTY_NUMBER.fetch_add(1, std::sync::atomic::Ordering::SeqCst),
+            faults: std::sync::atomic::AtomicU8::new(0),
+        })
+    }
+
+    fn fd(&self) -> std::os::fd::RawFd {
+        use std::os::fd::AsRawFd;
+        self.tty.as_raw_fd()
+    }
+
+    fn say(&self, text: &str) -> bool {
+        if self.faults.load(std::sync::atomic::Ordering::SeqCst) & FAIL_WRITE != 0 {
+            return false;
+        }
+        (&self.tty)
+            .write_all(text.as_bytes())
+            .and_then(|()| (&self.tty).flush())
+            .is_ok()
+    }
+
+    /// In the editor's mode now.
+    fn editing(&self) -> bool {
+        self.editing.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Sets the terminal's mode: `Ok` once confirmed, or the error.
+    fn set_mode(&self, mode: &libc::termios) -> std::io::Result<()> {
+        if self.faults.load(std::sync::atomic::Ordering::SeqCst) & FAIL_SET_MODE != 0 {
+            return Err(std::io::Error::from_raw_os_error(libc::EINTR));
+        }
+        // SAFETY: a valid termios for a descriptor tcgetattr accepted.
+        if unsafe { libc::tcsetattr(self.fd(), libc::TCSANOW, mode) } == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    }
+
+    /// Kept in [`EDITOR_SAVED`] until its mode is confirmed back, with a descriptor of its
+    /// own. `false` if none could be made: then the editor's mode is not entered.
+    fn register(&self) -> bool {
+        let mut saved = EDITOR_SAVED.lock().unwrap_or_else(|e| e.into_inner());
+        if saved.iter().any(|(number, ..)| *number == self.number) {
+            return true;
+        }
+        match self.tty.try_clone() {
+            Ok(own) => {
+                saved.push((self.number, own.into(), self.saved));
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    fn unregister(&self) {
+        EDITOR_SAVED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(number, ..)| *number != self.number);
+    }
+
+    /// Discards the input waiting; `false` unless it was confirmed.
+    fn discard_input(&self) -> bool {
+        if self.faults.load(std::sync::atomic::Ordering::SeqCst) & FAIL_DISCARD != 0 {
+            return false;
+        }
+        // SAFETY: tcflush only discards the input waiting on the descriptor.
+        unsafe { libc::tcflush(self.fd(), libc::TCIFLUSH) == 0 }
+    }
+
+    /// The editor's mode: input as it comes (carriage returns untranslated), no echo, no
+    /// extended keys, no suspend key, pastes marked. Ctrl-C still stops the session, as
+    /// before. `Ok(false)` if it could not be set, the terminal as it was; `Err` if the
+    /// terminal could not be confirmed back as it was either.
+    fn to_editor(&self) -> Result<bool, ()> {
+        if self.editing() {
+            return Ok(true);
+        }
+        let mut raw = self.saved;
+        raw.c_lflag &= !(libc::ICANON | libc::ECHO | libc::IEXTEN);
+        // Return arrives as it is typed (CR), and a paste's line ends as they were sent.
+        raw.c_iflag &= !libc::ICRNL;
+        raw.c_cc[libc::VMIN] = 1;
+        raw.c_cc[libc::VTIME] = 0;
+        raw.c_cc[libc::VSUSP] = libc::_POSIX_VDISABLE;
+        #[cfg(target_os = "macos")]
+        {
+            raw.c_cc[libc::VDSUSP] = libc::_POSIX_VDISABLE;
+        }
+        if !self.register() {
+            return Ok(false);
+        }
+        self.back.store(0, std::sync::atomic::Ordering::SeqCst);
+        self.editing
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        if self.set_mode(&raw).is_err() || !self.say("\x1b[?2004h") {
+            return if self.to_lines() { Ok(false) } else { Err(()) };
+        }
+        Ok(true)
+    }
+
+    /// The terminal's own mode again (marked pastes off, lines, echo), with the input
+    /// typed meanwhile discarded: nothing read as typed may become a line. `true` only once
+    /// all three are confirmed. Each step that is not stays pending, and is tried again by
+    /// the next call, by the drop, and by a second stop signal ([`EDITOR_SAVED`]), unless
+    /// the terminal is gone. Each try is one attempt of each step: it never waits.
+    fn to_lines(&self) -> bool {
+        use std::sync::atomic::Ordering::SeqCst;
+        if !self.editing() {
+            return true;
+        }
+        let mut back = self.back.load(SeqCst);
+        if back & BACK_MARKING == 0 && self.say("\x1b[?2004l") {
+            back |= BACK_MARKING;
+        }
+        if back & BACK_MODE == 0 {
+            match self.set_mode(&self.saved) {
+                Ok(()) => back |= BACK_MODE,
+                Err(e)
+                    if matches!(
+                        e.raw_os_error(),
+                        Some(libc::EIO | libc::ENXIO | libc::EBADF | libc::ENOTTY)
+                    ) =>
+                {
+                    // The terminal is gone: nothing is left to put back or to read.
+                    back = BACK_ALL;
+                }
+                Err(_) => {}
+            }
+        }
+        // The input is discarded once the mode is back, so that nothing typed in the
+        // editor's mode is left for a line.
+        if back & BACK_MODE != 0 && back & BACK_INPUT == 0 && self.discard_input() {
+            back |= BACK_INPUT;
+        }
+        self.back.store(back, SeqCst);
+        if back != BACK_ALL {
+            return false;
+        }
+        self.editing.store(false, SeqCst);
+        self.unregister();
+        true
+    }
+
+    /// The window's size, as the terminal says it; [`Window::UNKNOWN`] if it does not.
+    ///
+    /// [`Window::UNKNOWN`]: crate::editor::Window::UNKNOWN
+    fn window(&self) -> crate::editor::Window {
+        // SAFETY: TIOCGWINSZ writes one winsize into the zeroed value on success.
+        let mut size: libc::winsize = unsafe { std::mem::zeroed() };
+        if unsafe { libc::ioctl(self.fd(), libc::TIOCGWINSZ, &mut size) } != 0 {
+            return crate::editor::Window::UNKNOWN;
+        }
+        // Too small a window (zero included) is not known: see `Window::known`.
+        crate::editor::Window::known(usize::from(size.ws_col), usize::from(size.ws_row))
+    }
+
+    /// Reads what the terminal has, waiting for it, unless [`OwnerTty::cancel`] comes
+    /// first. Nothing (the end) once the terminal is gone.
+    fn read(&self) -> std::io::Result<Vec<u8>> {
+        let mut chunk = vec![0u8; 4096];
+        let read = read_unless_cancelled(&self.input, &self.cancel, &mut chunk);
+        if read.is_err() && self.faults.load(std::sync::atomic::Ordering::SeqCst) & FAIL_RETIRE != 0
+        {
+            std::thread::sleep(RETIRE_WAIT + std::time::Duration::from_secs(1));
+        }
+        let n = read?;
+        chunk.truncate(n);
+        Ok(chunk)
+    }
+
+    /// Ends the read under way, if any, without reading more.
+    fn cancel(&self) {
+        let _ = (&self.cancel_write).write_all(b"x");
+    }
+
+    /// Before a new read: a cancel meant for an earlier one is forgotten.
+    fn reset_cancel(&self) {
+        use std::io::Read as _;
+        let mut drained = [0u8; 64];
+        while matches!((&self.cancel).read(&mut drained), Ok(n) if n > 0) {}
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+impl OwnerTty {
+    /// A new pseudo-terminal's terminal side as the owner's terminal, and its other side
+    /// (what a terminal emulator holds: write to it to type).
+    fn on_pty() -> (Self, std::fs::File) {
+        use std::os::fd::{AsRawFd, FromRawFd};
+        use std::os::unix::fs::OpenOptionsExt;
+        // SAFETY: plain libc calls; the descriptor is owned by the File made from it.
+        let master = unsafe {
+            let fd = libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY);
+            assert!(fd >= 0);
+            assert_eq!(libc::grantpt(fd), 0);
+            assert_eq!(libc::unlockpt(fd), 0);
+            std::fs::File::from_raw_fd(fd)
+        };
+        // 80 columns by 24 rows, as a terminal says.
+        let size = libc::winsize {
+            ws_row: 24,
+            ws_col: 80,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        // SAFETY: TIOCSWINSZ reads one winsize.
+        assert_eq!(
+            unsafe { libc::ioctl(master.as_raw_fd(), libc::TIOCSWINSZ, &size) },
+            0
+        );
+        let mut name = [0 as libc::c_char; 128];
+        // SAFETY: a buffer of its length for the name.
+        assert_eq!(
+            unsafe { libc::ptsname_r(master.as_raw_fd(), name.as_mut_ptr(), name.len()) },
+            0
+        );
+        // SAFETY: ptsname_r wrote a terminated name.
+        let name = unsafe { std::ffi::CStr::from_ptr(name.as_ptr()) }
+            .to_str()
+            .unwrap()
+            .to_owned();
+        let open = |flags| {
+            std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .custom_flags(libc::O_NOCTTY | flags)
+                .open(&name)
+                .unwrap()
+        };
+        let tty = open(0);
+        let input = open(libc::O_NONBLOCK);
+        // SAFETY: tcgetattr writes one termios into the zeroed value on success.
+        let mut saved: libc::termios = unsafe { std::mem::zeroed() };
+        assert_eq!(unsafe { libc::tcgetattr(tty.as_raw_fd(), &mut saved) }, 0);
+        let (cancel, cancel_write) = cancel_pipe().unwrap();
+        // SAFETY: fcntl on a descriptor just made.
+        unsafe { libc::fcntl(cancel.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) };
+        let owner = Self {
+            tty,
+            input,
+            cancel,
+            cancel_write,
+            saved,
+            editing: std::sync::atomic::AtomicBool::new(false),
+            back: std::sync::atomic::AtomicU8::new(BACK_ALL),
+            number: OWNER_TTY_NUMBER.fetch_add(1, std::sync::atomic::Ordering::SeqCst),
+            faults: std::sync::atomic::AtomicU8::new(0),
+        };
+        (owner, master)
+    }
+
+    fn fail(&self, faults: u8) {
+        self.faults
+            .store(faults, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn lflag(&self) -> libc::tcflag_t {
+        // SAFETY: tcgetattr writes one termios into the zeroed value on success.
+        let mut now: libc::termios = unsafe { std::mem::zeroed() };
+        unsafe { libc::tcgetattr(self.fd(), &mut now) };
+        now.c_lflag
+    }
+}
+
+#[cfg(unix)]
+impl Drop for OwnerTty {
+    fn drop(&mut self) {
+        let _ = self.to_lines();
     }
 }
 
@@ -3905,30 +4321,64 @@ fn unchanged(
     }
 }
 
+/// Said when the owner's terminal could not be confirmed in a safe state (its mode, or the
+/// discarding of its waiting input, failed). Placeholder words.
+pub const TTY_UNSAFE: &str = "Your inbox could not make this terminal safe to type in, so it stopped. Nothing more was read, and nothing was sent.";
+/// Said after [`TTY_UNSAFE`] when the session before stopped the same way (design-ux).
+pub const TTY_UNSAFE_AGAIN: &str =
+    "If this keeps happening, open your inbox in another terminal window.";
+/// The file in the inbox's folder that records a session stopped by [`TTY_UNSAFE`], so
+/// that the next session can say [`TTY_UNSAFE_AGAIN`] if it stops the same way. Removed
+/// when the next session starts.
+pub const TTY_UNSAFE_MARK: &str = "terminal-unsafe.mark";
+
+/// The notice of a reply waiting for the owner.
+pub const NOTICE: &str = "* A reply is waiting for you. Type:  review";
+
 /// The alert surface of the terminal: one fixed line, whatever is held. Written below the
-/// `inbox> ` prompt when it is on the screen, without touching what was typed there.
+/// `inbox> ` prompt when it is on the screen. With the console's line editor, it waits
+/// while the prompt is not on the screen (a command is under way, or a question is
+/// asked), and comes just before the next prompt.
 pub struct Notice<W: Write>(pub W, pub PromptOnScreen);
 
 impl<W: Write> AlertSurface for Notice<W> {
     fn notify(&mut self, _alert: &[u8]) {
-        let _ = self
-            .1
-            .write_line(&mut self.0, "* A reply is waiting for you. Type:  review");
+        let _ = self.1.notice(&mut self.0);
     }
 }
 
 /// The prompt `inbox> ` itself.
-pub const PROMPT: &str = "inbox> ";
+pub const PROMPT: &str = crate::editor::PROMPT;
 /// Whether the `inbox> ` prompt is on the owner's screen now, waiting for a command: shared
-/// by the console and the notice of a waiting reply, which both write to that screen.
+/// by the console and the notice of a waiting reply, which both write to that screen, from
+/// the one task of the owner loop.
 ///
-/// The program cannot know what the owner has typed after the prompt (the terminal holds
-/// a partial line until Return), so nothing written meanwhile clears or redraws it: the
-/// first line written below a prompt starts on a new line, leaving the prompt and any
-/// typed text as they are, and the prompt is drawn again only after the next command is
-/// read.
+/// Without the console's line editor, the program cannot know what the owner has typed
+/// after the prompt (the terminal holds a partial line until Return), so nothing written
+/// meanwhile clears or redraws it: the first line written below a prompt starts on a new
+/// line, leaving the prompt and any typed text as they are, and the prompt is drawn again
+/// only after the next command is read.
+///
+/// With the line editor, the editor says what goes before that first line ([`LineEditor::lead`]:
+/// the empty prompt is replaced, or the typed line is left above), and the console draws
+/// the prompt again, with exactly what was typed, once the lines are written.
+///
+/// [`LineEditor::lead`]: crate::editor::LineEditor::lead
 #[derive(Clone, Default)]
-pub struct PromptOnScreen(std::sync::Arc<std::sync::atomic::AtomicU8>);
+pub struct PromptOnScreen(std::sync::Arc<std::sync::Mutex<Screen>>);
+
+#[derive(Default)]
+struct Screen {
+    state: u8,
+    /// The console's line editor has the prompt: notices wait while it is not shown.
+    editing: bool,
+    /// With the editor, what goes before the first line written below the prompt.
+    lead: String,
+    /// Notices that waited for the prompt.
+    deferred: usize,
+    /// A line written below the editor's prompt did not arrive in full.
+    unsure: bool,
+}
 
 /// No prompt on the screen.
 const PROMPT_NONE: u8 = 0;
@@ -3938,30 +4388,80 @@ const PROMPT_SHOWN: u8 = 1;
 const PROMPT_LEFT: u8 = 2;
 
 impl PromptOnScreen {
+    fn screen(&self) -> std::sync::MutexGuard<'_, Screen> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     fn get(&self) -> bool {
-        self.0.load(std::sync::atomic::Ordering::SeqCst) != PROMPT_NONE
+        self.screen().state != PROMPT_NONE
+    }
+
+    fn state(&self) -> u8 {
+        self.screen().state
     }
 
     fn set(&self, shown: bool) {
-        let state = if shown { PROMPT_SHOWN } else { PROMPT_NONE };
-        self.0.store(state, std::sync::atomic::Ordering::SeqCst)
+        self.screen().state = if shown { PROMPT_SHOWN } else { PROMPT_NONE };
+    }
+
+    /// The line editor has (or no longer has) the prompt.
+    fn set_editing(&self, editing: bool) {
+        self.screen().editing = editing;
+    }
+
+    /// The editor's prompt is on the screen; `lead` goes before a line written below it.
+    fn shown_by_editor(&self, lead: String) {
+        let mut screen = self.screen();
+        screen.state = PROMPT_SHOWN;
+        screen.lead = lead;
+    }
+
+    fn set_lead(&self, lead: String) {
+        self.screen().lead = lead;
+    }
+
+    /// The notices that waited for the prompt, now that it is drawn.
+    fn take_deferred(&self) -> usize {
+        std::mem::take(&mut self.screen().deferred)
+    }
+
+    fn take_unsure(&self) -> bool {
+        std::mem::take(&mut self.screen().unsure)
     }
 
     /// Writes `line` and its end to `out`, starting a new line first if the cursor is
-    /// after the prompt. Erases nothing and does not redraw the prompt. Whether all of it
-    /// was written.
+    /// after the prompt (with the editor, what the editor says comes first). Never
+    /// redraws the prompt itself. Whether all of it was written.
     fn write_line(&self, out: &mut impl Write, line: &str) -> bool {
-        let after_prompt = self
-            .0
-            .compare_exchange(
-                PROMPT_SHOWN,
-                PROMPT_LEFT,
-                std::sync::atomic::Ordering::SeqCst,
-                std::sync::atomic::Ordering::SeqCst,
-            )
-            .is_ok();
-        let lead = if after_prompt { "\n" } else { "" };
-        writeln!(out, "{lead}{line}").is_ok() && out.flush().is_ok()
+        let mut screen = self.screen();
+        let lead = if screen.state == PROMPT_SHOWN {
+            screen.state = PROMPT_LEFT;
+            if screen.editing {
+                screen.lead.clone()
+            } else {
+                "\n".to_owned()
+            }
+        } else {
+            String::new()
+        };
+        let written = writeln!(out, "{lead}{line}").is_ok() && out.flush().is_ok();
+        if !written && screen.editing {
+            screen.unsure = true;
+        }
+        written
+    }
+
+    /// The notice of a waiting reply: written now, or, with the editor while its prompt is
+    /// not on the screen, kept for just before the next prompt.
+    fn notice(&self, out: &mut impl Write) -> bool {
+        {
+            let mut screen = self.screen();
+            if screen.editing && screen.state == PROMPT_NONE {
+                screen.deferred = screen.deferred.saturating_add(1);
+                return true;
+            }
+        }
+        self.write_line(out, NOTICE)
     }
 }
 
@@ -4277,6 +4777,15 @@ async fn run_with_extras<R: AsyncBufRead + Unpin, W: Write + Clone + 'static>(
     }
     if let Some(fd) = extras.paste_terminal {
         terminal = terminal.with_paste_terminal(fd);
+        // Whether the session before stopped on an unsafe terminal: read, then forgotten.
+        // Only an empty regular file in the inbox's own folder counts, and only that is
+        // removed.
+        let mark = dir.join(TTY_UNSAFE_MARK);
+        let before = std::fs::symlink_metadata(&mark).is_ok_and(|m| m.is_file() && m.len() == 0);
+        if before {
+            let _ = std::fs::remove_file(&mark);
+        }
+        terminal = terminal.with_unsafe_mark(mark, before);
     }
     if extras.from_setup {
         terminal = terminal.with_setup_hints();
@@ -4312,11 +4821,76 @@ enum PairStep {
     ),
 }
 
+/// What the line editor's output came to.
+enum Edited {
+    /// Nothing submitted: wait for more input.
+    Wait,
+    /// A line was read, and gave no command: go round (the prompt is drawn again).
+    Again,
+    /// What [`Console::next`] returns.
+    Given(Option<Command>),
+}
+
+impl Edited {
+    fn given(self) -> Option<Option<Command>> {
+        match self {
+            Edited::Given(given) => Some(given),
+            Edited::Wait | Edited::Again => None,
+        }
+    }
+}
+
+impl<R, W> Terminal<R, W> {
+    /// The line editor gives the owner's terminal back: a read under way is cancelled and
+    /// waited for, the line and anything typed ahead are forgotten, and the terminal is in
+    /// its own mode again, with its waiting input discarded. `false` if that could not be
+    /// confirmed: then nothing may read the terminal, and the caller stops the session
+    /// ([`Terminal::begin_unsafe_stop`]).
+    #[must_use]
+    fn leave_editor_now(&mut self) -> bool {
+        let Some(tty) = self.owner_tty.clone() else {
+            return true;
+        };
+        let retired = self.retire_reader(&tty);
+        self.prompted.set(false);
+        let back = tty.to_lines();
+        retired && back
+    }
+
+    /// Retires the reader of the owner's terminal: one under way is cancelled and waited
+    /// for, at most [`RETIRE_WAIT`], and what it and the editor held (the line, input not
+    /// handled yet, a question's partial line) is forgotten. `false` if it is still live at
+    /// the deadline: it is then kept, so that no other reader starts, and the caller stops
+    /// the session.
+    fn retire_reader(&mut self, tty: &OwnerTty) -> bool {
+        if let Some(task) = self.tty_read.take() {
+            tty.cancel();
+            let until = std::time::Instant::now() + RETIRE_WAIT;
+            while !task.is_finished() && std::time::Instant::now() < until {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            if !task.is_finished() {
+                self.tty_read = Some(task);
+                return false;
+            }
+        }
+        self.editor.clear();
+        self.edit_deadline = None;
+        self.tty_line.clear();
+        true
+    }
+}
+
+/// How long a reader of the owner's terminal is given to end once cancelled.
+#[cfg(unix)]
+const RETIRE_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// A console dropped while a pairing step waits (the owner loop ended another way than a
 /// stop): the read is cancelled, and the step's task is given a moment to end, so that the
 /// paste terminal it holds is dropped and the terminal put back.
 impl<R, W> Drop for Terminal<R, W> {
     fn drop(&mut self) {
+        let _ = self.leave_editor_now();
         if let Some(cancel) = self.pairing_cancel.take() {
             cancel.cancel();
         }
@@ -4381,6 +4955,34 @@ pub struct Terminal<R, W> {
     pairing: Option<PairStep>,
     /// Ends that step's wait for input, when the session stops meanwhile.
     pairing_cancel: Option<PasteCancel>,
+    /// The owner's terminal, read by the console itself (the line editor at `inbox> `,
+    /// lines at a question), once opened; `None` if it is not used that way.
+    owner_tty: Option<std::sync::Arc<OwnerTty>>,
+    /// Whether opening it was tried.
+    owner_tty_tried: bool,
+    /// A read of that terminal under way. Kept here, so that a dropped `next` loses
+    /// nothing; cancelled and waited for before the terminal's mode changes.
+    tty_read: Option<tokio::task::JoinHandle<std::io::Result<Vec<u8>>>>,
+    /// The line at `inbox> `.
+    editor: crate::editor::LineEditor,
+    /// When the editor's incomplete input (a key sequence, a paste) is given up on.
+    edit_deadline: Option<tokio::time::Instant>,
+    /// A question's line, as read so far.
+    tty_line: Vec<u8>,
+    /// The owner's terminal could not be confirmed in a safe state: nothing more is read
+    /// from it, and the session stops.
+    tty_unsafe: bool,
+    /// That stop waits for the held list, to say which replies were dropped.
+    stopping_unsafe: bool,
+    /// The next line at `inbox> ` is read in the terminal's own line mode: the editor
+    /// could not attest the one before ([`crate::editor::Legacy`]).
+    legacy_line: bool,
+    /// Every line is, while the window does not say its size.
+    legacy_session: bool,
+    /// Where such a stop is recorded ([`TTY_UNSAFE_MARK`]), and whether the session before
+    /// was stopped that way.
+    unsafe_mark: Option<PathBuf>,
+    unsafe_before: bool,
     /// The pairings and the owner's names for them, as the owner loop last told
     /// ([`Console::names`]).
     contacts: Vec<Peer>,
@@ -4713,8 +5315,14 @@ fn run_help() -> String {
             text.push_str(&format!("\n  {usage}\n  {:<30}{}", "", c.about));
         }
     }
+    text.push('\n');
+    text.push_str(EDITING_HELP);
     text
 }
+
+/// How a line is corrected at `inbox> ` (design-ux), the last line of `help`.
+pub const EDITING_HELP: &str =
+    "At inbox>: Backspace corrects, Ctrl-U or Escape clears the line, Return sends.";
 
 impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
     pub fn new(input: R, out: W) -> Self {
@@ -4737,6 +5345,18 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
             paste_terminal: None,
             pairing: None,
             pairing_cancel: None,
+            owner_tty: None,
+            owner_tty_tried: false,
+            tty_read: None,
+            editor: crate::editor::LineEditor::default(),
+            edit_deadline: None,
+            tty_line: Vec::new(),
+            tty_unsafe: false,
+            stopping_unsafe: false,
+            legacy_line: false,
+            legacy_session: false,
+            unsafe_mark: None,
+            unsafe_before: false,
             contacts: Vec::new(),
             contacts_known: false,
             setup_hints: false,
@@ -4830,11 +5450,12 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                             .then(|| format!("{name} is already the name of another contact"))
                     });
                 if let Some(why) = refused {
-                    self.say(format!(
+                    if self.ask(format!(
                         "{}. What do you call this contact? A short name, no spaces (Return alone: stop)",
                         capital(&why)
-                    ));
-                    self.waiting = Some(Waiting::PairName { kind, bytes });
+                    )) {
+                        self.waiting = Some(Waiting::PairName { kind, bytes });
+                    }
                     return None;
                 }
                 return match kind {
@@ -4879,7 +5500,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                     self.say("Nothing was saved.");
                     return None;
                 }
-                if !self.said("Where does it come from? A short label, like \"order email\". It is sent with every answer.\nSource:") {
+                if !self.ask("Where does it come from? A short label, like \"order email\". It is sent with every answer.\nSource:") {
                     return None;
                 }
                 self.waiting = Some(Waiting::FactSource {
@@ -4894,7 +5515,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                     self.say("Nothing was saved.");
                     return None;
                 }
-                if !self.said("The date of that source (year-month-day, like 2029-12-01):") {
+                if !self.ask("The date of that source (year-month-day, like 2029-12-01):") {
                     return None;
                 }
                 self.waiting = Some(Waiting::FactDate {
@@ -4910,7 +5531,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                 source,
             }) => {
                 let Some(recorded_at) = crate::guided::parse_date(line.trim()) else {
-                    if !self.said("Answer with a date such as 2029-12-01:") {
+                    if !self.ask("Answer with a date such as 2029-12-01:") {
                         return None;
                     }
                     self.waiting = Some(Waiting::FactDate {
@@ -4920,7 +5541,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                     });
                     return None;
                 };
-                if !self.said("Have you checked the fact against that source? [y/N]") {
+                if !self.ask("Have you checked the fact against that source? [y/N]") {
                     return None;
                 }
                 self.waiting = Some(Waiting::FactChecked {
@@ -4956,7 +5577,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                     format!(", about the project {}", inert(&fact.project))
                 };
                 // Only a preview shown in full arms the save (as for a reply's approval).
-                if !self.said(format!(
+                if !self.ask(format!(
                     "This is what an answer would send{about}:\n   {}\n   source {}, recorded {date}\nSave this fact? [y/N]",
                     inert(&fact.statement),
                     inert(&fact.provenance.source)
@@ -5117,7 +5738,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                         return None;
                     }
                 };
-                if !self.said("The fact, in one line:") {
+                if !self.ask("The fact, in one line:") {
                     return None;
                 }
                 self.waiting = Some(Waiting::FactText { project });
@@ -5180,7 +5801,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                     .iter()
                     .any(|(p, j)| *p == pairing_id && *j == project)
                 {
-                    if self.said(format!(
+                    if self.ask(format!(
                         "Switch {who}'s inbox back to review-first for {}? [y/N]",
                         inert(&project)
                     )) {
@@ -5197,7 +5818,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                     format!(" about {}", inert(&project))
                 };
                 // Only a question shown in full arms the yes.
-                if !self.said(format!(
+                if !self.ask(format!(
                     "Let {who} receive answers from your facts{about}?\nEach reply will wait for you: you see the exact reply before it is sent.\nAllow this? [y/N]"
                 )) {
                     return None;
@@ -5249,16 +5870,17 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                         return None;
                     }
                 };
-                self.waiting = Some(Waiting::GrantPurpose(GrantSpec {
-                    peer,
-                    templates: templates.split(',').map(str::to_owned).collect(),
-                    purpose: String::new(),
-                    max_asks,
-                    minutes,
-                }));
-                self.say(
+                if self.ask(
                     "Purpose of this grant (one line; shown to you and in your agent's grant listing, never sent to the peer):",
-                );
+                ) {
+                    self.waiting = Some(Waiting::GrantPurpose(GrantSpec {
+                        peer,
+                        templates: templates.split(',').map(str::to_owned).collect(),
+                        purpose: String::new(),
+                        max_asks,
+                        minutes,
+                    }));
+                }
                 None
             }
             ["show", n] => match self.listed(n) {
@@ -5298,7 +5920,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                     if approve { "Approve" } else { "Refuse" }
                 );
                 // Only a prompt that reached the owner's terminal can be answered.
-                if self.said(prompt) {
+                if self.ask(prompt) {
                     self.waiting = Some(Waiting::DecisionConfirm {
                         key,
                         revision,
@@ -5342,8 +5964,9 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                     self.say(unknown_item);
                     return None;
                 };
-                self.waiting = Some(Waiting::EditText { key, index });
-                self.say("New text of the statement (one line):");
+                if self.ask("New text of the statement (one line):") {
+                    self.waiting = Some(Waiting::EditText { key, index });
+                }
                 None
             }
             ["ask", peer, rest @ ..] => {
@@ -5403,13 +6026,14 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                         .to_owned();
                     return self.question(pairing_id, &request_type, &project, minutes, &question);
                 }
-                self.waiting = Some(Waiting::Question {
-                    pairing_id,
-                    request_type,
-                    project,
-                    minutes,
-                });
-                self.say("Your question (one line):");
+                if self.ask("Your question (one line):") {
+                    self.waiting = Some(Waiting::Question {
+                        pairing_id,
+                        request_type,
+                        project,
+                        minutes,
+                    });
+                }
                 None
             }
             _ => {
@@ -5558,6 +6182,14 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
         self
     }
 
+    /// Records a stop on an unsafe terminal at `mark` ([`TTY_UNSAFE_MARK`]); `before`:
+    /// the session before stopped that way.
+    pub fn with_unsafe_mark(mut self, mark: PathBuf, before: bool) -> Self {
+        self.unsafe_mark = Some(mark);
+        self.unsafe_before = before;
+        self
+    }
+
     pub fn with_paste_terminal(mut self, fd: std::os::fd::RawFd) -> Self {
         self.paste_terminal = Some(fd);
         // The owner's own terminal: the inbox shows its prompt there.
@@ -5579,6 +6211,11 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
             ));
             return;
         };
+        // The line editor gives the terminal back first, with nothing typed ahead; if that
+        // cannot be confirmed, now or before, no block is read (the session stops).
+        if !self.prompt_boundary() {
+            return;
+        }
         // Marking pastes from before the prompt until the answer (Decision 011 A).
         // The controlling terminal, read and written through its own descriptor; the
         // session's owner input must be that same terminal.
@@ -5706,7 +6343,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
         } else {
             "\nRefuse it? [n = refuse it / Return = keep it waiting]".to_owned()
         };
-        if self.said(question) {
+        if self.ask(question) {
             self.waiting = Some(Waiting::ReviewDecision {
                 key: review.key,
                 revision: review.revision,
@@ -5759,12 +6396,16 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
     /// `quit`, once the held list is known: with no reply waiting for review, the inbox
     /// closes; otherwise the owner is asked first, as the replies would be dropped and the
     /// contacts not told.
-    fn quit_or_ask(&mut self, held: &[crate::release::HeldSummary]) {
+    /// The replies in `held` still waiting for the owner, if any: how many, and to whom
+    /// (each contact once, in the list's order).
+    fn waiting_replies(
+        &self,
+        held: &[crate::release::HeldSummary],
+    ) -> Option<(usize, Vec<String>)> {
         let waiting: Vec<&crate::release::HeldSummary> =
             held.iter().filter(|h| !h.decided).collect();
         if waiting.is_empty() {
-            self.pending.push_back(Command::Stop);
-            return;
+            return None;
         }
         let mut whos: Vec<String> = Vec::new();
         for h in &waiting {
@@ -5773,7 +6414,15 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                 whos.push(who);
             }
         }
-        let first = match (waiting.len(), whos.as_slice()) {
+        Some((waiting.len(), whos))
+    }
+
+    fn quit_or_ask(&mut self, held: &[crate::release::HeldSummary]) {
+        let Some((n, whos)) = self.waiting_replies(held) else {
+            self.pending.push_back(Command::Stop);
+            return;
+        };
+        let first = match (n, whos.as_slice()) {
             (1, [who]) => format!(
                 "A reply to {who} is waiting and will be dropped; {who} will not be told.\n  Review it first"
             ),
@@ -5788,7 +6437,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                 )
             }
         };
-        if self.said(format!(
+        if self.ask(format!(
             "{first}, or quit anyway? [y = quit / Return = stay]"
         )) {
             self.waiting = Some(Waiting::QuitConfirm);
@@ -5855,7 +6504,7 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
     ) -> Option<Command> {
         match answer {
             Ok(answer) if matches!(answer.as_str(), "y" | "yes") => {
-                if self.said("What do you call this contact? A short name, no spaces:") {
+                if self.ask("What do you call this contact? A short name, no spaces:") {
                     self.waiting = Some(Waiting::PairName { kind, bytes });
                 }
                 None
@@ -5951,8 +6600,441 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
         } else {
             "Press Return to leave permissions unchanged:".to_owned()
         });
-        if self.said(lines.join("\n")) {
+        if self.ask(lines.join("\n")) {
             self.waiting = Some(Waiting::WithoutAskingConfirm(Box::new(offer), answering));
+        }
+    }
+
+    /// The owner's terminal for the console to read itself, opened on first use: the
+    /// session's own terminal, if it shows typing. Without it, lines are read as before.
+    fn owner_tty(&mut self) -> Option<std::sync::Arc<OwnerTty>> {
+        if !self.owner_tty_tried {
+            self.owner_tty_tried = true;
+            if self.prompt {
+                if let Some(fd) = self.paste_terminal {
+                    self.owner_tty = OwnerTty::open(fd).map(std::sync::Arc::new);
+                    self.prompted.set_editing(self.owner_tty.is_some());
+                }
+            }
+        }
+        self.owner_tty.clone()
+    }
+
+    /// The console stops reading the owner's terminal itself: lines are read as before.
+    fn leave_tty(&mut self) {
+        if !self.leave_editor_now() {
+            self.begin_unsafe_stop();
+            return;
+        }
+        self.owner_tty = None;
+        self.prompted.set_editing(false);
+        for _ in 0..self.prompted.take_deferred() {
+            self.say(NOTICE);
+        }
+    }
+
+    /// The owner's terminal could not be confirmed in a safe state (a mode change or a
+    /// discard of its input failed): nothing more is read from it, and the session stops,
+    /// saying so.
+    fn fail_closed(&mut self) -> Edited {
+        self.begin_unsafe_stop();
+        Edited::Again
+    }
+
+    /// The session stops because the owner's terminal is not safe to read (see
+    /// [`Terminal::tty_unsafe`]): said at once, recorded in the inbox's folder, and the
+    /// held list asked for, to say which replies were dropped. Once.
+    fn begin_unsafe_stop(&mut self) {
+        if self.tty_unsafe {
+            return;
+        }
+        self.tty_unsafe = true;
+        self.waiting = None;
+        // Nothing more is read: a reader under way is retired (bounded; if it is not, it
+        // is kept, and nothing else starts either).
+        if let Some(tty) = self.owner_tty.clone() {
+            let _ = self.retire_reader(&tty);
+        }
+        if self.prompted.get() {
+            let _ = self.show("\r\n");
+        }
+        self.prompted.set(false);
+        self.say(TTY_UNSAFE);
+        if let Some(mark) = &self.unsafe_mark {
+            // A new, empty file of the owner's, or nothing: whatever is already at that
+            // name (a file, a link) is never opened for writing.
+            use std::os::unix::fs::OpenOptionsExt;
+            let _ = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(mark);
+        }
+        self.stopping_unsafe = true;
+        self.reply_to_machine = false;
+        self.pending.push_back(Command::Summary);
+    }
+
+    /// The rest of that stop, with the held list if it came: the replies dropped, as
+    /// `quit` would have said, and the advice if the session before stopped the same way.
+    fn end_unsafe_stop(&mut self, held: Option<&[crate::release::HeldSummary]>) {
+        self.stopping_unsafe = false;
+        if let Some((n, whos)) = held.and_then(|held| self.waiting_replies(held)) {
+            self.say(match (n, whos.as_slice()) {
+                (1, [who]) => {
+                    format!("1 reply to {who} was waiting and was dropped; {who} was not told.")
+                }
+                (n, [who]) => format!(
+                    "{n} replies to {who} were waiting and were dropped; {who} was not told."
+                ),
+                (n, _) => {
+                    let (last, rest) = whos.split_last().expect("not empty");
+                    format!(
+                        "{n} replies, to {} and {last}, were waiting and were dropped; they were not told.",
+                        rest.join(", ")
+                    )
+                }
+            });
+        }
+        if self.unsafe_before {
+            self.say(TTY_UNSAFE_AGAIN);
+        }
+    }
+
+    /// The boundary before every question the owner is asked (y/N, a decision, a line of
+    /// text, a pasted block): on the owner's own terminal, the line editor gives it back,
+    /// or, already in its own line mode, the input waiting on it is discarded; either way
+    /// confirmed, before the question is shown. Nothing typed before the question was
+    /// shown can answer it. If that cannot be confirmed, the session stops (`false`).
+    fn prompt_boundary(&mut self) -> bool {
+        let Some(tty) = self.owner_tty.clone() else {
+            return true;
+        };
+        if self.tty_unsafe {
+            return false;
+        }
+        // Isolated only once any earlier reader is retired and both what it held and the
+        // terminal's waiting input are discarded.
+        let isolated = if tty.editing() {
+            self.leave_editor_now()
+        } else {
+            self.retire_reader(&tty) && tty.discard_input()
+        };
+        if !isolated {
+            self.begin_unsafe_stop();
+        }
+        isolated
+    }
+
+    /// A question: the boundary ([`Terminal::prompt_boundary`]), then the question, written
+    /// in full. `true` only if both held: only then may its answer be read.
+    ///
+    /// On the owner's own terminal, a question that did not reach it in full stops the
+    /// session, as a prompt that did not does: nothing is read for it, and no other reader
+    /// starts.
+    fn ask(&mut self, question: impl AsRef<str>) -> bool {
+        if !self.prompt_boundary() {
+            return false;
+        }
+        if self.said(question) {
+            return true;
+        }
+        if self.owner_tty.is_some() {
+            self.begin_unsafe_stop();
+        }
+        false
+    }
+
+    /// Writes `text` to the owner's screen; `false` if not all of it arrived.
+    fn show(&mut self, text: &str) -> bool {
+        write!(self.out, "{text}").is_ok() && self.out.flush().is_ok()
+    }
+
+    /// Ends the read of the owner's terminal under way, if any; what it read is dropped.
+    async fn cancel_tty_read(&mut self, tty: &OwnerTty) {
+        if let Some(task) = self.tty_read.take() {
+            tty.cancel();
+            let _ = task.await;
+        }
+    }
+
+    /// What the editor gave: written to the screen (a write that fails means the line
+    /// is not sent), and a submitted line read as a command.
+    fn edited(&mut self, out: crate::editor::Output, tty: &OwnerTty) -> Edited {
+        let shown = out.display.is_empty() || self.show(&out.display);
+        if !shown {
+            self.editor.set_uncertain();
+        }
+        self.prompted.set_lead(self.editor.lead());
+        // Input that must not count (a Return queued with a paste or after a refusal) is
+        // gone, or the session stops.
+        if out.discard_input && !tty.discard_input() {
+            return self.fail_closed();
+        }
+        // A line the editor cannot attest: dropped, and typed again in the terminal's own
+        // line mode, once the terminal is confirmed back in it with nothing typed ahead.
+        if let Some(why) = out.legacy {
+            self.prompted.set(false);
+            if !tty.to_lines() {
+                return self.fail_closed();
+            }
+            self.legacy_line = true;
+            // The reason, then (in `next_on_tty`) the prompt: both delivered before the
+            // line is read, or the session stops.
+            if !self.said(why.said()) {
+                return self.fail_closed();
+            }
+            return Edited::Again;
+        }
+        match out.submitted {
+            // A line whose own screen did not arrive in full is never sent: it is cleared.
+            Some(crate::editor::Submitted::Line(_)) if !shown => {
+                let cleared = self.editor.display_failed();
+                if !self.show(&cleared.display) {
+                    self.editor.set_uncertain();
+                }
+                self.prompted.set_lead(self.editor.lead());
+                if cleared.discard_input && !tty.discard_input() {
+                    return self.fail_closed();
+                }
+                Edited::Wait
+            }
+            None => Edited::Wait,
+            Some(crate::editor::Submitted::End) => {
+                self.prompted.set(false);
+                Edited::Given(None)
+            }
+            Some(crate::editor::Submitted::Line(line)) => {
+                self.prompted.set(false);
+                match self.read(&line) {
+                    Some(command) => {
+                        self.reply_to_machine = false;
+                        Edited::Given(Some(command))
+                    }
+                    None => Edited::Again,
+                }
+            }
+        }
+    }
+
+    /// One wait of [`Console::next`] on the owner's terminal: `Some` with what `next`
+    /// returns, or `None` to go round again. At `inbox> ` the line editor has the
+    /// terminal; at a question, the terminal is in its own mode and read by lines.
+    async fn next_on_tty(&mut self, tty: std::sync::Arc<OwnerTty>) -> Option<Option<Command>> {
+        use crate::editor::Output;
+        let window = tty.window();
+        // A window that does not say its size: every line in the terminal's own line mode,
+        // until it does again. Nothing was dropped, so nothing is said.
+        if self.waiting.is_none() && self.prompted.state() == PROMPT_NONE {
+            self.legacy_session = !window.known;
+        }
+        // A question, or a line in the terminal's own line mode: read by lines.
+        let question = self.waiting.is_some() || self.legacy_line || self.legacy_session;
+        if question {
+            if tty.editing() {
+                // A question is asked: the editor gives the terminal back, and nothing
+                // typed ahead at `inbox> ` (read or waiting) becomes its answer.
+                self.cancel_tty_read(&tty).await;
+                if !self.leave_editor_now() {
+                    // Not confirmed: the question is not read; the session stops.
+                    self.begin_unsafe_stop();
+                    return None;
+                }
+            }
+        } else if !tty.editing() && self.tty_read.is_some() {
+            // Back at the prompt: a line read for a question that is gone is dropped.
+            self.cancel_tty_read(&tty).await;
+        }
+        let holding = self.holding_prompt();
+        // The prompt waits for the last command's own result line.
+        let held =
+            !question && holding && self.prompted.state() == PROMPT_NONE && self.tty_read.is_none();
+        // In line mode at `inbox> `: the prompt as before, nothing redrawn below it.
+        if self.waiting.is_none()
+            && (self.legacy_line || self.legacy_session)
+            && self.prompted.state() == PROMPT_NONE
+        {
+            let mut text = String::new();
+            for _ in 0..self.prompted.take_deferred() {
+                text.push_str(NOTICE);
+                text.push('\n');
+            }
+            text.push_str(PROMPT);
+            // Nothing typed before this prompt is read at it: the input waiting is
+            // discarded, confirmed, then the prompt shown; a prompt not delivered stops the
+            // session rather than reading.
+            if !tty.discard_input() || !self.show(&text) {
+                self.begin_unsafe_stop();
+                return None;
+            }
+            self.prompted.shown_by_editor("\n".to_owned());
+        }
+        if !question && !held {
+            if !tty.editing() {
+                self.tty_line.clear();
+                match tty.to_editor() {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        self.leave_tty();
+                        return None;
+                    }
+                    Err(()) => return self.fail_closed().given(),
+                }
+            }
+            let state = self.prompted.state();
+            if state != PROMPT_SHOWN {
+                // The notices that waited, each on its own line, then one prompt with
+                // exactly the line as it is.
+                let mut text = String::new();
+                if state == PROMPT_NONE {
+                    for _ in 0..self.prompted.take_deferred() {
+                        text.push_str(NOTICE);
+                        text.push_str("\r\n");
+                    }
+                }
+                text.push_str(&self.editor.draw(window));
+                if !self.show(&text) {
+                    self.editor.set_uncertain();
+                }
+                self.prompted.shown_by_editor(self.editor.lead());
+                // What was typed ahead comes after the prompt.
+                let out = self.editor.feed(&[], window);
+                match self.edited(out, &tty) {
+                    Edited::Wait => {}
+                    Edited::Again => return None,
+                    Edited::Given(given) => return Some(given),
+                }
+            }
+        }
+        if self.tty_read.is_none() && !held {
+            tty.reset_cancel();
+            let reader = tty.clone();
+            self.tty_read = Some(tokio::task::spawn_blocking(move || reader.read()));
+        }
+        let editing = tty.editing();
+        let wake = [
+            self.edit_deadline.filter(|_| editing),
+            self.hold_prompt_until.filter(|_| holding),
+        ]
+        .into_iter()
+        .flatten()
+        .min();
+        enum TtyGot {
+            Read(Option<Vec<u8>>),
+            Machine(Option<MachineLine>),
+            Stop,
+            Tick,
+        }
+        type Joined = Result<std::io::Result<Vec<u8>>, tokio::task::JoinError>;
+        let got = {
+            let (read, machine, stop) = (&mut self.tty_read, &mut self.machine, &mut self.stop);
+            tokio::select! {
+                biased;
+                _ = async {
+                    match stop.as_mut() {
+                        Some(stop) => { let _ = stop.await; }
+                        None => std::future::pending::<()>().await,
+                    }
+                } => TtyGot::Stop,
+                read = async {
+                    match read.as_mut() {
+                        Some(task) => task.await,
+                        None => std::future::pending::<Joined>().await,
+                    }
+                } => TtyGot::Read(read.ok().and_then(Result::ok)),
+                _ = async {
+                    match wake {
+                        Some(until) => tokio::time::sleep_until(until).await,
+                        None => std::future::pending::<()>().await,
+                    }
+                } => TtyGot::Tick,
+                line = async {
+                    match machine.as_mut() {
+                        Some(machine) => machine.next_line().await.ok().flatten(),
+                        None => std::future::pending().await,
+                    }
+                } => TtyGot::Machine(line),
+            }
+        };
+        match got {
+            TtyGot::Stop => {
+                self.stop = None;
+                if self.prompted.state() == PROMPT_SHOWN {
+                    let lead = self.editor.lead();
+                    self.show(&lead);
+                }
+                self.prompted.set(false);
+                Some(Some(Command::Stop))
+            }
+            TtyGot::Machine(None) => {
+                self.machine = None;
+                None
+            }
+            TtyGot::Machine(Some(line)) => {
+                let command = self.read_machine(line)?;
+                self.reply_to_machine = true;
+                Some(Some(command))
+            }
+            TtyGot::Tick => {
+                let now = tokio::time::Instant::now();
+                if self.hold_prompt_until.is_some_and(|until| until <= now) {
+                    self.hold_prompt_until = None;
+                }
+                if !(editing && self.edit_deadline.is_some_and(|until| until <= now)) {
+                    return None;
+                }
+                self.edit_deadline = None;
+                if self.prompted.take_unsure() {
+                    self.editor.set_uncertain();
+                }
+                let out: Output = self.editor.timeout(tty.window());
+                self.edit_deadline = self
+                    .editor
+                    .wants_timeout()
+                    .map(|wait| tokio::time::Instant::now() + wait);
+                self.edited(out, &tty).given()
+            }
+            TtyGot::Read(read) => {
+                self.tty_read = None;
+                // The terminal is gone, or could not be read: the owner's input ended.
+                let bytes = match read {
+                    Some(bytes) if !bytes.is_empty() => bytes,
+                    _ => return Some(None),
+                };
+                if editing {
+                    if self.prompted.take_unsure() {
+                        self.editor.set_uncertain();
+                    }
+                    // The width now: the window may have changed during the wait.
+                    let out = self.editor.feed(&bytes, tty.window());
+                    self.edit_deadline = self
+                        .editor
+                        .wants_timeout()
+                        .map(|wait| tokio::time::Instant::now() + wait);
+                    return self.edited(out, &tty).given();
+                }
+                // A question's line, as the terminal gives it, read as before.
+                self.tty_line.extend_from_slice(&bytes);
+                let end = self.tty_line.iter().position(|b| *b == b'\n')?;
+                let mut line: Vec<u8> = self.tty_line.drain(..=end).collect();
+                line.pop();
+                if line.last() == Some(&b'\r') {
+                    line.pop();
+                }
+                // Input that is not text ends the owner's input, as it did.
+                let Ok(line) = String::from_utf8(line) else {
+                    return Some(None);
+                };
+                self.prompted.set(false);
+                if self.waiting.is_none() {
+                    // That line was the one typed again: the editor has the next.
+                    self.legacy_line = false;
+                }
+                let command = self.read(&line)?;
+                self.reply_to_machine = false;
+                Some(Some(command))
+            }
         }
     }
 
@@ -6091,7 +7173,10 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
                 )),
             },
             Outcome::Summary(held) => {
-                if std::mem::take(&mut self.machine_listing) {
+                if self.stopping_unsafe {
+                    self.end_unsafe_stop(Some(&held));
+                    self.pending.push_back(Command::Stop);
+                } else if std::mem::take(&mut self.machine_listing) {
                     // Shown, but the owner's numbering stays the owner's last listing.
                     let listed = std::mem::take(&mut self.listed);
                     self.list(held);
@@ -6244,13 +7329,22 @@ impl<R: AsyncBufRead + Unpin, W: Write> Terminal<R, W> {
             }
             Outcome::Released(released) => self.say(outcome_word(released)),
             Outcome::GrantPreview(lines) => {
+                // Only what was shown, in full, can be confirmed: every line of the terms,
+                // then the question. A preview not shown in full arms nothing, and on the
+                // owner's own terminal stops the session.
+                let mut complete = true;
                 for line in &lines {
-                    self.say(inert(line));
+                    complete &= self.said(inert(line));
                 }
-                // Only what was shown, in full, can be confirmed.
                 if let Some(spec) = self.previewing.take() {
-                    self.waiting = Some(Waiting::GrantConfirm(spec));
-                    self.say("Type yes to grant exactly this, anything else to cancel:");
+                    if !complete {
+                        if self.owner_tty.is_some() {
+                            self.begin_unsafe_stop();
+                        }
+                    } else if self.ask("Type yes to grant exactly this, anything else to cancel:")
+                    {
+                        self.waiting = Some(Waiting::GrantConfirm(spec));
+                    }
                 }
             }
             Outcome::Granted(grant) => self.say(format!(
@@ -6643,6 +7737,18 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
             Tick,
         }
         loop {
+            // The owner's terminal is in a state that could not be confirmed: nothing is
+            // read from it again.
+            if self.tty_unsafe {
+                // The held list it asked for first, to say which replies were dropped.
+                if let Some(command) = self.pending.pop_front() {
+                    return Some(command);
+                }
+                if self.stopping_unsafe {
+                    self.end_unsafe_stop(None);
+                }
+                return Some(Command::Stop);
+            }
             // accept or confirm under way: nothing else reads the terminal until its step
             // ends. A stop still ends the session.
             if self.pairing.is_some() {
@@ -6691,6 +7797,13 @@ impl<R: AsyncBufRead + Unpin, W: Write> Console for Terminal<R, W> {
                     self.pairing_cancel = None;
                 }
                 continue;
+            }
+            // The owner's own terminal, read by the console itself.
+            if let Some(tty) = self.owner_tty() {
+                match self.next_on_tty(tty).await {
+                    Some(given) => return given,
+                    None => continue,
+                }
             }
             // The prompt, once for each wait for a command (not inside a question), after the
             // last command's own result line when that line is on its way.
@@ -8795,6 +9908,602 @@ mod tests {
         for written in [&out[..], &notice.0[..], &again[..]] {
             assert!(!written.contains(&0x1b) && !written.contains(&b'\r'));
         }
+    }
+
+    /// With the line editor: a notice waits while its prompt is not on the screen (a
+    /// command under way, a question asked), and comes before the next prompt; with the
+    /// prompt shown, the editor's lead goes first, once; a failed write is remembered.
+    #[test]
+    fn with_the_editor_a_notice_waits_for_the_prompt() {
+        let on_screen = PromptOnScreen::default();
+        on_screen.set_editing(true);
+        let mut notice = Notice(Vec::new(), on_screen.clone());
+        notice.notify(b"");
+        notice.notify(b"");
+        assert!(notice.0.is_empty(), "nothing during a question");
+        assert_eq!(on_screen.take_deferred(), 2);
+        assert_eq!(on_screen.take_deferred(), 0);
+        on_screen.shown_by_editor("\r\x1b[K".to_owned());
+        notice.notify(b"");
+        notice.notify(b"");
+        assert_eq!(
+            String::from_utf8(notice.0.clone()).unwrap(),
+            format!("\r\x1b[K{NOTICE}\n{NOTICE}\n")
+        );
+        assert_eq!(on_screen.state(), PROMPT_LEFT);
+        assert!(!on_screen.take_unsure());
+        on_screen.shown_by_editor("\r\n".to_owned());
+        assert!(!on_screen.write_line(&mut Broken, "* one"));
+        assert!(on_screen.take_unsure());
+    }
+
+    /// A writer that keeps what it is given, and refuses (with nothing kept) any write
+    /// holding `refuse`, from when `on` is set.
+    #[cfg(target_os = "linux")]
+    #[derive(Clone, Default)]
+    struct Screen2 {
+        kept: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+        refuse: std::sync::Arc<std::sync::Mutex<Option<&'static str>>>,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Write for Screen2 {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if let Some(refuse) = *self.refuse.lock().unwrap() {
+                if String::from_utf8_lossy(buf).contains(refuse) {
+                    return Err(std::io::Error::other("refused"));
+                }
+            }
+            self.kept.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Screen2 {
+        fn text(&self) -> String {
+            String::from_utf8_lossy(&self.kept.lock().unwrap()).into_owned()
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    type PtyConsole = Terminal<tokio::io::BufReader<&'static [u8]>, Screen2>;
+
+    /// The console on a pseudo-terminal it reads itself, with the line editor, as `run`
+    /// on the owner's terminal: the terminal, its other side, and the screen.
+    #[cfg(target_os = "linux")]
+    fn console_on_pty() -> (PtyConsole, std::sync::Arc<OwnerTty>, std::fs::File, Screen2) {
+        let (tty, master) = OwnerTty::on_pty();
+        let tty = std::sync::Arc::new(tty);
+        let screen = Screen2::default();
+        let mut terminal = Terminal::new(tokio::io::BufReader::new(&b""[..]), screen.clone());
+        terminal.prompt = true;
+        terminal.owner_tty = Some(tty.clone());
+        terminal.owner_tty_tried = true;
+        terminal.prompted.set_editing(true);
+        (terminal, tty, master, screen)
+    }
+
+    /// `next` within a moment: `Some` with what it gave, `None` if it was still waiting.
+    #[cfg(target_os = "linux")]
+    async fn next_soon<R: AsyncBufRead + Unpin, W: Write>(
+        terminal: &mut Terminal<R, W>,
+    ) -> Option<Option<Command>> {
+        tokio::time::timeout(std::time::Duration::from_millis(400), terminal.next())
+            .await
+            .ok()
+    }
+
+    /// #271: a line whose own echo did not reach the screen is never sent, even with its
+    /// Return in the same read: it is cleared, and said.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_line_whose_screen_failed_is_never_sent() {
+        let (mut terminal, tty, mut master, screen) = console_on_pty();
+        assert!(next_soon(&mut terminal).await.is_none());
+        assert!(tty.editing());
+        *screen.refuse.lock().unwrap() = Some("held");
+        master.write_all(b"held\r").unwrap();
+        let given = next_soon(&mut terminal).await;
+        assert!(given.is_none(), "{:?}", given.map(|g| g.is_some()));
+        assert!(
+            screen.text().contains(crate::editor::NOT_SHOWN),
+            "{}",
+            screen.text()
+        );
+        assert_eq!(terminal.editor.line(), "");
+        // Typed again, it is sent.
+        *screen.refuse.lock().unwrap() = None;
+        master.write_all(b"held\r").unwrap();
+        assert!(matches!(
+            next_soon(&mut terminal).await,
+            Some(Some(Command::Summary))
+        ));
+    }
+
+    /// #271: when the terminal's mode cannot be confirmed back at a question, the question
+    /// is not read: the session stops, saying so, and nothing is read again.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_unconfirmed_mode_change_stops_instead_of_reading() {
+        for fault in [FAIL_SET_MODE, FAIL_DISCARD] {
+            let (mut terminal, tty, mut master, screen) = console_on_pty();
+            assert!(next_soon(&mut terminal).await.is_none());
+            // A question is asked; the y typed ahead must never answer it.
+            terminal.waiting = Some(Waiting::QuitConfirm);
+            master.write_all(b"y\r").unwrap();
+            tty.fail(fault);
+            stops_unsafely(&mut terminal, Vec::new()).await;
+            assert!(terminal.tty_read.is_none(), "no reader was opened");
+            assert!(screen.text().contains(TTY_UNSAFE), "{}", screen.text());
+            assert!(matches!(
+                next_soon(&mut terminal).await,
+                Some(Some(Command::Stop))
+            ));
+            // A paste block is not opened either.
+            terminal.paste_terminal = Some(0);
+            terminal.start_paste(crate::pairfile::Kind::Invite);
+            assert!(terminal.pairing.is_none());
+        }
+    }
+
+    /// #271: when the input queued with a refused paste cannot be confirmed discarded,
+    /// its Return is not taken: the session stops.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_unconfirmed_discard_stops_instead_of_taking_a_queued_return() {
+        let (mut terminal, tty, mut master, screen) = console_on_pty();
+        assert!(next_soon(&mut terminal).await.is_none());
+        tty.fail(FAIL_DISCARD);
+        master
+            .write_all(b"\x1b[200~held\n\x1b[201~\rheld\r")
+            .unwrap();
+        stops_unsafely(&mut terminal, Vec::new()).await;
+        assert!(screen.text().contains(TTY_UNSAFE), "{}", screen.text());
+        // The terminal is still in the editor's mode as far as it knows; dropping the
+        // console tries to put it back.
+        drop(terminal);
+        tty.fail(0);
+        let _ = tty.to_lines();
+        assert_ne!(tty.lflag() & libc::ICANON, 0);
+    }
+
+    /// #271: a mode that cannot be set for the editor, and not confirmed back either,
+    /// stops the session before anything is read.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_unconfirmed_editor_mode_stops_before_reading() {
+        let (mut terminal, tty, _master, screen) = console_on_pty();
+        tty.fail(FAIL_SET_MODE);
+        stops_unsafely(&mut terminal, Vec::new()).await;
+        assert!(terminal.tty_read.is_none());
+        assert!(screen.text().contains(TTY_UNSAFE), "{}", screen.text());
+    }
+
+    /// #271: a restoration that cannot be confirmed (here, the write that turns marked
+    /// pastes off fails) stays pending: the terminal still counts as in the editor's mode,
+    /// no reader may follow, a later call or the drop tries again, and a second stop
+    /// signal still holds a live descriptor of its own to put the terminal back.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_restoration_not_confirmed_stays_pending_until_it_is() {
+        use std::os::fd::AsRawFd;
+        let registered = |number: u64| {
+            EDITOR_SAVED
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(n, ..)| *n == number)
+                .map(|(_, fd, _)| {
+                    // SAFETY: F_GETFD only queries the descriptor.
+                    unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFD) >= 0 }
+                })
+                .collect::<Vec<bool>>()
+        };
+        let canonical = |probe: &std::fs::File| {
+            // SAFETY: tcgetattr writes one termios into the zeroed value on success.
+            let mut now: libc::termios = unsafe { std::mem::zeroed() };
+            assert_eq!(unsafe { libc::tcgetattr(probe.as_raw_fd(), &mut now) }, 0);
+            now.c_lflag & libc::ICANON != 0
+        };
+        // Recovered by a later call.
+        let (tty, _master) = OwnerTty::on_pty();
+        let probe = tty.tty.try_clone().unwrap();
+        assert_eq!(tty.to_editor(), Ok(true));
+        assert!(!canonical(&probe));
+        tty.fail(FAIL_WRITE);
+        assert!(!tty.to_lines(), "not confirmed");
+        assert!(tty.editing(), "still pending");
+        assert_eq!(registered(tty.number), [true]);
+        tty.fail(0);
+        assert!(tty.to_lines());
+        assert!(!tty.editing() && canonical(&probe));
+        assert!(registered(tty.number).is_empty());
+        // Still failing when the terminal is dropped: the second stop puts it back, through
+        // a descriptor that outlived the terminal's own.
+        let (tty, _master) = OwnerTty::on_pty();
+        let probe = tty.tty.try_clone().unwrap();
+        let number = tty.number;
+        assert_eq!(tty.to_editor(), Ok(true));
+        tty.fail(FAIL_WRITE | FAIL_SET_MODE);
+        drop(tty);
+        assert!(!canonical(&probe));
+        assert_eq!(registered(number), [true], "kept, and open");
+        restore_registered(|n| n == number);
+        assert!(canonical(&probe));
+        assert!(registered(number).is_empty());
+        // A mode change that cannot be confirmed: the same.
+        let (tty, _master) = OwnerTty::on_pty();
+        assert_eq!(tty.to_editor(), Ok(true));
+        tty.fail(FAIL_SET_MODE);
+        assert!(!tty.to_lines());
+        assert!(tty.editing());
+        tty.fail(0);
+        assert!(tty.to_lines());
+        // A discard of the input that cannot be confirmed: the same, the input stays
+        // pending (a later call does discard it), and the second stop discards it too.
+        let waiting = |probe: &std::fs::File| {
+            let mut n: libc::c_int = 0;
+            // SAFETY: FIONREAD writes one int.
+            assert_eq!(
+                unsafe { libc::ioctl(probe.as_raw_fd(), libc::FIONREAD, &mut n) },
+                0
+            );
+            n
+        };
+        let (tty, mut master) = OwnerTty::on_pty();
+        let probe = tty.tty.try_clone().unwrap();
+        assert_eq!(tty.to_editor(), Ok(true));
+        master.write_all(b"y\n").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        tty.fail(FAIL_DISCARD);
+        assert!(!tty.to_lines());
+        assert!(tty.editing(), "the discard is still pending");
+        assert!(!tty.to_lines(), "and is tried again, not skipped");
+        assert_eq!(registered(tty.number), [true]);
+        assert!(waiting(&probe) > 0);
+        tty.fail(0);
+        assert!(tty.to_lines());
+        assert_eq!(waiting(&probe), 0);
+        let (tty, mut master) = OwnerTty::on_pty();
+        let probe = tty.tty.try_clone().unwrap();
+        let number = tty.number;
+        assert_eq!(tty.to_editor(), Ok(true));
+        master.write_all(b"y\n").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        tty.fail(FAIL_DISCARD | FAIL_SET_MODE);
+        drop(tty);
+        assert!(waiting(&probe) > 0);
+        restore_registered(|n| n == number);
+        assert!(canonical(&probe));
+        assert_eq!(waiting(&probe), 0, "the second stop discards it too");
+    }
+
+    /// #271: the reason and the prompt of the line mode are delivered before anything is
+    /// read there, or the session stops; nothing typed before a prompt in line mode is
+    /// read at it, the follow-up question of a command included.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn line_mode_prompts_are_delivered_and_read_only_what_follows_them() {
+        use std::os::fd::AsRawFd;
+        // The reason not delivered: stop, no reader.
+        let (mut terminal, _tty, mut master, screen) = console_on_pty();
+        assert!(next_soon(&mut terminal).await.is_none());
+        *screen.refuse.lock().unwrap() = Some("may not show exactly");
+        master.write_all("held e\u{301}\r".as_bytes()).unwrap();
+        stops_unsafely(&mut terminal, Vec::new()).await;
+        // A window that does not say its size: every line in line mode. Its prompt not
+        // delivered: stop, no reader.
+        let unknown = |master: &std::fs::File| {
+            let size = libc::winsize {
+                ws_row: 0,
+                ws_col: 0,
+                ws_xpixel: 0,
+                ws_ypixel: 0,
+            };
+            // SAFETY: TIOCSWINSZ reads one winsize.
+            unsafe { libc::ioctl(master.as_raw_fd(), libc::TIOCSWINSZ, &size) };
+        };
+        let (mut terminal, _tty, master, screen) = console_on_pty();
+        unknown(&master);
+        *screen.refuse.lock().unwrap() = Some(PROMPT);
+        stops_unsafely(&mut terminal, Vec::new()).await;
+        // There, `quit` with a `y` typed after it, before its question: the y is
+        // discarded, not the answer; a y typed after the question is.
+        let (mut terminal, tty, mut master, screen) = console_on_pty();
+        unknown(&master);
+        assert!(next_soon(&mut terminal).await.is_none());
+        assert!(!tty.editing());
+        master.write_all(b"quit\ny\n").unwrap();
+        assert!(matches!(
+            next_soon(&mut terminal).await,
+            Some(Some(Command::Summary))
+        ));
+        terminal.answer(Outcome::Summary(vec![summary("req-1")]));
+        assert!(
+            screen.text().contains("or quit anyway?"),
+            "{}",
+            screen.text()
+        );
+        assert!(
+            next_soon(&mut terminal).await.is_none(),
+            "the y before it did not answer"
+        );
+        master.write_all(b"y\n").unwrap();
+        assert!(matches!(
+            next_soon(&mut terminal).await,
+            Some(Some(Command::Stop))
+        ));
+        // And the prompt of the next line in line mode: what was typed before it is not
+        // read at it.
+        let (mut terminal, _tty, mut master, _screen) = console_on_pty();
+        unknown(&master);
+        assert!(next_soon(&mut terminal).await.is_none());
+        master.write_all(b"help\nheld\n").unwrap();
+        assert!(
+            next_soon(&mut terminal).await.is_none(),
+            "help, then a new prompt"
+        );
+        assert!(
+            next_soon(&mut terminal).await.is_none(),
+            "held was before that prompt"
+        );
+    }
+
+    /// #271: a follow-up question that does not reach the terminal in full (here, quit's
+    /// question with a reply waiting) stops the session; nothing is read for it.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_question_not_shown_in_full_stops_the_session() {
+        let (mut terminal, _tty, mut master, screen) = console_on_pty();
+        assert!(next_soon(&mut terminal).await.is_none());
+        *screen.refuse.lock().unwrap() = Some("or quit anyway?");
+        master.write_all(b"quit\r").unwrap();
+        assert!(matches!(
+            next_soon(&mut terminal).await,
+            Some(Some(Command::Summary))
+        ));
+        terminal.answer(Outcome::Summary(vec![summary("req-1")]));
+        assert!(terminal.waiting.is_none(), "nothing waits for an answer");
+        master.write_all(b"y\n").unwrap();
+        stops_unsafely(&mut terminal, vec![summary("req-1")]).await;
+        assert!(terminal.tty_read.is_none(), "no reader started");
+        assert!(screen.text().contains(TTY_UNSAFE), "{}", screen.text());
+    }
+
+    /// #271: a grant's terms that do not reach the terminal in full arm nothing: a `y` (or
+    /// `yes`) typed after makes no grant, and the session stops.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_grant_preview_not_shown_in_full_grants_nothing() {
+        let (mut terminal, _tty, mut master, screen) = console_on_pty();
+        assert!(next_soon(&mut terminal).await.is_none());
+        terminal.previewing = Some(GrantSpec {
+            peer: "pairing-0001".into(),
+            templates: vec!["status".into()],
+            purpose: "synthetic purpose".into(),
+            max_asks: 1,
+            minutes: 5,
+        });
+        *screen.refuse.lock().unwrap() = Some("second synthetic term");
+        terminal.answer(Outcome::GrantPreview(vec![
+            "first synthetic term".into(),
+            "second synthetic term".into(),
+            "third synthetic term".into(),
+        ]));
+        assert!(!matches!(terminal.waiting, Some(Waiting::GrantConfirm(_))));
+        assert!(!screen.text().contains("Type yes"), "{}", screen.text());
+        master.write_all(b"yes\n").unwrap();
+        stops_unsafely(&mut terminal, Vec::new()).await;
+    }
+
+    /// #271: a reader of the terminal that is still live when its time to end is up is a
+    /// failure: the session stops rather than show the next question.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_reader_that_does_not_retire_stops_the_session() {
+        let (mut terminal, tty, _master, screen) = console_on_pty();
+        assert!(next_soon(&mut terminal).await.is_none());
+        assert!(terminal.tty_read.is_some(), "a reader under way");
+        tty.fail(FAIL_RETIRE);
+        terminal.quit_or_ask(&[summary("req-1")]);
+        assert!(terminal.waiting.is_none());
+        assert!(
+            !screen.text().contains("or quit anyway?"),
+            "{}",
+            screen.text()
+        );
+        assert!(screen.text().contains(TTY_UNSAFE), "{}", screen.text());
+        assert!(matches!(
+            next_soon(&mut terminal).await,
+            Some(Some(Command::Summary))
+        ));
+        terminal.answer(Outcome::Summary(Vec::new()));
+        assert!(matches!(
+            next_soon(&mut terminal).await,
+            Some(Some(Command::Stop))
+        ));
+        tty.fail(0);
+    }
+
+    /// #271: a window below 20 columns or 3 rows is not drawn in: lines in line mode.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_tiny_window_is_read_in_line_mode() {
+        use std::os::fd::AsRawFd;
+        for (cols, rows) in [(1, 24), (19, 24), (80, 2)] {
+            let (mut terminal, tty, mut master, screen) = console_on_pty();
+            let size = libc::winsize {
+                ws_row: rows,
+                ws_col: cols,
+                ws_xpixel: 0,
+                ws_ypixel: 0,
+            };
+            // SAFETY: TIOCSWINSZ reads one winsize.
+            unsafe { libc::ioctl(master.as_raw_fd(), libc::TIOCSWINSZ, &size) };
+            assert!(next_soon(&mut terminal).await.is_none());
+            assert!(!tty.editing(), "{cols}x{rows}");
+            assert_eq!(screen.text(), PROMPT);
+            master.write_all(b"held\n").unwrap();
+            assert!(matches!(
+                next_soon(&mut terminal).await,
+                Some(Some(Command::Summary))
+            ));
+        }
+    }
+
+    /// #271: a line the editor cannot attest goes to the terminal's own line mode, the
+    /// terminal confirmed back in it first: the person types it again there, it is read
+    /// as a line, and the editor has the next one.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_line_outside_the_profile_is_typed_again_in_line_mode() {
+        let (mut terminal, tty, mut master, screen) = console_on_pty();
+        assert!(next_soon(&mut terminal).await.is_none());
+        assert!(tty.editing());
+        master.write_all("held e\u{301}\r".as_bytes()).unwrap();
+        assert!(next_soon(&mut terminal).await.is_none(), "nothing sent");
+        assert!(!tty.editing(), "the terminal's own mode");
+        assert_ne!(tty.lflag() & libc::ICANON, 0);
+        let text = screen.text();
+        assert!(text.contains(crate::editor::LEGACY_CHARACTERS), "{text}");
+        assert!(
+            text.ends_with(&format!("{}\n{PROMPT}", crate::editor::LEGACY_CHARACTERS)),
+            "{text:?}"
+        );
+        master.write_all(b"held\n").unwrap();
+        assert!(matches!(
+            next_soon(&mut terminal).await,
+            Some(Some(Command::Summary))
+        ));
+        assert!(next_soon(&mut terminal).await.is_none());
+        assert!(tty.editing(), "the editor has the next line");
+    }
+
+    /// #271: a window that does not say its size: no line is drawn by the editor; each is
+    /// read in the terminal's own line mode, until the size is known again.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn without_the_window_s_size_lines_are_read_in_line_mode() {
+        use std::os::fd::AsRawFd;
+        let (mut terminal, tty, mut master, screen) = console_on_pty();
+        let side = master.as_raw_fd();
+        let size = |cols: u16, rows: u16| {
+            let size = libc::winsize {
+                ws_row: rows,
+                ws_col: cols,
+                ws_xpixel: 0,
+                ws_ypixel: 0,
+            };
+            // SAFETY: TIOCSWINSZ reads one winsize.
+            unsafe { libc::ioctl(side, libc::TIOCSWINSZ, &size) };
+        };
+        size(0, 0);
+        assert!(next_soon(&mut terminal).await.is_none());
+        assert!(!tty.editing());
+        assert_eq!(screen.text(), PROMPT);
+        master.write_all(b"held\n").unwrap();
+        assert!(matches!(
+            next_soon(&mut terminal).await,
+            Some(Some(Command::Summary))
+        ));
+        size(80, 24);
+        assert!(next_soon(&mut terminal).await.is_none());
+        assert!(tty.editing());
+    }
+
+    /// #271: the record of an unsafe stop is a new, empty file of the owner's: whatever is
+    /// already at its name (a file with content, a link) is left as it is.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_unsafe_stop_never_writes_to_what_is_already_there() {
+        let dir = std::env::temp_dir().join(format!("aip-unsafe-there-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mark = dir.join(TTY_UNSAFE_MARK);
+        let target = dir.join("elsewhere");
+        for link in [false, true] {
+            let _ = std::fs::remove_file(&mark);
+            std::fs::write(&target, b"synthetic content").unwrap();
+            if link {
+                std::os::unix::fs::symlink(&target, &mark).unwrap();
+            } else {
+                std::fs::write(&mark, b"synthetic content").unwrap();
+            }
+            let (terminal, tty, _master, _screen) = console_on_pty();
+            let mut terminal = terminal.with_unsafe_mark(mark.clone(), false);
+            tty.fail(FAIL_SET_MODE);
+            stops_unsafely(&mut terminal, Vec::new()).await;
+            let meta = std::fs::symlink_metadata(&mark).unwrap();
+            assert_eq!(meta.file_type().is_symlink(), link);
+            assert_eq!(std::fs::read(&mark).unwrap(), b"synthetic content");
+            assert_eq!(std::fs::read(&target).unwrap(), b"synthetic content");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The stop on an unsafe terminal: the held list is asked for first, then the session
+    /// stops; nothing is read meanwhile.
+    #[cfg(target_os = "linux")]
+    async fn stops_unsafely(terminal: &mut PtyConsole, held: Vec<HeldSummary>) {
+        assert!(matches!(
+            next_soon(terminal).await,
+            Some(Some(Command::Summary))
+        ));
+        assert!(terminal.tty_read.is_none());
+        terminal.answer(Outcome::Summary(held));
+        assert!(matches!(
+            next_soon(terminal).await,
+            Some(Some(Command::Stop))
+        ));
+    }
+
+    /// design-ux's stop on an unsafe terminal: what stopped and why it is safe, the
+    /// replies that were waiting and were dropped (as quit would have said), and, when the
+    /// session before stopped the same way, where to open the inbox instead. The record of
+    /// it is a file of the owner's alone, forgotten when the next session starts.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_unsafe_stop_says_what_was_dropped_and_what_to_do_if_it_repeats() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("aip-unsafe-stop-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mark = dir.join(TTY_UNSAFE_MARK);
+        for (before, held, dropped) in [
+            (false, vec![], None),
+            (
+                false,
+                vec![summary("req-1")],
+                Some("1 reply to pairing-0001 was waiting and was dropped; pairing-0001 was not told."),
+            ),
+            (
+                true,
+                vec![summary("req-1"), summary("req-2")],
+                Some("2 replies to pairing-0001 were waiting and were dropped; pairing-0001 was not told."),
+            ),
+        ] {
+            let _ = std::fs::remove_file(&mark);
+            let (terminal, tty, _master, screen) = console_on_pty();
+            let mut terminal = terminal.with_unsafe_mark(mark.clone(), before);
+            tty.fail(FAIL_SET_MODE);
+            stops_unsafely(&mut terminal, held).await;
+            let text = screen.text();
+            let lines: Vec<&str> = text.lines().map(|l| l.trim_end_matches('\r')).collect();
+            let at = lines.iter().position(|l| *l == TTY_UNSAFE).expect(&text);
+            let mut expected = vec![TTY_UNSAFE];
+            expected.extend(dropped);
+            if before {
+                expected.push(TTY_UNSAFE_AGAIN);
+            }
+            assert_eq!(lines[at..], expected[..], "{text}");
+            let meta = std::fs::symlink_metadata(&mark).unwrap();
+            assert!(meta.is_file());
+            assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Decision 015, 1: the kept password's record round-trips for its own account and
