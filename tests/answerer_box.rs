@@ -94,7 +94,10 @@ fn one_at_a_time() -> std::sync::MutexGuard<'static, ()> {
 fn profile(name: &str) -> Profile {
     let work = scratch(name).join("work");
     std::fs::create_dir_all(&work).unwrap();
-    Profile::new(PathBuf::from(PROGRAM), work)
+    let mut p = Profile::new(PathBuf::from(PROGRAM), work);
+    // This test program starts the real agent-inbox, which is not itself.
+    p.test.trust_program = true;
+    p
 }
 
 /// A profile whose answerer runs these test acts.
@@ -114,14 +117,21 @@ struct Asked {
 }
 
 fn run_with(profile: &Profile, bounds: &Bounds, fake: &Fake) -> Asked {
+    let asked = run_unconfirmed(profile, bounds, fake);
+    // Whatever happened, the box's PID 1 is confirmed gone.
+    assert!(asked.run.torn_down, "{:?}", asked.run.outcome);
+    asked
+}
+
+/// [`run_with`], for a run whose teardown the launcher cannot confirm.
+fn run_unconfirmed(profile: &Profile, bounds: &Bounds, fake: &Fake) -> Asked {
     let (_dir, s) = snapshot("rev");
     let mut route = fake.clone();
     let started = Instant::now();
     let run = ask(profile, QUESTION, &s, &mut route, &mut || true, bounds);
     let took = started.elapsed();
     // Whatever happened, nothing of the question is left: every process reaped, the
-    // box's PID 1 gone, the probe folder removed.
-    assert!(run.torn_down, "{:?}", run.outcome);
+    // probe folder removed.
     assert!(box_processes().is_empty(), "{:?}", box_processes());
     let left: Vec<_> = std::fs::read_dir(&profile.work).unwrap().collect();
     assert!(left.is_empty(), "the probe folder is removed: {left:?}");
@@ -868,4 +878,175 @@ fn an_answerer_that_spins_is_stopped_at_the_wall_clock() {
     let asked = run_with(&p, &bounds, &Fake::default());
     assert_eq!(asked.run.outcome, Outcome::Ended(Ended::TimedOut));
     assert!(asked.took < Duration::from_secs(10), "{:?}", asked.took);
+}
+
+// ---------------------------------------------------------------------------------------
+// The box's lifecycle: nothing is sent without its PID 1, no candidate without teardown
+
+/// A bubblewrap that runs the real one, but writes `report` to the `--info-fd` pipe in
+/// place of bubblewrap's own report, and closes it: the answerer starts, in the real box,
+/// and reports ready, but the launcher never learns the box's PID 1 from bubblewrap.
+fn bwrap_with_info(name: &str, report: &str) -> Profile {
+    let real = ["/usr/bin/bwrap", "/bin/bwrap"]
+        .into_iter()
+        .find(|p| Path::new(p).exists())
+        .expect("bubblewrap");
+    let script = format!(
+        r#"msg={report}
+fd=; skip=; first=1
+for a in "$@"; do
+  if [ -n "$first" ]; then set --; first=; fi
+  if [ -n "$skip" ]; then fd=$a; skip=; continue; fi
+  if [ "$a" = --info-fd ]; then skip=1; continue; fi
+  set -- "$@" "$a"
+done
+if [ -n "$fd" ]; then
+  if [ -n "$msg" ]; then eval 'printf "%s" "$msg" >&'"$fd"; fi
+  eval "exec $fd>&-"
+fi
+exec {real} "$@""#
+    );
+    fake_bwrap(name, &script).0
+}
+
+#[test]
+fn without_the_boxs_pid_1_nothing_is_sent() {
+    require_box();
+    let _one = one_at_a_time();
+    // The control: the same stand-in, passing bubblewrap's own report, answers.
+    let (p, _) = fake_bwrap("info-control", "exec /usr/bin/bwrap \"$@\"");
+    let asked = run(&p);
+    assert!(
+        matches!(asked.run.outcome, Outcome::Answer(_)),
+        "{:?}",
+        asked.run.outcome
+    );
+    for (name, report) in [
+        // Nothing: the pipe closed with no report.
+        ("info-none", "''"),
+        // Not JSON.
+        ("info-garbage", "'not json'"),
+        // JSON with no child-pid.
+        ("info-no-pid", r#"'{"pid": 4}'"#),
+        // A live process that is not the box's PID 1: the stand-in itself, which then
+        // becomes bubblewrap (its parent is this test, not bubblewrap).
+        ("info-not-child", r#"'{"child-pid": '$$'}'"#),
+    ] {
+        let p = bwrap_with_info(name, report);
+        let asked = run_unconfirmed(&p, &Bounds::default(), &Fake::default());
+        assert_eq!(
+            asked.run.outcome,
+            Outcome::Ended(Ended::LifecycleUnverified),
+            "{name}"
+        );
+        assert!(asked.calls.is_empty(), "{name}: no model call");
+        // With no handle on the box's PID 1, teardown cannot be confirmed.
+        assert!(!asked.run.torn_down, "{name}");
+        assert!(
+            asked.took < Duration::from_secs(5),
+            "{name}: {:?}",
+            asked.took
+        );
+    }
+}
+
+#[test]
+fn a_candidate_from_a_box_not_confirmed_gone_is_discarded() {
+    require_box();
+    let _one = one_at_a_time();
+    let mut p = profile("teardown-unconfirmed");
+    p.test.teardown_unconfirmed = true;
+    let asked = run_unconfirmed(&p, &Bounds::default(), &Fake::default());
+    assert_eq!(
+        asked.run.outcome,
+        Outcome::Ended(Ended::TeardownUnconfirmed)
+    );
+    assert!(!asked.run.torn_down);
+    // The question was served (the model was consulted); only its candidate is gone.
+    assert_eq!(asked.calls.len(), 1);
+}
+
+#[test]
+fn a_program_that_is_not_this_one_is_refused() {
+    let _one = one_at_a_time();
+    // The real agent-inbox, but not the running program (this test is): refused, with
+    // nothing started.
+    let mut p = profile("not-self");
+    p.test.trust_program = false;
+    let asked = run(&p);
+    assert_eq!(
+        asked.run.outcome,
+        Outcome::BoxUnavailable {
+            why: Unavailable::ProgramNotSelf
+        }
+    );
+    assert_eq!(asked.run.pid, None);
+    assert!(asked.calls.is_empty());
+}
+
+// ---------------------------------------------------------------------------------------
+// The check's deadline
+
+/// Kills the process whose pid the stand-in wrote to `file`, by that exact pid.
+fn kill_written_pid(file: &Path) {
+    let pid: libc::pid_t = std::fs::read_to_string(file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(pid > 1);
+    // SAFETY: a signal to the one process the stand-in started and named.
+    unsafe { libc::kill(pid, libc::SIGKILL) };
+}
+
+#[test]
+fn a_check_whose_error_stays_open_ends_by_its_deadline() {
+    let _one = one_at_a_time();
+    let bounds = Bounds {
+        ready_time: Duration::from_millis(1500),
+        ..Bounds::default()
+    };
+    // The stand-in leaves a process that holds its standard error open, then hangs
+    // itself: the check is killed at its deadline, and nothing waits for that error's end.
+    let dir = scratch("check-hangs-pid");
+    let pidfile = dir.join("pid");
+    let (p, _) = fake_bwrap(
+        "check-hangs",
+        &format!(
+            "echo 'bwrap: something' >&2\nsleep 60 &\necho $! > '{}'\nsleep 60",
+            pidfile.display()
+        ),
+    );
+    let asked = run_with(&p, &bounds, &Fake::default());
+    kill_written_pid(&pidfile);
+    assert_eq!(
+        asked.run.outcome,
+        Outcome::BoxUnavailable {
+            why: Unavailable::CheckTimedOut
+        }
+    );
+    // The check's own process was reaped: nothing is held.
+    assert_eq!(asked.run.pid, None);
+    assert!(asked.took < bounds.ready_time, "{:?}", asked.took);
+
+    // The stand-in fails at once, and leaves the same process: its error is read as far
+    // as it was written, without waiting for its end.
+    let dir = scratch("check-fails-pid");
+    let pidfile = dir.join("pid");
+    let (p, _) = fake_bwrap(
+        "check-fails",
+        &format!(
+            "echo 'bwrap: setting up uid map: Permission denied' >&2\nsleep 60 &\necho $! > '{}'\nexit 1",
+            pidfile.display()
+        ),
+    );
+    let asked = run_with(&p, &bounds, &Fake::default());
+    kill_written_pid(&pidfile);
+    assert_eq!(
+        asked.run.outcome,
+        Outcome::BoxUnavailable {
+            why: Unavailable::Namespaces
+        }
+    );
+    assert!(asked.took < Duration::from_millis(1000), "{:?}", asked.took);
 }
