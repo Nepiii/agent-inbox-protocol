@@ -386,6 +386,23 @@ fn converse(
 
 /// [`converse`] on a socketpair the test has prepared.
 fn converse_on(
+    ours: UnixStream,
+    theirs: UnixStream,
+    snapshot: &Snapshot,
+    bounds: Bounds,
+    admitted: impl FnMut() -> bool,
+    fake: &Fake,
+    script: impl FnOnce(&mut Answerer) + Send + 'static,
+) -> (Outcome, Vec<ModelRequest>) {
+    let (outcome, calls, _) =
+        converse_timed(ours, theirs, snapshot, bounds, admitted, fake, script);
+    (outcome, calls)
+}
+
+/// [`converse_on`], also giving the moment `serve` returned: what a deadline governs. The
+/// test's own answerer may still be draining what the kernel had buffered for it after that
+/// (more on macOS, whose socket buffers are larger), which is not the inbox's time.
+fn converse_timed(
     mut ours: UnixStream,
     theirs: UnixStream,
     snapshot: &Snapshot,
@@ -393,7 +410,7 @@ fn converse_on(
     mut admitted: impl FnMut() -> bool,
     fake: &Fake,
     script: impl FnOnce(&mut Answerer) + Send + 'static,
-) -> (Outcome, Vec<ModelRequest>) {
+) -> (Outcome, Vec<ModelRequest>, Instant) {
     let driver = std::thread::spawn(move || {
         let mut a = Answerer(theirs);
         script(&mut a);
@@ -413,9 +430,10 @@ fn converse_on(
         &bounds,
         deadline,
     );
+    let served = Instant::now();
     drop(ours);
     driver.join().unwrap();
-    (outcome, fake.calls())
+    (outcome, fake.calls(), served)
 }
 
 fn cite(entry: u32, first: u32, last: u32) -> Value {
@@ -795,7 +813,7 @@ fn a_reply_read_slowly_ends_at_the_deadline() {
     };
     let fake = Fake::new();
     let started = Instant::now();
-    let (outcome, _) = converse_on(
+    let (outcome, _, served) = converse_timed(
         ours,
         theirs,
         &s,
@@ -820,7 +838,8 @@ fn a_reply_read_slowly_ends_at_the_deadline() {
             }
         },
     );
-    let took = started.elapsed();
+    // Up to when the inbox gave up: the test's answerer then drains what the kernel holds.
+    let took = served - started;
     assert_eq!(outcome, Outcome::Ended(Ended::TimedOut));
     assert!(took >= total, "{took:?}");
     assert!(took < total + SLACK, "{took:?}");
